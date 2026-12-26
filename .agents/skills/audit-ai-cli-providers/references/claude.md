@@ -1,48 +1,35 @@
 # Claude Code and Claude Agent SDK
 
-Track two independent npm packages. The scanner follows each package's `latest` dist-tag. Claude Code also publishes a slower `stable` dist-tag; the Agent SDK has only `latest` and `next`. Name the dist-tag of every candidate, and never call a `latest` build stable. For a new release, resolve the exact version and tarball through the official registry, verify npm's `dist.integrity` (SHA-512) before extraction and record it.
+Track two independent npm packages. The Hub's check follows each package's `latest` dist-tag. Claude Code also publishes a slower `stable` dist-tag; the Agent SDK has only `latest` and `next`. Name the dist-tag of every candidate, and never call a `latest` build stable. For a new release, resolve the exact version and tarball through the official registry, verify npm's `dist.integrity` (SHA-512) before extraction and record it.
 
 - **CLI** — Use [`@anthropic-ai/claude-code-linux-x64`](https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/latest) for Linux x64 glibc and the `claude-code` control in [core.yaml](../../../../crates/core-yaml/core.yaml). That pin is the SHA-256 of the same tarball: check it separately, never against the SHA-512. Flag platform publication lag.
 - **SDK** — Compare [`@anthropic-ai/claude-agent-sdk`](https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/latest) with `helpers/sdk-host/package.json` and the exact module’s `version`, `resolved` and `integrity` in `package-lock.json` there. Preserve `.npmrc` exclusions. Optional bundled CLIs and the helper build lock are separate.
 
 
-Run the control pair. Change only the CLI with the locked SDK, or only the SDK with the control CLI. When both change in this scan, test both single changes before the candidate pair. Restart the shared host between runs.
+Run the control pair. Change only the CLI with the locked SDK, or only the SDK with the control CLI. When both are in the list, test both single changes before the candidate pair. Restart the shared host between runs.
 
 ## Run the isolated proof
 
-From `conn/apps/server/` use [the launcher](../../../../conn/apps/server/tools/upkeep/claude-proof.sh) on a dedicated Linux x86_64 Orbit feature Instance. It needs the Orbit Node runtime, GNU tar, git, a real `conn-server` binary and noninteractive sudo for private namespaces and a temporary root. Caller-side observation modes (`--from-state` and `--from-rerun`) download the exact pinned npm tarballs via `curl` before entering the offline sandbox; 13-argument mode is completely offline. Run the launcher as the ordinary user. It stages a private executable copy of the Conn Server binary without mutating the source (a mode `0400` binary works as-is). If isolation fails, stop and report the gap.
+From `conn/apps/server/` use [the launcher](../../../../conn/apps/server/tools/upkeep/claude-proof.sh) on a dedicated Linux x86_64 Orbit feature Instance. It needs the Orbit Node runtime, GNU tar, git, a real `conn-server` binary and noninteractive sudo for private namespaces and a temporary root. `--download` fetches the exact npm tarballs via `curl` before entering the offline sandbox; 13-argument mode is completely offline. Run the launcher as the ordinary user. It stages a private executable copy of the Conn Server binary without mutating the source (a mode `0400` binary works as-is). If isolation fails, stop and report the gap.
 
-Always pass **absolute paths** for `STATE`, `CONN_SERVER`, rerun JSON files, and local archives. Run `--self-test` first.
+Always pass **absolute paths** for `CONN_SERVER` and local archives. Run `--self-test` first.
 
-- Use `--from-state` for **single-side updates** (CLI-only or SDK-only — runs **exactly 2 distinct pairs**) as well as **dual-side updates** (both CLI and SDK changed — runs **4 distinct pairs**). The proof always verifies both declared archive digests and deduplicates identical version + actual archive bytes (even when `last_good` uses SHA-256 and `seen` uses npm SHA-512), and rejects changed bytes at the same version (`exit 2`).
-- Use `--from-rerun` **only when both** `claude-code` and `claude-agent-sdk` have pending updates, because `provider-releases --rerun <provider>` rejects providers with no pending update.
+`--download` takes a version and digest for each control and candidate. The control is the pin: the SHA-256 in `core.yaml` for the CLI, the `integrity` in `package-lock.json` for the SDK. The candidate is the version and Linux digest from the task's list. The URL always follows from the version.
+
+- **One side changes:** give its control again as the other side's candidate. The proof runs **exactly 2 distinct pairs**.
+- **Both change:** the proof runs **4 distinct pairs**.
+
+The proof always verifies both declared archive digests and deduplicates identical version + actual archive bytes (even when the control uses SHA-256 and the candidate uses npm SHA-512), and rejects changed bytes at the same version (`exit 2`).
 
 ```bash
 # Only with authorized host downloads, from conn/apps/server/
 tools/upkeep/claude-proof.sh --self-test
-tools/upkeep/claude-proof.sh --from-state "${STATE:?}" "${CONN_SERVER:?}"
+tools/upkeep/claude-proof.sh --download "${CONN_SERVER:?}" \
+  "$CLI_PIN" "sha256:$CLI_PIN_SHA256" "$CLI_NEW" "$CLI_NEW_INTEGRITY" \
+  "$SDK_PIN" "$SDK_PIN_INTEGRITY" "$SDK_NEW" "$SDK_NEW_INTEGRITY"
 ```
 
 For a new model on unchanged packages, use [`--model`](models.md#claude): one pinned CLI and SDK pair, with the ID and its levels as arguments.
-
-When **both** `claude-code` and `claude-agent-sdk` have pending updates in `STATE`, the scanner can emit the two saved observations offline. The `--from-rerun` launcher still needs authorized archive downloads.
-
-```bash
-# Run from the monorepo root (read-only against STATE; both providers must be pending).
-STATE=/abs/path/to/linux-x86_64.json
-CONN_SERVER=/abs/path/to/conn-server
-dir=$(/usr/bin/mktemp -d /tmp/claude-rerun.XXXXXXXX)
-trap '/usr/bin/rm -rf -- "$dir"' EXIT
-dev/cargo.sh run --locked -p orbit-core-yaml --features provider-releases --bin provider-releases -- \
-  --state "$STATE" --rerun claude-code > "$dir/claude-code.json"
-dev/cargo.sh run --locked -p orbit-core-yaml --features provider-releases --bin provider-releases -- \
-  --state "$STATE" --rerun claude-agent-sdk > "$dir/claude-agent-sdk.json"
-(
-  cd conn/apps/server
-  tools/upkeep/claude-proof.sh --self-test
-  tools/upkeep/claude-proof.sh --from-rerun "$dir/claude-code.json" "$dir/claude-agent-sdk.json" "${CONN_SERVER:?}"
-)
-```
 
 For the fully offline historical proof, run from `conn/apps/server/` with absolute `CONN_SERVER` and `ARCHIVES` paths. Stage the four official npm tarballs named below in `ARCHIVES`. The current CLI must also match its checked-in SHA-256. Keep all four version, integrity and archive triples in order.
 
@@ -78,7 +65,7 @@ Each pair runs in its own fresh temporary `HOME`, `--state-dir`, git repository,
 - **First-query SDK identity** — A Node `module.registerHooks` trace injected only into `sdk-host/index.mjs` captures the actual import of `@anthropic-ai/claude-agent-sdk` from `drivers/claude.mjs`, checking parent URL, resolved path, package version and loaded source SHA-256 against the verified SDK tarball for both Session 1 and cold-resume Session 2.
 - **CLI mapped executable identity** — Live `/proc` inspection during `/v1/messages` verifies Conn Server’s `sdk-host` and `claude` descendants, `/proc/<pid>/exe` path and SHA-256 against the verified CLI archive, `CLAUDE_AGENT_SDK_VERSION`, `CLAUDE_CODE_ENTRYPOINT=t3-code`, UID 60001, `NoNewPrivs=1` and zero capabilities.
 - **End-to-end Conn Server flow** — Streaming (`streaming=1` paragraph snapshot followed by final `streaming=0` answer in `engine.sqlite`), denied and approved Bash tool side effects (`canUseTool`), field-less MCP consent elicitation (`mcp-elicitation` approval card accepted through Conn Server and verified at a loopback stdio MCP server), follow-up effort change (`high` to `low`) and history on the same live processes, mid-stream `conn_thread_interrupt`, cold resume after Conn Server restart (`--resume`, fresh processes, preserved history), single terminal outcomes in `engine.sqlite` and zero leftover processes on shutdown.
-- **Negative controls** — `--self-test` verifies isolation, cross-digest deduplication (SHA-256 control vs npm SHA-512 candidate producing 2 pairs for one change and 4 for both), rejection of changed bytes at the same version, tampered state checksums, `latest` URLs, archive integrity mismatches, non-executable or directory binaries, archive symlink escapes, bundled optional CLI shadowing, mismatched first-query SDK version/digest/importer, mismatched CLI path/digest/SDK env (`exit 2` class), and sanitized behavioral findings (`exit 1` class) across tool, MCP, model, effort, history, interruption/resume, streaming and completion. Live runs also assert mismatched CLI/SDK identities fail in flight.
+- **Negative controls** — `--self-test` verifies isolation, cross-digest deduplication (SHA-256 control vs npm SHA-512 candidate producing 2 pairs for one change and 4 for both), rejection of changed bytes at the same version, unchanged pairs, a `latest` version, archive integrity mismatches, non-executable or directory binaries, archive symlink escapes, bundled optional CLI shadowing, mismatched first-query SDK version/digest/importer, mismatched CLI path/digest/SDK env (`exit 2` class), and sanitized behavioral findings (`exit 1` class) across tool, MCP, model, effort, history, interruption/resume, streaming and completion. Live runs also assert mismatched CLI/SDK identities fail in flight.
 
 **Observed on Instance 175 (2026-12-14).** On Conn Server debug binary `06439c74a0cde72beccc69feb88c440b5436742d67fcdb0f0cbe4d429e38f455` (branch `station-provider-maintenance`, commit `6094678b`), all four combinations of Claude Code `2.1.337` / `2.1.346` and `@anthropic-ai/claude-agent-sdk` `0.3.321` / `0.3.346` passed (`exit 0`), and single-side CLI-only and SDK-only state updates ran 2 distinct pairs each (`exit 0`).
 

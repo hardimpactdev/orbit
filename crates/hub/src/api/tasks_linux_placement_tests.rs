@@ -1896,6 +1896,7 @@ async fn entering_todo_queues_each_start_in_fifo_order_and_a_cancel_wakes_the_li
                 title: "Weekly maintenance".into(),
                 brief: format!("{}\n\n**Proof:**\n- The lockfile updates.", super::READY),
                 review: "The updates are verified.",
+                items: Vec::new(),
             },
         ),
     )

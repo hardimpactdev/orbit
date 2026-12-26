@@ -1,0 +1,74 @@
+sequenceDiagram
+  %% command: provider:check
+  %% kind: provider.check
+  autonumber
+  %% lane C icon=terminal pill=trigger tone=gray
+  %% lane G icon=gateway pill=decides tone=blue
+  %% lane V icon=server pill=feeds tone=amber
+  %% lane T icon=workflow pill=works tone=green
+  participant C as Nightly window or caller<br/>HTTP · MCP
+  participant G as Hub<br/>provider.check · node *
+  participant V as Vendor feeds<br/>and the AI Router's models
+  participant T as Tasks<br/>Orbit's own Project
+  C->>G: provider:check<br/>POST /api/v1/providers/check
+  %%> - the nightly window is `ORBIT_NODE_MAINTENANCE_UTC`, the one of `node.maintenance`. It starts the check through the same admission as a request. A refusal there is only logged
+  %%> - optional body: `include`, a list of remembered items to hand out again, such as `codex@0.181.0` or `gpt-7-astra`
+  Note over G: Check WireGuard identity, origin and Hub access<br/>the access that task:create needs
+  alt caller refused
+    G--xC: 403 peer.identity_unknown · peer.origin_forbidden<br/>node_access.required
+  else invalid body, unknown include or idempotency key
+    G--xC: 422 validation.failed · 409 operation.idempotency_conflict
+    %%> - an `include` that no check remembered is refused: a new item needs no `include`. A remembered one is handed out as it was found, also when the vendor has released a newer version since
+  else request replay
+    G-->>C: 202 Recorded Operation
+  else Tasks is off
+    G--xC: 409 extension.disabled
+  else no GitHub App Project of Orbit's release repository
+    G--xC: 409 provider.check_project_missing
+  else another check is running
+    G--xC: 409 provider.check_running
+    %%> - `error.details.operation_id` names it. The check and the record of the new Operation are one transaction, so two starts at the same moment give one Operation, whoever sent them
+  else admitted
+    G-->>C: 202 provider.check Operation
+    %%> - it holds no node, takes no place in a node queue and sends no order. It uses no agent, Instance or model
+    par each vendor
+      G->>V: Read the newest release of claude-code, codex, agy, grok,<br/>claude-agent-sdk and the AI Router
+      V-->>G: Version and digests
+      %%> - compared with `core.yaml`, and for the SDK with the version Conn Server locks, both as built into this Hub
+      %%> - new is a stable version above the approved one with the vendor's exact download and a valid digest, for Linux and macOS
+    and models
+      G->>V: Read the AI Router's current model snapshot
+      V-->>G: Offered models
+      %%> - in a known family, new is a version above the newest one `core.yaml` approves or prices. Older versions are not new
+      %%> - outside the known families, every model `core.yaml` does not name is new
+      %%> - effort variants, dated and dotted spellings of one model are one item. Image, voice and video models are none
+    end
+    opt a feed failed or its answer is not valid
+      Note over G: Record the feed as unknown, with the reason
+      %%> - also an older version than the approved one, another digest at the same version, and a snapshot older than 30 minutes
+      %%> - it does not stop the other feeds
+    end
+    Note over G: One transaction: leave out remembered items,<br/>look for an open update task
+    %%> - an item is a name and version, or a model ID. The Hub remembers it, with its validated details and the task it went into, whatever became of that task
+    %%> - an included item counts as new again. The details come from this check when a feed still offers it, else from the record
+    alt nothing new
+      G-->>C: succeeded · outcome nothing_new<br/>or unknown when a feed failed
+    else an update task is still open
+      G-->>C: succeeded · outcome task_open<br/>the new items and the open task
+      %%> - nothing is remembered. The next check after that task ends finds these items again
+    else something new
+      G->>T: Create one task in todo with every new item<br/>and remember the items
+      %%> - the brief names the `audit-ai-cli-providers` skill. The task's objective lists every item, however many, for its implementer and its reviewer. From the vendors both hold only validated versions, model IDs and digests
+      alt Tasks refuses it
+        T--xG: Refusal
+        G--xC: failed with that code, such as tasks.github_app_required<br/>nothing is remembered
+      else created
+        T-->>G: Task, queued to start
+        G-->>C: succeeded · outcome task_created<br/>the new items, what is unknown and the task
+      end
+    end
+  end
+  opt operation:cancel, or the Hub restarts meanwhile
+    G--xC: cancelled · or failed with operation.interrupted
+    %%> - the task and its remembered items are one write: a stopped check leaves both or neither
+  end

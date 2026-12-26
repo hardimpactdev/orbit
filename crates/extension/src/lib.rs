@@ -50,6 +50,19 @@ pub fn is_panel_id(id: &str) -> bool {
 pub type ApprovedModels =
     std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
+/// A model the AI Router offers and Core YAML does not name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewModel {
+    /// One ID for every spelling of the model: without a date or an effort level.
+    pub id: String,
+    /// The exact ID the router offers.
+    pub model: String,
+    /// The provider that owns it.
+    pub provider: String,
+    /// Its curated family. `None` outside the known families.
+    pub family: Option<String>,
+}
+
 /// One approved model version its family does not run yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovedModel {
@@ -342,6 +355,12 @@ pub trait Extension: Send + Sync + 'static {
         &'a self,
         _models: &'a ApprovedModels,
     ) -> BoxFuture<'a, HostResult<Option<Vec<ApprovedModel>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// The models the AI Router offers that Core YAML neither approves nor prices, one per model. `None` when this
+    /// extension serves no models now. An error leaves it unknown whether there are any.
+    fn new_models(&self) -> BoxFuture<'_, HostResult<Option<Vec<NewModel>>>> {
         Box::pin(async { Ok(None) })
     }
 

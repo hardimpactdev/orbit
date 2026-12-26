@@ -6,14 +6,9 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-base64 = { workspace = true, optional = true }
 chrono.workspace = true
-orbit-http = { path = "../http", optional = true }
-reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_yaml_ng = "0.10"
-sha2 = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
 url = "2"
 
 [lints]
@@ -21,10 +16,6 @@ workspace = true
 
 [features]
 nightly = ["dep:semver", "dep:serde_json", "dep:tempfile"]
-provider-releases = [
-    "dep:base64", "dep:orbit-http", "dep:reqwest", "dep:semver", "semver/serde",
-    "dep:serde_json", "dep:sha2", "dep:tempfile", "dep:tokio",
-]
 
 [dependencies.semver]
 version = "1"
@@ -42,8 +33,3 @@ optional = true
 name = "core-yaml-nightly"
 path = "src/bin/nightly/main.rs"
 required-features = ["nightly"]
-
-[[bin]]
-name = "provider-releases"
-path = "src/bin/provider-releases/main.rs"
-required-features = ["provider-releases"]

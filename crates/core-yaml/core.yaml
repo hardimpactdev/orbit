@@ -187,7 +187,7 @@ packages:
   orbit-agent:
     proofs: [vpn-peers, agent-execution]
   # Conn discovers these CLIs on PATH. Only advance a pair after testing both the
-  # release packages and the Conn driver. provider-releases reports metadata only.
+  # release packages and the Conn driver. The Hub's provider.check reports newer ones.
   # Each SHA-256 covers the downloaded file, before unpacking.
   # npm latest platform tarballs, verified against npm SHA-512. Install package/claude.
   claude-code:

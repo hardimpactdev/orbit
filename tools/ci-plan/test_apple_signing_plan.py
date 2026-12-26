@@ -643,7 +643,6 @@ class SelectionTests(unittest.TestCase):
             ("crates/proto/src/egress.rs", False),
             ("crates/proto/src/lib.rs", True),
             ("crates/core-yaml/src/bin/nightly/main.rs", False),
-            ("crates/core-yaml/src/bin/provider-releases/main.rs", False),
             (rs.CORE_YAML, True),
             ("rust-toolchain.toml", True),
         ):

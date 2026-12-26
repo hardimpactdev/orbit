@@ -422,6 +422,7 @@ fn draft(
             .collect(),
         brief: repair_brief(&branch, sha, &check, details, log),
         review: "Confirm the change makes the named check pass on the base branch and the Project checks pass.",
+        items: Vec::new(),
     }
 }
 

@@ -20,6 +20,8 @@ pub const HUB_RELEASE: &str = "hub.release";
 /// The rollout of merged AI Router, provider CLI and model versions. It holds no node: each machine's change is an
 /// Operation of its own in that node's queue.
 pub const PROVIDER_ROLLOUT: &str = "provider.rollout";
+/// The check for new models, provider CLIs and AI Router versions (`provider:check`). It holds no node and sends no order.
+pub const PROVIDER_CHECK: &str = "provider.check";
 /// Bounded opt-in GitHub Actions Organization Scale Set single-job proof (`ci:scaleset:proof`).
 pub const CI_SCALESET_PROOF: &str = "ci.scaleset_proof";
 /// Guarded cleanup-only reconciliation for a terminal failed, quarantined private Sabre pre-JIT

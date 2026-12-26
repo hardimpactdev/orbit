@@ -57,10 +57,10 @@ NATS_CORE_PACKAGES = frozenset({
     "orbit-hub-websockets", "orbit-proto",
 })
 CONFIG = surfaces.RUST_BUILD_CONFIG
-# Neither feature-gated Core YAML binary ships. Their sources select the same
-# offline checks. Library and catalog changes also select downstream consumers.
+# The feature-gated Core YAML binary does not ship. Its sources select its offline
+# checks. Library and catalog changes also select downstream consumers.
 CORE_YAML = "orbit-core-yaml"
-CORE_YAML_BINS = ("crates/core-yaml/src/bin/nightly/", "crates/core-yaml/src/bin/provider-releases/")
+CORE_YAML_BINS = ("crates/core-yaml/src/bin/nightly/",)
 # Files the agent provisions a node with live in crates/agent/assets; node/ keeps only its map. Anything else
 # added under node/ runs the agent's tests, whose provisioning shell guard reads every file there, and releases
 # nothing.
@@ -471,9 +471,6 @@ def plan(current, base, changed, full=False, *, releases_only=False):
     if all_tests:
         sources.update(current.paths)
     affected = closure(sources, current.normal)
-    # provider-releases reads Conn's lock and enables an optional orbit-http
-    # dependency absent from the default graph. Only add the feature checks.
-    nightly |= surfaces.PROVIDER_SDK_LOCK in changed or "orbit-http" in affected
     tests = affected | {dependent for p in affected for dependent in current.dev[p]}
     proof = any(path.startswith("dev/fanout/") for path in changed)
     if proof:
@@ -574,7 +571,7 @@ def release_paths(root, paths):
         )}
     return {p for p in paths if not surfaces.under(p, "conn")
             or p in surfaces.orbit_included_by(root)
-            or (not large and (p == surfaces.PROVIDER_SDK_LOCK or surfaces.conn_renderer_input(p)))}
+            or (not large and surfaces.conn_renderer_input(p))}
 
 
 def releases_only(root, paths, base=None):

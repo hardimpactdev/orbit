@@ -3453,17 +3453,12 @@ name = "orbit-core-yaml"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.23.1",
  "chrono",
- "orbit-http",
- "reqwest",
  "semver",
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "sha2 0.10.9",
  "tempfile",
- "tokio",
  "url",
 ]
 
@@ -3886,6 +3881,7 @@ dependencies = [
  "orbit-hub-websockets",
  "orbit-incus",
  "orbit-proto",
+ "orbit-provider-releases",
  "orbit-redact",
  "pem",
  "rcgen",
@@ -4268,6 +4264,21 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "orbit-provider-releases"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "orbit-core-yaml",
+ "orbit-http",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

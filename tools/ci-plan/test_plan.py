@@ -164,8 +164,7 @@ class PlannerTests(unittest.TestCase):
         nightly.mkdir(parents=True)
         (nightly / "main.rs").write_text('const RECIPE: &str = include_str!("recipe.json");\n')
         for changed in ({"crates/core-yaml/src/bin/nightly/main.rs"}, {"crates/core-yaml/src/bin/nightly/recipe.json"},
-                        {"crates/core-yaml/src/bin/nightly/new_module.rs"},
-                        {"crates/core-yaml/src/bin/provider-releases/feeds.rs"}):
+                        {"crates/core-yaml/src/bin/nightly/new_module.rs"}):
             with self.subTest(changed=changed):
                 result = plan(workspace, None, changed)
                 self.assertEqual((result.packages, result.releases, result.nightly), ([], [], True))

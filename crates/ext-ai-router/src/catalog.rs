@@ -151,7 +151,7 @@ fn numeric(raw: &str) -> Option<Vec<u32>> {
         .collect()
 }
 
-fn without_date(id: &str) -> &str {
+pub(crate) fn without_date(id: &str) -> &str {
     for (len, format) in [(10, "%Y-%m-%d"), (8, "%Y%m%d")] {
         if let Some((base, suffix)) = id.split_at_checked(id.len().saturating_sub(len))
             && let Some(base) = base.strip_suffix('-')
@@ -163,13 +163,21 @@ fn without_date(id: &str) -> &str {
     id
 }
 
+/// The model that `id` is an effort variant of.
+pub(crate) fn effort_variant(id: &str) -> Option<&str> {
+    match id.rsplit_once('-') {
+        Some((base, "minimal" | "low" | "medium" | "high" | "xhigh" | "max")) => Some(base),
+        _ => None,
+    }
+}
+
 // Parse only provider-native ID shapes. A display name, owner alias or substring
 // containing a family name is never sufficient to admit a model.
-fn release<'a>(provider: &str, id: &'a str) -> Option<(&'a str, Vec<u32>, bool)> {
+pub(crate) fn release<'a>(provider: &str, id: &'a str) -> Option<(&'a str, Vec<u32>, bool)> {
     let id = without_date(id);
-    let (base, variant) = match id.rsplit_once('-') {
-        Some((base, "minimal" | "low" | "medium" | "high" | "xhigh" | "max")) => (base, true),
-        _ => (id, false),
+    let (base, variant) = match effort_variant(id) {
+        Some(base) => (base, true),
+        None => (id, false),
     };
     let base = without_date(base);
     let (key, version) = match provider {
