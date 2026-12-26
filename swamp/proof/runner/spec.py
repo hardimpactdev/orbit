@@ -1,6 +1,6 @@
 """Load, check and resolve a cases file and the batch list. No fleet is needed.
 
-Validates declarative Orbit Swamp proof specs for HTTP API and MCP operations on the Gateway -> NATS -> agent fleet.
+Validates declarative Orbit Swamp proof specs for HTTP API and MCP operations on the Hub -> NATS -> agent fleet.
 """
 import copy
 import re

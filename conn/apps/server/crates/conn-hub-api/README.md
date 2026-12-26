@@ -1,8 +1,8 @@
 # conn-hub-api
 
-Typed Orbit Gateway operations for Conn, generated from the Gateway's OpenAPI document, or read
+Typed Orbit Hub operations for Conn, generated from the Hub's OpenAPI document, or read
 with their Rust definitions in `contracts/hub-shared-operations` (`orbit-hub-shared-operations`). Plan:
-nckrtl/conn#227. The generator reads Orbit's `docs/openapi.json` in this monorepo. For a Gateway change, also [verify both products at the same revision](../../../../../monorepo/README.md#checks).
+nckrtl/conn#227. The generator reads Orbit's `docs/openapi.json` in this monorepo. For a Hub change, also [verify both products at the same revision](../../../../../monorepo/README.md#checks).
 
 | File | What it is |
 | --- | --- |
@@ -10,7 +10,7 @@ nckrtl/conn#227. The generator reads Orbit's `docs/openapi.json` in this monorep
 | `CONTRACT.md` | How the 46 operations of release 2214 map onto Orbit's document (12 generated, 4 Rust contract, 30 unsupported), and what Conn code really calls. |
 | `tests/release-2214.txt` | The 46 ids of release 2214 with the method and path each had then: a frozen regression fixture, never counted as coverage. `tests/pin.rs` checks that `operations.txt` decides each one, and `contracts/hub_inventory.py` joins it as history. |
 | `src/types.rs` | Generated serde types (typify) for every schema those operations use. |
-| `src/ops.rs` | Generated: one struct per operation, implementing `GatewayOperation`, and `UNSUPPORTED_OPERATION_IDS`. |
+| `src/ops.rs` | Generated: one struct per operation, implementing `HubOperation`, and `UNSUPPORTED_OPERATION_IDS`. |
 | `src/contract.rs` | Hand-written: the Rust-defined operations re-exported from `orbit-hub-shared-operations`, with their method, auth and filled-in path, for a client's own transport. `conn-orbit` sends `instance-wake` and `conn-me` with it. |
 | `src/held_session.rs` | Hand-written: the transport-free held-session read (`conn-environment-session`, then its `conn.session_hold` Operation through `operation-show`) that `conn-orbit` and `conn-server` drive. It uses the two operations' Rust definitions, not generated code. |
 | `tests/contract.rs` | The document against those Rust definitions: path, method, parameters, statuses, codes, bodies, examples, and the schemas' fields, required and nullable fields, types and enums. |
@@ -19,7 +19,7 @@ nckrtl/conn#227. The generator reads Orbit's `docs/openapi.json` in this monorep
 No HTTP client. A caller builds an operation value and sends it through its own transport:
 
 ```rust
-use conn_hub_api::{GatewayOperation, ops::OperationCancel};
+use conn_hub_api::{HubOperation, ops::OperationCancel};
 
 let op = OperationCancel { operation: "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81".to_owned() };
 let target = op.path_and_query(); // "/api/v1/operations/9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81/cancel"
@@ -40,14 +40,14 @@ cargo run --locked --manifest-path crates/conn-hub-api/Cargo.toml --features gen
 The generator reads `docs/openapi.json` from this monorepo (`../../../../../docs/openapi.json` from
 this crate) and never fetches. Nothing pins the whole document's sha256: `--check` fails only when
 the generated `src/` or `operations.txt` disagrees with it, so an edit to an operation Conn does
-not use changes nothing here. Orbit's Gateway
+not use changes nothing here. Orbit's Hub
 embeds the same file and serves it at `GET /api/v1/openapi.json` with `X-Orbit-OpenAPI-SHA256`.
 `contracts/check-hub-api.sh` at the monorepo root exports that served body from the
-candidate Gateway, checks it equals the file and its `X-Orbit-OpenAPI-SHA256` header, checks the
+candidate Hub, checks it equals the file and its `X-Orbit-OpenAPI-SHA256` header, checks the
 generation from it, and proves an unrelated edit passes while an incompatible schema edit fails.
 
-To take a Gateway change: review the `docs/openapi.json` diff, regenerate, and commit `src/`.
-`dev/regenerate-hub-api-pins.sh` does this and regenerates the TypeScript export too ([Gateway API pins](../../../../../AGENTS.md#gateway-api-pins)). `--check` fails until then when a generated operation changed. The generator
+To take a Hub change: review the `docs/openapi.json` diff, regenerate, and commit `src/`.
+`dev/regenerate-hub-api-pins.sh` does this and regenerates the TypeScript export too ([Hub API pins](../../../../../AGENTS.md#hub-api-pins)). `--check` fails until then when a generated operation changed. The generator
 also fails when a listed operation is gone from the document (mark it `unsupported` with its
 reason), when an `unsupported` one is served again (list it as generated), and when a `contract`
 one is not served at the method and path of its Rust definition.
@@ -57,7 +57,7 @@ one is not served at the method and path of its Rust definition.
 `contract conn-environment-session` and `contract operation-show` in `operations.txt` name the
 operations the held-session read uses; `contract instance-wake` and `contract conn-me` name the
 wake and node read `conn-orbit` sends. Their definitions in `contracts/hub-shared-operations` give
-the method, path, parameters, answers by status, error codes and wire types; the Gateway answers
+the method, path, parameters, answers by status, error codes and wire types; the Hub answers
 from the same values and the exporter writes them into `docs/openapi.json`. The generator writes
 nothing for them and lists them in `ops::CONTRACT_OPERATION_IDS`. `Operation`,
 `OperationEnvelope` and `ErrorResponse` are still generated for the other operations.
@@ -77,13 +77,13 @@ any JSON value, and Rust must read every JSON type there.
 
 The read decodes each answer with the definition. A documented status with a code the definition
 does not list ends the read by its status with the checked code, like a listed one, and is never
-retried: the Gateway's middleware answers `403 peer.identity_unknown` on every route. Only the
+retried: the Hub's middleware answers `403 peer.identity_unknown` on every route. Only the
 definition's `409 conn.session_pending` is read again.
 
 ## What the generator changes in its copy
 
 - `$ref`s point at `#/definitions/` for typify.
-- Value checks (`pattern`, lengths, bounds, `format`) and `x-*` keys are dropped. The Gateway
+- Value checks (`pattern`, lengths, bounds, `format`) and `x-*` keys are dropped. The Hub
   validates them; strings stay `String` and numbers `i64`.
 - An untyped `{"type": "object"}` becomes `serde_json::Value`, marked `TODO(6200)` in the docs
   of the type and the operation.
@@ -94,9 +94,9 @@ definition's `409 conn.session_pending` is read again.
 - Parameter, response and request body `$ref`s (`#/components/parameters/...`,
   `#/components/responses/...`) resolve to their components.
 - A parameter typed `["integer", "string"]` (a profile id or name) is text.
-- `ADDED_FIELDS` in the generator makes fields a newer Gateway added optional, with a default,
-  so answers from older live Gateways still decode. It is empty now. Drop an entry once every
-  Gateway serves the field.
+- `ADDED_FIELDS` in the generator makes fields a newer Hub added optional, with a default,
+  so answers from older live Hubs still decode. It is empty now. Drop an entry once every
+  Hub serves the field.
 
 ## The current document
 

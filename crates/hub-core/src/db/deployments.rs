@@ -18,7 +18,7 @@ pub mod kind {
     pub const ROLLBACK: &str = "rollback";
 }
 
-/// Who started the run: a caller of the API, or the Gateway's automatic deployment tick.
+/// Who started the run: a caller of the API, or the Hub's automatic deployment tick.
 pub mod origin {
     pub const MANUAL: &str = "manual";
     pub const AUTOMATIC: &str = "automatic";
@@ -314,10 +314,10 @@ pub async fn settled(kind: &str, operation: &str) -> Result<Option<DeploymentSet
     }
 }
 
-/// What a reader must replay after a restart to rebuild what each live release source serves now: of the Gateway, and of
-/// each live Instance. Per source, in `id` order: its latest verified deploy, every rollback after it (a Gateway release
+/// What a reader must replay after a restart to rebuild what each live release source serves now: of the Hub, and of
+/// each live Instance. Per source, in `id` order: its latest verified deploy, every rollback after it (a Hub release
 /// switched back counts), and the latest failed deploy after it; with no verified deploy yet, every rollback and the
-/// latest failed deploy. The Gateway's come first, then each Instance's: a Project follows Gateway releases or its
+/// latest failed deploy. The Hub's come first, then each Instance's: a Project follows Hub releases or its
 /// live Instance, never both, so only the order within a source matters, and `id` decides it, not the clock.
 pub async fn recent_settled() -> Result<Vec<DeploymentSettled>> {
     let mut out = Vec::new();
@@ -397,14 +397,14 @@ fn release_settled(r: &Row) -> Result<Option<DeploymentSettled>> {
     ) {
         ("deploy", "verified") => (DeploymentOutcome::Verified, sha, previous),
         ("deploy", "failed") => (DeploymentOutcome::Failed, sha, previous),
-        // The new release failed its check and the Gateway switched back to `previous`.
+        // The new release failed its check and the Hub switched back to `previous`.
         ("deploy", "switched_back") => (DeploymentOutcome::RolledBack, previous, sha),
         // A rollback to `sha` took `previous` out of service.
         ("rollback", "verified") => (DeploymentOutcome::RolledBack, sha, previous),
         _ => return Ok(None),
     };
     Ok(Some(DeploymentSettled {
-        source: DeploymentSource::GatewayRelease,
+        source: DeploymentSource::HubRelease,
         project_id: None,
         release_id: format!("hub_release:{id}"),
         outcome,
@@ -562,7 +562,7 @@ mod tests {
         assert_eq!(settled(INSTANCE_ROLLBACK, "unrolled").await.unwrap(), None);
         assert_eq!(settled("instance.create", "deployed").await.unwrap(), None);
 
-        // The replay at Gateway start: the latest verified run, then the failed run and the rollback after it.
+        // The replay at Hub start: the latest verified run, then the failed run and the rollback after it.
         let recent = recent_settled().await.unwrap();
         let ids: Vec<_> = recent.iter().map(|e| e.release_id.clone()).collect();
         assert_eq!(
@@ -603,7 +603,7 @@ mod tests {
     }
 
     #[laravel::test(app = crate::testing::testing)]
-    async fn a_gateway_release_settles_as_its_outcome() {
+    async fn a_hub_release_settles_as_its_outcome() {
         use crate::operations::kinds::HUB_RELEASE;
         let (sha, previous) = ("a".repeat(40), "b".repeat(40));
         crate::db::insert_node("n1", "h", &[], Utc::now())
@@ -644,7 +644,7 @@ mod tests {
                 )
             })
         };
-        let release = DeploymentSource::GatewayRelease;
+        let release = DeploymentSource::HubRelease;
         assert_eq!(
             events.iter().map(shape).collect::<Vec<_>>(),
             [
@@ -693,7 +693,7 @@ mod tests {
         );
     }
 
-    /// Records a settled Gateway release of `sha` over `previous`; answers its `release_id`.
+    /// Records a settled Hub release of `sha` over `previous`; answers its `release_id`.
     async fn release(trigger: &str, outcome: &str, sha: &str, previous: &str) -> String {
         let op = crate::operations::record("n1", crate::operations::kinds::HUB_RELEASE, json!({}))
             .await

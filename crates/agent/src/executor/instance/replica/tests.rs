@@ -807,7 +807,7 @@ fn snapshot_only_root_stages_the_inner_seed_eagerly() {
         fake.doc(&store.path(Part::Inner, &name, &p.snapshot))
             .is_some()
     );
-    // An older Gateway can still request refresh on the inner offer.
+    // An older Hub can still request refresh on the inner offer.
     let refresh = Some((InnerTransfer::ZfsRefresh, None));
     assert_eq!(
         store.prepare_inner(&p, &before, refresh).unwrap(),

@@ -580,7 +580,7 @@ pub async fn router_lan_change_of(node: &str) -> Result<Option<RouterLanChange>>
         .transpose()
 }
 
-/// Every unfinished Router LAN change, for recovery after a Gateway restart.
+/// Every unfinished Router LAN change, for recovery after a Hub restart.
 pub async fn router_lan_changes() -> Result<Vec<RouterLanChange>> {
     sql("SELECT cluster_id, node, obsolete FROM cluster_router_lan_changes ORDER BY cluster_id")?
         .select()

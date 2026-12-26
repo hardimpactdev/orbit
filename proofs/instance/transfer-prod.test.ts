@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { installedStation } from "../lib/apps";
+import { installedConnServer } from "../lib/apps";
 import { capacity } from "../lib/containers";
 import { record } from "../lib/evidence";
 import { create, dataMarker, name, project, publish, setup, transferDomain } from "./fixtures";
@@ -13,9 +13,9 @@ test(
       const { facts } = observations;
       const commits = w.commits!;
       const deploys: Deployed[] = [];
-      const installed = installedStation(w, "app-dev");
+      const installed = installedConnServer(w, "app-dev");
       facts.push({ node: "app-dev", installed });
-      expect(installed).toBe(w.station!.sha256);
+      expect(installed).toBe(w.connServer!.sha256);
       const slug = "proof-transfer";
       project(w, slug, facts);
       const development = await create(w, facts, "/instances", {

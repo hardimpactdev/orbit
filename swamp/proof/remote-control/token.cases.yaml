@@ -1,11 +1,11 @@
 # Swamp proof cases for `remote-control:token`.
 # POST /api/v1/instances/{instance}/remote-control/token issues a 60-second ed25519 connect token for a macOS VMPal
-# Instance to a caller with a grant to the Instance's node or Gateway authority. A read of records only: no Operation,
+# Instance to a caller with a grant to the Instance's node or Hub authority. A read of records only: no Operation,
 # node contact or record.
 #
 # The Linux fan-out fleet has no macOS VMPal node, so these cases prove admission and the typed refusals there. The
 # 200 answer with its `url`, `409 remote_control.unavailable` for a VM created before Remote Control had its own port,
-# and the offline verification are proved by the Gateway's HTTP tests (`cargo test -p orbit-hub remote_control`),
+# and the offline verification are proved by the Hub's HTTP tests (`cargo test -p orbit-hub remote_control`),
 # the Hub's (`cargo test -p orbit-hub-core remote_control`) and the verifier's (`cargo test -p orbit-proto
 # remote_control`); a fleet with a macOS node adds those cases.
 command: remote-control:token
@@ -22,8 +22,8 @@ cases:
     timeout: 1200
     covers: [refused, not-found, unsupported-platform, current-grant, no-operation]
     summary: >-
-      An unknown Instance answers 404 not_found for Gateway authority. A Linux Instance on app-dev answers
-      409 node.unsupported_platform, for Gateway authority and for app-prod once it holds a grant to app-dev; without
+      An unknown Instance answers 404 not_found for Hub authority. A Linux Instance on app-dev answers
+      409 node.unsupported_platform, for Hub authority and for app-prod once it holds a grant to app-dev; without
       that grant app-prod is refused 403 node_access.required. Nothing starts and no token is issued.
     setup:
       - project_fixture: {as: shop, type: laravel-app, root: public}

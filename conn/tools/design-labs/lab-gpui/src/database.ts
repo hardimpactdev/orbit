@@ -57,7 +57,7 @@ const TITLES = [
   "Fix the flaky sync tests",
   "Tasks board polish",
   "Plan image attachments in the composer",
-  "Gateway task insights runs out of memory",
+  "Hub task insights runs out of memory",
   "Move Orbit workers to target nodes",
   "Thread search across environments",
   "Offline drafts on iOS",

@@ -1,5 +1,5 @@
 use crate::{
-    api::tests::{GatewayRequests, call, state},
+    api::tests::{HubRequests, call, state},
     db::{self, databases as ddb},
 };
 use axum::http::{Method, StatusCode};

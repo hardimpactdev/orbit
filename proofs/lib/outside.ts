@@ -11,7 +11,7 @@ export const keys = { access_key_id: "proof-access", secret_access_key: "proof-s
 
 type Build = { name: string; from: string };
 
-// Start the services a Gateway uses outside its fleet, with one published build each.
+// Start the services a Hub uses outside its fleet, with one published build each.
 // Their certificate comes from a CA that only this world's guests trust.
 export async function outside(w: World, commits: string[], builds: Build[] = []) {
   script(

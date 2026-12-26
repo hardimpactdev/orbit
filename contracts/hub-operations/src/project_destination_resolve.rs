@@ -20,10 +20,10 @@ pub const ENVIRONMENT_ID: &str = "environment_id";
 /// The query parameter that carries the absolute path in that environment.
 pub const PATH: &str = "path";
 
-/// The longest `environment_id` the Gateway reads.
+/// The longest `environment_id` the Hub reads.
 pub const MAX_ENVIRONMENT_ID: usize = 255;
 
-/// The longest `path` the Gateway reads.
+/// The longest `path` the Hub reads.
 pub const MAX_PATH: usize = 4096;
 
 /// The operation.
@@ -33,7 +33,7 @@ pub const OPERATION: Operation = Operation {
     method: Method::Get,
     path: "/api/v1/project-destinations/resolve",
     summary: "Resolve an environment path to its Project",
-    description: "Returns the Project and Instance that own a path in an Orbit Instance's Conn environment, when the caller may read that Instance now (grants to its node and to its worker node when it has one, or Gateway authority). The Gateway reads the one Instance whose Conn environment has exactly this `environment_id`, checks access before it looks at `path`, and requires the Instance to be `active`. Repeated `/` collapse and a trailing `/` drops; `.`, `..` and symbolic links are never resolved. The path matches when it is `/srv/workspace` or lies under `/srv/workspace/`. A Conn environment on a linked Node or host checkout never matches. A sleeping Instance answers and stays asleep. No Project or record is created, and there is no node contact, Operation or cache. No match, an unsafe path, an unknown environment and no access all answer the same `404`. Activity never keeps `environment_id` or `path`.",
+    description: "Returns the Project and Instance that own a path in an Orbit Instance's Conn environment, when the caller may read that Instance now (grants to its node and to its worker node when it has one, or Hub authority). The Hub reads the one Instance whose Conn environment has exactly this `environment_id`, checks access before it looks at `path`, and requires the Instance to be `active`. Repeated `/` collapse and a trailing `/` drops; `.`, `..` and symbolic links are never resolved. The path matches when it is `/srv/workspace` or lies under `/srv/workspace/`. A Conn environment on a linked Node or host checkout never matches. A sleeping Instance answers and stays asleep. No Project or record is created, and there is no node contact, Operation or cache. No match, an unsafe path, an unknown environment and no access all answer the same `404`. Activity never keeps `environment_id` or `path`.",
     tags: &["Projects"],
     auth: Auth {
         access: Access::AnyNodeGrant,

@@ -106,7 +106,7 @@ mod tests {
     }
 
     #[test]
-    fn services_route_host_station_unchanged() {
+    fn services_route_host_conn_server_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = settings("orbit");
         s.state = dir.path().to_str().unwrap().into();
@@ -133,63 +133,63 @@ mod tests {
     }
 
     #[test]
-    fn conn_server_station_is_gated_to_app_dev_and_plan_digest_ignores_ephemeral_url() {
+    fn conn_server_conn_server_is_gated_to_app_dev_and_plan_digest_ignores_ephemeral_url() {
         let base = settings("orbit");
         let dev_steps = install(&base);
         let prod_steps = super::super::app_prod::install(&base);
 
-        // Without a StationPin there is no embedded fallback: neither role plans any Station.
+        // Without a ConnServerPin there is no embedded fallback: neither role plans any Conn Server.
         for steps in [&dev_steps, &prod_steps] {
-            assert!(
-                !steps.iter().any(|st| matches!(
-                    st,
-                    Step::RuntimeStation { .. } | Step::FetchStation { .. }
-                ))
-            );
+            assert!(!steps.iter().any(|st| matches!(
+                st,
+                Step::RuntimeConnServer { .. } | Step::FetchConnServer { .. }
+            )));
             assert!(!steps.iter().any(|st| matches!(
                 st,
                 Step::Link { path, .. } if path.contains("conn-server")
             )));
         }
-        assert!(
-            !prod_steps
-                .iter()
-                .any(|st| matches!(st, Step::RuntimeStation { .. } | Step::FetchStation { .. }))
-        );
+        assert!(!prod_steps.iter().any(|st| matches!(
+            st,
+            Step::RuntimeConnServer { .. } | Step::FetchConnServer { .. }
+        )));
         assert!(!prod_steps.iter().any(|st| matches!(
             st,
             Step::Link { path, .. } if path.contains("conn-server")
         )));
 
-        // Dynamic StationPin: rotating presigned URL (or offline None URL) produces identical plan_digest,
+        // Dynamic ConnServerPin: rotating presigned URL (or offline None URL) produces identical plan_digest,
         // and the URL never leaks into Debug output.
-        let identity = orbit_proto::station::StationIdentity {
+        let identity = orbit_proto::conn_server::ConnServerIdentity {
             commit: "a".repeat(40),
             sha256: "b".repeat(64),
             bytes: 42_000_000,
         };
-        let pin1 = orbit_proto::station::StationPin {
+        let pin1 = orbit_proto::conn_server::ConnServerPin {
             identity: identity.clone(),
             url: "https://s3.example.test/station.tar.gz?X-Amz-Signature=first-secret".into(),
         };
-        let pin2 = orbit_proto::station::StationPin {
+        let pin2 = orbit_proto::conn_server::ConnServerPin {
             identity: identity.clone(),
             url: "https://s3.example.test/station.tar.gz?X-Amz-Signature=second-secret".into(),
         };
-        let s1 = base.with_station_pin(&pin1);
-        // A pinned Station installs on app-dev only.
+        let s1 = base.with_conn_server_pin(&pin1);
+        // A pinned Conn Server installs on app-dev only.
         assert!(install(&s1).iter().any(|st| matches!(
             st,
-            Step::RuntimeStation { id, .. } if id == &identity.sha256
+            Step::RuntimeConnServer { id, .. } if id == &identity.sha256
         )));
         assert!(
             !super::super::app_prod::install(&s1)
                 .iter()
-                .any(|st| matches!(st, Step::RuntimeStation { .. } | Step::FetchStation { .. }))
+                .any(|st| matches!(
+                    st,
+                    Step::RuntimeConnServer { .. } | Step::FetchConnServer { .. }
+                ))
         );
-        let s2 = base.with_station_pin(&pin2);
+        let s2 = base.with_conn_server_pin(&pin2);
         let mut offline = base.clone();
-        offline.station = Some(identity);
+        offline.conn_server = Some(identity);
 
         let steps1 = install(&s1);
         let steps2 = install(&s2);

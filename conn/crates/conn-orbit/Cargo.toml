@@ -1,6 +1,6 @@
 [package]
 name = "conn-orbit"
-description = "GPUI-free Orbit Gateway client, models, realtime follower, and Tasks/Profile/Fleet logic shared across conn-gpui and iOS (UniFFI)."
+description = "GPUI-free Orbit Hub client, models, realtime follower, and Tasks/Profile/Fleet logic shared across conn-gpui and iOS (UniFFI)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,7 +12,7 @@ rust-version.workspace = true
 testkit = []
 
 [dependencies]
-# The Gateway's typed operations and models (`gen` stays off: no generator crates).
+# The Hub's typed operations and models (`gen` stays off: no generator crates).
 conn-hub-api.workspace = true
 conn-contract.workspace = true
 orbit-github-pr.workspace = true
@@ -42,7 +42,7 @@ async-nats.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # `tests/restored_remote/reauthorization.rs`: a real client connection against the fake
-# Station that `conn-client`'s tests share.
+# Conn Server that `conn-client`'s tests share.
 conn-client.workspace = true
 conn-ws.workspace = true
 tokio-tungstenite.workspace = true

@@ -1,4 +1,4 @@
-//! Materializes the Gateway's live websocket registry for the Reverb container.
+//! Materializes the Hub's live websocket registry for the Reverb container.
 
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
@@ -534,12 +534,12 @@ mod tests {
         })
         .await
         .unwrap();
-        let gateway = async_nats::connect(&url).await.unwrap();
-        let mut requests = gateway
+        let hub = async_nats::connect(&url).await.unwrap();
+        let mut requests = hub
             .subscribe(wire::snapshot_subject("orbit", "ws"))
             .await
             .unwrap();
-        gateway.flush().await.unwrap();
+        hub.flush().await.unwrap();
         let seal = SealKey::generate();
         let public = seal.public();
         let dir = path.path().join("registry");
@@ -552,11 +552,10 @@ mod tests {
             // The first request receives an unreadable reply. The observer must stay alive
             // and take another snapshot even when no KV update or reconnect follows.
             let failed = requests.next().await.unwrap();
-            gateway
-                .publish(failed.reply.unwrap(), Default::default())
+            hub.publish(failed.reply.unwrap(), Default::default())
                 .await
                 .unwrap();
-            gateway.flush().await.unwrap();
+            hub.flush().await.unwrap();
             let mut first_valid_reply = true;
             while let Some(request) = requests.next().await {
                 // Leave the directory absent for the first valid reply to exercise the I/O retry.
@@ -581,11 +580,10 @@ mod tests {
                 };
                 let sealed =
                     orbit_proto::seal::seal(&public, &serde_json::to_vec(&page).unwrap()).unwrap();
-                gateway
-                    .publish(request.reply.unwrap(), sealed.into())
+                hub.publish(request.reply.unwrap(), sealed.into())
                     .await
                     .unwrap();
-                gateway.flush().await.unwrap();
+                hub.flush().await.unwrap();
             }
         });
         let (connection, reconnect) = watch::channel((0_u64, false));

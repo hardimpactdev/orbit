@@ -1,13 +1,13 @@
 //! The persistent web-panel service (`conn-panel-service`).
 //!
-//! Commander's web panels reach the desktop through a loopback HTTP bridge per panel: a
+//! Conn's web panels reach the desktop through a loopback HTTP bridge per panel: a
 //! `127.0.0.1` port, a 256-bit bearer token, the panel's static files and its API relays. This
-//! service owns those bridges, so they outlive a Commander restart: a page pinned to its bridge's
-//! origin by its Content-Security-Policy keeps working, and the next Commander attaches to the
+//! service owns those bridges, so they outlive a Conn restart: a page pinned to its bridge's
+//! origin by its Content-Security-Policy keeps working, and the next Conn attaches to the
 //! same port and token.
 //!
 //! - [`daemon`]: the service process. It holds its socket directory's `host.lock`, accepts
-//!   Commander on an authenticated Unix socket, fences every shell by [`state::ShellGeneration`],
+//!   Conn on an authenticated Unix socket, fences every shell by [`state::ShellGeneration`],
 //!   expires sessions no shell attached within the disconnect grace, and exits when it has had no
 //!   session for the idle timeout.
 //! - [`http`]: one session's hand-rolled HTTP/1.1 bridge: `OPTIONS` preflights, static files
@@ -15,9 +15,9 @@
 //!   `/api/requests` ([`requests`]), the `/conn/events` stream, and `/conn/rpc`,
 //!   `/conn/pull-requests/diff` and `/conn/host-action`, which the shell performs
 //!   ([`relay`]), `POST /mcp` (each session's MCP host) and the desktop Nodes relay
-//!   ([`nodes`]), whose stdio servers and broker connections outlive Commander too.
+//!   ([`nodes`]), whose stdio servers and broker connections outlive Conn too.
 //! - [`overrides`]: the test overrides a development build takes and a release build refuses.
-//! - [`client`]: Commander's side: [`client::PanelServiceClient::connect_or_start`] attaches to
+//! - [`client`]: Conn's side: [`client::PanelServiceClient::connect_or_start`] attaches to
 //!   the running service, or starts one, replacing a service of another protocol or build.
 //! - [`channel`]: the build channel and the socket directory it implies.
 //! - [`lifelog`]: the service's own lifecycle log (`--log-file`), with no URL, token or error

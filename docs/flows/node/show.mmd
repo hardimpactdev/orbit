@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   C->>GW: node:show<br/>GET /api/v1/nodes/{node}
   %%> Request:
   %%> - `GET /api/v1/nodes/{node}`
@@ -58,7 +58,7 @@ sequenceDiagram
         %% path: agent-offline
         GW-->>C: 200 Recorded node<br/>online: false · possibly_outdated: true · agent.state: offline · health: offline
         %%> Result:
-        %%> - disconnected past the 10 s NATS grace window; `agent` is `offline` with `since` set to when the node went offline (persisted across Gateway restarts, or `null`), `possibly_outdated` is `true`, and the last reported `drift`, `kernel`, `time`, `dns`, and `reboot_required` stay visible
+        %%> - disconnected past the 10 s NATS grace window; `agent` is `offline` with `since` set to when the node went offline (persisted across Hub restarts, or `null`), `possibly_outdated` is `true`, and the last reported `drift`, `kernel`, `time`, `dns`, and `reboot_required` stay visible
       else agent online
         %% path: agent-online
         GW-->>C: 200 Recorded node<br/>online: true · possibly_outdated: false · agent.state: online · health · drift

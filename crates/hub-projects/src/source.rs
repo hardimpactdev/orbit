@@ -1,4 +1,4 @@
-//! Deployment source evidence, read by the Gateway from GitHub's REST API (`ORBIT_GITHUB_API_URL`), so the Gateway needs
+//! Deployment source evidence, read by the Hub from GitHub's REST API (`ORBIT_GITHUB_API_URL`), so the Hub needs
 //! no `git` binary:
 //!
 //! - [`head`]: a branch's head (`GET /repos/{owner}/{name}/git/ref/heads/{branch}`), Orbit's `RemoteBranchHeads`.
@@ -12,7 +12,7 @@
 //! stored GitHub App when the App is installed on the repository, holding only the read permission the call needs;
 //! without an App or its installation the read goes without a credential, so a public repository stays readable and
 //! a private one fails with the read's own code. A repository that is not on github.com, or a `gh_cli` Project (the
-//! Gateway has no GitHub CLI login), cannot be read. No token reaches a log or an error.
+//! Hub has no GitHub CLI login), cannot be read. No token reaches a log or an error.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -104,28 +104,28 @@ fn repository(p: &Project) -> Result<Repository, SourceError> {
 
 /// An installation token of the stored App with `contents: read` on the repository; none when no App is stored or
 /// it is not installed there, or GitHub refuses (Orbit's `RepositoryReadAccess`).
-async fn contents_token(gateway: &AppState, repository: &Repository) -> Option<String> {
+async fn contents_token(app_state: &AppState, repository: &Repository) -> Option<String> {
     crate::github::read_cache::resolve()
         .await
         .ok()?
-        .token(&gateway.github_api, repository, Permission::Contents)
+        .token(&app_state.github_api, repository, Permission::Contents)
         .await
         .ok()
 }
 
 /// A GET of GitHub's API with the walk's read token when the App gives one. Answers the status and the body.
 async fn get(
-    gateway: &AppState,
+    app_state: &AppState,
     repository: &Repository,
     token: Option<&str>,
     path: &str,
 ) -> Result<(u16, Value), String> {
-    get_query(gateway, repository, token, path, &[]).await
+    get_query(app_state, repository, token, path, &[]).await
 }
 
 /// [`get`] with `query` pairs, which the client encodes: a value never ends the query or adds a parameter.
 async fn get_query(
-    gateway: &AppState,
+    app_state: &AppState,
     repository: &Repository,
     token: Option<&str>,
     path: &str,
@@ -139,7 +139,7 @@ async fn get_query(
             "source.read"
         },
         reqwest::Method::GET,
-        &gateway.github_api,
+        &app_state.github_api,
         path,
     )
     .priority(if is_compare {
@@ -174,22 +174,22 @@ async fn get_query(
 }
 
 async fn get_ok(
-    gateway: &AppState,
+    app_state: &AppState,
     repository: &Repository,
     token: Option<&str>,
     path: &str,
 ) -> Result<Value, SourceError> {
-    get_ok_query(gateway, repository, token, path, &[]).await
+    get_ok_query(app_state, repository, token, path, &[]).await
 }
 
 async fn get_ok_query(
-    gateway: &AppState,
+    app_state: &AppState,
     repository: &Repository,
     token: Option<&str>,
     path: &str,
     query: &[(&str, &str)],
 ) -> Result<Value, SourceError> {
-    match get_query(gateway, repository, token, path, query).await {
+    match get_query(app_state, repository, token, path, query).await {
         Ok((200, body)) => Ok(body),
         Ok((status, _)) => Err(SourceError::GateUnavailable(format!(
             "GitHub answered {status}"
@@ -199,11 +199,11 @@ async fn get_ok_query(
 }
 
 /// The head of `branch` of the Project's repository, a full commit id.
-pub async fn head(gateway: &AppState, p: &Project, branch: &str) -> Result<String, SourceError> {
+pub async fn head(app_state: &AppState, p: &Project, branch: &str) -> Result<String, SourceError> {
     let unavailable = SourceError::HeadUnavailable;
     let repository = repository(p).map_err(|_| {
         unavailable(
-            "the Gateway reads heads of github.com repositories read through the GitHub App".into(),
+            "the Hub reads heads of github.com repositories read through the GitHub App".into(),
         )
     })?;
     let path = format!(
@@ -212,8 +212,8 @@ pub async fn head(gateway: &AppState, p: &Project, branch: &str) -> Result<Strin
         repository.name,
         branch_path(branch)
     );
-    let token = contents_token(gateway, &repository).await;
-    match get(gateway, &repository, token.as_deref(), &path).await {
+    let token = contents_token(app_state, &repository).await;
+    match get(app_state, &repository, token.as_deref(), &path).await {
         Ok((200, body)) => body["object"]["sha"]
             .as_str()
             .filter(|sha| is_commit(sha) && body["object"]["type"] == "commit")
@@ -259,17 +259,17 @@ pub struct Commits {
 /// The branch's first-parent commits from its head back to `base` (exclusive), at most
 /// [`crate::github::repository::CANDIDATES`], each checked to descend from `base`.
 pub async fn commits(
-    gateway: &AppState,
+    app_state: &AppState,
     p: &Project,
     branch: &str,
     base: &str,
 ) -> Result<Commits, SourceError> {
     let repository = repository(p)?;
-    let token = contents_token(gateway, &repository).await;
+    let token = contents_token(app_state, &repository).await;
     let repo = format!("{}/{}", repository.owner, repository.name);
     let rows: Vec<GitHubCommit> = serde_json::from_value(
         get_ok_query(
-            gateway,
+            app_state,
             &repository,
             token.as_deref(),
             &format!("/repos/{repo}/commits"),
@@ -289,7 +289,7 @@ pub async fn commits(
     };
     for row in walk.candidates {
         let compare = get_ok(
-            gateway,
+            app_state,
             &repository,
             token.as_deref(),
             &format!("/repos/{repo}/compare/{base}...{}", row.sha),
@@ -310,7 +310,7 @@ pub async fn commits(
 /// cannot tell: the Project is not read through the GitHub App, no token, GitHub did not answer, or it answered `404`,
 /// which also means a commit it has not indexed yet or a repository the token no longer reaches.
 pub async fn is_ancestor(
-    gateway: &AppState,
+    app_state: &AppState,
     p: &Project,
     ancestor: &str,
     descendant: &str,
@@ -322,13 +322,13 @@ pub async fn is_ancestor(
         return Some(true);
     }
     let repository = repository(p).ok()?;
-    let token = contents_token(gateway, &repository).await?;
+    let token = contents_token(app_state, &repository).await?;
     let path = format!(
         "/repos/{}/{}/compare/{ancestor}...{descendant}",
         repository.owner, repository.name
     );
     match get_query(
-        gateway,
+        app_state,
         &repository,
         Some(&token),
         &path,
@@ -375,13 +375,13 @@ impl From<RequiredCheckState> for Gate {
 /// of that name must come from GitHub Actions and pass on that commit. Without the App, or with the App not installed
 /// on the repository, the gate cannot be read.
 pub async fn checks(
-    gateway: &AppState,
+    app_state: &AppState,
     p: &Project,
     commit: &str,
     gate: &str,
 ) -> Result<RequiredCheck, SourceError> {
     let repository = repository(p)?;
-    github::checks::required_check(gateway, &repository, commit, gate)
+    github::checks::required_check(app_state, &repository, commit, gate)
         .await
         .map_err(|e| match e {
             GitHubError::Missing | GitHubError::NotInstalled | GitHubError::Key => {
@@ -397,10 +397,10 @@ mod tests {
     use laravel::http::client;
     use serde_json::json;
 
-    async fn gateway() -> AppState {
-        let mut gateway = AppState::offline().await;
-        gateway.github_api = "https://api.github.test".into();
-        gateway
+    async fn app_state() -> AppState {
+        let mut app_state = AppState::offline().await;
+        app_state.github_api = "https://api.github.test".into();
+        app_state
     }
 
     fn project(access: &str, identity: &str) -> Project {
@@ -434,7 +434,7 @@ mod tests {
         format!("{n:0>40}")
     }
 
-    /// The head comes from GitHub's refs API, so the Gateway needs no `git`; without a stored App it reads the public
+    /// The head comes from GitHub's refs API, so the Hub needs no `git`; without a stored App it reads the public
     /// repository without a credential.
     #[laravel::test(app = crate::app::testing)]
     async fn a_branch_head_comes_from_the_refs_api() {
@@ -448,16 +448,16 @@ mod tests {
                 "api.github.test/repos/a/shop/git/ref/heads/gone",
                 client::response().status(404),
             );
-        let gateway = gateway().await;
-        assert_eq!(head(&gateway, &p, "main").await.unwrap(), sha(7));
+        let app_state = app_state().await;
+        assert_eq!(head(&app_state, &p, "main").await.unwrap(), sha(7));
         http.assert_sent(|r| r.header("authorization").is_none());
-        let err = head(&gateway, &p, "gone").await.unwrap_err();
+        let err = head(&app_state, &p, "gone").await.unwrap_err();
         assert_eq!(err.code(), "source.head_unavailable");
         for (access, identity) in [
             ("gh_cli", "github.com/a/shop"),
             ("github_app", "gitlab.com/a/shop"),
         ] {
-            let err = head(&gateway, &project(access, identity), "main")
+            let err = head(&app_state, &project(access, identity), "main")
                 .await
                 .unwrap_err();
             assert_eq!(err.code(), "source.head_unavailable");
@@ -482,14 +482,14 @@ mod tests {
                 "api.github.test/repos/a/shop/compare/*",
                 json!({"status": "ahead"}),
             );
-        let gateway = gateway().await;
+        let app_state = app_state().await;
         let branch = "feat/a+b&per_page=1#x?y%2F";
-        assert_eq!(head(&gateway, &p, branch).await.unwrap(), sha(7));
+        assert_eq!(head(&app_state, &p, branch).await.unwrap(), sha(7));
         http.assert_sent(|r| {
             r.url()
                 .ends_with("/repos/a/shop/git/ref/heads/feat/a%2Bb%26per_page%3D1%23x%3Fy%252F")
         });
-        commits(&gateway, &p, branch, &sha(1)).await.unwrap();
+        commits(&app_state, &p, branch, &sha(1)).await.unwrap();
         let sent: Vec<String> = http.sent().iter().map(|r| r.url().to_owned()).collect();
         let listed = sent
             .iter()
@@ -568,7 +568,7 @@ mod tests {
                 "api.github.test/repos/a/shop/compare/*",
                 json!({"status": "ahead"}),
             );
-        let c = commits(&gateway().await, &p, "main", &sha(1))
+        let c = commits(&app_state().await, &p, "main", &sha(1))
             .await
             .unwrap();
         assert_eq!(c.head, sha(3));
@@ -581,11 +581,11 @@ mod tests {
     async fn a_github_error_is_unavailable_and_a_gate_needs_the_app() {
         let p = project("github_app", "github.com/a/shop");
         let _http = client::fake().with("api.github.test/*", client::response().status(502));
-        let gateway = gateway().await;
-        let err = commits(&gateway, &p, "main", &sha(1)).await.unwrap_err();
+        let app_state = app_state().await;
+        let err = commits(&app_state, &p, "main", &sha(1)).await.unwrap_err();
         assert_eq!(err.code(), "instance.auto_deploy_gate_unavailable");
         // No App is stored: the Required check cannot be read.
-        let err = checks(&gateway, &p, &sha(3), "ci").await.unwrap_err();
+        let err = checks(&app_state, &p, &sha(3), "ci").await.unwrap_err();
         assert_eq!(err, SourceError::GateUnreadable);
     }
 
@@ -595,10 +595,10 @@ mod tests {
     async fn a_compare_answered_404_cannot_tell() {
         let github = crate::github::token::cache_tests::FakeGitHub::start();
         crate::github::token::cache_tests::store_app(crate::github::tests::TEST_KEY).await;
-        let mut gateway = AppState::offline().await;
-        gateway.github_api = github.api.as_str().into();
+        let mut app_state = AppState::offline().await;
+        app_state.github_api = github.api.as_str().into();
         let p = project("github_app", "github.com/a/shop");
-        assert_eq!(is_ancestor(&gateway, &p, &sha(1), &sha(2)).await, None);
+        assert_eq!(is_ancestor(&app_state, &p, &sha(1), &sha(2)).await, None);
         // The compare was read with a token, so the `404` is GitHub's answer to it.
         assert_eq!(github.mints().len(), 1);
     }

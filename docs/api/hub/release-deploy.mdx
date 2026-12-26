@@ -8,7 +8,7 @@ description: "Deploy a Hub build by its full commit SHA and keep the previous ve
 Pass the full 40-character lowercase commit SHA of a Hub build. The Hub uses a locally staged binary and checksum, a retained version, or the matching uploads on `builds-main`.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/hub/releases" \
+curl -s -X POST "$HUB/api/v1/hub/releases" \
   -H "Content-Type: application/json" \
   -d '{ "commit": "0123456789abcdef0123456789abcdef01234567" }'
 ```

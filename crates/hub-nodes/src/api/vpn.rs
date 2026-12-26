@@ -64,7 +64,7 @@ fn settings(state: &AppState, address: String) -> store::Settings {
             .firewall_ports
             .transport()
             .wireguard
-            .expect("Gateway transport always has a WireGuard port")
+            .expect("Hub transport always has a WireGuard port")
             .get(),
         endpoint: None,
         domain: state.domain_suffix.to_string(),

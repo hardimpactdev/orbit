@@ -34,7 +34,7 @@ use conn_ui::controls::{pill_switch, settings_row, settings_section};
 use conn_ui::icons;
 use conn_ui::theme::hsla;
 
-/// Lightweight project entry passed from `ConnApp` into Settings › Scheduled tasks.
+/// Lightweight project entry passed from `ConnMacApp` into Settings › Scheduled tasks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduledTaskProjectOption {
     pub id: String,

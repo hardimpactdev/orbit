@@ -8,7 +8,7 @@
 //!
 //! Every start path asks [`gate`] before admission, under the task lock, and [`crate::lifecycle`] asks again in the
 //! transaction that binds the copy. The end of a blocker ([`crate::lifecycle::close`]) re-evaluates its dependants once
-//! its final status committed ([`released`]), and the Gateway's start re-evaluates every dependant ([`recover`]), so a
+//! its final status committed ([`released`]), and the Hub's start re-evaluates every dependant ([`recover`]), so a
 //! release a restart cut off still happens. Nothing polls.
 //!
 //! For a blocker in the task's own Project, the task's starting commit must contain the blocker's merge commit
@@ -412,11 +412,11 @@ pub(crate) async fn held(host: &Arc<dyn Host>, id: i64) -> HostResult<bool> {
 pub(crate) enum Then {
     /// Starts the released start through the normal start path.
     Resume,
-    /// Leaves the released start to the caller's resume (the Gateway's start resumes every requested start).
+    /// Leaves the released start to the caller's resume (the Hub's start resumes every requested start).
     Leave,
 }
 
-/// Looks at `todo` task `id`'s blockers again after one of them ended, its `blocked_by` changed or the Gateway started.
+/// Looks at `todo` task `id`'s blockers again after one of them ended, its `blocked_by` changed or the Hub started.
 /// A task still blocked waits (and is flagged when a blocker ended); a released one loses a resolved `blocker_ended` flag
 /// and starts through the normal start path. A task flagged for another reason with no requested start waits for its
 /// operator.
@@ -545,7 +545,7 @@ pub(crate) async fn changed_after_commit(id: i64) -> HostResult<()> {
     .map_err(crate::database_error)
 }
 
-/// The Gateway's start: re-evaluates every `todo` task with blockers and no Instance, oldest ready first, so a release
+/// The Hub's start: re-evaluates every `todo` task with blockers and no Instance, oldest ready first, so a release
 /// or a flag a restart cut off still happens. Released starts are left to the requested-start resume that follows.
 pub(crate) async fn recover(host: &Arc<dyn Host>) -> HostResult<()> {
     let ids = sql(

@@ -2,7 +2,7 @@ sequenceDiagram
   %% command: task:wake
   %% kind: tasks.wake
   %% scope: an explicit request from a person or an orchestrator to wake one task's sleeping task instance. The automatic wake before a step that needs the task instance stays in `task/park-and-wake`; both share the one `tasks.wake` Operation and the task's wake key, so there is never a second wake flow. Opening, listing or watching a task never wakes it
-  %% internal: `hub.instance_state` is read from the Gateway's records only: the task's Instance binding, core's Instance record and the task's recorded wake request. A read takes no lock, starts no Operation and acquires no Conn session
+  %% internal: `hub.instance_state` is read from the Hub's records only: the task's Instance binding, core's Instance record and the task's recorded wake request. A read takes no lock, starts no Operation and acquires no Conn session
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -10,7 +10,7 @@ sequenceDiagram
   %% lane I icon=workflow pill=core tone=green
   %% lane T icon=server pill=instance tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools · Hub
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>task records · Instance records
   participant I as Instance family<br/>instance.wake
   participant T as Task instance<br/>Conn Server · agents · checkout
@@ -19,23 +19,23 @@ sequenceDiagram
     G->>D: Read binding, Instance record and wake request<br/>no lock · no Operation · no Conn session
     %%> What it does:
     %%> - a read never wakes the task instance, never acquires a Conn session, and never starts, resumes or advances the task; repeated reads make no wake and no session call
-    Note over G: Derive instance_state<br/>separate from lifecycle, power, setup and Station
+    Note over G: Derive instance_state<br/>separate from lifecycle, power, setup and Conn Server
     %%> What it does:
     %%> - `unassigned`: the task never reserved a task instance (`backlog`, or `todo` before a start or while `start_waiting`)
     %%> - `creating`: the task reserved its task instance and creation has not finished. This includes the time after the restricted copy exists in the Project under the reserved name and before the start records it on the task: the read finds it by Project and name (same Project, restricted, not production, same node when the binding names one). A copy that failed reads `failed`, a copy being destroyed reads `removing`
     %%> - an unbound copy grants nothing: `hub.instance_id` is null, `power`, `setup` and `station` stay `unknown`, no `wake` is offered, and `task:wake` refuses it. Reads still send nothing to the node and open no session
-    %%> - `hub.instance_id` names the verified task instance that `instance_state` describes (the Instance bound to the task whose Project, name, node, restricted and non-production facts match). It is null for `unassigned`, `missing`, `unknown`, an unbound copy, and a caller without Gateway access. The field is additive
+    %%> - `hub.instance_id` names the verified task instance that `instance_state` describes (the Instance bound to the task whose Project, name, node, restricted and non-production facts match). It is null for `unassigned`, `missing`, `unknown`, an unbound copy, and a caller without Hub access. The field is additive
     %%> - `asleep`: the task instance is active and recorded asleep, and no task wake is requested or running
     %%> - `waking`: a task wake is requested or its `tasks.wake` Operation runs, whether a step or `task:wake` asked for it. An Operation that holds the task instance for anything else (a sleep, a deploy, a clone) is never `waking`
     %%> - `awake`: the task instance is active, recorded awake, and no task wake is pending
     %%> - `failed`: creation failed. `removing`: the task instance is being destroyed. `missing`: the binding names an Instance that no longer exists
-    %%> - `unknown`: the record cannot be read, its identity no longer matches the task's binding (another Project, node or name, not a restricted copy, or a production Instance), its power or status is unrecognized, the task has ended, or the caller lacks Gateway access
+    %%> - `unknown`: the record cannot be read, its identity no longer matches the task's binding (another Project, node or name, not a restricted copy, or a production Instance), its power or status is unrecognized, the task has ended, or the caller lacks Hub access
     alt caller may wake an asleep Linux container or macOS VM and no Operation holds it
       G-->>C: wake in hub.available_actions<br/>instance_state asleep · hub.instance_id
     else anything else
       G-->>C: No wake action<br/>instance_state as derived
       %%> What it does:
-      %%> - a caller with Gateway access but no node access to the task instance's node reads every state but is never offered `wake`
+      %%> - a caller with Hub access but no node access to the task instance's node reads every state but is never offered `wake`
     end
   end
   C->>G: task:wake<br/>POST /api/v1/tasks/{task}/wake
@@ -44,10 +44,10 @@ sequenceDiagram
   %%> - MCP: `tools/call` `task-wake` with `{ "task": <id>, "request_id": "<uuid>", "instance_id": <integer> }`
   Note over G: Authenticate, replay or recheck under the task lock<br/>access · request_id · instance_id · identity · state
   %%> Checks:
-  %%> - WireGuard peer identity and Gateway access, as for the other task commands, and the node access that `instance:wake` needs on the task instance's node (`403`); read access alone never authorizes a wake. The `tasks` switch (`409 extension.disabled`)
+  %%> - WireGuard peer identity and Hub access, as for the other task commands, and the node access that `instance:wake` needs on the task instance's node (`403`); read access alone never authorizes a wake. The `tasks` switch (`409 extension.disabled`)
   %%> - a valid task ID, a non-nil UUID `request_id`, and an integer `instance_id` of 1 or more; both fields are required and no other field is taken (`422 validation_failed`: a missing or null `instance_id` is "required", a non-integer or one below 1 is invalid, any other field is not a `task:wake` field)
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`)
-  %%> - a `request_id` already recorded (compared without regard to letter case) for another task or another `instance_id` (`409 tasks.idempotency_conflict`); with the same task and the same `instance_id` it replays the Operation it recorded, whatever happened since, even after a Gateway restart or when that Operation failed
+  %%> - a `request_id` already recorded (compared without regard to letter case) for another task or another `instance_id` (`409 tasks.idempotency_conflict`); with the same task and the same `instance_id` it replays the Operation it recorded, whatever happened since, even after a Hub restart or when that Operation failed
   %%> - no other start, cancel, complete, finish, publication, merge step or correction request holds the task lock, and no other delivery of the same `request_id` is in progress (`409 extension.busy`)
   %%> - under the task lock, read again: the task has not ended, it holds a current task instance whose identity matches its binding, that task instance's ID is the request's `instance_id`, and it is `active` with a known power (`409 tasks.instance_unavailable` for `unassigned`, `creating` (also an unbound copy), `failed`, `removing`, `missing`, `unknown`, a stale identity, an ended task, or a replaced task instance, even one with the same name, node and Project). Instance IDs are never reused
   alt refused
@@ -80,7 +80,7 @@ sequenceDiagram
         %%> What it does:
         %%> - a database failure at this point fails the Operation with that error, maps nothing and starts no job, so no `instance.wake` order exists
         %%> - a retry with the same `request_id` starts a fresh Operation exactly once
-        %%> - after a Gateway restart, a mapped Operation that was cut off is failed: the same `request_id` replays it as failed with no second node wake, and a new `request_id` on a still eligible task instance starts a new wake
+        %%> - after a Hub restart, a mapped Operation that was cut off is failed: the same `request_id` replays it as failed with no second node wake, and a new `request_id` on a still eligible task instance starts a new wake
       else recorded
         G-->>C: 202 Accepted<br/>tasks.wake Operation · poll_after_seconds
         G->>D: Job start: read the task's binding again<br/>the binding must still name the request's instance_id

@@ -1,6 +1,6 @@
 # Parity with real Conn (within `docs/scope.md`)
 
-conn-gpui matches the real Conn shell in look and behavior **for the locked feature set in [`docs/scope.md`](./scope.md)** — do not chase upstream T3 Code features marked `Drop` or moved to `Orbit`. This file lists every known gap inside that scope. Update it as gaps close; never mark a surface done without a side-by-side.
+conn-gpui matches the real Conn shell in look and behavior **for the locked feature set in [`docs/scope.md`](./scope.md)** — do not chase upstream features marked `Drop` or moved to `Orbit`. This file lists every known gap inside that scope. Update it as gaps close; never mark a surface done without a side-by-side.
 
 For new visual checks compare the native app with the [desktop design lab](../../../tools/design-labs/lab-gpui/README.md) in the disposable VMPal clone. The comparisons below used the [original Conn client](https://github.com/nckrtl/conn/tree/6a1f49065cd0d27d6806525b80e785b5e90f14e2/apps/desktop).
 

@@ -37,14 +37,14 @@ pub const EVENT_CAPACITY: usize = 256;
 const CODEX_THREAD_IN_USE_MESSAGE: &str = "This conversation is open in another Codex client, such as the Codex app, the Codex CLI, or an IDE extension. Codex lets one client write to a conversation at a time. Quit that client, then send your message again.";
 const FLUSH_INTERVAL: Duration = Duration::from_millis(20);
 const PLAN_FLUSH_INTERVAL: Duration = Duration::from_millis(400);
-/// T3 gives up on a child's model read after this (`Effect.timeout("5 seconds")`).
+/// Upstream gives up on a child's model read after this (`Effect.timeout("5 seconds")`).
 const CHILD_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
-/// T3's wait on a late child's `turn/interrupt`.
+/// Upstream's wait on a late child's `turn/interrupt`.
 const CHILD_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many times a closed session's silent subagent is checked with Codex before one that
 /// Codex does not report running ends interrupted: an hour at the default interval.
 const MAX_CHILD_CHECKS: u32 = 60;
-/// T3's wait on the pause that ends a goal Codex did not continue (`pauseClaimedGoal`).
+/// Upstream's wait on the pause that ends a goal Codex did not continue (`pauseClaimedGoal`).
 const GOAL_PAUSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The waits between attempts at a goal request a turn depends on.
 const GOAL_RETRY_DELAYS: [Duration; 3] = [
@@ -56,7 +56,7 @@ const GOAL_RETRY_DELAYS: [Duration; 3] = [
 const GOAL_RETRY_LIMIT: Duration = Duration::from_secs(90);
 /// How often a turn that must not go on gets `turn/interrupt` when Codex rejects it.
 const GOAL_INTERRUPT_ATTEMPTS: usize = 3;
-/// T3's first prompt for a new goal (`runGoalCommand`): a bare objective gets echoed back,
+/// Upstream's first prompt for a new goal (`runGoalCommand`): a bare objective gets echoed back,
 /// and "start this goal" gets a `create_goal` call Codex rejects.
 const GOAL_START_PROMPT: &str =
     "This thread's goal is already set. Do not call create_goal. Start working on it now: ";
@@ -164,7 +164,7 @@ struct State {
     /// matches no later run.
     abandoned_run: Option<String>,
     logged: HashSet<String>,
-    /// MCP app notes sent to the native thread, by key (T3's `additionalContextByThread`):
+    /// MCP app notes sent to the native thread, by key (upstream's `additionalContextByThread`):
     /// a turn's `additionalContext`, then what steers added. Bounded by the thread's notes.
     capacity: Option<capacity::Capacity>,
     sent_context: Value,
@@ -585,7 +585,7 @@ impl CodexSession {
                     return Ok(());
                 }
                 // Codex may have the turn. Its answer goes to a watcher that stops the turn
-                // (`turn/interrupt`); T3 leaves it running (see the crate README).
+                // (`turn/interrupt`); upstream leaves it running (see the crate README).
                 let id = inner.lock().mapper.abandon_turn_start(native);
                 if let Some(id) = id {
                     tokio::spawn(watch_abandoned_start(
@@ -639,7 +639,7 @@ impl CodexSession {
 
     /// Stops the lineage of `roots` (provider turn ids): `turn/interrupt` for each running turn,
     /// the requested one (`native_turn`) first, and `thread/backgroundTerminals/terminate` for
-    /// each terminal they or the roots' completed turns left running, as in T3.
+    /// each terminal they or the roots' completed turns left running, as in upstream.
     async fn interrupt_lineage(
         &self,
         native_turn: Option<&str>,
@@ -729,7 +729,7 @@ impl CodexSession {
             && !inner.lock().closed
         {
             // The Stop stays pending: when Codex ends the root later, the rest of its
-            // lineage settles then (T3 forks the same wait on the roots' completion).
+            // lineage settles then (upstream forks the same wait on the roots' completion).
             tokio::spawn(settle_when_root_ends(
                 Arc::downgrade(inner),
                 turn.to_owned(),
@@ -739,7 +739,7 @@ impl CodexSession {
         }
         // Codex may still be working: the turn stays open and marked interrupting, and
         // whatever ends it later (Codex's `turn/completed`, a close, Force stop) settles it
-        // (T3 since b5b470542a, `deferToActiveRoots`).
+        // (upstream since b5b470542a, `deferToActiveRoots`).
         if confirmed || root_ended || inner.lock().closed {
             Ok(())
         } else {
@@ -773,7 +773,7 @@ impl CodexSession {
     ) -> ProviderResult<()> {
         let inner = &self.inner;
         let run_id = input.run_id.as_str();
-        // Each request goes out only while the start stands, and its wait ends with it (T3
+        // Each request goes out only while the start stands, and its wait ends with it (upstream
         // interrupts `startTurn`): an abandoned command changes no goal.
         let request = |method: &'static str, params: Value| async move {
             inner.ensure_not_abandoned(run_id)?;
@@ -1160,7 +1160,7 @@ impl Inner {
     }
 
     /// Runs `work` unless the engine abandons `run_id`'s start first. Then `work` is dropped,
-    /// as T3's worker interrupts the start: a request already written is not awaited, and
+    /// as upstream's worker interrupts the start: a request already written is not awaited, and
     /// nothing more is sent.
     async fn unless_abandoned<T>(
         &self,
@@ -2212,7 +2212,7 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
 }
 
 /// After a close on a shared app-server, the closed session's subagents may go silent. Every
-/// `interval`, each open one is checked with Codex (`thread/read` with turns, as T3's
+/// `interval`, each open one is checked with Codex (`thread/read` with turns, as upstream's
 /// `readThreadSnapshot`): a turn Codex reports ended ends here, and a thread Codex does not
 /// know (`thread not found:`) ends interrupted. Any other failed read is tried again. At the
 /// last of [`MAX_CHILD_CHECKS`] checks, each open child turn that Codex's latest read did not
@@ -2501,7 +2501,7 @@ async fn settle_lineage(
     }
 }
 
-/// T3's child model read: `thread/read` without turns; when that names no model,
+/// Upstream's child model read: `thread/read` without turns; when that names no model,
 /// `thread/resume` without turns. The answer as `{thread, model, reasoningEffort?,
 /// serviceTier?}`, or `None`.
 async fn child_metadata(server: &Arc<AppServer>, thread: &str) -> Option<Value> {
@@ -3020,7 +3020,7 @@ impl Session for CodexSession {
 
     /// Stop ended the run before Codex accepted the turn: the start stops at its next wait
     /// (`thread/start` or `thread/resume`, `config/read`, `turn/start`) and sends nothing more,
-    /// as T3's interrupted `startTurn`. A `turn/start` already written is different from T3:
+    /// as upstream's interrupted `startTurn`. A `turn/start` already written is different from upstream:
     /// when its answer or a `turn/started` names the turn, it gets `turn/interrupt`, and the
     /// next start on the thread waits until that turn ended.
     fn abandon_turn_start(&self, input: conn_provider::AbandonTurnStartInput) -> BoxFuture<'_, ()> {
@@ -3067,7 +3067,7 @@ impl Session for CodexSession {
             .await
             .map_err(|detail| ProviderError::Protocol { detail })?;
             // `turn/steer` takes no `additionalContext`: notes the thread has not been sent go
-            // as quoted user input before the message (T3's `steerTurn`).
+            // as quoted user input before the message (upstream's `steerTurn`).
             let unsent: Vec<&conn_provider::AppContextEntry> = {
                 let state = inner.lock();
                 let sent = state
@@ -3218,7 +3218,7 @@ impl Session for CodexSession {
     }
 
     /// `uploadFeedback`: `feedback/upload` as a bug with logs, on the thread's native id; the
-    /// answer's `threadId` is the feedback id (T3's `CodexAdapterV2.uploadFeedback`).
+    /// answer's `threadId` is the feedback id (upstream's `CodexAdapterV2.uploadFeedback`).
     fn upload_feedback(&self, input: UploadFeedbackInput) -> BoxFuture<'_, ProviderResult<String>> {
         Box::pin(async move {
             let Some(native) = native_thread_id(&input.provider_thread) else {
@@ -4028,7 +4028,7 @@ done
 
     /// A session dropped without `close` (a task ended early) still leaves the app-server, and
     /// the process stops when it was the last session.
-    /// `close` tells the engine whether the shared app-server outlived the session: T3 keeps
+    /// `close` tells the engine whether the shared app-server outlived the session: upstream keeps
     /// the MCP credential the live process holds, and revokes it once the process ends.
     #[tokio::test(flavor = "current_thread")]
     async fn close_reports_whether_the_app_server_keeps_running() {
@@ -4078,7 +4078,7 @@ done
     }
 
     /// A subagent that outlives its session's close on a shared app-server still reports its
-    /// end, as T3 keeps the child's turn context after a release: from its own
+    /// end, as upstream keeps the child's turn context after a release: from its own
     /// `turn/completed`, or as interrupted once the last session stops the process. Then the
     /// closed session's events end.
     #[tokio::test(flavor = "current_thread")]
@@ -4189,7 +4189,7 @@ done
     }
 
     /// `emitOrDeferRootTerminal`: a root that fails while a descendant still runs settles
-    /// without it (`childTurnsContinue`); the child keeps working. Ports T3's "handles a late
+    /// without it (`childTurnsContinue`); the child keeps working. Ports upstream's "handles a late
     /// native child after the capacity retry failed" assertion.
     #[tokio::test(flavor = "current_thread")]
     async fn a_failed_root_with_a_running_child_says_the_child_continues() {
@@ -4213,7 +4213,7 @@ done
     }
 
     /// `emitOrDeferRootTerminal`: Stop interrupts the whole lineage, so an interrupted root's
-    /// terminal waits until its descendants settle. Ports T3's "handles a late native child
+    /// terminal waits until its descendants settle. Ports upstream's "handles a late native child
     /// after the capacity retry interrupted" (no terminal until the child ends).
     #[tokio::test(flavor = "current_thread")]
     async fn an_interrupted_root_ends_after_its_running_child() {
@@ -4350,7 +4350,7 @@ done
 
     /// `deferToActiveRoots`: Codex confirms the root's interruption, but a subagent stays
     /// silent. At the deadline no root runs, so the rest of the lineage settles and Stop
-    /// succeeds; T3 reports a timeout only while a root still runs.
+    /// succeeds; upstream reports a timeout only while a root still runs.
     #[tokio::test(flavor = "current_thread")]
     async fn a_stop_settles_a_silent_child_once_the_root_ended() {
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -4396,7 +4396,7 @@ done
     }
 
     /// A Stop whose root Codex ends only after the deadline stays pending: the root's own end
-    /// settles the rest of its lineage then (T3 forks this wait on the roots' completion).
+    /// settles the rest of its lineage then (upstream forks this wait on the roots' completion).
     #[tokio::test(flavor = "current_thread")]
     async fn a_late_root_end_settles_a_timed_out_stop() {
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -4449,7 +4449,7 @@ done
         .expect("finished within 30 s");
     }
 
-    /// Only T3's missing thread (`-32600`, `thread not found:`) ends a silent child; another
+    /// Only upstream's missing thread (`-32600`, `thread not found:`) ends a silent child; another
     /// error that says "not found" is tried again, and the child's own end settles it.
     #[tokio::test(flavor = "current_thread")]
     async fn only_codexs_missing_thread_error_ends_a_silent_child() {
@@ -4590,7 +4590,7 @@ done
     }
 
     /// A background process Codex reports after the Stop took its snapshot still gets
-    /// `thread/backgroundTerminals/terminate` when the Stop settles (T3's
+    /// `thread/backgroundTerminals/terminate` when the Stop settles (upstream's
     /// `terminateTrackedTerminals` in `settleInterruptedLineage`).
     #[tokio::test(flavor = "current_thread")]
     async fn a_stop_terminates_a_process_reported_after_its_snapshot() {
@@ -4848,7 +4848,7 @@ done
         assert!(!alive, "the app-server outlived its last session");
     }
 
-    /// T3 since b5b470542a: a Stop that Codex does not confirm in time leaves the turn open and
+    /// Upstream since b5b470542a: a Stop that Codex does not confirm in time leaves the turn open and
     /// returns `ProviderAdapterInterruptTimeoutError`; no terminal is invented. Closing the
     /// session (Force stop) then ends the turn as interrupted.
     #[tokio::test(flavor = "current_thread")]
@@ -4919,7 +4919,7 @@ done
     }
 
     /// A steer carries the MCP app notes Codex has not been sent, as quoted user input before
-    /// the message, once: `turn/steer` takes no `additionalContext` (T3's "steers carry MCP
+    /// the message, once: `turn/steer` takes no `additionalContext` (upstream's "steers carry MCP
     /// app notes"). A refused steer sends them again on the retry.
     #[tokio::test(flavor = "current_thread")]
     async fn a_steer_carries_a_changed_app_note_once() {
@@ -5047,8 +5047,8 @@ done
     }
 
     /// `forkThread` sends the fork's own model, effort and cwd (`codexThreadRuntimeParams`),
-    /// and leaves them out when the input has none, as T3 does. `resumeThread` loads the
-    /// thread at the selected effort too (T3 #47811): a loaded thread ignores a higher
+    /// and leaves them out when the input has none, as upstream does. `resumeThread` loads the
+    /// thread at the selected effort too (upstream #47811): a loaded thread ignores a higher
     /// `turn/start` effort.
     #[tokio::test(flavor = "current_thread")]
     async fn a_fork_sends_its_own_model_and_cwd() {
@@ -5167,7 +5167,7 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `isCodexActiveWriterError` on resume becomes `ProviderAdapterThreadInUseError` with T3's
+    /// `isCodexActiveWriterError` on resume becomes `ProviderAdapterThreadInUseError` with upstream's
     /// text, which the engine shows as the failure message.
     #[tokio::test(flavor = "current_thread")]
     async fn an_active_writer_on_resume_is_thread_in_use() {
@@ -5213,13 +5213,13 @@ done
             }
             .to_string(),
             detail,
-            "the engine's failure message is T3's text alone"
+            "the engine's failure message is upstream's text alone"
         );
         session.close().await;
     }
 
     /// A restart continuation (`restartContinuationOfRunId`) starts the native turn with no
-    /// input: Codex continues on its own, as T3's `startTurn` does.
+    /// input: Codex continues on its own, as upstream's `startTurn` does.
     #[tokio::test(flavor = "current_thread")]
     async fn a_restart_continuation_starts_the_turn_without_input() {
         let dir = std::env::temp_dir().join(format!("conn-codex-restart-{}", std::process::id()));
@@ -5553,7 +5553,7 @@ done
             };
         let t1 = mk_turn("pt1", 1, "tu1");
         let t2 = mk_turn("pt2", 2, "tu2");
-        let t3 = mk_turn("pt3", 3, "tu3");
+        let third = mk_turn("pt3", 3, "tu3");
 
         // First rollback to tu1 reverts tu2 + tu3 (numTurns=2).
         session
@@ -5564,7 +5564,7 @@ done
                     provider_turn: t1.clone(),
                     app_run_ordinal: 1,
                 },
-                provider_thread_turns: vec![t1.clone(), t2.clone(), t3.clone()],
+                provider_thread_turns: vec![t1.clone(), t2.clone(), third.clone()],
             })
             .await
             .unwrap();
@@ -5579,7 +5579,7 @@ done
                     provider_turn: t1.clone(),
                     app_run_ordinal: 1,
                 },
-                provider_thread_turns: vec![t1.clone(), t2.clone(), t3.clone()],
+                provider_thread_turns: vec![t1.clone(), t2.clone(), third.clone()],
             })
             .await
             .unwrap();

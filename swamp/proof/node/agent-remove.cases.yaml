@@ -1,4 +1,4 @@
-# Swamp proof cases for `node:agent:remove` (returning the Gateway's serving host to agentless).
+# Swamp proof cases for `node:agent:remove` (returning the Hub's serving host to agentless).
 command: node:agent:remove
 chart: node/agent-remove
 target: gateway
@@ -43,10 +43,10 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: gateway-authority-required
+  - id: hub-authority-required
     batch: standing-fixture
     covers: [refused, auth]
-    summary: DELETE /api/v1/nodes/gateway/agent from app-prod without Gateway authority returns 403 node_access.required and starts no Operation.
+    summary: DELETE /api/v1/nodes/gateway/agent from app-prod without Hub authority returns 403 node_access.required and starts no Operation.
     act:
       - api:
           method: DELETE
@@ -61,7 +61,7 @@ cases:
     exclusive: true
     covers: [main, succeeded]
     timeout: 300
-    summary: Adopts Technician onto the serving host, then removes it with DELETE /api/v1/nodes/gateway/agent, returning the record to agentless and cleaning up agent state and the orbit_firewall table.
+    summary: Adopts Orbit Agent onto the serving host, then removes it with DELETE /api/v1/nodes/gateway/agent, returning the record to agentless and cleaning up agent state and the orbit_firewall table.
     setup:
       - node_sh:
           on: gateway

@@ -150,7 +150,7 @@ impl HostSystem for Fixture {
 }
 
 impl Manager for Fixture {
-    fn process(&self, service: &Station) -> Result<Option<Process>, Unready> {
+    fn process(&self, service: &ConnServer) -> Result<Option<Process>, Unready> {
         if fs::remove_file(self.dir.path().join("replaced")).is_ok() {
             let mut process = self.process.borrow_mut();
             process.pid += 1;
@@ -159,7 +159,7 @@ impl Manager for Fixture {
         }
         let mut current = self.process.borrow().clone();
         current.executable = service
-            .station
+            .conn_server
             .binary
             .canonicalize()
             .map_err(|_| Unready::unavailable("program"))?;
@@ -180,7 +180,7 @@ impl Manager for Fixture {
         .map_err(|_| Unready::unavailable("listener"))?;
         Ok(Some(current))
     }
-    fn control(&self, s: &Station, args: &[&str]) -> Result<String, &'static str> {
+    fn control(&self, s: &ConnServer, args: &[&str]) -> Result<String, &'static str> {
         match args {
             ["daemon-reload"] => self.reloads.set(self.reloads.get() + 1),
             ["try-restart", SYSTEMD_UNIT] => {
@@ -191,7 +191,7 @@ impl Manager for Fixture {
                     .unwrap()
                     .replace("%U", &self.account.uid.to_string());
                 let d = host::parse_systemd_unit(
-                    &s.station.source,
+                    &s.conn_server.source,
                     &format!("[Service]\nExecStart=/bin/true\n{config}"),
                     None,
                     &|path| fs::read_to_string(path).ok(),
@@ -303,7 +303,7 @@ exec /bin/sh -c "$2"
             vpn: orbit_agent_vpn::Host::system("fixture", "fixture"),
             root: dir.join("runtime").display().to_string(),
             cache: dir.join("cache").display().to_string(),
-            station: None,
+            conn_server: None,
             pending: dir.join("pending"),
             systemd: dir.into(),
             host: self,
@@ -747,13 +747,13 @@ fn provider_cli_host_system_colocation_partial_refresh_and_ambiguous_discovery()
 }
 
 #[test]
-fn provider_cli_host_reports_a_service_outside_the_station_release_tree() {
+fn provider_cli_host_reports_a_service_outside_the_conn_server_release_tree() {
     for user in [true, false] {
         let f = Fixture::new(user);
         let host = f.host();
         let state = f.dir.path().join("state");
-        // The Hub cannot replace this Station, yet the service runs the CLIs.
-        assert!(host.observe_station().is_none());
+        // The Hub cannot replace this Conn Server, yet the service runs the CLIs.
+        assert!(host.observe_conn_server().is_none());
         assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
         let report = host.report_clis(&state, false).unwrap();
         assert_eq!(report.host, Some(HostUse::Managed));

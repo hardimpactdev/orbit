@@ -2,7 +2,7 @@
 //! pull request's current head, check the head out in a temporary worktree of the project,
 //! let the review guide model investigate it read-only, normalize its answer against the
 //! change and store it. A second request for the same head joins the run. Runs live in memory,
-//! as in T3; a restart forgets them (the stored guides stay).
+//! as in upstream; a restart forgets them (the stored guides stay).
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -26,12 +26,12 @@ use conn_text_generation::{
 
 /// `INVESTIGATION_TIMEOUT_MS`.
 const INVESTIGATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-/// The fetch and worktree limit T3 sets (`timeoutMs: 5 * 60_000`).
+/// The fetch and worktree limit upstream sets (`timeoutMs: 5 * 60_000`).
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// `readChange`'s limits.
 const DIFF_TIMEOUT: Duration = Duration::from_secs(60);
 const DIFF_MAX_BYTES: usize = 64 * 1024 * 1024;
-/// Finished runs kept for `run` (T3 keeps every failed run until the next one). Running
+/// Finished runs kept for `run` (upstream keeps every failed run until the next one). Running
 /// runs are never dropped.
 const MAX_FINISHED_RUNS: usize = 256;
 /// `PATCH_RENDER_PREFIX_ARGS`: git's default prefixes, whatever the user configured.
@@ -45,7 +45,7 @@ struct Run {
     value: Value,
 }
 
-/// The runs, keyed `host/repository#number`, and the lock T3 calls `ownership`.
+/// The runs, keyed `host/repository#number`, and the lock upstream calls `ownership`.
 #[derive(Default)]
 pub(super) struct Runs {
     runs: Mutex<BTreeMap<String, Run>>,
@@ -490,7 +490,7 @@ fn guide_selection(
     let mut selection = pick("reviewGuideModelSelection", false)
         .or_else(|| pick("sourceControlWriterModelSelection", true))
         .unwrap_or_else(|| title::title_model_selection(settings, Some(project)).2);
-    // The settings here are sparse; T3 reads the default selection with its model.
+    // The settings here are sparse; upstream reads the default selection with its model.
     if selection["instanceId"] == "codex"
         && selection["model"]
             .as_str()
@@ -505,7 +505,7 @@ fn guide_selection(
     // `TextGeneration.generate`: a text generator cannot read the checkout, so the first ready
     // investigating agent writes the guide (`fallbackTextGenerationModelSelection`: default
     // instances first, then configured ones; the thread default's custom model first on its
-    // instance). Any other selection runs as chosen, as in T3.
+    // instance). Any other selection runs as chosen, as in upstream.
     let chosen = selection["instanceId"]
         .as_str()
         .unwrap_or("codex")
@@ -522,7 +522,7 @@ fn guide_selection(
                 candidates.push((provider.instance_id().to_string(), d));
             }
         }
-        // T3's usability check on the provider's status entry: enabled, installed, signed in,
+        // Upstream's usability check on the provider's status entry: enabled, installed, signed in,
         // not failing.
         let ready = |id: &str, driver: &str| {
             panel.providers.get(id).is_some_and(|p| {
@@ -687,7 +687,7 @@ async fn write(panel: Arc<Panel>, job: Job) -> Result<(), String> {
             .or_else(|| settings.get("reviewGuideInstructions"))
             .and_then(Value::as_str)
             .map(str::to_owned);
-    // T3's server-managed `worktreesDir` (`<base>/worktrees`), not the user's setting.
+    // Upstream's server-managed `worktreesDir` (`<base>/worktrees`), not the user's setting.
     let worktrees = panel
         .state_dir
         .as_ref()

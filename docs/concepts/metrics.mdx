@@ -3,7 +3,7 @@ title: "Metrics"
 description: "Prometheus and Grafana with native node exporters, HTTP Service Discovery, and WireGuard scrapes."
 ---
 
-**Metrics** (`metrics`) is an Orbit [extension](/concepts/extensions) that runs Prometheus and Grafana as managed Docker [Processes](/concepts/processes). Prometheus uses the Gateway's HTTP Service Discovery feed to find exporters on the fleet. Use Grafana to view host, container, and web server metrics from Prometheus. WireGuard peers that [`metrics:grafana:authorize`](/api/metrics/grafana-authorize) admits get read-only anonymous `Viewer` access in Grafana. Administrative changes still need the login from [`metrics:credentials`](/api/metrics/credentials).
+**Metrics** (`metrics`) is an Orbit [extension](/concepts/extensions) that runs Prometheus and Grafana as managed Docker [Processes](/concepts/processes). Prometheus uses the Hub's HTTP Service Discovery feed to find exporters on the fleet. Use Grafana to view host, container, and web server metrics from Prometheus. WireGuard peers that [`metrics:grafana:authorize`](/api/metrics/grafana-authorize) admits get read-only anonymous `Viewer` access in Grafana. Administrative changes still need the login from [`metrics:credentials`](/api/metrics/credentials).
 ## Node exporter modes
 
 | Mode | Exporters |

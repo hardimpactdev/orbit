@@ -23,7 +23,7 @@ conn-preview.workspace = true
 conn-ws.workspace = true
 conn-proto.workspace = true
 conn-contract.workspace = true
-# The Gateway's typed operations and models (`gen` stays off: no generator crates).
+# The Hub's typed operations and models (`gen` stays off: no generator crates).
 conn-hub-api.workspace = true
 conn-engine.workspace = true
 conn-provider.workspace = true
@@ -53,7 +53,7 @@ thiserror.workspace = true
 # `io-std`: the `acp-mcp-bridge` command relays stdin and stdout (tokio reads stdin on its
 # blocking pool).
 tokio = { workspace = true, features = ["signal", "fs", "io-std"] }
-# The ownership lock shared with the T3 server (`server-owner.sqlite`); already in the tree
+# The ownership lock shared with the upstream server (`server-owner.sqlite`); already in the tree
 # through conn-engine, same version and features.
 rusqlite.workspace = true
 # Signals a process (`signalProcess`) without forking `/bin/kill`; already in the tree.

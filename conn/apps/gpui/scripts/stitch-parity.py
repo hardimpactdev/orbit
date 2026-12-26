@@ -80,7 +80,7 @@ let subAttrs: [NSAttributedString.Key: Any] = [
 let topY = CGFloat(totalH) - pad - 34
 NSAttributedString(string: "Desktop design lab — \(title)", attributes: labelAttrs)
     .draw(at: NSPoint(x: pad, y: topY))
-NSAttributedString(string: "Commander — \(title)", attributes: labelAttrs)
+NSAttributedString(string: "Conn — \(title)", attributes: labelAttrs)
     .draw(at: NSPoint(x: pad + lw + gap, y: topY))
 NSAttributedString(string: "\(Int(lw))x\(Int(lh)) vs \(Int(rw))x\(Int(rh))", attributes: subAttrs)
     .draw(at: NSPoint(x: pad, y: topY - 22))

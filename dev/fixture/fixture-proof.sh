@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Proves Orbit's standing fixture Project (made by fixture-setup.sh) on an inner fleet, through the Gateway's API and the
+# Proves Orbit's standing fixture Project (made by fixture-setup.sh) on an inner fleet, through the Hub's API and the
 # Instances' own Routes.
 #
 #   dev/fixture/fixture-proof.sh              # both Instances in fan-out clone orbit-fixture (run on its host)
@@ -14,7 +14,7 @@
 #     broadcasts the event the client hears;
 #   - the two Instances use different databases and different websocket apps.
 # --release: deploys the branch head to the production Instance (or, when the head is already live or retained, rolls
-# back), proves it, rolls back, and proves it again; each step checks the live commit the Gateway reads back.
+# back), proves it, rolls back, and proves it again; each step checks the live commit the Hub reads back.
 #
 # Prints each check as a JSON line, then `PASS` or `FAIL`. Exit 0 only when every check passed.
 
@@ -99,7 +99,7 @@ prove_both() {
 	note "own-resources" "$distinct" "\"each Instance has its own database and websocket app\""
 }
 
-# The production Instance's live and old commits, as the Gateway read them back.
+# The production Instance's live and old commits, as the Hub read them back.
 release_of() { fx_instance "$FIXTURE_PROD_NAME" | fx_json 'd.get("release") or {}'; }
 
 # A release action on the production Instance: deploy COMMIT or rollback. Checks the live commit afterwards.

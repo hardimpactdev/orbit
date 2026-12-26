@@ -1,12 +1,12 @@
 //! The private DNS zone file on the `dns` role holder, and the check that a server answers it.
 //!
 //! The standalone `orbit-dns.service` (the `orbit-dns` build, `crates/dns`) owns port 53 and answers from
-//! `<state>/vpn/dns.json`, which it reloads when the file changes. The Technician never binds port 53: it only validates
+//! `<state>/vpn/dns.json`, which it reloads when the file changes. The Orbit Agent never binds port 53: it only validates
 //! and publishes that file ([`ZoneFile`]), and asks the service over UDP and TCP whether it answers the published zone
 //! ([`verify_answers`]).
 //!
 //! - [`ZoneFile::apply`] validates a zone before anything changes, then publishes it atomically (a new file renamed into
-//!   place), so the service never reads half a zone. It answers the file's SHA-256 digest, which the Gateway compares
+//!   place), so the service never reads half a zone. It answers the file's SHA-256 digest, which the Hub compares
 //!   with the zone it sent.
 //! - [`ZoneFile::restore`] puts the previous zone back after one that did not verify, and [`ZoneFile::withdraw`]
 //!   deletes the file when the role leaves the node. Deleting the file alone never stops `orbit-dns.service`, which

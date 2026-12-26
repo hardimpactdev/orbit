@@ -1,6 +1,6 @@
 //! `project:destination:resolve` over HTTP against the Project routes and an in-memory database: the checkout and paths
 //! under it, the same path on two environments, every miss, the Instance's own access rule, and no side effects. The
-//! admission middleware, MCP and Activity are proven through the Gateway's full router in `orbit-hub`
+//! admission middleware, MCP and Activity are proven through the Hub's full router in `orbit-hub`
 //! (`destination_tests.rs`).
 
 use axum::http::StatusCode;
@@ -8,7 +8,7 @@ use chrono::Utc;
 use laravel::Application;
 use serde_json::{Value, json};
 
-use crate::api::tests::{GatewayRequests, instance_on, operation_count};
+use crate::api::tests::{HubRequests, instance_on, operation_count};
 use crate::db::{
     self, conn as cdb,
     instances::{self as idb, power, status},

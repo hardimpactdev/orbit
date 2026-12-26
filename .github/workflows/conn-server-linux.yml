@@ -6,16 +6,16 @@ name: Linux Conn Server
 # (the cross-product verification guide, "Linux Conn Server on builds-main"). No version bump,
 # tag or second release channel.
 #
-# - Select: tools/ci-plan/conn_server.py select (release_selection.station_linux), diffed from the trusted release baseline
+# - Select: tools/ci-plan/conn_server.py select (release_selection.conn_server_linux), diffed from the trusted release baseline
 #   (github.py release-base: the last successful Hub promotion; the push base only until the first
 #   promotion). An uncertain selection counts as selected.
-# - Protected checks: before publication, github.py station-checks requires ci.yml's own run for
+# - Protected checks: before publication, github.py conn-server-checks requires ci.yml's own run for
 #   this main push (latest run and attempt, waiting while it is pending) to have passed Checks
 #   verdict. No waiver.
 # - Build: conn-server-linux-build.yml builds and verifies the Linux Conn Server tarball once, overlapping
 #   with `checks`, while `publish` waits for both `checks` and `build` to succeed.
 # - Publish: the only job with contents: write. It takes this run attempt's artifact only and
-#   uploads it under both names through github.py station-publish, which refuses before any write while builds-main is
+#   uploads it under both names through github.py conn-server-publish, which refuses before any write while builds-main is
 #   off in tools/ci-plan/publishing.json. Verified bytes are immutable.
 # - Verify Linux Conn Server archive: a clean read-only job downloads both pairs anonymously, checks
 #   the conn-server one (tools/release/conn-server-verify.sh) and that the other holds the same bytes. Only this job's success makes the commit consumable.
@@ -23,7 +23,7 @@ name: Linux Conn Server
 #
 # Each job's summary names the commit and its failing stage. This workflow is separate from ci.yml:
 # no ci.yml job needs it, so a red Conn Server build never blocks, skips or cancels an Orbit build,
-# publication, Required checks or deployment. It signs nothing. The Technician guard in
+# publication, Required checks or deployment. It signs nothing. The Orbit Agent guard in
 # crates/hub-projects/src/github/release/signing.rs reads only ci.yml's runs.
 
 on:
@@ -35,7 +35,7 @@ on:
 permissions: {}
 
 env:
-  STATION_REPOSITORY: hardimpactdev/orbit
+  CONN_SERVER_REPOSITORY: hardimpactdev/orbit
 
 jobs:
   plan:
@@ -107,7 +107,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 tools/ci-plan/github.py station-checks "$GITHUB_SHA" | tee "$RUNNER_TEMP/checks"
+          python3 tools/ci-plan/github.py conn-server-checks "$GITHUB_SHA" | tee "$RUNNER_TEMP/checks"
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           {
             echo "### Protected checks for \`$GITHUB_SHA\`"
@@ -165,7 +165,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: conn-server-linux-x86_64-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/station/
+          path: ${{ runner.temp }}/conn-server/
       - name: Upload the Linux Conn Server pair to builds-main
         id: upload
         env:
@@ -173,7 +173,7 @@ jobs:
           SHA256: ${{ needs.build.outputs.sha256 }}
         run: |
           set -euo pipefail
-          python3 tools/ci-plan/github.py station-publish "$RUNNER_TEMP/station" "$GITHUB_SHA" --sha256 "$SHA256" | tee -a "$GITHUB_OUTPUT"
+          python3 tools/ci-plan/github.py conn-server-publish "$RUNNER_TEMP/conn-server" "$GITHUB_SHA" --sha256 "$SHA256" | tee -a "$GITHUB_OUTPUT"
       - name: Report the failed stage
         if: failure()
         run: |
@@ -227,7 +227,7 @@ jobs:
             for name in "$archive" "$archive.sha256"; do
               curl --fail --silent --show-error --location --retry 5 --retry-all-errors --proto '=https' \
                 -o "$folder/$name" \
-                "https://github.com/$STATION_REPOSITORY/releases/download/builds-main/$name"
+                "https://github.com/$CONN_SERVER_REPOSITORY/releases/download/builds-main/$name"
             done
           done
       - name: Verify the downloaded pair
@@ -242,7 +242,7 @@ jobs:
           tools/release/conn-server-verify.sh "$RUNNER_TEMP/download" "$GITHUB_SHA" "$VERSION" "$SHA256"
           {
             echo "### Linux Conn Server verified for \`$GITHUB_SHA\`"
-            echo "https://github.com/$STATION_REPOSITORY/releases/download/builds-main/conn-server-$GITHUB_SHA-linux-x86_64.tar.gz"
+            echo "https://github.com/$CONN_SERVER_REPOSITORY/releases/download/builds-main/conn-server-$GITHUB_SHA-linux-x86_64.tar.gz"
             echo "conn-server $VERSION, sha256 $SHA256"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify the co-published orbit-station pair
@@ -279,7 +279,7 @@ jobs:
       - name: Keep the newest 20 complete Conn Server pairs
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 tools/ci-plan/github.py station-prune "$GITHUB_SHA"
+        run: python3 tools/ci-plan/github.py conn-server-prune "$GITHUB_SHA"
       - name: Report the failed stage
         if: failure()
         run: |

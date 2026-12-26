@@ -9,7 +9,7 @@ baseline: [operations]
 parallel: 1
 batches:
   managed-release-rollback:
-    summary: Fresh clone Gateway with a healthy proof release and its retained predecessor.
+    summary: Fresh clone Hub with a healthy proof release and its retained predecessor.
     budget_seconds: 900
 
 cases:
@@ -31,9 +31,9 @@ cases:
     exclusive: true
     covers: [source-unavailable, checksum, sqlite-backup, transient-unit, health-rollback, automation-pause]
     timeout: 240
-    summary: Without a GitHub App the Gateway refuses a remote deploy before admission. A bad local digest still pauses releases and an unhealthy binary switches back.
+    summary: Without a GitHub App the Hub refuses a remote deploy before admission. A bad local digest still pauses releases and an unhealthy binary switches back.
     setup:
-      - managed_gateway: {as: previous}
+      - managed_hub: {as: previous}
     stages:
       - act:
           - api:
@@ -59,7 +59,7 @@ cases:
               save: {data.phases.run.operation_id: checksum_op}
               expect: {status: 202}
         expect:
-          - gateway_release_result: {operation: '${checksum_op}', outcome: failed, code: hub.release_prepare_failed}
+          - hub_release_result: {operation: '${checksum_op}', outcome: failed, code: hub.release_prepare_failed}
           - api:
               method: GET
               path: hub/release-automation
@@ -79,7 +79,7 @@ cases:
               save: {data.phases.run.operation_id: release_op}
               expect: {status: 202}
         expect:
-          - gateway_release_result: {operation: '${release_op}', outcome: switched_back, code: hub.release_switched_back}
+          - hub_release_result: {operation: '${release_op}', outcome: switched_back, code: hub.release_switched_back}
           - node_sh:
               on: gateway
               cmd: >-
@@ -108,7 +108,7 @@ cases:
     timeout: 240
     summary: A healthy candidate updates and reloads the Hub broker config without re-issuing a valid WSS PEM before becoming current, and an explicit rollback serves the original binary without reverting the broker config.
     setup:
-      - managed_gateway: {as: previous, candidate: cccccccccccccccccccccccccccccccccccccccc}
+      - managed_hub: {as: previous, candidate: cccccccccccccccccccccccccccccccccccccccc}
       - node_sh:
           on: gateway
           save_stdout: nats_pid
@@ -135,7 +135,7 @@ cases:
               save: {data.phases.run.operation_id: deploy_op}
               expect: {status: 202}
         expect:
-          - gateway_release_result: {operation: '${deploy_op}', outcome: verified}
+          - hub_release_result: {operation: '${deploy_op}', outcome: verified}
           - api:
               method: GET
               path: /health
@@ -165,7 +165,7 @@ cases:
                 status: 202
                 json: [{path: data.trigger, equals: rollback}]
         expect:
-          - gateway_release_result: {operation: '${rollback_op}', outcome: verified}
+          - hub_release_result: {operation: '${rollback_op}', outcome: verified}
           - node_sh:
               on: gateway
               cmd: 'test "$(readlink /opt/orbit-hub/current)" = "${previous}"'

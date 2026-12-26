@@ -1,35 +1,35 @@
 ---
 title: "Automatic releases and fleet rollouts"
-description: "How the Gateway verifies, deploys, and converges published Orbit releases."
+description: "How the Hub verifies, deploys, and converges published Orbit releases."
 ---
 
-Enable [automatic releases](/api/hub/auto-release-enable) to update an adopted Gateway, converge online managed Linux Nodes, and roll out signed Agent updates to online managed macOS Nodes from green builds on `main`.
+Enable [automatic releases](/api/hub/auto-release-enable) to update an adopted Hub, converge online managed Linux Nodes, and roll out signed Agent updates to online managed macOS Nodes from green builds on `main`.
 
-The Gateway uses the configured release repository and Required check. It looks for binaries with checksums on the `builds-main` release. Set `ORBIT_HUB_RELEASE_URL` (or its older name `ORBIT_GATEWAY_RELEASE_URL`) to the HTTPS origin the Nodes use to download private Agent assets. The Gateway verifies an Agent tarball before changing any pins and supplies short-lived download grants to Nodes.
+The Hub uses the configured release repository and Required check. It looks for binaries with checksums on the `builds-main` release. Set `ORBIT_HUB_RELEASE_URL` (or its older name `ORBIT_GATEWAY_RELEASE_URL`) to the HTTPS origin the Nodes use to download private Agent assets. The Hub verifies an Agent tarball before changing any pins and supplies short-lived download grants to Nodes.
 
-Once the Hub holds an active promoted release, that manifest is the sole source of product builds. The Gateway, the Linux and macOS Agents, `orbit-dns`, and the Linux and macOS Stations move only to the build the active promotion approves for them, and only when it advances what they run. A newer green build on `main` that no promotion approves is never selected, and an active promotion that cannot be read fails closed with `release_promotion.invalid` or `release_promotion.missing` without falling back to `latest-green`. Before the Hub's first promotion, consumers select the newest green build on `main`. The Gateway refuses any downloaded or published build whose SHA-256 digest does not match an active promotion.
+Once the Hub holds an active promoted release, that manifest is the sole source of product builds. The Hub, the Linux and macOS Agents, `orbit-dns`, and the Linux and macOS Conn Servers move only to the build the active promotion approves for them, and only when it advances what they run. A newer green build on `main` that no promotion approves is never selected, and an active promotion that cannot be read fails closed with `release_promotion.invalid` or `release_promotion.missing` without falling back to `latest-green`. Before the Hub's first promotion, consumers select the newest green build on `main`. The Hub refuses any downloaded or published build whose SHA-256 digest does not match an active promotion.
 
-A release rollout replaces binaries and never restores Hub data. The Gateway also backs up the Hub database every hour to the same private S3 storage; see [Hub backups](/concepts/hub-backups) and [Restore a Hub](/guides/restore-a-hub).
+A release rollout replaces binaries and never restores Hub data. The Hub also backs up the Hub database every hour to the same private S3 storage; see [Hub backups](/concepts/hub-backups) and [Restore a Hub](/guides/restore-a-hub).
 
-For each binary, the Gateway follows the first parent of each commit on `main`, newest first, for up to 10 pages of 100 commits. It checks up to 20 published builds with matching checksums. Commits without that binary and previously failed Gateway releases consume no check requests. The Required check must pass on the exact commit, and a replacement must descend from the current Gateway or last rolled-out Agent commit.
+For each binary, the Hub follows the first parent of each commit on `main`, newest first, for up to 10 pages of 100 commits. It checks up to 20 published builds with matching checksums. Commits without that binary and previously failed Hub releases consume no check requests. The Required check must pass on the exact commit, and a replacement must descend from the current Hub or last rolled-out Agent commit.
 
 | Published build | Rollout |
 | --- | --- |
-| Gateway and Agent | Deploy and health-check the Gateway first. After it restarts, pin the newest green Agent build and start a full fleet converge. |
-| Agent only | Keep the serving Gateway and start a normal fleet converge for the newer Agent build. Online Nodes with missing or behind Agent pins can also trigger a converge. |
-| Gateway only | Deploy and health-check the Gateway, then run a full fleet converge to apply the updated desired configuration. |
+| Hub and Agent | Deploy and health-check the Hub first. After it restarts, pin the newest green Agent build and start a full fleet converge. |
+| Agent only | Keep the serving Hub and start a normal fleet converge for the newer Agent build. Online Nodes with missing or behind Agent pins can also trigger a converge. |
+| Hub only | Deploy and health-check the Hub, then run a full fleet converge to apply the updated desired configuration. |
 
 ## Canary order
 
-The Gateway orders online managed Linux Nodes by their highest-risk role. Nodes with no roles and `app-dev` Nodes go first, then other non-production roles, then `database`, `websocket`, `vpn`, and `nats`, then `app-prod`, and finally `ingress`. Node name breaks ties. The Gateway's serving host always comes last regardless of its roles, and converges alone only after every other Node in the rollout has succeeded; if any other Node fails, the serving host is held (`node.converge_held`) without starting. The first non-serving Node that needs an Agent change acts as the canary before the Gateway sends the remaining Agent Tool work.
+The Hub orders online managed Linux Nodes by their highest-risk role. Nodes with no roles and `app-dev` Nodes go first, then other non-production roles, then `database`, `websocket`, `vpn`, and `nats`, then `app-prod`, and finally `ingress`. Node name breaks ties. The Hub's serving host always comes last regardless of its roles, and converges alone only after every other Node in the rollout has succeeded; if any other Node fails, the serving host is held (`node.converge_held`) without starting. The first non-serving Node that needs an Agent change acts as the canary before the Hub sends the remaining Agent Tool work.
 
 When every target Node is free, agent pins and the fleet's [converge Operation](/api/node/converge#converge-several-nodes) commit together as `running`. When earlier shared work (such as an `instance.deploy`, `instance.create`, `instance.replica`, transfer, or database import) holds any target Node, the fleet converge admits as `queued` in Hub FIFO order across all target Nodes, defers writing the agent Tool pins until exclusive ownership of every target Node is acquired, sends no orders and consumes no retries while waiting, and blocks later shared readers on those Nodes from overtaking it. When another exclusive Operation already owns or waits on a target Node (`operation.target_busy`), automation defers the batch until that exclusive lock clears. Nodes outside the batch keep their pins.
 
 ## Busy agent swaps
 
-Hub FIFO ordering prevents fleet converges and manual agent updates from starting while earlier Hub-managed shared work is still executing on a Node. As defense in depth, a Linux Node agent also refuses to swap while a development replica transfer still streams from it. The agent keeps running, finishes the transfer and reports `tool.agent_update_busy` with `busy_reason` `replica_transfer`. The Gateway never forces a restart. The fleet converge Operation still fails and keeps that error in its history, but release automation defers instead of pausing.
+Hub FIFO ordering prevents fleet converges and manual agent updates from starting while earlier Hub-managed shared work is still executing on a Node. As defense in depth, a Linux Node agent also refuses to swap while a development replica transfer still streams from it. The agent keeps running, finishes the transfer and reports `tool.agent_update_busy` with `busy_reason` `replica_transfer`. The Hub never forces a restart. The fleet converge Operation still fails and keeps that error in its history, but release automation defers instead of pausing.
 
-The Gateway separates four Node outcomes. It reads only the structured fields in each Node's [converge result](/api/node/converge#result), never the error text or timestamps.
+The Hub separates four Node outcomes. It reads only the structured fields in each Node's [converge result](/api/node/converge#result), never the error text or timestamps.
 
 | Node outcome | What automation does |
 | --- | --- |
@@ -46,31 +46,31 @@ For each Node and verified Agent commit, automation runs up to 3 more fleet conv
 
 Waiting for a held target is different. When another Operation holds a target Node at admission (`operation.target_busy`), automation records `busy`, admits no Operation and waits for the lock to clear. That wait never uses an attempt and never pauses automation. Any other admission refusal, including `node.busy` (a role left `pending` or `removing` with no Operation running for it), pauses automation.
 
-The deferred attempt, its attempt history and `next_retry_at` are stored with the rollout. After a Gateway restart, the retry runs at `next_retry_at`, or immediately if that time has passed. Each retry records its attempt number and Operation together under one `Idempotency-Key`, so webhooks, periodic checks and restarts admit at most one Operation per attempt.
+The deferred attempt, its attempt history and `next_retry_at` are stored with the rollout. After a Hub restart, the retry runs at `next_retry_at`, or immediately if that time has passed. Each retry records its attempt number and Operation together under one `Idempotency-Key`, so webhooks, periodic checks and restarts admit at most one Operation per attempt.
 
 Before a retry, automation rereads its controls and the newest verified release. These cancel the retry and keep its failed Operations and history:
 
 - [Disabling automation](/api/hub/auto-release-disable) or an operator pause. Enabling or resuming checks again without resetting attempts already used for the same Node and Agent commit.
 - A newer verified release. It starts its own attempt.
-- A changed Gateway commit or Agent pin.
+- A changed Hub commit or Agent pin.
 
-A fleet converge that succeeds advances the last rolled-out Gateway and Agent commits once and clears the retry record. If the Node is still busy after the last retry, automation pauses with `fleet_rollout_failed`. The status keeps the original error code and every attempt.
+A fleet converge that succeeds advances the last rolled-out Hub and Agent commits once and clears the retry record. If the Node is still busy after the last retry, automation pauses with `fleet_rollout_failed`. The status keeps the original error code and every attempt.
 
 macOS Nodes keep their own retry rules, described below.
 
 ## macOS agent rollouts
 
-Online managed macOS Nodes update their `orbit-agent` Tool through individual `tool.update` Operations using verified, durably retained signed Darwin Technician builds produced by [macOS release signing](/concepts/macos-release-signing). Linux fleet rollouts stay isolated: a missing, unready, corrupt, or failed macOS build defers or halts macOS only and never blocks or pauses Linux convergence.
+Online managed macOS Nodes update their `orbit-agent` Tool through individual `tool.update` Operations using verified, durably retained signed Darwin Agent builds produced by [macOS release signing](/concepts/macos-release-signing). Linux fleet rollouts stay isolated: a missing, unready, corrupt, or failed macOS build defers or halts macOS only and never blocks or pauses Linux convergence.
 
 ### Signed pins and node-bound downloads
 
-For `platform=darwin-arm64`, `GET /api/v1/hub/agent-assets/{commit}?platform=darwin-arm64` resolves strictly from the Hub's verified, durably retained signed Darwin Technician archive and never falls back to unsigned GitHub release assets. When no verified retained signed build is ready for the commit, the endpoint returns `409 hub.agent_asset_not_ready` with `details.platform` (`"darwin-arm64"`), `details.reason` (`"missing"`, `"in_progress"`, `"not_retained"`, or `"corrupt"`), and `details.retryable`.
+For `platform=darwin-arm64`, `GET /api/v1/hub/agent-assets/{commit}?platform=darwin-arm64` resolves strictly from the Hub's verified, durably retained signed Darwin Agent archive and never falls back to unsigned GitHub release assets. When no verified retained signed build is ready for the commit, the endpoint returns `409 hub.agent_asset_not_ready` with `details.platform` (`"darwin-arm64"`), `details.reason` (`"missing"`, `"in_progress"`, `"not_retained"`, or `"corrupt"`), and `details.retryable`.
 
-When the Gateway dispatches a macOS `orbit-agent` Tool order (`tool.install`, `tool.update`, or `tool.converge`), it re-verifies the retained signed archive and mints a short-lived download grant that binds both `platform=darwin-arm64` and `node=<name>` in the query string and HMAC signature. `GET /api/v1/hub/agent-assets/{commit}/download` serves a `darwin-arm64` archive only to that registered managed macOS WireGuard peer when its stored `orbit-agent` Tool pin matches both `commit` and `sha256`, refusing other callers or mismatched pins with `403 hub.agent_asset_forbidden`, unconfigured release origins with `503 hub.agent_assets_disabled`, and unready, corrupt, or digest-mismatched archives with `409 hub.agent_asset_not_ready` (`details.reason`: `"missing"`, `"in_progress"`, `"not_retained"`, `"corrupt"`, or `"digest_mismatch"`). After a swap, the Gateway checks the running executable's `binary_sha256` against the verified signed binary digest (distinct from the signed tarball SHA-256), failing with `tool.agent_runtime_drift` on mismatch.
+When the Hub dispatches a macOS `orbit-agent` Tool order (`tool.install`, `tool.update`, or `tool.converge`), it re-verifies the retained signed archive and mints a short-lived download grant that binds both `platform=darwin-arm64` and `node=<name>` in the query string and HMAC signature. `GET /api/v1/hub/agent-assets/{commit}/download` serves a `darwin-arm64` archive only to that registered managed macOS WireGuard peer when its stored `orbit-agent` Tool pin matches both `commit` and `sha256`, refusing other callers or mismatched pins with `403 hub.agent_asset_forbidden`, unconfigured release origins with `503 hub.agent_assets_disabled`, and unready, corrupt, or digest-mismatched archives with `409 hub.agent_asset_not_ready` (`details.reason`: `"missing"`, `"in_progress"`, `"not_retained"`, `"corrupt"`, or `"digest_mismatch"`). After a swap, the Hub checks the running executable's `binary_sha256` against the verified signed binary digest (distinct from the signed tarball SHA-256), failing with `tool.agent_runtime_drift` on mismatch.
 
 ### Canary order and two-step fixed-path rollout
 
-Before any macOS Node performs its first signed fixed-path install, the selected commit must be `4397f0a3e78f52a436503c33f524f08c46c7cae3` or a proven descendant on protected `refs/heads/main` (transient GitHub ancestry lookup errors defer safely and retry after 60 seconds). Automation sequences canary `nick` strictly before signing host `mini`: `mini` waits until `nick` is online, idle, confirmed on the target commit, signed tarball digest, and signed binary digest, and durably recorded on the fixed path. The Gateway never dispatches a macOS swap while the target Node holds an active exclusive Node, signing, CI Scale Set, or Polar lock, a non-FIFO open Operation, or a `Swapping` heartbeat; when only shared Hub FIFO work holds the macOS Node, automation queues `tool.update` behind it in Hub FIFO order without mutating the Tool pin until exclusive ownership is acquired.
+Before any macOS Node performs its first signed fixed-path install, the selected commit must be `4397f0a3e78f52a436503c33f524f08c46c7cae3` or a proven descendant on protected `refs/heads/main` (transient GitHub ancestry lookup errors defer safely and retry after 60 seconds). Automation sequences canary `nick` strictly before signing host `mini`: `mini` waits until `nick` is online, idle, confirmed on the target commit, signed tarball digest, and signed binary digest, and durably recorded on the fixed path. The Hub never dispatches a macOS swap while the target Node holds an active exclusive Node, signing, CI Scale Set, or Polar lock, a non-FIFO open Operation, or a `Swapping` heartbeat; when only shared Hub FIFO work holds the macOS Node, automation queues `tool.update` behind it in Hub FIFO order without mutating the Tool pin until exclusive ownership is acquired.
 
 An initial rollout on a macOS Node runs two passes with the same verified signed `(commit, pin)`:
 
@@ -83,6 +83,6 @@ Once a macOS Node records fixed-path completion, later signed releases upgrade d
 
 Use [`hub:auto-release:status`](/api/hub/auto-release-status) to see the last successful fleet commits and latest attempt. Follow an admitted attempt using its Operation ID. A failed canary holds the other Agent changes. A failed fleet converge pauses release automation, unless only a [busy agent swap](#busy-agent-swaps) caused it. Once you resolve the failure, call [`hub:auto-release:resume`](/api/hub/auto-release-resume).
 
-The [GitHub App](/concepts/github-app#webhook) wakes release automation on eligible check and release events; transient GitHub unavailability in webhook mode retries with bounded exponential backoff (60s, 120s, 300s, 900s) until recovery or the next wake. When release subscriptions are missing or unknown, the Gateway also checks every five minutes.
+The [GitHub App](/concepts/github-app#webhook) wakes release automation on eligible check and release events; transient GitHub unavailability in webhook mode retries with bounded exponential backoff (60s, 120s, 300s, 900s) until recovery or the next wake. When release subscriptions are missing or unknown, the Hub also checks every five minutes.
 
 For Hub-dispatched macOS application bundle signing on `mini`, see [macOS release signing](/concepts/macos-release-signing).

@@ -3,7 +3,7 @@ sequenceDiagram
   %% kind: instance.replica
   autonumber
   participant C as Operator<br/>HTTP or MCP
-  participant G as Gateway
+  participant G as Hub
   participant D as SQLite
   participant N as JetStream
   participant S as Source agent<br/>Incus
@@ -12,7 +12,7 @@ sequenceDiagram
   G->>D: Resolve the development default and destination
   alt Invalid request
     G--xC: 403 forbidden, 404 not_found or 422 validation.failed
-    %%> Requires Gateway authority. An Idempotency-Key replay returns the same Operation, a different body returns 409 operation.idempotency_conflict.
+    %%> Requires Hub authority. An Idempotency-Key replay returns the same Operation, a different body returns 409 operation.idempotency_conflict.
   else Disable a configured destination
     G->>D: Fence the destination immediately and record the Operation
     G-->>C: 202 Accepted
@@ -94,14 +94,14 @@ sequenceDiagram
         %%> instance.replica_stale, instance.replica_invalid, instance.replica_lan, instance.default_seed_unpaired, node or Incus error. Only the current enabled generation can become ready. Enabling again retries at once.
         opt Retry without an operator
           G->>D: Start one new generation for the current seed when no refresh of this destination runs
-          %%> At every Gateway start for any failure, including operation.interrupted. When the source or destination comes online, finishes a blocking Node Operation or Gateway release, or the destination's report shows its settings applied when its previous report did not (a converge receipt does not count), only after node.offline, operation.timed_out, operation.interrupted, instance.nested_fleet_unavailable or a missed deployment; a Node-signal retry that timed out again waits for a start or deployment. The next successful deployment also starts one. Skipped while either Node is offline, the destination is ineligible, the seed is in flight, or a Gateway release or Node lifecycle/converge Operation holds either peer. Never for a disabled or ready replica or an older seed, and never on a timer.
+          %%> At every Hub start for any failure, including operation.interrupted. When the source or destination comes online, finishes a blocking Node Operation or Hub release, or the destination's report shows its settings applied when its previous report did not (a converge receipt does not count), only after node.offline, operation.timed_out, operation.interrupted, instance.nested_fleet_unavailable or a missed deployment; a Node-signal retry that timed out again waits for a start or deployment. The next successful deployment also starts one. Skipped while either Node is offline, the destination is ineligible, the seed is in flight, or a Hub release or Node lifecycle/converge Operation holds either peer. Never for a disabled or ready replica or an older seed, and never on a timer.
         end
       end
       opt After an enabled transfer succeeds, fails or is cancelled
         G->>D: After commit, start one refresh for the latest seed if superseded or re-enabled
         %%> Skip intermediate revisions. A failure on the current revision waits for a retry signal.
       end
-      G->>D: After completion or Gateway restart, recover tracked work for terminal Operations
+      G->>D: After completion or Hub restart, recover tracked work for terminal Operations
       G->>S: Revoke access and remove only the owned temporary resources
       %%> Run cleanup orders for the same Node and generation one at a time. Other Nodes and generations can proceed in parallel.
       opt Disabled or source removed and no open transfer for the pair

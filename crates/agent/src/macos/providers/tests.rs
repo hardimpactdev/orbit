@@ -14,7 +14,7 @@ use std::{
 };
 
 // A native arm64 executable with the four version formats and a disposable
-// Station CLI. The service blocks on its private stdin until bootout.
+// Conn Server CLI. The service blocks on its private stdin until bootout.
 fn native(dir: &Path, version: &str) -> PathBuf {
     let source = dir.join("fixture.c");
     let output = dir.join("conn-server");
@@ -128,7 +128,7 @@ impl Fixture {
         Self::with(user, Ipv4Addr::LOCALHOST, |_| {})
     }
 
-    /// A Station bound to `ip` only, with an edited launchd definition.
+    /// A Conn Server bound to `ip` only, with an edited launchd definition.
     fn with(user: bool, ip: Ipv4Addr, edit: impl FnOnce(&mut Value)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
@@ -238,7 +238,7 @@ impl Fixture {
         report_from(self, self, &self.root(), &self.account.home.join("pending")).unwrap()
     }
     fn run_without_a_set(&self) -> Outcome<()> {
-        self.with_station(&[], || {
+        self.with_conn_server(&[], || {
             reconcile(
                 self,
                 self,
@@ -250,7 +250,7 @@ impl Fixture {
         })
     }
     fn run(&self, expected: &[&str]) -> Outcome<()> {
-        self.with_station(expected, || {
+        self.with_conn_server(expected, || {
             reconcile(
                 self,
                 self,
@@ -265,7 +265,7 @@ impl Fixture {
         })
     }
 
-    fn with_station<T: std::fmt::Debug>(
+    fn with_conn_server<T: std::fmt::Debug>(
         &self,
         expected: &[&str],
         execute: impl FnOnce() -> T,
@@ -970,7 +970,7 @@ fn mac_provider_host_going_back_during_a_download_wins_whatever_it_ends_with() {
                 going_back
             }
         });
-        let ended = f.with_station(steps, || {
+        let ended = f.with_conn_server(steps, || {
             reconcile(
                 &f,
                 &f,
@@ -1410,7 +1410,7 @@ fn mac_provider_template_native_publication_login_and_clean_boot() {
     let f = Fixture::new(true);
     let run = |phase, steps: &[&str]| {
         let job = Job::discover(&f).unwrap().unwrap();
-        f.with_station(steps, || {
+        f.with_conn_server(steps, || {
             template::maintain(&job, &f, phase, &f.root(), f.pins.clone(), |pin, path| {
                 fs::copy(&pin.artifact.url, path).map_err(|_| INSTALL)?;
                 Ok(())
@@ -1475,7 +1475,7 @@ fn mac_provider_template_refuses_bad_archive_and_missing_codex_helper() {
     let f = Fixture::new(true);
     let job = Job::discover(&f).unwrap().unwrap();
     let install = |pins: [Pin; 4]| {
-        f.with_station(&["env"], || {
+        f.with_conn_server(&["env"], || {
             template::maintain(
                 &job,
                 &f,

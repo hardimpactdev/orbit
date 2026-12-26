@@ -1,4 +1,4 @@
-//! The laravel application: environment, SQLite, middleware, routes and the services the Gateway
+//! The laravel application: environment, SQLite, middleware, routes and the services the Hub
 //! serves with.
 
 use std::sync::Arc;
@@ -53,23 +53,23 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
             #[cfg(test)]
             services.singleton(|_| async {
                 use crate::{
-                    gateway_release::{Service, Settings},
                     github::release,
+                    hub_release::{Service, Settings},
                 };
                 Ok(Service {
                     settings: Settings::from_config("unused.db", "127.0.0.1:8080", 3)
-                        .expect("valid Gateway release test settings"),
+                        .expect("valid Hub release test settings"),
                     source: release::Settings::new(
                         release::DEFAULT_REPOSITORY,
                         release::DEFAULT_CHECK.into(),
                     )
-                    .expect("valid Gateway release test source"),
+                    .expect("valid Hub release test source"),
                     wake: Default::default(),
                 })
             });
             #[cfg(test)]
             services.singleton(|_| async {
-                Ok(crate::gateway_release::macos_signing::TestProofOverride::default())
+                Ok(crate::hub_release::macos_signing::TestProofOverride::default())
             });
             services.singleton(|_| async { Ok(AutoDeployWake::default()) });
             // The Actions observer; webhook and publication hints ask it for a refresh.
@@ -100,10 +100,8 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
             });
             // `orbit_extension::transaction` opens extension transactions through `db::transaction`.
             services.singleton_as(|_| async {
-                Ok(
-                    Arc::new(orbit_hub_core::extension_host::GatewayTransactions)
-                        as Arc<dyn orbit_extension::Transactions>,
-                )
+                Ok(Arc::new(orbit_hub_core::extension_host::HubTransactions)
+                    as Arc<dyn orbit_extension::Transactions>)
             });
         })
         .with_routing(|routing, _| {
@@ -145,7 +143,7 @@ pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, Start
             services.bind_as(move |_| {
                 let dispatch = weak.upgrade();
                 async move {
-                    dispatch.ok_or_else(|| laravel::Error::msg("MCP test Gateway has shut down"))
+                    dispatch.ok_or_else(|| laravel::Error::msg("MCP test Hub has shut down"))
                 }
             });
         })
@@ -155,8 +153,8 @@ pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, Start
     Ok(app)
 }
 
-/// The application without the serving parts, for a one-off command on the Gateway's database
-/// at `db_path`. It runs no migration: the serving Gateway owns the schema.
+/// The application without the serving parts, for a one-off command on the Hub's database
+/// at `db_path`. It runs no migration: the serving Hub owns the schema.
 pub fn tool(db_path: &str, network: Option<WireGuardNetwork>) -> Application {
     tool_with_database(sqlite(db_path), network)
 }
@@ -188,7 +186,7 @@ fn tool_with_database(
         .create()
 }
 
-/// The serving Gateway: the application, the state it shares, migrations, resumed Operations and
+/// The serving Hub: the application, the state it shares, migrations, resumed Operations and
 /// the presence and node state view.
 pub fn serve(
     config: Config,
@@ -207,7 +205,7 @@ pub fn serve(
     let migrating_as = config.serving.clone();
     let network = config.wireguard_network;
     let trusted_proxies = config.trusted_proxies.clone();
-    // Agents reach the release origin by name, so it is one of the Gateway's hosts.
+    // Agents reach the release origin by name, so it is one of the Hub's hosts.
     let hub_hosts = match asset_origin.as_ref().and_then(|origin| origin.domain()) {
         Some(domain) => config.hub_hosts.clone().with(domain),
         None => config.hub_hosts.clone(),
@@ -231,8 +229,8 @@ pub fn serve(
                 let config = Arc::clone(&release_config);
                 let source = release_source.clone();
                 async move {
-                    Ok(crate::gateway_release::Service {
-                        settings: crate::gateway_release::Settings::from_config(
+                    Ok(crate::hub_release::Service {
+                        settings: crate::hub_release::Settings::from_config(
                             &config.db_path,
                             &config.listen,
                             config.release_keep,
@@ -259,8 +257,8 @@ pub fn serve(
         })
         .booted(async move |app| {
             check_key()?;
-            let release = app.resolve::<crate::gateway_release::Service>().await?;
-            let provisional = crate::gateway_release::candidate::stand_by(
+            let release = app.resolve::<crate::hub_release::Service>().await?;
+            let provisional = crate::hub_release::candidate::stand_by(
                 &candidate_listen,
                 release.settings.database_path(),
                 serving.as_ref(),
@@ -292,8 +290,8 @@ pub fn serve(
                     crate::access::record_serving(serving).await?;
                 }
                 let state = app.resolve::<AppState>().await?;
-                // Uploads a stopped Gateway left half way: no upload runs before the listener opens.
-                // Purged screenshot files a failed unlink or a stopped Gateway left are retried too.
+                // Uploads a stopped Hub left half way: no upload runs before the listener opens.
+                // Purged screenshot files a failed unlink or a stopped Hub left are retried too.
                 match state.screenshots.sweep().await {
                     Ok(swept) if swept == Default::default() => {}
                     Ok(swept) => {
@@ -308,11 +306,11 @@ pub fn serve(
                     }
                 }
                 // Before the listener opens: the release helper may drop that database once `/health` answers.
-                crate::gateway_release::backup::hold_original(release.settings.database_path())
+                crate::hub_release::backup::hold_original(release.settings.database_path())
                     .await
                     .map_err(|err| laravel::Error::msg(format!("release database: {err:#}")))?;
                 // Every required listener subscribes before the NATS auth callout admits an agent, so no agent request
-                // meets `NoResponders`. Each listener runs supervised: the Gateway exits when one ends.
+                // meets `NoResponders`. Each listener runs supervised: the Hub exits when one ends.
                 let mut ready = ReadySubscribers::new(&state.nats);
                 // Served after Operation recovery; subscribed now so their subjects already have responders.
                 let mut recovered = ReadySubscribers::new(&state.nats);
@@ -438,7 +436,7 @@ pub fn serve(
                     .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
                 crate::api::github::spawn_webhook_catchup((*state).clone());
                 laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
-                laravel::task::spawn(crate::gateway_release::settle_receipts_at_start(
+                laravel::task::spawn(crate::hub_release::settle_receipts_at_start(
                     (*state).clone(),
                 ));
                 operations::resume(&state).await?;
@@ -446,7 +444,7 @@ pub fn serve(
                     tracing::warn!(%error, "could not check the Macs' settings at startup");
                 }
                 // Reconcile desired peer policy once after startup KV seeding so a Mac departure that
-                // happened while the Gateway was down withdraws its direct peer; digest comparison
+                // happened while the Hub was down withdraws its direct peer; digest comparison
                 // suppresses delivery when nothing changed.
                 laravel::task::spawn({
                     let state = (*state).clone();
@@ -492,7 +490,7 @@ pub fn serve(
                         .run(pr_github_api, (*pr_read_cache).clone())
                         .await;
                 });
-                laravel::task::spawn(crate::gateway_release::automation::run(
+                laravel::task::spawn(crate::hub_release::automation::run(
                     (*state).clone(),
                     (*release).clone(),
                 ));
@@ -524,7 +522,7 @@ pub fn serve(
                 tracing::info!(subjects = %state.subject_prefix, "orbit-hub started");
                 Ok(())
             };
-            crate::gateway_release::candidate::start(provisional, Box::pin(start)).await
+            crate::hub_release::candidate::start(provisional, Box::pin(start)).await
         });
     with_mcp(builder)
 }
@@ -532,10 +530,12 @@ pub fn serve(
 fn with_access_hooks(mut state: AppState) -> AppState {
     state.hooks = orbit_hub_core::state::Hooks {
         resolve_bootstrap_agent: Some(|state| {
-            Box::pin(crate::gateway_release::agent_assets::ensure_bootstrap_agent(state))
+            Box::pin(crate::hub_release::agent_assets::ensure_bootstrap_agent(
+                state,
+            ))
         }),
         verify_darwin_agent_pin: Some(|state, desired_version, release| {
-            Box::pin(crate::gateway_release::agent_assets::verify_darwin_pin(
+            Box::pin(crate::hub_release::agent_assets::verify_darwin_pin(
                 state,
                 desired_version,
                 release,
@@ -543,7 +543,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         }),
         verify_darwin_app_bundle_capable: Some(|state, node, running_commit| {
             Box::pin(
-                crate::gateway_release::agent_assets::verify_darwin_app_bundle_capable(
+                crate::hub_release::agent_assets::verify_darwin_app_bundle_capable(
                     state,
                     node,
                     running_commit,
@@ -560,7 +560,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         }),
         reconcile_mac: Some(crate::api::converge::reconcile_mac),
         settle_release: Some(|op, outcome| {
-            Box::pin(crate::gateway_release::finish_gateway_release(op, outcome))
+            Box::pin(crate::hub_release::finish_hub_release(op, outcome))
         }),
         apply_websocket: Some(|state, node| {
             Box::pin(crate::api::websockets::apply_on(state, node))
@@ -580,9 +580,9 @@ fn with_access_hooks(mut state: AppState) -> AppState {
                 state, node, role, out,
             ))
         }),
-        create_github_webhook_route: Some(|state, domain, node, gateway| {
+        create_github_webhook_route: Some(|state, domain, node, hub| {
             Box::pin(crate::api::routes::github_webhook::ensure(
-                state, domain, node, gateway,
+                state, domain, node, hub,
             ))
         }),
         restore_github_webhook_route: Some(|state, previous| {
@@ -592,21 +592,21 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             Box::pin(crate::api::routes::github_webhook::destroy(state, cleanup))
         }),
         catchup_github_webhooks: Some(crate::api::github::spawn_webhook_catchup),
-        wake_station_rollout: Some(|state| {
+        wake_conn_server_rollout: Some(|state| {
             Box::pin(async move {
-                if let Ok(release) = crate::gateway_release::service().await {
-                    crate::gateway_release::station::spawn_reconcile(state, (*release).clone());
+                if let Ok(release) = crate::hub_release::service().await {
+                    crate::hub_release::conn_server::spawn_reconcile(state, (*release).clone());
                 }
             })
         }),
-        wake_fleet_rollout: Some(|| Box::pin(crate::gateway_release::automation::wake())),
+        wake_fleet_rollout: Some(|| Box::pin(crate::hub_release::automation::wake())),
         github_webhook: Some(|signal| Box::pin(route_deployment_webhook(signal))),
         github_webhook_changed: Some(|| {
             Box::pin(async {
                 if let Ok(wake) = laravel::container::resolve::<AutoDeployWake>().await {
                     wake.all();
                 }
-                if let Ok(release) = crate::gateway_release::service().await {
+                if let Ok(release) = crate::hub_release::service().await {
                     release.wake.notify_one();
                 }
             })
@@ -631,17 +631,16 @@ fn with_access_hooks(mut state: AppState) -> AppState {
     ]);
     state.orbit_app_delivery_wake = Some(Arc::new(|state, force| {
         laravel::task::spawn(async move {
-            let local_storage_root =
-                crate::gateway_release::service()
-                    .await
+            let local_storage_root = crate::hub_release::service()
+                .await
+                .ok()
+                .and_then(|release| {
+                    crate::hub_release::macos_signing::auto::retention_storage_root(
+                        release.settings.database_path(),
+                    )
                     .ok()
-                    .and_then(|release| {
-                        crate::gateway_release::macos_signing::auto::retention_storage_root(
-                            release.settings.database_path(),
-                        )
-                        .ok()
-                    });
-            crate::gateway_release::app_delivery::spawn_reconcile_with_force(
+                });
+            crate::hub_release::app_delivery::spawn_reconcile_with_force(
                 state,
                 local_storage_root,
                 force,
@@ -649,17 +648,17 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         });
     }));
     state.orbit_ios_delivery_wake = Some(Arc::new(|_state, force_tool_id| {
-        crate::gateway_release::ios_delivery::wake_reconcile(force_tool_id);
+        crate::hub_release::ios_delivery::wake_reconcile(force_tool_id);
     }));
     state
 }
 
 async fn route_deployment_webhook(signal: GitHubWebhookSignal) -> api::ApiResult<bool> {
     let deploy = laravel::container::resolve::<AutoDeployWake>().await?;
-    let release = crate::gateway_release::service().await?;
+    let release = crate::hub_release::service().await?;
     let (deploy, release) = tokio::join!(
         deploy.webhook(&signal),
-        crate::gateway_release::automation::webhook(&release, &signal),
+        crate::hub_release::automation::webhook(&release, &signal),
     );
     Ok(deploy? | release?)
 }
@@ -692,7 +691,7 @@ pub(crate) fn test_database() -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
-/// A restarted Gateway must see the previous Gateway's writes, including its WAL.
+/// A restarted Hub must see the previous Hub's writes, including its WAL.
 #[cfg(test)]
 fn initialize_test_database(path: &std::path::Path) {
     use std::io::Write as _;
@@ -707,7 +706,7 @@ fn initialize_test_database(path: &std::path::Path) {
         // The synchronous builder can run inside a Tokio runtime. Give migrations their own runtime.
         std::thread::spawn(migrated_database)
             .join()
-            .expect("build the Gateway test database")
+            .expect("build the Hub test database")
     });
     file.write_all(template).unwrap();
 }
@@ -731,7 +730,7 @@ fn migrated_database() -> Vec<u8> {
     laravel::testing::__run(app.scope(async || {
         migrate().await.unwrap();
         // VACUUM INTO produces a complete snapshot without a WAL or journal to copy.
-        crate::gateway_release::backup::vacuum(&path).await.unwrap();
+        crate::hub_release::backup::vacuum(&path).await.unwrap();
     }));
     std::fs::read(path).unwrap()
 }
@@ -778,7 +777,7 @@ pub fn testing() -> Application {
     testing_with(|_| {})
 }
 
-/// [`testing`] after `change` adjusts the Gateway's settings.
+/// [`testing`] after `change` adjusts the Hub's settings.
 #[cfg(test)]
 pub fn testing_with(change: fn(&mut AppState)) -> Application {
     testing_builder(change).create()
@@ -801,7 +800,7 @@ pub(crate) fn testing_mcp_from(builder: ApplicationBuilder) -> Application {
     let builder = builder.with_middleware(|middleware, _| {
         middleware.prepend(mcp_test_peer);
     });
-    with_mcp(builder).expect("build the MCP test Gateway")
+    with_mcp(builder).expect("build the MCP test Hub")
 }
 
 /// Give Laravel's default in-process MCP test transport the serving fixture's peer address.
@@ -854,8 +853,8 @@ pub(crate) fn testing_builder(
     )
 }
 
-/// A test Gateway on the SQLite file `path`, whose orders `agent` takes: two of them in turn on one file are a Gateway
-/// and the same Gateway after a restart.
+/// A test Hub on the SQLite file `path`, whose orders `agent` takes: two of them in turn on one file are a Hub
+/// and the same Hub after a restart.
 #[cfg(test)]
 pub fn testing_on(
     path: &std::path::Path,
@@ -870,8 +869,8 @@ pub fn testing_on(
     )
 }
 
-/// [`testing_on`] with the SSH step `bootstrap` takes, so one stand-in sees the SSH steps of a Gateway and of the same
-/// Gateway after a restart.
+/// [`testing_on`] with the SSH step `bootstrap` takes, so one stand-in sees the SSH steps of a Hub and of the same
+/// Hub after a restart.
 #[cfg(test)]
 pub fn testing_on_with(
     path: &std::path::Path,
@@ -882,7 +881,7 @@ pub fn testing_on_with(
     testing_on_changed(path, key, agent, bootstrap, |_| {})
 }
 
-/// [`testing_on_with`] after `change` adjusts the Gateway's settings.
+/// [`testing_on_with`] after `change` adjusts the Hub's settings.
 #[cfg(test)]
 pub fn testing_on_changed(
     path: &std::path::Path,
@@ -927,7 +926,7 @@ pub(crate) fn testing_on_builder(
                         .with_agent(agent),
                 );
                 state.bootstrap = bootstrap;
-                // The presence bucket outlives a Gateway: a Gateway started again on the same file sees it.
+                // The presence bucket outlives a Hub: a Hub started again on the same file sees it.
                 state.presence = crate::presence::Presence::bucket_for(&path);
                 change(&mut state);
                 Ok(state)
@@ -961,7 +960,7 @@ mod tests {
         assert!(marker.upgrade().is_none(), "test application leaked");
     }
 
-    /// The Gateway connects Tasks' publication hook to the Actions observer: a committed publication asks for exactly
+    /// The Hub connects Tasks' publication hook to the Actions observer: a committed publication asks for exactly
     /// its repository and head, also while the first full scan is still under way (`state=current` with no complete
     /// reconciliation yet), and leaves the source's scan state alone. The clock is the database's own; nothing sleeps.
     #[laravel::test(app = testing)]
@@ -1017,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn gateway_log_channels_exclude_nats_wire_traces() {
+    fn hub_log_channels_exclude_nats_wire_traces() {
         let app = configure(
             "127.0.0.1:8080",
             Env::from_iter([
@@ -1042,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gateway_needs_a_valid_app_key() {
+    fn the_hub_needs_a_valid_app_key() {
         let app = |env: Vec<(&str, &str)>| {
             configure(
                 "127.0.0.1:8080",
@@ -1059,7 +1058,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gateway_database_is_wal_and_migrates_once() {
+    fn the_hub_database_is_wal_and_migrates_once() {
         let dir = std::env::temp_dir().join(format!("orbit-hub-wal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("gateway.db");
@@ -1091,8 +1090,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Under SQLite's `BEGIN IMMEDIATE`, a Gateway transaction waits out another process's write lock within the busy
-    /// timeout, concurrent Gateway transactions serialize without losing an update, and a failed one rolls back.
+    /// Under SQLite's `BEGIN IMMEDIATE`, a Hub transaction waits out another process's write lock within the busy
+    /// timeout, concurrent Hub transactions serialize without losing an update, and a failed one rolls back.
     #[test]
     fn transactions_wait_out_another_writer_serialize_and_roll_back() {
         use orbit_hub_core::db::{sql, transaction};
@@ -1872,11 +1871,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Tasks takes over the Factory's pull request vetoes, shared repairs and first CI results: a database whose Factory
+    /// Tasks takes over Tasks' pull request vetoes, shared repairs and first CI results: a database whose Tasks
     /// recorded them gets each row in `task_pull_state`, `task_main_repairs` and `task_first_ci` once, however often the
-    /// copy runs, and keeps the Factory tables as they were. A database without the Factory tables migrates with empty Tasks tables.
+    /// copy runs, and keeps Tasks tables as they were. A database without Tasks tables migrates with empty Tasks tables.
     #[test]
-    fn a_database_the_earlier_chain_built_is_adopted_with_factory_merge_state() {
+    fn a_database_the_earlier_chain_built_is_adopted_with_tasks_merge_state() {
         const COPY: &str = "2026_12_18_970000_create_task_merge_state";
         const PULLS: &str =
             "project_id, pull_request, failed_sha, failed_check, failed_check_id, failed_run_id,
@@ -1899,7 +1898,7 @@ mod tests {
             run("INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
                  VALUES (1, 'Shop', 'shop', 'SHP', 'laravel-app', 'none', 't', 't')")
             .await;
-            // As the database stood before Tasks owned the merge state, with what the Factory recorded.
+            // As the database stood before Tasks owned the merge state, with what Tasks recorded.
             run("DROP TABLE task_first_ci").await;
             run("DROP TABLE task_main_repairs").await;
             run("DROP TABLE task_pull_state").await;
@@ -1957,7 +1956,7 @@ mod tests {
             .await;
             assert_eq!(count("SELECT MAX(id) FROM task_main_repairs").await, 5);
 
-            // Without the Factory tables the migration still creates the Tasks tables, empty.
+            // Without Tasks tables the migration still creates the Tasks tables, empty.
             for table in [
                 "task_first_ci",
                 "task_main_repairs",
@@ -1977,11 +1976,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Tasks owns `auto_merge` and `maintenance` once the `factory` switch is gone: a Gateway that ran Tasks with
-    /// Factory off, and so neither policy, has both off after the upgrade; one with Factory on keeps them. Neither keeps
+    /// Tasks owns `auto_merge` and `maintenance` once the `factory` switch is gone: a Hub that ran Tasks with
+    /// Tasks off, and so neither policy, has both off after the upgrade; one with Tasks on keeps them. Neither keeps
     /// the switch or loses anything else.
     #[test]
-    fn factory_disabled_policy_preserved_on_tasks_fold() {
+    fn tasks_disabled_policy_preserved_on_tasks_fold() {
         let (dir, app) = scratch("factory-fold");
         laravel::testing::__run(app.scope(async || {
             let run = async |statement: &'static str| {
@@ -2207,7 +2206,7 @@ mod tests {
                 assert_eq!(read(query), expected, "{query}");
             }
             // The upgraded Hub finds the release that swapped it in, to settle it.
-            assert!(crate::gateway_release::records::active().await.unwrap());
+            assert!(crate::hub_release::records::active().await.unwrap());
             // The trigger refuses a release by its present kind while the serving node is renamed.
             former
                 .execute("INSERT INTO hub_rename VALUES (1, 'n1', 'hub', 1)", [])
@@ -2255,7 +2254,7 @@ mod tests {
                 "ALTER TABLE tools DROP COLUMN confirmed_intent",
                 "ALTER TABLE projects DROP COLUMN mail",
                 "ALTER TABLE routes DROP COLUMN mailpit",
-                // A Gateway from before Project icons and per-Instance AI Router credentials: projects
+                // A Hub from before Project icons and per-Instance AI Router credentials: projects
                 // without their icon columns, and the AI Router extension's earlier tables only.
                 "ALTER TABLE projects DROP COLUMN icon_revision",
                 "ALTER TABLE projects DROP COLUMN icon",
@@ -2266,38 +2265,38 @@ mod tests {
                 "DROP TABLE release_pipelines",
                 "ALTER TABLE nodes DROP COLUMN tags",
                 "DELETE FROM migrations WHERE migration = '2026_12_23_000000_release_pipelines_and_node_tags'",
-                // A Gateway from before Project target metadata: no external domain or bundle ID tables.
+                // A Hub from before Project target metadata: no external domain or bundle ID tables.
                 "DROP TABLE project_external_domains",
                 "DROP TABLE project_app_bundle_ids",
                 "DELETE FROM migrations WHERE migration = '2026_12_19_000000_project_target_metadata'",
-                // A Gateway from before promoted release manifests.
+                // A Hub from before promoted release manifests.
                 "DROP TABLE release_promotion_publications",
                 "DROP TABLE release_promotion",
                 "DROP TABLE release_manifests",
                 "DELETE FROM migrations WHERE migration = '2026_12_19_000000_release_promotions'",
-                // A Gateway from before live Cluster Router LAN changes.
+                // A Hub from before live Cluster Router LAN changes.
                 "DROP TABLE cluster_router_lan_changes",
                 "DELETE FROM migrations WHERE migration = '2026_12_21_090000_cluster_router_lan_changes'",
-                // A Gateway from before live Cluster LAN refreshes, and so before their applied upstreams.
+                // A Hub from before live Cluster LAN refreshes, and so before their applied upstreams.
                 "DROP TABLE cluster_lan_refreshes",
                 "DELETE FROM migrations WHERE migration = '2026_12_20_130000_cluster_lan_refreshes'",
                 "DELETE FROM migrations WHERE migration = '2026_12_21_150000_cluster_lan_refresh_upstream'",
-                // A Gateway from before the task archive purge of annotations.
+                // A Hub from before the task archive purge of annotations.
                 "DROP TABLE annotation_purge_files",
                 "DROP TABLE archived_annotation_tasks",
                 "DELETE FROM migrations WHERE migration = '2026_12_20_120000_annotation_archive_purge'",
-                // A Gateway from before the annotation change cursor.
+                // A Hub from before the annotation change cursor.
                 "DROP TABLE annotation_changes",
                 "DROP TABLE annotation_change_cursor",
                 "DELETE FROM migrations WHERE migration = '2026_12_19_140000_annotation_changes'",
                 "DROP TABLE annotation_deliveries",
                 "DELETE FROM migrations WHERE migration = '2026_12_21_170000_annotation_deliveries'",
-                // A Gateway from before annotation screenshots.
+                // A Hub from before annotation screenshots.
                 "DROP TABLE annotation_assets",
                 "DELETE FROM migrations WHERE migration = '2026_12_19_130000_annotation_assets'",
-                // A Gateway from before the Instance of annotation tombstones.
+                // A Hub from before the Instance of annotation tombstones.
                 "DELETE FROM migrations WHERE migration = '2026_12_21_160000_annotation_tombstone_instances'",
-                // A Gateway from before canonical Hub annotations.
+                // A Hub from before canonical Hub annotations.
                 "DROP TABLE annotation_requests",
                 "DROP TABLE annotation_tombstones",
                 "DROP TABLE annotation_project_sequences",
@@ -2344,8 +2343,8 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(initial, Some(0));
-            crate::gateway_release::automation::change(
-                crate::gateway_release::automation::Change::Enable,
+            crate::hub_release::automation::change(
+                crate::hub_release::automation::Change::Enable,
             )
             .await
             .unwrap();
@@ -2441,7 +2440,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A database only part of the earlier chain ran on lacks part of the schema: the Gateway refuses to start on it.
+    /// A database only part of the earlier chain ran on lacks part of the schema: the Hub refuses to start on it.
     #[test]
     fn a_database_the_earlier_chain_left_unfinished_is_refused() {
         let (dir, app) = scratch("unfinished");

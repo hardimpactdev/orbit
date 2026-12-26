@@ -24,7 +24,7 @@ cases:
     batch: prod-fleet
     exclusive: true
     covers: [membership, managed-caddy, fleet-root-ca, repeat]
-    summary: Assigning a managed Cluster member provisions Caddy and the Gateway's Fleet Root CA through the admin socket.
+    summary: Assigning a managed Cluster member provisions Caddy and the Hub's Fleet Root CA through the admin socket.
     setup:
       - api:
           method: POST

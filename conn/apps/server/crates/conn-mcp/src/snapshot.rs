@@ -1,4 +1,4 @@
-//! T3's snapshot text budget keeps locator-bearing content while shedding old diagnostics.
+//! Upstream's snapshot text budget keeps locator-bearing content while shedding old diagnostics.
 use serde_json::{Value, json};
 
 const SHED: [&str; 4] = [
@@ -41,7 +41,7 @@ fn cut_entry(mut entry: Value) -> Value {
     entry
 }
 
-/// Returns bounded metadata, its JSON text, and T3's list of omissions.
+/// Returns bounded metadata, its JSON text, and upstream's list of omissions.
 pub fn bound_metadata(mut metadata: Value) -> (Value, String, Vec<String>) {
     let mut omitted = Vec::new();
     let tree = metadata

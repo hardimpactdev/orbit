@@ -15,7 +15,7 @@ use std::time::Duration;
 use conn_state::{PanelSurface, RightPanelTab};
 use gpui_kit::{AnyWindowHandle, App, Context, Focusable as _, Task, Window, point, px};
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::session_state::{
     FocusedSurface, SESSION_STATE_VERSION, SavedSelection, SavedWindowBounds, SessionState,
     capture_window_bounds, sidebar_scroll_to_save,
@@ -85,9 +85,9 @@ pub(super) struct SessionSaves {
     last_scheduled: Option<SessionState>,
     /// Latest window bounds observed via `observe_window_bounds`.
     pub(super) latest_window: Option<SavedWindowBounds>,
-    /// What had the keyboard when a window was last at hand ([`ConnApp::capture_live_focus`]).
+    /// What had the keyboard when a window was last at hand ([`ConnMacApp::capture_live_focus`]).
     latest_focus: Option<FocusedSurface>,
-    /// The loaded session's view until [`ConnApp::apply_restored_view`] settles it.
+    /// The loaded session's view until [`ConnMacApp::apply_restored_view`] settles it.
     pending_view: Option<PendingView>,
     /// The main window, to read the focus in the quit hook.
     window: Option<AnyWindowHandle>,
@@ -158,7 +158,7 @@ fn relaunch_after_exit(_install_path: &Path, _pid: u32) -> std::io::Result<()> {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Builds the current [`SessionState`] snapshot to persist on disk.
     pub(super) fn current_session_state(&self, cx: &App) -> SessionState {
         // Preserve any pending launch-time selection while waiting for the first live server sync
@@ -601,7 +601,7 @@ impl ConnApp {
     }
 
     /// Quits, leaving the browser host the way `mode` says: [`HostQuitMode::Detach`] when the
-    /// next Commander takes over (a completed handover), [`HostQuitMode::Shutdown`] for every
+    /// next Conn takes over (a completed handover), [`HostQuitMode::Shutdown`] for every
     /// explicit quit.
     ///
     /// [`HostQuitMode::Detach`]: crate::runtime_warmup::HostQuitMode::Detach

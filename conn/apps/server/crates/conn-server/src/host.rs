@@ -31,7 +31,7 @@ pub struct Host {
     pub environment: Arc<Environment>,
     /// Wakes the automatic settlement sweep: a settlement can free a parent's delegates.
     pub settlement_wake: Arc<tokio::sync::Notify>,
-    /// Settled-thread cleanups run one at a time, as T3's single event consumer runs them.
+    /// Settled-thread cleanups run one at a time, as upstream's single event consumer runs them.
     pub settle_cleanups: Arc<tokio::sync::Mutex<()>>,
     /// The port scanner the `localServers` methods use too ([`Host::with_local_servers`]), so
     /// the idle session reaper reuses its socket and owner caches.
@@ -132,7 +132,7 @@ pub fn worktrees_dir(environment: &Environment) -> PathBuf {
     }
 }
 
-/// `managedWorktreesDirectories` (T3 `worktreesDirectory.ts`): `<state-dir>/worktrees`, the
+/// `managedWorktreesDirectories` (upstream `worktreesDirectory.ts`): `<state-dir>/worktrees`, the
 /// `worktreesDirectory` setting and the `previousWorktreesDirectories` it remembers, each with
 /// `~` expanded; a relative setting or a filesystem root names none.
 pub fn managed_worktree_dirs(environment: &Environment) -> Vec<PathBuf> {
@@ -177,7 +177,7 @@ pub fn is_managed_worktree_path(dirs: &[PathBuf], path: &std::path::Path) -> boo
     })
 }
 
-/// `restoreMissingWorktree` (T3 `restoreMissingWorktree.ts`), for terminals and turn starts:
+/// `restoreMissingWorktree` (upstream `restoreMissingWorktree.ts`), for terminals and turn starts:
 /// whether the thread's worktree is a checkout again, recreated now as a managed worktree from
 /// its branch. The caller holds the worktree's lease.
 pub async fn restore_thread_worktree(
@@ -329,7 +329,7 @@ impl EngineHost for Host {
     }
 
     fn provider_instance_enabled(&self, project_id: Option<&str>, instance_id: &str) -> bool {
-        // T3 admits no launch while its settings fail to load; a retry runs first
+        // Upstream admits no launch while its settings fail to load; a retry runs first
         // (`refresh_settings`), so this holds only while the failure lasts.
         if self.environment.settings.needs_reload() {
             return false;
@@ -758,7 +758,7 @@ impl EngineHost for Host {
             // Each step runs whatever the others did; their errors come back together, so the
             // close is tried again (`ResourceCleanupService`).
             let mut errors = vec![];
-            // T3's `terminal.cleanup` effect: archive and delete both drop the history. The
+            // Upstream's `terminal.cleanup` effect: archive and delete both drop the history. The
             // close scans and unlinks history files under the manager's lock: off the runtime.
             let closing = thread_id.clone();
             let terminals = tokio::task::spawn_blocking(move || {
@@ -822,7 +822,7 @@ impl EngineHost for Host {
     }
 }
 
-/// How long a closed thread's device release may take, all devices together. T3 lets a worker
+/// How long a closed thread's device release may take, all devices together. Upstream lets a worker
 /// reclaim its slot from an effect after 30 s.
 const DEVICE_RELEASE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -1161,7 +1161,7 @@ mod tests {
             .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
     }
 
-    /// T3's archive effect (`terminal.cleanup`) closes with `deleteHistory`: after unarchive,
+    /// Upstream's archive effect (`terminal.cleanup`) closes with `deleteHistory`: after unarchive,
     /// both named terminals reopen as new shells with clean scrollback.
     #[tokio::test(flavor = "current_thread")]
     async fn archive_stops_terminals_and_drops_their_scrollback() {
@@ -1372,7 +1372,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// T3's deletion effect (`preview.cleanup`) frees the deleted thread's desktop tabs: the
+    /// Upstream's deletion effect (`preview.cleanup`) frees the deleted thread's desktop tabs: the
     /// other thread's tabs stay, a new tab opens, and a replay is harmless. (A full registry makes
     /// room on its own; `conn-preview`'s desktop tests cover that.)
     #[tokio::test(flavor = "current_thread")]
@@ -1444,7 +1444,7 @@ mod tests {
         shell.to_string_lossy().into_owned()
     }
 
-    /// T3's settle effect (`ThreadSettlementService.ts:725`) through the production path: the
+    /// Upstream's settle effect (`ThreadSettlementService.ts:725`) through the production path: the
     /// engine's `thread.settled` effect reaches the host, which closes the thread's terminals
     /// and runs the project's `runOnSettle` script in its worktree. The script runs once per
     /// settlement; after exit 0 its terminal closes, and a failed one keeps its terminal.
@@ -1680,10 +1680,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// T3's launch preparation (`ThreadLaunchService.prepareInBackground`): a thread launched
+    /// Upstream's launch preparation (`ThreadLaunchService.prepareInBackground`): a thread launched
     /// into a new worktree runs the project's `runOnWorktreeCreate` script in terminal
     /// `setup-<id>`. A script with `async: false` holds the launch until it exits; an async
-    /// one (T3's default) runs on while the launch answers, and its stage records its end.
+    /// one (upstream's default) runs on while the launch answers, and its stage records its end.
     #[tokio::test(flavor = "current_thread")]
     async fn a_worktree_launch_runs_the_setup_script_through_the_host() {
         use conn_contract::{
@@ -1840,7 +1840,7 @@ mod tests {
             script_stage.tail
         );
 
-        // T3's default (`async` unset): the launch answers while the script still runs.
+        // Upstream's default (`async` unset): the launch answers while the script still runs.
         let gate = dir.join("go");
         environment
             .settings
@@ -1982,7 +1982,10 @@ mod tests {
                 .resolve_thread_token(authorization.strip_prefix("Bearer ").unwrap())
                 .unwrap()
         };
-        assert!(issue(Some("p")).preview, "T3 defaults browser access on");
+        assert!(
+            issue(Some("p")).preview,
+            "Upstream defaults browser access on"
+        );
         environment.settings.update(json!({"enableAgentBrowserAccess":false,"projectSettingsOverrides":{"p":{"enableAgentBrowserAccess":true}}}),None).unwrap();
         let enabled = issue(Some("p"));
         let disabled = issue(Some("q"));

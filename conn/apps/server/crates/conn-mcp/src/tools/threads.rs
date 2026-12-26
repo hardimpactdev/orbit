@@ -918,8 +918,8 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
                 "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.",
             )
         })?;
-    // An instance the settings do not enable is refused by the engine's dispatch with T3's
-    // text (`ThreadManagementProviderInstanceDisabledError`); T3 checks nothing else here.
+    // An instance the settings do not enable is refused by the engine's dispatch with upstream's
+    // text (`ThreadManagementProviderInstanceDisabledError`); upstream checks nothing else here.
     let mut model_selection = normalize_selection(model_selection);
     // A task's selection (`exact`, or a neutral `effort`) is checked against the listing, and its
     // `effort` becomes the driver's option. A retry of a launch the engine already handled replays
@@ -1119,9 +1119,9 @@ const CODEX_EFFORT: &str = "reasoningEffort";
 /// Claude's effort option, as its model descriptors name it.
 const CLAUDE_EFFORT: &str = "effort";
 
-/// The key of a `modelSelection` that marks a task's selection: `exact: true` asks the Station
+/// The key of a `modelSelection` that marks a task's selection: `exact: true` asks the Conn Server
 /// to check the instance and the model against its listing, whether or not an `effort` comes
-/// with it. The Station removes the key; a caller without it is an ordinary caller. A Station
+/// with it. The Conn Server removes the key; a caller without it is an ordinary caller. A Conn Server
 /// that does not know the key keeps it in the saved selection, so the caller can see that the
 /// check did not run.
 pub(super) const EXACT_KEY: &str = "exact";
@@ -1169,7 +1169,7 @@ fn effort_descriptor<'a>(driver: &str, model: &'a Value) -> Option<&'a Value> {
     selects().find(|d| d["id"] == id)
 }
 
-/// Checks a task's selection against the Station's listing, then turns its neutral `effort` into
+/// Checks a task's selection against the Conn Server's listing, then turns its neutral `effort` into
 /// the model's effort option and removes `effort`. The caller removed [`EXACT_KEY`] already.
 ///
 /// The instance's driver and the descriptor the model advertises pick the option
@@ -1362,7 +1362,7 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
     };
     let explicit_steer = matches!(mode, "steer" | "restart");
     // A retry with the same `clientRequestId` replays the first send, whose turn may have
-    // ended since (T3's `hasReceipt`): the engine replays it without a target turn.
+    // ended since (upstream's `hasReceipt`): the engine replays it without a target turn.
     let replay = || {
         projection["messages"]
             .as_array()
@@ -1600,7 +1600,7 @@ fn work_result(projection: &Value) -> Option<Value> {
 /// `latestRestartContinuation`: a restart cuts a run and goes on in a new run that names it
 /// (`restartContinuationOfRunId`), so a wait on the cut run follows that chain to its newest
 /// run. Recovery cancels the run and dispatches its continuation in one transaction
-/// (`restart.rs`), so T3's `restartContinuationPending` gap does not exist here.
+/// (`restart.rs`), so upstream's `restartContinuationPending` gap does not exist here.
 fn latest_restart_continuation<'a>(projection: &'a Value, run: &'a Value) -> &'a Value {
     let runs = projection["runs"]
         .as_array()
@@ -1704,7 +1704,7 @@ pub(super) async fn wait_for_run(
 /// too, while the task still waits on the child's own work. A caller with no thread just waits.
 pub(super) async fn wait(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let id = thread_id(args);
-    // `loadTargetThread` and `threadNotFound`: T3's text for this tool, with a hint when the
+    // `loadTargetThread` and `threadNotFound`: upstream's text for this tool, with a hint when the
     // id names an MCP-made thread without its `mcp:` prefix.
     let child = match cx.projection(id).await {
         Ok(projection) => projection,

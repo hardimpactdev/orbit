@@ -1,5 +1,5 @@
 //! The configured provider instances, shared by the engine, titles and the server, and
-//! changed while the server runs: T3's `ProviderInstanceRegistry` adds an instance when the
+//! changed while the server runs: upstream's `ProviderInstanceRegistry` adds an instance when the
 //! settings add one and drops it when they remove it.
 
 use std::sync::{Arc, RwLock};

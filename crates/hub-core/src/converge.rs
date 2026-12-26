@@ -1,7 +1,7 @@
 //! Node convergence: the node states agents report, the node locks converges and role changes
 //! hold, and the rule that compares a node's reported state with its desired state.
 //!
-//! The Gateway sends a node work only for items whose reported state does not match: a role the
+//! The Hub sends a node work only for items whose reported state does not match: a role the
 //! node does not report in sync, a Tool not installed at its desired version. A node whose items
 //! all match gets no request. The Operation job that sends the work is in
 //! [`crate::operations::converge`].
@@ -49,11 +49,13 @@ struct Received {
 impl Received {
     fn new(state: NodeState, at: DateTime<Utc>, digest: [u8; 32], previous: Option<&Self>) -> Self {
         let retained_host = match &state.conn_server_observation {
-            Some(station) if station.host.is_none() => None,
+            Some(conn_server) if conn_server.host.is_none() => None,
             observation => observation
                 .as_ref()
-                .and_then(|station| station.host.as_ref())
-                .filter(|host| host.outcome != orbit_proto::station::HostStationOutcome::Unknown)
+                .and_then(|conn_server| conn_server.host.as_ref())
+                .filter(|host| {
+                    host.outcome != orbit_proto::conn_server::HostConnServerOutcome::Unknown
+                })
                 .and_then(|host| host.active.clone())
                 .or_else(|| previous?.retained_host.clone()),
         };
@@ -66,7 +68,7 @@ impl Received {
     }
 }
 
-/// A node report with the Gateway transport configuration used when comparing it for drift.
+/// A node report with the Hub transport configuration used when comparing it for drift.
 #[derive(Debug)]
 pub struct Observation {
     state: Arc<NodeState>,
@@ -95,7 +97,7 @@ pub struct NodeStates {
 }
 
 impl NodeStates {
-    /// Creates a report store that compares nodes with the Gateway's configured transport ports.
+    /// Creates a report store that compares nodes with the Hub's configured transport ports.
     pub fn with_transport_ports(transport_ports: TransportPorts) -> Self {
         Self {
             transport_ports: Some(transport_ports),
@@ -300,11 +302,11 @@ impl NodeStates {
         ))
     }
 
-    /// Distinct [`orbit_proto::station::StationIdentity::digest`] values currently reported by
+    /// Distinct [`orbit_proto::conn_server::ConnServerIdentity::digest`] values currently reported by
     /// known nodes (including both bucket reports and converge receipts), used by S3 retention
-    /// pruning so no active Linux Station revision is deleted while any host still reports it.
+    /// pruning so no active Linux Conn Server revision is deleted while any host still reports it.
     #[must_use]
-    pub fn reported_station_digests(&self) -> BTreeSet<String> {
+    pub fn reported_conn_server_digests(&self) -> BTreeSet<String> {
         let mut digests = BTreeSet::new();
         self.for_each_known(|state| {
             if let Some(digest) = state.conn_server.as_ref() {
@@ -314,20 +316,20 @@ impl NodeStates {
         digests
     }
 
-    /// Distinct host Station release IDs known nodes report actually running
-    /// ([`orbit_proto::station::StationObservation::active`]) or last reconciled an Instance's
-    /// Conn Server against ([`orbit_proto::station::InstanceStation::target`]). A pinned release's
+    /// Distinct host Conn Server release IDs known nodes report actually running
+    /// ([`orbit_proto::conn_server::ConnServerObservation::active`]) or last reconciled an Instance's
+    /// Conn Server against ([`orbit_proto::conn_server::InstanceConnServer::target`]). A pinned release's
     /// ID is its archive SHA-256, so retention pruning can keep a release a host still runs while
-    /// its verified digest ([`Self::reported_station_digests`]) already names another.
+    /// its verified digest ([`Self::reported_conn_server_digests`]) already names another.
     #[must_use]
-    pub fn reported_station_releases(&self) -> BTreeSet<String> {
-        self.station_retention().0
+    pub fn reported_conn_server_releases(&self) -> BTreeSet<String> {
+        self.conn_server_retention().0
     }
 
     /// Collect protection and gaps from the same host snapshot. After a Hub
     /// restart the KV seed may contain only an unreadable observation.
-    pub(crate) fn station_retention(&self) -> (BTreeSet<String>, bool) {
-        use orbit_proto::station::HostStationOutcome;
+    pub(crate) fn conn_server_retention(&self) -> (BTreeSet<String>, bool) {
+        use orbit_proto::conn_server::HostConnServerOutcome;
         let mut releases = BTreeSet::new();
         let mut unresolved = false;
         // A newer receipt can confirm replacement before the next bucket report.
@@ -345,7 +347,7 @@ impl NodeStates {
                 .and_then(|s| s.host.as_ref())
             {
                 releases.extend(host.active.iter().cloned());
-                unresolved |= host.outcome != HostStationOutcome::Inactive
+                unresolved |= host.outcome != HostConnServerOutcome::Inactive
                     && host.active.is_none()
                     && report.retained_host.is_none();
             }
@@ -418,7 +420,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         runtimes: Option<&'a str>,
         development_mail: Option<&'a str>,
         conn_server: Option<&'a str>,
-        conn_server_observation: Option<&'a orbit_proto::station::StationObservation>,
+        conn_server_observation: Option<&'a orbit_proto::conn_server::ConnServerObservation>,
         #[serde(skip_serializing_if = "Option::is_none")]
         provider_clis: Option<&'a orbit_proto::provider_cli::Report>,
         bridge_address: Option<&'a str>,
@@ -814,7 +816,7 @@ pub fn wireguard_health(
 }
 
 /// A NATS server list as `scheme://host:port`, comma separated, without credentials, paths or queries: the form a
-/// Technician reports its broker target in. `None` when nothing in `urls` parses.
+/// Orbit Agent reports its broker target in. `None` when nothing in `urls` parses.
 pub fn broker_target(urls: &str) -> Option<String> {
     let servers: Vec<String> = urls
         .split(',')
@@ -859,7 +861,7 @@ pub fn broker_health(
         }
         Err(reason) => (None, Some(reason)),
     };
-    // Re-sanitize what the agent sent, so a Technician that got it wrong still never shows credentials.
+    // Re-sanitize what the agent sent, so an Orbit Agent that got it wrong still never shows credentials.
     let target = observation
         .and_then(|o| o.target.as_deref())
         .and_then(broker_target);
@@ -934,7 +936,7 @@ pub fn dns_resolution_health(
 
 /// The active private route of `node`: the destination its private DNS probe got for [`PRIVATE_ROUTE_NAME`] (an older
 /// agent still asks the Hub's older name, [`crate::vpn_zone::HUB_NAMES`], which answers alike), compared with
-/// `intended`, the address the Hub's zone answers for it ([`crate::vpn_zone::gateway_answer`]).
+/// `intended`, the address the Hub's zone answers for it ([`crate::vpn_zone::hub_answer`]).
 /// Verified only from fresh evidence of exactly the intended address; a failed private probe leaves the route
 /// unobserved (`unknown`), since `dns_resolution.private` already reports that failure.
 pub fn private_route_health(
@@ -1092,18 +1094,18 @@ pub struct Desired {
     /// another [`NodeState::development_mail`] needs that role converged. `None` (no active `mail-dev` holder) compares
     /// nothing, and neither does an agent that does not know the `mail-dev` role: it cannot switch over.
     pub mail: Option<orbit_proto::MailTarget>,
-    /// The [`orbit_proto::station::StationIdentity::digest`] an `app-dev` node should report when
-    /// Hub has an active S3-published Linux Station. `None` compares nothing.
-    pub station: Option<String>,
+    /// The [`orbit_proto::conn_server::ConnServerIdentity::digest`] an `app-dev` node should report when
+    /// Hub has an active S3-published Linux Conn Server. `None` compares nothing.
+    pub conn_server: Option<String>,
     /// Archive SHA-256 of that same pin for the independent host service.
-    pub host_station: Option<String>,
+    pub host_conn_server: Option<String>,
     /// The provider CLI releases the machine should hold and run ([`db::provider_approval`]). A
     /// machine reporting another set needs it: its app roles converge, and a host Conn service gets provider work.
     /// `None` compares nothing, and neither does an Agent that reports no provider CLIs.
     pub provider_clis: Option<orbit_proto::provider_cli::ApprovedSet>,
     /// The public Fleet Root CA PEM Linux nodes should trust.
     pub fleet_root_ca: Option<String>,
-    /// Gateway transport configuration, when planning a converge.
+    /// Hub transport configuration, when planning a converge.
     pub transport_ports: Option<TransportPorts>,
     /// The roles the node's agent said it accepts ([`NodeStates::known_roles`]).
     pub agent_roles: KnownRoles,
@@ -1118,8 +1120,8 @@ impl Default for Desired {
             pki: None,
             runtimes: None,
             mail: None,
-            station: None,
-            host_station: None,
+            conn_server: None,
+            host_conn_server: None,
             provider_clis: None,
             fleet_root_ca: None,
             transport_ports: None,
@@ -1137,8 +1139,8 @@ impl Desired {
 
     /// Whether `role` matches its own inputs as the node reports them: the role settings and PKI every role
     /// installs from, the runtime set for an app role ([`APP_ROLES`]) only, and (for `app-dev`) the active Linux
-    /// Station: a converge cannot advance a node whose Station is [`StationRollout::Deferred`] or
-    /// [`StationRollout::Unknown`] ([`StationRollout::needs_converge`]). An input another role installs from never
+    /// Conn Server: a converge cannot advance a node whose Conn Server is [`ConnServerRollout::Deferred`] or
+    /// [`ConnServerRollout::Unknown`] ([`ConnServerRollout::needs_converge`]). An input another role installs from never
     /// drifts this one, so a change that only one role consumes reconciles only that role.
     fn role_matches(&self, role: &str, s: &NodeState) -> bool {
         self.settings_match(s)
@@ -1147,10 +1149,9 @@ impl Desired {
                     && !self.provider_clis_outdated(s)))
             && (role != "app-dev" || self.mail_matches(s))
             && (role != "app-dev"
-                || self
-                    .station
-                    .as_deref()
-                    .is_none_or(|expected| !station_rollout(expected, Some(s)).needs_converge()))
+                || self.conn_server.as_deref().is_none_or(|expected| {
+                    !conn_server_rollout(expected, Some(s)).needs_converge()
+                }))
     }
 
     /// Whether the node switched its development mail to the fleet's Mailpit, when there is one to switch to.
@@ -1212,20 +1213,22 @@ pub async fn runtimes_digest(node: &db::Node) -> db::Result<Option<String>> {
 }
 
 /// Provider file repair can make a running service observable again after a
-/// failed daemon-reload. This signal never authorizes a Station cutover.
+/// failed daemon-reload. This signal never authorizes a Conn Server cutover.
 #[must_use]
 pub fn host_provider_pending(state: &NodeState) -> bool {
     state.conn_server_observation.as_ref().is_some_and(|s| {
         s.provider_cli_pending
             && s.host.as_ref().is_some_and(|host| {
                 host.active.is_some()
-                    && host.outcome != orbit_proto::station::HostStationOutcome::Inactive
+                    && host.outcome != orbit_proto::conn_server::HostConnServerOutcome::Inactive
             })
     })
 }
 
-fn actionable_host(state: &NodeState) -> Option<&orbit_proto::station::HostStationObservation> {
-    use orbit_proto::station::HostStationOutcome as H;
+fn actionable_host(
+    state: &NodeState,
+) -> Option<&orbit_proto::conn_server::HostConnServerObservation> {
+    use orbit_proto::conn_server::HostConnServerOutcome as H;
     state
         .conn_server_observation
         .as_ref()?
@@ -1240,51 +1243,54 @@ fn actionable_host(state: &NodeState) -> Option<&orbit_proto::station::HostStati
 
 /// A connection may predate the first usable host observation. Compare KV
 /// reports so a newer receipt cannot hide the transition from automation.
-pub(crate) fn host_station_wake(previous: Option<&NodeState>, now: &NodeState) -> bool {
+pub(crate) fn host_conn_server_wake(previous: Option<&NodeState>, now: &NodeState) -> bool {
     (host_provider_pending(now) && !previous.is_some_and(host_provider_pending))
         || actionable_host(now).is_some_and(|host| previous.and_then(actionable_host) != Some(host))
 }
 
 /// Only a positively identified running service is a rollout destination.
 /// Unlike deferred Instances, deferred hosts need another Hub order.
-pub fn host_station_rollout(target: &str, observed: Option<&NodeState>) -> Option<StationRollout> {
-    use orbit_proto::station::HostStationOutcome as H;
+pub fn host_conn_server_rollout(
+    target: &str,
+    observed: Option<&NodeState>,
+) -> Option<ConnServerRollout> {
+    use orbit_proto::conn_server::HostConnServerOutcome as H;
     let state = observed?;
     let Some(host) = actionable_host(state) else {
         let host = state.conn_server_observation.as_ref()?.host.as_ref()?;
-        return (host.outcome != H::Inactive).then_some(StationRollout::Unknown);
+        return (host.outcome != H::Inactive).then_some(ConnServerRollout::Unknown);
     };
     Some(match host.outcome {
-        H::Failed => StationRollout::Failed,
-        H::Ready if host.active.as_deref() == Some(target) => StationRollout::Current,
-        _ => StationRollout::Outdated,
+        H::Failed => ConnServerRollout::Failed,
+        H::Ready if host.active.as_deref() == Some(target) => ConnServerRollout::Current,
+        _ => ConnServerRollout::Outdated,
     })
 }
 
-/// Where one `app-dev` node stands against Hub's active Linux Station, from its fresh report.
+/// Where one `app-dev` node stands against Hub's active Linux Conn Server, from its fresh report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum StationRollout {
-    /// No fresh report, or the report cannot show the Station: the host install could not be read,
-    /// or a newer Technician reported a state this build does not know.
+pub enum ConnServerRollout {
+    /// No fresh report, or the report cannot show the Conn Server: the host install could not be read,
+    /// or a newer Orbit Agent reported a state this build does not know.
     Unknown,
-    /// No Station is installed on the host.
+    /// No Conn Server is installed on the host.
     Missing,
-    /// The host verified, installed or runs a Station other than the active one, or a running
+    /// The host verified, installed or runs a Conn Server other than the active one, or a running
     /// Instance's Conn Server was last reconciled against another host release.
     Outdated,
     /// The host install is corrupt, or reconciling a running Instance's Conn Server failed.
     Failed,
-    /// The host runs the active Station, but a running Instance's Conn Server waits for its
+    /// The host runs the active Conn Server, but a running Instance's Conn Server waits for its
     /// active turns to end (or for a working turn probe) before an idle restart onto it.
     Deferred,
-    /// The host verified and runs the active Station, and no running Instance waits on it. A
-    /// Technician that reports no [`orbit_proto::station::StationObservation`] is current once its
+    /// The host verified and runs the active Conn Server, and no running Instance waits on it. A
+    /// Orbit Agent that reports no [`orbit_proto::conn_server::ConnServerObservation`] is current once its
     /// verified digest matches.
     Current,
 }
 
-impl StationRollout {
+impl ConnServerRollout {
     /// The word the rollout report and logs use.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -1299,7 +1305,7 @@ impl StationRollout {
     }
 
     /// Whether a scoped `app-dev` converge can advance the node. A deferred Conn Server restarts
-    /// on the Technician's own idle sweep, never on a converge, and an unreadable install gives a
+    /// on the Orbit Agent's own idle sweep, never on a converge, and an unreadable install gives a
     /// converge nothing to compare.
     #[must_use]
     pub fn needs_converge(self) -> bool {
@@ -1307,62 +1313,64 @@ impl StationRollout {
     }
 }
 
-/// Classifies `observed` (a fresh report, or `None`) against the active Station digest `target`
-/// ([`orbit_proto::station::StationIdentity::digest`]).
+/// Classifies `observed` (a fresh report, or `None`) against the active Conn Server digest `target`
+/// ([`orbit_proto::conn_server::ConnServerIdentity::digest`]).
 ///
-/// [`NodeState::station`] stays the source of the verified identity; the optional
+/// [`NodeState::conn_server`] stays the source of the verified identity; the optional
 /// [`NodeState::conn_server_observation`] adds what the host actually runs and each running
-/// Instance's outcome. An older Technician omits it and is judged by the digest alone.
+/// Instance's outcome. An older Orbit Agent omits it and is judged by the digest alone.
 #[must_use]
-pub fn station_rollout(target: &str, observed: Option<&NodeState>) -> StationRollout {
-    use orbit_proto::station::{InstanceStationState, StationInstall};
+pub fn conn_server_rollout(target: &str, observed: Option<&NodeState>) -> ConnServerRollout {
+    use orbit_proto::conn_server::{ConnServerInstall, InstanceConnServerState};
 
     let Some(state) = observed else {
-        return StationRollout::Unknown;
+        return ConnServerRollout::Unknown;
     };
     let verified = state.conn_server.as_deref() == Some(target);
     let Some(observation) = state.conn_server_observation.as_ref() else {
         return if verified {
-            StationRollout::Current
+            ConnServerRollout::Current
         } else if state.conn_server.is_none() {
-            StationRollout::Missing
+            ConnServerRollout::Missing
         } else {
-            StationRollout::Outdated
+            ConnServerRollout::Outdated
         };
     };
     match observation.install {
-        StationInstall::Missing => return StationRollout::Missing,
-        StationInstall::Corrupt => return StationRollout::Failed,
-        _ if !verified => return StationRollout::Outdated,
-        StationInstall::Unavailable | StationInstall::Unknown => return StationRollout::Unknown,
-        StationInstall::Mismatched => return StationRollout::Outdated,
-        StationInstall::Current => {}
+        ConnServerInstall::Missing => return ConnServerRollout::Missing,
+        ConnServerInstall::Corrupt => return ConnServerRollout::Failed,
+        _ if !verified => return ConnServerRollout::Outdated,
+        ConnServerInstall::Unavailable | ConnServerInstall::Unknown => {
+            return ConnServerRollout::Unknown;
+        }
+        ConnServerInstall::Mismatched => return ConnServerRollout::Outdated,
+        ConnServerInstall::Current => {}
     }
     let instances = observation.instances.values();
     if instances
         .clone()
-        .any(|i| i.state == InstanceStationState::Failed)
+        .any(|i| i.state == InstanceConnServerState::Failed)
     {
-        return StationRollout::Failed;
+        return ConnServerRollout::Failed;
     }
-    // An outcome recorded against another host release predates the active Station.
+    // An outcome recorded against another host release predates the active Conn Server.
     if instances.clone().any(|i| {
         i.target
             .as_ref()
             .is_some_and(|t| observation.active.as_ref() != Some(t))
     }) {
-        return StationRollout::Outdated;
+        return ConnServerRollout::Outdated;
     }
     if instances.clone().any(|i| i.state.is_deferred()) {
-        return StationRollout::Deferred;
+        return ConnServerRollout::Deferred;
     }
     if instances
         .clone()
-        .any(|i| i.state == InstanceStationState::Unknown)
+        .any(|i| i.state == InstanceConnServerState::Unknown)
     {
-        return StationRollout::Unknown;
+        return ConnServerRollout::Unknown;
     }
-    StationRollout::Current
+    ConnServerRollout::Current
 }
 
 /// What a node should have now: every assigned role that is not being removed, and every Tool
@@ -1386,8 +1394,8 @@ pub fn desired(
         pki: None,
         runtimes: None,
         mail: None,
-        station: None,
-        host_station: None,
+        conn_server: None,
+        host_conn_server: None,
         provider_clis: provider_clis.cloned(),
         fleet_root_ca: fleet_root_ca.map(str::to_owned),
         transport_ports: None,
@@ -1641,7 +1649,8 @@ pub struct Plan {
     pub provider_cli: bool,
     /// Update the already running standalone service.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub host_station: bool,
+    #[serde(rename = "host_station")]
+    pub host_conn_server: bool,
     /// Roles to send, in [`ROLES`] order.
     pub roles: Vec<String>,
     /// `tool.converge` inputs of the Tools to send.
@@ -1666,7 +1675,7 @@ pub struct Plan {
 }
 
 /// Roles an agent built before them refuses (`unknown role`), failing the whole `node.converge` and with it the
-/// Tool update that would bring a newer agent. The Gateway sends such a role only to an agent whose report lists it
+/// Tool update that would bring a newer agent. The Hub sends such a role only to an agent whose report lists it
 /// in `known_roles` (every agent built with the role in [`orbit_proto::ROLES`] does), or that already reports it
 /// installed.
 pub const AGENT_ANNOUNCED_ROLES: &[&str] = &["mail-dev", "dns", orbit_proto::HUB_ROLE];
@@ -1693,7 +1702,7 @@ impl Plan {
     /// Whether this plan needs a `node.converge` order, independent of Tools.
     pub fn has_node_work(&self) -> bool {
         self.macos_settings.is_some()
-            || self.host_station
+            || self.host_conn_server
             || self.provider_cli
             || !self.roles.is_empty()
             || self.firewall
@@ -1728,13 +1737,13 @@ pub fn plan(
             })
     });
     let mut out = Plan {
-        host_station: desired
-            .host_station
+        host_conn_server: desired
+            .host_conn_server
             .as_deref()
-            .and_then(|sha| host_station_rollout(sha, reported))
-            .is_some_and(StationRollout::needs_converge),
+            .and_then(|sha| host_conn_server_rollout(sha, reported))
+            .is_some_and(ConnServerRollout::needs_converge),
         // A host Conn service asks for provider work, or its machine holds another approved set than the Hub's. Its
-        // own report says it has one: the service need not be a Station the Hub can replace.
+        // own report says it has one: the service need not be a Conn Server the Hub can replace.
         provider_cli: reported.is_some_and(|s| {
             s.conn_server_observation
                 .as_ref()
@@ -1911,7 +1920,7 @@ mod tests {
             ..Default::default()
         };
         state.roles.clear();
-        // It runs outside the Station release tree, so the Station observation names no host.
+        // It runs outside the Conn Server release tree, so the Conn Server observation names no host.
         state.provider_clis = Some(Report {
             approved: Some(earlier.digest()),
             held: None,
@@ -1950,25 +1959,26 @@ mod tests {
     }
 
     #[test]
-    fn host_station_rollout_plans_independent_host_and_instance_work() {
-        use orbit_proto::station::{
-            HostStationObservation, HostStationOutcome as H, StationInstall, StationObservation,
+    fn host_conn_server_rollout_plans_independent_host_and_instance_work() {
+        use orbit_proto::conn_server::{
+            ConnServerInstall, ConnServerObservation, HostConnServerObservation,
+            HostConnServerOutcome as H,
         };
         let mut state = observed();
         state.roles.clear();
         let mut wanted = Desired {
-            host_station: Some("new".into()),
-            station: Some("target".into()),
+            host_conn_server: Some("new".into()),
+            conn_server: Some("target".into()),
             ..Default::default()
         };
-        let report = |active: &str, outcome| StationObservation {
-            host: Some(HostStationObservation {
+        let report = |active: &str, outcome| ConnServerObservation {
+            host: Some(HostConnServerObservation {
                 active: Some(active.into()),
                 healthy: true,
                 outcome,
             }),
             provider_cli_pending: false,
-            install: StationInstall::Current,
+            install: ConnServerInstall::Current,
             active: Some("new".into()),
             instances: BTreeMap::new(),
         };
@@ -1981,7 +1991,7 @@ mod tests {
         for outcome in [H::Ready, H::Deferred, H::Failed] {
             state.conn_server_observation = Some(report("old", outcome));
             let work = plan(&wanted, Some(&state), None, false);
-            assert!(work.has_node_work() && work.host_station && work.roles.is_empty());
+            assert!(work.has_node_work() && work.host_conn_server && work.roles.is_empty());
         }
         wanted.roles.push("app-dev".into());
         state.roles.insert("app-dev".into(), role(true));
@@ -1994,22 +2004,22 @@ mod tests {
             state.conn_server_observation = Some(report(host, H::Ready));
             state.conn_server = Some(runtime.into());
             let work = plan(&wanted, Some(&state), None, false);
-            assert_eq!(work.host_station, update_host);
+            assert_eq!(work.host_conn_server, update_host);
             assert_eq!(!work.roles.is_empty(), update_app);
         }
         state.conn_server_observation.as_mut().unwrap().host = None;
         state.conn_server = None;
         let work = plan(&wanted, Some(&state), None, false);
         assert_eq!(work.roles, ["app-dev"]);
-        assert!(!work.host_station);
+        assert!(!work.host_conn_server);
     }
 
     #[test]
-    fn host_station_rollout_newly_actionable_report_and_pending_reload_are_independent() {
+    fn host_conn_server_rollout_newly_actionable_report_and_pending_reload_are_independent() {
         let mut state = observed();
         state.roles.clear();
         let wanted = Desired {
-            host_station: Some("new".into()),
+            host_conn_server: Some("new".into()),
             ..Default::default()
         };
         let report = |outcome: &str, healthy: bool, pending: bool| {
@@ -2028,15 +2038,15 @@ mod tests {
         let reload = report("unknown", false, true);
         let ready = report("ready", true, false);
         for before in [&state, &inactive, &unknown, &reload] {
-            assert!(host_station_wake(Some(before), &ready));
+            assert!(host_conn_server_wake(Some(before), &ready));
         }
-        assert!(!host_station_wake(Some(&ready), &ready));
-        assert!(!host_station_wake(Some(&state), &unknown));
-        assert!(host_station_wake(Some(&unknown), &reload));
-        assert!(!host_station_wake(Some(&reload), &reload));
+        assert!(!host_conn_server_wake(Some(&ready), &ready));
+        assert!(!host_conn_server_wake(Some(&state), &unknown));
+        assert!(host_conn_server_wake(Some(&unknown), &reload));
+        assert!(!host_conn_server_wake(Some(&reload), &reload));
         let repair = plan(&wanted, Some(&reload), None, false);
-        assert!(repair.provider_cli && repair.has_node_work() && !repair.host_station);
-        assert!(plan(&wanted, Some(&ready), None, false).host_station);
+        assert!(repair.provider_cli && repair.has_node_work() && !repair.host_conn_server);
+        assert!(plan(&wanted, Some(&ready), None, false).host_conn_server);
     }
 
     #[test]
@@ -2044,10 +2054,10 @@ mod tests {
         let mut state = observed();
         let wanted = Desired::default();
         for pending in [false, true, false] {
-            state.conn_server_observation = Some(orbit_proto::station::StationObservation {
+            state.conn_server_observation = Some(orbit_proto::conn_server::ConnServerObservation {
                 host: None,
                 provider_cli_pending: pending,
-                install: orbit_proto::station::StationInstall::Missing,
+                install: orbit_proto::conn_server::ConnServerInstall::Missing,
                 active: None,
                 instances: BTreeMap::new(),
             });
@@ -2982,31 +2992,31 @@ mod tests {
     }
 
     #[test]
-    fn station_digest_drift_scopes_only_to_app_dev_and_ignores_when_unconfigured() {
+    fn conn_server_digest_drift_scopes_only_to_app_dev_and_ignores_when_unconfigured() {
         let mut state = observed();
         state.roles = BTreeMap::from([
             ("database".into(), role(true)),
             ("app-dev".into(), role(true)),
             ("app-prod".into(), role(true)),
         ]);
-        let desired_digest = orbit_proto::station::StationIdentity {
+        let desired_digest = orbit_proto::conn_server::ConnServerIdentity {
             commit: "a".repeat(40),
             sha256: "1".repeat(64),
             bytes: 4096,
         }
         .digest();
-        let older_digest = orbit_proto::station::StationIdentity {
+        let older_digest = orbit_proto::conn_server::ConnServerIdentity {
             commit: "b".repeat(40),
             sha256: "2".repeat(64),
             bytes: 4096,
         }
         .digest();
 
-        // 1. No active S3 station (`desired.station = None`) -> zero false drift whether
+        // 1. No active S3 Conn Server (`desired.conn_server = None`) -> zero false drift whether
         //    observed.conn_server is None or Some(...).
         let unconfigured = Desired {
             roles: vec!["database".into(), "app-dev".into(), "app-prod".into()],
-            station: None,
+            conn_server: None,
             ..Default::default()
         };
         assert!(plan(&unconfigured, Some(&state), None, false).is_empty());
@@ -3018,22 +3028,22 @@ mod tests {
         state.conn_server = Some(older_digest.clone());
         assert!(plan(&unconfigured, Some(&state), None, false).is_empty());
 
-        // 2. Active S3 station configured (`desired.station = Some(desired_digest)`), node reports
+        // 2. Active S3 Conn Server configured (`desired.conn_server = Some(desired_digest)`), node reports
         //    older digest or None -> ONLY `app-dev` is drifted/planned; `database` & `app-prod`
         //    stay in_sync/unchanged.
-        let with_station = Desired {
+        let with_conn_server = Desired {
             roles: vec!["database".into(), "app-dev".into(), "app-prod".into()],
-            station: Some(desired_digest.clone()),
+            conn_server: Some(desired_digest.clone()),
             ..Default::default()
         };
-        for observed_station in [None, Some(older_digest)] {
-            state.conn_server = observed_station;
-            let p = plan(&with_station, Some(&state), None, false);
+        for observed_conn_server in [None, Some(older_digest)] {
+            state.conn_server = observed_conn_server;
+            let p = plan(&with_conn_server, Some(&state), None, false);
             assert_eq!(p.roles, vec!["app-dev"]);
             assert!(p.unchanged.contains(&"role:database".to_owned()));
             assert!(p.unchanged.contains(&"role:app-prod".to_owned()));
 
-            let drift_items = items(&with_station, Some(&state));
+            let drift_items = items(&with_conn_server, Some(&state));
             let by_role: HashMap<&str, &Item> = drift_items
                 .iter()
                 .map(|i| (i.resource.as_str(), i))
@@ -3044,99 +3054,100 @@ mod tests {
             assert_eq!(by_role["app-dev"].observed.as_deref(), Some("changed"));
         }
 
-        // 3. Node reports matching Station digest -> everything in sync / unchanged.
+        // 3. Node reports matching Conn Server digest -> everything in sync / unchanged.
         state.conn_server = Some(desired_digest.clone());
-        assert!(plan(&with_station, Some(&state), None, false).is_empty());
+        assert!(plan(&with_conn_server, Some(&state), None, false).is_empty());
         assert!(
-            items(&with_station, Some(&state))
+            items(&with_conn_server, Some(&state))
                 .iter()
                 .all(|item| item.matches)
         );
 
-        // 4. A matching digest with a deferred Instance needs no converge: the Technician restarts
+        // 4. A matching digest with a deferred Instance needs no converge: the Orbit Agent restarts
         //    it when idle. A failed Instance restart or a host running another release does.
-        use orbit_proto::station::{
-            InstanceStation, InstanceStationState, StationInstall, StationObservation,
+        use orbit_proto::conn_server::{
+            ConnServerInstall, ConnServerObservation, InstanceConnServer, InstanceConnServerState,
         };
         let release = "1".repeat(64);
         let older_release = "2".repeat(64);
-        let with_instance = |install, active: &str, state, target: &str| StationObservation {
+        let with_instance = |install, active: &str, state, target: &str| ConnServerObservation {
             host: None,
             provider_cli_pending: false,
             install,
             active: Some(active.to_owned()),
             instances: BTreeMap::from([(
                 7,
-                InstanceStation {
+                InstanceConnServer {
                     state,
                     target: Some(target.to_owned()),
                 },
             )]),
         };
         state.conn_server_observation = Some(with_instance(
-            StationInstall::Current,
+            ConnServerInstall::Current,
             &release,
-            InstanceStationState::DeferredBusy,
+            InstanceConnServerState::DeferredBusy,
             &release,
         ));
-        assert!(plan(&with_station, Some(&state), None, false).is_empty());
+        assert!(plan(&with_conn_server, Some(&state), None, false).is_empty());
         for drifted in [
             with_instance(
-                StationInstall::Current,
+                ConnServerInstall::Current,
                 &release,
-                InstanceStationState::Failed,
+                InstanceConnServerState::Failed,
                 &release,
             ),
             with_instance(
-                StationInstall::Mismatched,
+                ConnServerInstall::Mismatched,
                 &older_release,
-                InstanceStationState::Current,
+                InstanceConnServerState::Current,
                 &older_release,
             ),
         ] {
             state.conn_server_observation = Some(drifted);
             assert_eq!(
-                plan(&with_station, Some(&state), None, false).roles,
+                plan(&with_conn_server, Some(&state), None, false).roles,
                 vec!["app-dev"]
             );
         }
 
         // 5. NodeStates collects digests and actual host releases across known nodes.
         state.conn_server_observation = Some(with_instance(
-            StationInstall::Current,
+            ConnServerInstall::Current,
             &release,
-            InstanceStationState::DeferredBusy,
+            InstanceConnServerState::DeferredBusy,
             &older_release,
         ));
         let states = NodeStates::default();
         states.record(state, Utc::now());
         assert_eq!(
-            states.reported_station_digests(),
+            states.reported_conn_server_digests(),
             BTreeSet::from([desired_digest])
         );
         assert_eq!(
-            states.reported_station_releases(),
+            states.reported_conn_server_releases(),
             BTreeSet::from([release, older_release])
         );
     }
 
     #[test]
-    fn station_rollout_separates_missing_outdated_deferred_failed_current_and_unknown() {
-        use orbit_proto::station::{
-            InstanceStation, InstanceStationState as I, StationInstall as H, StationObservation,
+    fn conn_server_rollout_separates_missing_outdated_deferred_failed_current_and_unknown() {
+        use orbit_proto::conn_server::{
+            ConnServerInstall as H, ConnServerObservation, InstanceConnServer,
+            InstanceConnServerState as I,
         };
 
         let target = "t".repeat(64);
         let release = "1".repeat(64);
         let older = "2".repeat(64);
-        let classify = |station: Option<&str>, observation: Option<StationObservation>| {
+        let classify = |conn_server: Option<&str>, observation: Option<ConnServerObservation>| {
             let mut state = observed();
-            state.conn_server = station.map(str::to_owned);
+            state.conn_server = conn_server.map(str::to_owned);
             state.conn_server_observation = observation;
-            station_rollout(&target, Some(&state))
+            conn_server_rollout(&target, Some(&state))
         };
         let host = |install, active: Option<&str>, instances: &[(I, Option<&str>)]| {
-            Some(StationObservation {
+            Some(ConnServerObservation {
                 host: None,
                 provider_cli_pending: false,
                 install,
@@ -3147,7 +3158,7 @@ mod tests {
                     .map(|(id, (state, t))| {
                         (
                             id as u64,
-                            InstanceStation {
+                            InstanceConnServer {
                                 state: *state,
                                 target: t.map(str::to_owned),
                             },
@@ -3160,44 +3171,47 @@ mod tests {
         let r = Some(release.as_str());
 
         // No fresh report.
-        assert_eq!(station_rollout(&target, None), StationRollout::Unknown);
-        // Older Technicians: the verified digest alone.
-        assert_eq!(classify(t, None), StationRollout::Current);
-        assert_eq!(classify(None, None), StationRollout::Missing);
-        assert_eq!(classify(Some("other"), None), StationRollout::Outdated);
+        assert_eq!(
+            conn_server_rollout(&target, None),
+            ConnServerRollout::Unknown
+        );
+        // Older Orbit Agents: the verified digest alone.
+        assert_eq!(classify(t, None), ConnServerRollout::Current);
+        assert_eq!(classify(None, None), ConnServerRollout::Missing);
+        assert_eq!(classify(Some("other"), None), ConnServerRollout::Outdated);
         // Host install states.
         assert_eq!(
             classify(None, host(H::Missing, None, &[])),
-            StationRollout::Missing
+            ConnServerRollout::Missing
         );
         assert_eq!(
             classify(t, host(H::Corrupt, None, &[])),
-            StationRollout::Failed
+            ConnServerRollout::Failed
         );
         assert_eq!(
             classify(t, host(H::Mismatched, r, &[])),
-            StationRollout::Outdated
+            ConnServerRollout::Outdated
         );
         assert_eq!(
             classify(Some("other"), host(H::Current, r, &[])),
-            StationRollout::Outdated
+            ConnServerRollout::Outdated
         );
         assert_eq!(
             classify(t, host(H::Unavailable, None, &[])),
-            StationRollout::Unknown
+            ConnServerRollout::Unknown
         );
         assert_eq!(
             classify(t, host(H::Unknown, r, &[])),
-            StationRollout::Unknown
+            ConnServerRollout::Unknown
         );
         // An unreadable host whose verified digest is not the target still needs a converge.
         assert_eq!(
             classify(Some("other"), host(H::Unavailable, None, &[])),
-            StationRollout::Outdated
+            ConnServerRollout::Outdated
         );
         assert_eq!(
             classify(t, host(H::Current, r, &[])),
-            StationRollout::Current
+            ConnServerRollout::Current
         );
         // Instances.
         assert_eq!(
@@ -3205,44 +3219,44 @@ mod tests {
                 t,
                 host(H::Current, r, &[(I::Current, r), (I::DeferredBusy, r)])
             ),
-            StationRollout::Deferred
+            ConnServerRollout::Deferred
         );
         assert_eq!(
             classify(t, host(H::Current, r, &[(I::DeferredProbeFailed, r)])),
-            StationRollout::Deferred
+            ConnServerRollout::Deferred
         );
         assert_eq!(
             classify(
                 t,
                 host(H::Current, r, &[(I::DeferredBusy, r), (I::Failed, r)])
             ),
-            StationRollout::Failed
+            ConnServerRollout::Failed
         );
         assert_eq!(
             classify(
                 t,
                 host(H::Current, r, &[(I::Current, Some(older.as_str()))])
             ),
-            StationRollout::Outdated
+            ConnServerRollout::Outdated
         );
         assert_eq!(
             classify(t, host(H::Current, r, &[(I::Unknown, r)])),
-            StationRollout::Unknown
+            ConnServerRollout::Unknown
         );
         assert_eq!(
             classify(
                 t,
                 host(H::Current, r, &[(I::Current, r), (I::Current, None)])
             ),
-            StationRollout::Current
+            ConnServerRollout::Current
         );
 
-        assert!(StationRollout::Missing.needs_converge());
-        assert!(StationRollout::Outdated.needs_converge());
-        assert!(StationRollout::Failed.needs_converge());
-        assert!(!StationRollout::Deferred.needs_converge());
-        assert!(!StationRollout::Unknown.needs_converge());
-        assert!(!StationRollout::Current.needs_converge());
+        assert!(ConnServerRollout::Missing.needs_converge());
+        assert!(ConnServerRollout::Outdated.needs_converge());
+        assert!(ConnServerRollout::Failed.needs_converge());
+        assert!(!ConnServerRollout::Deferred.needs_converge());
+        assert!(!ConnServerRollout::Unknown.needs_converge());
+        assert!(!ConnServerRollout::Current.needs_converge());
     }
 
     fn managed_node() -> db::Node {
@@ -3477,7 +3491,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_from_older_technicians_are_unknown() {
+    fn reports_from_older_agents_are_unknown() {
         let node = managed_node();
         let legacy: NodeState = serde_json::from_value(serde_json::json!({
             "node": "n1", "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": ""
@@ -3508,7 +3522,7 @@ mod tests {
         assert_eq!(health.configured_target.as_deref(), Some(CONFIGURED));
         assert_eq!(health.target_matches, Some(true));
 
-        // A Technician that sent credentials anyway never gets them shown.
+        // An Orbit Agent that sent credentials anyway never gets them shown.
         report.broker.as_mut().unwrap().target =
             Some("tls://node:SUAsekretseed@10.9.0.2:4443, nats://10.6.0.1:4222".into());
         let health = broker_health(&node, Liveness::Online, Some(&report), configured);

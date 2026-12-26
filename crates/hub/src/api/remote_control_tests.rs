@@ -1,4 +1,4 @@
-//! `remote-control:token` through the Gateway's real router: admission by a grant to the Instance's node or Gateway
+//! `remote-control:token` through the Hub's real router: admission by a grant to the Instance's node or Hub
 //! authority, the macOS `VMPal` and lifecycle checks, the typed refusals read with the shared decoder, and a token the
 //! guest's offline verifier accepts. Every fixture is synthetic and in memory; no node answers.
 
@@ -17,7 +17,7 @@ use orbit_hub_shared_operations::{
 use orbit_proto::remote_control::{DeviceScope, Rejection, Scope, verify, verify_device};
 use serde_json::{Value, json};
 
-use super::tests::{GatewayRequests, SERVING_NODE, instance_on, operation_count, state};
+use super::tests::{HubRequests, SERVING_NODE, instance_on, operation_count, state};
 use crate::db::{self, instances as idb};
 
 const ADMIN: &str = "admin";
@@ -52,7 +52,7 @@ const PORTS: (u16, u16) = (3800, 3899);
 
 /// macOS `VMPal` Instances on node `mac` (active, failed and asleep), each with its Conn and Remote Control ports, an
 /// active one created before Remote Control had its own port, a Linux Instance on the same node, and the peers:
-/// `admin` with Gateway authority, `viewer` with a grant to `mac`, `outsider` with a grant to another node only.
+/// `admin` with Hub authority, `viewer` with a grant to `mac`, `outsider` with a grant to another node only.
 async fn fixture() -> Fixture {
     super::tests::record_serving().await;
     for (node, ip) in [("mac", "10.0.0.20"), ("other", "10.0.0.21")] {
@@ -201,9 +201,9 @@ async fn remote_control_token_is_registered_as_defined_and_http_only(_app: Appli
     );
 }
 
-/// A grant to the Instance's node, or Gateway authority, gets a token the guest verifies offline. No Operation.
+/// A grant to the Instance's node, or Hub authority, gets a token the guest verifies offline. No Operation.
 #[laravel::test(app = crate::app::testing_mcp)]
-async fn remote_control_token_issued_for_a_grant_and_for_gateway_authority(app: Application) {
+async fn remote_control_token_issued_for_a_grant_and_for_hub_authority(app: Application) {
     let f = fixture().await;
     let before = operation_count().await;
     let viewer = issue(&app, f.vm, VIEWER_IP).await;
@@ -226,7 +226,7 @@ async fn remote_control_token_refused_without_a_grant(app: Application) {
     );
 }
 
-/// A Linux Instance has no Remote Control: `409 node.unsupported_platform`, even with a grant and Gateway authority.
+/// A Linux Instance has no Remote Control: `409 node.unsupported_platform`, even with a grant and Hub authority.
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn remote_control_token_refused_for_a_non_macos_instance(app: Application) {
     let f = fixture().await;
@@ -236,7 +236,7 @@ async fn remote_control_token_refused_for_a_non_macos_instance(app: Application)
 }
 
 /// A VM created before Remote Control had its own port has no route to connect to: `409 remote_control.unavailable`,
-/// for a grant and for Gateway authority alike. It stays as it is; nothing is reserved for it.
+/// for a grant and for Hub authority alike. It stays as it is; nothing is reserved for it.
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn remote_control_token_refused_for_a_clone_without_a_remote_control_port(app: Application) {
     let f = fixture().await;
@@ -262,7 +262,7 @@ async fn remote_control_token_refused_for_a_stopped_instance(app: Application) {
     }
 }
 
-/// An unknown Instance is `404 not_found` for Gateway authority. Without it, admission finds no node to check a grant
+/// An unknown Instance is `404 not_found` for Hub authority. Without it, admission finds no node to check a grant
 /// against and refuses first, so the answer never shows whether the Instance exists.
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn remote_control_token_refused_for_an_unknown_instance(app: Application) {
@@ -461,7 +461,7 @@ fn device_refused(response: &Http, expected: &ErrorCode) {
     assert_eq!(code, expected);
 }
 
-/// A managed Mac at `ip`, online, with `settings`. It holds the fake agent's seal key when the Gateway has one: the first
+/// A managed Mac at `ip`, online, with `settings`. It holds the fake agent's seal key when the Hub has one: the first
 /// heartbeat would otherwise record another, and no order could be opened.
 async fn managed_mac(name: &str, ip: &str, settings: orbit_proto::RoleSettings) {
     db::insert_node(name, ip, &[], Utc::now()).await.unwrap();
@@ -472,10 +472,10 @@ async fn managed_mac(name: &str, ip: &str, settings: orbit_proto::RoleSettings) 
     db::node_settings::set_settings(name, &settings)
         .await
         .unwrap();
-    let gateway = laravel::container::resolve::<crate::AppState>()
+    let app_state = laravel::container::resolve::<crate::AppState>()
         .await
         .unwrap();
-    if let Some(agent) = gateway.bus.agent() {
+    if let Some(agent) = app_state.bus.agent() {
         db::record_seal_key(name, &agent.seal_key(name))
             .await
             .unwrap();
@@ -593,8 +593,8 @@ async fn devices_token_needs_a_grant_the_switch_and_an_online_mac(app: Applicati
         );
     }
     assert_eq!(operation_count().await, before, "no Operation is recorded");
-    let gateway = state(&app).await;
-    crate::presence::test_go_offline(&gateway, "mini", Utc::now()).await;
+    let app_state = state(&app).await;
+    crate::presence::test_go_offline(&app_state, "mini", Utc::now()).await;
     device_refused(
         &device_token(&app, "mini", read, VIEWER_IP).await,
         &devices_op::OFFLINE,
@@ -665,7 +665,7 @@ async fn devices_switch_waits_for_a_reserved_relay_port(app: Application) {
     assert_eq!(enable().await.status(), StatusCode::OK);
 }
 
-/// A Gateway whose Macs answer every order.
+/// A Hub whose Macs answer every order.
 fn with_mac_agent() -> Application {
     crate::app::testing_mcp_with(|state| {
         let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"dropped": 0})));
@@ -691,8 +691,8 @@ async fn devices_grant_loss_notifies_the_mac_with_screen_off(app: Application) {
     )
     .await;
     peer(VIEWER, "10.44.0.42", &["mini"]).await;
-    let gateway = state(&app).await;
-    let agent = gateway.bus.agent().unwrap();
+    let app_state = state(&app).await;
+    let agent = app_state.bus.agent().unwrap();
     let removed = app
         .request(
             Method::DELETE,
@@ -750,8 +750,8 @@ async fn devices_self_grant_loss_drops_the_macs_own_viewer(app: Application) {
     assert_eq!(issued.status, StatusCode::OK, "{}", issued.json);
 
     access(Method::DELETE).await;
-    let gateway = state(&app).await;
-    let drops: Vec<_> = gateway
+    let app_state = state(&app).await;
+    let drops: Vec<_> = app_state
         .bus
         .agent()
         .unwrap()
@@ -771,7 +771,7 @@ async fn devices_self_grant_loss_drops_the_macs_own_viewer(app: Application) {
 }
 
 /// An operator Mac without an agent can have Simulators on. Nothing can be sent to it, so it never holds up another
-/// peer's identity change, removal or Gateway grant, through the real sender. An enrolled Mac still hears of each, with
+/// peer's identity change, removal or Hub grant, through the real sender. An enrolled Mac still hears of each, with
 /// Screen off and while it is offline.
 #[laravel::test(app = with_mac_agent)]
 async fn devices_on_an_agentless_mac_never_block_unrelated_revocations(app: Application) {
@@ -787,9 +787,9 @@ async fn devices_on_an_agentless_mac_never_block_unrelated_revocations(app: Appl
         .await
         .unwrap();
     managed_mac("mini", "10.44.0.9", devices).await;
-    let gateway = state(&app).await;
-    crate::presence::test_go_offline(&gateway, "mini", Utc::now()).await;
-    let agent = gateway.bus.agent().unwrap();
+    let app_state = state(&app).await;
+    crate::presence::test_go_offline(&app_state, "mini", Utc::now()).await;
+    let agent = app_state.bus.agent().unwrap();
 
     for (method, path, body, address) in [
         (
@@ -838,7 +838,7 @@ async fn devices_on_an_agentless_mac_never_block_unrelated_revocations(app: Appl
     }
 }
 
-/// The settings route is Gateway-only whatever its body holds, through the real admission. A grant to the node still
+/// The settings route is Hub-only whatever its body holds, through the real admission. A grant to the node still
 /// reaches the general update.
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn devices_settings_route_refuses_a_node_only_grant_for_any_setting(app: Application) {

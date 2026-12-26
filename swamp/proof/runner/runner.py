@@ -13,7 +13,7 @@ Subcommands:
   slice    --families ...           Run every matching cases file under swamp/proof and emit a combined report
 
 Before any case runs (after reset and setup), the runner attests the fleet: the SHA-256 of /proc/<MainPID>/exe of
-the Hub and each participating Technician against the staged builds, and the active role of every node. Receipts
+the Hub and each participating Orbit Agent against the staged builds, and the active role of every node. Receipts
 record that evidence with the case's fixture digest and the run's identity (positive, control or candidate). A stale
 binary, unobservable evidence (MainPID 0) or a negative candidate without a matched control (same fixture digest,
 participants, roles and running binaries) is an infrastructure failure (`unrun`), never a product result.
@@ -469,7 +469,7 @@ def command_setup(args):
     root = Path(args.evidence or fleet_module.evidence_root())
     try:
         fleet = fleet_module.from_environment()
-        fleet.wait_gateway_ready()
+        fleet.wait_hub_ready()
     except fleet_module.FleetError as error:
         print(json.dumps({'batch': args.batch, 'setup': 'failed', 'secs': 0, 'failed': [str(error)]}))
         return 1
@@ -654,7 +654,7 @@ def run_job(operation, cases_file, batches_file, *, batch_filter=None, case_filt
             entry['secs']['reset'] = round(time.monotonic() - at, 1)
         else:
             try:
-                fleet.wait_gateway_ready(seconds=ready_seconds)
+                fleet.wait_hub_ready(seconds=ready_seconds)
             except fleet_module.FleetError as error:
                 results += [{'id': c.id, 'batch': name, 'verdict': 'unrun', 'cause': 'infrastructure', 'secs': 0, 'failed': [f'gateway ready: {error}']} for c in cases]
                 continue
@@ -803,7 +803,7 @@ def slice5_fleet(host):
             'VERSION_ID="26.04"' not in Path('/etc/os-release').read_text().splitlines()):
         raise spec_module.SpecError('clone marker must identify this host and an Ubuntu 26.04 fan-out clone')
     if any(key.startswith(('ORBIT_PROOF_', 'INCUS_')) for key in os.environ):
-        raise spec_module.SpecError('Slice 5 uses the clone-local Incus and Gateway configuration')
+        raise spec_module.SpecError('Slice 5 uses the clone-local Incus and Hub configuration')
     remote = subprocess.run(['incus', 'remote', 'get-default'], capture_output=True, text=True, timeout=10)
     if remote.returncode or remote.stdout.strip() != 'local':
         raise spec_module.SpecError('Slice 5 requires the local Incus remote')

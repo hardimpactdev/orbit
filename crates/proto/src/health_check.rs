@@ -1,5 +1,5 @@
 //! Shared `health_check` contract for Process upgrades and Tool dependent checks.
-//! Both the Gateway API and the node agent validate against this one rule.
+//! Both the Hub API and the node agent validate against this one rule.
 
 use serde::{Deserialize, Serialize};
 

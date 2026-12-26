@@ -1,4 +1,4 @@
-//! Starts and stops log streams to match the Gateway's list, and publishes their events on NATS.
+//! Starts and stops log streams to match the Hub's list, and publishes their events on NATS.
 //!
 //! Ported from the old Orbit agent's `apps/agent/src/logs/controller.rs` (ADR 0153): the same reconcile, the same
 //! re-sent end for a stream the list still names, and the same fail-closed stop after 60 seconds without a list. The
@@ -219,7 +219,7 @@ pub fn spawn_stream(spec: StreamSpec, queue: Arc<StreamQueue>) -> JoinHandle<()>
 struct Controller<F> {
     hub: Hub,
     /// The reader of each started stream. A reader that has finished keeps its entry with no handle, so the stream is
-    /// not started again while the Gateway still lists it.
+    /// not started again while the Hub still lists it.
     running: BTreeMap<String, Option<JoinHandle<()>>>,
     start: F,
 }
@@ -238,7 +238,7 @@ impl<F: FnMut(StreamSpec, Arc<StreamQueue>) -> JoinHandle<()>> Controller<F> {
         }
         {
             let mut registry = self.hub.registry();
-            // An end still waiting to be sent for a stream the Gateway no longer lists is not needed.
+            // An end still waiting to be sent for a stream the Hub no longer lists is not needed.
             registry.streams.retain(|id, _| listed.contains(id));
             registry.ended.retain(|id, _| listed.contains(id));
         }
@@ -252,7 +252,7 @@ impl<F: FnMut(StreamSpec, Arc<StreamQueue>) -> JoinHandle<()>> Controller<F> {
                 continue;
             }
             if let Some(reason) = registry.ended.remove(&spec.id) {
-                // The Gateway still lists a stream whose end was sent, so the end may have been lost: send it again
+                // The Hub still lists a stream whose end was sent, so the end may have been lost: send it again
                 // instead of reading the source again.
                 let queue = Arc::new(StreamQueue::new(
                     spec.id.clone(),
@@ -396,7 +396,7 @@ mod tests {
         let sent = c_hub.flush(Instant::now());
         assert_eq!(sent[0].1.last().unwrap().event, "log.ended");
         assert!(c_hub.registry().ended.contains_key(&id));
-        // The reader's entry stays, so the stream the Gateway still lists is not read again.
+        // The reader's entry stays, so the stream the Hub still lists is not read again.
         c.reconcile(vec![spec("a")]);
         assert!(c_hub.registry().streams.is_empty());
         // After a fail-closed stop the list names it again: its end goes out once more instead of a new read.

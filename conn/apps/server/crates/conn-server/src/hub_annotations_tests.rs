@@ -865,7 +865,7 @@ async fn annotation_with_an_unmappable_target_is_refused_and_stored_nowhere() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn annotation_hub_404_and_409_map_to_station_errors() {
+async fn annotation_hub_404_and_409_map_to_conn_server_errors() {
     let rig = Rig::new("errors", true, false).await;
     let project = rig.checkout.clone();
     let viewer = AnnotationViewer::Thread(CHECKOUT_THREAD.into());
@@ -993,7 +993,7 @@ async fn annotation_hub_failures_surface_and_never_fall_back_to_sqlite() {
 
     // A Hub this server cannot reach fails managed calls loudly too.
     let unreachable = HubAnnotations::new(
-        Err("the Orbit Gateway address is neither https nor this machine".into()),
+        Err("the Orbit Hub address is neither https nor this machine".into()),
         &rig.environment,
         Arc::new(EngineProjects::new(rig.engine.clone()).serving(rig.dir.join("checkout"))),
         rig.engine.clone(),

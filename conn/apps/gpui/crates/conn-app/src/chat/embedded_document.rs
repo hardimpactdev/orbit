@@ -59,7 +59,7 @@ const FRAME_SANDBOX: &str = "allow-scripts allow-forms";
 const LINK_ACTIVATION: Duration = Duration::from_secs(5);
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
 const MAX_CONFIRMATION_DETAIL_CHARS: usize = 600;
-const NO_ANSWER: &str = "Commander could not ask for approval here.";
+const NO_ANSWER: &str = "Conn could not ask for approval here.";
 
 /// What the owner knows about the document's tool item.
 #[derive(Clone, Debug, PartialEq)]
@@ -284,7 +284,7 @@ impl CallScope {
 
     async fn rpc(&self, tag: &str, extra: Value) -> Result<Value, String> {
         let Some(connection) = &self.connection else {
-            return Err("Commander is not connected.".to_owned());
+            return Err("Conn is not connected.".to_owned());
         };
         connection
             .call_json(tag, self.payload(extra))

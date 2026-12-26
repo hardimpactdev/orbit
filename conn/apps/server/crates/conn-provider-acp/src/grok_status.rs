@@ -1,4 +1,4 @@
-//! Grok's `ServerProvider` entry, probed as T3 probes it (`checkGrokProviderStatus` in
+//! Grok's `ServerProvider` entry, probed as upstream probes it (`checkGrokProviderStatus` in
 //! `packages/provider-grok/src/server/status.ts`, with `buildServerProvider` and
 //! `withInstanceIdentity` from `provider-core`).
 //!
@@ -690,7 +690,7 @@ pub(crate) async fn check_status(
             disabled_probe(),
         );
     }
-    // `processEnv`: the timeout override and the API key are read here, as T3 does; the
+    // `processEnv`: the timeout override and the API key are read here, as upstream does; the
     // probes get it with the probe variables added.
     let merged = merge_environment(context.base_env, &settings.environment);
     let env = probe_environment(&merged);

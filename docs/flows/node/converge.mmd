@@ -9,11 +9,11 @@ sequenceDiagram
   %% lane N icon=server pill=target tone=amber
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane and adds parallel multi-node POST /api/v1/nodes/converge (replacing fleet:converge and fleet:rollout) — Orbit has no CLI and converges fleets directly
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway and NATS JetStream orders/receipts replace Swamp, Ansible phases, CI seed listener, CLI plan, base phase, and run-folder cleanup — whole-action JetStream orders (ADR 0271)
-  participant GW as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub and NATS JetStream orders/receipts replace Swamp, Ansible phases, CI seed listener, CLI plan, base phase, and run-folder cleanup — whole-action JetStream orders (ADR 0271)
+  participant GW as Hub<br/>orbit-hub
   participant B as NATS<br/>message bus
   participant N as Target nodes<br/>orbit-agent on each
-  %% deviation: agent-reported state (orbit_node_state bucket) with role marks and drift replaces Gateway-stored phase digests — drift triggers re-apply instead of end-check failure
+  %% deviation: agent-reported state (orbit_node_state bucket) with role marks and drift replaces Hub-stored phase digests — drift triggers re-apply instead of end-check failure
   N-->>B: Put node state<br/>$KV.orbit_node_state.{node}
   %%> What it carries:
   %%> - for each installed role: the keyed digest of the steps it would run now, the keyed digest of its last successful apply, and the steps that drifted
@@ -23,7 +23,7 @@ sequenceDiagram
   %%> - on every NATS connect, after each action, and when dpkg's status or a role mark changes (checked every 5 s)
   B-->>GW: Record node state<br/>KV watch · kept in memory
   %%> What it does:
-  %%> - the Gateway seeds its view from the `orbit_node_state` bucket (no max age) at start and follows it with a KV watch; the last state stays current while the node is online
+  %%> - the Hub seeds its view from the `orbit_node_state` bucket (no max age) at start and follows it with a KV watch; the last state stays current while the node is online
   C->>GW: node:converge<br/>POST /api/v1/nodes/{node}/converge
   %%> Request:
   %%> - one node: optional `roles` (assigned roles only, no Tools) and `full`
@@ -32,8 +32,8 @@ sequenceDiagram
   %%> - Simulators get `devices.converge` with `settings` (`enabled`, `allow_agents`) and, when enabled, the same `identity`. Hub sends it only to an agent that reports the `devices.converge` capability, and until the Mac reports that order's digest as `device_settings`. The digest covers the identity too, so a new WireGuard address, network or Hub key asks for the order again. An agent without it gets the device Tools alone.
   %%> - with Simulators on, Hub records the device Tools: Homebrew's `node` at any version, then `expo-device-hub` and `agent-device` from npm at the exact versions in `orbit_proto::tool_pins::DEVICE_TOOLS`. After any `devices.converge` receipt it reads the switch again and sends the ones the Mac lacks as one `tool.converge`, in that order. If Simulators went off meanwhile it sends and records none, and the off order follows at once. A converge that a Hub restart interrupted takes back only the Tool records it made pending itself. A device Tool that another caller's open Operation writes is left alone: that Operation sends exactly what its caller asked for, under the same Tool ID. The npm Tools also wait while that Tool is a missing Node. Once it ended, Hub converges the Mac again and restores the pins. That also happens when the other caller's install already returned the wanted version: Hub adopts it at the exact version and pins it without another install. An installed Node is adopted, not upgraded. Hub pins the npm Tools, so nightly maintenance leaves them alone. A Mac with Simulators off gets no device Tool, and turning them off removes none. A Tool that Hub recorded only for Simulators then rests: no converge, drift check or nightly maintenance touches it until they are on again or a caller installs, updates or adopts it, which makes it that caller's own.
   %%> - an empty `roles` list asks for host work only. A managed Mac accepts it without any of these settings and then gets the approved provider CLIs alone. A Mac with such settings also gets those that differ, but no device Tool, also with `full`.
-  %%> - After signed app delivery the Technician writes the identity files and runs install --host in the console session. Updating the app or changing the intent restarts both jobs. An order that repeats the saved intent while the same app version is installed changes nothing: it neither reinstalls the LaunchAgents nor ends a live viewer. The Technician reports not_running until the app connects and its helper answers, then needs_permissions or ready according to all three privacy grants.
-  %%> - Disabling closes the link, boots out both jobs and removes both LaunchAgents and node.json. The bundle stays installed. If the setup record is missing, the Technician recovers the console user and reports the off digest only after cleanup succeeds. A host setup that fails ends the node's order with `remote_control.setup_failed` and its cause, one line of at most 160 characters.
+  %%> - After signed app delivery the Orbit Agent writes the identity files and runs install --host in the console session. Updating the app or changing the intent restarts both jobs. An order that repeats the saved intent while the same app version is installed changes nothing: it neither reinstalls the LaunchAgents nor ends a live viewer. The Orbit Agent reports not_running until the app connects and its helper answers, then needs_permissions or ready according to all three privacy grants.
+  %%> - Disabling closes the link, boots out both jobs and removes both LaunchAgents and node.json. The bundle stays installed. If the setup record is missing, the Orbit Agent recovers the console user and reports the off digest only after cleanup succeeds. A host setup that fails ends the node's order with `remote_control.setup_failed` and its cause, one line of at most 160 characters.
   %%> - a single managed task Mac also accepts `provider_template`, one VM template name without `roles` or `full`: a refresh of the provider CLIs in that template
   %%> - several nodes: `POST /api/v1/nodes/converge` with optional `nodes` (every managed Linux node when absent; a name listed twice is refused) and `full`; the Operation's node is `*`
   %%> - optional `Idempotency-Key` header (replays `202` on matching retry, `409 operation.idempotency_conflict` on mismatch, `422 validation.failed` if invalid)
@@ -68,7 +68,7 @@ sequenceDiagram
     %% path: admitted
     GW-->>C: 202 Accepted<br/>Operation ID · running or queued · poll_after_seconds
     %%> Mac template refresh (`provider_template`):
-    %%> - admits `queued`: the Operation is the refresh's place in the shared Mac FIFO at its `created_at`, kept across a Gateway restart; asking again for the same template and the same approved provider CLIs while one is open answers that Operation, also while the Mac is offline and after a Hub build that changed other packages; a restarted Hub gives an undelivered refresh the set it approves now, so a withdrawn set never reaches a template
+    %%> - admits `queued`: the Operation is the refresh's place in the shared Mac FIFO at its `created_at`, kept across a Hub restart; asking again for the same template and the same approved provider CLIs while one is open answers that Operation, also while the Mac is offline and after a Hub build that changed other packages; a restarted Hub gives an undelivered refresh the set it approves now, so a withdrawn set never reaches a template
     %%> - while queued it holds nothing: no node, no Mac slot, no node lifecycle refusal, no agent update or app delivery to that Mac; tasks queued before it still start on that Mac, and later ones use another Mac that accepts them or wait
     %%> - the Hub also requests it itself, from the moment a rollout first changed the approved set (see `node/provider-rollout`): every minute for each template that a Project's or a waiting task's runner names, on an online Mac with `task_instances` on whose report does not show the template verified for the approved provider CLIs. After a failed refresh the wait before the next one grows from 2 minutes to 1 hour
     %%> - the Mac records which approved set a refresh verified in which template disk, by the disk's VM identity, and reports it per template (`vm_template_clis`). A failed refresh, a replaced disk or another approved set leaves the template unverified, and the Hub starts no new task VM from it (see `task/start`). An Agent from before this record, or one that could not read its templates, reports nothing, and its Mac waits too. Only a Mac without `task_instances` that `runner.node` names is not held back: it gets no refresh
@@ -90,13 +90,13 @@ sequenceDiagram
     %%> - if earlier shared work (such as `instance.deploy`, `instance.create`, `instance.replica`, split attachments, transfers, or database imports) or an independent Tool write holds any target node, admits with `status: queued`, retains its place on every target node so later readers do not overtake it while unrelated nodes proceed, and waits before writing deferred fleet agent pins, planning, or sending orders
     Note over GW: Check the promoted recipe<br/>before any pin or order
     %%> What it does:
-    %%> - roles are always planned from the machine recipe compiled into the Gateway (`crates/core-yaml/core.yaml`); with an active promoted release, its digest is compared with the release's verified `recipe.sha256`
+    %%> - roles are always planned from the machine recipe compiled into the Hub (`crates/core-yaml/core.yaml`); with an active promoted release, its digest is compared with the release's verified `recipe.sha256`
     %%> - an active promotion that binds no verified recipe, or cannot be read, refuses the converge with `release_promotion.recipe_unverified`
-    %%> - a Gateway running the promoted Hub build whose recipe differs from the verified one refuses with `release_promotion.recipe_mismatch`
-    %%> - a Gateway running another build (mid-rollout or after a rollback) plans from its own recipe and records `result.recipe` with `status` `divergent`, the promoted `revision` and `sha256`, and its own `commit` and `sha256`
+    %%> - a Hub running the promoted Hub build whose recipe differs from the verified one refuses with `release_promotion.recipe_mismatch`
+    %%> - a Hub running another build (mid-rollout or after a rollback) plans from its own recipe and records `result.recipe` with `status` `divergent`, the promoted `revision` and `sha256`, and its own `commit` and `sha256`
     Note over GW: Compare each node's state, record the plan<br/>roles · Tools · host
     %%> What it does:
-    %%> - records each node's work as the Operation's `plan` step before it sends anything, and takes each node's order IDs up front; after a Gateway restart the job sends the recorded work under the same IDs, and the agent answers an order it already ran from its journal
+    %%> - records each node's work as the Operation's `plan` step before it sends anything, and takes each node's order IDs up front; after a Hub restart the job sends the recorded work under the same IDs, and the agent answers an order it already ran from its journal
     %%> - a role matches when its last apply used its current steps and nothing has drifted
     %%> - `hub` is held back the same way as `dns`; an agent that knows it moves its record from `gateway` to the ordered name, or back, and finds the role unchanged
     %%> - `dns` is held back (the plan's `held`) until the node's agent says it accepts the role: every node state report from an agent built with `dns` lists it in `known_roles`; an agent from before `dns` lists nothing and keeps converging its other roles, Tools and VPN peers, so it can take the agent update that brings `dns`
@@ -104,19 +104,19 @@ sequenceDiagram
     %%> - an order names the Conn Server pin `conn_server`. An agent that does not announce the capability `names.present` ignores that name, so it gets the pin as `station`; the Hub reads its report's `station` and `station_observation` as `conn_server` and `conn_server_observation`. An updated agent reports both names, so a Hub that was rolled back still sees the node's Conn Server
     %%> - every role is applied again when the node's role settings or certificates differ from what the node reports; only the app roles (`app-dev`, `app-prod`) are applied again when its PHP and Bun runtime set differs
     %%> - a role whose own inputs match gets no work, so a new promoted release, or a carried artifact the node already runs at an older revision, leaves in-sync roles untouched
-    %%> - the host needs work when its firewall policy does not match the Gateway's transport ports or needs a reconcile, or when unattended apt upgrades are still on
-    %%> - Hub compares the running standalone Conn Server and the app-dev runtime independently against one verified Linux Station pin, the newest release Hub mirrored to `linux/conn-server` or, earlier, `linux/station`. An online Linux node with a running host service can receive a host-only order with no roles. Missing or unknown service state never requests installation.
-    %%> - Hub retains the last confirmed host release through unreadable reports until a replacement or removal is observed. If a Hub restart leaves the running release unknown, suspend Linux Station archive deletion under both keys until the host is identified or removed. Retention never authorizes a restart.
-    %%> - When an online node first reports an actionable host or a change that needs attention, Hub stores the report and wakes Station reconciliation. Each automatic admission schedules a follow-up even in webhook mode. Hub retries deferred or failed work with backoff. Identical healthy reports stay quiet.
+    %%> - the host needs work when its firewall policy does not match the Hub's transport ports or needs a reconcile, or when unattended apt upgrades are still on
+    %%> - Hub compares the running standalone Conn Server and the app-dev runtime independently against one verified Linux Conn Server pin, the newest release Hub mirrored to `linux/conn-server` or, earlier, `linux/station`. An online Linux node with a running host service can receive a host-only order with no roles. Missing or unknown service state never requests installation.
+    %%> - Hub retains the last confirmed host release through unreadable reports until a replacement or removal is observed. If a Hub restart leaves the running release unknown, suspend Linux Conn Server archive deletion under both keys until the host is identified or removed. Retention never authorizes a restart.
+    %%> - When an online node first reports an actionable host or a change that needs attention, Hub stores the report and wakes Conn Server reconciliation. Each automatic admission schedules a follow-up even in webhook mode. Hub retries deferred or failed work with backoff. Identical healthy reports stay quiet.
     %%> - An identified host with pending provider work can receive a provider repair order while its health is unknown. A failed systemd reload stays pending. Only a fresh healthy observation can authorize host adoption.
-    %%> - Automatic agent fleet orders and their retries leave standalone adoption to Station reconciliation. Provider problems remain visible in the receipt and do not hold agent Tool delivery. A failed Station restart fails the Station operation even after verified recovery.
-    %%> - A Linux Conn host reports pending provider work while it has disposable runtime downloads, even when its four CLIs are current. Without a host Conn service, the agent reports those downloads as drift on installed app roles. A Station seed awaiting installation does not trigger cleanup.
+    %%> - Automatic agent fleet orders and their retries leave standalone adoption to Conn Server reconciliation. Provider problems remain visible in the receipt and do not hold agent Tool delivery. A failed Conn Server restart fails the Conn Server operation even after verified recovery.
+    %%> - A Linux Conn host reports pending provider work while it has disposable runtime downloads, even when its four CLIs are current. Without a host Conn service, the agent reports those downloads as drift on installed app roles. A Conn Server seed awaiting installation does not trigger cleanup.
     %%> - The Hub holds one approved set of provider CLIs (Claude Code, Codex, Antigravity, Grok): version, download URL and SHA-256 per CLI and platform. For now it follows the Hub's compiled `core.yaml`. Orders to a node with an app role, a host Conn service, or a Mac that reports provider CLIs carry it as `provider_clis`. A node that reports holding another set needs it: its app roles are applied again and a host Conn service gets provider work. An Agent that reports no provider CLIs predates the set, or its machine serves none, and is not compared.
     %%> - Every minute the Hub converges each free online machine that reports holding another set, Macs included: its app roles, or host work only. A Linux node that holds the set but could not activate it gets another order. The wait between orders to one machine grows from 2 minutes to 1 hour until it runs the set. A Mac retries its own activation on every state tick.
     %%> - The Agent refuses a set naming any other CLI, a download outside the CLI's vendor host, or a malformed version or digest. It keeps the set it holds across restarts and updates, and installs no CLI without one: an updated Agent that has not heard from a Hub keeps its installed versions. It also leaves the host Conn Server's environment as it is then, so releases an earlier Agent published while that server was busy are not used before the first order. A Mac still finishes a restart that was interrupted.
     %%> - an owned apt or release Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool.
     %%> - a pinned agent Tool matches when the online node reports the desired runtime version and the confirmed binary digest
-    %%> - compares the Fleet Root CA digest when the Gateway has a root and the online node's latest report includes the digest or `missing`
+    %%> - compares the Fleet Root CA digest when the Hub has a root and the online node's latest report includes the digest or `missing`
     %%> - `full` runs every role and Tool and checks Fleet Root CA installation on nodes that report it. If the node is offline or has not reported state yet, Orbit reapplies other Tools and roles.
     %% deviation: canary-first agent Tool rollout replaces fleet:rollout — agent is managed as a Tool
     opt the agent Tool differs on several nodes
@@ -135,7 +135,7 @@ sequenceDiagram
     opt the batch includes the serving host
       Note over GW: Converge the serving host alone last<br/>after every other node succeeds
       %%> What it does:
-      %%> - the Gateway's serving host starts only after every other node in the batch (including any broker host) has succeeded
+      %%> - the Hub's serving host starts only after every other node in the batch (including any broker host) has succeeded
       %%> - if any other node fails, the serving host is not converged and fails with `node.converge_held`, with `held_by` naming the failing node
     end
     alt everything matches and the listener is configured
@@ -153,7 +153,7 @@ sequenceDiagram
       %%> - runs first on every `node.converge` order, also on a node with no roles, so a background upgrade never changes a package under a role
       opt Fleet Root CA differs or full requests a trust check
         Note over N: Converge Fleet Root CA<br/>Linux system trust store
-        %%> - installs the Gateway's current Fleet Root CA PEM, including on nodes with no roles
+        %%> - installs the Hub's current Fleet Root CA PEM, including on nodes with no roles
         %%> - skips the trust refresh when the file already matches and the system trusts it
       end
       loop each role, in order
@@ -180,19 +180,19 @@ sequenceDiagram
       Note over N: Activate the approved provider CLIs
       %%> - App roles and a host Conn service install exactly the held set. Each download is checked against its SHA-256 before unpacking. A release already on disk, such as the previous one when the set goes back, is activated without a download, and the earlier release stays on disk as `previous`. Running processes keep their binary.
       %%> - A CLI that does not install keeps its earlier release active and never fails the role's other steps or later roles: the receipt carries `provider_cli_problem` (`conn.provider_install_failed`), the role lists the CLI in `problems`, its step drifts so the next converge retries, and the node reports the failure until the set is installed, also when a busy Conn Server stops the refresh after it.
-      %%> - A machine with its own Conn Server reports `host`: `managed` once that server runs with the managed CLIs and has read them, else `pending`. A busy server keeps its earlier environment after the releases are published, so while it is `pending` the machine claims no active version and is not `current`. A download that failed does not make it `pending`: the report names the failure beside the versions that still serve. Any user or system service that provider maintenance finds counts, including one outside the Station release tree that the Hub cannot replace.
+      %%> - A machine with its own Conn Server reports `host`: `managed` once that server runs with the managed CLIs and has read them, else `pending`. A busy server keeps its earlier environment after the releases are published, so while it is `pending` the machine claims no active version and is not `current`. A download that failed does not make it `pending`: the report names the failure beside the versions that still serve. Any user or system service that provider maintenance finds counts, including one outside the Conn Server release tree that the Hub cannot replace.
       %%> - The first task turn on a node that lacks its provider's approved CLI waits for the install (see `task/start`).
       %%> - Explicit provider binary paths and disabled providers in Conn Server settings are left as they are.
       %%> - A Mac saves the set from its node order and its next state tick activates it. Only a running agent swap holds this back: after a rolled-back or abandoned agent update the previous agent still activates the sets it is ordered, and so does an agent that runs from Orbit.app and has no install record. A set ordered during an activation is saved when that activation ends, so an earlier download can neither switch back to a withdrawn release nor report its failure for the new set.
       Note over N: Reconcile the firewall<br/>host policy · transport ports
       %%> What it does:
-      %%> - after the roles, makes the node's firewall table match its host policy, the roles' ports, and the Gateway's transport ports
+      %%> - after the roles, makes the node's firewall table match its host policy, the roles' ports, and the Hub's transport ports
       opt app-dev converged or was already in sync
         Note over N: Reconcile Conn before reporting Node state
-        %%> - Skip busy Instances without waiting. Queue Station work and include deferred Conn work in the role's problems and persistent drift.
-        %%> - An idle, up-to-date Instance loses what a T3 server left in it: `t3.service` is stopped, disabled and removed, then `/home/agent/.t3` and `/home/agent/.config/t3` go. This needs an active `conn-server.service` on the Instance's own `/home/agent/.conn/instance-<id>`. A busy or unprobed Instance keeps them until a later converge.
+        %%> - Skip busy Instances without waiting. Queue Conn Server work and include deferred Conn work in the role's problems and persistent drift.
+        %%> - An idle, up-to-date Instance loses what an upstream server left in it: `t3.service` is stopped, disabled and removed, then `/home/agent/.t3` and `/home/agent/.config/t3` go. This needs an active `conn-server.service` on the Instance's own `/home/agent/.conn/instance-<id>`. A busy or unprobed Instance keeps them until a later converge.
       end
-      opt The running host Conn Server needs the Linux Station pin
+      opt The running host Conn Server needs the Linux pin
         Note over N: Verify and stage the host release independently
         %%> - Check the archive size, SHA-256, contents and startup smoke check. Only replace an installer-owned destination. A running digest release missing its verification marker or required files reports unverified and stays untouched.
         %%> - Keep the Instance runtime link, unit, account, unrelated environment files and bind settings intact. Repair the managed provider environment and reload systemd under the role lock before the idle check. A deferral also defers provider restart. Verify the expected PATH and shell on both startup and recovery.
@@ -216,7 +216,7 @@ sequenceDiagram
         %%> - Report the actual host release, health and outcome. When a replacement becomes ready, Hub replays its authenticated catalog to the matching environment. Retry failed destination, ownership and seal key lookups on a healthy report. Only acknowledgement of the latest delivery clears pending work.
       end
       Note over N: Reclaim Linux runtime downloads under the role lock
-      %%> - After all roles and host providers succeed, remove regular SHA-256 files and abandoned downloads from `runtime-parts`, including on a warm host. Keep Station archives awaiting installation and leave failed runs available for retry.
+      %%> - After all roles and host providers succeed, remove regular SHA-256 files and abandoned downloads from `runtime-parts`, including on a warm host. Keep Conn Server archives awaiting installation and leave failed runs available for retry.
       opt app-dev node, and the order names an active mail-dev holder
         Note over N: Switch development mail to the holder<br/>probe · proxies · own Mailpit last
         %%> What it does:
@@ -265,7 +265,7 @@ sequenceDiagram
           %%> - a live development replica transfer keeps the swap from starting: the agent drops the plan, keeps serving the transfer and reports the install record `rolled_back` with `error_code` `tool.agent_update_busy` and `busy_reason` `replica_transfer`
           %%> - if orders still run after 3 s, the agent reports `busy_reason` `active_orders`, leaves those orders running and accepts new orders again
           %%> - a second pending swap reports `busy_reason` `swap_pending`; an install already running refuses the order itself with no `busy_reason`
-          %%> - the Gateway never forces a restart; the node fails this Operation with `tool.agent_update_busy` and its `busy_reason` in `result.nodes.<node>`
+          %%> - the Hub never forces a restart; the node fails this Operation with `tool.agent_update_busy` and its `busy_reason` in `result.nodes.<node>`
         end
       end
     end

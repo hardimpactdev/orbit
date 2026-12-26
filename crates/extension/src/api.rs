@@ -1,4 +1,4 @@
-//! Named HTTP registration shared by Gateway and its extensions.
+//! Named HTTP registration shared by Hub and its extensions.
 
 use std::fmt;
 
@@ -150,8 +150,8 @@ impl<'a> Api<'a> {
     }
 
     /// Registers an operation defined in `orbit-hub-shared-operations`: its name, method and route come from `defined`,
-    /// so the Gateway answers the route the shared contract describes. Whether it is an MCP tool stays the Gateway's
-    /// choice ([`Api::http_only`]); the Gateway's tests check that choice against `defined.auth`.
+    /// so the Hub answers the route the shared contract describes. Whether it is an MCP tool stays the Hub's
+    /// choice ([`Api::http_only`]); the Hub's tests check that choice against `defined.auth`.
     ///
     /// # Panics
     ///

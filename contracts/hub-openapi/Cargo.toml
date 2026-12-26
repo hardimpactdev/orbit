@@ -1,6 +1,6 @@
 [package]
 name = "orbit-hub-openapi"
-description = "Writes the Gateway's OpenAPI 3.1 operations and component schemas derived from orbit-hub-shared-operations and orbit-hub-operations into docs/openapi.json, offline."
+description = "Writes the Hub's OpenAPI 3.1 operations and component schemas derived from orbit-hub-shared-operations and orbit-hub-operations into docs/openapi.json, offline."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"

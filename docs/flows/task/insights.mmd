@@ -8,7 +8,7 @@ sequenceDiagram
   participant G as Hub<br/>Tasks
   participant D as Database<br/>task and Project records
   C->>G: GET /api/v1/task-insights<br/>period · project_id
-  alt unknown peer, forbidden origin or missing Gateway access
+  alt unknown peer, forbidden origin or missing Hub access
     G--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required
   else unknown argument, invalid period or invalid Project ID
     G--xC: 422 validation_failed

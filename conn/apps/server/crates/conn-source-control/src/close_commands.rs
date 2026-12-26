@@ -1,4 +1,4 @@
-//! Which change requests a shell command merges or closes, and whether a command failed: T3's
+//! Which change requests a shell command merges or closes, and whether a command failed: upstream's
 //! `isChangeRequestCloseCommand`, `changeRequestsClosedBy`
 //! (`apps/server/src/sourceControl/sourceControlDefinitions.ts`) and `commandIndicatesFailure`
 //! (`packages/shared/src/toolOutput.ts`). The pull request watch uses them to tell a merge
@@ -154,7 +154,7 @@ pub fn output_indicates_failure(text: &str) -> bool {
             || is_match(&p.exit_code, text))
 }
 
-/// T3 reads the first 32,768 UTF-16 units of a command's output (`output.slice(0, 32_768)`).
+/// Upstream reads the first 32,768 UTF-16 units of a command's output (`output.slice(0, 32_768)`).
 const FAILURE_SCAN_UTF16_UNITS: usize = 32_768;
 
 /// The longest prefix of `text` within `units` UTF-16 units. JS's slice can split a surrogate
@@ -201,9 +201,9 @@ mod tests {
         assert!(p.failure.is_some() && p.exit_code.is_some() && p.the_term.is_some());
     }
 
-    /// T3's `changeRequestsClosedBy` answers, generated from its own functions.
+    /// Upstream's `changeRequestsClosedBy` answers, generated from its own functions.
     #[test]
-    fn closes_what_t3_finds() {
+    fn closes_what_upstream_finds() {
         for (command, expected) in generated::CLOSED_BY_CASES {
             let expected = expected.map(|numbers| {
                 if numbers.is_empty() {
@@ -217,17 +217,17 @@ mod tests {
         }
     }
 
-    /// T3's `toolOutputIndicatesFailure` answers, generated from its own function.
+    /// Upstream's `toolOutputIndicatesFailure` answers, generated from its own function.
     #[test]
-    fn reads_failure_output_as_t3() {
+    fn reads_failure_output_as_upstream() {
         for (text, expected) in generated::FAILURE_CASES {
             assert_eq!(output_indicates_failure(text), *expected, "{text}");
         }
     }
 
-    /// T3's `commandIndicatesFailure` on long outputs: it reads 32,768 UTF-16 units.
+    /// Upstream's `commandIndicatesFailure` on long outputs: it reads 32,768 UTF-16 units.
     #[test]
-    fn reads_as_much_output_as_t3() {
+    fn reads_as_much_output_as_upstream() {
         for (unit, count, suffix, expected) in generated::COMMAND_FAILURE_CASES {
             let item = serde_json::json!({ "output": format!("{}{suffix}", unit.repeat(*count)) });
             assert_eq!(command_failed(&item), *expected, "{unit} x {count}");

@@ -934,7 +934,7 @@ async fn node_updated_carries_the_presence_view(app: Application) {
     assert_eq!(events[0].1["data"]["broker"]["reason"], "offline");
     assert_eq!(events[0].1["data"]["broker"]["state"], Value::Null);
 
-    // A node that checked in before this Gateway started and has no presence now is offline, not unseen.
+    // A node that checked in before this Hub started and has no presence now is offline, not unseen.
     s.presence.forget("n1");
     updated(Record::Node("n1")).await.unwrap();
     let client = Client::default();
@@ -1038,7 +1038,7 @@ async fn live_nats_a_websocket_grant_only_receives_record_events_and_the_server_
     let url = &server.url;
     let ws_url = &server.websocket_url;
     let mut live = (*s).clone();
-    live.nats = server.gateway.clone();
+    live.nats = server.hub.clone();
     let _pulls = replay::start(&live).await.unwrap();
     let requests = crate::nats_auth::subscribe(&live.nats).await.unwrap();
     laravel::task::spawn(crate::nats_auth::serve(live.clone(), requests));
@@ -1140,7 +1140,7 @@ async fn live_nats_a_websocket_grant_only_receives_record_events_and_the_server_
     })
     .await;
     live.nats.flush().await.unwrap();
-    // `flush` only writes the Gateway connection's socket: NATS may not have routed every fixture event yet. Read
+    // `flush` only writes the Hub connection's socket: NATS may not have routed every fixture event yet. Read
     // each one here, so the server has routed all of them before the rename subscription below exists. Otherwise a
     // fixture `node.updated` (the roles of `dev`) can reach that subscription ahead of the rename.
     let fixture = fixture.lock().unwrap().clone();
@@ -1268,7 +1268,7 @@ pub(super) fn live_builder(
         services.singleton(|services| async move {
             crate::api::tests::seed_serving().await?;
             let mut state = AppState::offline().await;
-            state.nats = services.resolve::<Live>().await?.gateway.clone();
+            state.nats = services.resolve::<Live>().await?.hub.clone();
             Ok(crate::app::with_realtime_access_hook(state))
         });
     })

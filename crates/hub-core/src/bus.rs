@@ -1,13 +1,13 @@
-//! The Gateway on NATS JetStream (Orbit's ADR 0271, without signed orders or the receipt plan).
+//! The Hub on NATS JetStream (Orbit's ADR 0271, without signed orders or the receipt plan).
 //! An action is one order on the node's subject of the orders stream; the agent answers with one
 //! receipt on the receipts stream. Both streams keep a message until it is acknowledged, so an
-//! order waits for a node that is down and a receipt waits for a Gateway that restarts.
+//! order waits for a node that is down and a receipt waits for a Hub that restarts.
 //!
 //! A fast read that changes nothing on the node is a call instead ([`Bus::call`], [`orbit_proto::rpc`]): Core NATS
 //! request/reply on `<prefix>.agent.<node>.rpc`, nothing stored.
 //!
-//! The Gateway reads every receipt through one durable consumer and hands it to the job waiting
-//! for that order. A receipt nobody waits for yet, because the Gateway restarted and the job of
+//! The Hub reads every receipt through one durable consumer and hands it to the job waiting
+//! for that order. A receipt nobody waits for yet, because the Hub restarted and the job of
 //! its running Operation has not asked again, goes back to the stream and comes again shortly.
 //!
 //! That consumer is [`stream::HUB_RECEIPTS`]. A Hub from before the rename reads [`stream::LEGACY_HUB_RECEIPTS`] and
@@ -102,7 +102,7 @@ struct Waiter {
     tx: oneshot::Sender<ActionResult>,
 }
 
-/// The Gateway's end of the orders and receipts streams.
+/// The Hub's end of the orders and receipts streams.
 pub struct Bus {
     client: async_nats::Client,
     js: jetstream::Context,
@@ -174,7 +174,7 @@ impl Bus {
         false
     }
 
-    /// Drops a held receipt and its waiter to simulate a lost Technician reply without waiting
+    /// Drops a held receipt and its waiter to simulate a lost Orbit Agent reply without waiting
     /// for the full order timeout.
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn lose_order_reply(&self, order_id: &str) -> bool {
@@ -200,7 +200,7 @@ impl Bus {
         self.agent.as_ref()
     }
 
-    /// Makes the orders and receipts streams and the Gateway's receipts consumer, or keeps them. A receipts consumer
+    /// Makes the orders and receipts streams and the Hub's receipts consumer, or keeps them. A receipts consumer
     /// under its former name is kept too: the release that started this Hub may still switch back to one that reads it.
     pub async fn setup(&self) -> anyhow::Result<jetstream::consumer::PullConsumer> {
         let work_queue = |name: String, subjects: String| js_stream::Config {
@@ -461,7 +461,7 @@ impl Bus {
         let rx = self.wait_for(node, &order.id);
         let _forget = Forget(self, &order.id);
         let msg_id = send_msg_id(&order.id);
-        // While the Gateway cannot reach NATS the order is not stored yet; it keeps trying until
+        // While the Hub cannot reach NATS the order is not stored yet; it keeps trying until
         // the action's deadline, as a request waited for its answer.
         loop {
             match self.store(node, order, &msg_id).await {
@@ -978,7 +978,7 @@ pub mod fake {
     pub struct Agent {
         answer: Box<Handler>,
         keys: Mutex<HashMap<String, SealKey>>,
-        /// Carry orders out but send no receipt, as when the Gateway is gone before the receipt arrives.
+        /// Carry orders out but send no receipt, as when the Hub is gone before the receipt arrives.
         hold: AtomicBool,
         /// As `hold`, for orders of these kinds only.
         hold_kinds: Mutex<Vec<String>>,
@@ -991,7 +991,7 @@ pub mod fake {
         resent: Mutex<Vec<String>>,
         pending: Mutex<Vec<(String, super::Receipt)>>,
         receipt_held: Notify,
-        /// Each object the Gateway moved between buckets, as `<from> -> <to>: <name>` ([`crate::objects`]).
+        /// Each object the Hub moved between buckets, as `<from> -> <to>: <name>` ([`crate::objects`]).
         objects: Mutex<Vec<String>>,
         /// In-memory object bytes keyed by `(bucket, name)` for offline transfer tests.
         object_store: Mutex<HashMap<(String, String), Vec<u8>>>,
@@ -1008,7 +1008,7 @@ pub mod fake {
             kind::DATABASE_QUERY => {
                 serde_json::json!({"columns": [], "row_count": 0, "rows": [], "truncated": false})
             }
-            // A Station whose task checkout is clean: a test that ends a task reads no unsaved work unless it says so.
+            // A Conn Server whose task checkout is clean: a test that ends a task reads no unsaved work unless it says so.
             kind::TASK_WORK => serde_json::json!({
                 "readAt": "2026-01-01T00:00:00.000Z",
                 "state": "clean",
@@ -1211,7 +1211,7 @@ pub mod fake {
                 .clone()
         }
 
-        /// Restores an order the agent journaled before a test Gateway process stopped.
+        /// Restores an order the agent journaled before a test Hub process stopped.
         pub fn restore_receipt(&self, receipt: super::Receipt, kind: &str) {
             self.journal
                 .lock()
@@ -1633,11 +1633,8 @@ mod tests {
         }
     }
 
-    /// A Gateway process: its bus on a new connection, with its receipts router running.
-    async fn gateway(
-        nats: &Nats,
-        prefix: &str,
-    ) -> (std::sync::Arc<Bus>, tokio::task::JoinHandle<()>) {
+    /// A Hub process: its bus on a new connection, with its receipts router running.
+    async fn hub(nats: &Nats, prefix: &str) -> (std::sync::Arc<Bus>, tokio::task::JoinHandle<()>) {
         let bus = std::sync::Arc::new(Bus::new(nats.connect().await, prefix));
         let receipts = bus.setup().await.unwrap();
         let router = std::sync::Arc::clone(&bus);
@@ -1665,7 +1662,7 @@ mod tests {
         )
         .unwrap();
 
-        let (first, routing) = gateway(&nats, prefix).await;
+        let (first, routing) = hub(&nats, prefix).await;
         first.ensure_node(node).await.unwrap();
         let runs = std::sync::Arc::default();
         let resent = std::sync::Arc::default();
@@ -1682,11 +1679,11 @@ mod tests {
             .unwrap();
         assert_eq!(done.output, json!({"ran": "op-1.0"}));
 
-        // The Gateway restarts well within the duplicate window; the resumed job sends its step
+        // The Hub restarts well within the duplicate window; the resumed job sends its step
         // again under the same order id.
         routing.abort();
         drop(first);
-        let (second, _routing) = gateway(&nats, prefix).await;
+        let (second, _routing) = hub(&nats, prefix).await;
         let again = second
             .send(node, &order, Duration::from_secs(10))
             .await

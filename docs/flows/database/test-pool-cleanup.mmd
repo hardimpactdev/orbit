@@ -7,9 +7,9 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=amber
   %% lane PG icon=database pill=target tone=purple
-  %% deviation: Orbit had no HTTP test-pool cleanup endpoint — built in orbit-gateway and orbit-agent using sealed whole-action JetStream database.test_clean orders (ADR 0271)
+  %% deviation: Orbit had no HTTP test-pool cleanup endpoint — built in orbit-hub and orbit-agent using sealed whole-action JetStream database.test_clean orders (ADR 0271)
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant A as Target node<br/>orbit-agent
   participant PG as Database server<br/>PostgreSQL · MySQL
   C->>G: database:test-pool:cleanup<br/>POST /api/v1/database-connections/{database}/test-pool/cleanup

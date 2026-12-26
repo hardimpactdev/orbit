@@ -1,4 +1,4 @@
-//! Commander's side of the service: attach to the running service, or start one.
+//! Conn's side of the service: attach to the running service, or start one.
 //!
 //! [`PanelServiceClient::connect_or_start`] loops within its [`ReadLimit`] (an absolute deadline
 //! and a cancel flag):
@@ -607,7 +607,7 @@ impl PanelServiceClient {
     /// Attaches to a service that runs already, within `limit`, and never starts or replaces
     /// one: `Ok(None)` when nothing answers, when a service of another protocol version or build
     /// answers (only [`PanelServiceClient::connect_or_start`] replaces it), or when the lock is
-    /// held by a service that does not answer before the deadline. A Commander that recovers its
+    /// held by a service that does not answer before the deadline. A Conn that recovers its
     /// sessions after a restart uses it, so recovery alone never spawns a service.
     ///
     /// # Errors

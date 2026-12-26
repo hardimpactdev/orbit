@@ -3,7 +3,7 @@
 
 use conn_desktop::orbit::{OrbitFleet, OrbitProfile, OrbitSyncPrefs};
 
-/// High-level Orbit Gateway sync status shown in Settings → Connections.
+/// High-level Orbit Hub sync status shown in Settings → Connections.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum OrbitSyncStatus {
     #[default]
@@ -33,9 +33,9 @@ pub struct OrbitSettingsInfo {
     pub profiles: Vec<OrbitProfile>,
     pub prefs: OrbitSyncPrefs,
     pub fleet: OrbitFleet,
-    /// Gateway `server_id` of the currently connected Node or Instance (when connected via Orbit).
+    /// Hub `server_id` of the currently connected Node or Instance (when connected via Orbit).
     pub active_server_id: Option<String>,
-    /// Gateway `server_id` currently pairing/connecting.
+    /// Hub `server_id` currently pairing/connecting.
     pub connecting_server_id: Option<String>,
     /// Orbit `instance_id` currently waking.
     pub waking_instance_id: Option<i64>,

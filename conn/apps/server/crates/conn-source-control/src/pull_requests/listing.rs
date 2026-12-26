@@ -1,4 +1,4 @@
-//! Repository pages, completion options, and T3's timestamp-boundary cursors.
+//! Repository pages, completion options, and upstream's timestamp-boundary cursors.
 use super::{
     Client, Error, Lookup, generated,
     normalize::{self, array, cursor, nodes, text, trimmed},

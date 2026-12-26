@@ -5,11 +5,11 @@ use std::{
 
 use super::*;
 use crate::OrbitPanelPlatform;
-use crate::gateway::{BoxFuture, GatewayMethod};
+use crate::hub::{BoxFuture, HubMethod};
 use crate::profile::SETTINGS_VERSION_CONFLICT;
 use crate::{
-    GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitRealtimeEvent,
-    OrbitTasksClient, TasksLiveStatus, follow_orbit_tasks,
+    HubError, HubRequest, HubResponse, HubTransport, OrbitRealtimeEvent, OrbitTasksClient,
+    TasksLiveStatus, follow_orbit_tasks,
 };
 
 const WIRE: &str = include_str!("../../../testdata/profile_panels_v2.json");
@@ -206,7 +206,7 @@ fn reset_uses_the_first_loadable_default_even_when_a_preview_is_active() {
 
 #[tokio::test]
 async fn switching_then_resetting_a_preview_only_panel_keeps_its_original_route() {
-    let store = Gateway::new();
+    let store = Hub::new();
     let wire = r#"{"schema":2,"items":[{"driver":"orbit","id":"radar","previewUrl":"https://preview.orbit"}]}"#;
     store.0.lock().unwrap().section = wire.into();
     let client = OrbitProfileClient::new(store.clone());
@@ -228,13 +228,13 @@ async fn switching_then_resetting_a_preview_only_panel_keeps_its_original_route(
     assert_eq!(profile_panels_to_wire(&section).unwrap().get(), wire);
     assert_eq!(
         store.0.lock().unwrap().calls,
-        [GatewayMethod::Get, GatewayMethod::Get]
+        [HubMethod::Get, HubMethod::Get]
     );
 }
 
 #[tokio::test]
 async fn descriptor_edits_preserve_the_only_preview_and_can_repair_an_unusable_url() {
-    let store = Gateway::new();
+    let store = Hub::new();
     let client = OrbitProfileClient::new(store.clone());
     let wire = json!({"schema":2,"items":[
         {"id":"preview","driver":"orbit","previewUrl":"https://preview.orbit"},
@@ -285,13 +285,13 @@ fn invalid_rows_survive_and_limits_do_not_truncate() {
 struct Store {
     version: i64,
     section: String,
-    calls: Vec<GatewayMethod>,
+    calls: Vec<HubMethod>,
     always_conflict: bool,
 }
 
-struct Gateway(Mutex<Store>);
+struct Hub(Mutex<Store>);
 
-impl Gateway {
+impl Hub {
     fn new() -> Arc<Self> {
         Arc::new(Self(Mutex::new(Store {
             version: 5,
@@ -302,11 +302,11 @@ impl Gateway {
     }
 }
 
-impl GatewayTransport for Gateway {
-    fn send(&self, req: GatewayRequest) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+impl HubTransport for Hub {
+    fn send(&self, req: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         Box::pin(async move {
             if req.path == "/realtime" {
-                return Ok(GatewayResponse {
+                return Ok(HubResponse {
                     status: 200,
                     body: r#"{"data":{}}"#.into(),
                 });
@@ -314,13 +314,13 @@ impl GatewayTransport for Gateway {
             assert_eq!(req.path, "/profiles/7/settings");
             let mut store = self.0.lock().unwrap();
             store.calls.push(req.method);
-            if req.method == GatewayMethod::Patch {
+            if req.method == HubMethod::Patch {
                 let body: Value = serde_json::from_str(req.body.as_ref().unwrap()).unwrap();
                 let sections = body["sections"].as_object().unwrap();
                 assert_eq!(sections.len(), 1);
                 let patch = &sections[PANELS_SECTION];
                 if store.always_conflict || patch["version"] != store.version {
-                    return Ok(GatewayResponse {
+                    return Ok(HubResponse {
                         status: 409,
                         body: json!({"error":{"code":SETTINGS_VERSION_CONFLICT}}).to_string(),
                     });
@@ -337,7 +337,7 @@ impl GatewayTransport for Gateway {
                 store.section = body.sections[PANELS_SECTION].value.get().into();
                 store.version += 1;
             }
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data":{
                     "profile_id":7,"version":100+store.version,"updated_at":"now",
@@ -353,8 +353,8 @@ impl GatewayTransport for Gateway {
 
 #[tokio::test]
 async fn concurrent_writers_reapply_one_field_on_the_new_section_version() {
-    use GatewayMethod::{Get, Patch};
-    let store = Gateway::new();
+    use HubMethod::{Get, Patch};
+    let store = Hub::new();
     let first = OrbitProfileClient::new(store.clone());
     let second = OrbitProfileClient::new(store.clone());
     let a = first.settings(7).await.unwrap();
@@ -387,8 +387,8 @@ async fn concurrent_writers_reapply_one_field_on_the_new_section_version() {
 
 #[tokio::test]
 async fn reselecting_a_cached_route_writes_it_over_a_concurrent_change() {
-    use GatewayMethod::{Get, Patch};
-    let store = Gateway::new();
+    use HubMethod::{Get, Patch};
+    let store = Hub::new();
     let client = OrbitProfileClient::new(store.clone());
     let cached = client.settings(7).await.unwrap();
     let other = OrbitProfileClient::new(store.clone());
@@ -423,8 +423,8 @@ async fn reselecting_a_cached_route_writes_it_over_a_concurrent_change() {
 
 #[tokio::test]
 async fn stops_after_three_conflicting_writes() {
-    use GatewayMethod::{Get, Patch};
-    let store = Gateway::new();
+    use HubMethod::{Get, Patch};
+    let store = Hub::new();
     store.0.lock().unwrap().always_conflict = true;
     let client = OrbitProfileClient::new(store.clone());
     assert_eq!(
@@ -439,7 +439,7 @@ async fn stops_after_three_conflicting_writes() {
 
 #[tokio::test(start_paused = true)]
 async fn polling_alone_invalidates_a_changed_profile_after_thirty_seconds() {
-    let store = Gateway::new();
+    let store = Hub::new();
     let client = OrbitProfileClient::new(store.clone());
     let follower = follow_orbit_tasks(
         &tokio::runtime::Handle::current(),
@@ -491,7 +491,7 @@ fn disabled_panel_ids_survive_descriptor_projection() {
 
 #[tokio::test]
 async fn removing_a_panel_preserves_unknown_array_rows() {
-    let store = Gateway::new();
+    let store = Hub::new();
     let wire = r#"{"schema":2,"items":[["radar"],{"id":"radar","driver":"orbit","url":"https://radar.test"}]}"#;
     store.0.lock().unwrap().section = wire.into();
     let client = OrbitProfileClient::new(store.clone());
@@ -504,7 +504,7 @@ async fn removing_a_panel_preserves_unknown_array_rows() {
 
 #[tokio::test]
 async fn upserting_a_panel_preserves_unknown_array_rows() {
-    let store = Gateway::new();
+    let store = Hub::new();
     let wire = r#"{"schema":2,"items":[["radar"]]}"#;
     store.0.lock().unwrap().section = wire.into();
     let client = OrbitProfileClient::new(store.clone());
@@ -609,7 +609,7 @@ fn webmcp_on_a_row_reaches_the_descriptor_through_the_shared_decoder() {
     // The camelCase wire shape carries it only when set.
     assert_eq!(panel_to_wire(&descriptors[0])["webmcp"], json!(true));
     assert!(panel_to_wire(&descriptors[1]).get("webmcp").is_none());
-    // A Gateway `/panels` row decodes the same way.
+    // A Hub `/panels` row decodes the same way.
     assert!(
         decode_panel(&json!({"id":"g","name":"G","url":"https://g.test","webmcp":true}))
             .unwrap()
@@ -638,7 +638,7 @@ fn webmcp_survives_property_edits_of_its_row() {
 
 #[tokio::test]
 async fn upserting_a_descriptor_writes_and_keeps_webmcp() {
-    let store = Gateway::new();
+    let store = Hub::new();
     store.0.lock().unwrap().section = r#"{"schema":2,"items":[]}"#.into();
     let client = OrbitProfileClient::new(store.clone());
     let mut panel = decode_panel(
@@ -692,7 +692,7 @@ fn legacy_builtin_rows_stay_unknown_beside_orbit_panels_with_distinct_ids() {
 
 #[tokio::test]
 async fn upserting_a_descriptor_writes_its_numeric_orbit_project_id() {
-    let store = Gateway::new();
+    let store = Hub::new();
     store.0.lock().unwrap().section = r#"{"schema":2,"items":[]}"#.into();
     let client = OrbitProfileClient::new(store.clone());
     let mut panel = decode_panel(&json!({
@@ -711,8 +711,8 @@ async fn upserting_a_descriptor_writes_its_numeric_orbit_project_id() {
 
 const PREVIEW: &str = "https://task-738.orbit.test/";
 
-fn route_store(items: Value) -> Arc<Gateway> {
-    let store = Gateway::new();
+fn route_store(items: Value) -> Arc<Hub> {
+    let store = Hub::new();
     store.0.lock().unwrap().section = json!({"schema":2,"items":items}).to_string();
     store
 }
@@ -732,7 +732,7 @@ fn claim_request(task_id: i64) -> PanelRouteClaimRequest {
     }
 }
 
-fn saved_rows(store: &Gateway) -> Vec<Value> {
+fn saved_rows(store: &Hub) -> Vec<Value> {
     let section: Value = serde_json::from_str(&store.0.lock().unwrap().section).unwrap();
     section["items"].as_array().unwrap().clone()
 }
@@ -905,7 +905,7 @@ async fn claim_then_restore_round_trips_the_route_and_keeps_other_rows() {
 
 #[tokio::test]
 async fn claims_refuse_ineligible_or_superseded_rows_without_writing() {
-    use GatewayMethod::Get;
+    use HubMethod::Get;
     let mut disabled = hosted_row();
     disabled["id"] = json!("off");
     disabled["enabled"] = json!(false);
@@ -932,16 +932,16 @@ async fn claims_refuse_ineligible_or_superseded_rows_without_writing() {
     assert_eq!(store.0.lock().unwrap().calls, [Get, Get, Get, Get]);
 }
 
-/// A gateway whose first PATCH conflicts after another writer changed the section.
+/// A Hub whose first PATCH conflicts after another writer changed the section.
 struct Racing {
-    inner: Arc<Gateway>,
+    inner: Arc<Hub>,
     race: Mutex<Option<String>>,
 }
 
-impl GatewayTransport for Racing {
-    fn send(&self, req: GatewayRequest) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+impl HubTransport for Racing {
+    fn send(&self, req: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         Box::pin(async move {
-            if req.method == GatewayMethod::Patch
+            if req.method == HubMethod::Patch
                 && let Some(section) = self.race.lock().unwrap().take()
             {
                 let mut store = self.inner.0.lock().unwrap();
@@ -955,7 +955,7 @@ impl GatewayTransport for Racing {
 
 #[tokio::test]
 async fn a_claim_rechecks_eligibility_on_the_reread_after_a_conflict() {
-    use GatewayMethod::{Get, Patch};
+    use HubMethod::{Get, Patch};
     let store = route_store(json!([hosted_row()]));
     let mut disabled = hosted_row();
     disabled["enabled"] = json!(false);
@@ -996,7 +996,7 @@ async fn a_claim_rechecks_eligibility_on_the_reread_after_a_conflict() {
 
 #[tokio::test]
 async fn exhausted_conflicts_leave_routes_unchanged_and_are_retryable() {
-    use GatewayMethod::{Get, Patch};
+    use HubMethod::{Get, Patch};
     let store = route_store(json!([hosted_row()]));
     let client = OrbitProfileClient::new(store.clone());
     let owner = claimed(&client, 1).await;
@@ -1053,7 +1053,7 @@ async fn a_restore_never_clobbers_a_newer_claim_with_the_same_route() {
 
 #[tokio::test]
 async fn a_restore_skips_a_route_a_legacy_writer_changed() {
-    use GatewayMethod::Get;
+    use HubMethod::Get;
     let store = route_store(json!([hosted_row()]));
     let client = OrbitProfileClient::new(store.clone());
     let owner = claimed(&client, 1).await;
@@ -1075,7 +1075,7 @@ async fn a_restore_skips_a_route_a_legacy_writer_changed() {
 
 #[tokio::test]
 async fn a_restore_drops_missing_or_disabled_rows_without_writing() {
-    use GatewayMethod::Get;
+    use HubMethod::Get;
     let store = route_store(json!([hosted_row()]));
     let client = OrbitProfileClient::new(store.clone());
     let owner = claimed(&client, 1).await;

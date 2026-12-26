@@ -20,8 +20,8 @@
 //!   cannot bounce a request into or out of a Hub endpoint.
 //!
 //! The Hub's names and addresses come from the client's Hub configuration
-//! ([`crate::gateway::DEFAULT_ORBIT_HUB_URL`], the older name it still answers at
-//! ([`crate::gateway::LEGACY_ORBIT_HUB_URL`]) and the Hub the environment names) and what those
+//! ([`crate::hub::DEFAULT_ORBIT_HUB_URL`], the older name it still answers at
+//! ([`crate::hub::LEGACY_ORBIT_HUB_URL`]) and the Hub the environment names) and what those
 //! names resolve to.
 
 use std::collections::HashSet;
@@ -58,11 +58,11 @@ pub struct HubCredentialEndpoint {
 
 /// The Hub endpoints whose answers can carry a credential: every endpoint whose documented answer
 /// has a credential field, under the Hub's own rule for secret answers
-/// (`crates/gateway/src/api/realtime.rs`, `exposes_secret`). The Hub serves each only over HTTP,
+/// (`crates/hub/src/api/realtime.rs`, `exposes_secret`). The Hub serves each only over HTTP,
 /// never as an MCP tool. Conn Desktop's `api_send_guard_tests` checks this list against
 /// `docs/openapi.json`, which `contracts/hub-inventory` checks against the Hub's route table.
 pub const HUB_CREDENTIAL_ENDPOINTS: &[HubCredentialEndpoint] = &[
-    // `crates/gateway/src/api/conn.rs`: the held Conn Server session, pending (202) or held (200).
+    // `crates/hub/src/api/conn.rs`: the held Conn Server session, pending (202) or held (200).
     HubCredentialEndpoint {
         operation: "conn-environment-session",
         method: "GET",
@@ -179,10 +179,10 @@ impl fmt::Debug for HubIdentity {
 }
 
 impl Default for HubIdentity {
-    /// The Hub this process is configured for ([`crate::gateway::configured_hub_origin`]) and the
-    /// default Gateway, resolving their names on every screened request.
+    /// The Hub this process is configured for ([`crate::hub::configured_hub_origin`]) and the
+    /// default Hub, resolving their names on every screened request.
     fn default() -> Self {
-        Self::configured(crate::gateway::configured_hub_origin().as_deref())
+        Self::configured(crate::hub::configured_hub_origin().as_deref())
     }
 }
 
@@ -194,8 +194,8 @@ impl HubIdentity {
         let urls: Vec<&str> = origin
             .into_iter()
             .chain([
-                crate::gateway::DEFAULT_ORBIT_HUB_URL,
-                crate::gateway::LEGACY_ORBIT_HUB_URL,
+                crate::hub::DEFAULT_ORBIT_HUB_URL,
+                crate::hub::LEGACY_ORBIT_HUB_URL,
             ])
             .collect();
         Self::resolving(&urls)
@@ -607,7 +607,7 @@ impl reqwest::dns::Resolve for GuardedResolver {
 /// # Errors
 /// Returns the TLS or HTTP client setup failure as text.
 pub fn bridge_http_client(hub: &Arc<HubIdentity>) -> Result<reqwest::Client, String> {
-    let tls = crate::gateway::http_tls_config().map_err(|error| error.to_string())?;
+    let tls = crate::hub::http_tls_config().map_err(|error| error.to_string())?;
     reqwest::Client::builder()
         .use_preconfigured_tls(tls)
         .redirect(bridge_redirect_policy())

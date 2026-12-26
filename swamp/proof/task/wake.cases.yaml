@@ -1,7 +1,7 @@
 # Explicit wake of a task's sleeping task instance (`task:wake`, POST /api/v1/tasks/{task}/wake and MCP `task-wake`),
 # and the passive reads that report `hub.instance_state`: reads report `unassigned` for a task that never reserved a
 # task instance, offer no `wake` action, and start nothing however often they run. The command validates its body,
-# refuses every caller without Gateway access, a backlog task, an unknown task and every task whose task instance is not
+# refuses every caller without Hub access, a backlog task, an unknown task and every task whose task instance is not
 # eligible, over HTTP and MCP with the same status and code. Refusals start no Operation, record no request_id and
 # change nothing on the task. Both fields of the body are required: `request_id` and `instance_id`, the ID of the task
 # instance the caller saw in a read's `hub.instance_id` (null for an unassigned task, an unbound copy and a task that is
@@ -16,7 +16,7 @@
 # another instance_id is a 409 tasks.idempotency_conflict; a request on the now awake task instance succeeds at once
 # as `already_awake`.
 #
-# "Sends no turn" is proven from the task's own records, not from Operations: the Gateway dispatches an automated
+# "Sends no turn" is proven from the task's own records, not from Operations: the Hub dispatches an automated
 # agent turn straight to Conn (crates/ext-tasks/src/workflow.rs, `relay::turn`), so no `tasks.turn` Operation exists to
 # count. Before the reads, after them and after the wake, the case compares task:show (status, attention flag and its
 # reason and time, start and end time, task instance), task:agent:list (each agent's ID, role, state, creation time and
@@ -26,8 +26,8 @@
 #
 # Not proven here, because a fan-out clone cannot hold a wake open or fail it deterministically: `waking` while a wake
 # runs and one shared Operation for concurrent requests, Mac slot admission and Apple VM limit failures, 409
-# instance.lifecycle_busy, a failed wake that flags nothing with a fresh retry, replay after a Gateway restart, and a
-# step that shares the wake. The Gateway's isolated tests prove them in crates/hub/src/api/tasks_extension_tests.rs
+# instance.lifecycle_busy, a failed wake that flags nothing with a fresh retry, replay after a Hub restart, and a
+# step that shares the wake. The Hub's isolated tests prove them in crates/hub/src/api/tasks_extension_tests.rs
 # (`task_wake_*`), and the shared explicit and automatic wake in crates/ext-tasks/src/workflow/wake_tests.rs. The
 # automatic wake of `task/park-and-wake` stays proven by its own cases (`task:start`).
 command: task:wake
@@ -310,15 +310,15 @@ cases:
                 json:
                   - {path: data.status, equals: cancelled}
 
-  - id: wake-refuses-callers-without-gateway-access
+  - id: wake-refuses-callers-without-hub-access
     batch: no-grant
     exclusive: true
     covers:
-      - "GET /api/v1/tasks/{task} from app-prod without Gateway access refuses 403 node_access.required, so the read never offers wake"
-      - "POST /api/v1/tasks/{task}/wake from app-prod without Gateway access refuses 403 node_access.required; read access alone never authorizes a wake"
-      - "MCP task-wake from app-prod without Gateway access refuses 403 node_access.required"
+      - "GET /api/v1/tasks/{task} from app-prod without Hub access refuses 403 node_access.required, so the read never offers wake"
+      - "POST /api/v1/tasks/{task}/wake from app-prod without Hub access refuses 403 node_access.required; read access alone never authorizes a wake"
+      - "MCP task-wake from app-prod without Hub access refuses 403 node_access.required"
       - "the refusals start no Operation and leave the task unchanged"
-    summary: Verify task:wake refuses a caller without Gateway access over HTTP and MCP, with no Operation and no change to the task.
+    summary: Verify task:wake refuses a caller without Hub access over HTTP and MCP, with no Operation and no change to the task.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
@@ -473,7 +473,7 @@ cases:
                 json:
                   - {path: data.power, equals: asleep}
       # The records before any read or wake. `hub.instance_id` is the identity every wake below names. The agent saved
-      # here is the one the refused first turn reached Conn with (the Gateway records its Conn environment and
+      # here is the one the refused first turn reached Conn with (the Hub records its Conn environment and
       # conversation when Conn accepts the turn); the case fails here, not later, if the task has no such agent.
       - act:
           - api:

@@ -12,19 +12,19 @@
 # combined repair when CI fails before the reviewer requests changes.
 #
 # A merged pull request ends its task (`task/publish-and-merge`, `task/complete`) only after a real GitHub merge and its
-# signed `pull_request` `closed` delivery, which a clean proof fleet cannot produce. The Gateway tests in
+# signed `pull_request` `closed` delivery, which a clean proof fleet cannot produce. The Hub tests in
 # crates/hub/src/api/tasks_merged_tests.rs prove it over the signed webhook with a fake node: the end whoever merged
-# it and at a head other than the recorded publication, with Factory off and on, once for a delivery GitHub sends twice
+# it and at a head other than the recorded publication, with Conn Server off and on, once for a delivery GitHub sends twice
 # (`a_merged_pull_request_ends_its_task_whoever_merged_it_and_at_any_head`,
-# `a_merged_pull_request_ends_its_task_with_factory_on`). A parked task completes without a task wake or work read
+# `a_merged_pull_request_ends_its_task_with_tasks_on`). A parked task completes without a task wake or work read
 # (`a_merge_removes_a_parked_task_without_waking_or_reading_work`); a task instance with unsaved work kept and
 # flagged `unsaved_work` (`a_merge_keeps_a_task_instance_with_unsaved_work`); a park or a wake in flight that holds the
 # end until the safety check reads the awake Instance (`a_merge_during_a_park_ends_the_task_once_the_sleep_ends`,
 # `a_merge_during_a_wake_ends_the_task_once_the_wake_ends`); a failed teardown and its `task:complete` retry
 # (`a_teardown_that_fails_flags_cleanup_failed_and_task_complete_retries_it`); `task:complete` on a merged task with a
-# stale record and a newer approval, which publishes nothing (`task_complete_on_a_merged_task_never_publishes`); Gateway
-# start ending a recorded merge (`gateway_start_ends_a_task_whose_merge_was_recorded`, and for a held task whose agents
-# finished, `gateway_start_ends_a_held_task_whose_agents_finished`); a merge while the task runs, held and flagged
+# stale record and a newer approval, which publishes nothing (`task_complete_on_a_merged_task_never_publishes`); Hub
+# start ending a recorded merge (`hub_start_ends_a_task_whose_merge_was_recorded`, and for a held task whose agents
+# finished, `hub_start_ends_a_held_task_whose_agents_finished`); a merge while the task runs, held and flagged
 # `pull_request_merged` (`a_merge_while_the_task_runs_is_held_for_the_operator`), whose flag survives the round and whose
 # approval ends the task (crates/hub/src/api/tasks_merged_held_tests.rs:
 # `a_merge_held_while_running_stays_flagged_and_ends_at_the_approval`,
@@ -45,7 +45,7 @@
 # teardown steps, a cancel or an unmerged end still needs the safety wake and work read unless forced.
 # A failed read after wake retries for up to 30 seconds. A real report of unsaved work or a persistent
 # failure blocks removal. The tests also cover duplicate merges, failed or timed-out wakes and `force: true`.
-# `gateway_start_finishes_a_queued_parked_merge_without_admitting_the_wake` checks that recovery
+# `hub_start_finishes_a_queued_parked_merge_without_admitting_the_wake` checks that recovery
 # skips wake admission and serves the saved history through the API.
 # `task_history_capture` proves that Hub captures history before sleep, keeps it after parked completion,
 # refreshes turns without duplicates on later parks and awake teardown, and preserves earlier history
@@ -57,10 +57,10 @@
 # merged, a signed pull request closed without a merge cancelling its task once, and late review, `/fix`, check and
 # status deliveries after the end being ignored are proven over a mock GitHub in
 # crates/hub/src/api/extensions_tests/tasks_merge/cancel.rs and against a fake Host in crates/ext-tasks
-# (`workflow::wake_tests::cancel_pull_request`), since a proof Project's task pull requests are not on GitHub. A Backlog draft's private source link refused for a caller without Gateway access, read
+# (`workflow::wake_tests::cancel_pull_request`), since a proof Project's task pull requests are not on GitHub. A Backlog draft's private source link refused for a caller without Hub access, read
 # back as null by one, and the whole draft rolled back when its record fails are proven in crates/ext-tasks against a
-# fake Host (`brief::draft::tests`), since every proof caller holds Gateway access; a Save and start that fails to record
-# its start rolling back, and its pending start left in backlog by a Gateway restart, are proven there and in
+# fake Host (`brief::draft::tests`), since every proof caller holds Hub access; a Save and start that fails to record
+# its start rolling back, and its pending start left in backlog by a Hub restart, are proven there and in
 # `workflow::durable_start_tests`; concurrent retries of one
 # `submission_id` are proven in crates/hub (`a_backlog_draft_keeps_its_provenance_and_answers_its_retries_once`).
 # Only seeded records can exercise reserved and settling. The ext-tasks lane_filters_and_counts_share_the_board_scope
@@ -484,7 +484,7 @@ cases:
     exclusive: true
     covers:
       - "POST /api/v1/tasks saves an incomplete Backlog draft with submission_id, base_ref, base_commit, excluded_changes and source_link in backlog with 201, todo_readiness not ready and no start"
-      - "GET /api/v1/tasks/{task} shows the draft's provenance, with the source link, to a caller with Gateway access"
+      - "GET /api/v1/tasks/{task} shows the draft's provenance, with the source link, to a caller with Hub access"
       - "a retry of the same submission_id and request answers the first task and creates nothing; over MCP task-create too"
       - "the same submission_id with another request is refused with 409 tasks.submission_conflict"
       - "a repo other than the Project's repository is refused with 422 tasks.repository_mismatch, and a draft in todo or with a malformed base_commit or source_link with 422 validation_failed"
@@ -756,7 +756,7 @@ cases:
                 json:
                   - {path: data.status, equals: cancelled}
 
-  # This fleet has no Mac. Gateway tests in tasks_vm_queue_tests.rs exercise the same
+  # This fleet has no Mac. Hub tests in tasks_vm_queue_tests.rs exercise the same
   # correction after both Macs refuse, on the previous host and a different host,
   # and restart with an unused spillover claim and a failed restricted copy.
   - id: macos-runner-target-is-validated-when-configured

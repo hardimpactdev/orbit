@@ -27,7 +27,7 @@ Contextual messages are not conversational turns: a `system` message and a user 
 `<system-reminder>`, as the agent sends beside a first prompt, a reviewer prompt or a follow-up. A reminder block inside
 a prompt's own message is left out of its text too.
 
-A request body comes framed by `Content-Length` or by `Transfer-Encoding: chunked`, as the Gateway forwards it; the
+A request body comes framed by `Content-Length` or by `Transfer-Encoding: chunked`, as the Hub forwards it; the
 reader bounds lines, chunks and the body, and refuses both framings at once, other codings, duplicate or malformed
 framing and a body cut short with a 400 (413 when too large) that closes the connection and counts no request.
 

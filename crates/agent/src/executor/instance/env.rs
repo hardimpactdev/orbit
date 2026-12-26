@@ -1,5 +1,5 @@
 //! An Instance's `.env`: the file already there (a copy's from its seed, a default's `.env.example`) merged with the
-//! Gateway's render. Ported from Orbit's agent (`apps/agent/crates/instance/src/env.rs`), which ports
+//! Hub's render. Ported from Orbit's agent (`apps/agent/crates/instance/src/env.rs`), which ports
 //! `instance_clone_guest.py`.
 
 use std::collections::{BTreeSet, HashMap};

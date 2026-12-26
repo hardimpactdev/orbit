@@ -14,15 +14,15 @@ sequenceDiagram
   %% lane S icon=server pill=candidate tone=teal
   %% lane A icon=server pill=executes tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant N as NATS JetStream<br/>orders · receipts
   participant S as app-dev agent<br/>candidate node
   participant A as app-prod agent<br/>orbit-agent · Incus
   C->>G: Clone a production Instance<br/>POST /api/v1/instances/{instance}/clone
   %%> Request:
   %%> - `POST /api/v1/instances/{instance}/clone`, optional `Idempotency-Key` header, and numeric candidate Instance ID
-  %%> - body: `node` (active `app-prod` node), `name` (1 to 63 lowercase letters, digits or inner hyphens, not `default`), and `domain` (private under the Gateway suffix, else public)
+  %%> - body: `node` (active `app-prod` node), `name` (1 to 63 lowercase letters, digits or inner hyphens, not `default`), and `domain` (private under the Hub suffix, else public)
   Note over G: Validate, reserve Instance<br/>render .env · Route
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid JSON fields (`422 validation.failed`, unknown fields refused)
@@ -47,7 +47,7 @@ sequenceDiagram
     %%> - reads the candidate container's `/srv/workspace` read-only: branch, `HEAD` commit, and working tree status
     S-->>N: Publish receipt<br/>branch · commit · dirty
     N-->>G: Deliver receipt
-    %%> Checks in Gateway:
+    %%> Checks in Hub:
     %%> - refuses uncommitted changes (`instance.clone_source_dirty`), detached HEAD (`instance.clone_source_detached`), or no commit (`instance.clone_source_empty`)
     G->>D: Record candidate branch and commit<br/>starting_commit
     G->>N: Create storage volume and folder<br/>instance.create (flavor: production) · orbit.agent.{node}.orders

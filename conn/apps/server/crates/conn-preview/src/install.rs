@@ -1,4 +1,4 @@
-//! T3's pinned Chrome release: lazy, streamed, verified, atomically installed.
+//! Upstream's pinned Chrome release: lazy, streamed, verified, atomically installed.
 use crate::Error;
 use crate::spec::{Archive, Spec, spec};
 use sha2::{Digest, Sha256};
@@ -85,7 +85,7 @@ pub struct Installer {
 }
 impl Installer {
     pub fn new(base: PathBuf) -> Self {
-        // Orbit supplies a shared browser; T3 has no host path override.
+        // Orbit supplies a shared browser; upstream has no host path override.
         Self::with_browser_path(
             base,
             std::env::var_os("CONN_SERVER_BROWSER_PATH").map(PathBuf::from),
@@ -100,7 +100,7 @@ impl Installer {
             unpacking: Arc::default(),
         }
     }
-    /// Prefers the configured pinned browser; otherwise uses T3's lazy cache, never PATH.
+    /// Prefers the configured pinned browser; otherwise uses upstream's lazy cache, never PATH.
     pub async fn executable(&self) -> Result<PathBuf, ExecutableError> {
         if let Some(path) = &self.browser_path {
             return configured_browser(path.clone()).await;
@@ -141,7 +141,7 @@ impl Installer {
             if result.is_ok() {
                 return result;
             }
-            // A new caller retries; T3 replays the previous failure once before retrying.
+            // A new caller retries; upstream replays the previous failure once before retrying.
         }
         let mut pending = if let Some(pending) = guard.as_ref() {
             pending.clone()
@@ -393,7 +393,7 @@ async fn download(
     result
 }
 
-/// Entries an archive may hold. T3 sets no bound; Chrome for Testing's Linux archives hold 287
+/// Entries an archive may hold. Upstream sets no bound; Chrome for Testing's Linux archives hold 287
 /// (157.0.8103.78), the macOS ones 16. The SHA-256 pin already fixes what is unpacked, so this
 /// only bounds the work, with room for later releases.
 const MAX_ARCHIVE_ENTRIES: usize = 4096;
@@ -601,7 +601,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn platform_matches_t3_for_both_operating_systems_and_architectures() {
+    fn platform_matches_upstream_for_both_operating_systems_and_architectures() {
         for (os, arch, wanted) in [
             ("linux", "x86_64", "linux64"),
             ("linux", "aarch64", "linux-arm64"),

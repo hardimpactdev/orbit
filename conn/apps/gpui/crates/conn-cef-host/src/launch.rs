@@ -5,7 +5,7 @@
 //! - **Identity** ([`host_identity`]). The host resolves its own runtime mode from its bundle
 //!   (`conn_web::current_runtime_identity`); a bundle with official markers that do not verify
 //!   stops it. An official host takes `--channel release` and exactly the archive digest its
-//!   verified bundle pins, and accepts only Commander's Developer ID signature. A development
+//!   verified bundle pins, and accepts only Conn's Developer ID signature. A development
 //!   host takes `--channel dev` and exactly [`conn_web::PINNED_CEF_ARCHIVE_SHA256`]. Either way
 //!   the `HELLO` is built from those verified values, never from the command line.
 //! - **Install** ([`prepare_runtime`]). Without `--install-if-missing` a missing runtime stops
@@ -51,11 +51,9 @@ pub fn host_identity(
             }
             Ok(HostIdentity {
                 hello: Hello::new(archive_sha256.clone(), "release"),
-                // Official hosts authenticate Commander's Developer ID signature whatever the
+                // Official hosts authenticate Conn's Developer ID signature whatever the
                 // build marker says.
-                requirement: PeerRequirement::developer_id(
-                    PeerRole::Commander.signing_identifier(),
-                ),
+                requirement: PeerRequirement::developer_id(PeerRole::ConnMac.signing_identifier()),
             })
         }
         RuntimeIdentity::Dev => {
@@ -67,7 +65,7 @@ pub fn host_identity(
             }
             Ok(HostIdentity {
                 hello: Hello::new(PINNED_CEF_ARCHIVE_SHA256, "dev"),
-                requirement: PeerRequirement::for_role(PeerRole::Commander),
+                requirement: PeerRequirement::for_role(PeerRole::ConnMac),
             })
         }
     }
@@ -140,10 +138,7 @@ mod tests {
         let id = host_identity(&RuntimeIdentity::Dev, PINNED_CEF_ARCHIVE_SHA256, "dev")
             .expect("pinned dev");
         assert_eq!(id.hello, Hello::new(PINNED_CEF_ARCHIVE_SHA256, "dev"));
-        assert_eq!(
-            id.requirement,
-            PeerRequirement::for_role(PeerRole::Commander)
-        );
+        assert_eq!(id.requirement, PeerRequirement::for_role(PeerRole::ConnMac));
         for (archive, channel) in [
             (PINNED_CEF_ARCHIVE_SHA256, "release"),
             (PINNED_CEF_ARCHIVE_SHA256, "Dev"),
@@ -167,7 +162,7 @@ mod tests {
         assert_eq!(id.hello, Hello::new(OFFICIAL, "release"));
         assert_eq!(
             id.requirement,
-            PeerRequirement::developer_id(conn_web::ipc::COMMANDER_SIGNING_ID)
+            PeerRequirement::developer_id(conn_web::ipc::CONN_MAC_SIGNING_ID)
         );
         for (archive, channel) in [
             (OFFICIAL, "dev"),

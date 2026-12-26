@@ -23,7 +23,7 @@ cases:
     timeout: 1200
     covers: [refused, not-found, unsupported-platform, no-operation]
     summary: >-
-      Gateway authority sees an unknown node and a Linux host. A caller without
+      Hub authority sees an unknown node and a Linux host. A caller without
       a grant receives the same refusal for both. No Operation starts.
     stages:
       - act:

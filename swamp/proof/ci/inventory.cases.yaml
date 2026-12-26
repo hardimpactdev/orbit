@@ -11,7 +11,7 @@ cases:
     batch: fresh-fleet
     covers: [main, no-app, read-only, mcp]
     summary: >-
-      On a Gateway with no GitHub App, GET /api/v1/ci/inventory and MCP ci-inventory answer 200 with
+      On a Hub with no GitHub App, GET /api/v1/ci/inventory and MCP ci-inventory answer 200 with
       github_app_configured false, no organizations or repositories, and the stored Scale Set and Actions parts, with
       Cache-Control no-store and no Operation.
     act:
@@ -46,7 +46,7 @@ cases:
   - id: access-required
     batch: fresh-fleet
     covers: [auth, refused]
-    summary: GET /api/v1/ci/inventory from app-prod without a Gateway grant returns 403 node_access.required.
+    summary: GET /api/v1/ci/inventory from app-prod without a Hub grant returns 403 node_access.required.
     act:
       - api:
           method: GET

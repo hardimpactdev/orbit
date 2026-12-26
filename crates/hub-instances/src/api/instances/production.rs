@@ -59,7 +59,7 @@ pub(super) fn shared_paths(i: &Instance, p: &Project) -> Vec<String> {
     })
 }
 
-/// `instance:release:list`: the releases a production Instance retains, from the Gateway's records: the verified live
+/// `instance:release:list`: the releases a production Instance retains, from the Hub's records: the verified live
 /// first, then old. A Project's default deploys in place and retains none; any other development Instance is refused.
 async fn releases(Path(id): Path<String>) -> ApiResult {
     let i = find(&id).await?;

@@ -1,5 +1,5 @@
 //! Access grants between nodes: `node:access:add` (`PUT /nodes/{serving}/access/{consumer}`) and `node:access:remove`
-//! (`DELETE` on the same path). A grant lets the consumer act on the serving node through the Gateway; it changes no
+//! (`DELETE` on the same path). A grant lets the consumer act on the serving node through the Hub; it changes no
 //! network reachability. Both record only and contact no node, except what a removal hook revokes after the commit.
 
 use axum::{Extension, extract::Path};
@@ -53,7 +53,7 @@ async fn add(
 /// removal again finishes a revoke that failed. A failed revoke answers 502 `node_access.revoke_failed`; the grant
 /// stays deleted.
 ///
-/// `self_lockout` is true when the caller removed its own grant to the Gateway node.
+/// `self_lockout` is true when the caller removed its own grant to the Hub node.
 async fn remove(
     state: Inject<AppState>,
     Extension(caller): Extension<access::Caller>,
@@ -71,8 +71,8 @@ async fn remove(
             hook.removed(&consumer, &serving).await?;
         }
         let self_lockout = caller.node == consumer
-            && access::gateway_node(&state).await?.as_deref() == Some(serving.as_str())
-            && !access::has_gateway_authority(&state, &consumer).await?;
+            && access::hub_node(&state).await?.as_deref() == Some(serving.as_str())
+            && !access::has_hub_authority(&state, &consumer).await?;
         Ok((true, self_lockout))
     })
     .await?;

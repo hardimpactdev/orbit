@@ -57,7 +57,7 @@ cases:
     exclusive: true
     covers: [main, succeeded]
     timeout: 300
-    summary: Creating and destroying a custom upstream Route withdraws it from Caddy and removes its Gateway record.
+    summary: Creating and destroying a custom upstream Route withdraws it from Caddy and removes its Hub record.
     setup:
       - api:
           method: POST

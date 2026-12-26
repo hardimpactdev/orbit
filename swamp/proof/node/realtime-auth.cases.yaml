@@ -55,10 +55,10 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: node-without-gateway-grant-cannot-mint-grant
+  - id: node-without-hub-grant-cannot-mint-grant
     batch: no-grant
     covers: [refused, node-access]
-    summary: A recognized peer without Gateway access cannot mint a realtime grant.
+    summary: A recognized peer without Hub access cannot mint a realtime grant.
     act:
       - api:
           method: POST

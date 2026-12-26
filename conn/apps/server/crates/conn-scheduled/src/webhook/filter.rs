@@ -1,5 +1,5 @@
 //! Webhook filters: a request runs the task only when every filter matches. Follows
-//! `webhookFilter.ts` in the T3 server; paths resolve as template placeholders do.
+//! `webhookFilter.ts` in the upstream server; paths resolve as template placeholders do.
 
 use conn_contract::{
     ScheduledTaskWebhookFilter, ScheduledTaskWebhookFilterEquals,

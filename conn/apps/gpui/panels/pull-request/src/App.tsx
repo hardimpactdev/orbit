@@ -140,10 +140,10 @@ export function App() {
 
   const target = explicitTarget ?? resolvedTarget;
   const targetKey = makeTargetKey(target);
-  // Station RPC, host actions and SSE exist only on the Mac loopback bridge. On iPhone every read
-  // and write goes through Hub `api.send`, and the Station-only extras are hidden.
+  // Conn Server RPC, host actions and SSE exist only on the Mac loopback bridge. On iPhone every read
+  // and write goes through Hub `api.send`, and the Conn Server-only extras are hidden.
   const capabilities = bridge ? bridgeCapabilities(bridge) : null;
-  const stationRpc = capabilities?.stationRpc ?? false;
+  const connServerRpc = capabilities?.connServerRpc ?? false;
   const hostActions = capabilities?.hostActions ?? false;
 
   const generationRef = useRef(0);
@@ -280,8 +280,8 @@ export function App() {
       setResolving(false);
       return;
     }
-    if (!context?.threadId || !bridgeCapabilities(bridge).stationRpc) {
-      // No active thread, or no Station RPC to read it (iPhone): only explicit targets apply.
+    if (!context?.threadId || !bridgeCapabilities(bridge).connServerRpc) {
+      // No active thread, or no Conn Server RPC to read it (iPhone): only explicit targets apply.
       resolvedSourceRef.current = null;
       resolvedBranchRef.current = null;
       setResolvedTargetIfChanged(null);
@@ -516,7 +516,7 @@ export function App() {
     [setActiveTabSynced],
   );
 
-  // Without Station SSE (iPhone), reload when the panel becomes visible again.
+  // Without Conn Server SSE (iPhone), reload when the panel becomes visible again.
   useEffect(() => {
     if (!bridge || bridgeCapabilities(bridge).liveEvents) return;
     if (typeof document === "undefined") return;
@@ -965,7 +965,7 @@ export function App() {
   const handleLoadReviewers = useCallback(() => {
     const cur = stateRef.current;
     if (!cur.bridge || !cur.target || !cur.targetKey) return;
-    if (!bridgeCapabilities(cur.bridge).stationRpc) return;
+    if (!bridgeCapabilities(cur.bridge).connServerRpc) return;
     const opKey = cur.targetKey;
     const gen = ++reviewerGenRef.current;
     setReviewersLoading(true);
@@ -995,7 +995,7 @@ export function App() {
       if (!cur.bridge || !cur.target || !cur.targetKey) return;
       const opTarget = cur.target;
       const opKey = cur.targetKey;
-      if (!bridgeCapabilities(cur.bridge).stationRpc) return;
+      if (!bridgeCapabilities(cur.bridge).connServerRpc) return;
       const nextRequested = !candidate.isRequested;
       setReviewerCandidates((prev) =>
         prev.map((c) =>
@@ -1031,7 +1031,7 @@ export function App() {
   const handleLoadLabels = useCallback(() => {
     const cur = stateRef.current;
     if (!cur.bridge || !cur.target || !cur.targetKey) return;
-    if (!bridgeCapabilities(cur.bridge).stationRpc) return;
+    if (!bridgeCapabilities(cur.bridge).connServerRpc) return;
     const opKey = cur.targetKey;
     const gen = ++labelGenRef.current;
     setLabelsLoading(true);
@@ -1061,7 +1061,7 @@ export function App() {
       if (!cur.bridge || !cur.target || !cur.targetKey) return;
       const opTarget = cur.target;
       const opKey = cur.targetKey;
-      if (!bridgeCapabilities(cur.bridge).stationRpc) return;
+      if (!bridgeCapabilities(cur.bridge).connServerRpc) return;
       const nextApplied = !candidate.isApplied;
       setLabelCandidates((prev) =>
         prev.map((c) => (c.name === candidate.name ? { ...c, isApplied: nextApplied } : c)),
@@ -1150,7 +1150,7 @@ export function App() {
     (path: string, viewed: boolean) => {
       const cur = stateRef.current;
       if (!cur.bridge || !cur.target || !cur.targetKey) return;
-      if (!bridgeCapabilities(cur.bridge).stationRpc) return;
+      if (!bridgeCapabilities(cur.bridge).connServerRpc) return;
       const opTarget = cur.target;
       const opKey = cur.targetKey;
       const prevState = viewedStates[path];
@@ -1220,7 +1220,7 @@ export function App() {
 
   // iPhone has no thread context to resolve a PR from: without an explicit target the panel stays
   // on the inbox instead of opening an empty detail view.
-  if (viewMode === "inbox" || (!stationRpc && !target)) {
+  if (viewMode === "inbox" || (!connServerRpc && !target)) {
     return (
       <InboxView
         bridge={bridge}
@@ -1264,7 +1264,7 @@ export function App() {
         reviewersLoading={reviewersLoading}
         labelCandidates={labelCandidates}
         labelsLoading={labelsLoading}
-        stationExtras={stationRpc}
+        connServerExtras={connServerRpc}
         canSendPrompt={hostActions}
         onOpenInCode={handleOpenInCode}
         onDismissNotice={() => setNotice(null)}

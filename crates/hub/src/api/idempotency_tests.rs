@@ -1,9 +1,9 @@
 //! Integration and unit tests for `Idempotency-Key` replay across Operation-starting endpoints,
-//! conflicts, secret-bearing inputs, per-caller scoping, OpenAPI parity, and Gateway restarts.
+//! conflicts, secret-bearing inputs, per-caller scoping, OpenAPI parity, and Hub restarts.
 
 use std::sync::Arc;
 
-use crate::api::tests::GatewayRequests;
+use crate::api::tests::HubRequests;
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
@@ -369,8 +369,8 @@ async fn route_create_replays_same_operation_and_refuses_changed_body(app: Appli
 }
 
 #[test]
-fn replay_and_conflict_survive_a_gateway_restart() {
-    let dir = std::env::temp_dir().join(format!("orbit-gateway-idem-{}", uuid::Uuid::new_v4()));
+fn replay_and_conflict_survive_a_hub_restart() {
+    let dir = std::env::temp_dir().join(format!("orbit-hub-idem-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("gateway.db");
     let app_key = Encrypter::generate_key(Cipher::Aes256Cbc);
@@ -460,7 +460,7 @@ fn replay_and_conflict_survive_a_gateway_restart() {
     }));
     let runs_before = agent.runs().len();
 
-    // Second Gateway instance on the exact same SQLite file: simulates a full process restart.
+    // Second Hub instance on the exact same SQLite file: simulates a full process restart.
     let second = crate::app::testing_on(&path, &app_key, Arc::clone(&agent));
     laravel::testing::__run(second.scope(async || {
         let s = state(&second).await;
@@ -598,7 +598,7 @@ async fn a_key_that_cannot_be_stored_admits_no_operation(app: Application) {
     assert_eq!(operation_count().await, 1);
 }
 
-/// The key commits with its Operation. A Gateway that stops right after the admission, before the
+/// The key commits with its Operation. A Hub that stops right after the admission, before the
 /// middleware sees the answer, still replays the Operation; a rolled-back admission leaves no key.
 #[laravel::test(app = crate::app::testing)]
 async fn an_operation_and_its_key_commit_in_one_transaction(app: Application) {
@@ -804,7 +804,7 @@ async fn duplicate_top_level_json_keys_conflict_with_valid_replay(app: Applicati
     assert_eq!(replay["data"]["id"], first["data"]["id"]);
 }
 
-/// A test Gateway whose fake agent answers every order and call.
+/// A test Hub whose fake agent answers every order and call.
 fn answering_agent() -> Application {
     crate::app::testing_with(|s| {
         let agent = Agent::new(|_, _| Ok(json!({})));
@@ -1290,7 +1290,7 @@ fn openapi_secret_fields_are_registered_in_idempotency_endpoints() {
 
     // Explicitly audited non-secret fields whose names contain `key` or similar terms.
     let non_secret_allowlist: &[(&str, &str, &str)] = &[
-        // Key file name in Gateway's key folder (never a raw private key).
+        // Key file name in Hub's key folder (never a raw private key).
         ("POST", "/api/v1/nodes", "ssh_key"),
         // Public GPG signing key URL and fingerprint.
         ("POST", "/api/v1/apt-repositories", "definition.signing_key"),

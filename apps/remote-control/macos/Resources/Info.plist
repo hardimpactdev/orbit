@@ -29,6 +29,6 @@
 	<key>OrbitSourceCommit</key>
 	<string>__COMMIT__</string>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>Orbit Remote Control streams this Mac's screen to Commander.</string>
+	<string>Orbit Remote Control streams this Mac's screen to Conn.</string>
 </dict>
 </plist>

@@ -38,26 +38,26 @@ pub async fn dev_instance_with_route(agent: &Agent) -> (i64, i64) {
     let now = Utc::now();
     db::insert_node("prod", "10.0.0.7", &[], now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     db::set_role("prod", "app-dev", "active", now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     db::record_seal_key("prod", &agent.seal_key("prod"))
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     orbit_hub_core::presence::test_seen("prod", "0.1.0", now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     let i = crate::instance_on("prod", "shop", "laravel-app", "active").await;
     idb::set_power(i, idb::power::AWAKE, now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     idb::rename(i, None, Some("shop.orbit"), now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     idb::put_environment(i, "APP_URL", &json!("https://shop.orbit"))
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     (i, route("shop.orbit", Some(i), "active").await)
 }
 
@@ -65,20 +65,20 @@ pub async fn dev_instance_without_route(agent: &Agent) -> i64 {
     let now = Utc::now();
     db::insert_node("prod", "10.0.0.7", &[], now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     db::set_role("prod", "app-dev", "active", now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     db::record_seal_key("prod", &agent.seal_key("prod"))
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     orbit_hub_core::presence::test_seen("prod", "0.1.0", now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     let i = crate::instance_on("prod", "shop", "laravel-app", "active").await;
     idb::set_power(i, idb::power::AWAKE, now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     i
 }
 
@@ -95,11 +95,11 @@ pub async fn route(domain: &str, instance_id: Option<i64>, status: &str) -> i64 
         Utc::now(),
     )
     .await
-    .expect("valid Gateway test fixture")
-    .expect("valid Gateway test fixture");
+    .expect("valid Hub test fixture")
+    .expect("valid Hub test fixture");
     rdb::set_status(id, status, Utc::now())
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     id
 }
 
@@ -120,15 +120,15 @@ pub async fn second_dev_instance(project_id: i64, name: &str, address: &str) -> 
         now,
     )
     .await
-    .expect("valid Gateway test fixture");
+    .expect("valid Hub test fixture");
     idb::set_container(second.id, "instance-2", address, name, "abc1234", now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     idb::set_status(second.id, idb::status::ACTIVE, now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     idb::set_power(second.id, idb::power::AWAKE, now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     second.id
 }

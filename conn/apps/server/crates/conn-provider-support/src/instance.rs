@@ -8,7 +8,7 @@
 
 use serde_json::Value;
 
-/// The instance's `environment` entries with a value, in order, `~` expanded where T3 expands
+/// The instance's `environment` entries with a value, in order, `~` expanded where upstream expands
 /// it. An entry whose secret was not resolved carries no value and is left out.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct InstanceEnv(pub Vec<(String, String)>);

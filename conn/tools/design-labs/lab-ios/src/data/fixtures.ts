@@ -229,7 +229,7 @@ export const FEED_THREAD: LabThread = {
     {
       kind: "notice",
       warning: true,
-      text: "MCP server orbit failed to start: the Gateway refused the token. Tools from it are not available in this turn.",
+      text: "MCP server orbit failed to start: the Hub refused the token. Tools from it are not available in this turn.",
     },
     {
       kind: "assistant",

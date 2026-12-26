@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/apt-repositories"
 description: "Publish a signed apt repository on a node so apt Tools can come from it."
 ---
 
-Use `tool:apt-repository-add` to add a vendor's signed apt repository to a node, such as GitHub CLI's. An apt Tool can then name it in `repository`. The Gateway records the repository, holds the node, and sends one `tool.apt_repository_add` action. The agent checks the signing key and writes the source, keyring, and preference files described in [apt repositories](/concepts/tools#apt-repositories).
+Use `tool:apt-repository-add` to add a vendor's signed apt repository to a node, such as GitHub CLI's. An apt Tool can then name it in `repository`. The Hub records the repository, holds the node, and sends one `tool.apt_repository_add` action. The agent checks the signing key and writes the source, keyring, and preference files described in [apt repositories](/concepts/tools#apt-repositories).
 
 ```sh
 curl -H "Content-Type: application/json" \
@@ -13,7 +13,7 @@ curl -H "Content-Type: application/json" \
         "uris":["https://cli.github.com/packages"],"suites":["stable"],"components":["main"],
         "signing_key":{"url":"https://cli.github.com/packages/githubcli-archive-keyring.gpg",
                        "fingerprint":"<40 or 64 uppercase hex>"}}}' \
-  https://gateway.example/api/v1/apt-repositories
+  https://hub.example/api/v1/apt-repositories
 ```
 
 ## Request body
@@ -34,7 +34,7 @@ Unknown fields are refused (`422 validation_failed`). Every other invalid value 
 
 ### The login
 
-The Gateway stores `auth` encrypted and sends it only in sealed orders to the node's agent. It never appears in a response, an Operation, or a log. On the node it goes to a root-only file under `/etc/apt/auth.conf.d/`, never into command arguments.
+The Hub stores `auth` encrypted and sends it only in sealed orders to the node's agent. It never appears in a response, an Operation, or a log. On the node it goes to a root-only file under `/etc/apt/auth.conf.d/`, never into command arguments.
 
 ## Adding a repository again
 
@@ -42,7 +42,7 @@ Two repositories on one node cannot serve the same URI and suite (`409 tool.repo
 
 ## What happens
 
-1. The Gateway validates the body, checks for conflicts, and holds the node.
+1. The Hub validates the body, checks for conflicts, and holds the node.
 2. It records the repository as `adding`, records a `tool.apt_repository_add` Operation with input `{repository_id, name}`, and answers `202 Accepted`.
 3. It checks that the node is online and publishes a `tool.apt_repository_add` order (`orbit.agent.{node}.orders`) with the definition, the login, and the packages Orbit owns from this repository.
 4. The agent downloads the key, checks that it holds the recorded fingerprint, writes the files, and reads the repository's package index.

@@ -7,9 +7,9 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway label instead of API handler — plain Orbit naming
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  %% deviation: plain orbit-hub label instead of API handler — plain Orbit naming
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   %% deviation: adds optional server slug filter and cursor pagination (limit, cursor, meta.next_cursor) — standard paginated list API
   C->>G: database:list<br/>GET /api/v1/database-connections
   %%> Request:

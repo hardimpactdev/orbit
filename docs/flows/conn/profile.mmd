@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane E icon=workflow pill=bus tone=green
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane — Orbit has no CLI
   participant C as HTTP / MCP<br/>Conn devices · API · MCP tools
-  participant G as Gateway<br/>orbit-gateway · conn extension
+  participant G as Hub<br/>orbit-hub · conn extension
   participant D as Database<br/>conn profiles · sections
   participant E as NATS JetStream<br/>EVENTS
   C->>G: conn:profile:settings:show<br/>GET /api/v1/conn/profiles/{profile}/settings
@@ -19,7 +19,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - a registered WireGuard peer (`403 peer.identity_unknown`, `peer.origin_forbidden`)
   %%> - the `conn` extension is enabled (`409 extension.disabled`)
-  %%> - a Gateway admin reaches any profile (`404 not_found` when unknown); any other node reaches only the profile it is bound to, and every other key is refused alike with `403 node_access.required`
+  %%> - a Hub admin reaches any profile (`404 not_found` when unknown); any other node reaches only the profile it is bound to, and every other key is refused alike with `403 node_access.required`
   G->>D: Read the profile<br/>settings · section versions
   D-->>G: Document and section metadata
   Note over G: Shape the caller's view<br/>attachedThreads filtered
@@ -37,10 +37,10 @@ sequenceDiagram
   Note over G: Validate every section<br/>shape · sizes · panel rows
   %%> Panel rows:
   %%> - each row has a unique `id` (1 to 64 lowercase letters, digits and hyphens) and `driver` `orbit`
-  %%> - a `driver: "builtin"` row is refused on its `driver`: Conn no longer ships built-in panels, and the Gateway never reads the row as an Orbit row; it removed such rows from stored profiles once, advancing each changed profile's `panels` version
+  %%> - a `driver: "builtin"` row is refused on its `driver`: Conn no longer ships built-in panels, and the Hub never reads the row as an Orbit row; it removed such rows from stored profiles once, advancing each changed profile's `panels` version
   %%> - an `orbit` row needs `name` and an existing `orbitProject`, and `url`, `previewUrl` or `dev`; `url` and `previewUrl` are absolute HTTP or HTTPS addresses without credentials; at most 32 `tools`
   %%> - `dev` needs an existing `node`, an absolute `path`, and a `url` that is either an HTTP loopback address (`localhost`, `127.0.0.1`, `[::1]`) with an explicit port, or an HTTPS address without credentials
-  %%> - the Gateway does not check that an HTTPS `dev.url` belongs to an Instance of `orbitProject`; Conn Desktop will
+  %%> - the Hub does not check that an HTTPS `dev.url` belongs to an Instance of `orbitProject`; Conn Desktop will
   %%> Refuses:
   %%> - `422 validation.failed` naming each failing field, before anything is written
   G->>D: Begin transaction<br/>read section versions

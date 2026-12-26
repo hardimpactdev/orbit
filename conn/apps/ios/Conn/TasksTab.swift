@@ -317,7 +317,7 @@ final class TasksModel {
         return answer
     }
 
-    /// The Hub (Gateway origin and Fleet Root CA) and profile, hashed: what a saved list belongs to.
+    /// The Hub (Hub origin and Fleet Root CA) and profile, hashed: what a saved list belongs to.
     private static func scope(_ binding: FfiOrbitBinding) -> String {
         let profile = binding.profileId.map { String($0) } ?? "none"
         return TasksCache.hash("hub:\(binding.hubIdentity ?? "")|profile:\(profile)")
@@ -346,10 +346,10 @@ final class TasksModel {
         return .unreachable
     }
 
-    /// A dropped connection or a Gateway outage (5xx) keeps the list on screen and saved. A refusal
+    /// A dropped connection or a Hub outage (5xx) keeps the list on screen and saved. A refusal
     /// that will not pass clears both; any other answer replaces the list on screen.
     private func fail(_ reason: FfiOrbitErrorReason) {
-        if reason == .unreachable || reason == .gateway, list != nil { return }
+        if reason == .unreachable || reason == .hub, list != nil { return }
         if Self.isPermanent(reason) { clear() }
         state = .failed(phoneTasksErrorText(reason: reason))
         shownScope = nil
@@ -393,7 +393,7 @@ final class TasksModel {
     private func orbitCore() -> OrbitCore? {
         if let orbit { return orbit }
         do {
-            let created = try OrbitCore(gatewayUrl: CoreStore.taskGateway)
+            let created = try OrbitCore(hubUrl: CoreStore.taskHub)
             orbit = created
             return created
         } catch {

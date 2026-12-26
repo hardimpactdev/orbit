@@ -5,10 +5,10 @@ use rusqlite::OptionalExtension;
 use super::{StoreResult, Tx, err};
 
 /// The turn starts a Stop must know about, kept beside the store so a command decides under
-/// the store lock (T3's Stop plans under the thread lock from the stored provider turns).
+/// the store lock (upstream's Stop plans under the thread lock from the stored provider turns).
 ///
 /// A run's provider turn is *accepted* once `Session::start_turn` returned for it; before
-/// that, Stop ends the run at once and abandons the start ("before provider start" in T3's
+/// that, Stop ends the run at once and abandons the start ("before provider start" in upstream's
 /// `dispatchRunInterrupt`). Each set holds only runs of threads whose start is in flight or
 /// whose run is still active, and each is capped at [`START_LEDGER_CAP`].
 #[derive(Clone, Default)]

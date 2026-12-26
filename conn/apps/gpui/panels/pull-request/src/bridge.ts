@@ -54,11 +54,11 @@ export const WEBKIT_REQUEST_TIMEOUT_MS = 30_000;
 /** What the current host bridge can do. Hub `api.send` is available on every transport. */
 export interface BridgeCapabilities {
   transport: "loopback" | "webkit";
-  /** Station `/conn/rpc`: thread context, reviewers, labels, viewed-file state. */
-  stationRpc: boolean;
-  /** Station `/conn/host-action`: open links natively and send prompts to the active thread. */
+  /** Conn Server `/conn/rpc`: thread context, reviewers, labels, viewed-file state. */
+  connServerRpc: boolean;
+  /** Conn Server `/conn/host-action`: open links natively and send prompts to the active thread. */
   hostActions: boolean;
-  /** Station `/conn/events` SSE. */
+  /** Conn Server `/conn/events` SSE. */
   liveEvents: boolean;
 }
 
@@ -70,7 +70,7 @@ export function bridgeCapabilities(bridge: ConnPanelBridgeConfig): BridgeCapabil
   const webkit = isWebKitBridge(bridge);
   return {
     transport: webkit ? "webkit" : "loopback",
-    stationRpc: !webkit,
+    connServerRpc: !webkit,
     hostActions: !webkit,
     liveEvents: !webkit,
   };
@@ -203,7 +203,7 @@ export async function webkitSend(request: WebKitPanelRequest): Promise<WebKitPan
   }
 }
 
-function stationUnavailable(feature: string): HostBridgeRpcError {
+function connServerUnavailable(feature: string): HostBridgeRpcError {
   return bridgeError("unsupported", `${feature} is not available on this device.`);
 }
 
@@ -320,8 +320,8 @@ export async function connRpc<T = unknown>(
   method: string,
   payload: Record<string, unknown> = {},
 ): Promise<T> {
-  if (!bridgeCapabilities(bridge).stationRpc) {
-    throw stationUnavailable(`Conn ${method}`);
+  if (!bridgeCapabilities(bridge).connServerRpc) {
+    throw connServerUnavailable(`Conn ${method}`);
   }
   const baseUrl = bridge.url.replace(/\/+$/, "");
   const res = await fetch(`${baseUrl}/conn/rpc`, {
@@ -350,8 +350,8 @@ export async function connPullRequestDiffPage(
   reference: PullRequestRef,
   options?: { cursor?: string | null; path?: string | null; commit?: string | null },
 ): Promise<PullRequestDiffResult> {
-  if (!bridgeCapabilities(bridge).stationRpc) {
-    throw stationUnavailable("The Conn pull request diff");
+  if (!bridgeCapabilities(bridge).connServerRpc) {
+    throw connServerUnavailable("The Conn pull request diff");
   }
   const baseUrl = bridge.url.replace(/\/+$/, "");
   const body: Record<string, unknown> = {
@@ -399,7 +399,7 @@ export async function connPullRequestDiffPage(
   return parsed.result;
 }
 
-function parseGatewayReply<T>(status: number, bodyText: string, path: string): T {
+function parseHubReply<T>(status: number, bodyText: string, path: string): T {
   let parsed: { data?: T; message?: unknown; error?: unknown } | null = null;
   try {
     parsed = JSON.parse(bodyText) as { data?: T; message?: unknown; error?: unknown };
@@ -415,16 +415,16 @@ function parseGatewayReply<T>(status: number, bodyText: string, path: string): T
       (typeof errObj?.message === "string" && errObj.message.trim()) ||
       (typeof parsed?.message === "string" && parsed.message.trim()) ||
       (typeof parsed?.error === "string" && parsed.error.trim()) ||
-      `Orbit Gateway returned ${status}`;
+      `Orbit Hub returned ${status}`;
     throw new Error(message);
   }
   if (!parsed || parsed.data === undefined) {
-    throw new Error(`Unexpected Orbit Gateway response for ${path}`);
+    throw new Error(`Unexpected Orbit Hub response for ${path}`);
   }
   return parsed.data;
 }
 
-export async function orbitGatewayRequest<T = unknown>(
+export async function orbitHubRequest<T = unknown>(
   bridge: ConnPanelBridgeConfig,
   method: "GET" | "POST" | "PUT" | "DELETE",
   path: string,
@@ -444,9 +444,9 @@ export async function orbitGatewayRequest<T = unknown>(
       timeoutMs: WEBKIT_REQUEST_TIMEOUT_MS,
     });
     if (reply.truncated) {
-      throw bridgeError("http", `The Orbit Gateway response for ${path} was too large to load.`);
+      throw bridgeError("http", `The Orbit Hub response for ${path} was too large to load.`);
     }
-    return parseGatewayReply<T>(reply.status, webkitReplyText(reply), path);
+    return parseHubReply<T>(reply.status, webkitReplyText(reply), path);
   }
 
   const baseUrl = bridge.url.replace(/\/+$/, "");
@@ -478,7 +478,7 @@ export async function orbitGatewayRequest<T = unknown>(
   if (reply.error) {
     throw new Error(reply.error);
   }
-  return parseGatewayReply<T>(reply.status, reply.body, path);
+  return parseHubReply<T>(reply.status, reply.body, path);
 }
 
 export function normalizeHubEntry(
@@ -508,7 +508,7 @@ export async function hubListPullRequests(
   if (params.limit) qs.set("limit", String(params.limit));
   if (params.cursor) qs.set("cursor", params.cursor);
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
-  const data = await orbitGatewayRequest<HubPullRequestListResponse>(
+  const data = await orbitHubRequest<HubPullRequestListResponse>(
     bridge,
     "GET",
     `/api/v1/pull-requests${suffix}`,
@@ -532,7 +532,7 @@ export async function hubLookupPullRequest(
   if (host && host.trim()) {
     qs.set("host", host.trim());
   }
-  const data = await orbitGatewayRequest<HubPullRequestLookupResponse>(
+  const data = await orbitHubRequest<HubPullRequestLookupResponse>(
     bridge,
     "GET",
     `/api/v1/pull-requests/lookup?${qs.toString()}`,
@@ -568,7 +568,7 @@ export async function hubShowPullRequestView<T = unknown>(
   const qs = new URLSearchParams({ view });
   if (query?.commit) qs.set("commit", query.commit);
   if (query?.cursor) qs.set("cursor", query.cursor);
-  return orbitGatewayRequest<HubPullRequestViewResponse<T>>(
+  return orbitHubRequest<HubPullRequestViewResponse<T>>(
     bridge,
     "GET",
     `/api/v1/pull-requests/${encodeURIComponent(projectSlug)}/${number}?${qs.toString()}`,
@@ -579,7 +579,7 @@ export async function hubRefreshPullRequests(
   bridge: ConnPanelBridgeConfig,
   project?: string | null,
 ): Promise<HubPullRequestRefreshResponse> {
-  return orbitGatewayRequest<HubPullRequestRefreshResponse>(
+  return orbitHubRequest<HubPullRequestRefreshResponse>(
     bridge,
     "POST",
     "/api/v1/pull-requests/refresh",
@@ -595,7 +595,7 @@ export async function hubPullRequestWrite<T = unknown>(
   endpoint: "actions" | "comment" | "reaction" | "edit",
   payload: Record<string, unknown>,
 ): Promise<T> {
-  return orbitGatewayRequest<T>(
+  return orbitHubRequest<T>(
     bridge,
     "POST",
     `/api/v1/pull-requests/${encodeURIComponent(projectSlug)}/${number}/${endpoint}`,
@@ -610,14 +610,14 @@ export async function dispatchHostAction(
   if (!bridgeCapabilities(bridge).hostActions) {
     if (action.action === "openExternal" && typeof action.url === "string") {
       if (typeof window === "undefined" || typeof window.open !== "function") {
-        throw stationUnavailable("Opening links");
+        throw connServerUnavailable("Opening links");
       }
       // The iPhone web view hands new-window navigations to the system browser. `noopener`
       // makes `window.open` return null even when it opened, so its result is not checked.
       window.open(action.url, "_blank", "noopener,noreferrer");
       return;
     }
-    throw stationUnavailable("This action");
+    throw connServerUnavailable("This action");
   }
   const baseUrl = bridge.url.replace(/\/+$/, "");
   const res = await fetch(`${baseUrl}/conn/host-action`, {
@@ -646,7 +646,7 @@ export function subscribeConnEvents(
   onEvent: (event: SseEvent) => void,
 ): () => void {
   if (!bridgeCapabilities(bridge).liveEvents) {
-    // The iPhone handler relays only Hub `api.send`; there is no Station event stream.
+    // The iPhone handler relays only Hub `api.send`; there is no Conn Server event stream.
     return () => {};
   }
   const baseUrl = bridge.url.replace(/\/+$/, "");

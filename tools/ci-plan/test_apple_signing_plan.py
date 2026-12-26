@@ -106,8 +106,8 @@ class EligibilityTests(unittest.TestCase):
 class ReleaseBaseTests(unittest.TestCase):
     """Signing selection diffs from the last promoted release, never the previous push's `before`."""
 
-    STATION_PATH = "conn/apps/server/crates/conn-server/src/main.rs"
-    TECHNICIAN_PATH = "crates/agent/src/main.rs"
+    CONN_SERVER_PATH = "conn/apps/server/crates/conn-server/src/main.rs"
+    AGENT_PATH = "crates/agent/src/main.rs"
 
     def _git(self, root, *args):
         return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True,
@@ -125,7 +125,7 @@ class ReleaseBaseTests(unittest.TestCase):
         self._git(root, "config", "user.email", "ci@example.invalid")
         self._git(root, "config", "user.name", "CI")
         commits = {}
-        for name, path in (("P", "README.md"), ("F", self.STATION_PATH), ("G", self.TECHNICIAN_PATH),
+        for name, path in (("P", "README.md"), ("F", self.CONN_SERVER_PATH), ("G", self.AGENT_PATH),
                            ("C", "docs/index.mdx")):
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -137,9 +137,9 @@ class ReleaseBaseTests(unittest.TestCase):
 
     def _select(self, root, paths, *, base=None):
         artifacts = []
-        if self.STATION_PATH in paths:
+        if self.CONN_SERVER_PATH in paths:
             artifacts += [rs.CONN_SERVER_LINUX, rs.CONN_SERVER_DARWIN]
-        if self.TECHNICIAN_PATH in paths:
+        if self.AGENT_PATH in paths:
             artifacts += [rs.AGENT_LINUX, rs.AGENT_DARWIN]
         return {"artifacts": {a: ["reason"] for a in artifacts},
                 "current_releases": [a for a in artifacts if a in (rs.AGENT_LINUX, rs.AGENT_DARWIN)],
@@ -163,7 +163,7 @@ class ReleaseBaseTests(unittest.TestCase):
         root, c = self._history()
         # F's CI passed but the Hub never promoted it: the baseline is still P.
         self.assertTrue(self._plan(root, c["P"])["apple_sign_conn_server"])
-        # Only once F is promoted does the Station drop out of the signing selection.
+        # Only once F is promoted does Conn Server drop out of the signing selection.
         promoted_f = self._plan(root, c["F"])
         self.assertFalse(promoted_f["apple_sign_conn_server"])
         self.assertTrue(promoted_f["apple_sign_agent"])
@@ -212,7 +212,7 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
-                "technician with current_releases",
+                "Orbit Agent with current_releases",
                 [rs.AGENT_LINUX, rs.AGENT_DARWIN],
                 [rs.AGENT_LINUX, rs.AGENT_DARWIN],
                 {
@@ -226,7 +226,7 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
-                "technician without current_releases (workflow-only edit where release-agent-darwin skips)",
+                "Orbit Agent without current_releases (workflow-only edit where release-agent-darwin skips)",
                 [rs.AGENT_DARWIN],
                 [],
                 {
@@ -268,7 +268,7 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
-                "Conn.icns affects station and commander only",
+                "Conn.icns affects Conn Server and Conn only",
                 [rs.CONN_SERVER_DARWIN, rs.CONN_MACOS],
                 [],
                 {
@@ -297,7 +297,7 @@ class SelectionTests(unittest.TestCase):
             ),
             (
                 "iOS only sets apple_deliver_polar without macOS signing targets",
-                [rs.COMMANDER_IOS],
+                [rs.CONN_IOS],
                 [],
                 {
                     "apple_sign_conn_server": False,
@@ -333,14 +333,14 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(selected, expected)
                 self.assertEqual(uncertainties, [])
 
-    def test_remote_control_signs_independently_of_station(self):
+    def test_remote_control_signs_independently_of_conn_server(self):
         with mock.patch.object(rs, "select", return_value=self._mock_select([rs.REMOTE_CONTROL], [])):
             selected, _ = asp.select_targets(ROOT, ["apps/remote-control/src/main.rs"])
         self.assertEqual(selected, asp.empty_outputs() | {"apple_sign_remote_control": True})
         self.assertEqual(asp.verified_artifact_name(rs.REMOTE_CONTROL, 12345, 2),
                          "apple-signing-verified-remote-control-darwin-arm64-12345-2")
 
-    def test_egress_only_keeps_technician_signing_without_remote_control(self):
+    def test_egress_only_keeps_agent_signing_without_remote_control(self):
         def orbit(root, paths, result, current, base, unknown):
             result.add((rs.AGENT_DARWIN,), "agent uses orbit-proto", paths[0])
             return {"releases": {"orbit-agent"}, "gated": set(), "attributed": {}}
@@ -383,9 +383,9 @@ class SelectionTests(unittest.TestCase):
             ["--event", "push", "--ref", "refs/heads/main", "--repository", "other/orbit", "a" * 40],
             ["--event", "push", "--ref", "refs/heads/main", "--repository", "hardimpactdev/orbit", "0" * 40],
             ["--event", "pull_request", "--paths", "conn/apps/server/crates/conn-server/src/main.rs"],
-            ["--event", "pull_request", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
-            ["--event", "push", "--ref", "refs/heads/feature", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
-            ["--event", "push", "--repository", "fork/orbit", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
+            ["--event", "pull_request", "--paths", "conn/apps/ios/Conn/ConnPhoneApp.swift"],
+            ["--event", "push", "--ref", "refs/heads/feature", "--paths", "conn/apps/ios/Conn/ConnPhoneApp.swift"],
+            ["--event", "push", "--repository", "fork/orbit", "--paths", "conn/apps/ios/Conn/ConnPhoneApp.swift"],
             ["--event", "pull_request", "--paths", "conn/apps/gpui/scripts/chromium-pin.json"],
             ["--event", "push", "--ref", "refs/tags/cef-156.0.26-g8ea0c73", "--paths", "conn/apps/gpui/scripts/chromium-pin.json"],
             ["--event", "push", "--repository", "fork/orbit", "--paths", "conn/apps/gpui/scripts/chromium-pin.json"],
@@ -468,14 +468,14 @@ class SelectionTests(unittest.TestCase):
             "apple-signing-verified-orbit-darwin-arm64-12345-2",
         )
         self.assertEqual(
-            asp.verified_artifact_name(rs.COMMANDER_IOS, 12345, 2),
+            asp.verified_artifact_name(rs.CONN_IOS, 12345, 2),
             "apple-signing-verified-commander-ios-arm64-12345-2",
         )
         self.assertTrue(asp.TARGETS[rs.CONN_SERVER_DARWIN]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.AGENT_DARWIN]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.CONN_MACOS]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.ORBIT_MACOS]["signing_enabled"])
-        self.assertTrue(asp.TARGETS[rs.COMMANDER_IOS]["signing_enabled"])
+        self.assertTrue(asp.TARGETS[rs.CONN_IOS]["signing_enabled"])
         self.assertEqual(
             asp.CONN_AUTHORIZE_STEP_NAME,
             "Authorize pinned Conn signing input",
@@ -520,7 +520,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(asp.LEGACY_TARGETS["technician-darwin-arm64"]["stage_artifact_prefix"],
                          "release-orbit-agent-darwin-arm64-attempt")
 
-    def test_commander_verify_step_accepts_legacy_and_nested_cef_host_layouts(self):
+    def test_conn_verify_step_accepts_legacy_and_nested_cef_host_layouts(self):
         import yaml
 
         wf = yaml.safe_load(
@@ -853,7 +853,7 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
-                "apps/macos/Sources/OrbitApp/OrbitApp.swift",
+                "apps/macos/Sources/Orbit/OrbitMacApp.swift",
                 {
                     "apple_sign_conn_server": False,
                     "apple_sign_agent": False,
@@ -963,7 +963,7 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(sel.unknown, [])
                 self.assertTrue(out["agent_changed"])
                 self.assertTrue(out["macos_agent"])
-                self.assertFalse(out["gateway_changed"])
+                self.assertFalse(out["hub_changed"])
                 self.assertEqual(orbit.releases, ["orbit-agent"])
                 self.assertIn("orbit-agent", orbit.packages)
                 self.assertEqual(set(json.loads(out["selected"])), expected)

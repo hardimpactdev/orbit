@@ -1,5 +1,5 @@
 //! instance:sleep and instance:wake (Orbit's `InstancePowerController`). A visit to a sleeping Instance never comes
-//! here: the node's agent wakes it on its own `wake.sock` and tells the Gateway afterwards ([`crate::power_notices`]).
+//! here: the node's agent wakes it on its own `wake.sock` and tells the Hub afterwards ([`crate::power_notices`]).
 
 use std::time::Duration;
 
@@ -131,7 +131,7 @@ pub async fn wake_for_task(state: &AppState, id: i64) -> ApiResult<()> {
 /// Answers the running Operation at once; it holds the Instance until it ends, and fails with
 /// `instance.sleep_would_stop` when the memory does not fit in swap and `action.unknown` from a node agent without the
 /// freeze-only sleep. Refuses at once with `409 instance.lifecycle_busy` while another Operation holds the Instance.
-/// An Instance that is not awake needs no sleep (`None`). A Gateway restart
+/// An Instance that is not awake needs no sleep (`None`). A Hub restart
 /// resumes the Operation ([`crate::operations::resumable`]), so the Instance stays held until the node's answer is
 /// recorded.
 pub async fn sleep_for_task(state: &AppState, id: i64) -> ApiResult<Option<db::Operation>> {
@@ -206,7 +206,7 @@ async fn run_wake(
     loop {
         let op = db::get_operation(op_id)
             .await?
-            .ok_or_else(|| ApiError::not_found("The Gateway lost the wake Operation."))?;
+            .ok_or_else(|| ApiError::not_found("The Hub lost the wake Operation."))?;
         match op.status {
             db::Status::Succeeded => return Ok(Ok(())),
             db::Status::Failed | db::Status::Cancelled => {

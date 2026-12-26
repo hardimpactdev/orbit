@@ -1,6 +1,6 @@
 [package]
 name = "conn-annotations"
-description = "Shared Browser and Device annotation queue popover, pin overlay, and click-to-annotate composer for Conn GPUI."
+description = "Shared Browser and Device annotation queue popover, pin overlay, and click-to-annotate composer for Conn for Mac."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

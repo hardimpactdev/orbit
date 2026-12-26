@@ -8,12 +8,12 @@ description: "Delete an unreserved todo task."
 Delete a top-level task only while it is in `todo` and provisioning has not reserved it. This includes unreserved waits for blockers or capacity. To keep the queue position, [edit the task](/api/task/update) instead. A successful deletion returns the deleted record.
 
 ```bash
-curl -s -X DELETE "$GATEWAY/api/v1/tasks/2"
+curl -s -X DELETE "$HUB/api/v1/tasks/2"
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-destroy` when `tasks` is enabled.
 - **Reservation.** A null `instance_id` does not prove a task is unreserved. A reserved todo task refuses deletion with `409 tasks.provisioning`. Use [task:cancel](/api/task/cancel) to stop it. A top-level backlog task also takes cancellation instead of deletion.
@@ -23,7 +23,7 @@ curl -s -X DELETE "$GATEWAY/api/v1/tasks/2"
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The tasks extension is off. |
 | `409` | `tasks.provisioning` | Provisioning reserved the task, even if `instance_id` is null. |

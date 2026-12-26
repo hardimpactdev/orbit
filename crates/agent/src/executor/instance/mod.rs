@@ -18,7 +18,7 @@
 //! - `instance.transfer_export`, `instance.transfer_import`, `instance.transfer_restore`: moving the container to
 //!   another node (see [`transfer`]).
 //!
-//! The Gateway sends every value; the agent checks each one's shape and builds every command itself.
+//! The Hub sends every value; the agent checks each one's shape and builds every command itself.
 
 mod attach;
 mod bootstrap;
@@ -400,7 +400,7 @@ pub(crate) fn container_name(id: u64) -> String {
     format!("instance-{id}")
 }
 
-/// A branch name Git accepts that cannot read as an option or a refspec (shared with the Gateway
+/// A branch name Git accepts that cannot read as an option or a refspec (shared with the Hub
 /// via [`orbit_proto::is_valid_branch`]).
 fn valid_branch(b: &str) -> bool {
     orbit_proto::is_valid_branch(b)
@@ -930,7 +930,7 @@ fn address(project: &str, name: &str) -> Result<String, String> {
     }
 }
 
-/// Reserves `ip` on the development container's `eth0` ([`incus::pin_address`]), as a release's is: the Gateway records
+/// Reserves `ip` on the development container's `eth0` ([`incus::pin_address`]), as a release's is: the Hub records
 /// this address as the container's site upstream. Refuses with `instance.address_changed` when `eth0` already reserves
 /// another.
 fn pin_address(project: &str, name: &str, ip: &str) -> Result<(), String> {
@@ -1107,7 +1107,7 @@ fn exclude_line(relative: &str) -> String {
 }
 
 /// Writes `.env`: the file already there (a copy's from its seed), else the checkout's `.env.example`, merged with the
-/// Gateway's render (Orbit's merge: the keys the Instance owns from the render, dropped and credential keys removed, the
+/// Hub's render (Orbit's merge: the keys the Instance owns from the render, dropped and credential keys removed, the
 /// default's hosts rewritten); and keeps `.env` out of Git. Answers the merge's key names, never a value.
 fn write_env(
     project: &str,
@@ -1173,7 +1173,7 @@ pub(crate) fn runtime(project: &str, name: &str) -> Result<instances::Runtime, S
     Ok(instances::Runtime::of(&present.config))
 }
 
-/// Refuses a selection with a minor that is not pinned or that the node does not serve yet: the Gateway converges the
+/// Refuses a selection with a minor that is not pinned or that the node does not serve yet: the Hub converges the
 /// node's runtimes before it sends an Instance a new minor.
 fn check_selection(s: &Settings, selection: &instances::Selection) -> Result<(), ActionError> {
     selection.validate().map_err(|(field, message)| {
@@ -1454,7 +1454,7 @@ struct DestroyParams {
     fleet: Option<orbit_proto::nested_fleet::NestedFleet>,
 }
 
-/// One teardown step, as the Gateway sends it.
+/// One teardown step, as the Hub sends it.
 #[derive(Debug, Deserialize)]
 struct TeardownStep {
     name: String,

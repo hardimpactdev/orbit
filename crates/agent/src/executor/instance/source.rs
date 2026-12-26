@@ -1,5 +1,5 @@
 //! `project.source`: a Project's source files at its branch head or at a commit, read from the node's mirror of its
-//! repository (Orbit's `ProjectSourceReader`). The Gateway classifies them (`project.detect`); the agent only fetches
+//! repository (Orbit's `ProjectSourceReader`). The Hub classifies them (`project.detect`); the agent only fetches
 //! and reads.
 
 use orbit_git::Answer;

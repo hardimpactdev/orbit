@@ -4,7 +4,7 @@
 # ID are refused, a late batch is held without changing the brief, and a missing Project or a thread on Entry 2 is
 # refused with nothing recorded.
 #
-# Promotion of a valid request without a verdict, Entry 1's environment and Gateway access checks with its private source
+# Promotion of a valid request without a verdict, Entry 1's environment and Hub access checks with its private source
 # link, and the delivery of a held batch as one turn once the task edits are proved by the ext-tasks tests in
 # crates/ext-tasks/src/workflow/annotator_intake_tests.rs
 # (`queued_task_edit_annotator_promotes_once_without_verdict`,

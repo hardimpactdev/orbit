@@ -12,7 +12,7 @@ import { diagnostic, serialize } from "../lib/diagnostics";
 import { natsServer, pinnedNats, runtimeNats } from "../lib/nats";
 import { apps, spec, subnet, topologies, worlds, type Topology } from "../lib/topology";
 import { allVolumes, createPool, nestedSetting, volumeConfig } from "../lib/apps";
-import { checkHost, complete, digestFiles, inputs, publish, recipe, stale, stations, superseded, templateName, type Inventory } from "../lib/golden";
+import { checkHost, complete, digestFiles, inputs, publish, recipe, stale, connServers, superseded, templateName, type Inventory } from "../lib/golden";
 import { catalog, everyProof, leaks, parse as parseRun, runLane, shard, SLOTS, spread, type Lane, type Selection } from "../run";
 import { buildEnv } from "../build";
 const w = { id: "op0123456789ab", topology: "control" } as World;
@@ -242,18 +242,18 @@ test("a stale world cannot reset a replacement peer", async () => {
 
 function stageCandidates(dir: string) {
   const build_sha = command(["git", "rev-parse", "HEAD"]);
-  const gateway = "#!/bin/sh\necho orbit-hub " + build_sha + "\n";
-  writeFileSync(dir + "/orbit-hub", gateway, { mode: 0o755 });
+  const hub = "#!/bin/sh\necho orbit-hub " + build_sha + "\n";
+  writeFileSync(dir + "/orbit-hub", hub, { mode: 0o755 });
   writeFileSync(dir + "/orbit-agent", "candidate agent", { mode: 0o755 });
   writeFileSync(dir + "/orbit-dns", "candidate resolver", { mode: 0o755 });
   const output = (name: string) =>
     JSON.stringify({ reason: "compiler-artifact", executable: dir + "/" + name });
   const commit = testStamp(build_sha);
-  writeFileSync(dir + "/orbit-hub-b", gateway.replace(build_sha, commit), { mode: 0o755 });
+  writeFileSync(dir + "/orbit-hub-b", hub.replace(build_sha, commit), { mode: 0o755 });
   const release = { commit, sha256: hash(dir + "/orbit-hub-b") };
   const candidates = builtCandidates(dir, ["orbit-hub", "orbit-agent", "orbit-dns"].map(output).join("\n"));
   writeFileSync(dir + "/proof-build.json", JSON.stringify({ build_sha, candidates, release }));
-  return { build_sha, candidates, release, gatewayOnly: output("orbit-hub") };
+  return { build_sha, candidates, release, hubOnly: output("orbit-hub") };
 }
 
 function up(dir: string, incus: string, settings: Record<string, string> = {}, topology = "control") {
@@ -277,11 +277,11 @@ function up(dir: string, incus: string, settings: Record<string, string> = {}, t
   );
 }
 
-test("up rejects an Agent replaced before provisioning even when Gateway reports HEAD", () => {
+test("up rejects an Agent replaced before provisioning even when Hub reports HEAD", () => {
   const dir = mkdtempSync(tmpdir() + "/proof-");
   try {
-    const { build_sha, candidates, release, gatewayOnly } = stageCandidates(dir);
-    expect(() => builtCandidates(dir, gatewayOnly)).toThrow("missing build output for orbit-agent");
+    const { build_sha, candidates, release, hubOnly } = stageCandidates(dir);
+    expect(() => builtCandidates(dir, hubOnly)).toThrow("missing build output for orbit-agent");
     const manifest = dir + "/proof-build.json";
     writeFileSync(manifest, JSON.stringify({ build_sha: "0".repeat(40), candidates }));
     expect(() => verifiedBuild(dir)).toThrow("not for HEAD");
@@ -490,7 +490,7 @@ test("the recipe is deterministic and changes with every baked input", () => {
   const base = {
     topology: "app" as Topology,
     image_fingerprint: "e".repeat(64),
-    station: { commit: "c".repeat(40), sha256: "d".repeat(64) },
+    connServer: { commit: "c".repeat(40), sha256: "d".repeat(64) },
     cidr: subnet("app"),
   };
   const key = recipe(base, spec(base), "source");
@@ -500,7 +500,7 @@ test("the recipe is deterministic and changes with every baked input", () => {
     recipe({ ...base, topology: "transfer-dev" }, spec(base), "source"),
     recipe(base, { ...spec(base), poolGiB: 99 }, "source"),
     recipe({ ...base, image_fingerprint: "f".repeat(64) }, spec(base), "source"),
-    recipe({ ...base, station: { ...base.station, sha256: "a".repeat(64) } }, spec(base), "source"),
+    recipe({ ...base, connServer: { ...base.connServer, sha256: "a".repeat(64) } }, spec(base), "source"),
     recipe({ ...base, cidr: subnet("app", 1) }, spec(base), "source"),
     recipe(base, spec(base), "changed"),
   ];
@@ -555,16 +555,16 @@ test("only a complete, current and recent golden world is cloned", () => {
     }
 });
 
-test("a template keeps its own Station pin and only its own slot offers one", () => {
+test("a template keeps its own Conn Server pin and only its own slot offers one", () => {
   const pin = (c: string) => ({ commit: c.repeat(40), sha256: c.repeat(64) });
   const found: Inventory = { instances: [], volumes: [] };
   for (const [key, slot, day, c] of [["1", 0, "08", "a"], ["2", 0, "09", "b"], ["3", 1, "09", "c"]] as const) {
     const set = template({ ...goldenWorld, golden: key.repeat(64), slot } as World, `2026-01-${day}T00:00:00Z`);
-    set.instances[0].config["user.proof-golden-station"] = pin(c).commit + ":" + pin(c).sha256;
+    set.instances[0].config["user.proof-golden-conn-server"] = pin(c).commit + ":" + pin(c).sha256;
     found.instances.push(...set.instances);
   }
-  expect(stations(goldenWorld, found)).toEqual([pin("b"), pin("a")]);
-  expect(stations({ ...goldenWorld, topology: "transfer-dev" }, found)).toEqual([]);
+  expect(connServers(goldenWorld, found)).toEqual([pin("b"), pin("a")]);
+  expect(connServers({ ...goldenWorld, topology: "transfer-dev" }, found)).toEqual([]);
 });
 
 test("prune removes superseded, expired, abandoned and retired templates but never a current or running bake", () => {

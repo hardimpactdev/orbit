@@ -1,7 +1,7 @@
 //! Host Conn Server self-registration with Hub.
 //!
 //! A Node's own Conn Server ([`super::host`]) is reachable through Orbit only once Hub holds an admin session of it.
-//! The Technician registers it itself: it finds the host Conn Server from the host's service descriptors
+//! The Orbit Agent registers it itself: it finds the host Conn Server from the host's service descriptors
 //! ([`ConnServerSource`]), reads the Conn Server's environment document at the address Hub will dial (the Node's WireGuard
 //! address, or on a Mac the one other address the Conn Server listens on), issues a fresh admin session labeled [`ADMIN_LABEL`] through the Conn Server's CLI, and posts
 //! `{environment_id, label, url, admin_session}` to Hub's `POST /api/v1/conn/environments`.
@@ -36,7 +36,7 @@ pub const HUB_URL: &str = "https://hub.orbit";
 pub const REGISTER_PATH: &str = "/api/v1/conn/environments";
 /// How long one request to Hub may take.
 pub const HUB_TIMEOUT: Duration = Duration::from_secs(15);
-/// The state file, in the Technician's state folder, naming the last successful registration.
+/// The state file, in the Orbit Agent's state folder, naming the last successful registration.
 pub const STATE_FILE: &str = "host-conn-registration.json";
 /// The name [`STATE_FILE`] had before. An updated Agent does not read it, so it registers once under [`ADMIN_LABEL`],
 /// which ends the session it names. It is removed then.
@@ -51,18 +51,18 @@ pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
 const RENEW_BEFORE: TimeDelta = TimeDelta::hours(24);
 /// A registration whose session names no end is renewed after this long.
 const RENEW_UNKNOWN_EXPIRY: TimeDelta = TimeDelta::days(7);
-/// The folder the Linux Technician installs the Fleet Root CA into (`executor::node_setup::fleet_root_ca`).
+/// The folder the Linux Orbit Agent installs the Fleet Root CA into (`executor::node_setup::fleet_root_ca`).
 const FLEET_ROOT_CA_DIR: &str = "/usr/local/share/ca-certificates";
 /// The longest Hub answer read.
 const HUB_ANSWER_LIMIT: usize = 64 * 1024;
 
-/// The Fleet Root CA certificate the Linux Technician installs for the Orbit name `prefix`.
+/// The Fleet Root CA certificate the Linux Orbit Agent installs for the Orbit name `prefix`.
 #[must_use]
 pub fn linux_fleet_root_ca(prefix: &str) -> PathBuf {
     Path::new(FLEET_ROOT_CA_DIR).join(format!("{prefix}-fleet-root.crt"))
 }
 
-/// The state file in the Technician's state folder `state_dir`.
+/// The state file in the Orbit Agent's state folder `state_dir`.
 #[must_use]
 pub fn state_path(state_dir: &Path) -> PathBuf {
     state_dir.join(STATE_FILE)
@@ -470,7 +470,7 @@ pub fn next_delay(failures: u32) -> Duration {
         .min(MAX_RETRY_DELAY)
 }
 
-/// The periodic registration a Technician runs: one [`register`] per tick, its state file kept current, and failures
+/// The periodic registration an Orbit Agent runs: one [`register`] per tick, its state file kept current, and failures
 /// retried with a bounded back-off.
 pub struct Registrar {
     pub state_path: PathBuf,
@@ -567,7 +567,7 @@ impl Registrar {
 /// The delay before the next tick while the Node has no WireGuard address yet: no request is made meanwhile.
 pub const NO_ADDRESS_DELAY: Duration = FIRST_RETRY_DELAY;
 
-/// Where a Technician's registration loop ([`run`]) finds what each tick needs.
+/// Where an Orbit Agent's registration loop ([`run`]) finds what each tick needs.
 pub struct Daemon<H> {
     /// The state file ([`state_path`]).
     pub state_path: PathBuf,
@@ -615,9 +615,9 @@ impl<H: ConnServerSource> Daemon<H> {
     }
 }
 
-/// The Technician's host Conn Server registration: a tick at start and then after each [`Registrar::tick`] delay
+/// The Orbit Agent's host Conn Server registration: a tick at start and then after each [`Registrar::tick`] delay
 /// ([`CHECK_INTERVAL`] when current or absent, a bounded back-off after failures). Never ends; a failed tick is
-/// logged and retried, so it never stops the Technician.
+/// logged and retried, so it never stops the Orbit Agent.
 pub async fn run(daemon: Daemon<impl ConnServerSource + Send + Sync + 'static>) {
     let daemon = std::sync::Arc::new(daemon);
     let runtime = tokio::runtime::Handle::current();

@@ -3,7 +3,7 @@
 #
 #   dev/fanout/fanout-proof.sh --host beast orbit-beast-1 proof-mcp -- python3 swamp/proof/runner/runner.py job mcp:tools
 #   dev/fanout/fanout-proof.sh --host beast orbit-beast-1 node-bootstrap -- cargo test --locked -p orbit-hub node_add_bootstraps_over_ssh
-#   dev/fanout/fanout-proof.sh --host shark --reset orbit-shark-1 gateway-api -- cargo test --locked -p orbit-hub
+#   dev/fanout/fanout-proof.sh --host shark --reset orbit-shark-1 hub-api -- cargo test --locked -p orbit-hub
 #
 # Contract: the host guard first (exit 11 on pause), a stale-runtime refusal (exit 10), the running-binary attestation
 # (exit 10 stale, 12 unobservable), the command as agent in /srv/workspace with its output streamed here, a record copied to
@@ -101,7 +101,7 @@ attest_running() {
       fi
       ATTESTATION=$out ;;
     10)
-      echo "REFUSED: $HOST:$CLONE: a running Hub or Technician executes a stale binary although the staged build matches." \
+      echo "REFUSED: $HOST:$CLONE: a running Hub or Orbit Agent executes a stale binary although the staged build matches." \
         "Restart it (orbit-clone.sh runtime $CLONE, or fanout-fleet agents in the clone). Evidence: $out" >&2
       exit 10 ;;
     *)

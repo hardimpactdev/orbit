@@ -1,4 +1,4 @@
-//! Chat attachments as T3 stores and describes them to a provider CLI.
+//! Chat attachments as upstream stores and describes them to a provider CLI.
 //!
 //! - [`relative_path`]: `attachmentRelativePath` (`attachmentStore.ts`): `<id><ext>` inside
 //!   the attachments folder.
@@ -34,7 +34,7 @@ const SAFE_IMAGE_EXTENSIONS: &[&str] = &[
     ".webp",
 ];
 
-/// Documents whose text T3 extracts next to them as `<path>.txt` (`DocumentText.ts`).
+/// Documents whose text upstream extracts next to them as `<path>.txt` (`DocumentText.ts`).
 const EXTRACTED_TEXT_EXTENSIONS: &[&str] = &[
     "docx", "xlsx", "pptx", "odt", "ods", "odp", "rtf", "epub", "ipynb",
 ];
@@ -152,7 +152,7 @@ pub fn prompt_text(text: &str, attachments: &[Value], dir: Option<&Path>) -> Str
     prompt
 }
 
-/// Appends snapshot metadata within the same UTF-16 budget as T3. Attachment paths have
+/// Appends snapshot metadata within the same UTF-16 budget as upstream. Attachment paths have
 /// already been listed and remain available even when the optional tree does not fit.
 pub fn append_capture_context(prompt: &mut String, attachments: &[Value]) {
     const LIMIT: usize = 120_000;

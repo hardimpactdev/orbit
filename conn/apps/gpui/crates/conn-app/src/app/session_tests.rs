@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use serde_json::json;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::chat::ReadingPosition;
 use crate::session_state::{FocusedSurface, SavedReadingPosition, SavedSelection, SessionState};
 use crate::theme::apply_kit_theme;
@@ -24,7 +24,7 @@ fn mount_with_session(
     cx: &mut TestAppContext,
     session: SessionState,
     session_path: Option<PathBuf>,
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         let theme = crate::live::default_theme();
@@ -38,7 +38,7 @@ fn mount_with_session(
         };
         let Ok(opened) = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
-                ConnApp::new_with_session_state_for_test(
+                ConnMacApp::new_with_session_state_for_test(
                     theme.id,
                     tokens,
                     session,
@@ -133,9 +133,9 @@ fn shell_synchronized() -> ShellStreamItem {
 }
 
 fn deliver_synced_shell(
-    app: &mut ConnApp,
+    app: &mut ConnMacApp,
     threads: &[(&str, &str, &str)],
-    cx: &mut gpui_kit::Context<'_, ConnApp>,
+    cx: &mut gpui_kit::Context<'_, ConnMacApp>,
 ) {
     app.apply_batch_for_test(
         vec![
@@ -147,7 +147,7 @@ fn deliver_synced_shell(
 }
 
 /// Clears demo fixture selection to simulate a live startup waiting for server sync.
-fn reset_for_live_sync(app: &mut ConnApp) {
+fn reset_for_live_sync(app: &mut ConnMacApp) {
     app.shell = ShellState::default();
     app.layout.selected_thread_id = None;
     app.layout.selected_project_id = None;
@@ -424,7 +424,7 @@ fn update_button_renders_in_sidebar_only_when_update_is_available(cx: &mut TestA
 }
 
 /// A synced shell long enough for the sidebar to scroll: `thread-00` (newest) to `thread-39`.
-fn deliver_many_threads(app: &mut ConnApp, cx: &mut gpui_kit::Context<'_, ConnApp>) {
+fn deliver_many_threads(app: &mut ConnMacApp, cx: &mut gpui_kit::Context<'_, ConnMacApp>) {
     let ids: Vec<String> = (0..40).map(|n| format!("thread-{n:02}")).collect();
     let stamps: Vec<String> = (0..40)
         .map(|n| format!("2026-12-17T11:{:02}:00Z", 59 - n))
@@ -474,7 +474,7 @@ fn restart_on(
     session: SessionState,
     path: PathBuf,
     thread: &str,
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let restored = session.selected_thread_id.as_deref() == Some(thread);
     let (window, app) = mount_with_session(cx, session, Some(path));
     let thread = thread.to_owned();
@@ -499,11 +499,11 @@ fn render(cx: &mut TestAppContext, window: AnyWindowHandle) {
     .expect("render frames");
 }
 
-fn reading_position(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<ReadingPosition> {
+fn reading_position(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Option<ReadingPosition> {
     cx.read(|cx| app.read(cx).chat.read(cx).reading_position())
 }
 
-fn flush(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>) {
+fn flush(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnMacApp>) {
     cx.update_window(window, |_, window, cx| {
         app.update(cx, |app, cx| app.flush_session_state_now(Some(window), cx));
     })
@@ -649,7 +649,7 @@ fn mount_awaiting_orbit(
     session: SessionState,
     path: PathBuf,
     drafts: PathBuf,
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     crate::live::ORBIT_SYNC_AT_LAUNCH_FOR_TEST.set(true);
     let (window, app) = mount_with_session(cx, session, Some(path));
     crate::live::ORBIT_SYNC_AT_LAUNCH_FOR_TEST.set(false);
@@ -671,8 +671,12 @@ fn mount_live(
     session: SessionState,
     path: PathBuf,
     drafts: PathBuf,
-    before_sync: impl FnOnce(&mut ConnApp, &mut gpui_kit::Window, &mut gpui_kit::Context<'_, ConnApp>),
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+    before_sync: impl FnOnce(
+        &mut ConnMacApp,
+        &mut gpui_kit::Window,
+        &mut gpui_kit::Context<'_, ConnMacApp>,
+    ),
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_awaiting_orbit(cx, session, path, drafts);
     cx.update_window(window, |_, window, cx| {
         app.update(cx, |app, cx| {
@@ -684,7 +688,7 @@ fn mount_live(
     (window, app)
 }
 
-fn draft_text(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> String {
+fn draft_text(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> String {
     cx.read(|cx| {
         let chat = app.read(cx).chat.read(cx);
         chat.composer_for_test().read(cx).draft_text_for_test(cx)
@@ -695,7 +699,7 @@ fn draft_text(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> String {
 fn open_thread(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     thread: &str,
 ) {
     cx.update(|cx| {
@@ -707,7 +711,7 @@ fn open_thread(
     render(cx, window);
 }
 
-fn composer_selection(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> std::ops::Range<usize> {
+fn composer_selection(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> std::ops::Range<usize> {
     cx.read(|cx| {
         let chat = app.read(cx).chat.read(cx);
         chat.composer_for_test()
@@ -719,7 +723,7 @@ fn composer_selection(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> std::op
 fn composer_focused(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
 ) -> bool {
     cx.update_window(window, |_, window, cx| {
         app.read(cx).chat.read(cx).spike_input_focused(window, cx)
@@ -914,7 +918,7 @@ fn scrolling_or_focusing_before_sync_wins_over_the_saved_view(cx: &mut TestAppCo
 fn handover_guest(
     cx: &mut TestAppContext,
     dir: &std::path::Path,
-) -> (AnyWindowHandle, Entity<ConnApp>, PathBuf) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>, PathBuf) {
     let path = dir.join("session_state.json");
     let drafts = dir.join("drafts.json");
     let session = SessionState {
@@ -954,7 +958,7 @@ fn write_thread_draft(path: &std::path::Path, text: &str) {
 fn go_take_over(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     go: &crate::handover::Go,
 ) {
     cx.update_window(window, |_, window, cx| {
@@ -1055,7 +1059,7 @@ fn a_handover_to_a_thread_not_listed_yet_still_replaces_the_live_draft(cx: &mut 
     assert_eq!(draft_text(cx, &app), "final draft");
 }
 
-/// An update restart leaves the browser host running for the updated Commander; every other
+/// An update restart leaves the browser host running for the updated Conn; every other
 /// quit shuts it down.
 #[gpui_kit::test]
 fn host_quit_mode_is_shutdown_by_default_and_detach_for_an_update_restart(cx: &mut TestAppContext) {
@@ -1337,7 +1341,7 @@ fn quit_runtime() -> (
 }
 
 /// The quit mode leaves the panel service beside the CEF host: an update restart or completed
-/// handover detaches, every other quit shuts it down, and a Commander that never started one
+/// handover detaches, every other quit shuts it down, and a Conn that never started one
 /// starts none to quit it.
 #[test]
 fn host_quit_mode_detaches_or_shuts_down_the_panel_service_only_when_started() {

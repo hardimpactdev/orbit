@@ -4,7 +4,7 @@
 //! events. Replay calls in order, waiting for the agent and session to settle between calls.
 //! Hold streamed text until its segment closes (`flush_interval: None`).
 //!
-//! Normalized before comparing (both sides): timestamps become `<now>` (T3's test clock and
+//! Normalized before comparing (both sides): timestamps become `<now>` (upstream's test clock and
 //! ours differ); the random uuid in runtime request and plan ids becomes `<uuid>`.
 //!
 //! `testdata/<flavor>/expected-failures.txt` lists the fixtures that cannot pass yet, with the
@@ -39,7 +39,7 @@ fn read_golden(flavor: &str, name: &str) -> Value {
     golden
 }
 
-/// T3 recorded `grok-build` as the session's own model, whatever it was. A thread, and a
+/// Upstream recorded `grok-build` as the session's own model, whatever it was. A thread, and a
 /// subagent's thread under it, says that with the mark the store upgrade writes.
 fn mark_session_model(value: &mut Value) {
     let model = conn_provider::GROK_PLACEHOLDER_MODEL;
@@ -98,7 +98,7 @@ pub(crate) struct Run {
     pub confirmed_exits: Vec<(conn_provider::NativeCommandEvidence, Value)>,
 }
 
-/// T3's `release_replay_gate` after `finish_held_run`: a gate opens once its run ended.
+/// Upstream's `release_replay_gate` after `finish_held_run`: a gate opens once its run ended.
 fn release_gates(
     gates: &[(String, u64)],
     script: &Arc<Mutex<Script>>,
@@ -415,7 +415,7 @@ pub(crate) async fn replay(flavor: &'static Flavor, golden: &Value) -> Run {
                     errors.push(format!("startTurn: {e}"));
                 }
             }
-            // T3's orchestrator sends `/compact` through `compactThread`, which starts the turn
+            // Upstream's orchestrator sends `/compact` through `compactThread`, which starts the turn
             // with the text `/compact`; ours sends the message through `start_turn`.
             "compactThread" => {
                 let mut input = input.clone();
@@ -501,7 +501,7 @@ pub(crate) async fn replay(flavor: &'static Flavor, golden: &Value) -> Run {
         }
     }
     idle(&gates, &script, &events).await;
-    // The fixture's scope closes the adapter session at the end (T3 records no call for it).
+    // The fixture's scope closes the adapter session at the end (upstream records no call for it).
     if !calls.iter().any(|c| c["method"] == "close") {
         if session.has_turn().await {
             let ordinal = calls.iter().filter(|c| c["method"] == "startTurn").count();
@@ -525,7 +525,7 @@ pub(crate) async fn replay(flavor: &'static Flavor, golden: &Value) -> Run {
         errors.push("state left after the last turn".into());
     }
     let events = crate::lock(&events).clone();
-    // T3 offers a continuation through its own service, not the event stream: each
+    // Upstream offers a continuation through its own service, not the event stream: each
     // provider continuation turn of the recording must follow one request of ours.
     let requested = events
         .iter()
@@ -607,7 +607,7 @@ pub(crate) fn compare(ours: &[Value], theirs: &[Value]) -> Option<String> {
             )
         };
         return Some(format!(
-            "{} events here, {} from T3; {extra}",
+            "{} events here, {} from upstream; {extra}",
             ours.len(),
             theirs.len()
         ));
@@ -686,7 +686,7 @@ async fn check_flavor(flavor: &'static Flavor) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn grok_transcripts_replay_as_in_t3() {
+async fn grok_transcripts_replay_as_in_upstream() {
     check_flavor(&crate::flavor::GROK).await;
 }
 
@@ -783,7 +783,7 @@ async fn state_stays_bounded_over_many_turns() {
 }
 
 /// Stop before the agent took the turn: the engine abandons the run's start, and the start
-/// fails without sending `session/prompt`, as T3's interrupted `startTurn` sends none. The
+/// fails without sending `session/prompt`, as upstream's interrupted `startTurn` sends none. The
 /// session stays usable: the next run's turn runs.
 #[tokio::test(flavor = "current_thread")]
 async fn an_abandoned_start_sends_no_prompt() {
@@ -842,7 +842,7 @@ async fn an_abandoned_start_sends_no_prompt() {
 }
 
 /// The recorded `gemini-3.8-flash` session defaults to Low thinking and offers High. A turn
-/// that chose High writes it with `session/set_config_option` before its prompt, as T3's
+/// that chose High writes it with `session/set_config_option` before its prompt, as upstream's
 /// selection loop does (`adapter.ts`, `configSelections`).
 fn antigravity_turn_with_thinking_level() -> Value {
     let recording = read_golden("antigravity", "turns");
@@ -1813,7 +1813,7 @@ async fn antigravity_resume_copies_a_legacy_conversation_into_the_thread_folder(
 
 /// agy 1.5.26 loads client MCP servers lazily unless `session/new` names them in
 /// `_meta.antigravity.eagerMcpServers`: the session names Conn's server there. Its entry is
-/// the stdio bridge without a bearer even though agy offers HTTP (Conn's divergence from T3:
+/// the stdio bridge without a bearer even though agy offers HTTP (Conn's divergence from upstream:
 /// agy resumes other threads' conversations, and their persisted `conn` entries, in-process).
 #[tokio::test]
 async fn antigravity_1_5_26_session_loads_the_conn_mcp_server_eagerly() {
@@ -4924,18 +4924,18 @@ async fn antigravity_steer_reply_before_original_prompt_commits_original_deliver
             .start_turn(harness.turn_input_with_ordinal(3, "turn three", vec![ctx_a]))
             .await
             .expect("start_turn 3");
-        let t3 = harness.next_outbound().await;
-        let t3_texts: Vec<&str> = t3["params"]["prompt"]
+        let third = harness.next_outbound().await;
+        let upstream_texts: Vec<&str> = third["params"]["prompt"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|b| b["text"].as_str())
             .collect();
         assert!(
-            t3_texts
+            upstream_texts
                 .iter()
                 .any(|t| t.contains("<external_a>val-a</external_a>")),
-            "retired p1 delivery must not commit during Turn 2: {t3_texts:?}"
+            "retired p1 delivery must not commit during Turn 2: {upstream_texts:?}"
         );
     }
 
@@ -5184,18 +5184,18 @@ async fn antigravity_out_of_order_steers_preserve_newest_context_key_value() {
         .start_turn(harness.turn_input_with_ordinal(3, "request A", vec![ctx_k_a]))
         .await
         .expect("start_turn 3");
-    let t3 = harness.next_outbound().await;
-    let t3_texts: Vec<&str> = t3["params"]["prompt"]
+    let third = harness.next_outbound().await;
+    let upstream_texts: Vec<&str> = third["params"]["prompt"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|b| b["text"].as_str())
         .collect();
     assert!(
-        t3_texts
+        upstream_texts
             .iter()
             .any(|t| t.contains("<external_k>A</external_k>")),
-        "turn requesting older `k = A` must resend A when newer `k = B` is committed: {t3_texts:?}"
+        "turn requesting older `k = A` must resend A when newer `k = B` is committed: {upstream_texts:?}"
     );
 }
 

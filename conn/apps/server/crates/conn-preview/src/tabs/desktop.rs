@@ -1,11 +1,11 @@
 //! Desktop tabs: the Conn desktop shows the page in its own browser; the server keeps the
-//! tab's record, as T3's `PreviewManager` does for `runtime: "desktop"`, and relays agent
+//! tab's record, as upstream's `PreviewManager` does for `runtime: "desktop"`, and relays agent
 //! calls to the desktop that registered it (`crate::relay`).
 use super::{Error, Inner, Preview, State, base36, lock, normalize_url, now};
 use crate::relay::{DesktopFeed, DesktopTab, RelayCall, RelayFailure, Relayed, SecretAccess};
 use serde_json::{Value, json};
 
-/// Desktop tab records on one server. T3 has no bound. A record over it replaces the oldest record
+/// Desktop tab records on one server. Upstream has no bound. A record over it replaces the oldest record
 /// that no desktop hosts right now ([`make_room`]). It sits above the relay's host bound, so a
 /// record no desktop hosts always exists when the records are full.
 const MAX_DESKTOP_TABS: usize = 2 * crate::relay::MAX_HOSTS;
@@ -91,7 +91,7 @@ fn session<'a>(state: &'a mut State, thread: &str, id: &str) -> Option<&'a mut D
 }
 
 impl Preview {
-    /// `preview.open` for a tab the desktop shows (T3's `PreviewManager.open`).
+    /// `preview.open` for a tab the desktop shows (upstream's `PreviewManager.open`).
     pub fn open_desktop(&self, thread: &str, input: &Value) -> Result<Value, Error> {
         let url = input
             .get("url")
@@ -133,7 +133,7 @@ impl Preview {
         Ok(snapshot)
     }
 
-    /// T3's `restoreDesktop`: a desktop that kept a tab across a server restart registers it
+    /// Upstream's `restoreDesktop`: a desktop that kept a tab across a server restart registers it
     /// again. True when the record exists for that thread or was added.
     pub fn restore_desktop(&self, snapshot: &Value) -> bool {
         if snapshot.get("runtime").and_then(Value::as_str) != Some("desktop") {
@@ -257,7 +257,7 @@ impl Preview {
         Some(snapshot)
     }
 
-    /// T3's `DesktopTabRelay.register`: the binding must name this environment and a desktop
+    /// Upstream's `DesktopTabRelay.register`: the binding must name this environment and a desktop
     /// tab record that matches it (restored when missing). Errors are the
     /// `DesktopTabRelayError` reason. `secrets` says whether the registering session may
     /// receive saved secrets (see `crate::relay`).

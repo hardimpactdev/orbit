@@ -166,7 +166,7 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
         .unwrap();
     agent.flush().await.unwrap();
     let seal = orbit_proto::seal::SealKey::generate();
-    let nats = server.gateway.clone();
+    let nats = server.hub.clone();
     let js = async_nats::jetstream::new(nats.clone());
     let app = crate::app::testing_mcp_with(move |state| {
         state.nats = nats.clone();

@@ -1,12 +1,12 @@
-//! Objects between the Gateway and the nodes ([`orbit_proto::object`]). The Gateway makes every bucket and is the only
+//! Objects between the Hub and the nodes ([`orbit_proto::object`]). The Hub makes every bucket and is the only
 //! one that moves an object from one bucket to another:
 //!
 //! - a node writes its Instance exports into its own out-bucket, publish only;
-//! - the Gateway checks such an object and copies it into the receiving node's in-bucket ([`hand_over`]);
+//! - the Hub checks such an object and copies it into the receiving node's in-bucket ([`hand_over`]);
 //! - a node reads its in-bucket only through the object relay ([`serve_node_requests`]), which checks each request and
-//!   has `nats-server` send a window of chunks to the node's own inbox, so no chunk passes through the Gateway.
+//!   has `nats-server` send a window of chunks to the node's own inbox, so no chunk passes through the Hub.
 //!
-//! `instance.transfer` hands the source's export to the destination; a seed archive goes from the Gateway's
+//! `instance.transfer` hands the source's export to the destination; a seed archive goes from the Hub's
 //! `<prefix>-seed-archives` bucket to the node that creates the default; `database:import` puts the dump straight into
 //! the server node's in-bucket. No node can read another node's objects, make or change a bucket, or have stored bytes
 //! sent to a subject of its choosing.
@@ -25,25 +25,25 @@ use orbit_proto::{github_credentials, object, subject};
 
 use crate::AppState;
 
-/// An object nobody took leaves its bucket after a day (an abandoned transfer, a Gateway that stopped mid-import).
+/// An object nobody took leaves its bucket after a day (an abandoned transfer, a Hub that stopped mid-import).
 pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The chunk size of the objects the Gateway writes: one message to the node each, under NATS's default 1 MiB payload limit.
+/// The chunk size of the objects the Hub writes: one message to the node each, under NATS's default 1 MiB payload limit.
 const CHUNK: usize = 512 * 1024;
 
-/// How many relay requests the Gateway answers at once.
+/// How many relay requests the Hub answers at once.
 const RELAY_CONCURRENCY: usize = 16;
 
 /// The most chunks and bytes one relay request has sent to a node.
 const WINDOW_CHUNKS: u32 = 16;
 const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 
-/// `<prefix>-seed-archives`: the Gateway's own bucket for uploaded seed archives. No node may use it.
+/// `<prefix>-seed-archives`: the Hub's own bucket for uploaded seed archives. No node may use it.
 pub fn seed_archive_bucket(prefix: &str) -> String {
     format!("{prefix}-seed-archives")
 }
 
-/// The bucket `name`, made when it does not exist yet. Only the Gateway makes buckets.
+/// The bucket `name`, made when it does not exist yet. Only the Hub makes buckets.
 pub async fn bucket(client: &async_nats::Client, name: String) -> Result<ObjectStore, String> {
     let js = jetstream::new(client.clone());
     if let Ok(store) = js.get_object_store(&name).await {
@@ -70,7 +70,7 @@ pub async fn ensure_out_bucket(state: &AppState, node: &str) -> Result<(), Strin
         .map(drop)
 }
 
-/// Stores an upload in the Gateway's seed archive bucket.
+/// Stores an upload in the Hub's seed archive bucket.
 pub async fn put_seed_archive(
     state: &AppState,
     name: &str,
@@ -242,14 +242,14 @@ async fn put(
     Ok(())
 }
 
-/// Where an object comes from: a node's out-bucket, or the Gateway's seed archive bucket.
+/// Where an object comes from: a node's out-bucket, or the Hub's seed archive bucket.
 #[derive(Debug, Clone, Copy)]
 pub enum Source<'a> {
     Out(&'a str),
     SeedArchives,
 }
 
-/// Where an object is: a node's in- or out-bucket, or the Gateway's seed archive bucket.
+/// Where an object is: a node's in- or out-bucket, or the Hub's seed archive bucket.
 #[derive(Debug, Clone, Copy)]
 pub enum Place<'a> {
     In(&'a str),
@@ -313,7 +313,7 @@ pub struct Expected<'a> {
 }
 
 /// Copies node `from`'s export `name` into node `to`'s in-bucket and leaves it in `from`'s out-bucket: the caller
-/// deletes it ([`delete`]) only once it durably recorded the copy, so a Gateway restart between the copy and that record
+/// deletes it ([`delete`]) only once it durably recorded the copy, so a Hub restart between the copy and that record
 /// still finds the export. An object already in `to`'s in-bucket with the expected size and digest is the copy an
 /// interrupted run made: it stays and nothing is copied again. The source must match `expected` too, and so must the
 /// copy once written.
@@ -460,7 +460,7 @@ pub async fn take_node_object(
 }
 
 /// Whether the metadata a node wrote names exactly its own object: a node writes the metadata itself, and the object
-/// store client follows the bucket, chunk subject and link it names. A link or another bucket would have the Gateway
+/// store client follows the bucket, chunk subject and link it names. A link or another bucket would have the Hub
 /// read an object the node may not read.
 fn written_by_node(
     info: &jetstream::object_store::ObjectInfo,
@@ -1004,17 +1004,17 @@ mod tests {
         async fn start() -> Self {
             let (a, b) = (nkeys::KeyPair::new_user(), nkeys::KeyPair::new_user());
             let live = crate::nats_auth::tests::Live::start(&[("a", &a), ("b", &b)]).await;
-            let relay = node_requests(&live.gateway, "alt").await.unwrap();
-            tokio::spawn(super::relay(live.gateway.clone(), "alt", None, relay));
+            let relay = node_requests(&live.hub, "alt").await.unwrap();
+            tokio::spawn(super::relay(live.hub.clone(), "alt", None, relay));
             // The test watches on a connection of its own, so the relay's traffic can be measured.
-            let watch = live.gateway_again().await;
+            let watch = live.hub_again().await;
             let requests = watch.subscribe("alt.agent.a.object").await.unwrap();
             let gets = watch
                 .subscribe("$JS.API.DIRECT.GET.OBJ_alt-in-a")
                 .await
                 .unwrap();
             watch.flush().await.unwrap();
-            live.gateway.flush().await.unwrap();
+            live.hub.flush().await.unwrap();
             Self {
                 a: live.node("a", &a).await,
                 b: live.node("b", &b).await,
@@ -1025,7 +1025,7 @@ mod tests {
         }
 
         async fn put(&self, name: &str, data: &[u8]) {
-            put_in(&self.live.gateway, "alt", "a", name, &mut &data[..])
+            put_in(&self.live.hub, "alt", "a", name, &mut &data[..])
                 .await
                 .unwrap();
         }
@@ -1093,10 +1093,10 @@ mod tests {
 
     /// Through a real `nats-server` with the callout: a node without any JetStream read permission downloads an object
     /// of several windows with one relay request each. `nats-server` sends the chunks to the node's own inbox, and none
-    /// of their bytes leave through the Gateway. A node that asks for single chunks still gets them.
+    /// of their bytes leave through the Hub. A node that asks for single chunks still gets them.
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_a_node_downloads_windows_the_gateway_never_copies() {
+    async fn live_nats_a_node_downloads_windows_the_hub_never_copies() {
         use sha2::Digest as _;
         use std::sync::atomic::Ordering;
         let mut relay = Relay::start().await;
@@ -1104,7 +1104,7 @@ mod tests {
         relay.put("dump-0001", &data).await;
         relay.windows().await;
         let sent = || {
-            let statistics = relay.live.gateway.statistics();
+            let statistics = relay.live.hub.statistics();
             statistics.out_bytes.load(Ordering::Relaxed)
         };
         let before = sent();
@@ -1117,7 +1117,7 @@ mod tests {
         assert_eq!(bytes, data.len());
         assert_eq!(sha256.finalize(), sha2::Sha256::digest(&data));
         let copied = sent() - before;
-        assert!(copied < 64 * 1024, "the Gateway sent {copied} bytes");
+        assert!(copied < 64 * 1024, "the Hub sent {copied} bytes");
         // 20 chunks of 512 KiB, 8 to a window.
         assert_eq!(relay.requested().await, 3);
         let windows = relay.windows().await;
@@ -1175,9 +1175,7 @@ mod tests {
         relay.put("dump-0001", b"SELECT 1;").await;
         relay.put("empty-0001", b"").await;
         relay.put("gone-0001", b"gone").await;
-        let store = bucket(&relay.live.gateway, "alt-in-a".into())
-            .await
-            .unwrap();
+        let store = bucket(&relay.live.hub, "alt-in-a".into()).await.unwrap();
         store.delete("gone-0001").await.unwrap();
         let target = store.info("dump-0001").await.unwrap();
         store.add_link("link-0001", &target).await.unwrap();
@@ -1187,11 +1185,11 @@ mod tests {
         let mut stolen = relay.b.subscribe("_INBOX.b.>").await.unwrap();
         let mut orders = relay
             .live
-            .gateway
+            .hub
             .subscribe("alt.agent.b.orders")
             .await
             .unwrap();
-        relay.live.gateway.flush().await.unwrap();
+        relay.live.hub.flush().await.unwrap();
         for reply in [
             "_INBOX.b.x1",
             "alt.agent.b.orders",
@@ -1327,7 +1325,7 @@ mod tests {
     }
 
     /// A window for a subject outside the node's inbox, or for one too long for a direct get, fails on the reply subject
-    /// before any direct get, the relay's own metadata read included. The Gateway keeps its connection.
+    /// before any direct get, the relay's own metadata read included. The Hub keeps its connection.
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
     async fn live_nats_a_window_for_a_refused_target_dispatches_no_direct_get() {
@@ -1338,7 +1336,7 @@ mod tests {
         let mut stolen = relay.b.subscribe("_INBOX.b.>").await.unwrap();
         relay.b.flush().await.unwrap();
         let connects = || {
-            let statistics = relay.live.gateway.statistics();
+            let statistics = relay.live.hub.statistics();
             statistics
                 .connects
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -1358,7 +1356,7 @@ mod tests {
             // `NodeRequests` drops these as reply subjects, so they reach the relay's answer directly.
             let failed = Some(object::FAILED.to_owned());
             assert_eq!(
-                refusals(&relay.live.gateway, target).await,
+                refusals(&relay.live.hub, target).await,
                 [failed.clone(), failed],
                 "{target:?}"
             );
@@ -1372,7 +1370,7 @@ mod tests {
             header(&answer, object::STATUS_HEADER).as_deref(),
             Some(object::FAILED)
         );
-        relay.live.gateway.flush().await.unwrap();
+        relay.live.hub.flush().await.unwrap();
         assert!(soon(&mut relay.gets).await.is_none());
         assert!(soon(&mut own).await.is_none());
         assert!(soon(&mut stolen).await.is_none());

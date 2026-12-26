@@ -63,8 +63,8 @@ jobs:
       plan_digest: ${{ steps.plan.outputs.plan_digest }}
       conn_core: ${{ steps.plan.outputs.conn_core }}
       conn_core_packages: ${{ steps.plan.outputs.conn_core_packages }}
-      conn_gpui_macos: ${{ steps.plan.outputs.conn_gpui_macos }}
-      conn_gpui_scripts: ${{ steps.plan.outputs.conn_gpui_scripts }}
+      conn_mac_macos: ${{ steps.plan.outputs.conn_mac_macos }}
+      conn_mac_scripts: ${{ steps.plan.outputs.conn_mac_scripts }}
       conn_server_packages: ${{ steps.plan.outputs.conn_server_packages }}
       conn_hub_api: ${{ steps.plan.outputs.conn_hub_api }}
       conn_contracts: ${{ steps.plan.outputs.conn_contracts }}
@@ -80,7 +80,7 @@ jobs:
       provider_proofs: ${{ steps.plan.outputs.provider_proofs }}
       proofs_offline: ${{ steps.plan.outputs.proofs_offline }}
       conn_release_tools: ${{ steps.plan.outputs.conn_release_tools }}
-      gateway_inventory: ${{ steps.plan.outputs.gateway_inventory }}
+      hub_inventory: ${{ steps.plan.outputs.hub_inventory }}
       tooling_checks: ${{ steps.plan.outputs.tooling_checks }}
       rust: ${{ steps.plan.outputs.rust }}
       packages: ${{ steps.plan.outputs.packages }}
@@ -96,7 +96,7 @@ jobs:
       # Release outputs: supplemented against builds-main on canonical main pushes (steps.release_plan).
       releases: ${{ steps.release_plan.outputs.releases }}
       release_packages: ${{ steps.release_plan.outputs.release_packages }}
-      gateway_changed: ${{ steps.release_plan.outputs.gateway_changed }}
+      hub_changed: ${{ steps.release_plan.outputs.hub_changed }}
       agent_changed: ${{ steps.release_plan.outputs.agent_changed }}
       dns_changed: ${{ steps.release_plan.outputs.dns_changed }}
       apple_sign_conn_server: ${{ steps.apple_signing_plan.outputs.apple_sign_conn_server }}
@@ -215,7 +215,7 @@ jobs:
           PUSH_BEFORE: ${{ github.event.before }}
           PLAN_RELEASES: ${{ steps.plan.outputs.releases }}
           PLAN_RELEASE_PACKAGES: ${{ steps.plan.outputs.release_packages }}
-          PLAN_GATEWAY_CHANGED: ${{ steps.plan.outputs.gateway_changed }}
+          PLAN_HUB_CHANGED: ${{ steps.plan.outputs.hub_changed }}
           PLAN_AGENT_CHANGED: ${{ steps.plan.outputs.agent_changed }}
           PLAN_DNS_CHANGED: ${{ steps.plan.outputs.dns_changed }}
           RUSTUP_AUTO_INSTALL: "1"
@@ -231,8 +231,8 @@ jobs:
             python3 tools/main_deploy_ready.py --supplement-plan | tee -a "$GITHUB_OUTPUT"
             exit
           fi
-          printf 'releases=%s\nrelease_packages=%s\ngateway_changed=%s\nagent_changed=%s\ndns_changed=%s\nsupplement_agent_base=\n' \
-            "$PLAN_RELEASES" "$PLAN_RELEASE_PACKAGES" "$PLAN_GATEWAY_CHANGED" "$PLAN_AGENT_CHANGED" "$PLAN_DNS_CHANGED" | tee -a "$GITHUB_OUTPUT"
+          printf 'releases=%s\nrelease_packages=%s\nhub_changed=%s\nagent_changed=%s\ndns_changed=%s\nsupplement_agent_base=\n' \
+            "$PLAN_RELEASES" "$PLAN_RELEASE_PACKAGES" "$PLAN_HUB_CHANGED" "$PLAN_AGENT_CHANGED" "$PLAN_DNS_CHANGED" | tee -a "$GITHUB_OUTPUT"
       - name: Plan Apple signing inputs
         id: apple_signing_plan
         env:
@@ -271,6 +271,9 @@ jobs:
       - run: python3 -m unittest discover -s tools/ci-plan
       - run: python3 -m unittest discover -s tools -p test_main_deploy_ready.py
       - run: python3 -m unittest discover -s scripts -p test_migrate_hub_host.py
+      # Every pull request: a retired product name, or a lost current one, in any file (contracts/README.md).
+      - run: python3 -m unittest contracts/test_check_naming_audit.py
+      - run: python3 -I contracts/check_naming_audit.py
 
   rust-clippy:
     name: Rust clippy and audit
@@ -877,8 +880,8 @@ jobs:
         if: needs.plan.outputs.conn_release_tools == 'true'
         working-directory: conn/apps/server
         run: node --test tools/release/*.test.mjs
-      - name: Ensure PyYAML is available for the provider checks and the Gateway inventory
-        if: needs.plan.outputs.provider_proofs == 'true' || needs.plan.outputs.gateway_inventory == 'true'
+      - name: Ensure PyYAML is available for the provider checks and the Hub inventory
+        if: needs.plan.outputs.provider_proofs == 'true' || needs.plan.outputs.hub_inventory == 'true'
         run: |
           if ! python3 -c 'import yaml' 2>/dev/null; then
             sudo apt-get update
@@ -891,14 +894,14 @@ jobs:
         run: |
           python3 -m unittest discover -s tools/provider-proofs/ai-router-release
           python3 -m unittest discover -s tools/provider-proofs/managed-cli
-      # The static Gateway inventory, without a build: every Gateway call in Conn's and Orbit's clients
+      # The static Hub inventory, without a build: every Hub call in Conn's and Orbit's clients
       # (Rust, Swift, TypeScript, scripts, panel manifests) is a documented operation or an evidence-backed
       # gap; every documented operation is registered in source, defined once and proved by Swamp; and
       # every test and source anchor the API gate scripts run by name still exists (gate_names.py; its
       # tests run in the plan job with the rest of tools/ci-plan). The join of the real router's
       # catalogue and the negative proofs run in conn-checks.yml's API job.
-      - name: Gateway inventory, callers and gate test names (static)
-        if: needs.plan.outputs.gateway_inventory == 'true'
+      - name: Hub inventory, callers and gate test names (static)
+        if: needs.plan.outputs.hub_inventory == 'true'
         run: |
           set -o pipefail
           python3 -I contracts/hub-inventory/callers.py check
@@ -914,8 +917,8 @@ jobs:
     with:
       core: ${{ needs.plan.outputs.conn_core == 'true' }}
       core_packages: ${{ needs.plan.outputs.conn_core_packages }}
-      macos: ${{ needs.plan.outputs.conn_gpui_macos == 'true' }}
-      scripts: ${{ needs.plan.outputs.conn_gpui_scripts == 'true' }}
+      macos: ${{ needs.plan.outputs.conn_mac_macos == 'true' }}
+      scripts: ${{ needs.plan.outputs.conn_mac_scripts == 'true' }}
       cold: ${{ needs.plan.outputs.clean == 'true' }}
 
   conn-server-checks:
@@ -945,7 +948,7 @@ jobs:
       panel_starter: ${{ needs.plan.outputs.conn_panel_starter == 'true' }}
       overlay: ${{ needs.plan.outputs.conn_overlay == 'true' }}
       typescript: ${{ needs.plan.outputs.conn_typescript == 'true' }}
-      gateway_api: ${{ needs.plan.outputs.conn_hub_api == 'true' }}
+      hub_api: ${{ needs.plan.outputs.conn_hub_api == 'true' }}
       contracts: ${{ needs.plan.outputs.conn_contracts == 'true' }}
       decode_check: ${{ needs.plan.outputs.conn_decode_check == 'true' }}
       docs: ${{ needs.plan.outputs.conn_docs == 'true' }}
@@ -1020,7 +1023,7 @@ jobs:
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && needs.plan.result == 'success'
-      && (needs.plan.outputs.gateway_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true')
+      && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true')
       && needs.plan.outputs.publish == 'true'
     # Dedicated isolated main-only release builder on Beast (`orbit-linux-release`, Ubuntu 24.04 /
     # GLIBC 2.39, never shared with PR jobs); falls back to hosted `ubuntu-24.04` otherwise.
@@ -1500,7 +1503,7 @@ jobs:
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && needs.plan.result == 'success' && needs.verdict.result == 'success'
-      && (needs.plan.outputs.gateway_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true')
+      && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true')
       && needs.plan.outputs.publish == 'true'
       && needs.release-binaries.result == 'success'
       && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')
@@ -1621,7 +1624,7 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
           PLAN_ATTEMPT: ${{ needs.plan.outputs.run_attempt }}
           VERDICT_ATTEMPT: ${{ needs.verdict.outputs.run_attempt }}
-          GATEWAY_CHANGED: ${{ needs.plan.outputs.gateway_changed }}
+          HUB_CHANGED: ${{ needs.plan.outputs.hub_changed }}
           AGENT_CHANGED: ${{ needs.plan.outputs.agent_changed }}
           DNS_CHANGED: ${{ needs.plan.outputs.dns_changed }}
           PUBLISH: ${{ needs.plan.outputs.publish }}

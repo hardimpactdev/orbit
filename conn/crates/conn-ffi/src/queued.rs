@@ -81,7 +81,7 @@ pub(crate) fn queue_call(request: &QueueRequest) -> Result<QueueCall, serde_json
 }
 
 /// `Send now`, as desktop picks it: steer the active run when there is one, else start the queued
-/// run (`ConnApp::promote_queued_message`).
+/// run (`ConnMacApp::promote_queued_message`).
 pub(crate) fn send_now_command(
     thread_id: &str,
     run_id: &str,

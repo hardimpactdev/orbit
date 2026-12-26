@@ -67,20 +67,20 @@ impl PartialEq for EphemeralUrl {
 
 impl Eq for EphemeralUrl {}
 
-/// Node settings the role steps need (from the agent's environment, overlaid with any Gateway
+/// Node settings the role steps need (from the agent's environment, overlaid with any Hub
 /// [`orbit_proto::RoleSettings`] persisted under `<state>/role-settings.json`).
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// Transport ports for the first firewall boot, before a Gateway mutation stores them.
+    /// Transport ports for the first firewall boot, before a Hub mutation stores them.
     pub firewall_ports: Option<orbit_proto::firewall::TransportPorts>,
-    /// Port in the agent's NATS URL, which supplies the bootstrap floor before Gateway configuration.
+    /// Port in the agent's NATS URL, which supplies the bootstrap floor before Hub configuration.
     pub agent_nats_port: std::num::NonZeroU16,
     /// Starts every name a role creates: users, units, folders, containers (`ORBIT_NAME_PREFIX`).
     pub prefix: String,
     /// Optional WireGuard interface name override (`ORBIT_WIREGUARD_INTERFACE`), defaulting to `prefix`.
     /// Used on coexistence hosts (`ORBIT_NAME_PREFIX=orbit-alt`) that share the live `orbit` WireGuard mesh.
     pub wireguard_interface: Option<String>,
-    /// Caddy's HTTP and HTTPS ports (owned by Gateway `RoleSettings`, default 80 / 443).
+    /// Caddy's HTTP and HTTPS ports (owned by Hub `RoleSettings`, default 80 / 443).
     pub http_port: u16,
     pub https_port: u16,
     /// The local port Reverb listens on (`ORBIT_WEBSOCKET_PORT`).
@@ -88,7 +88,7 @@ pub struct Settings {
     /// The loopback port the PostgreSQL server publishes (`ORBIT_POSTGRES_PORT`).
     pub postgres_port: u16,
     /// Varnish's loopback HTTP, admin, and Caddy origin ports plus memory cap and ignored cookies
-    /// on an ingress node (owned by Gateway `RoleSettings`).
+    /// on an ingress node (owned by Hub `RoleSettings`).
     pub varnish_port: u16,
     pub varnish_admin_port: u16,
     pub varnish_origin_port: u16,
@@ -100,38 +100,38 @@ pub struct Settings {
     /// (`ORBIT_INSTANCE_PROXY`), as Orbit's containers use the node's egress proxy. On a nested
     /// fleet node this serves as the upstream parent proxy of the node's own `orbit-proxy`.
     pub instance_proxy: Option<String>,
-    /// Per-node Incus project for development Instances (owned by Gateway `RoleSettings`),
+    /// Per-node Incus project for development Instances (owned by Hub `RoleSettings`),
     /// overriding `<prefix>-instances`.
     pub instance_project: Option<String>,
-    /// Per-node Incus storage pool for development Instances (owned by Gateway `RoleSettings`),
+    /// Per-node Incus storage pool for development Instances (owned by Hub `RoleSettings`),
     /// overriding `instance_project` / `<prefix>-instances`.
     pub instance_pool: Option<String>,
-    /// Parent ZFS dataset on which a real node creates `<parent>/<pool>` (owned by Gateway
+    /// Parent ZFS dataset on which a real node creates `<parent>/<pool>` (owned by Hub
     /// `RoleSettings`).
     pub zfs_parent_dataset: Option<String>,
-    /// Explicit ZFS ARC maximum in bytes (owned by Gateway `RoleSettings`). When `None`, Orbit's
+    /// Explicit ZFS ARC maximum in bytes (owned by Hub `RoleSettings`). When `None`, Orbit's
     /// default applies on ZFS pools.
     pub zfs_arc_max: Option<u64>,
-    /// Size in bytes for an `app-prod` node's file-backed Btrfs release pool (owned by Gateway
+    /// Size in bytes for an `app-prod` node's file-backed Btrfs release pool (owned by Hub
     /// `RoleSettings`). When `None`, Orbit defaults to 5 GiB on pool creation.
     pub release_pool_size: Option<u64>,
-    /// The Gateway [`orbit_proto::RoleSettings`] last persisted on this node, if any.
+    /// The Hub [`orbit_proto::RoleSettings`] last persisted on this node, if any.
     pub role_settings: Option<orbit_proto::RoleSettings>,
-    /// The PHP and Bun minors the Gateway last sent for the node's app roles (persisted under `<state>/runtimes.json`).
-    /// `None` until a Gateway sends a set: the node then serves the default PHP minor alone.
+    /// The PHP and Bun minors the Hub last sent for the node's app roles (persisted under `<state>/runtimes.json`).
+    /// `None` until a Hub sends a set: the node then serves the default PHP minor alone.
     pub runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
-    /// The dynamic Conn Server ("Station") identity persisted under `<state>/conn-server.json` after a
-    /// successful install, or staged in memory during `app-dev` converge. `None` installs no Station:
+    /// The dynamic Conn Server ("Conn Server") identity persisted under `<state>/conn-server.json` after a
+    /// successful install, or staged in memory during `app-dev` converge. `None` installs no Conn Server:
     /// there is no embedded fallback, so a new Instance fails with `conn.conn_server_release_missing`.
-    pub station: Option<orbit_proto::station::StationIdentity>,
-    /// Ephemeral presigned HTTPS download URL for [`Self::station`]. Held in memory only, never
+    pub conn_server: Option<orbit_proto::conn_server::ConnServerIdentity>,
+    /// Ephemeral presigned HTTPS download URL for [`Self::conn_server`]. Held in memory only, never
     /// persisted to disk, and redacted in `Debug`.
-    pub station_url: EphemeralUrl,
+    pub conn_server_url: EphemeralUrl,
     /// The provider CLI releases the Hub approved, persisted under `<state>/provider-clis.json`
     /// ([`orbit_agent::provider_cli::load_approved`]). `None` until a Hub sends a set: the app roles then plan no CLI
     /// and the node keeps the CLIs it has.
     pub provider_clis: Option<orbit_proto::provider_cli::ApprovedSet>,
-    /// The Fleet Root CA and this node's intermediate CA the Gateway last delivered, for a node that serves sites
+    /// The Fleet Root CA and this node's intermediate CA the Hub last delivered, for a node that serves sites
     /// (persisted under `<state>/pki.json`). Caddy issues the private sites' certificates with them, and the Instance
     /// images carry the root.
     pub pki: Option<orbit_proto::pki::NodePki>,
@@ -215,7 +215,7 @@ impl Settings {
         let firewall_ports = match get("ORBIT_FIREWALL_PORTS") {
             Some(raw) => Some(
                 serde_json::from_str(&raw)
-                    .context("ORBIT_FIREWALL_PORTS must contain the Gateway's transport ports")?,
+                    .context("ORBIT_FIREWALL_PORTS must contain the Hub's transport ports")?,
             ),
             None => None,
         };
@@ -244,8 +244,8 @@ impl Settings {
             release_pool_size: None,
             role_settings: None,
             runtimes: None,
-            station: None,
-            station_url: EphemeralUrl::none(),
+            conn_server: None,
+            conn_server_url: EphemeralUrl::none(),
             provider_clis: None,
             broker: None,
             pki: None,
@@ -255,7 +255,7 @@ impl Settings {
         })
     }
 
-    /// The default user for node Processes. With default settings, the Gateway's SSH `node:add` bootstrap creates it.
+    /// The default user for node Processes. With default settings, the Hub's SSH `node:add` bootstrap creates it.
     pub fn user(&self) -> &str {
         &self.prefix
     }
@@ -297,7 +297,7 @@ impl Settings {
         format!("{}/address-unpinned", self.state)
     }
 
-    /// Where the agent persists Gateway-delivered [`orbit_proto::RoleSettings`] across restarts.
+    /// Where the agent persists Hub-delivered [`orbit_proto::RoleSettings`] across restarts.
     pub fn role_settings_path(&self) -> String {
         format!("{}/role-settings.json", self.state)
     }
@@ -348,8 +348,8 @@ impl Settings {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         }
-        if out.station.is_none() {
-            out.station = self.read_persisted_station();
+        if out.conn_server.is_none() {
+            out.conn_server = self.read_persisted_conn_server();
         }
         if out.provider_clis.is_none() {
             out.provider_clis =
@@ -372,13 +372,13 @@ impl Settings {
         out.with_role_settings(&rs)
     }
 
-    /// Where the agent persists the Gateway-delivered [`orbit_proto::pki::NodePki`] (mode 0600: it holds the
+    /// Where the agent persists the Hub-delivered [`orbit_proto::pki::NodePki`] (mode 0600: it holds the
     /// intermediate's key).
     pub fn pki_path(&self) -> String {
         format!("{}/pki.json", self.state)
     }
 
-    /// Records `pki` as the node's PKI, or removes the record when the Gateway sent none (the node serves no sites).
+    /// Records `pki` as the node's PKI, or removes the record when the Hub sent none (the node serves no sites).
     pub fn with_pki(&self, pki: Option<orbit_proto::pki::NodePki>) -> Result<Self, String> {
         let path = self.pki_path();
         match &pki {
@@ -423,35 +423,37 @@ impl Settings {
         Ok(out)
     }
 
-    /// Where the agent persists the Gateway-sent [`orbit_proto::runtimes::NodeRuntimes`] across restarts.
+    /// Where the agent persists the Hub-sent [`orbit_proto::runtimes::NodeRuntimes`] across restarts.
     pub fn runtimes_path(&self) -> String {
         format!("{}/runtimes.json", self.state)
     }
 
-    /// Where the agent persists the verified [`orbit_proto::station::StationIdentity`] across restarts
+    /// Where the agent persists the verified [`orbit_proto::conn_server::ConnServerIdentity`] across restarts
     /// (never contains the ephemeral download URL).
-    pub fn station_path(&self) -> String {
+    pub fn conn_server_path(&self) -> String {
         format!("{}/conn-server.json", self.state)
     }
 
     /// Where an agent from before `conn-server.json` persisted the same identity.
-    fn legacy_station_path(&self) -> String {
+    fn legacy_conn_server_path(&self) -> String {
         format!("{}/station.json", self.state)
     }
 
     /// Reads and validates `<state>/conn-server.json` directly from disk, ignoring any in-memory
-    /// `self.station` value. Only when that file is absent, a valid `<state>/station.json` is read and moved there.
-    pub fn read_persisted_station(&self) -> Option<orbit_proto::station::StationIdentity> {
+    /// `self.conn_server` value. Only when that file is absent, a valid `<state>/station.json` is read and moved there.
+    pub fn read_persisted_conn_server(
+        &self,
+    ) -> Option<orbit_proto::conn_server::ConnServerIdentity> {
         let parse = |bytes: Vec<u8>| {
-            serde_json::from_slice::<orbit_proto::station::StationIdentity>(&bytes)
+            serde_json::from_slice::<orbit_proto::conn_server::ConnServerIdentity>(&bytes)
                 .ok()
                 .filter(|identity| identity.validate().is_ok())
         };
-        match std::fs::read(self.station_path()) {
+        match std::fs::read(self.conn_server_path()) {
             Ok(bytes) => parse(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let identity = parse(std::fs::read(self.legacy_station_path()).ok()?)?;
-                if let Err(error) = self.migrate_station(&identity) {
+                let identity = parse(std::fs::read(self.legacy_conn_server_path()).ok()?)?;
+                if let Err(error) = self.migrate_conn_server(&identity) {
                     // The legacy file still holds the identity: the next read tries again.
                     tracing::warn!(%error, "could not move the Conn Server identity to conn-server.json");
                 }
@@ -463,11 +465,11 @@ impl Settings {
 
     /// Publishes the legacy `identity` as `<state>/conn-server.json` (mode 0600), then removes `station.json`. Never
     /// replaces a `conn-server.json` that a concurrent converge saved meanwhile.
-    fn migrate_station(
+    fn migrate_conn_server(
         &self,
-        identity: &orbit_proto::station::StationIdentity,
+        identity: &orbit_proto::conn_server::ConnServerIdentity,
     ) -> Result<(), String> {
-        let path = self.station_path();
+        let path = self.conn_server_path();
         let bytes = serde_json::to_vec(identity)
             .map_err(|e| format!("encode the Conn Server identity: {e}"))?;
         match orbit_atomic_file::Publish::new(0o600)
@@ -478,11 +480,11 @@ impl Settings {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(format!("write {path}: {e}")),
         }
-        self.remove_legacy_station()
+        self.remove_legacy_conn_server()
     }
 
-    fn remove_legacy_station(&self) -> Result<(), String> {
-        let path = self.legacy_station_path();
+    fn remove_legacy_conn_server(&self) -> Result<(), String> {
+        let path = self.legacy_conn_server_path();
         match std::fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(format!("remove {path}: {e}"))
@@ -491,37 +493,37 @@ impl Settings {
         }
     }
 
-    /// Returns a copy of `self` whose `station` is reloaded fresh from `<state>/conn-server.json` and
-    /// whose ephemeral `station_url` is cleared.
-    pub fn reload_station(&self) -> Self {
+    /// Returns a copy of `self` whose `conn_server` is reloaded fresh from `<state>/conn-server.json` and
+    /// whose ephemeral `conn_server_url` is cleared.
+    pub fn reload_conn_server(&self) -> Self {
         let mut out = self.clone();
-        out.station = self.read_persisted_station();
-        out.station_url = EphemeralUrl::none();
+        out.conn_server = self.read_persisted_conn_server();
+        out.conn_server_url = EphemeralUrl::none();
         out
     }
 
     /// Returns a copy of `self` with `pin` staged in memory for planning and execution without
     /// writing `<state>/conn-server.json` yet.
-    pub fn with_station_pin(&self, pin: &orbit_proto::station::StationPin) -> Self {
+    pub fn with_conn_server_pin(&self, pin: &orbit_proto::conn_server::ConnServerPin) -> Self {
         let mut out = self.clone();
-        out.station = Some(pin.identity.clone());
-        out.station_url = EphemeralUrl::new(pin.url.clone());
+        out.conn_server = Some(pin.identity.clone());
+        out.conn_server_url = EphemeralUrl::new(pin.url.clone());
         out
     }
 
-    /// Persists `station` atomically (mode 0600) to `<state>/conn-server.json` after the Conn Server
+    /// Persists `conn_server` atomically (mode 0600) to `<state>/conn-server.json` after the Conn Server
     /// release is verified and published on disk, and removes a superseded `station.json`.
-    pub fn save_station(
+    pub fn save_conn_server(
         &self,
-        station: &orbit_proto::station::StationIdentity,
+        conn_server: &orbit_proto::conn_server::ConnServerIdentity,
     ) -> Result<(), String> {
-        station
+        conn_server
             .validate()
-            .map_err(|e| format!("invalid station identity: {e}"))?;
-        let bytes =
-            serde_json::to_vec(station).map_err(|e| format!("encode the station identity: {e}"))?;
-        write_private(&self.state, &self.station_path(), &bytes)?;
-        self.remove_legacy_station()
+            .map_err(|e| format!("invalid Conn Server identity: {e}"))?;
+        let bytes = serde_json::to_vec(conn_server)
+            .map_err(|e| format!("encode the Conn Server identity: {e}"))?;
+        write_private(&self.state, &self.conn_server_path(), &bytes)?;
+        self.remove_legacy_conn_server()
     }
 
     /// Records the Hub's approved provider CLI `set`, or keeps the recorded one when the order carries none. Every later
@@ -539,14 +541,14 @@ impl Settings {
         Ok(out)
     }
 
-    /// The PHP and Bun minors the node serves: the Gateway's last set, else the default PHP minor alone.
+    /// The PHP and Bun minors the node serves: the Hub's last set, else the default PHP minor alone.
     pub fn runtimes(&self) -> orbit_proto::runtimes::NodeRuntimes {
         self.runtimes.clone().unwrap_or_default()
     }
 
-    /// Records `runtimes` as the node's runtime set, or keeps the recorded set when the Gateway sent none. A minor this
-    /// build does not pin (a newer Gateway's) is dropped with a warning rather than refusing the converge: the node then
-    /// reports a set the Gateway sees as drift, and an Instance naming that minor fails on its own.
+    /// Records `runtimes` as the node's runtime set, or keeps the recorded set when the Hub sent none. A minor this
+    /// build does not pin (a newer Hub's) is dropped with a warning rather than refusing the converge: the node then
+    /// reports a set the Hub sees as drift, and an Instance naming that minor fails on its own.
     pub fn with_runtimes(
         &self,
         runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
@@ -558,7 +560,7 @@ impl Settings {
         if !dropped.is_empty() {
             tracing::warn!(
                 ?dropped,
-                "the Gateway sent runtime minors this agent does not pin"
+                "the Hub sent runtime minors this agent does not pin"
             );
         }
         let bytes =
@@ -663,11 +665,11 @@ pub enum Step {
         sha256: String,
         dest: String,
     },
-    /// One dynamic Station archive downloaded to `dest` from an ephemeral presigned HTTPS `url`
+    /// One dynamic Conn Server archive downloaded to `dest` from an ephemeral presigned HTTPS `url`
     /// with exact byte-cap and SHA-256 verification. Skips download when `<root>/conn-server/<id>`
     /// is already installed or `dest` already matches `sha256` and `bytes`. `url` is excluded from
     /// `Debug` and [`check::plan_digest`].
-    FetchStation {
+    FetchConnServer {
         root: String,
         id: String,
         sha256: String,
@@ -675,9 +677,9 @@ pub enum Step {
         url: EphemeralUrl,
         dest: String,
     },
-    /// One Conn Server ("Station") release unpacked from `archive` into `<root>/conn-server/<id>`,
+    /// One Conn Server ("Conn Server") release unpacked from `archive` into `<root>/conn-server/<id>`,
     /// validated and smoke-tested before atomic publish ([`runtime::install_conn_server`]).
-    RuntimeStation {
+    RuntimeConnServer {
         root: String,
         id: String,
         archive: String,
@@ -1174,8 +1176,8 @@ pub(crate) mod tests {
             release_pool_size: None,
             role_settings: None,
             runtimes: None,
-            station: None,
-            station_url: EphemeralUrl::none(),
+            conn_server: None,
+            conn_server_url: EphemeralUrl::none(),
             provider_clis: None,
             broker: None,
             pki: None,
@@ -1192,7 +1194,7 @@ pub(crate) mod tests {
             Step::RuntimePrune { root, .. }
             | Step::RuntimeAgentCli { root, .. }
             | Step::RuntimeRelease { root, .. }
-            | Step::RuntimeStation { root, .. } => {
+            | Step::RuntimeConnServer { root, .. } => {
                 vec![root.clone()]
             }
             Step::RuntimeTool(tool) => vec![tool.input().0.to_owned()],
@@ -1215,7 +1217,7 @@ pub(crate) mod tests {
             // The distribution's unit: the step creates and removes nothing.
             Step::DisableStockUnit { .. } => vec![],
             // The cache belongs to every role of the node.
-            Step::Fetch { .. } | Step::FetchStation { .. } => vec![],
+            Step::Fetch { .. } | Step::FetchConnServer { .. } => vec![],
             Step::IncusInstall { nested_conf, .. } => vec![nested_conf.clone()],
             Step::InstanceHostFree(r) | Step::InstanceHostRemove(r) => vec![
                 r.project.clone(),
@@ -1281,12 +1283,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_legacy_station_identity_moves_to_conn_server_json_once() {
+    fn a_legacy_conn_server_identity_moves_to_conn_server_json_once() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let mut s = settings("orbit");
         s.state = dir.path().to_str().unwrap().to_owned();
-        let identity = |c: &str| orbit_proto::station::StationIdentity {
+        let identity = |c: &str| orbit_proto::conn_server::ConnServerIdentity {
             commit: c.repeat(40),
             sha256: c.repeat(64),
             bytes: 10,
@@ -1299,33 +1301,33 @@ pub(crate) mod tests {
 
         // An invalid legacy file is neither used nor moved.
         std::fs::write(&old, "{}").unwrap();
-        assert_eq!(s.read_persisted_station(), None);
+        assert_eq!(s.read_persisted_conn_server(), None);
         assert!(old.exists() && !new.exists());
 
         // A valid one is read, moved with mode 0600, and keeps its digest.
         std::fs::write(&old, serde_json::to_vec(&a).unwrap()).unwrap();
-        let read = s.effective().station.expect("legacy identity");
+        let read = s.effective().conn_server.expect("legacy identity");
         assert_eq!((read.digest(), read), (a.digest(), a.clone()));
         assert!(!old.exists());
         assert_eq!(
             std::fs::metadata(&new).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(s.read_persisted_station(), Some(a.clone()));
+        assert_eq!(s.read_persisted_conn_server(), Some(a.clone()));
 
         // `conn-server.json` wins over a later `station.json`, also in a migration that raced a save.
         std::fs::write(&old, serde_json::to_vec(&b).unwrap()).unwrap();
-        assert_eq!(s.read_persisted_station(), Some(a.clone()));
-        s.migrate_station(&b).unwrap();
-        assert_eq!(s.read_persisted_station(), Some(a.clone()));
+        assert_eq!(s.read_persisted_conn_server(), Some(a.clone()));
+        s.migrate_conn_server(&b).unwrap();
+        assert_eq!(s.read_persisted_conn_server(), Some(a.clone()));
         assert!(!old.exists());
 
         // An unreadable current file never falls back, and a save removes the legacy file.
         std::fs::write(&old, serde_json::to_vec(&a).unwrap()).unwrap();
         std::fs::write(&new, "{}").unwrap();
-        assert_eq!(s.read_persisted_station(), None);
-        s.save_station(&b).unwrap();
-        assert_eq!(s.read_persisted_station(), Some(b));
+        assert_eq!(s.read_persisted_conn_server(), None);
+        s.save_conn_server(&b).unwrap();
+        assert_eq!(s.read_persisted_conn_server(), Some(b));
         assert!(!old.exists());
     }
 

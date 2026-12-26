@@ -82,7 +82,7 @@ const AGENT_SPEC_KEYS: &[&str] = &[
     "environment_file",
 ];
 
-/// The Process spec members the Gateway keeps on a systemd Process (from `process:create`,
+/// The Process spec members the Hub keeps on a systemd Process (from `process:create`,
 /// `process:update`, and Project process planning).
 pub const SPEC_KEYS: &[&str] = &[
     "command",
@@ -246,7 +246,7 @@ pub fn docker_update_params(previous: &Process, candidate: &Process) -> Value {
 }
 
 /// Whether changing `previous` to `candidate` alters any field the node agent applies to the unit
-/// or container. Gateway-only fields (`restart_on_deploy`, `health_check`, `tool`, and similar)
+/// or container. Hub-only fields (`restart_on_deploy`, `health_check`, `tool`, and similar)
 /// need no node contact when the Process is already `active`.
 pub(crate) fn agent_spec_changed(previous: &Process, candidate: &Process) -> bool {
     if previous.runtime == "docker" {
@@ -291,8 +291,8 @@ pub(crate) fn agent_spec_changed(previous: &Process, candidate: &Process) -> boo
 /// and writes it (and any Tool change) to the Process record only when the agent reports success.
 /// A systemd Process's unit converges through `process.create`; a docker Process's container is
 /// replaced through `process.update`, or made through `process.create` when the Process is
-/// `failed`. When an `active` Process changes only Gateway-side metadata
-/// (`restart_on_deploy`, `health_check`, `tool`, and similar), the Gateway records the update
+/// `failed`. When an `active` Process changes only Hub-side metadata
+/// (`restart_on_deploy`, `health_check`, `tool`, and similar), the Hub records the update
 /// without contacting the node. The Process keeps its previous spec on any agent failure, and its
 /// status follows [`update_outcome`].
 pub async fn update(state: AppState, payload: Value, id: i64) -> JobResult {

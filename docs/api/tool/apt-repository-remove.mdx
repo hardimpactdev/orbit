@@ -5,18 +5,18 @@ openapi: "/openapi.json DELETE /api/v1/apt-repositories/{repository}"
 description: "Remove an apt repository's files from its node and delete its record."
 ---
 
-Use `tool:apt-repository-remove` to take an apt repository off a node. The agent deletes its source, keyring, preference, and login files. When it succeeds, the Gateway deletes the record. A repository that any Tool names cannot be removed (`409 tool.repository_in_use`); remove or update those Tools first.
+Use `tool:apt-repository-remove` to take an apt repository off a node. The agent deletes its source, keyring, preference, and login files. When it succeeds, the Hub deletes the record. A repository that any Tool names cannot be removed (`409 tool.repository_in_use`); remove or update those Tools first.
 
 ```sh
-curl -X DELETE https://gateway.example/api/v1/apt-repositories/3
+curl -X DELETE https://hub.example/api/v1/apt-repositories/3
 ```
 
 ## What happens
 
-1. The Gateway checks the repository, holds the node, marks the repository `removing`, records a `tool.apt_repository_remove` Operation with input `{repository_id, name}`, and answers `202 Accepted`.
+1. The Hub checks the repository, holds the node, marks the repository `removing`, records a `tool.apt_repository_remove` Operation with input `{repository_id, name}`, and answers `202 Accepted`.
 2. It checks that the node is online and publishes a `tool.apt_repository_remove` order (`orbit.agent.{node}.orders`) with the repository name.
 3. The agent deletes the repository's files. A file that is already gone counts as removed.
-4. On success the Gateway deletes the record. On failure the repository becomes `failed` with its `error_code`; remove it again to retry.
+4. On success the Hub deletes the record. On failure the repository becomes `failed` with its `error_code`; remove it again to retry.
 
 On success, `result` is `{name, status: "removed", removed}`, where `removed` lists the deleted file names.
 

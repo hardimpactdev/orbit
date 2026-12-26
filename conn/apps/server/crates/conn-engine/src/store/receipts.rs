@@ -9,7 +9,7 @@ use super::{Store, StoreRead, StoreResult, Tx, err, parse};
 pub(crate) const RECEIPT_SQL: &str = "SELECT sequence, owner_kind, owner_id, error, command_type FROM receipts WHERE command_id = ?1";
 
 /// The command a receipt is for, and what it answers for: a receipt replays only for its own
-/// owner (T3's `aggregateKind` and `aggregateId`).
+/// owner (upstream's `aggregateKind` and `aggregateId`).
 pub(crate) struct ReceiptKey<'a> {
     pub command_id: &'a str,
     pub command_type: &'a str,
@@ -123,7 +123,7 @@ impl Store {
         self.reader().outcome(command_id)
     }
 
-    /// Records a refused command, as T3's `commitRejectedCommand`, so a retry gets the same
+    /// Records a refused command, as upstream's `commitRejectedCommand`, so a retry gets the same
     /// answer. A receipt already there stays.
     pub(crate) fn record_refusal(&self, key: &ReceiptKey<'_>, refusal: &str) -> StoreResult<()> {
         refuse(&self.conn, key, refusal, self.now_millis())
@@ -162,7 +162,7 @@ impl StoreRead<'_> {
     }
 
     /// Whether `command_id` was an accepted `message.dispatch` for `thread_id` that made a run:
-    /// the proof of a launch's first message (T3: "Initial message was accepted without a
+    /// the proof of a launch's first message (upstream: "Initial message was accepted without a
     /// durable run"). Both reads are key lookups.
     pub(crate) fn accepted_first_message(
         &self,
@@ -255,7 +255,7 @@ impl Tx<'_> {
             .map_err(err)
     }
 
-    /// Takes the command's id for this write, as T3's `insertIfAbsent`: `false` when another
+    /// Takes the command's id for this write, as upstream's `insertIfAbsent`: `false` when another
     /// command holds it. The commit then fills in the sequence.
     pub(crate) fn reserve(&mut self, key: &ReceiptKey<'_>) -> StoreResult<bool> {
         let taken = self

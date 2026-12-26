@@ -68,7 +68,7 @@ pub(super) fn release_held(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<bool
 }
 
 /// Cancels the queued runs of buffered provider notifications: their output lived in the
-/// provider process that is gone (T3's `isBufferedProviderNotification` at recovery).
+/// provider process that is gone (upstream's `isBufferedProviderNotification` at recovery).
 pub(crate) fn cancel_buffered_notifications(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<()> {
     for run in queued_runs(tx, thread_id)? {
         let message_id = run["userMessageId"].as_str().unwrap_or_default();
@@ -98,11 +98,11 @@ pub(crate) fn hold_queue(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<()> {
 pub(crate) enum Held {
     All,
     /// A provider failure leaves buffered provider notifications free: they replay output the
-    /// CLI already produced and prompt nothing (T3's `startNextQueuedRun`).
+    /// CLI already produced and prompt nothing (upstream's `startNextQueuedRun`).
     ExceptBufferedWakes,
 }
 
-/// T3's `isBufferedProviderNotification`: a wake the provider buffered, not a delegated result.
+/// Upstream's `isBufferedProviderNotification`: a wake the provider buffered, not a delegated result.
 pub(super) fn is_buffered_provider_notification(message: &Value) -> bool {
     message["createdBy"] == "agent"
         && message["creationSource"] == "provider"
@@ -306,7 +306,7 @@ pub(super) fn queued_run_edit(tx: &mut Tx<'_>, command: Value) -> Outcome {
     }])
 }
 
-/// A queued run's `user_message` timeline item, found by its `messageId` and `runId` as T3
+/// A queued run's `user_message` timeline item, found by its `messageId` and `runId` as upstream
 /// finds it: a thread imported from the TypeScript server keeps that server's item ids, and a
 /// promoted message keeps its cancelled run's item beside the steer's.
 pub(super) fn message_turn_item(

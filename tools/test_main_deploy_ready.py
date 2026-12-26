@@ -13,7 +13,7 @@ import main_deploy_ready as gate
 
 
 HEAD, PARENT, OLD = CHAIN = ["bd01a9e4", "6c4f1016", "91abb4f2"]
-GATEWAY, AGENT = gate.BINARIES
+HUB, AGENT = gate.BINARIES
 FORMER = "orbit-gateway"
 
 
@@ -24,7 +24,7 @@ def pair(binary, sha):
     return [{"name": name + ext, "state": "uploaded", "size": 42} for ext in ("", ".sha256")]
 
 
-OLD_PAIRS = pair(GATEWAY, OLD) + pair(AGENT, OLD)
+OLD_PAIRS = pair(HUB, OLD) + pair(AGENT, OLD)
 REAL_RELEASES = gate.releases
 # A planner from before 3P-9a still reads the manifest that 3P-9a deleted.
 CRASHING_PLANNER = (b"raise FileNotFoundError(2, 'No such file or directory', "
@@ -79,36 +79,36 @@ class PlannerTests(unittest.TestCase):
                     self.assertEqual(gate.releases(OLD, self.deadline), [])
 
     def test_candidate_planner_ignores_dns_only_changes(self):
-        for package, expected in [(GATEWAY, [GATEWAY]), ("orbit-dns", [])]:
+        for package, expected in [(HUB, [HUB]), ("orbit-dns", [])]:
             with self.subTest(package=package), fake_git({OLD: planner([package])}):
                 gate.releases.cache_clear()
                 self.assertEqual(gate.releases(OLD, self.deadline), expected)
                 if package == "orbit-dns":
                     self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {})
 
-    def test_former_gateway_assets_and_planner_tokens_count_as_the_hub(self):
+    def test_former_hub_assets_and_planner_tokens_count_as_the_hub(self):
         old_agent = pair(AGENT, OLD)
-        for tokens, expected in [([], {}), ([GATEWAY], {GATEWAY: 2}), ([FORMER], {GATEWAY: 2}),
+        for tokens, expected in [([], {}), ([HUB], {HUB: 2}), ([FORMER], {HUB: 2}),
                                  (["orbit-dns"], {})]:
-            for gateway in (pair(GATEWAY, OLD), pair(FORMER, OLD)):
-                with self.subTest(tokens=tokens, asset=gateway[0]["name"]), fake_git({OLD: planner(tokens)}):
+            for hub in (pair(HUB, OLD), pair(FORMER, OLD)):
+                with self.subTest(tokens=tokens, asset=hub[0]["name"]), fake_git({OLD: planner(tokens)}):
                     gate.releases.cache_clear()
-                    self.assertEqual(gate.missing_pairs(CHAIN, gateway + old_agent, self.deadline), expected)
+                    self.assertEqual(gate.missing_pairs(CHAIN, hub + old_agent, self.deadline), expected)
         # The newest pair under either name decides, and a pair never spans two names.
-        with fake_git({OLD: planner([GATEWAY])}):
+        with fake_git({OLD: planner([HUB])}):
             gate.releases.cache_clear()
-            newest = pair(GATEWAY, HEAD) + pair(FORMER, OLD) + pair(AGENT, HEAD)
+            newest = pair(HUB, HEAD) + pair(FORMER, OLD) + pair(AGENT, HEAD)
             self.assertEqual(gate.missing_pairs(CHAIN, newest, self.deadline), {})
-            mixed = [pair(GATEWAY, HEAD)[0], pair(FORMER, HEAD)[1]] + pair(AGENT, HEAD)
-            self.assertEqual(gate.missing_pairs(CHAIN, mixed, self.deadline), {GATEWAY: 3})
+            mixed = [pair(HUB, HEAD)[0], pair(FORMER, HEAD)[1]] + pair(AGENT, HEAD)
+            self.assertEqual(gate.missing_pairs(CHAIN, mixed, self.deadline), {HUB: 3})
 
     def test_supplement_selects_the_hub_only_without_a_pair_under_either_name(self):
         others = pair(AGENT, HEAD) + pair("orbit-dns", HEAD)
-        for name in (GATEWAY, FORMER):
+        for name in (HUB, FORMER):
             plan = gate.supplement_plan(CHAIN, pair(name, HEAD) + others, [], {}, False, False, False, self.deadline)
             self.assertEqual(plan, ([], {}, False, False, False, ""))
         plan = gate.supplement_plan(CHAIN, others, [], {}, False, False, False, self.deadline)
-        self.assertEqual(plan, ([GATEWAY], {GATEWAY: "orbit-hub"}, True, False, False, ""))
+        self.assertEqual(plan, ([HUB], {HUB: "orbit-hub"}, True, False, False, ""))
 
     def test_layout_checked_before_accepting_empty_or_dns_only_plans(self):
         bumped = b"PLANNER_LAYOUT_VERSION = 1\n"
@@ -130,7 +130,7 @@ class PlannerTests(unittest.TestCase):
                     gate.releases.cache_clear()
                     log = io.StringIO()
                     with fake_git({OLD: base + planner(changes)}, target=target), contextlib.redirect_stderr(log):
-                        assets = pair(GATEWAY, HEAD) + OLD_PAIRS
+                        assets = pair(HUB, HEAD) + OLD_PAIRS
                         self.assertEqual(gate.missing_pairs(CHAIN, assets, self.deadline),
                                          {} if compatible else {AGENT: 2})
                     self.assertNotIn("synthetic-secret", log.getvalue())
@@ -148,7 +148,7 @@ class PlannerTests(unittest.TestCase):
                 gate.releases.cache_clear()
                 with contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline),
-                                     {GATEWAY: 2, AGENT: 2})
+                                     {HUB: 2, AGENT: 2})
 
     def test_crashed_or_timed_out_planner_makes_both_binaries_incompatible(self):
         planners = {OLD: CRASHING_PLANNER, PARENT: b"raise SystemExit(3)", HEAD: planner([])}
@@ -163,7 +163,7 @@ class PlannerTests(unittest.TestCase):
             gate.releases.cache_clear()
             # Never an empty plan: the newest complete pair stays incompatible for both binaries.
             with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {GATEWAY: 2, AGENT: 2})
+                self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {HUB: 2, AGENT: 2})
 
     def test_extraction_failures_and_malformed_plans_still_raise(self):
         def unreadable(command, **kwargs):
@@ -218,7 +218,7 @@ class DeploymentTests(unittest.TestCase):
         self.clock = self.enterContext(patch.object(gate.time, "monotonic", return_value=0))
         self.sleep = self.enterContext(patch.object(gate.time, "sleep", side_effect=self.advance))
         self.plan = self.enterContext(patch.object(gate, "releases", side_effect=lambda sha, deadline:
-                                                    [GATEWAY] if sha == OLD else []))
+                                                    [HUB] if sha == OLD else []))
 
     def advance(self, seconds):
         self.clock.return_value += seconds
@@ -235,13 +235,13 @@ class DeploymentTests(unittest.TestCase):
     def test_transient_server_error_during_poll(self):
         self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
         error = subprocess.CalledProcessError(1, "gh", stderr="gh: Bad Gateway (HTTP 502)")
-        self.assets.side_effect = [OLD_PAIRS, error, OLD_PAIRS + pair(GATEWAY, PARENT)]
+        self.assets.side_effect = [OLD_PAIRS, error, OLD_PAIRS + pair(HUB, PARENT)]
         gate.wait_for_builds(CHAIN)
         self.assertEqual(self.sleep.call_args_list, [call(15), call(5)])
 
     def test_parent_upload_in_two_parts(self):
-        gateway = pair(GATEWAY, PARENT)
-        self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + gateway[:1], OLD_PAIRS + gateway]
+        hub = pair(HUB, PARENT)
+        self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + hub[:1], OLD_PAIRS + hub]
         self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
         gate.wait_for_builds(CHAIN)
         self.assertEqual(self.sleep.call_args_list, [call(15), call(15)])
@@ -252,7 +252,7 @@ class DeploymentTests(unittest.TestCase):
 
     def test_non_queued_non_in_progress_status_still_waits(self):
         self.recent_runs = [{"head_sha": PARENT, "status": "waiting"}]
-        self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + pair(GATEWAY, PARENT)]
+        self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + pair(HUB, PARENT)]
         gate.wait_for_builds(CHAIN)
         self.sleep.assert_called_once_with(15)
 
@@ -261,13 +261,13 @@ class DeploymentTests(unittest.TestCase):
         # while the direct head_sha lookup still observes it in_progress.
         self.recent_runs = []
         self.sha_runs = {PARENT: [{"head_sha": PARENT, "status": "in_progress"}]}
-        self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + pair(GATEWAY, PARENT)]
+        self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + pair(HUB, PARENT)]
         gate.wait_for_builds(CHAIN)
         self.sleep.assert_called_once_with(15)
         self.assertIn(f"actions/workflows/ci.yml/runs?head_sha={PARENT}&event=push&per_page=100", self.api_paths)
 
     def test_new_build_and_unchanged_ancestor(self):
-        self.assets.return_value = pair(GATEWAY, HEAD) + pair(AGENT, OLD)
+        self.assets.return_value = pair(HUB, HEAD) + pair(AGENT, OLD)
         gate.wait_for_builds(CHAIN)
         self.plan.assert_called_once_with(OLD, 900)
         self.assertFalse([p for p in self.api_paths if "ci.yml/runs" in p])
@@ -286,14 +286,14 @@ class DeploymentTests(unittest.TestCase):
         self.sleep.assert_not_called()
 
     def test_completion_between_api_calls(self):
-        self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + pair(GATEWAY, PARENT)]
+        self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + pair(HUB, PARENT)]
         gate.wait_for_builds(CHAIN)
         self.sleep.assert_not_called()
 
     def test_first_publication(self):
         self.release_responses = [subprocess.CalledProcessError(1, "gh", stderr="(HTTP 404)"), {"id": 42}]
         self.recent_runs = [{"head_sha": PARENT, "status": "queued"}]
-        self.assets.return_value = pair(GATEWAY, PARENT) + pair(AGENT, PARENT)
+        self.assets.return_value = pair(HUB, PARENT) + pair(AGENT, PARENT)
         gate.wait_for_builds(CHAIN)
         self.sleep.assert_called_once_with(15)
 
@@ -334,7 +334,7 @@ class DeploymentTests(unittest.TestCase):
             with self.subTest(value=value):
                 agent = pair(AGENT, PARENT)
                 agent[index][key] = value
-                self.assets.return_value = pair(GATEWAY, HEAD) + agent
+                self.assets.return_value = pair(HUB, HEAD) + agent
                 with self.assertRaisesRegex(SystemExit, f"orbit-agent.*{PARENT}"):
                     gate.wait_for_builds(CHAIN)
         self.sleep.assert_not_called()
@@ -349,7 +349,7 @@ class DeploymentTests(unittest.TestCase):
 
     def test_stale_agent_with_crashed_planner_fails_cleanly(self):
         self.stale_agent({PARENT: planner([])})
-        self.assets.return_value = pair(GATEWAY, HEAD) + pair(AGENT, OLD)
+        self.assets.return_value = pair(HUB, HEAD) + pair(AGENT, OLD)
         self.recent_runs = [{"head_sha": PARENT, "status": "completed", "conclusion": "success"}]
         with self.assertRaisesRegex(
                 SystemExit, "no compatible ancestor CI run active: "
@@ -359,14 +359,14 @@ class DeploymentTests(unittest.TestCase):
 
     def test_fresh_agent_pair_restores_readiness_over_crashed_planner(self):
         # The new pair on main is the newest one, so the crashed planner of OLD is never run.
-        self.stale_agent({PARENT: planner([GATEWAY])})
-        self.assets.return_value = pair(GATEWAY, HEAD) + pair(AGENT, OLD) + pair(AGENT, PARENT)
+        self.stale_agent({PARENT: planner([HUB])})
+        self.assets.return_value = pair(HUB, HEAD) + pair(AGENT, OLD) + pair(AGENT, PARENT)
         gate.wait_for_builds(CHAIN)
         self.assertEqual(self.plan.call_args_list, [call(PARENT, 900)])
 
     def test_waits_for_fresh_agent_pair_after_crashed_planner(self):
         self.stale_agent({PARENT: planner([])})
-        stale = pair(GATEWAY, HEAD) + pair(AGENT, OLD)
+        stale = pair(HUB, HEAD) + pair(AGENT, OLD)
         self.assets.side_effect = [stale, stale + pair(AGENT, PARENT)]
         self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
         gate.wait_for_builds(CHAIN)
@@ -380,10 +380,10 @@ class DeploymentTests(unittest.TestCase):
         self.sleep.assert_not_called()
 
     def test_supplement_plan_recovers_stale_agent_after_earlier_failed_push(self):
-        # Gateway already matches HEAD, DNS matches OLD with no changes, Agent at OLD is stale.
+        # Hub already matches HEAD, DNS matches OLD with no changes, Agent at OLD is stale.
         dns_pair = [{"name": f"orbit-dns-{OLD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
                     for ext in ("", ".sha256")]
-        assets = pair(GATEWAY, HEAD) + pair(AGENT, OLD) + dns_pair
+        assets = pair(HUB, HEAD) + pair(AGENT, OLD) + dns_pair
         self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
         with patch.object(gate, "all_releases", return_value=[]):
             rels, pkgs, gw, ag, dns, agent_base = gate.supplement_plan(
@@ -399,7 +399,7 @@ class DeploymentTests(unittest.TestCase):
     def test_supplement_plan_ignores_partial_upload_and_catches_up_dns(self):
         # Partial agent upload (no .sha256) at HEAD must not mask missing agent; missing DNS is added.
         partial_agent = [{"name": f"orbit-agent-{HEAD}-linux-x86_64.tar.gz", "state": "uploaded", "size": 42}]
-        assets = pair(GATEWAY, HEAD) + partial_agent
+        assets = pair(HUB, HEAD) + partial_agent
         self.plan.side_effect = lambda sha, deadline: []
         with patch.object(gate, "all_releases", return_value=[]):
             rels, pkgs, gw, ag, dns, agent_base = gate.supplement_plan(

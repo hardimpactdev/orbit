@@ -1,6 +1,6 @@
 //! `task:archive` deletes every temporary export of a task in one transaction, keeps its durable evidence, repeats
 //! without change, refuses tasks that have not ended, and the database refuses exports once a task is archived. It
-//! has the Gateway purge the annotations of the task and its subtasks in the same transaction and drains the purged
+//! has the Hub purge the annotations of the task and its subtasks in the same transaction and drains the purged
 //! screenshot files only after the commit.
 
 use chrono::Utc;
@@ -198,7 +198,7 @@ async fn task_archive_purges_every_attempt_and_child_thread_and_keeps_evidence(_
     assert_eq!(
         purges().await,
         vec![vec![10, 11]],
-        "the Gateway purges the annotations of the task and its subtask"
+        "the Hub purges the annotations of the task and its subtask"
     );
     let row = tasks::find(10).await.unwrap();
     assert!(row.archived_at.is_some());
@@ -241,7 +241,7 @@ async fn task_archive_repeats_without_change(_app: Application) {
     let again = tasks::find(20).await.unwrap();
     assert_eq!(again.archived_at, first.archived_at);
     assert_eq!(again.updated_at, first.updated_at);
-    // The Gateway's purge repeats without change, so a repeat asks for it again.
+    // The Hub's purge repeats without change, so a repeat asks for it again.
     assert_eq!(purges().await, vec![vec![20], vec![20]]);
 }
 
@@ -264,7 +264,7 @@ async fn task_archive_refuses_active_tasks_and_subtasks(_app: Application) {
     );
 }
 
-/// A Gateway that refuses the annotation purge rolls back the whole archive: the task is not archived and its history
+/// A Hub that refuses the annotation purge rolls back the whole archive: the task is not archived and its history
 /// stays whole.
 #[laravel::test(app = app)]
 async fn task_archive_rolls_back_when_the_annotation_purge_fails(_app: Application) {
@@ -281,7 +281,7 @@ async fn task_archive_rolls_back_when_the_annotation_purge_fails(_app: Applicati
 }
 
 /// `task:archive` drains the purged screenshot files once its transaction commits, never inside it. A drain that fails
-/// leaves the files queued in the Gateway for its next drain and startup, so the archive still succeeds. A refused
+/// leaves the files queued in the Hub for its next drain and startup, so the archive still succeeds. A refused
 /// archive drains nothing.
 #[laravel::test(app = app)]
 async fn task_archive_drains_the_annotation_purge_after_the_commit(_app: Application) {

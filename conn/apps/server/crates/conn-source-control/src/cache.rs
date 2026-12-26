@@ -1,11 +1,11 @@
 //! A bounded cache whose callers share one lookup per key, as Effect's `Cache.makeWith` with
-//! a capacity and a time to live per answer. The T3 server keeps provider detection, unknown
+//! a capacity and a time to live per answer. The upstream server keeps provider detection, unknown
 //! remote verdicts and `gh` tokens in such caches.
 //!
 //! - At most `capacity` keys. A new key evicts expired keys first, then the oldest.
 //! - Callers of a key that is being looked up wait for that lookup; the first caller's future
 //!   runs it. If that caller is dropped, the next waiter runs its own.
-//! - `ttl` decides per answer how long it stays; zero means it is not kept, as T3 keeps no
+//! - `ttl` decides per answer how long it stays; zero means it is not kept, as upstream keeps no
 //!   failure.
 
 use std::{
@@ -136,7 +136,7 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
     }
 
     /// Keeps the newest held answers whose weights fit in `budget` and evicts the rest, as
-    /// T3's `diffCacheEvictions`. An answer heavier than the budget is never kept.
+    /// Upstream's `diffCacheEvictions`. An answer heavier than the budget is never kept.
     pub fn evict_beyond(&self, budget: usize, weight: impl Fn(&V) -> usize) {
         let mut inner = self.lock();
         let mut held: Vec<(u64, usize)> = inner

@@ -6,10 +6,10 @@ sequenceDiagram
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane GH icon=server pill=target tone=purple
-  %% deviation: HTTP / MCP caller replaces CLI lane (`orbit github:app:sync`) — API and MCP tools drive the Gateway directly
+  %% deviation: HTTP / MCP caller replaces CLI lane (`orbit github:app:sync`) — API and MCP tools drive the Hub directly
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway label replaces Laravel API — plain Orbit naming
-  participant GW as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub label replaces Laravel API — plain Orbit naming
+  participant GW as Hub<br/>orbit-hub
   participant GH as GitHub<br/>App installations
   C->>GW: github:app:sync<br/>POST /api/v1/github/app/sync
   %%> Request:
@@ -20,7 +20,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`)
   %%> - stored GitHub App exists (`404 github.app_missing`)
-  %%> - stored RSA key signs a 9-minute RS256 App JWT backdated 1 minute (`500 github.key_invalid` if unusable); key and JWT never leave the Gateway
+  %%> - stored RSA key signs a 9-minute RS256 App JWT backdated 1 minute (`500 github.key_invalid` if unusable); key and JWT never leave the Hub
   GW->>GH: List installations<br/>GET /app/installations?per_page=100
   %%> What it does:
   %%> - reads up to 10 pages of 100 installations from `{ORBIT_GITHUB_API_URL}/app/installations` (15 s timeout per page, 2 MiB limit)

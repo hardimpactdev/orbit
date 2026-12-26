@@ -1,4 +1,4 @@
-//! The Git checks of worktree cleanup against real repositories, ported from T3's
+//! The Git checks of worktree cleanup against real repositories, ported from upstream's
 //! `storageCleanup.test.ts` ("storage cleanup reports and local file policies").
 
 #![expect(
@@ -48,7 +48,7 @@ async fn a_clean_worktree_has_no_local_changes_in_any_mode() {
     }
 }
 
-/// T3: "keeps staged edits in tracked-only mode", and tracked edits in every mode.
+/// Upstream: "keeps staged edits in tracked-only mode", and tracked edits in every mode.
 #[tokio::test]
 async fn tracked_and_staged_edits_keep_the_worktree_in_every_mode() {
     let fx = Fixture::new("cleanup-tracked");
@@ -99,7 +99,7 @@ async fn ignored_files_keep_the_worktree_only_for_any_local_files_and_never_node
     assert_eq!(changes(&wt, KeepWhen::UncommittedChanges).await, None);
 }
 
-/// T3: "keeps a worktree whose flagged file changed" for `--assume-unchanged` and
+/// Upstream: "keeps a worktree whose flagged file changed" for `--assume-unchanged` and
 /// `--skip-worktree`, and removes one whose flagged files are unchanged.
 #[tokio::test]
 async fn changes_hidden_from_git_status_keep_the_worktree() {
@@ -195,7 +195,7 @@ async fn only_a_linked_worktree_at_its_top_counts_as_one() {
     );
 }
 
-/// T3: "keeps a worktree that contains a nested Git repository".
+/// Upstream: "keeps a worktree that contains a nested Git repository".
 #[tokio::test]
 async fn a_nested_repository_keeps_the_worktree() {
     let fx = Fixture::new("cleanup-nested");
@@ -262,7 +262,7 @@ fn submodule_fixture(fx: &Fixture) -> (PathBuf, PathBuf) {
     (wt.clone(), wt.join("lib"))
 }
 
-/// T3: submodule commits on no remote-tracking ref keep the worktree; pushed ones force it.
+/// Upstream: submodule commits on no remote-tracking ref keep the worktree; pushed ones force it.
 #[tokio::test]
 async fn submodule_commits_not_on_a_remote_keep_the_worktree() {
     let fx = Fixture::new("cleanup-submodule");

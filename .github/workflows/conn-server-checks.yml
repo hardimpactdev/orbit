@@ -1,7 +1,7 @@
 name: Conn Server checks
 
 # conn/apps/server/tools/check.sh: every Conn Server check that needs no model and no
-# TypeScript. The comparisons against the T3 server are the audit kit (tools/audit.sh), which
+# TypeScript. The comparisons against the upstream server are the audit kit (tools/audit.sh), which
 # the audit-ai-cli-providers skill runs as an optional reference check; CI never does.
 #
 # ci.yml calls this workflow when its plan (tools/ci-plan) selects the Conn Server, and its

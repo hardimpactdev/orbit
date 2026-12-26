@@ -13,7 +13,7 @@ pub const MAILPIT_SMTP_PORT: u16 = 1025;
 /// may still run beside it.
 pub const MAILPIT_UI: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 8026);
 
-/// Where development mail goes: a Mailpit's SMTP listener. The Gateway sends the active `mail-dev` holder's WireGuard
+/// Where development mail goes: a Mailpit's SMTP listener. The Hub sends the active `mail-dev` holder's WireGuard
 /// address; the node keeps the last one it switched to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MailTarget {

@@ -183,8 +183,8 @@ pub(crate) async fn subscribe_shell(
 }
 
 /// Whether a thread or shell stream can resume from `after` by replaying. A cursor above the
-/// high water is from another database. A cursor at or below the T3 import boundary
-/// (`imported`, 0 when never imported) may be the T3 server's: the rows it imported have no
+/// high water is from another database. A cursor at or below the upstream import boundary
+/// (`imported`, 0 when never imported) may be the upstream server's: the rows it imported have no
 /// events here, so only a snapshot is complete.
 pub(crate) fn can_replay(after: u64, high: u64, imported: u64) -> bool {
     after <= high && (imported == 0 || after > imported)
@@ -208,7 +208,7 @@ pub(crate) async fn subscribe_thread(
     let after = input["afterSequence"].as_u64();
     let marker = input["requestCompletionMarker"] == true;
     let dedupe = input["acceptDedupedBodies"] == true;
-    // T3's `shouldUseBoundedThreadSnapshot`: the newest window and a cursor for older pages.
+    // Upstream's `shouldUseBoundedThreadSnapshot`: the newest window and a cursor for older pages.
     let bounded = input["acceptBoundedSnapshot"] == true;
     let omit_local = input["acceptCompactTurnItems"] == true;
     // Conn's own resume: the rows changed after this sequence, never "too old" (`wire.md`).
@@ -259,7 +259,7 @@ pub(crate) async fn subscribe_thread(
                 return Ok(Some((vec![], after, Some((page, high)))));
             }
             let first = |items, high| Ok(Some((items, high, None)));
-            // T3 replays a resumed stream before it looks for the thread (`ws.ts`), so a
+            // Upstream replays a resumed stream before it looks for the thread (`ws.ts`), so a
             // client that missed a deletion gets `thread.deleted`.
             if let Some(after) = after
                 .filter(|after| can_replay(*after, high, imported))

@@ -113,7 +113,7 @@ async fn desktop_tabs_are_records_and_their_desktop_hosts_them_for_agents() {
         panic!("preview stream")
     };
     let mut events = events(CallContext::default(), json!({})).await.unwrap();
-    // T3's default runtime is the desktop: a record, no browser here.
+    // Upstream's default runtime is the desktop: a record, no browser here.
     let tab = call(
         &table,
         "preview.open",

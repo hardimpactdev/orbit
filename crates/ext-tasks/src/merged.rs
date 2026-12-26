@@ -11,11 +11,11 @@
 //! it is not stopped: its merge is held and flagged `pull_request_merged`, and `task:complete` ends it. Once a merge is
 //! recorded `task:cancel` is refused: the merge is the task's result, also when it lands while a cancel runs.
 //!
-//! The end is looked at again whenever something that may have stopped it is over: at Gateway start for every open
+//! The end is looked at again whenever something that may have stopped it is over: at Hub start for every open
 //! task with `merged_at`, and when a park or a wake that held the task instance ends. An end whose Instance could not
 //! be removed flags `cleanup_failed`; from then on only the automatic retry ([`crate::retries`]), with its backoff and
 //! budget, the end of a park or wake that held the Instance, and `task:complete` run it again, keeping `merged_at` and
-//! the merge commit. A repeated merged delivery, the merge queue's tick or Gateway start leave it alone.
+//! the merge commit. A repeated merged delivery, the merge queue's tick or Hub start leave it alone.
 //!
 //! `task:complete` itself needs this evidence ([`confirm`]): a recorded merge, or a live GitHub read under the task lock
 //! that shows the task's pull request merged into the default branch, which it records here as the webhook would, before
@@ -102,7 +102,7 @@ impl TaskPullRequests for PullRequests {
 async fn host() -> HostResult<Arc<dyn Host>> {
     Ok(laravel::resolve::<dyn Host>()
         .await
-        .map_err(|_| Refusal::new(500, "internal", "The Gateway Host is unavailable."))?
+        .map_err(|_| Refusal::new(500, "internal", "The Hub Host is unavailable."))?
         .into())
 }
 
@@ -445,7 +445,7 @@ fn full_commit(text: &str) -> Option<String> {
     (text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())).then_some(text)
 }
 
-/// At Gateway start: every open task with a recorded merge ends, or keeps its hold, as when its webhook arrived. This
+/// At Hub start: every open task with a recorded merge ends, or keeps its hold, as when its webhook arrived. This
 /// also finishes an end that a restart cut off.
 pub(crate) async fn reconcile() -> HostResult<()> {
     let open = ids(store::sql(

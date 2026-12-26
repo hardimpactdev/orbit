@@ -2,7 +2,7 @@
 //! [`PullRequestReviewHub`] on `conn-orbit`'s shared pull request client.
 //!
 //! The project slug comes from Hub's own lookup of the pull request (`GET
-//! /api/v1/pull-requests/lookup`), never from the Station project ID the diff was read with, and
+//! /api/v1/pull-requests/lookup`), never from the Conn Server project ID the diff was read with, and
 //! the review goes out through the shared, allowlisted write path
 //! (`post_pull_request_write(.., "review", ..)`, `POST /api/v1/pull-requests/{project}/{number}/review`).
 
@@ -25,7 +25,7 @@ pub(crate) struct HubReviews {
 }
 
 impl HubReviews {
-    /// The live Gateway's client, or `None` when it cannot be built.
+    /// The live Hub's client, or `None` when it cannot be built.
     #[cfg(not(test))]
     pub(crate) fn live() -> Option<PullRequestReviewClient> {
         OrbitPullRequestsClient::live().ok().map(|client| {
@@ -39,7 +39,7 @@ impl HubReviews {
     /// A client over `transport`, polled on the caller's executor, for tests.
     #[cfg(test)]
     pub(crate) fn over(
-        transport: Arc<dyn conn_desktop::orbit::GatewayTransport>,
+        transport: Arc<dyn conn_desktop::orbit::HubTransport>,
     ) -> PullRequestReviewClient {
         PullRequestReviewClient::new(Self {
             client: OrbitPullRequestsClient::new(transport),

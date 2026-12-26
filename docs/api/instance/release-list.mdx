@@ -5,10 +5,10 @@ openapi: "/openapi.json GET /api/v1/instances/{instance}/releases"
 description: "List the releases a production Instance currently retains."
 ---
 
-Lists the retained releases the Gateway recorded for a production Instance from the last [`instance:deploy`](/api/instance/deploy) or [`instance:rollback`](/api/instance/rollback) readback. Contacts no node and starts no Operation.
+Lists the retained releases the Hub recorded for a production Instance from the last [`instance:deploy`](/api/instance/deploy) or [`instance:rollback`](/api/instance/rollback) readback. Contacts no node and starts no Operation.
 
 ```sh
-curl  https://gateway.example/api/v1/instances/14/releases
+curl  https://hub.example/api/v1/instances/14/releases
 ```
 
 ## Behavior

@@ -514,10 +514,7 @@ pub(crate) async fn run(fleet: &Fleet) -> Result<()> {
         if fleet.get(&path).await?["power"] == "awake" {
             break;
         }
-        ensure!(
-            Instant::now() < ended,
-            "Gateway did not record the local wake"
-        );
+        ensure!(Instant::now() < ended, "Hub did not record the local wake");
         ticks.tick().await;
     }
     ensure!(

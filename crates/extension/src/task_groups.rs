@@ -1,4 +1,4 @@
-//! Typed task admission and lifecycle notifications for Gateway extensions.
+//! Typed task admission and lifecycle notifications for Hub extensions.
 
 use futures::future::BoxFuture;
 

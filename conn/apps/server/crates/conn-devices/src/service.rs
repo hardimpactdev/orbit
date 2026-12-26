@@ -37,7 +37,7 @@ pub trait SettingsAccess: Send + Sync {
 
 pub struct Config {
     pub state_dir: PathBuf,
-    /// The T3 home; tools install under `<base>/tools`.
+    /// The upstream home; tools install under `<base>/tools`.
     pub base_dir: PathBuf,
     pub cwd: PathBuf,
     pub environment_id: String,
@@ -88,14 +88,14 @@ pub(crate) struct Inner {
     discovery_details: Mutex<HashMap<String, String>>,
     /// Launchers bound since start, by agent-device session.
     launchers: Mutex<HashMap<String, String>>,
-    /// Held while launchers are bound, released or pruned, as T3's `launcherLock`: each reads
+    /// Held while launchers are bound, released or pruned, as upstream's `launcherLock`: each reads
     /// the live sessions only after taking it, so a prune never deletes a new launcher.
     launcher_lock: tokio::sync::Mutex<()>,
     /// The bound on one launcher's `close`; tests shorten it.
     release_timeout: Mutex<std::time::Duration>,
-    /// `environment-id` as the file holds it: T3 hashes the raw text into a host's owner.
+    /// `environment-id` as the file holds it: upstream hashes the raw text into a host's owner.
     environment_file: std::sync::OnceLock<String>,
-    /// Turns true once the first `reconcile` added the saved hosts. T3 builds its service
+    /// Turns true once the first `reconcile` added the saved hosts. Upstream builds its service
     /// only after that reconcile, so no request sees a saved host missing.
     hosts_loaded: watch::Sender<bool>,
 }
@@ -253,7 +253,7 @@ impl Devices {
         self.set_host_status_keyed(host_id, status, detail, false);
     }
 
-    /// `setHostStatus`. `keyed`: the status names a `detail`, maybe without a value, which T3
+    /// `setHostStatus`. `keyed`: the status names a `detail`, maybe without a value, which upstream
     /// then sends as `null`.
     pub(crate) fn set_host_status_keyed(
         &self,
@@ -360,7 +360,7 @@ impl Devices {
     ) -> Result<Option<Ready>, DeviceError> {
         self.loaded().await;
         // The lock covers the settings check too: a disable that lands while this waits must
-        // stop it, as T3 runs the whole call under `lifecycleLock`.
+        // stop it, as upstream runs the whole call under `lifecycleLock`.
         let _guard = self.0.lifecycle.lock().await;
         let settings = self.settings();
         if !settings.enabled || !settings.agent_access {
@@ -914,7 +914,7 @@ impl Devices {
             })
     }
 
-    /// The remote state folder of a host: T3 hashes the environment id as its file holds it,
+    /// The remote state folder of a host: upstream hashes the environment id as its file holds it,
     /// read once at start (`environment_file`), else the id the server loaded.
     fn owner(&self, host_id: &str) -> String {
         let environment = self
@@ -1058,7 +1058,7 @@ impl Devices {
         Ok(Some(launcher))
     }
 
-    /// Ends the agent-device sessions behind `launchers` all at once, as T3 does
+    /// Ends the agent-device sessions behind `launchers` all at once, as upstream does
     /// (`concurrency: "unbounded"`): a launcher lock held for the releases lasts one close
     /// timeout, however many hang.
     async fn release_all(&self, launchers: Vec<String>) {
@@ -1225,7 +1225,7 @@ impl Devices {
         });
     }
 
-    /// Stops every host's helpers, as the T3 server's finalizers do.
+    /// Stops every host's helpers, as the upstream server's finalizers do.
     /// Every host stops at once, so one unreachable host cannot hold up the others; the caller
     /// bounds the whole.
     pub async fn stop_all(&self) {
@@ -1508,7 +1508,7 @@ mod tests {
     }
 
     /// The first request after a start finds a saved host: requests wait for the first host
-    /// list, as T3 builds its service only after it.
+    /// list, as upstream builds its service only after it.
     #[tokio::test(flavor = "current_thread")]
     async fn the_first_request_finds_a_saved_host() {
         let (devices, _settings, dir) = devices_with_saved_host("saved", false);

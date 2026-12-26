@@ -326,7 +326,7 @@ async fn says_a_clone_that_ran_out_of_time_timed_out() {
     assert_eq!(
         format_duration(CLONE_TIMEOUT),
         "2m",
-        "T3's text for the default"
+        "Upstream's text for the default"
     );
 }
 
@@ -372,7 +372,7 @@ async fn retries_a_clone_over_https_when_the_ssh_login_is_refused() {
     assert_eq!(
         stubs.log("git"),
         "argv clone --progress -- git@github.com:octocat/t3code.git t3code\n  env GIT_TERMINAL_PROMPT=0\n  env LANGUAGE=C\n  env GIT_PROGRESS_DELAY=0\n  env LC_ALL=en_US.UTF-8\nargv clone --progress -- https://github.com/octocat/t3code t3code\n  env GIT_TERMINAL_PROMPT=0\n  env LANGUAGE=C\n  env GIT_PROGRESS_DELAY=0\n  env LC_ALL=en_US.UTF-8\n",
-        "argv and CLONE_ENV as T3 runs them; the locale is left alone"
+        "argv and CLONE_ENV as upstream runs them; the locale is left alone"
     );
 
     // "reports both failures when the HTTPS retry fails too"
@@ -632,7 +632,7 @@ async fn says_the_repository_exists_when_an_unclassified_push_fails() {
 }
 
 #[test]
-fn parses_remotes_and_names_like_t3() {
+fn parses_remotes_and_names_like_upstream() {
     assert_eq!(
         remote_fetch_urls(
             "origin\thttps://h/o/r (fetch)\norigin\thttps://h/o/r (push)\nfork\tgit@h:x/y.git (fetch) [blob:none]\n"

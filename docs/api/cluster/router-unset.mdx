@@ -8,12 +8,12 @@ description: "Clear the Cluster Router and withdraw its routes."
 Clear a Cluster's assigned Router node and withdraw its managed Caddy routes.
 
 ```bash
-curl -s -X DELETE "$GATEWAY/api/v1/clusters/dev/router"
+curl -s -X DELETE "$HUB/api/v1/clusters/dev/router"
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Sync or async**: Returns `200 OK` if no Router was assigned or Cluster is inactive, or `202 Accepted` with an Operation ID when withdrawing routes.
 - **Recovery**: A Cluster stuck in `activating` or `deactivating` (for example, after its Router died) accepts a forced unset. The Operation opens member access, withdraws private DNS and every Router best-effort, and leaves the Cluster inactive without a Router. An offline Router does not block the unset.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-router-unset`.
@@ -22,7 +22,7 @@ curl -s -X DELETE "$GATEWAY/api/v1/clusters/dev/router"
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Cluster not found. |
 | `409` | `operation.target_busy` or conflict | Another Operation holds the Cluster or Router. |
 | `422` | `validation.failed` | Invalid identifier. |

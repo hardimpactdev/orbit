@@ -23,7 +23,7 @@ async fn host() -> std::sync::Arc<dyn Host> {
         .into()
 }
 
-/// The Fake grants Gateway access to `operator` only.
+/// The Fake grants Hub access to `operator` only.
 fn caller(node: &str) -> Caller {
     Caller::Node(node.to_owned())
 }
@@ -118,7 +118,7 @@ async fn an_incomplete_draft_is_saved_in_backlog_with_its_provenance(_app: Appli
 }
 
 #[laravel::test(app = crate::workflow::wake_tests::app)]
-async fn only_a_caller_with_gateway_access_reads_the_source_link(_app: Application) {
+async fn only_a_caller_with_hub_access_reads_the_source_link(_app: Application) {
     project().await;
     let id = submit("operator", &draft()).await.unwrap()["id"]
         .as_i64()

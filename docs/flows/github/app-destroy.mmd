@@ -7,9 +7,9 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  %% deviation: plain orbit-hub label instead of Rust handler / PHP passthrough — plain Orbit naming
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: Forget the GitHub App<br/>DELETE /api/v1/github/app
   %%> Request:
   %%> - `DELETE /api/v1/github/app`
@@ -23,7 +23,7 @@ sequenceDiagram
     %%> What it does:
     %%> - deletes the App identity, encrypted private key, encrypted webhook secret, installation list, and any pending registration in one transaction
     %%> - returns `404 github.app_missing` when no App is stored
-    %%> - does not delete the App on GitHub (GitHub has no delete API) or on any other Gateway
+    %%> - does not delete the App on GitHub (GitHub has no delete API) or on any other Hub
     %%> Not included:
     %%> - no GitHub API call, no node contact, no Operation, no NATS order
     %% deviation: returns { "data": ... } without meta wrapper, including settings_url and cleared installation fields — standard single-record API envelope

@@ -2,15 +2,15 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/auto-deploy-policy-update.mmd
   %% command: instance:auto-deploy:policy:update
   %% kind: instance.auto_deploy.policy.update
-  %% deviation: request body accepts only merge_check (check run name or null) instead of Swamp tick state fields (history_version, route_operation_id, result, commit, head, pause) — the Gateway's own tick maintains tick state directly
+  %% deviation: request body accepts only merge_check (check run name or null) instead of Swamp tick state fields (history_version, route_operation_id, result, commit, head, pause) — the Hub's own tick maintains tick state directly
   %% deviation: validates GitHub App and github.com repository when merge_check is non-null (409 instance.auto_deploy_gate_unreadable)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: Update auto-deploy policy<br/>PUT /api/v1/instances/{instance}/auto-deploy/policy
   %%> Request:
   %%> - `PUT /api/v1/instances/{instance}/auto-deploy/policy`

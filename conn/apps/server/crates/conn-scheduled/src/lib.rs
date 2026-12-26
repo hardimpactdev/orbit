@@ -66,14 +66,14 @@ pub async fn base_ref(project_root: &Path) -> String {
 }
 use schedule::{format_iso, is_missed_fixed_time_run, is_same_schedule, next_run_at, parse_iso};
 
-/// The most tasks one server keeps. The T3 server has no limit; a bound keeps the list, the
+/// The most tasks one server keeps. The upstream server has no limit; a bound keeps the list, the
 /// table and every subscriber's copy small.
 pub const MAX_TASKS: usize = 500;
 /// The longest the timer sleeps before it reads the wall clock again, so a clock change or a
-/// host that slept is seen within this time (the T3 server's due hint ages out after the same).
+/// host that slept is seen within this time (the upstream server's due hint ages out after the same).
 const MAX_SLEEP: Duration = Duration::from_secs(10 * 60);
 /// The shortest wait after a timer pass that left a due task where it was (its row could not
-/// be saved, for example on a full disk): the T3 server's poll interval (`Scheduler.ts`).
+/// be saved, for example on a full disk): the upstream server's poll interval (`Scheduler.ts`).
 const STALLED_RETRY: Duration = Duration::from_secs(5);
 /// `RUN_OUTCOME_WAIT_MS`: how long a run's outcome is followed after its message went out.
 pub const RUN_OUTCOME_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -324,7 +324,7 @@ pub struct Config {
     pub zone: TimeZone,
     pub runner: Arc<dyn TaskRunner>,
     pub secret_requests: Option<SecretRequests>,
-    /// `false` leaves the timer parked: only `runNow` runs tasks. Tests use it as the T3
+    /// `false` leaves the timer parked: only `runNow` runs tasks. Tests use it as the upstream
     /// server's tests park their scheduler.
     pub start_timer: bool,
 }
@@ -1232,7 +1232,7 @@ impl ScheduledTasks {
             })
     }
 
-    /// Persists one task row, mapping a failure to the task error T3 uses for that write.
+    /// Persists one task row, mapping a failure to the task error upstream uses for that write.
     pub(crate) async fn save_task(
         &self,
         task: &ScheduledTask,
@@ -1318,7 +1318,7 @@ impl ScheduledTasks {
         rx
     }
 
-    /// Changes stored rows directly, as T3's tests write SQL beside the service.
+    /// Changes stored rows directly, as upstream's tests write SQL beside the service.
     #[cfg(test)]
     async fn edit_store(&self, edit: impl FnOnce(&mut Vec<ScheduledTask>)) {
         let mut tasks = self.inner.tasks.lock().await;
@@ -1721,7 +1721,7 @@ impl ScheduledTasks {
         Ok(updated)
     }
 
-    /// `delete`: answers with the id whether or not the task existed, as T3.
+    /// `delete`: answers with the id whether or not the task existed, as upstream.
     pub async fn delete(&self, id: &str) -> Result<String, TaskError> {
         let mut tasks = self.inner.tasks.lock().await;
         let next_tasks: Vec<ScheduledTask> = tasks.iter().filter(|t| t.id != id).cloned().collect();
@@ -1804,7 +1804,7 @@ impl ScheduledTasks {
 
     /// `runNow`: runs the task at once, also while it is paused. Answers after the run's
     /// message went out, with the thread or `None` when the dispatch failed. The run belongs
-    /// to the caller, as in the T3 server: when the caller stops waiting, the run stops and is
+    /// to the caller, as in the upstream server: when the caller stops waiting, the run stops and is
     /// recorded as failed ([`INTERRUPTED_RUN`]).
     pub async fn run_now(&self, id: &str) -> Result<RunOutcome, TaskError> {
         let task = self.load_task(id).await?;
@@ -1910,8 +1910,8 @@ impl ScheduledTasks {
         }
         let started_iso = format_iso(started);
         self.mark_running(&active.id, &started_iso, trigger).await?;
-        // From here a dropped run records its failure, as T3's `onError` does, and frees the
-        // reservation only after that, as T3 does inside its bracket.
+        // From here a dropped run records its failure, as upstream's `onError` does, and frees the
+        // reservation only after that, as upstream does inside its bracket.
         let mut stuck = StuckRun {
             service: Some(self.clone()),
             id: active.id.clone(),
@@ -2290,7 +2290,7 @@ impl ScheduledTasks {
         }
     }
 
-    /// T3's `DELETE ... WHERE` in `recordRunOutcome`: only the row of this run, recorded as
+    /// Upstream's `DELETE ... WHERE` in `recordRunOutcome`: only the row of this run, recorded as
     /// succeeded, with no next run, of a one-time schedule run at or after its `runAt`. An
     /// early run by hand keeps the task.
     async fn remove_spent(&self, task_id: &str, started_iso: &str) {
@@ -2586,7 +2586,7 @@ fn resolve_thread_mode(
     }
 }
 
-/// What a run that stops without an end records: T3's text for an interrupt-only cause
+/// What a run that stops without an end records: upstream's text for an interrupt-only cause
 /// (`Cause.squash`).
 pub const INTERRUPTED_RUN: &str = "All fibers interrupted without error";
 

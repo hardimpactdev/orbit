@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane NATS icon=workflow pill=realtime tone=green
   %% lane ClientB icon=mobile pill=peer-client tone=purple
   participant ClientA as Desktop (GPUI)<br/>conn-orbit · orbit_sync
-  participant Orbit as Orbit Gateway<br/>/api/v1/conn/profiles
+  participant Orbit as Orbit Hub<br/>/api/v1/conn/profiles
   participant NATS as Orbit NATS WSS<br/>ProfileUpdatedNotice
   participant ClientB as iPhone / Other Mac<br/>conn-ffi · conn-orbit
   ClientA->>Orbit: Identify node & bound profile<br/>GET /api/v1/conn/me

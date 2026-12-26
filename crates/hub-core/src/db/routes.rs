@@ -7,7 +7,7 @@ use super::{Encrypted, Result, sql, time, ts};
 use crate::realtime::{self, Record};
 use serde::Serialize;
 
-/// A Route as the Gateway stores it.
+/// A Route as the Hub stores it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Route {
     pub id: i64,

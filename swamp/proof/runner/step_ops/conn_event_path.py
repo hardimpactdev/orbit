@@ -1,12 +1,12 @@
-"""Steps of the Station -> Technician -> Hub event path proof (`swamp/proof/conn/event-path.cases.yaml`).
+"""Steps of the Conn Server -> Orbit Agent -> Hub event path proof (`swamp/proof/conn/event-path.cases.yaml`).
 
 - `event_path_guard` (setup) refuses the proof unless the runner works inside a disposable fan-out clone whose inner
-  fleet uses the clone's own isolated NATS, and unless the Technician on the proof node is the agent the inner Gateway
+  fleet uses the clone's own isolated NATS, and unless the Orbit Agent on the proof node is the agent the inner Hub
   distributes (one build). It sends nothing to the fleet before those checks pass.
-- `conn_station` calls the task copy's Station from inside the copy, with a short-lived session it issues and revokes
+- `conn_server` calls the task copy's Conn Server from inside the copy, with a short-lived session it issues and revokes
   itself: an MCP tool call, or a read of one thread (its title, Orbit Project and runtime requests). The session token
   never leaves the copy's process and is never printed.
-- `relay_cut` cuts the Technician's connection to the copy's Station on the proof node, and blocks it from connecting
+- `relay_cut` cuts the Orbit Agent's connection to the copy's Conn Server on the proof node, and blocks it from connecting
   again, until it is restored. Cleanup always restores it. It changes only the clone's proof node, never production code.
 - `conn_events` (expect) reads the observations Hub received for one Instance from the clone's JetStream stream
   (`step_ops/nats_observations.py`) and checks them against the exact expected event list with `check_events`.
@@ -30,11 +30,11 @@ import steps
 READER = Path(__file__).resolve().with_name('nats_observations.py')
 MARKER = Path('/etc/orbit/orbit-fanout')
 CLONE_ADDRESSES = {'gateway': '10.232.2.11', 'app-dev': '10.232.2.12', 'app-prod': '10.232.2.13'}
-GATEWAY_URL = 'http://10.232.2.11:8080'
+HUB_URL = 'http://10.232.2.11:8080'
 INCUS_PROJECT = 'orbit-instances'
 AGENT_UID = 2750
 STATE_PARENT = '/home/agent/.conn'
-STATION = '/opt/conn-server/current/conn-server'
+CONN_SERVER_BINARY = '/opt/conn-server/current/conn-server'
 CUT_TABLE = 'orbit_proof_relay_cut'
 EVENT_TYPES = {
     'waiting_for_input': ('input', 'approval'),
@@ -120,57 +120,57 @@ def env_value(text, key):
 
 @registry.step('event_path_guard', ('setup',), set(), {'node'}, lock='global')
 def event_path_guard(run, args):
-    """Refuse unless this is a disposable fan-out clone with its own isolated NATS and one Gateway and agent build."""
+    """Refuse unless this is a disposable fan-out clone with its own isolated NATS and one Hub and agent build."""
     node = args.get('node', 'app-dev')
     if not MARKER.is_file():
         raise steps.Infra('event_path_guard: no fan-out marker /etc/orbit/orbit-fanout: run inside a disposable clone')
     problems = marker_problems(MARKER.read_text(), socket.gethostname())
-    if any(key.startswith(('ORBIT_PROOF_GATEWAY_URL', 'ORBIT_PROOF_CLONE', 'INCUS_REMOTE')) for key in os.environ):
-        problems.append('the proof uses the clone-local Incus and Gateway, not an override')
-    if run.fleet.gateway_url.rstrip('/') != GATEWAY_URL:
-        problems.append(f'the Gateway URL is not the clone gateway {GATEWAY_URL}')
+    if any(key.startswith(('ORBIT_PROOF_HUB_URL', 'ORBIT_PROOF_CLONE', 'INCUS_REMOTE')) for key in os.environ):
+        problems.append('the proof uses the clone-local Incus and Hub, not an override')
+    if run.fleet.hub_url.rstrip('/') != HUB_URL:
+        problems.append(f'the Hub URL is not the clone gateway {HUB_URL}')
     for role, address in CLONE_ADDRESSES.items():
         if run.fleet.nodes.get(role, {}).get('ip') != address:
             problems.append(f'{role} is not the clone guest at {address}')
     if problems:
         raise steps.Infra('event_path_guard: ' + '; '.join(problems))
-    # Read only from here: the guests' own NATS configuration and the Technician's binary.
-    gateway_env = run.fleet.sh('gateway', 'cat /etc/orbit/hub.env', timeout=10, read=True)
+    # Read only from here: the guests' own NATS configuration and the Orbit Agent's binary.
+    hub_env = run.fleet.sh('gateway', 'cat /etc/orbit/hub.env', timeout=10, read=True)
     agent_env = run.fleet.sh(node, "sed -n 's/^ORBIT_NATS_URL=//p' /etc/orbit/agent.env", timeout=10, read=True)
-    if gateway_env.returncode or agent_env.returncode:
+    if hub_env.returncode or agent_env.returncode:
         raise steps.Infra('event_path_guard: cannot read the guests\' NATS configuration')
-    if env_value(gateway_env.stdout, 'ORBIT_NATS_URL') != 'nats://127.0.0.1:4222':
-        problems.append('the inner Gateway does not use its own NATS server')
-    if env_value(gateway_env.stdout, 'ORBIT_AGENT_NATS_URL') != f"nats://{CLONE_ADDRESSES['gateway']}:4222":
-        problems.append('the inner Gateway does not send its agents to the clone NATS')
+    if env_value(hub_env.stdout, 'ORBIT_NATS_URL') != 'nats://127.0.0.1:4222':
+        problems.append('the inner Hub does not use its own NATS server')
+    if env_value(hub_env.stdout, 'ORBIT_AGENT_NATS_URL') != f"nats://{CLONE_ADDRESSES['gateway']}:4222":
+        problems.append('the inner Hub does not send its agents to the clone NATS')
     if agent_env.stdout.strip().splitlines()[-1:] != [f"nats://{CLONE_ADDRESSES['gateway']}:4222"]:
-        problems.append(f'the Technician on {node} does not use the clone NATS')
+        problems.append(f'the Orbit Agent on {node} does not use the clone NATS')
     built = run.fleet.sh('gateway', 'sha256sum /opt/orbit-agent/current/bin/orbit-agent', timeout=30, read=True)
     running = run.fleet.sh(node, 'sha256sum "/proc/$(systemctl show -p MainPID --value orbit-agent.service)/exe"',
                            timeout=30, read=True)
     built_sha = built.stdout.split()[:1]
     if built.returncode or running.returncode or not built_sha or running.stdout.split()[:1] != built_sha:
-        problems.append(f'the Technician on {node} is not the agent build the inner Gateway distributes')
+        problems.append(f'the Orbit Agent on {node} is not the agent build the inner Hub distributes')
     if problems:
         raise steps.Infra('event_path_guard: ' + '; '.join(problems))
     run.evidence_text('event-path-guard.json', json.dumps({
-        'clone': socket.gethostname(), 'gateway_url': run.fleet.gateway_url, 'nats': 'nats://127.0.0.1:4222',
+        'clone': socket.gethostname(), 'hub_url': run.fleet.hub_url, 'nats': 'nats://127.0.0.1:4222',
         'agent_sha256': built_sha[0], 'node': node,
     }, indent=2, sort_keys=True))
     return []
 
 
-# Calls to the task copy's Station, from inside the copy.
+# Calls to the task copy's Conn Server, from inside the copy.
 
 # Runs as `agent` inside the copy: issues a session, makes one call, revokes the session. Prints JSON without the token.
-STATION_CALL = r'''
+CONN_SERVER_CALL = r'''
 import json, subprocess, sys, time, urllib.request
 req = json.load(sys.stdin)
-station, base = req['station'], req['base_dir']
+binary, base = req['binary'], req['base_dir']
 def cli(*args):
-    done = subprocess.run([station, *args, '--base-dir', base], capture_output=True, text=True, timeout=60)
+    done = subprocess.run([binary, *args, '--base-dir', base], capture_output=True, text=True, timeout=60)
     if done.returncode:
-        raise SystemExit('the Station CLI refused ' + ' '.join(args[:3]))
+        raise SystemExit('the Conn Server CLI refused ' + ' '.join(args[:3]))
     return done.stdout
 issued = json.loads(cli('auth', 'session', 'issue', '--subject', 'orbit-proof-event-path', '--label', 'Orbit proof',
                         '--ttl', '10m', '--scope', 'orchestration:read', '--scope', 'orchestration:operate', '--json'))
@@ -227,7 +227,7 @@ finally:
 
 
 def redacted(value):
-    """A copy of a Station reply without any value whose key names a secret."""
+    """A copy of a Conn Server reply without any value whose key names a secret."""
     if isinstance(value, dict):
         return {key: '[redacted]' if SECRET_KEYS.search(str(key)) else redacted(item) for key, item in value.items()}
     if isinstance(value, list):
@@ -235,59 +235,59 @@ def redacted(value):
     return value
 
 
-def station_command(instance, request):
-    """The guest command that runs `STATION_CALL` as `agent` inside the copy `instance-<id>`."""
+def conn_server_command(instance, request):
+    """The guest command that runs `CONN_SERVER_CALL` as `agent` inside the copy `instance-<id>`."""
     container = f'instance-{int(instance)}'
     return shlex.join(['incus', 'exec', '--project', INCUS_PROJECT, '--user', str(AGENT_UID),
                        '--group', str(AGENT_UID), '--cwd', '/home/agent', '--env', 'HOME=/home/agent',
-                       container, '--', 'python3', '-I', '-c', STATION_CALL]), json.dumps(request)
+                       container, '--', 'python3', '-I', '-c', CONN_SERVER_CALL]), json.dumps(request)
 
 
 @registry.step(
-    'conn_station',
+    'conn_server',
     ('act', 'expect'),
     {'instance'},
     {'on', 'tool', 'arguments', 'thread', 'expect', 'save', 'until_seconds'},
     lock='global',
     names_node=True,
 )
-def conn_station(run, args):
-    """Call the copy's Station (`tool` and `arguments`), or read one `thread`, and check the reply.
+def conn_server(run, args):
+    """Call the copy's Conn Server (`tool` and `arguments`), or read one `thread`, and check the reply.
 
     `expect` checks the reply (`is_error` and `result` for a call; `title`, `orbit_project`, `status`, `requests` and
     the IDs `pending_question` and `pending_approval`, each null unless exactly one is pending, for a thread). `until_seconds` reads again until the checks pass. `save` binds reply paths to names.
     """
     if bool(args.get('tool')) == bool(args.get('thread')):
-        raise steps.Infra('conn_station: name a tool or a thread')
+        raise steps.Infra('conn_server: name a tool or a thread')
     node = args.get('on', 'app-dev')
-    request = {'station': STATION, 'base_dir': f"{STATE_PARENT}/instance-{int(args['instance'])}"}
+    request = {'binary': CONN_SERVER_BINARY, 'base_dir': f"{STATE_PARENT}/instance-{int(args['instance'])}"}
     if args.get('tool'):
         request.update(tool=str(args['tool']), arguments=args.get('arguments') or {})
     else:
         request['thread'] = str(args['thread'])
-    command, stdin = station_command(args['instance'], request)
+    command, stdin = conn_server_command(args['instance'], request)
     deadline = time.monotonic() + float(args.get('until_seconds') or 0)
     while True:
         done = run.fleet.sh(node, command, timeout=120, stdin_text=stdin)
         if done.returncode:
-            raise steps.Infra(f'conn_station {node}: {(done.stderr.strip().splitlines() or ["the call failed"])[-1][-240:]}')
+            raise steps.Infra(f'conn_server {node}: {(done.stderr.strip().splitlines() or ["the call failed"])[-1][-240:]}')
         reply = redacted(json.loads(done.stdout))
         failures = steps.check_json(reply, args.get('expect') or [])
         if not failures or time.monotonic() >= deadline:
             break
         time.sleep(3)
     run.calls += 1
-    run.evidence_text(f'conn-station-{run.calls}.json', json.dumps({
+    run.evidence_text(f'conn-server-{run.calls}.json', json.dumps({
         'tool': args.get('tool'), 'thread': args.get('thread'), 'reply': reply}, indent=2, sort_keys=True))
     if not failures:
         for path, name in (args.get('save') or {}).items():
             run.names[name] = steps.json_value(reply, path)
-    return [f'conn_station: {failure}' for failure in failures]
+    return [f'conn_server: {failure}' for failure in failures]
 
 
 # The relay disconnect.
 
-# $1 Incus project, $2 container: the address the copy's Station is published on for the Technician (`tcp:IP:PORT`).
+# $1 Incus project, $2 container: the address the copy's Conn Server is published on for the Orbit Agent (`tcp:IP:PORT`).
 CUT = r'''
 set -eu
 listen=$(incus --project "$1" config device get "$2" conn listen)
@@ -305,7 +305,7 @@ RESTORE = 'nft delete table inet orbit_proof_relay_cut 2>/dev/null || true'
 
 @registry.step('relay_cut', ('act',), {'instance', 'cut'}, {'on'}, lock='global', names_node=True)
 def relay_cut(run, args):
-    """Cut (`cut: true`) or restore (`cut: false`) the Technician's connection to the copy's Station on the node."""
+    """Cut (`cut: true`) or restore (`cut: false`) the Orbit Agent's connection to the copy's Conn Server on the node."""
     node = args.get('on', 'app-dev')
     held = getattr(run, 'relay_cuts', None)
     if held is None:

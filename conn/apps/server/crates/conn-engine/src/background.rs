@@ -2,7 +2,7 @@
 //! the work a thread still has running after its latest run settled. The shell row carries it
 //! as `pendingBackgroundTasks`; `/mcp` reads it for the live-caller rule and its thread views.
 //!
-//! The sources, in T3's order: the rosters providers report on their provider threads
+//! The sources, in upstream's order: the rosters providers report on their provider threads
 //! (`pendingBackgroundTasks`), then background turn items that are still running (commands,
 //! dynamic tools, subagents), then pull request watches.
 

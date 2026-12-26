@@ -158,11 +158,11 @@ public struct ToolItem: Codable, Sendable, Equatable, Identifiable {
     public let failedOperation: String?
 
     /// Orbit delivered this app and updates it itself, so the app offers no update for it.
-    public var isOrbitApp: Bool { kind == "orbit" }
+    public var isOrbitPackage: Bool { kind == "orbit" }
 
     /// What failed last on an Orbit app, or nil.
     public var failure: String? {
-        guard isOrbitApp, status == "failed" else { return nil }
+        guard isOrbitPackage, status == "failed" else { return nil }
         return failedOperation == "update" ? "Update failed" : "Install failed"
     }
 
@@ -174,7 +174,7 @@ public struct ToolItem: Codable, Sendable, Equatable, Identifiable {
 
     /// The second line of an installed row: manager, version and, on an Orbit app, what is going on with it.
     public var installedDetail: String {
-        guard isOrbitApp else { return "\(kindLabel) · \(current)" }
+        guard isOrbitPackage else { return "\(kindLabel) · \(current)" }
         let state: String? = switch status {
         case "failed": failure
         case "pending": "Waiting to install"

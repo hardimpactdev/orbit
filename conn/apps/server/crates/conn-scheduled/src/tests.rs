@@ -1,6 +1,6 @@
 //! Cases from `apps/server/src/scheduledTasks/ScheduledTaskService.test.ts`,
 //! `.schedule.test.ts` and `.interval.test.ts`, on a paused tokio clock. Each test names the
-//! T3 case it ports. Webhook cases are in `webhook/tests.rs`; managed policy is not
+//! Upstream case it ports. Webhook cases are in `webhook/tests.rs`; managed policy is not
 //! built.
 
 use std::{
@@ -1429,7 +1429,7 @@ async fn the_destination_thread_is_checked_only_when_it_changes() {
         unspent().await,
         "a malformed save left the reference usable"
     );
-    // A blank secretRef is refused as input too (T3's `SecretRef` is trimmed and non-blank).
+    // A blank secretRef is refused as input too (upstream's `SecretRef` is trimmed and non-blank).
     let mut blank = signed("thread:missing", "task:destination");
     blank["schedule"]["signature"]["secretRef"] = json!(" ");
     assert!(
@@ -1691,8 +1691,8 @@ async fn a_failed_write_with_a_read_only_store_leaves_the_reference_usable() {
 }
 
 /// `a run interrupted right after it reserves the task does not block the next run`, and
-/// the T3 server's `onError`: a caller that stops waiting stops the run, which is recorded as
-/// failed with T3's interrupt text, and the task is free for the next run.
+/// the upstream server's `onError`: a caller that stops waiting stops the run, which is recorded as
+/// failed with upstream's interrupt text, and the task is free for the next run.
 #[tokio::test(start_paused = true)]
 async fn a_caller_that_stops_waiting_stops_the_run_and_records_a_failure() {
     let env = Env::new("interrupted", "2026-07-01T09:00:00.000Z");
@@ -1867,9 +1867,9 @@ async fn invalid_schedules_are_refused() {
     ));
 }
 
-/// The store survives a restart, and a run's ids follow T3's command and message id form.
+/// The store survives a restart, and a run's ids follow upstream's command and message id form.
 #[tokio::test(start_paused = true)]
-async fn the_store_survives_a_restart_and_runs_use_t3_ids() {
+async fn the_store_survives_a_restart_and_runs_use_upstream_ids() {
     let env = Env::new("ids", "2026-07-01T09:00:00.000Z");
     let seen: Arc<StdMutex<Vec<LaunchRequest>>> = Arc::default();
     let record = seen.clone();
@@ -1934,7 +1934,7 @@ async fn the_store_survives_a_restart_and_runs_use_t3_ids() {
 
 /// Finding 3: a due bound task whose thread holds a queued copy, while the store cannot be
 /// written. `reschedule_missed` cannot save, so the row stays due; the timer then waits
-/// `STALLED_RETRY` (T3's poll interval) instead of looping with a zero wait.
+/// `STALLED_RETRY` (upstream's poll interval) instead of looping with a zero wait.
 #[tokio::test(start_paused = true)]
 async fn the_timer_waits_when_a_due_task_cannot_be_saved() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2012,7 +2012,7 @@ async fn a_failed_scheduled_save_is_logged_once_per_state() {
 
 /// Finding 4: `runNow` 1 is interrupted while its launch waits, and `runNow` 2 arrives in
 /// the same read of the socket. The session aborts call 1 and spawns call 2 before either is
-/// polled, as `session.rs` does for `Interrupt` then `Request`. As in T3, run 1's reservation
+/// polled, as `session.rs` does for `Interrupt` then `Request`. As in upstream, run 1's reservation
 /// holds until its release has recorded it, so run 2 is refused as already running; a run
 /// after that records its own end.
 #[tokio::test(start_paused = true)]
@@ -2147,7 +2147,7 @@ mod clock_jumps {
     }
 
     /// The monotonic clock ran on: the timer wakes at once and an overdue interval runs once,
-    /// then counts its next run from the wake, as T3's `runDueTasks` with `nextRunAfterRun`.
+    /// then counts its next run from the wake, as upstream's `runDueTasks` with `nextRunAfterRun`.
     /// No burst for the intervals the freeze skipped.
     #[tokio::test(start_paused = true)]
     async fn an_overdue_interval_runs_once_after_a_freeze() {
@@ -2223,9 +2223,9 @@ mod clock_jumps {
 
     /// The monotonic clock stood still. The timer wakes when its monotonic sleep ends, at
     /// most 10 minutes (`MAX_SLEEP`) after the thaw, and then runs once; no burst. This is a
-    /// difference from T3, which polls every 5 seconds (`Scheduler.ts`): here the run is up
+    /// difference from upstream, which polls every 5 seconds (`Scheduler.ts`): here the run is up
     /// to 10 minutes late, and a fixed time due shortly before the wake can be recorded
-    /// missed where T3 runs it (below).
+    /// missed where upstream runs it (below).
     #[tokio::test(start_paused = true)]
     async fn with_a_still_monotonic_clock_the_timer_wakes_within_ten_minutes() {
         for jump in JUMPS {
@@ -2248,7 +2248,7 @@ mod clock_jumps {
         }
 
         // A daily 09:00 task. The timer sleeps 10 minutes from 08:00; the container freezes
-        // at 08:01 and wakes at 09:05. T3 runs the slot at 09:05 (5 minutes late); here the
+        // at 08:01 and wakes at 09:05. Upstream runs the slot at 09:05 (5 minutes late); here the
         // timer wakes at 09:14 and records it missed.
         let env = Env::new("jump-still-fixed", "2026-07-01T08:00:00.000Z");
         let launches = Arc::new(AtomicUsize::new(0));

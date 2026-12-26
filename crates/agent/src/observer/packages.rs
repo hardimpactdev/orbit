@@ -93,7 +93,7 @@ pub fn apt_repositories(prefix: &str) -> BTreeMap<String, AptRepositoryState> {
         .collect()
 }
 
-/// The apt fact: installed packages, the source files and the public signing keys, which the Gateway compares with a
+/// The apt fact: installed packages, the source files and the public signing keys, which the Hub compares with a
 /// Tool's repository.
 pub fn apt() -> Value {
     let status = std::fs::read_to_string(DPKG_STATUS).unwrap_or_default();

@@ -3,7 +3,7 @@ title: "Conn Server"
 description: "Headless Rust WebSocket, event-store, provider, and MCP server designed for both local Macs and low-memory Orbit Linux containers."
 ---
 
-`apps/server` is Conn's headless Rust backend. It serves the canonical client contract over `/ws`, runs an embedded SQLite event store in `conn-engine`, hosts the `/mcp` tool server for agents and Orbit automation, and supervises coding-agent providers — all inside a **single-threaded Tokio runtime** that idles around **4.5 MiB RSS** (versus ~300 MiB for the legacy TypeScript T3 server).
+`apps/server` is Conn's headless Rust backend. It serves the canonical client contract over `/ws`, runs an embedded SQLite event store in `conn-engine`, hosts the `/mcp` tool server for agents and Orbit automation, and supervises coding-agent providers — all inside a **single-threaded Tokio runtime** that idles around **4.5 MiB RSS** (versus ~300 MiB for the legacy TypeScript upstream server).
 
 ## Design constraints
 
@@ -23,7 +23,7 @@ Conn Server is designed around running **one server per Mac host or per Orbit co
 | `conn-ws` | Canonical Effect 4 RPC wire frames (`FromClient`, `FromServer`, `Exit`, `CauseReason`), `frame_parts` chunking, and terminal `ack_window` codecs. |
 | `conn-proto` | Pure-Rust binary wire protocol (`postcard` + `lz4_flex` > 4 KiB) for Binary WS v3 (`orchestrationProtocol=3`), `quinn` QUIC 3-stream multiplexing, and compact turn-blob serialization shared across Server, Desktop, and iOS. |
 | `conn-contract` | Hand-owned wire contract types (`generated.rs`, `methods.json`, `sampled.jsonl`) shared by Server, Desktop, and iOS. |
-| `conn-hub-api` | Generated Orbit Gateway OpenAPI types and operations (`types.rs`, `ops.rs`). |
+| `conn-hub-api` | Generated Orbit Hub OpenAPI types and operations (`types.rs`, `ops.rs`). |
 | `conn-mcp` | Streamable HTTP `/mcp` server with caller scoping (`Client`, `Thread`, `Subagent`), 112 tools across five hand-owned catalogs, and remote delegated task followers. |
 | `conn-provider` | `Provider` and `Session` traits plus canonical event normalization. |
 | `conn-provider-support` | Shared process-group isolation (`rustix`), secret redaction, bounded stdout framing, and agent scope helpers. |
@@ -58,10 +58,10 @@ Settled threads older than 14 days are stubbed automatically (leaving raw provid
 
 ## Pairing, auth, and WireGuard trust
 
-- **Human clients (Desktop / iPhone):** Receive a scoped session directly from Orbit Gateway (`GET /api/v1/conn/environments/{id}/session`). Neither Desktop nor iPhone connects with single-use pairing URLs any more.
+- **Human clients (Desktop / iPhone):** Receive a scoped session directly from Orbit Hub (`GET /api/v1/conn/environments/{id}/session`). Neither Desktop nor iPhone connects with single-use pairing URLs any more.
 - **WebSocket upgrade:** Authenticated HTTP sessions exchange for short-lived WebSocket tickets before upgrading `/ws?orchestrationProtocol=2`.
 - **Agent `/mcp` callers:** Each running thread receives a thread-scoped bearer token from `McpService::issue_thread_credential` pointing to the server's loopback `/mcp` address.
-- **Orbit Gateway calls:** Host servers resolve peer sessions over plain WireGuard HTTPS (`rustls-platform-verifier`), with zero static bearer tokens stored on disk.
+- **Orbit Hub calls:** Host servers resolve peer sessions over plain WireGuard HTTPS (`rustls-platform-verifier`), with zero static bearer tokens stored on disk.
 
 ## Safety: sealed runs and the canary check
 

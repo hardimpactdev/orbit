@@ -2,12 +2,12 @@ sequenceDiagram
   %% command: vpn:show
   autonumber
   participant C as HTTP / MCP
-  participant G as Gateway
+  participant G as Hub
   participant E as Enabled extensions
   participant H as VPN hub
   participant N as Peers
   participant D as dns holder
-  alt No Gateway authority
+  alt No Hub authority
     G--xC: 403
   else Show
     C->>G: vpn:show

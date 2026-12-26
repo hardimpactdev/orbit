@@ -1,7 +1,7 @@
 # conn-source-control
 
 GitHub source control for the Conn Server. We use the same CLI calls, credentials and API
-requests as the T3 server's GitHub driver. Conn supports only GitHub (Nick's decision of 2026-11-16; see
+requests as the upstream server's GitHub driver. Conn supports only GitHub (Nick's decision of 2026-11-16; see
 [Platforms and hosts](../../docs/scope.md#platforms-and-hosts)). Other hosts read as unknown git remotes: their host,
 base URL and normal git repository key are kept; no host-specific discovery or API runs.
 
@@ -13,15 +13,15 @@ The specification is `packages/source-control-core`, `packages/source-control-gi
 | Area | State |
 | --- | --- |
 | `server.discoverSourceControl` | Served: `git`, `jj` (from `conn-vcs`) and GitHub (see "Discovery") |
-| `sourceControl.*` (9) | All 9 served: `signInStart`, `signInWait`, `signInCancel`, `appAccess` (as a T3 server without `T3CODE_GITHUB_APP_CLIENT_ID`), `starred`, `star` (GitHub REST, any other host `false`); `lookupRepository`, `cloneRepository`, `publishRepository` for GitHub (see "Repositories") |
+| `sourceControl.*` (9) | All 9 served: `signInStart`, `signInWait`, `signInCancel`, `appAccess` (as a T3 server without `UPSTREAM_GITHUB_APP_CLIENT_ID`), `starred`, `star` (GitHub REST, any other host `false`); `lookupRepository`, `cloneRepository`, `publishRepository` for GitHub (see "Repositories") |
 | The host definition registry | Built (part 4): remotes, change request URLs, canonical keys, the project predicates, thread link keys (see "Registry") |
 | Provider detection | Built (part 4), not yet called by a method (see "Provider detection") |
 | GitHub's GraphQL operations | Generated from the monorepo; panel reads, viewed-file mutations and PR resolution send them. |
 | `git.*` (3) | GitHub PR resolution and checkout; commit-only stacked actions in `conn-server` |
 | `pr` in VCS status | Not served (always `null`) |
 | `pullRequests.*` (35) | GitHub panel reads and writes, including stacks and stored guides. `runAction` registers a typed refusal. `generateReviewGuide` writes a guide in a temporary checkout (`conn-server/src/methods/pull_requests/guide_writer.rs`). |
-| Engine commands for linked pull requests (7) | `thread.pull-request.link` and `unlink` as T3's decider (part 4); the other 5 refused |
-| `/mcp` pull request tools (9) | All 9 served; `pull_request_create` too (`pull_requests/create.rs`, T3's `GitManager.createPullRequest`): the 5 link tools, `watch`/`unwatch_pull_request`, `read_pull_request_guide`, `write_pull_request_guides` |
+| Engine commands for linked pull requests (7) | `thread.pull-request.link` and `unlink` as upstream's decider (part 4); the other 5 refused |
+| `/mcp` pull request tools (9) | All 9 served; `pull_request_create` too (`pull_requests/create.rs`, upstream's `GitManager.createPullRequest`): the 5 link tools, `watch`/`unwatch_pull_request`, `read_pull_request_guide`, `write_pull_request_guides` |
 
 ## Modules
 
@@ -48,8 +48,8 @@ too, and must not depend on this crate. This crate shows `registry` as its own m
 
 ## Sign-in and stars
 
-The GitHub App sign-in is not built, so these answer as a T3 server started without
-`T3CODE_GITHUB_APP_CLIENT_ID` answers (`SourceControlSignIn.ts`, `GitHubAppSignIn.ts`,
+The GitHub App sign-in is not built, so these answer as an upstream server started without
+`UPSTREAM_GITHUB_APP_CLIENT_ID` answers (`SourceControlSignIn.ts`, `GitHubAppSignIn.ts`,
 `GitHubAppAccess.ts`): `signInStart` refuses (`unsupported`), `signInWait` has nothing pending
 (`not-started`), `signInCancel` succeeds for GitHub, every other host refuses all three, and
 `appAccess` is `signed-out`. Discovery never offers `appSignIn`, so the client does not ask.
@@ -61,29 +61,29 @@ with the credential `GitHubCredentials.get` picks: the token saved in Settings, 
 10 s; retried without `--user` when that account is signed out). A host turned off in
 Settings, a host that is not a plain host name, or an invalid repository asks nothing. Tests:
 `GitHubCredentials.test.ts` and `driver.test.ts`, with `gh` as a stub and the request on a
-fake server. T3 keeps `gh`'s token 5 minutes; this server asks `gh` on each call.
+fake server. Upstream keeps `gh`'s token 5 minutes; this server asks `gh` on each call.
 
 ## Discovery
 
 `server.discoverSourceControl` answers `git`, `jj` and GitHub. The GitHub probe and its tests
-follow the T3 server:
+follow the upstream server:
 
-| Host | Probe | T3 cases ported |
+| Host | Probe | upstream cases ported |
 | --- | --- | --- |
 | GitHub | `gh --version`, `gh auth status --json hosts`; `GET /user` with a saved or `GH_TOKEN`/`GITHUB_TOKEN` token | `GitHubSourceControlProvider.test.ts` (parse cases), `gitHubDiscovery.test.ts` (saved token cases) |
 
 How it is proven: every CLI runs as a stub executable that records its argv and the variables
 that matter (`GIT_CONFIG_*`, `GH_DEBUG`, `GH_PROMPT_DISABLED`), and the tests compare them with the
-T3 driver's argv. Every API request goes to a local fake server that records method, path and
+Upstream driver's argv. Every API request goes to a local fake server that records method, path and
 headers; the tests check the `authorization` shape with a fake token. No test runs a real host
 CLI or calls a real API: the stubs come first on the children's `PATH`, and the environment is
 a fixed set (`hosts::Environment::fixed`). The checks that start a server start it with
 `tools/sealed-env.mjs`: no token variable and a fresh `HOME`, so no CLI login of the machine is
 read.
 
-Deviations from the T3 server:
+Deviations from the upstream server:
 
-- **The login-shell `PATH` lives beside the environment, not in it.** Before discovery the T3
+- **The login-shell `PATH` lives beside the environment, not in it.** Before discovery the upstream
   server re-reads `PATH`, `__MISE_DIFF` and `JAVA_HOME` from the login shell
   (`refreshPathFromLoginShell`, cached 10 s) and writes them into its own environment.
   `std::env::set_var` is unsafe once threads exist, so `conn_support::login_env` keeps them and
@@ -91,17 +91,17 @@ Deviations from the T3 server:
   shell from the user database (only `$SHELL`, then `/bin/zsh` or `/bin/bash`), the macOS
   `launchctl getenv PATH` fallback, Nushell's capture, and the desktop's
   `shellEnvironmentPrepared` (the shell is read at start also when the desktop prepared it).
-- **No secret providers.** A saved credential that is a secret reference reads as the T3
+- **No secret providers.** A saved credential that is a secret reference reads as the upstream
   server's `SettingsSecretUnresolvedError` (its message names the provider).
-- **No GitHub App sign-in.** The server acts as a T3 server without
-  `T3CODE_GITHUB_APP_CLIENT_ID`: no `appSignIn` offer, and a saved sign-in is not used.
-- **No token caches.** The T3 server keeps a GitHub token (`gh auth token` 5 min)
+- **No GitHub App sign-in.** The server acts as an upstream server without
+  `UPSTREAM_GITHUB_APP_CLIENT_ID`: no `appSignIn` offer, and a saved sign-in is not used.
+- **No token caches.** The upstream server keeps a GitHub token (`gh auth token` 5 min)
   and GitHub's quota and pause state between calls. Discovery here reads them on every call; a
-  GitHub rate-limit answer reads as "unknown" with T3's message. `cache.rs` now has the bounded
+  GitHub rate-limit answer reads as "unknown" with upstream's message. `cache.rs` now has the bounded
   cache these need; provider detection uses it.
 - **The macOS wrong-CPU hint** (errno -86 in `failedProbeHint`) is not detected; such a CLI
   gets the generic "failed" hint.
-- **No concurrency keys.** T3 runs at most 4 `gh` children and 4 non-`git` children at once;
+- **No concurrency keys.** upstream runs at most 4 `gh` children and 4 non-`git` children at once;
   GitHub discovery here starts at most two CLI probes at once.
 
 ## Repositories
@@ -114,14 +114,14 @@ Deviations from the T3 server:
 | --- | --- | --- |
 | GitHub | `GET repos/{owner}/{name}` (a bare name: `GET user` for the owner); the host from `GH_REPO` or the checkout's GitHub remote (`git remote -v`, `git config --get-regexp ^remote\..*\.gh-resolved$`; github.com, its SSH aliases, `*.ghe.com`, or a host with a `github` label such as an Enterprise Server), else `GH_HOST`, else github.com | `POST user/repos` or `orgs/{owner}/repos` with `{"name","private"}` |
 
-A host failure reaches the client as T3's fixed "The source control operation could not be
+A host failure reaches the client as upstream's fixed "The source control operation could not be
 completed." A clone runs its own
 `git clone --progress -- <url> <name>` with `GIT_PROGRESS_DELAY=0`, `GIT_TERMINAL_PROMPT=0` and
 `LANGUAGE=C` (the locale is left alone, unlike other `git` children here), keeps the last four
 non-progress stderr lines with URL credentials removed, stops after 2 minutes, and retries a
 refused SSH clone over HTTPS. Publish adds the remote (`ensureRemote`), pushes
 `HEAD:refs/heads/<branch>` with no deadline, records the upstream, and switches an
-auto-selected SSH remote to HTTPS after an SSH refusal. Every failed push reads as T3's fixed
+auto-selected SSH remote to HTTPS after an SSH refusal. Every failed push reads as upstream's fixed
 text.
 
 Proofs: the cases of `SourceControlRepositoryService.test.ts` on local bare repositories, with
@@ -131,30 +131,30 @@ called.
 
 Deviations:
 
-- **No rate-limit slots or quota.** T3 runs at most 8 GitHub requests at once and keeps
+- **No rate-limit slots or quota.** upstream runs at most 8 GitHub requests at once and keeps
   GitHub's quota and pause state. These methods do not yet have that queueing. Background
   pull request reads are not built.
-- **Publish** reads the branch with `git symbolic-ref` (T3: `statusDetails`) and refreshes the VCS
+- **Publish** reads the branch with `git symbolic-ref` (upstream: `statusDetails`) and refreshes the VCS
   status afterwards, but has no repository identity cache to refresh.
 - **The clone child** loses the repository selectors the server inherited (`GIT_DIR`,
-  `GIT_WORK_TREE`, ...), as every `git` child does (`unsetInheritedRepositoryEnv`). T3 adds a
+  `GIT_WORK_TREE`, ...), as every `git` child does (`unsetInheritedRepositoryEnv`). Upstream adds a
   trace2 variable only to a `git` call that reports hook progress, and a clone does not.
 - The error's `cause` is not sent; clients read `detail`.
 - **A clone needs `filesystem:write` too** (a deliberate difference, `STRICTER` in
   `crates/conn-server/src/scopes.rs`). A clone creates its folder and the missing parents at
-  any path the caller names, which is a filesystem write. T3 asks only `source-control:write`
-  (see `docs/status.md`, "Faults found in the T3 server"). A client paired with
+  any path the caller names, which is a filesystem write. Upstream asks only `source-control:write`
+  (see `docs/status.md`, "Faults found in the upstream server"). A client paired with
   `source-control:write` but without `filesystem:write` can no longer clone; the owner's
   clients hold both.
 
 ## Registry
 
-The registry (`conn-source-control-core/src/registry/`) follows T3's
+The registry (`conn-source-control-core/src/registry/`) follows upstream's
 `makeSourceControlDefinitionRegistry` with only the GitHub
 definition registered. It handles GitHub recognition, pull request URLs, canonical keys,
 selectors, project predicates and thread link keys. URLs use the WHATWG parser (`url`).
-Unclaimed remotes use T3's `unknownRemoteProvider` fallback. Local paths have no host.
-GitHub's `/owner/repo/pull/number` URL parser still accepts any HTTP host, as T3 does.
+Unclaimed remotes use upstream's `unknownRemoteProvider` fallback. Local paths have no host.
+GitHub's `/owner/repo/pull/number` URL parser still accepts any HTTP host, as upstream does.
 
 Exercise registry changes with `cargo test -p conn-source-control`.
 
@@ -164,32 +164,32 @@ Exercise registry changes with `cargo test -p conn-source-control`.
 --show-toplevel --git-common-dir`, then `git remote -v` (5 s, 64 KiB); `selectProviderContext`
 (origin, then a known host, then the first remote); GitHub refines an unknown host with a
 credential for the host, `gh auth token --hostname <h>` when nothing is saved. A host turned
-off in Settings claims it too. A check that could not answer is not kept. Caches as T3's:
+off in Settings claims it too. A check that could not answer is not kept. Caches as upstream's:
 a checkout's answer 5 s (2,048 checkouts, failures not kept), an unknown server's verdict
 5 minutes (512 servers), cleared by `Detector::settings_changed`. Callers of one key share
 one lookup.
 
-Proof: T3's `SourceControlProviderRegistry.test.ts` cases on scratch repositories with stub
+Proof: upstream's `SourceControlProviderRegistry.test.ts` cases on scratch repositories with stub
 `gh`; the children's `PATH` holds only the stub folder and
 `/usr/bin:/bin`, so no real host CLI runs.
 
-Deviations: T3's VCS detection cache (5 minutes, stat-checked) and jj checkouts are not ported;
+Deviations: upstream's VCS detection cache (5 minutes, stat-checked) and jj checkouts are not ported;
 each detection here runs `git rev-parse` before `git remote -v`. The server does not create a
 `Detector` yet: no served method needs one.
 
 ## GitHub GraphQL
 
-`hosts/github_graphql/generated.rs` holds T3's 55 GraphQL operations with their template parts,
+`hosts/github_graphql/generated.rs` holds upstream's 55 GraphQL operations with their template parts,
 as `effect/graphql`'s joiner printed them from `packages/source-control-github/src/server`; it
-is hand-owned since upstream T3 Code `05e3674636`. `github_graphql` renders an operation
+is hand-owned since upstream `05e3674636`. `github_graphql` renders an operation
 once or batched under `_<i>_` aliases, as `GraphQLResolver.aliased` does; tests hold every
-joined template to T3's text and every two-slice batch to Effect's `renderSlices` output. The
+joined template to upstream's text and every two-slice batch to Effect's `renderSlices` output. The
 request body is `{query, operationName, variables}` as JSON (Effect's `requestBody`); no request
 sends one yet.
 
 ## Engine links and `/mcp` tools
 
-`conn-engine/src/pull_requests.rs` decides `thread.pull-request.link` and `unlink` as T3's
+`conn-engine/src/pull_requests.rs` decides `thread.pull-request.link` and `unlink` as upstream's
 `Orchestrator.ts` does, with the registry's keys (see that file). Both emit
 `thread.pull-request-synced` with the thread, also when nothing changed. The host syncs
 (`thread.pull-request-link.sync`, `thread.pull-request.sync`, `thread.pull-request-watch.sync`)
@@ -197,7 +197,7 @@ emit it only when the thread changes; a sync that read nothing new answers from 
 and a watch wake is delivered either way. Proof: unit tests.
 
 `conn-mcp/src/tools/pull_requests.rs` serves the five link tools (`pullRequestTarget.ts`
-`resolveTarget`, `resolveThreadPullRequestChains`, T3's paging). Proof: `conn-mcp` tests; until
+`resolveTarget`, `resolveThreadPullRequestChains`, upstream's paging). Proof: `conn-mcp` tests; until
 the TypeScript checks were removed, 26 `parity.mjs` steps showed no differences. It also serves the watch and guide
 tools; the engine decides `thread.pull-request.watch` and `thread.pull-request-watch.sync`,
 and `conn-server/src/methods/pull_requests/watches.rs` is the watch loop (`docs/status.md`,
@@ -205,10 +205,10 @@ and `conn-server/src/methods/pull_requests/watches.rs` is the watch loop (`docs/
 
 ## Pull request link sync
 
-`src/pull_requests/link_sync.rs` decides what T3's `PullRequestSyncReactor` and
+`src/pull_requests/link_sync.rs` decides what upstream's `PullRequestSyncReactor` and
 `ThreadPullRequestService` decide; `conn-server/src/methods/pull_requests/links.rs` reads GitHub
 and dispatches, in its own task beside the watch loop. The link sweep reads each due link's
-summary (and its stack when it may have changed) every minute on T3's cadence: active links each
+summary (and its stack when it may have changed) every minute on upstream's cadence: active links each
 minute, quiet open ones every 5 minutes, closed ones every 15, merged and day-old closed ones
 never; a new link, a settle and a request read at once; failed reads back off from 1 minute,
 doubling, and not-found waits 15 minutes. It writes `thread.pull-request-link.sync`, links new
@@ -218,17 +218,17 @@ active thread's published head every minute while a client is in the foreground 
 without a pull request at most 4 per sweep, each after 30 minutes or more), and on the thread's
 own events (created, run ended, unsettled, branch changed), and writes
 `thread.pull-request.sync`. Proof: unit tests; until the TypeScript checks were removed,
-`pr-link-sync-diff.mjs` compared T3's own services with ours on a test clock.
+`pr-link-sync-diff.mjs` compared upstream's own services with ours on a test clock.
 
 Not built: per-host pauses until a rate limit's reset time (a limited read backs off instead),
 host power state in the gate, the replacement of an older single `linkedPullRequest`, re-reads
-after an agent's `gh pr merge` or a panel action (the next sweep reads them), T3's lookup caches
+after an agent's `gh pr merge` or a panel action (the next sweep reads them), upstream's lookup caches
 and fresh-git-state confirmation, and the fork owner page fallback when 100 pull requests share
 a head name.
 
 ## PR panel differences
 
-- Reads use a bounded memory cache rather than T3's persistent stale reads; entries do not survive restart.
+- Reads use a bounded memory cache rather than upstream's persistent stale reads; entries do not survive restart.
 - Listings read each repository separately. ETag revalidation, credential-token caching, quota reserve and Unix-socket transport remain absent.
 - Withheld whole-diff single-file extraction remains unbuilt. The watch loop has no GitHub change feed or fingerprints.
 - The 15 actions, stack and guide methods remain unregistered here; the actions branch supplies them.
@@ -238,8 +238,8 @@ a head name.
 
 The registry, detection and the GraphQL texts are built. What every remaining step still needs:
 
-1. **The project's `repositoryIdentity`** (T3's `project/RepositoryIdentityResolver.ts`, 358
-   lines, cached). This engine's project rows carry none. T3's link tools fall back to it, and
+1. **The project's `repositoryIdentity`** (upstream's `project/RepositoryIdentityResolver.ts`, 358
+   lines, cached). This engine's project rows carry none. Upstream's link tools fall back to it, and
    every `pullRequests.*` read, `pr` in VCS status and the link sweep start from it.
 2. **GitHub's request policy** (`GitHubRequestPolicy.ts`, `GitHubQuota.ts`,
    `SourceControlRateLimit.ts`): 8 requests at once, a 10 % quota reserve for background reads,
@@ -252,7 +252,7 @@ The registry, detection and the GraphQL texts are built. What every remaining st
 
 `git.runStackedAction` and the review guides also call a text generator, and
 `git.preparePullRequestThread` runs the project's setup script, which this server does not run
-the T3 way yet.
+the upstream way yet.
 
 ## Dependencies
 
@@ -262,7 +262,7 @@ the T3 way yet.
   reads URLs as `new URL` does, IDNA through ICU as Node does. Measured on the macOS arm64
   release binary: 16,800,544 to 17,001,824 bytes (+201,280). No run-time heap of its own; the
   IDNA tables are static. `idna_adapter` 1.0 (ASCII only) would save most of that, but a host
-  name in another script would then read differently from T3's (the diff has `bücher.example`).
+  name in another script would then read differently from upstream's (the diff has `bücher.example`).
 - The engine must not depend on this crate.
 
 ## Costs
@@ -279,14 +279,14 @@ the T3 way yet.
 Scopes are from `RPC_REQUIRED_SCOPES`: R = `orchestration:read`, SCW = `source-control:write`,
 OP = `orchestration:operate`, SW = `settings:write`. "Host" means the call goes through the
 host's driver (`PullRequestProviderApi` or `SourceControlProvider`); how each host is reached
-is under "How the T3 server reaches each host". PRS = `apps/server/src/pullRequest/PullRequestService.ts`.
+is under "How the upstream server reaches each host". PRS = `apps/server/src/pullRequest/PullRequestService.ts`.
 
 Totals: 48 RPC methods (45 unary, 3 streams), 7 engine commands plus one
 `thread.metadata.update` field, 9 `/mcp` tools, one host.
 
 ### `server.discoverSourceControl`, `sourceControl.*`, `git.*`
 
-| Method | T3 source | What it does | Talks to | Scope |
+| Method | upstream source | What it does | Talks to | Scope |
 | --- | --- | --- | --- | --- |
 | `server.discoverSourceControl` | `sourceControl/SourceControlDiscovery.ts` | Lists VCS and host CLIs with version and sign-in state | `git`/`jj --version`; GitHub's probe (CLI and API) | R |
 | `sourceControl.lookupRepository` | `SourceControlRepositoryService.ts:223` | A repository's clone URLs | host `getRepositoryCloneUrls` | R |
@@ -307,7 +307,7 @@ Totals: 48 RPC methods (45 unary, 3 streams), 7 engine commands plus one
 Every one reads the project shell to find the repository and host. "cache" names an in-memory
 cache in PRS (capacities 32 to 128, TTL 15 s to 10 min) or the on-disk `PullRequestReadCache`.
 
-| Method | T3 source | What it does | Talks to | Scope |
+| Method | upstream source | What it does | Talks to | Scope |
 | --- | --- | --- | --- | --- |
 | `list` | PRS `listUncached` 1330 | PRs across a project's repositories, paged, filtered | host `listChangeRequests`/`Across`, `getViewer`; cache 30 s | R |
 | `listStats` | PRS 2758 | Additions and deletions for a batch | host `listChangeRequestStats`; cache 60 s | R |
@@ -384,7 +384,7 @@ request for the current branch. `GitManager.lookupStatusPr` (~1366) calls the ho
 without; failures back off from 20 s to 15 min) and refreshed with the remote status (about
 30 s).
 
-## How the T3 server reaches each host
+## How the upstream server reaches each host
 
 Process rules for every host CLI (`VcsProcess.ts`): the server's environment plus
 `safe.bareRepository=explicit` through `GIT_CONFIG_COUNT`/`KEY`/`VALUE`; 30 s and 1,000,000
@@ -393,4 +393,4 @@ marker `\n\n[truncated]`, 5 s.
 
 | Host | Discovery | Credentials | Repository and PR operations |
 | --- | --- | --- | --- |
-| GitHub | `gh --version`, `gh auth status --json hosts`; then `GET /user` when a token is saved, signed in, or in `GH_TOKEN`/`GITHUB_TOKEN` | Settings `sourceControlHosts.github.tokens[host]`; App sign-in `signIns["github.com"]` (needs `T3CODE_GITHUB_APP_CLIENT_ID`); `GH_TOKEN`, `GITHUB_TOKEN` (`GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` for `GH_HOST`); `gh auth token --hostname <h> [--user <a>]` (env `GH_DEBUG=`, `GH_PROMPT_DISABLED=1`, 10 s), cached 5 min | REST `https://api.github.com` (`api.<h>` for `*.ghe.com`, `https://<h>/api/v3` for GHES) and GraphQL `/graphql`; headers `accept: application/vnd.github+json`, `x-github-api-version: 2022-11-28`, `user-agent: t3code`, `authorization: Bearer <token>`; 30 s, 8 MiB, 8 at once; quota reserve 10 %; `gh config get http_unix_socket` routes requests over a socket |
+| GitHub | `gh --version`, `gh auth status --json hosts`; then `GET /user` when a token is saved, signed in, or in `GH_TOKEN`/`GITHUB_TOKEN` | Settings `sourceControlHosts.github.tokens[host]`; App sign-in `signIns["github.com"]` (needs `UPSTREAM_GITHUB_APP_CLIENT_ID`); `GH_TOKEN`, `GITHUB_TOKEN` (`GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` for `GH_HOST`); `gh auth token --hostname <h> [--user <a>]` (env `GH_DEBUG=`, `GH_PROMPT_DISABLED=1`, 10 s), cached 5 min | REST `https://api.github.com` (`api.<h>` for `*.ghe.com`, `https://<h>/api/v3` for GHES) and GraphQL `/graphql`; headers `accept: application/vnd.github+json`, `x-github-api-version: 2022-11-28`, `user-agent: t3code`, `authorization: Bearer <token>`; 30 s, 8 MiB, 8 at once; quota reserve 10 %; `gh config get http_unix_socket` routes requests over a socket |

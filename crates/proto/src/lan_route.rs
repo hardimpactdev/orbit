@@ -1,6 +1,6 @@
 //! Platform-neutral endpoint route tracking for Cluster LAN WireGuard peers.
 //!
-//! Shared between the Linux Technician (`orbit-agent-vpn`) and the macOS Technician so both apply
+//! Shared between the Linux Orbit Agent (`orbit-agent-vpn`) and the macOS Orbit Agent so both apply
 //! the exact same rule when a host address or route changes: keep a promoted LAN peer untouched
 //! while its LAN endpoint still resolves through the same output interface and preferred source,
 //! and demote it immediately back to the hub if the route disappeared or moved.

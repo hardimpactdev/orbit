@@ -1632,7 +1632,7 @@ mod tests {
     /// A worker reads `DB_*` from the Instance's `.env`; an update whose start fails (a drop-in
     /// refuses `TOKEN=new`) rolls back to the old unit, which starts again with its old
     /// environment; the journal with a DSN is written to `/tmp/orbit-proof-journal.txt` for the
-    /// Gateway's redaction.
+    /// Hub's redaction.
     #[test]
     #[ignore = "needs root and systemd; run in a throwaway container"]
     fn real_systemd_process_env() {

@@ -3,8 +3,8 @@
 //! `broker-adopt --node <name>` resolves the node, runs the read-only installed-broker probe
 //! ([`orbit_hub_core::broker_probe::run_adoption`]) against the settings it would record, and only when all five
 //! checks pass records the node's `nats` placement and those settings in one `BEGIN IMMEDIATE` transaction
-//! ([`db::broker::adopt`]). A managed Linux node's Technician answers the probe's sealed `nats.inspect` call; the
-//! agentless serving Hub, which runs no Technician, is read in this process
+//! ([`db::broker::adopt`]). A managed Linux node's Orbit Agent answers the probe's sealed `nats.inspect` call; the
+//! agentless serving Hub, which runs no Orbit Agent, is read in this process
 //! ([`orbit_hub_core::broker_probe::local_inspection`]). An agentless node that is not this serving Hub is refused:
 //! reading a remote host over SSH is out of scope.
 //!
@@ -12,7 +12,7 @@
 //! since.
 //!
 //! Neither command changes the broker: nothing installs packages, renders or writes a config or certificate, restarts
-//! or signals `nats-server`, or touches `JetStream`. Neither starts a Gateway worker, builds a `Bus`, migrates the
+//! or signals `nats-server`, or touches `JetStream`. Neither starts a Hub worker, builds a `Bus`, migrates the
 //! database or goes through `node:add`, `node:role:add` or `node:converge`. The node record (its agent flag,
 //! credentials, Tools and enrollment state) stays as it is.
 
@@ -98,7 +98,7 @@ impl ServingHub {
     }
 }
 
-/// How the node's broker host is read, from its record: a managed Linux node through its Technician, the agentless
+/// How the node's broker host is read, from its record: a managed Linux node through its Orbit Agent, the agentless
 /// serving Hub locally. Refuses every other node with a `broker.adopt_*` code.
 pub(crate) fn host_read(identity: &NodeIdentity, serving: &ServingHub) -> anyhow::Result<Adoption> {
     let node = &identity.name;
@@ -110,7 +110,7 @@ pub(crate) fn host_read(identity: &NodeIdentity, serving: &ServingHub) -> anyhow
     if identity.agent {
         anyhow::ensure!(
             identity.seal_key.is_some(),
-            "broker.adopt_not_checked_in: node {node}'s Technician has not checked in, so it cannot be asked"
+            "broker.adopt_not_checked_in: node {node}'s Orbit Agent has not checked in, so it cannot be asked"
         );
         return Ok(Adoption {
             node: node.clone(),
@@ -125,7 +125,7 @@ pub(crate) fn host_read(identity: &NodeIdentity, serving: &ServingHub) -> anyhow
             .is_some_and(|address| identity.wireguard_ip.as_deref() == Some(address));
     anyhow::ensure!(
         this_hub,
-        "broker.adopt_remote_agentless: node {node} runs no Technician and is not this serving Hub \
+        "broker.adopt_remote_agentless: node {node} runs no Orbit Agent and is not this serving Hub \
          (ORBIT_SERVING_NODE and ORBIT_SERVING_ADDRESS); run broker-adopt on that host's own Hub, since reading a \
          remote agentless host is not supported"
     );
@@ -136,7 +136,7 @@ pub(crate) fn host_read(identity: &NodeIdentity, serving: &ServingHub) -> anyhow
     })
 }
 
-/// Runs `work` on the Gateway's database at `db_path`, without migrating it. `read_only` opens it read-only.
+/// Runs `work` on the Hub's database at `db_path`, without migrating it. `read_only` opens it read-only.
 fn on_database<T: 'static>(
     db_path: &Path,
     read_only: bool,
@@ -144,7 +144,7 @@ fn on_database<T: 'static>(
 ) -> anyhow::Result<T> {
     anyhow::ensure!(
         db_path.exists(),
-        "no Gateway database at {}; set ORBIT_DB",
+        "no Hub database at {}; set ORBIT_DB",
         db_path.display()
     );
     let app = crate::app::offline_tool(db_path, read_only);
@@ -158,7 +158,7 @@ fn on_database<T: 'static>(
         .map_err(|err| anyhow::anyhow!("{err}"))
 }
 
-/// Refuses a database this release's Gateway has not migrated yet: the commands never migrate it themselves.
+/// Refuses a database this release's Hub has not migrated yet: the commands never migrate it themselves.
 async fn schema_ready() -> laravel::Result<()> {
     let ready = db::sql(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('hub_broker_settings') WHERE name = 'adopted_at')
@@ -171,7 +171,7 @@ async fn schema_ready() -> laravel::Result<()> {
         Ok(())
     } else {
         Err(laravel::Error::msg(
-            "broker.adopt_schema: the Hub database predates broker adoption; start this release's Gateway once so \
+            "broker.adopt_schema: the Hub database predates broker adoption; start this release's Hub once so \
              it migrates, then run the command again",
         ))
     }

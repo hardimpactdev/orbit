@@ -4,13 +4,13 @@
 //! [`MAX_BYTES`] it moves to `handover.log.1`. A failed write is dropped.
 //!
 //! The CEF host keeps its own lifecycle log beside it, `logs/cef-host.log`, which
-//! [`install_cef_host_diagnostics`] names for the hosts Commander launches; every host session
+//! [`install_cef_host_diagnostics`] names for the hosts Conn launches; every host session
 //! that ends is noted here as `cef_host_ended clean=… views=… phase=… reason=…`, with the
 //! reason reduced to a short token that carries no path or URL.
 //!
 //! The panel service keeps its own lifecycle log the same way, `logs/panel-service.log`, which
-//! [`install_panel_service_diagnostics`] names for the services Commander starts; every service
-//! connection Commander loses is noted here as `panel_service_lost pid=… reason=… error=…`, both
+//! [`install_panel_service_diagnostics`] names for the services Conn starts; every service
+//! connection Conn loses is noted here as `panel_service_lost pid=… reason=… error=…`, both
 //! values drawn from closed sets of fixed labels (never error text).
 
 use std::io::Write as _;

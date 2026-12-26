@@ -4,7 +4,7 @@ Remote Control serves a Mac or macOS VM’s screen, keyboard, mouse and clipboar
 
 ```text
 Host   viewer ──► Mac WireGuard address:3780 ──► Orbit helper
-VM     viewer ──► Technician’s private route ──► guest:3780 ──► VM helper
+VM     viewer ──► Orbit Agent’s private route ──► guest:3780 ──► VM helper
 ```
 
 ## The bundle
@@ -28,7 +28,7 @@ Both modes serve `GET /screen/ws` and `GET /.well-known/remote-control`. They sh
 
 ### Mac host
 
-Enable `remote_control` on a managed Mac and run `node:converge`. The Technician waits for the signed app and a logged-in console user. It writes `hub.pub` and `node.json` with mode 0600 under `~/.orbit/remote-control/`, then runs `install --host` in that user’s GUI session. An update or a changed intent reloads both LaunchAgents. An order that repeats the saved intent with the same app installed changes nothing, so a live viewer stays connected. When launchd stops the helper, it releases any virtual display before it exits. Opting out and converging unloads the jobs and removes their plists and `node.json`. If the setup record is missing, cleanup waits for a console user. The Technician reports the off setting only after cleanup succeeds. The bundle stays installed.
+Enable `remote_control` on a managed Mac and run `node:converge`. The Orbit Agent waits for the signed app and a logged-in console user. It writes `hub.pub` and `node.json` with mode 0600 under `~/.orbit/remote-control/`, then runs `install --host` in that user’s GUI session. An update or a changed intent reloads both LaunchAgents. An order that repeats the saved intent with the same app installed changes nothing, so a live viewer stays connected. When launchd stops the helper, it releases any virtual display before it exits. Opting out and converging unloads the jobs and removes their plists and `node.json`. If the setup record is missing, cleanup waits for a console user. The Orbit Agent reports the off setting only after cleanup succeeds. The bundle stays installed.
 
 An example `node.json` for a host on the fleet network follows.
 
@@ -36,11 +36,11 @@ An example `node.json` for a host on the fleet network follows.
 {"node":"mini","wireguard_ip":"10.44.0.9","wireguard_network":"10.44.0.0/24"}
 ```
 
-- The service waits for the Technician to confirm the node identity and retries binding TCP port 3780 on that address, logging at most every 30 seconds while it waits. It then binds UDP on the same address once. If UDP fails, it logs why and serves TCP and WebSocket alone. The descriptor returns `{"version":1,"node":"mini"}`.
+- The service waits for the Orbit Agent to confirm the node identity and retries binding TCP port 3780 on that address, logging at most every 30 seconds while it waits. It then binds UDP on the same address once. If UDP fails, it logs why and serves TCP and WebSocket alone. The descriptor returns `{"version":1,"node":"mini"}`.
 - Only a v2 Hub token for this node works. The TCP peer must be in the configured WireGuard network and match the signed viewer `wireguard_ip`. Only this address can use the UDP offer. VM tokens work only in a VM.
 - **Allow Remote Control** writes `~/.orbit/remote-control/config.json`. First install creates it with `{"enabled":true}`. Reinstall preserves the switch. Turning it off closes the current stream with 4403 and refuses connections until you turn it back on. It leaves Hub settings unchanged. The helper uses `screen.sock` and answers permission probes on `status.sock` in the same folder. A host ignores socket overrides.
-- The service connects to the root Technician at `/var/run/orbit-remote-control.sock`. The Technician checks the console UID and validates the connecting process’s audit token against the delivered Developer ID team and bundle identifier. The [local link](../../crates/proto/src/host_link.rs) carries readiness, the local switch, individual permission flags, the viewing node and revocations. Orbit Agent pushes changes to Orbit.app on its existing local subscription. A red menu bar dot indicates a live viewer. Open the flyout to see which node is watching. Only readiness goes to Hub. Video goes directly to the viewer.
-- Losing the link immediately ends the viewer and blocks new admissions. The service retries every 250 ms. After a disconnect, only tokens issued after reconnection work. An unscoped `remote_control.drop_peer` ends that viewer’s TCP and UDP session and blocks its address for 70 seconds. The Technician saves the deadline before acknowledging the order, even while the app is offline. It replays the remaining time before each activation, including after a restart. An order naming an Instance affects only that VM.
+- The service connects to the root Orbit Agent at `/var/run/orbit-remote-control.sock`. The Orbit Agent checks the console UID and validates the connecting process’s audit token against the delivered Developer ID team and bundle identifier. The [local link](../../crates/proto/src/host_link.rs) carries readiness, the local switch, individual permission flags, the viewing node and revocations. Orbit Agent pushes changes to Orbit.app on its existing local subscription. A red menu bar dot indicates a live viewer. Open the flyout to see which node is watching. Only readiness goes to Hub. Video goes directly to the viewer.
+- Losing the link immediately ends the viewer and blocks new admissions. The service retries every 250 ms. After a disconnect, only tokens issued after reconnection work. An unscoped `remote_control.drop_peer` ends that viewer’s TCP and UDP session and blocks its address for 70 seconds. The Orbit Agent saves the deadline before acknowledging the order, even while the app is offline. It replays the remaining time before each activation, including after a restart. An order naming an Instance affects only that VM.
 - The node reports `ready` when the service is listening, the switch is on, the helper answers and all three permissions are granted. A missing grant produces `needs_permissions`. A paused host or unavailable service or helper produces `not_running`. While paused, the service still checks permissions for Settings.
 
 ### VM guest
@@ -50,8 +50,8 @@ An example `node.json` for a host on the fleet network follows.
 | Guest port | TCP and UDP 3780 on every IPv4 address. The service accepts only the VM's default gateway (the host). It closes other TCP connections and ignores other datagrams. |
 | Descriptor | `GET /.well-known/remote-control` → `{"instance_id": <u64>, "version": 1}`. `503 {"error": "not_configured"}` while `instance.json` is missing or invalid. |
 | Stream | `GET /screen/ws` with `Authorization: Bearer <Hub token>`. It carries the screen protocol of `conn-ws::screen`, copied in `src/protocol.rs`. |
-| Hub key | `~/.orbit/remote-control/hub.pub`: the Hub's 32-byte ed25519 public key as base64 (standard or URL-safe, padded or not) or 64 hex digits. Technician writes it. |
-| Instance | `~/.orbit/remote-control/instance.json`: `{"instance_id": n}`. Technician writes it. |
+| Hub key | `~/.orbit/remote-control/hub.pub`: the Hub's 32-byte ed25519 public key as base64 (standard or URL-safe, padded or not) or 64 hex digits. Orbit Agent writes it. |
+| Instance | `~/.orbit/remote-control/instance.json`: `{"instance_id": n}`. Orbit Agent writes it. |
 | Screen switch | `~/.orbit/remote-control/config.json`: `{"enabled": true}` turns the screen view on. Off when missing. `socket_path` names another helper socket. |
 
 The service watches all three files with FSEvents and polls nothing. A change takes effect without a restart,
@@ -60,7 +60,7 @@ missing or invalid, every WebSocket is refused with `401`.
 
 ### VM state link
 
-Once the viewer listener is bound and `instance.json` holds a valid ID, the macOS service connects to the host Technician on vsock CID 2, port 5780. The viewer can connect while the host link is down. Removing or invalidating the file closes the link. A new ID starts a fresh connection.
+Once the viewer listener is bound and `instance.json` holds a valid ID, the macOS service connects to the host Orbit Agent on vsock CID 2, port 5780. The viewer can connect while the host link is down. Removing or invalidating the file closes the link. A new ID starts a fresh connection.
 
 The guest sends `hello` with the Instance ID and protocol version, then `status` with the primary IPv4 address (or `null`) and `remote_control_ready`. It only repeats `status` on a change or reconnect. SCDynamicStore reports network changes. The service watches the helper socket and checks whether it accepts connections. A live viewer’s helper connection supplies that check without a second dial.
 
@@ -72,7 +72,7 @@ Both ends answer pings. The guest pings every 5 seconds and closes after 15 seco
 | --- | --- | --- |
 | `400` | | Not a WebSocket upgrade. |
 | `401` | `missing_token` | No `Authorization: Bearer` header. |
-| `401` | `not_configured` | The key or identity is missing or invalid, or the host lacks a matching Technician link. |
+| `401` | `not_configured` | The key or identity is missing or invalid, or the host lacks a matching Orbit Agent link. |
 | `401` | `wrong_node`, `wrong_peer`, `access_revoked` | The target or viewer address failed the host check, or access ended during admission. |
 | `401` | `malformed_token`, `bad_signature`, `unknown_version`, `unknown_scope`, `wrong_instance`, `expired` | `orbit_proto::remote_control::verify` refused the token. |
 | `401` | `issued_before_start` | The token's `iat` (seconds × 1000) is at or before the service's start or the host's last reconnection, in Unix milliseconds. |
@@ -89,14 +89,14 @@ same second as the start counts as before it, and the client asks the Hub for a 
 | Code | When |
 | --- | --- |
 | `4409` | A newer viewer took over. The old socket closes cleanly, so a viewer that reconnects replaces its own stale session. |
-| `4401` | The key or identity changed, the host link closed or the Technician revoked the viewer. |
+| `4401` | The key or identity changed, the host link closed or the Orbit Agent revoked the viewer. |
 | `4403` | `config.json` turned the screen view off. |
 | `1011` | The helper went away, or another dialer took the helper over. |
 | `1008` | The viewer did not read its control messages. |
 
 ## One viewer
 
-The service serves one viewer at a time (Nick, 2026-12-21). It started from Factory's viewer session in
+The service serves one viewer at a time (Nick, 2026-12-21). It started from Conn Server's viewer session in
 `conn-server/src/routes/screen.rs`, without the multi-viewer fan-out, per-client queues and the control lease. The
 one viewer always controls: its `hello` carries `control_granted: true`, which installed viewers still require, and
 the service accepts a legacy `claim_control` as a no-op.
@@ -129,7 +129,7 @@ A viewer that takes over (`4409`) a paused helper resumes it: instead of the cac
 the helper's fresh ones and a keyframe, and the replaced viewer stays closed. The viewer leaving still hangs up, which
 removes the virtual display, paused or not. A paused VM stream keeps UDP: see [Video transport](#video-transport).
 
-Commander parks a Remote Control session its viewer hides (another tab or thread, a closed panel) for up to five
+Conn parks a Remote Control session its viewer hides (another tab or thread, a closed panel) for up to five
 minutes: it sends `release_all`, then `pause` to a helper that reports it, and on return `resume`, or a keyframe request
 to an older helper. A parked socket that closes stays closed until the viewer reconnects.
 
@@ -138,7 +138,7 @@ to an older helper. A parked socket that closes stays closed until the viewer re
 The helper's `hello` reports `raw_input: true` when it replays raw keys, complete scroll events and the back and forward
 buttons; the service passes it to the viewer unchanged. A helper that predates it sends none, which means false. The
 service decodes and re-encodes every viewer message. [`contracts/screen-transport`](../../contracts/screen-transport/src/protocol.rs)
-is the one Rust definition, used by this service and Commander's `conn-client`; the helper's `Protocol.swift` is held to
+is the one Rust definition, used by this service and Conn's `conn-client`; the helper's `Protocol.swift` is held to
 it by the shared [protocol vectors](../../contracts/screen-transport/fixtures/protocol-vectors.json), which the Rust
 tests round-trip and the helper's `ProtocolParityTests` decode and encode. Add a vector for every field both sides
 speak:
@@ -157,13 +157,13 @@ them is in [macos/README.md](macos/README.md#raw-input).
 
 ## Video transport
 
-Video starts on the authenticated WebSocket. When UDP is available, the service adds a fresh one-time offer to the viewer’s first `hello`. The client has 300 ms to bind directly from the signed address on a host or through the Technician’s private route in a VM. It sends the bind datagram at 0, 30 and 80 ms until the service answers with `udp_ready` or media, so one lost datagram does not cost UDP. A missing offer or unsuccessful bind leaves video on the WebSocket. The service raises its UDP send buffer to 4 MiB and the client its receive buffer to 4 MiB, so a 10+ MP keyframe burst is not dropped by the kernel. VM connections need a UDP relay on that route to use this option.
+Video starts on the authenticated WebSocket. When UDP is available, the service adds a fresh one-time offer to the viewer’s first `hello`. The client has 300 ms to bind directly from the signed address on a host or through the Orbit Agent’s private route in a VM. It sends the bind datagram at 0, 30 and 80 ms until the service answers with `udp_ready` or media, so one lost datagram does not cost UDP. A missing offer or unsuccessful bind leaves video on the WebSocket. The service raises its UDP send buffer to 4 MiB and the client its receive buffer to 4 MiB, so a 10+ MP keyframe burst is not dropped by the kernel. VM connections need a UDP relay on that route to use this option.
 
 Only keyframes and deltas move to UDP. The WebSocket carries the decoder record, input, clipboard, requests and receiver reports. The [shared wire format](../../contracts/screen-transport/src/lib.rs) identifies the first frame after each decoder record, so even a keyframe that arrives ahead of its record waits for it. The viewer can request missing fragments or whole frames from the last 32 frames (up to 24 MiB). It reassembles each frame into one buffer sized for all its fragments and charges that whole capacity, at the first fragment, against 32 frames and 24 MiB, so sparse, repeated or malformed fragments cannot hold more. It asks 8 ms after it sees a gap, a fragment or frame skipped while a later one arrived; each gap counts from when it was seen, so overlapping gaps in a reordered burst keep their own deadlines. The fragments after the newest one received may still be in flight: it asks for them only after 40 ms without a new fragment of that frame. When the frame the stream waits for goes 120 ms without a new fragment (a missing frame: 120 ms after the frames behind it arrived), the viewer asks for one keyframe and skips dependent deltas. A large keyframe that keeps arriving never times out. A turn of the client's loop reads at most 64 datagrams, and stops early once a frame is complete, so a burst never delays input or pings and no datagram is read and left unused. The 24 MiB budget counts each frame's payload buffer, its fragment bitset and its record of when each gap was seen.
 
-While video waits for a recovery keyframe (deltas dropped, a lost frame, or Commander's decoder after VideoToolbox failed), the viewer and the service each ask again every second, up to three times after the first request, whichever entry point asked. A keyframe ends the wait. When all three go unanswered, the session closes and the viewer reconnects. A healthy or idle stream asks for nothing.
+While video waits for a recovery keyframe (deltas dropped, a lost frame, or Conn's decoder after VideoToolbox failed), the viewer and the service each ask again every second, up to three times after the first request, whichever entry point asked. A keyframe ends the wait. When all three go unanswered, the session closes and the viewer reconnects. A healthy or idle stream asks for nothing.
 
-The viewer reports completed video every 125 ms while frames arrive. If the oldest unacknowledged frame reaches 500 ms, the service switches back to the WebSocket and asks the helper for a fresh keyframe. A new `config` epoch or decoder record clears the unacknowledged frames, since the viewer never reports the frames of an old one. Every fallback logs why: the service names the overdue frame or the missing bind, and Commander writes `event=udp_fallback reason=` with `udp_stop`, `socket_error` or `bind_failed` to `handover.log`. An idle screen with no outstanding frames can stay on UDP indefinitely. Since all feedback goes over the WebSocket, a still or paused screen sends no datagram either way, so the viewer sends its bind datagram again after each 25 s without one; the service ignores the repeat. It keeps a relay's flow open: the Technician's VM relay drops a flow after 60 s without traffic, which would otherwise end UDP for good on the next frame. Each second that carries video, `screen_transport` logs the carrier, frames, packets and resends; an idle second logs nothing. Closing or replacing the viewer discards the binding and resend history.
+The viewer reports completed video every 125 ms while frames arrive. If the oldest unacknowledged frame reaches 500 ms, the service switches back to the WebSocket and asks the helper for a fresh keyframe. A new `config` epoch or decoder record clears the unacknowledged frames, since the viewer never reports the frames of an old one. Every fallback logs why: the service names the overdue frame or the missing bind, and Conn writes `event=udp_fallback reason=` with `udp_stop`, `socket_error` or `bind_failed` to `handover.log`. An idle screen with no outstanding frames can stay on UDP indefinitely. Since all feedback goes over the WebSocket, a still or paused screen sends no datagram either way, so the viewer sends its bind datagram again after each 25 s without one; the service ignores the repeat. It keeps a relay's flow open: the Orbit Agent's VM relay drops a flow after 60 s without traffic, which would otherwise end UDP for good on the next frame. Each second that carries video, `screen_transport` logs the carrier, frames, packets and resends; an idle second logs nothing. Closing or replacing the viewer discards the binding and resend history.
 
 ## Upgrading from earlier versions
 
@@ -224,7 +224,7 @@ It creates `~/.orbit/remote-control` with mode 0700. It leaves an existing `conf
 | `--gateway <ip>` | VM only. Accept only this peer instead of the looked-up default gateway. |
 | `--home <dir>` | Read the files under another home. Default `$HOME`. |
 
-`ORBIT_REMOTE_CONTROL_CONFIG_PATH` names another `config.json` by absolute path, for `serve` and `install`. `install` writes it into the service's LaunchAgent, and Orbit.app reads it there, so **Allow Remote Control** always changes the file the service uses. A later `install` without the variable, such as the Technician's on an update, keeps that path. To go back, run `install` with the variable naming `~/.orbit/remote-control/config.json`. On a host, a file that does not exist yet starts with the state of the switch used before. Nothing is migrated from a `screen.json` beside a file you chose. Opting out removes the LaunchAgent and the path with it.
+`ORBIT_REMOTE_CONTROL_CONFIG_PATH` names another `config.json` by absolute path, for `serve` and `install`. `install` writes it into the service's LaunchAgent, and Orbit.app reads it there, so **Allow Remote Control** always changes the file the service uses. A later `install` without the variable, such as the Orbit Agent's on an update, keeps that path. To go back, run `install` with the variable naming `~/.orbit/remote-control/config.json`. On a host, a file that does not exist yet starts with the state of the switch used before. Nothing is migrated from a `screen.json` beside a file you chose. Opting out removes the LaunchAgent and the path with it.
 
 ## Checks
 

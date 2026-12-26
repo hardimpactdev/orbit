@@ -342,7 +342,7 @@ async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: App
 }
 
 /// Three `changes_requested` verdicts on new commits: the third flags `review_limit`, keeps the findings, and sends
-/// nothing, also after a Gateway restart. `request-changes` still refuses the capped task.
+/// nothing, also after a Hub restart. `request-changes` still refuses the capped task.
 #[laravel::test(app = app)]
 async fn the_third_changes_requested_stops_the_task_with_review_limit(_app: Application) {
     let group = group_task().await;
@@ -774,7 +774,7 @@ async fn assert_kept_check(task: i64, prompt: &str, commit: &Commit) {
     assert_eq!(prompt.matches("Project policy v1").count(), 1);
     assert!(!prompt.contains("Write a delivery receipt"));
     let observed = format!(
-        "- Verified check observations (from the Gateway, for delivery handoff {handoff} of {}):",
+        "- Verified check observations (from the Hub, for delivery handoff {handoff} of {}):",
         commit.as_str()
     );
     assert_eq!(prompt.matches(&observed).count(), 1, "{prompt}");

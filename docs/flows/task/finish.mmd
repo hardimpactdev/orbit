@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   %% lane I icon=server pill=instance tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>task records
   participant I as Task Instance<br/>tasks.check · reviewer
   C->>G: task:finish<br/>POST /api/v1/tasks/{task}/finish
@@ -17,7 +17,7 @@ sequenceDiagram
   %%> - Optional recovery body (both fields together, never null): `{ "candidate_commit": "<40/64-hex>", "pending_request_id": "<uuid>" }` for explicit recovery after an initial interactive `dispatch_failed` with zero acknowledged turns
   Note over G: Authenticate and check finish readiness<br/>switch · interactive · idle · candidate · task lock
   %%> Checks:
-  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`)
+  %%> - WireGuard peer identity and Hub access (`403`), the `tasks` switch (`409 extension.disabled`)
   %%> - Require a top-level interactive task (404 not_found, 409 tasks.subtask_lifecycle or tasks.not_interactive). Unstarted and ended tasks return 409 tasks.not_finishable.
   %%> - no other start, turn, finish, cancel or complete holds the task (`409 extension.busy`)
   %%> - before finish (normal, empty body or `{}`): refuses an unacknowledged dispatch (`409 tasks.dispatch_unacknowledged`), an unanswered question or approval (`409 tasks.awaiting_input`), an active turn (`409 tasks.turn_in_progress`), a failed turn (`409 tasks.turn_failed`), or an idle turn without a valid delivery receipt (`409 tasks.candidate_missing`)

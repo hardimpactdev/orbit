@@ -7,7 +7,7 @@ pub(crate) use conn_support::time::{iso_from_millis, millis_from_iso};
 use jiff::Timestamp;
 use jiff::tz::{AmbiguousOffset, TimeZone};
 
-/// Milliseconds since the epoch of a command's time string, as T3's `DateTime.make` reads it:
+/// Milliseconds since the epoch of a command's time string, as upstream's `DateTime.make` reads it:
 /// `Date.parse` after Effect's zone rule, a time without a zone in `zone`.
 pub(crate) fn date_input_millis(text: &str, zone: &TimeZone) -> Option<i64> {
     crate::js_date::effect_date_time_make(text, |local| local_offset_ms(zone, local))
@@ -58,7 +58,7 @@ pub(crate) fn unique_suffix() -> String {
 mod tests {
     use super::{TimeZone, date_input_millis};
 
-    /// T3's `DateTime.make` in five zones on recorded strings.
+    /// Upstream's `DateTime.make` in five zones on recorded strings.
     #[test]
     fn date_input_matches_t3s() {
         let cases: serde_json::Value =
@@ -85,7 +85,7 @@ mod tests {
                 let got = date_input_millis(input, zone);
                 if got != expected {
                     wrong.push(format!(
-                        "{input:?} in {}: T3 {expected:?}, here {got:?}",
+                        "{input:?} in {}: upstream {expected:?}, here {got:?}",
                         cases["zones"][z]
                     ));
                 }

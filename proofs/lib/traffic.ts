@@ -71,7 +71,7 @@ export function probeAll(w: World, targets: readonly Target[]) {
   );
 }
 
-// A plain peer keeps opening SSH on the Node and reading the Gateway's health while the
+// A plain peer keeps opening SSH on the Node and reading the Hub's health while the
 // rules change. Neither may ever fail, whatever the proof does to other ports.
 export function startHealth(w: World) {
   exec(

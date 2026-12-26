@@ -16,7 +16,7 @@ const HANG: &str = r#"{"publicKey":{"hang":true}}"#;
 
 /// The mounted app with a browser tab on an HTTPS page whose document has started, so the browser
 /// has made its token.
-fn open_page(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>, Page) {
+fn open_page(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMacApp>, Page) {
     // The ceremony runs on a Tokio thread and comes back to the panel.
     cx.executor().allow_parking();
     let (window, app) = mount_two_thread_app(cx);

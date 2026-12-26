@@ -404,7 +404,7 @@ fn command_with_path(
 const TOOL_COMMAND_LIMIT: Duration = Duration::from_secs(60 * 60);
 /// The bound on one read-only local tool inventory scan (`brew info --installed`, `mas list`, etc.).
 ///
-/// Kept under the 30 s Gateway RPC timeout (`ACTION_TIMEOUT`) and 30 s `NodeState` cadence so a single
+/// Kept under the 30 s Hub RPC timeout (`ACTION_TIMEOUT`) and 30 s `NodeState` cadence so a single
 /// wedged manager (for example, a macOS TCC volume prompt) cannot stall `state_loop` or `tool.scan`.
 const SCAN_LOCAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// The bound on one manager's upstream outdated check (`brew outdated`, `mas outdated`, `uv`/`cargo` loop).
@@ -2119,7 +2119,7 @@ pub fn parse_brew_tools(
     Ok(items)
 }
 
-/// Converts scanned macOS tools into the Gateway's `NodeState.tools` map (`brew`, `brew-cask`, `mas`).
+/// Converts scanned macOS tools into the Hub's `NodeState.tools` map (`brew`, `brew-cask`, `mas`).
 pub fn tools_for_node_state(items: &[ToolItem]) -> BTreeMap<String, BTreeMap<String, String>> {
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for item in items {
@@ -2157,7 +2157,7 @@ pub fn same_package(manager: &str, a: &str, b: &str) -> bool {
     }
 }
 
-/// Keeps only scanned tools that are explicitly adopted/managed in the Gateway, then adds the apps Orbit installed
+/// Keeps only scanned tools that are explicitly adopted/managed in the Hub, then adds the apps Orbit installed
 /// itself, which no scan covers, by name.
 pub fn filter_managed_tools(
     items: Vec<ToolItem>,
@@ -2189,7 +2189,7 @@ pub fn filter_managed_tools(
         .collect()
 }
 
-/// Keeps only local services that correspond to a Gateway-managed Process on this node.
+/// Keeps only local services that correspond to a Hub-managed Process on this node.
 pub fn filter_managed_processes(
     items: Vec<ProcessItem>,
     managed: &[orbit_proto::managed::Process],
@@ -2201,7 +2201,7 @@ pub fn filter_managed_processes(
         .collect()
 }
 
-/// Resolves local upgrade targets strictly against Gateway-adopted tools.
+/// Resolves local upgrade targets strictly against Hub-adopted tools.
 ///
 /// Empty `targets` selects only outdated tools from `scanned_managed`, never an `orbit` app. Named targets accept
 /// `<manager>:<package>` (`brew:`, `brew-cask:`, `mas:`) or a bare Homebrew package name, and
@@ -2261,7 +2261,7 @@ pub fn resolve_managed_upgrades(
     Ok(resolved)
 }
 
-/// Resolves a local process label strictly against Gateway-managed Processes.
+/// Resolves a local process label strictly against Hub-managed Processes.
 pub fn resolve_managed_process<'a>(
     label: &str,
     managed: &'a [orbit_proto::managed::Process],

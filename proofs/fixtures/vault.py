@@ -1,8 +1,8 @@
 #!/usr/bin/python3 -I
 """A stand-in for Vaultwarden and for the Bitwarden CLI, for one disposable proof world. Standard library only.
 
-The Gateway publishes database credentials through the CLI its host pins (`ORBIT_BW_PATH` and `ORBIT_BW_SHA256`). Orbit
-pins no release of that CLI, so a proof world pins this file. What stays real is everything the Gateway does around it:
+The Hub publishes database credentials through the CLI its host pins (`ORBIT_BW_PATH` and `ORBIT_BW_SHA256`). Orbit
+pins no release of that CLI, so a proof world pins this file. What stays real is everything the Hub does around it:
 the digest check, the private folder in memory, the empty environment, secrets that travel only by environment and
 stdin, the order of the commands and the clean-up. What it cannot show is Bitwarden's own encryption.
 

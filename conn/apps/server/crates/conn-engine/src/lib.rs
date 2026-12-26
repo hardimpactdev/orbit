@@ -198,7 +198,7 @@ pub trait EngineHost: Send + Sync {
         None
     }
 
-    /// Whether the tools issued under `key` are still valid and fit `session` (T3's
+    /// Whether the tools issued under `key` are still valid and fit `session` (upstream's
     /// `prepareMcpSession` reuse check), so a shared process's next session may keep them.
     fn agent_tools_fit(&self, _session: &AgentSession, _key: &str) -> bool {
         false
@@ -213,7 +213,7 @@ pub trait EngineHost: Send + Sync {
 
     /// Whether `thread_id` owns a listening local server started by an agent (not a terminal),
     /// so the idle session reaper spares the process (`PortDiscovery.hasAgentServerForThreads`,
-    /// T3 #50037).
+    /// Upstream #50037).
     fn has_listening_agent_server(&self, _thread_id: &str) -> BoxFuture<'_, bool> {
         Box::pin(std::future::ready(false))
     }
@@ -226,7 +226,7 @@ pub trait EngineHost: Send + Sync {
 
     /// `resolveProjectProviderInstanceEnabled` from the server's settings: whether a command
     /// may start work on `instance_id` in `project_id`. A disabled one refuses the command at
-    /// dispatch, as T3's `assertDispatchTargetEnabled` does. The default allows all.
+    /// dispatch, as upstream's `assertDispatchTargetEnabled` does. The default allows all.
     fn provider_instance_enabled(&self, _project_id: Option<&str>, _instance_id: &str) -> bool {
         true
     }
@@ -239,7 +239,7 @@ pub trait EngineHost: Send + Sync {
         None
     }
 
-    /// Whether a queued run may start on `instance_id`, by T3's queue rule
+    /// Whether a queued run may start on `instance_id`, by upstream's queue rule
     /// (`startNextQueuedRun`): only an explicit project override or a machine entry disables
     /// it. Default: the dispatch rule.
     fn queue_instance_enabled(&self, project_id: Option<&str>, instance_id: &str) -> bool {
@@ -247,14 +247,14 @@ pub trait EngineHost: Send + Sync {
     }
 
     /// Reloads settings whose last load failed in a way that may have passed, before work is
-    /// admitted against them (T3 keeps a failed settings load for no time). Off the runtime
+    /// admitted against them (upstream keeps a failed settings load for no time). Off the runtime
     /// thread when it reads files.
     fn refresh_settings(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
     }
 
     /// `responseStreamingMode` of `project_id` (`resolveProjectSettings`): how streamed
-    /// assistant text is stored. The default is T3's default, `paragraph`.
+    /// assistant text is stored. The default is upstream's default, `paragraph`.
     fn usage_limit_preferences(&self) -> (bool, bool) {
         (false, false)
     }
@@ -325,7 +325,7 @@ pub trait EngineHost: Send + Sync {
     }
 
     /// A worktree launch committed its thread and handed off its first run, if any: its
-    /// setup's agent stage ends now, as T3 marks it done once the launch is prepared, even
+    /// setup's agent stage ends now, as upstream marks it done once the launch is prepared, even
     /// when the provider then fails before a turn starts.
     fn launch_committed(&self, _thread_id: &str) {}
 
@@ -342,7 +342,7 @@ pub trait EngineHost: Send + Sync {
         Box::pin(std::future::ready(Ok(())))
     }
 
-    /// Asks the worktree setup running for `thread_id` to stop, as T3 interrupts a launch's
+    /// Asks the worktree setup running for `thread_id` to stop, as upstream interrupts a launch's
     /// preparation at shutdown. The setup removes what it made and fails. The default has
     /// nothing to stop.
     fn cancel_preparation(&self, _thread_id: &str) {}
@@ -440,7 +440,7 @@ pub struct WorkingThread {
     pub folder_path: Option<String>,
 }
 
-/// A thread's worktree as a terminal needs it (`getThreadShell` in T3's
+/// A thread's worktree as a terminal needs it (`getThreadShell` in upstream's
 /// `prepareTerminalLaunch`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadWorktree {
@@ -501,7 +501,7 @@ use tokio::sync::mpsc;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The `_tag` a refused dispatch's `cause` carries when the thread was archived before the
-/// send was admitted: T3's `ThreadManagementThreadArchivedError`.
+/// send was admitted: upstream's `ThreadManagementThreadArchivedError`.
 pub const THREAD_ARCHIVED_ERROR: &str = "ThreadManagementThreadArchivedError";
 
 /// The `_tag` a refused dispatch's or launch's `cause` carries when the provider admission hook
@@ -658,7 +658,7 @@ pub trait Engine: Send + Sync {
     }
 
     /// [`Engine::dispatch`] for a `message.dispatch` that a caller limited to `limit`
-    /// (`{runtimeMode, interactionMode}`, T3 `DispatchModeLimit`). The check runs in the
+    /// (`{runtimeMode, interactionMode}`, upstream `DispatchModeLimit`). The check runs in the
     /// command's write, so a user who raised the thread's modes meanwhile wins. Refused, with
     /// `code` `runtime_mode_escalation_denied` or `interaction_mode_escalation_denied`, when the
     /// thread runs above it. Resolves with the sequence of the last event.
@@ -720,7 +720,7 @@ pub trait Engine: Send + Sync {
     }
 
     /// Every thread's committed `command_execution` item updates and run updates, from now on,
-    /// as `(thread id, event)` (the part of T3's `streamDomainEvents` the pull request watch
+    /// as `(thread id, event)` (the part of upstream's `streamDomainEvents` the pull request watch
     /// reads). An engine without them answers an error.
     fn subscribe_command_events(
         &self,
@@ -1012,7 +1012,7 @@ pub trait Engine: Send + Sync {
     /// Marks that shutdown began, at the signal, before the server drains its connections and
     /// calls [`Engine::shutdown`]. From then on a provider session that ends ends no run: under
     /// systemd the stop signal reaches the provider processes too, and a run they leave open
-    /// is continued by the next start, as T3 does.
+    /// is continued by the next start, as upstream does.
     fn begin_shutdown(&self) {}
 
     /// `GET /api/orchestration/threads/:threadId`: `OrchestrationV2ThreadDetailSnapshot`, or
@@ -1037,7 +1037,7 @@ pub trait Engine: Send + Sync {
     }
 
     /// `GET /api/orchestration/threads/:threadId/history`: the page before `cursor`
-    /// (`OrchestrationV2ThreadHistoryPage`), as T3's `getThreadHistoryPage` without work
+    /// (`OrchestrationV2ThreadHistoryPage`), as upstream's `getThreadHistoryPage` without work
     /// folding. `conversation_only` is `view=conversation`.
     fn thread_history_page(
         &self,

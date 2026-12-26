@@ -1,4 +1,4 @@
-//! Orbit's Conn Tasks reads over any Gateway transport.
+//! Orbit's Conn Tasks reads over any Hub transport.
 //!
 //! Port of `packages/client-runtime/src/orbitGateway/tasksClient.ts` (plus the `environments`
 //! read of `client.ts`). Results carry Conn's error reasons and messages, so the panel can show
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-use super::gateway::{GatewayRequest, GatewayTransport, OrbitGateway};
+use super::hub::{HubRequest, HubTransport, OrbitHub};
 use super::submission::{self, TaskDraftSubmission, TaskSubmitError};
 use super::tasks::{
     OrbitEnvironment, TaskDetail, TaskInsights, TaskInsightsQuery, TaskSummary, TasksListQuery,
@@ -17,7 +17,7 @@ use super::tasks::{
     decode_tasks_page, try_decode_task_detail,
 };
 
-/// Unified classification for Orbit Gateway errors across Tasks, Profile, Fleet, and Thread Start.
+/// Unified classification for Orbit Hub errors across Tasks, Profile, Fleet, and Thread Start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OrbitErrorReason {
     /// 403 `peer.identity_unknown`: this device is not an active Orbit Node.
@@ -28,16 +28,16 @@ pub enum OrbitErrorReason {
     ExtensionDisabled,
     /// 404: requested resource (task, environment, reservation, profile) was not found.
     NotFound,
-    /// No transport, timeout, or the Gateway did not answer.
+    /// No transport, timeout, or the Hub did not answer.
     Unreachable,
-    /// The Gateway answered something this contract does not describe.
+    /// The Hub answered something this contract does not describe.
     InvalidResponse,
     /// 409 `conn.settings_version_conflict`: profile settings conflicted with a newer version.
     VersionConflict,
-    /// 404/405: this Gateway build does not support the requested operation.
+    /// 404/405: this Hub build does not support the requested operation.
     Unsupported,
-    /// Another Gateway error with a code/message (e.g. admission refusal, pairing error).
-    Gateway,
+    /// Another Hub error with a code/message (e.g. admission refusal, pairing error).
+    Hub,
 }
 
 /// Why a Tasks read failed.
@@ -51,9 +51,9 @@ pub enum TasksErrorReason {
     ExtensionDisabled,
     /// 404 `http.404`: no such task, or a subtask id.
     NotFound,
-    /// No transport, or the Gateway did not answer.
+    /// No transport, or the Hub did not answer.
     Unreachable,
-    /// The Gateway answered something this contract does not describe.
+    /// The Hub answered something this contract does not describe.
     InvalidResponse,
 }
 
@@ -116,7 +116,7 @@ const ERROR_REASONS: [(u16, &str, TasksErrorReason); 5] = [
 /// The Tasks client. Cheap to clone; clones share the transport and the invalidation channel.
 #[derive(Clone)]
 pub struct OrbitTasksClient {
-    transport: Arc<dyn GatewayTransport>,
+    transport: Arc<dyn HubTransport>,
     invalidations: broadcast::Sender<TasksInvalidation>,
 }
 
@@ -127,7 +127,7 @@ impl std::fmt::Debug for OrbitTasksClient {
 }
 
 impl OrbitTasksClient {
-    pub fn new(transport: Arc<dyn GatewayTransport>) -> Self {
+    pub fn new(transport: Arc<dyn HubTransport>) -> Self {
         let (invalidations, _) = broadcast::channel(64);
         Self {
             transport,
@@ -135,19 +135,19 @@ impl OrbitTasksClient {
         }
     }
 
-    /// A client for the live Gateway at `https://hub.orbit`.
-    pub fn live() -> Result<Self, super::gateway::GatewayError> {
-        Ok(Self::new(Arc::new(OrbitGateway::new()?)))
+    /// A client for the live Hub at `https://hub.orbit`.
+    pub fn live() -> Result<Self, super::hub::HubError> {
+        Ok(Self::new(Arc::new(OrbitHub::new()?)))
     }
 
     /// The transport, for the realtime follower.
-    pub fn transport(&self) -> Arc<dyn GatewayTransport> {
+    pub fn transport(&self) -> Arc<dyn HubTransport> {
         Arc::clone(&self.transport)
     }
 
     async fn read<T>(
         &self,
-        request: GatewayRequest,
+        request: HubRequest,
         decode: impl FnOnce(&Value) -> Result<T, String>,
     ) -> TasksResult<T> {
         let path = request.path.clone();
@@ -157,7 +157,7 @@ impl OrbitTasksClient {
             .await
             .map_err(|cause| TasksError {
                 reason: TasksErrorReason::Unreachable,
-                message: format!("The Orbit Gateway did not answer: {cause}"),
+                message: format!("The Orbit Hub did not answer: {cause}"),
             })?;
         let json = serde_json::from_str::<Value>(&response.body).unwrap_or(Value::Null);
         if !(200..300).contains(&response.status) {
@@ -172,7 +172,7 @@ impl OrbitTasksClient {
             return Err(TasksError {
                 reason,
                 message: envelope.map_or_else(
-                    || format!("The Orbit Gateway answered {}.", response.status),
+                    || format!("The Orbit Hub answered {}.", response.status),
                     |(_, message)| message,
                 ),
             });
@@ -180,10 +180,10 @@ impl OrbitTasksClient {
         decode(&json).map_err(|detail| TasksError {
             reason: TasksErrorReason::InvalidResponse,
             message: if detail.is_empty() {
-                format!("The Orbit Gateway sent an unexpected {path} response.")
+                format!("The Orbit Hub sent an unexpected {path} response.")
             } else {
                 // The field path and cause make the next contract change easy to find.
-                format!("The Orbit Gateway sent an unexpected {path} response ({detail}).")
+                format!("The Orbit Hub sent an unexpected {path} response ({detail}).")
             },
         })
     }
@@ -196,7 +196,7 @@ impl OrbitTasksClient {
     }
 
     async fn list_page(&self, query: &TasksListQuery) -> TasksResult<TasksPage> {
-        let mut request = GatewayRequest::get("/tasks").at_root();
+        let mut request = HubRequest::get("/tasks").at_root();
         if let Some(view) = &query.view {
             request = request.with_query("view", view);
         }
@@ -262,7 +262,7 @@ impl OrbitTasksClient {
             if !seen.insert(cursor.clone()) {
                 return Err(TasksError {
                     reason: TasksErrorReason::InvalidResponse,
-                    message: "The Orbit Gateway repeated a task list cursor.".to_owned(),
+                    message: "The Orbit Hub repeated a task list cursor.".to_owned(),
                 });
             }
             next.cursor = Some(cursor.clone());
@@ -278,7 +278,7 @@ impl OrbitTasksClient {
     pub async fn get_task(&self, task_id: i64) -> TasksResult<TaskDetail> {
         let mut detail = self
             .read(
-                GatewayRequest::get(format!("/tasks/{task_id}")).at_root(),
+                HubRequest::get(format!("/tasks/{task_id}")).at_root(),
                 try_decode_task_detail,
             )
             .await?;
@@ -329,7 +329,7 @@ impl OrbitTasksClient {
         let Some(first) = tasks.iter().find(|task| needs_instance(task)) else {
             return Ok(());
         };
-        let mut request = GatewayRequest::get("/instances").at_root();
+        let mut request = HubRequest::get("/instances").at_root();
         if tasks.len() == 1 && !first.project.slug.is_empty() {
             request = request.with_query("project", &first.project.slug);
         }
@@ -373,7 +373,7 @@ impl OrbitTasksClient {
                             TaskPower::Unknown => None,
                         };
                         let conn_environment_id =
-                            if hub.is_station_ready() && raw_status == "active" {
+                            if hub.is_conn_server_ready() && raw_status == "active" {
                                 raw_env_id
                             } else {
                                 None
@@ -402,7 +402,7 @@ impl OrbitTasksClient {
 
     /// `GET /api/v1/task-insights`: outside the Conn routes.
     pub async fn get_task_insights(&self, query: TaskInsightsQuery) -> TasksResult<TaskInsights> {
-        let mut request = GatewayRequest::get("/task-insights")
+        let mut request = HubRequest::get("/task-insights")
             .at_root()
             .with_query("period", query.period.as_str());
         if let Some(project) = query.project {
@@ -425,7 +425,7 @@ impl OrbitTasksClient {
                 use super::profile::ProfileError;
                 let reason = match &error {
                     ProfileError::InvalidResponse { .. } => TasksErrorReason::InvalidResponse,
-                    ProfileError::Gateway { code, status, .. } => ERROR_REASONS
+                    ProfileError::Hub { code, status, .. } => ERROR_REASONS
                         .iter()
                         .find(|(expected, key, _)| status == expected && code == key)
                         .map_or(TasksErrorReason::Unreachable, |(_, _, reason)| *reason),
@@ -473,7 +473,7 @@ impl OrbitTasksClient {
         start: bool,
     ) -> Result<TaskSummary, TaskSubmitError> {
         let body = submission::create_body(draft, start)?;
-        let request = GatewayRequest::post("/tasks").at_root().with_body(body);
+        let request = HubRequest::post("/tasks").at_root().with_body(body);
         let response = self
             .transport
             .send(request)
@@ -510,14 +510,14 @@ mod tests {
 
     use serde_json::json;
 
-    use super::super::gateway::{BoxFuture, GatewayError, GatewayMethod, GatewayResponse};
+    use super::super::hub::{BoxFuture, HubError, HubMethod, HubResponse};
     use super::super::tasks::{AgentRole, AgentState, InsightsPeriod, SubtaskStatus};
     use super::*;
 
     struct Canned {
         status: u16,
         body: String,
-        seen: Mutex<Vec<GatewayRequest>>,
+        seen: Mutex<Vec<HubRequest>>,
     }
 
     impl Canned {
@@ -529,7 +529,7 @@ mod tests {
             })
         }
 
-        fn seen(&self) -> Vec<GatewayRequest> {
+        fn seen(&self) -> Vec<HubRequest> {
             self.seen
                 .lock()
                 .map(|seen| seen.clone())
@@ -537,15 +537,12 @@ mod tests {
         }
     }
 
-    impl GatewayTransport for Canned {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for Canned {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             if let Ok(mut seen) = self.seen.lock() {
                 seen.push(request);
             }
-            let response = GatewayResponse {
+            let response = HubResponse {
                 status: self.status,
                 body: self.body.clone(),
             };
@@ -555,9 +552,9 @@ mod tests {
 
     struct Down;
 
-    impl GatewayTransport for Down {
-        fn send(&self, _: GatewayRequest) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
-            Box::pin(async { Err(GatewayError::Network("ECONNREFUSED".to_owned())) })
+    impl HubTransport for Down {
+        fn send(&self, _: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+            Box::pin(async { Err(HubError::Network("ECONNREFUSED".to_owned())) })
         }
     }
 
@@ -672,7 +669,7 @@ mod tests {
         })
     }
 
-    fn client(transport: Arc<dyn GatewayTransport>) -> OrbitTasksClient {
+    fn client(transport: Arc<dyn HubTransport>) -> OrbitTasksClient {
         OrbitTasksClient::new(transport)
     }
 
@@ -757,7 +754,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maps_gateway_errors_to_reasons() {
+    async fn maps_hub_errors_to_reasons() {
         for (status, code, reason) in [
             (403, "peer.identity_unknown", TasksErrorReason::NotANode),
             (
@@ -798,7 +795,7 @@ mod tests {
         );
         assert_eq!(
             error.map(|e| e.message).as_deref(),
-            Some("The Orbit Gateway did not answer: ECONNREFUSED")
+            Some("The Orbit Hub did not answer: ECONNREFUSED")
         );
         let odd = client(Canned::new(200, json!({ "data": { "id": 1 } })));
         let error = odd.list_tasks(&TasksListQuery::default()).await.err();
@@ -808,12 +805,12 @@ mod tests {
         );
         assert_eq!(
             error.map(|e| e.message).as_deref(),
-            Some("The Orbit Gateway sent an unexpected /tasks response.")
+            Some("The Orbit Hub sent an unexpected /tasks response.")
         );
         let plain = client(Canned::new(503, json!("unavailable")));
         assert_eq!(
             plain.get_task(1).await.err().map(|e| e.message).as_deref(),
-            Some("The Orbit Gateway answered 503.")
+            Some("The Orbit Hub answered 503.")
         );
     }
 
@@ -930,7 +927,7 @@ mod tests {
         assert_eq!(error.reason, TasksErrorReason::InvalidResponse);
         assert_eq!(
             error.message,
-            "The Orbit Gateway sent an unexpected /tasks/5753 response (data.project: missing field `id`)."
+            "The Orbit Hub sent an unexpected /tasks/5753 response (data.project: missing field `id`)."
         );
         let error = client(Canned::new(200, json!({ "nope": 1 })))
             .get_task(5753)
@@ -1088,19 +1085,18 @@ mod tests {
 
     #[tokio::test]
     async fn hydration_never_overwrites_hub_or_invents_readiness_or_disposal() {
-        use super::super::tasks::{TaskAction, TaskEnvironment, TaskPower, TaskSetup, TaskStation};
+        use super::super::tasks::{
+            TaskAction, TaskConnServer, TaskEnvironment, TaskPower, TaskSetup,
+        };
 
         struct Router {
             task: Value,
             instances: Value,
-            seen: Mutex<Vec<GatewayRequest>>,
+            seen: Mutex<Vec<HubRequest>>,
         }
 
-        impl GatewayTransport for Router {
-            fn send(
-                &self,
-                request: GatewayRequest,
-            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        impl HubTransport for Router {
+            fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
                 if let Ok(mut seen) = self.seen.lock() {
                     seen.push(request.clone());
                 }
@@ -1113,7 +1109,7 @@ mod tests {
                     other => panic!("unexpected route {other}"),
                 };
                 Box::pin(async move {
-                    Ok(GatewayResponse {
+                    Ok(HubResponse {
                         status: 200,
                         body: body.to_string(),
                     })
@@ -1171,7 +1167,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|req| req.root && req.method == super::super::gateway::GatewayMethod::Get)
+                .all(|req| req.root && req.method == super::super::hub::HubMethod::Get)
         );
 
         // 2. Stale awake inventory cannot override authoritative asleep Hub.
@@ -1213,20 +1209,20 @@ mod tests {
         assert_eq!(detail.summary.instance_id, Some(81));
         assert_eq!(
             detail.summary.hub.as_ref().map(|h| h.conn_server),
-            Some(TaskStation::Usable)
+            Some(TaskConnServer::Usable)
         );
 
-        // 4. Unknown Station with awake inventory ID cannot establish Ready, but keeps recovery actions.
-        let mut unknown_station = base_task();
-        unknown_station["hub"]["conn_server"] = json!("unknown");
+        // 4. Unknown Conn Server with awake inventory ID cannot establish Ready, but keeps recovery actions.
+        let mut unknown_conn_server = base_task();
+        unknown_conn_server["hub"]["conn_server"] = json!("unknown");
         let detail = client(Arc::new(Router {
-            task: unknown_station,
+            task: unknown_conn_server,
             instances: awake_inv(),
             seen: Mutex::new(Vec::new()),
         }))
         .get_task(42)
         .await
-        .expect("unknown station");
+        .expect("unknown Conn Server");
         assert_eq!(detail.summary.environment(), TaskEnvironment::Unreachable);
         assert_eq!(
             detail.summary.hub.as_ref().expect("hub").available_actions,
@@ -1298,18 +1294,18 @@ mod tests {
 
     /// Answers each request with the next scripted outcome and keeps every request it saw.
     struct Script {
-        answers: Mutex<std::collections::VecDeque<Result<GatewayResponse, GatewayError>>>,
-        seen: Mutex<Vec<GatewayRequest>>,
+        answers: Mutex<std::collections::VecDeque<Result<HubResponse, HubError>>>,
+        seen: Mutex<Vec<HubRequest>>,
     }
 
     impl Script {
-        fn new(answers: Vec<Result<(u16, Value), GatewayError>>) -> Arc<Self> {
+        fn new(answers: Vec<Result<(u16, Value), HubError>>) -> Arc<Self> {
             Arc::new(Self {
                 answers: Mutex::new(
                     answers
                         .into_iter()
                         .map(|answer| {
-                            answer.map(|(status, body)| GatewayResponse {
+                            answer.map(|(status, body)| HubResponse {
                                 status,
                                 body: body.to_string(),
                             })
@@ -1320,7 +1316,7 @@ mod tests {
             })
         }
 
-        fn seen(&self) -> Vec<GatewayRequest> {
+        fn seen(&self) -> Vec<HubRequest> {
             self.seen.lock().expect("seen").clone()
         }
 
@@ -1334,13 +1330,10 @@ mod tests {
         }
     }
 
-    impl GatewayTransport for Script {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for Script {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             // Every submission must pass the real allowlist and body rule.
-            super::super::gateway::checked_url(&request).expect("allowed request");
+            super::super::hub::checked_url(&request).expect("allowed request");
             self.seen.lock().expect("seen").push(request);
             let answer = self
                 .answers
@@ -1371,7 +1364,7 @@ mod tests {
         let seen = transport.seen();
         assert!(
             seen.iter()
-                .all(|request| request.root && request.method == GatewayMethod::Get)
+                .all(|request| request.root && request.method == HubMethod::Get)
         );
         assert_eq!(
             seen.iter()
@@ -1465,7 +1458,7 @@ mod tests {
         assert_eq!(task.start_requested_at, None);
         let seen = transport.seen();
         assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].method, super::super::gateway::GatewayMethod::Post);
+        assert_eq!(seen[0].method, super::super::hub::HubMethod::Post);
         assert_eq!(seen[0].path, "/tasks");
         assert!(seen[0].root);
         assert!(seen[0].query.is_empty());
@@ -1596,8 +1589,8 @@ mod tests {
     #[tokio::test]
     async fn an_ambiguous_delivery_is_unreachable_and_retries_with_the_same_submission() {
         let transport = Script::new(vec![
-            Err(GatewayError::Timeout),
-            Err(GatewayError::Network("connection reset".to_owned())),
+            Err(HubError::Timeout),
+            Err(HubError::Network("connection reset".to_owned())),
             Ok((504, json!("upstream timed out"))),
             Ok((200, saved(Some("2026-12-19T10:00:01Z")))),
         ]);
@@ -1652,7 +1645,7 @@ mod tests {
         let forbidden = refusal(
             403,
             "node_access.required",
-            "Saving a draft with a source link needs Gateway access.",
+            "Saving a draft with a source link needs Hub access.",
             json!(null),
         );
         let unknown_peer = refusal(403, "peer.identity_unknown", "Who?", json!(null));
@@ -1716,7 +1709,7 @@ mod tests {
                 },
                 TaskSubmitError::Forbidden {
                     code: "node_access.required".to_owned(),
-                    message: "Saving a draft with a source link needs Gateway access.".to_owned(),
+                    message: "Saving a draft with a source link needs Hub access.".to_owned(),
                 },
                 TaskSubmitError::Forbidden {
                     code: "peer.identity_unknown".to_owned(),
@@ -1735,18 +1728,17 @@ mod tests {
                 TaskSubmitError::Rejected {
                     status: 500,
                     code: None,
-                    message: "The Orbit Gateway answered 500.".to_owned(),
+                    message: "The Orbit Hub answered 500.".to_owned(),
                 },
                 TaskSubmitError::Rejected {
                     status: 201,
                     code: None,
-                    message: "The Orbit Gateway sent an unexpected task-create response."
-                        .to_owned(),
+                    message: "The Orbit Hub sent an unexpected task-create response.".to_owned(),
                 },
                 TaskSubmitError::Rejected {
                     status: 202,
                     code: None,
-                    message: "The Orbit Gateway answered 202.".to_owned(),
+                    message: "The Orbit Hub answered 202.".to_owned(),
                 },
             ]
         );

@@ -10,7 +10,7 @@ const stranger = { as: "allowed" } as const;
 const seconds = (since: number) => (performance.now() - since) / 1000;
 
 test(
-  "a Node joins, answers, changes keys, survives its Agent and its Gateway, and leaves",
+  "a Node joins, answers, changes keys, survives its Agent and its Hub, and leaves",
   () =>
     record("control", "node/show", async (w, observations) => {
       const { facts, outcomes } = observations;
@@ -53,7 +53,7 @@ test(
             roles: [],
             agent: { state: "online", since: null },
           });
-          // What the Gateway says about the kernel is what this kernel says about itself.
+          // What the Hub says about the kernel is what this kernel says about itself.
           const release = exec(w, "node-a", ["uname", "-r"]);
           expect(shown.kernel.running_release).toBe(release);
           expect(Date.parse(shown.kernel.observed_at)).toBeFinite();
@@ -118,7 +118,7 @@ test(
           const listed = Object.fromEntries(ok("GET", "/nodes", undefined, peer).data.map((n: any) => [n.name, "drift" in n]));
           expect(listed).toMatchObject({ "node-a": true, gateway: false });
         });
-        // The grant opens the Node, not the Gateway.
+        // The grant opens the Node, not the Hub.
         refuse(beyond, settings);
         quiet(() => {
           expect(ok("DELETE", grant).data.already_absent).toBe(false);
@@ -280,7 +280,7 @@ test(
       }
 
       // An Agent killed outright leaves its Node offline since one moment, which outlives
-      // the Gateway process that noted it.
+      // the Hub process that noted it.
       async function killed() {
         const dropin = "/run/systemd/system/orbit-agent.service.d";
         const pid = agentPid(w, "node-a");
@@ -312,7 +312,7 @@ test(
         };
       }
 
-      // The Gateway's own host starts without an Agent, can take one in place, and can
+      // The Hub's own host starts without an Agent, can take one in place, and can
       // give it back without a trace.
       async function serving() {
         const removal = "/nodes/gateway/agent";
@@ -452,7 +452,7 @@ openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt "$ca"`,
         async () => {
           await section(credentials);
           // node-a says nothing for longer than any report's age limit while its Agent is
-          // gone, and the Gateway host comes and goes meanwhile.
+          // gone, and the Hub host comes and goes meanwhile.
           await section(serving);
           const rest = 78 - seconds(down!.at);
           if (rest > 0) await Bun.sleep(rest * 1000);

@@ -1,7 +1,7 @@
-"""Offline tests of the Station -> Technician -> Hub event path proof (`swamp/proof/conn/event-path.cases.yaml`).
+"""Offline tests of the Conn Server -> Orbit Agent -> Hub event path proof (`swamp/proof/conn/event-path.cases.yaml`).
 
 The checker is proved on a valid recorded event sequence, then on two negative controls that change only the
-checker's recorded input: one event dropped, one event duplicated. Nothing here reaches a fleet, a Station or NATS.
+checker's recorded input: one event dropped, one event duplicated. Nothing here reaches a fleet, a Conn Server or NATS.
 """
 import copy
 import importlib.util
@@ -44,7 +44,7 @@ EXPECTED = [
 
 
 def observation(event_id, kind, request_id, instance=41):
-    """One observation as the Technician stores it in the stream (`orbit_proto::conn::Observation`)."""
+    """One observation as the Orbit Agent stores it in the stream (`orbit_proto::conn::Observation`)."""
     return {'instance_id': instance, 'event_id': event_id, 'thread_id': THREAD, 'project_id': 'project:1',
             'delegated': False, 'occurred_at': '2026-12-17T10:00:00Z', 'initial': False, 'type': kind,
             'request_id': request_id, 'run_id': None}
@@ -110,7 +110,7 @@ class FakeFleet:
 
     def __init__(self, documents=(), failing=False):
         self.nodes = {role: {'instance': role, 'name': role, 'ip': ip} for role, ip in path.CLONE_ADDRESSES.items()}
-        self.gateway_url = path.GATEWAY_URL
+        self.hub_url = path.HUB_URL
         self.documents = list(documents)
         self.calls = []
         self.failing = failing
@@ -191,13 +191,13 @@ class ReaderTest(unittest.TestCase):
         self.assertTrue(key.startswith('U') and len(key) == 56)
         self.assertEqual(reader.crc16(b'123456789'), 0x31C3)
 
-    def test_the_gateway_key_is_derived_and_a_bad_seed_refused(self):
+    def test_the_hub_key_is_derived_and_a_bad_seed_refused(self):
         seed = 'base64:' + 'A' * 43 + '='
-        self.assertEqual(len(reader.gateway_key(seed)), 32)
-        self.assertEqual(reader.gateway_key(seed), reader.gateway_key(seed))
+        self.assertEqual(len(reader.hub_key(seed)), 32)
+        self.assertEqual(reader.hub_key(seed), reader.hub_key(seed))
         for bad in ('plain', 'base64:AAAA'):
             with self.assertRaises(SystemExit):
-                reader.gateway_key(bad)
+                reader.hub_key(bad)
 
     def test_the_reader_refuses_a_nats_that_is_not_the_clone_own(self):
         live = 'ORBIT_NATS_URL=nats://nats.example:4222\nORBIT_AGENT_NATS_URL=nats://10.232.2.11:4222\n'
@@ -226,9 +226,9 @@ class GuardTest(unittest.TestCase):
                 path.event_path_guard(Run(fleet), {})
         self.assertEqual(fleet.calls, [])
 
-    def test_a_foreign_gateway_is_refused_before_any_guest_command(self):
+    def test_a_foreign_hub_is_refused_before_any_guest_command(self):
         fleet = FakeFleet()
-        fleet.gateway_url = 'http://gateway.example:8080'
+        fleet.hub_url = 'http://gateway.example:8080'
         with tempfile.NamedTemporaryFile('w') as marker:
             marker.write(self.MARKER)
             marker.flush()
@@ -236,13 +236,13 @@ class GuardTest(unittest.TestCase):
                     patch.object(path.socket, 'gethostname', return_value='orbit-beast-7'):
                 with self.assertRaises(steps.Infra) as refused:
                     path.event_path_guard(Run(fleet), {})
-        self.assertIn('Gateway URL', str(refused.exception))
+        self.assertIn('Hub URL', str(refused.exception))
         self.assertEqual(fleet.calls, [])
 
 
-class StationAndCutTest(unittest.TestCase):
-    def test_a_station_call_runs_as_agent_in_the_copy_and_carries_no_token(self):
-        command, stdin = path.station_command(41, {'station': path.STATION, 'base_dir': '/home/agent/.conn/instance-41',
+class ConnServerAndCutTest(unittest.TestCase):
+    def test_a_conn_server_call_runs_as_agent_in_the_copy_and_carries_no_token(self):
+        command, stdin = path.conn_server_command(41, {'binary': path.CONN_SERVER_BINARY, 'base_dir': '/home/agent/.conn/instance-41',
                                                    'tool': 'conn_thread_interrupt', 'arguments': {'threadId': THREAD}})
         words = shlex.split(command)
         self.assertEqual(words[:4], ['incus', 'exec', '--project', 'orbit-instances'])
@@ -303,7 +303,7 @@ class DefinitionTest(unittest.TestCase):
     def test_the_case_loads_and_registers_its_steps(self):
         loaded = spec_module.load(CASES, BATCHES)
         self.assertEqual(loaded.command, 'conn:event-path')
-        self.assertEqual([case.id for case in loaded.cases], ['station-technician-hub-event-path'])
+        self.assertEqual([case.id for case in loaded.cases], ['conn-server-agent-hub-event-path'])
         case = loaded.cases[0]
         self.assertEqual(case.setup[0].name, 'event_path_guard')
         self.assertTrue(case.fails_on_base)
@@ -311,14 +311,14 @@ class DefinitionTest(unittest.TestCase):
         self.assertEqual(names.count('conn_events'), 6)
         self.assertEqual([step.name for step in case.stages[2].act][0], 'relay_cut')
         table = registry.table()
-        for name in ('event_path_guard', 'conn_station', 'relay_cut', 'conn_events'):
+        for name in ('event_path_guard', 'conn_server', 'relay_cut', 'conn_events'):
             self.assertIn(name, table)
         self.assertIn('conn:event-path', runner.OPERATION_PROOF_ALIASES)
 
     def test_the_case_never_names_a_real_model_or_a_live_address(self):
         text = CASES.read_text()
         self.assertIn('model_stub', text)
-        self.assertNotIn('ORBIT_PROOF_GATEWAY_URL:', text)
+        self.assertNotIn('ORBIT_PROOF_HUB_URL:', text)
         for line in text.splitlines():
             if 'http' in line and not line.lstrip().startswith('#'):
                 self.assertNotRegex(line, r'https?://(?!\$\{)')

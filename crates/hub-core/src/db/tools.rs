@@ -591,7 +591,7 @@ pub async fn reset_orbit_app_for_force_update(tool_id: i64, now: DateTime<Utc>) 
 }
 
 /// Releases a single non-core Orbit app Tool stuck in `'installing'` or `'updating'` after a
-/// Gateway restart back to `'installed'` (if `installed_version` is present) or `'pending'`.
+/// Hub restart back to `'installed'` (if `installed_version` is present) or `'pending'`.
 pub async fn release_interrupted_orbit_app(
     node: &str,
     package: &str,
@@ -628,13 +628,13 @@ pub async fn release_interrupted_orbit_app(
 }
 
 /// Releases all non-core `manager = 'orbit'` Tool rows stuck in `'installing'` or `'updating'` on
-/// Gateway startup that have no open (`queued`/`running`) `macos.ios_delivery` or
+/// Hub startup that have no open (`queued`/`running`) `macos.ios_delivery` or
 /// `macos.app_install` Operation, resetting them back to `'installed'` (if `installed_version IS
 /// NOT NULL`) or `'pending'`.
 ///
 /// Actively resumed durable `macos.ios_delivery` (and any open `macos.app_install`) Operations
 /// retain their `'installing'`/`'updating'` Tool rows so mid-flight `DELETE`/`UPDATE` guards stay
-/// intact across Gateway restarts.
+/// intact across Hub restarts.
 pub async fn release_interrupted_orbit_apps(now: DateTime<Utc>) -> Result<usize> {
     let stuck: Vec<(i64, bool)> = sql("SELECT t.id, t.installed_version IS NOT NULL
          FROM tools t
@@ -1620,7 +1620,7 @@ mod orbit_app_tests {
         let cmd = tdb::find_orbit_app("mac-mig", "commander")
             .await
             .unwrap()
-            .expect("commander backfilled");
+            .expect("Conn backfilled");
         assert_eq!(cmd.status, "installed");
         assert_eq!(cmd.display_name.as_deref(), Some("Commander"));
         assert_eq!(cmd.desired_version.as_deref(), Some(c2));
@@ -1633,7 +1633,7 @@ mod orbit_app_tests {
         let sta = tdb::find_orbit_app("mac-mig", "station")
             .await
             .unwrap()
-            .expect("station backfilled");
+            .expect("Conn Server backfilled");
         assert_eq!(sta.status, "updating");
         assert_eq!(sta.installed_version.as_deref(), Some(c2));
         assert_eq!(sta.previous_version.as_deref(), Some(c1));

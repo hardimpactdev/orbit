@@ -62,7 +62,7 @@ For each expected drop, use `tcpdump -ni` on the guest-facing interface and upli
 | --- | --- | --- |
 | Offline syntax and expansion | Both families end in a drop | Passed on the runner |
 | DHCP discover, offer, request, ACK and renewal | Guest gets and keeps its lease | Untested |
-| Gateway DNS over UDP and TCP | Both resolve | Untested |
+| Hub DNS over UDP and TCP | Both resolve | Untested |
 | Internet door HTTP and HTTPS CONNECT, services door authenticated request | Allowed requests complete through the correct door | Untested |
 | Proxy stopped, direct TCP to a numeric public IPv4 address | Door fails, direct request still hits `orbit-vm-drop-v4` | Untested |
 | Direct IPv4 TCP 80/443, UDP 443, external DNS on UDP/TCP 53, ICMP | Each hits the IPv4 drop even with the proxy running | Untested |

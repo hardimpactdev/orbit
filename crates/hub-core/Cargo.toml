@@ -37,7 +37,7 @@ percent-encoding = "2"
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 orbit-http = { path = "../http" }
 reqwest = { workspace = true, features = ["stream"] }
-# Reads the broker settings before the Gateway opens its own connection; already in Cargo.lock through orbit-hub.
+# Reads the broker settings before the Hub opens its own connection; already in Cargo.lock through orbit-hub.
 rusqlite = { version = "0.43", default-features = false }
 serde.workspace = true
 serde_json.workspace = true

@@ -11,7 +11,7 @@ use super::{Result, sql, time, ts};
 ///
 /// Only `Cleaned` releases single-proof admission; `Quarantined` and every in-progress phase keep
 /// admission blocked across Hub restarts. `Cleaned` is written ONLY when both Hub teardown and
-/// explicit assignment-bound Technician cleanup have been verified — there is no blanket override
+/// explicit assignment-bound Orbit Agent cleanup have been verified — there is no blanket override
 /// or force-clear operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -86,7 +86,7 @@ impl Phase {
         )
     }
 
-    /// Whether Hub may have already dispatched `ci.scaleset_run` to the Technician.
+    /// Whether Hub may have already dispatched `ci.scaleset_run` to the Orbit Agent.
     #[must_use]
     pub const fn may_have_dispatched_order(self) -> bool {
         matches!(
@@ -357,7 +357,7 @@ pub async fn record_dispatching_order(
     Ok(())
 }
 
-/// Records that Technician container cleanup has been verified (or that no container was created).
+/// Records that Orbit Agent container cleanup has been verified (or that no container was created).
 pub async fn mark_agent_cleanup_verified(
     operation_id: Uuid,
     next_phase: Option<Phase>,
@@ -384,7 +384,7 @@ pub async fn mark_agent_cleanup_verified(
     Ok(())
 }
 
-/// Marks the proof fully cleaned on BOTH Hub and Technician, releasing single-proof admission.
+/// Marks the proof fully cleaned on BOTH Hub and Orbit Agent, releasing single-proof admission.
 pub async fn mark_cleaned(operation_id: Uuid, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE ci_scaleset_proofs
          SET phase = ?2, hub_cleanup_verified = 1, agent_cleanup_verified = 1,

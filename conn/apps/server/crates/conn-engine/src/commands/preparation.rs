@@ -8,7 +8,7 @@ use crate::store::{Draft, StoreResult, Tx};
 use super::run::{finish_run, start_next_queued};
 use super::{CommandError, Effect, Outcome, decode, reject};
 
-/// T3's `WORKSPACE_PREPARATION_INPUT`: the item a `preparing` run shows.
+/// Upstream's `WORKSPACE_PREPARATION_INPUT`: the item a `preparing` run shows.
 pub(super) const WORKSPACE_PREPARATION_INPUT: &str = "Preparing workspace";
 
 pub(super) fn preparation_item_id(run_id: &str) -> String {
@@ -23,7 +23,7 @@ struct PreparedRun {
     failure: Option<Value>,
 }
 
-/// T3's `preparedRunState`: the run still waits in `preparing`, with its preparation item.
+/// Upstream's `preparedRunState`: the run still waits in `preparing`, with its preparation item.
 fn prepared_run(tx: &Tx<'_>, c: &PreparedRun) -> Result<(Value, Value), CommandError> {
     let run = tx
         .entity(&c.thread_id, "runs", &c.run_id)?
@@ -93,12 +93,12 @@ pub(super) fn prepared_run_fail(tx: &mut Tx<'_>, command: Value) -> Outcome {
     failure["code"] = json!("workspace_preparation_failed");
     finish_run(tx, &c.thread_id, &c.run_id, "failed", Some(failure))?;
     let mut effects = crate::families::on_run_end(tx, &c.thread_id, &c.run_id)?;
-    // T3's run end starts the queue: a `validation_error` in a checkout that exists holds none.
+    // Upstream's run end starts the queue: a `validation_error` in a checkout that exists holds none.
     effects.extend(start_next_queued(tx, &c.thread_id, None)?);
     Ok(effects)
 }
 
-/// Ends a run's "Preparing workspace" item while it still runs, as T3 does when an archive
+/// Ends a run's "Preparing workspace" item while it still runs, as upstream does when an archive
 /// cancels the run or a Stop interrupts it before its provider starts.
 pub(super) fn end_preparation_item(
     tx: &mut Tx<'_>,

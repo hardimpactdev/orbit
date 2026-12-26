@@ -1,5 +1,5 @@
 //! Every step that needs the task instance wakes it first (`task/park-and-wake`): the steps run against a fake Host
-//! whose task instance refuses each step while it sleeps, as the Gateway's do.
+//! whose task instance refuses each step while it sleeps, as the Hub's do.
 
 use std::{
     collections::HashMap,
@@ -32,7 +32,7 @@ pub(crate) const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 pub(crate) const BASE: &str = "0123456789abcdef0123456789abcdef01234568";
 pub(crate) const NAME: &str = "task-1-copy";
 pub(crate) const INSTANCE: i64 = 41;
-/// The fleet domain suffix of the fake Gateway.
+/// The fleet domain suffix of the fake Hub.
 pub(crate) const PREVIEW_SUFFIX: &str = "fleet.test";
 /// GitHub's ID for the task's repository.
 const REPOSITORY_ID: i64 = 1_486_801_149;
@@ -68,7 +68,7 @@ pub(super) struct ReviewScopes {
 
 #[derive(Default)]
 pub(crate) struct Fake {
-    pub(crate) gateway_access_checks: std::sync::atomic::AtomicUsize,
+    pub(crate) hub_access_checks: std::sync::atomic::AtomicUsize,
     pub(super) power: Mutex<&'static str>,
     /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
     sleeping: Mutex<bool>,
@@ -95,7 +95,7 @@ pub(crate) struct Fake {
     pub(super) history_delay: Mutex<Option<Duration>>,
     /// What a usage reading answers, while set; otherwise Conn has no metrics.
     metrics_reply: Mutex<Option<orbit_proto::rpc::TaskMetricsReply>>,
-    /// Lock keys another request holds now: `try_lock` refuses them, as the Gateway does.
+    /// Lock keys another request holds now: `try_lock` refuses them, as the Hub does.
     pub(super) busy: Mutex<Vec<String>>,
     calls: Mutex<Vec<&'static str>>,
     /// The prompt of each agent turn sent, in order.
@@ -108,7 +108,7 @@ pub(crate) struct Fake {
     pub(super) targets: Mutex<Vec<orbit_proto::rpc::TaskTurnTarget>>,
     /// The `(commit, base, round, repair)` scopes of each restricted review RPC sent, in order.
     pub(super) review_scopes: Mutex<Vec<ReviewScopes>>,
-    /// The `wake:{task}` locks, held as the Gateway holds them: by the wake's Operation until it ends.
+    /// The `wake:{task}` locks, held as the Hub holds them: by the wake's Operation until it ends.
     wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// One-shot rendezvous for a test holding a task lock when a check finishes immediately.
     pub(super) task_lock_barriers: Mutex<HashMap<String, Arc<tokio::sync::Barrier>>>,
@@ -147,7 +147,7 @@ pub(crate) struct Fake {
     /// The Task IDs of each annotation purge, in order, and how many drains ran.
     pub(crate) annotation_purges: Mutex<Vec<Vec<i64>>>,
     pub(crate) annotation_drains: std::sync::atomic::AtomicUsize,
-    /// How the Gateway refuses the next annotation purges and drains, while set.
+    /// How the Hub refuses the next annotation purges and drains, while set.
     pub(crate) annotation_purge_refusal: Mutex<Option<Refusal>>,
     pub(crate) annotation_drain_refusal: Mutex<Option<Refusal>>,
     pub(crate) instance_override: Mutex<Option<InstanceOverride>>,
@@ -172,7 +172,7 @@ pub(crate) struct Fake {
     /// While set, the next receipt read answers only once it is notified, as a slow node does.
     receipt_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     work_failure: Mutex<Option<Refusal>>,
-    /// What Station's unsaved-work read answers, while set; otherwise the task checkout is clean.
+    /// What Conn Server's unsaved-work read answers, while set; otherwise the task checkout is clean.
     pub(super) work_reply: Mutex<Option<HostResult<orbit_proto::conn::Work>>>,
     /// How many unsaved-work reads were made, and the power of the task instance at each.
     pub(super) work_reads: Mutex<Vec<String>>,
@@ -182,14 +182,14 @@ pub(crate) struct Fake {
     pub(crate) ancestry: Mutex<HashMap<(String, String), bool>>,
     /// How many ancestry lookups reached GitHub.
     pub(crate) ancestry_reads: std::sync::atomic::AtomicUsize,
-    /// The Projects on the Gateway's release repository.
+    /// The Projects on the Hub's release repository.
     pub(super) release_projects: Mutex<Vec<i64>>,
     /// What `recent_settled_deployments` answers.
     pub(super) settled_deployments: Mutex<Vec<orbit_extension::DeploymentSettled>>,
 }
 
-/// Station's unsaved-work answer with `rows`, in `state`, every checkout read.
-pub(super) fn station_work(state: &str, rows: &[serde_json::Value]) -> orbit_proto::conn::Work {
+/// Conn Server's unsaved-work answer with `rows`, in `state`, every checkout read.
+pub(super) fn conn_server_work(state: &str, rows: &[serde_json::Value]) -> orbit_proto::conn::Work {
     serde_json::from_value(json!({
         "readAt": "2026-12-18T10:00:00.000Z",
         "state": state,
@@ -199,16 +199,16 @@ pub(super) fn station_work(state: &str, rows: &[serde_json::Value]) -> orbit_pro
     .unwrap()
 }
 
-/// [`station_work`] with checkouts Station left unread.
+/// [`conn_server_work`] with checkouts Conn Server left unread.
 pub(super) fn truncated_work(state: &str, rows: &[serde_json::Value]) -> orbit_proto::conn::Work {
     orbit_proto::conn::Work {
         truncated: true,
-        ..station_work(state, rows)
+        ..conn_server_work(state, rows)
     }
 }
 
-/// One checkout row of Station's unsaved-work answer at `path`, with `uncommitted` changed paths, `unpushed` commits
-/// and `stashes`; Station reads it `dirty` when any is set.
+/// One checkout row of Conn Server's unsaved-work answer at `path`, with `uncommitted` changed paths, `unpushed` commits
+/// and `stashes`; Conn Server reads it `dirty` when any is set.
 pub(super) fn checkout_row(
     path: &str,
     uncommitted: &[&str],
@@ -229,9 +229,9 @@ pub(super) fn checkout_row(
     })
 }
 
-/// Station's answer for a clean task checkout.
+/// Conn Server's answer for a clean task checkout.
 pub(super) fn clean_work() -> orbit_proto::conn::Work {
-    station_work(
+    conn_server_work(
         "clean",
         &[checkout_row(orbit_proto::INSTANCE_WORKSPACE, &[], 0, 0)],
     )
@@ -253,7 +253,7 @@ impl Drop for TaskLock {
     }
 }
 
-/// An internal Operation and its job, which runs on its own as the Gateway's do.
+/// An internal Operation and its job, which runs on its own as the Hub's do.
 struct Run {
     facts: OperationFacts,
     /// The input the Operation recorded.
@@ -335,7 +335,7 @@ impl Fake {
         id
     }
 
-    /// Ends Operation `id` as a Gateway restart does: its job stops where it is, and the Operation fails with
+    /// Ends Operation `id` as a Hub restart does: its job stops where it is, and the Operation fails with
     /// `operation.interrupted`.
     pub(super) async fn interrupt(&self, id: Uuid) {
         let job = {
@@ -343,7 +343,7 @@ impl Fake {
             let run = runs.iter_mut().find(|run| run.facts.id == id).unwrap();
             run.facts.status = OperationStatus::Failed;
             run.facts.error_code = Some(crate::check::INTERRUPTED.to_owned());
-            run.facts.error = Some("operation.interrupted: the Gateway restarted".to_owned());
+            run.facts.error = Some("operation.interrupted: the Hub restarted".to_owned());
             run.job.take()
         };
         if let Some(job) = job {
@@ -395,7 +395,7 @@ impl Fake {
 impl Transactions for Fake {
     #[expect(
         clippy::disallowed_methods,
-        reason = "tests without a Gateway have no lock map to mark"
+        reason = "tests without a Hub have no lock map to mark"
     )]
     fn transaction<'a>(
         &'a self,
@@ -445,13 +445,13 @@ impl Host for Fake {
         unreachable!("wireguard_caller")
     }
 
-    fn gateway_access<'a>(
+    fn hub_access<'a>(
         &'a self,
         caller: &'a orbit_extension::Caller,
     ) -> BoxFuture<'a, HostResult<bool>> {
-        self.gateway_access_checks
+        self.hub_access_checks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Only the operator node has Gateway access here.
+        // Only the operator node has Hub access here.
         let allowed = caller.node() == Some("operator");
         Box::pin(async move { Ok(allowed) })
     }
@@ -622,7 +622,7 @@ impl Host for Fake {
         Box::pin(async move { Ok(answer) })
     }
 
-    fn gateway_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
+    fn hub_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
         let projects = self.release_projects.lock().unwrap().clone();
         Box::pin(async move { Ok(projects) })
     }
@@ -865,7 +865,7 @@ impl Host for Fake {
             assert_eq!(call.instance_id, u64::try_from(INSTANCE).unwrap());
             self.called("task_history");
             self.history_calls.lock().unwrap().push(call.clone());
-            // As the Gateway's: only an awake task instance has a Conn session to read.
+            // As the Hub's: only an awake task instance has a Conn session to read.
             self.awake("conn.instance_unavailable")?;
             let delay = *self.history_delay.lock().unwrap();
             if let Some(delay) = delay {
@@ -913,7 +913,7 @@ impl Host for Fake {
             assert_eq!(call.instance_id, u64::try_from(INSTANCE).unwrap());
             self.called("task_work");
             self.work_reads.lock().unwrap().push(self.power());
-            // As the Gateway's: only an awake task instance has a Conn session to read.
+            // As the Hub's: only an awake task instance has a Conn session to read.
             self.awake("conn.instance_unavailable")?;
             if let Some(error) = self.work_failure.lock().unwrap().take() {
                 return Err(error);
@@ -1351,7 +1351,7 @@ impl Host for Fake {
                 error_code: None,
                 input: input.clone(),
             };
-            // As the Gateway does, `admit` writes in one transaction that rolls back whole when it refuses.
+            // As the Hub does, `admit` writes in one transaction that rolls back whole when it refuses.
             if let Err(refusal) = crate::tasks::transaction(admit(facts.id)).await {
                 facts.status = OperationStatus::Failed;
                 facts.error = Some(refusal.message.clone());
@@ -1499,7 +1499,7 @@ impl Host for Fake {
     }
 }
 
-/// The merge queue as Factory runs it for a published task.
+/// The merge queue as Tasks runs it for a published task.
 #[derive(Default)]
 struct MergeQueue {
     restores: Mutex<Vec<Commit>>,
@@ -1627,7 +1627,7 @@ impl TaskMergeQueue for MergeQueue {
     }
 }
 
-/// The test database with one [`Fake`] bound as the Gateway's Host, so live events and the steps both reach it, and a
+/// The test database with one [`Fake`] bound as the Hub's Host, so live events and the steps both reach it, and a
 /// [`MergeQueue`] that starts no round until a test gives it one.
 pub(crate) fn app() -> Application {
     crate::tests::app_with(register)
@@ -1693,7 +1693,7 @@ pub(crate) async fn fake(power: &'static str) -> Arc<Fake> {
     fake.into()
 }
 
-/// Mirror Gateway's power records for the Mac fixture, including failed
+/// Mirror Hub's power records for the Mac fixture, including failed
 /// wakes that leave the recorded power asleep.
 async fn mac_power(kind: &str, power: Option<&str>) -> HostResult<()> {
     tasks_store::sql("INSERT INTO operations (id, kind, status, params, finished_at)
@@ -1817,7 +1817,7 @@ fn feedback() -> GitHubFeedback {
     }
 }
 
-/// Records trusted feedback on `group`'s pull request and dispatches its fix-up round, as Factory does.
+/// Records trusted feedback on `group`'s pull request and dispatches its fix-up round, as Tasks does.
 async fn feedback_round(host: &Arc<dyn Host>, group: &Row) {
     assert_eq!(
         record_feedback(group.id, feedback()).await.unwrap(),
@@ -1939,7 +1939,7 @@ async fn a_failed_wake_flags_wake_failed_keeps_the_round_and_task_start_resumes_
     ));
     let task = tasks::find(group.id).await.unwrap();
     lifecycle::check_start(&task, Some(INSTANCE)).await.unwrap();
-    // A Gateway restart leaves the round to task:start instead of waking on its own.
+    // A Hub restart leaves the round to task:start instead of waking on its own.
     assert_eq!(
         recovery(
             group.id,
@@ -2166,9 +2166,9 @@ async fn a_step_during_a_running_sleep_waits_for_it_then_wakes(_app: Application
 }
 
 #[laravel::test(app = app)]
-async fn gateway_start_does_not_wait_for_a_wake_and_the_step_goes_out_after_it(_app: Application) {
+async fn hub_start_does_not_wait_for_a_wake_and_the_step_goes_out_after_it(_app: Application) {
     let group = task_with_instance().await;
-    // A turn the Gateway saved and never sent before it stopped.
+    // A turn the Hub saved and never sent before it stopped.
     let workflow = queue(&group, Role::Implementer, None, "Go.").await.unwrap();
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("asleep").await;
@@ -2176,10 +2176,10 @@ async fn gateway_start_does_not_wait_for_a_wake_and_the_step_goes_out_after_it(_
     *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
     let host = fake.host();
 
-    // The node is still carrying out the wake, and the Gateway's start goes on.
+    // The node is still carrying out the wake, and the Hub's start goes on.
     tokio::time::timeout(Duration::from_secs(5), Box::pin(reconcile(&host)))
         .await
-        .expect("the Gateway's start waited for the wake")
+        .expect("the Hub's start waited for the wake")
         .unwrap();
     assert!(!fake.calls().contains(&"task_turn"));
 
@@ -2214,7 +2214,7 @@ async fn a_turn_held_at_the_review_limit_wakes_nothing_until_task_start_releases
     let fake = fake("asleep").await;
     let host = fake.host();
 
-    // Neither a dispatch nor the Gateway's start sends the held turn, and nothing wakes the task instance for it.
+    // Neither a dispatch nor the Hub's start sends the held turn, and nothing wakes the task instance for it.
     dispatch_with_host(&host, group.id).await.unwrap();
     reconcile(&host).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4196,7 +4196,7 @@ async fn task_wake_alone_resumes_nothing_and_replays_by_request_id(_app: Applica
     .await;
     assert_eq!(again, first);
     assert_eq!(wake_operations(&fake), 1);
-    // Read access alone never wakes: a caller without Gateway access is refused before anything is recorded.
+    // Read access alone never wakes: a caller without Hub access is refused before anything is recorded.
     let refused = wake::explicit(
         Arc::clone(&host),
         &orbit_extension::Caller::Node("reader".into()),
@@ -4433,7 +4433,7 @@ async fn task_wake_job_refuses_a_task_instance_replaced_before_it_ran(_app: Appl
 }
 
 /// A workflow checkpoint (here the task's completion) still pulls each agent's metrics through Conn, stores them and
-/// prices usage that Conn did not cost from the model price in force. Reads never pull (see the Gateway's read tests).
+/// prices usage that Conn did not cost from the model price in force. Reads never pull (see the Hub's read tests).
 #[laravel::test(app = app)]
 async fn a_checkpoint_pulls_metrics_and_estimates_their_cost(_app: Application) {
     let group = task_with_instance().await;
@@ -4927,7 +4927,7 @@ async fn task_wake_on_a_publish_failed_task_retries_the_publication(_app: Applic
 /// After a restart, a publication step that no longer runs holds nothing, also on a task that only waits on its pull
 /// request without a flag: Resolve conflicts and parking see no publication in flight.
 #[laravel::test(app = app)]
-async fn gateway_start_clears_a_publication_step_that_no_longer_runs(_app: Application) {
+async fn hub_start_clears_a_publication_step_that_no_longer_runs(_app: Application) {
     let group = task_with_instance().await;
     published(&group).await;
     let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
@@ -4945,7 +4945,7 @@ async fn gateway_start_clears_a_publication_step_that_no_longer_runs(_app: Appli
 
 /// After a restart, an automatic publication the restart cut off runs again instead of flagging `publish_failed`.
 #[laravel::test(app = app)]
-async fn gateway_start_replays_an_interrupted_automatic_publication(_app: Application) {
+async fn hub_start_replays_an_interrupted_automatic_publication(_app: Application) {
     let group = task_with_instance().await;
     approved_unpublished(&group, Some(Uuid::new_v4())).await;
     let fake = fake("awake").await;

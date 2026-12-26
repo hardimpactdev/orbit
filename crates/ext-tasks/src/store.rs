@@ -1,4 +1,4 @@
-//! The extension's SQL on the Gateway's default connection. Every function joins the caller's transaction when there
+//! The extension's SQL on the Hub's default connection. Every function joins the caller's transaction when there
 //! is one.
 
 pub(crate) mod card;
@@ -42,7 +42,7 @@ pub(crate) fn sql(sql: &'static str) -> Result<Query<'static>> {
     Ok(laravel::db::default_connection()?.query(sql))
 }
 
-/// The Gateway's stored time format, so stored times sort and compare as text.
+/// The Hub's stored time format, so stored times sort and compare as text.
 pub(crate) fn ts(t: DateTime<Utc>) -> String {
     t.format("%F %T%.f%:z").to_string()
 }
@@ -1102,7 +1102,7 @@ pub(crate) async fn wait_linux_capacity(
 }
 
 /// Clears any recorded wait and Linux queue entry once core has admitted the clone, while keeping
-/// `start_requested_at` until provisioning finishes so a Gateway restart still resumes.
+/// `start_requested_at` until provisioning finishes so a Hub restart still resumes.
 pub(crate) async fn clear_wait(task: i64) -> Result<bool> {
     if sql("UPDATE task_start_queue SET waiting_code=NULL, waiting_message=NULL, waiting_since=NULL, queued_at=NULL
         WHERE task_id=?1 AND waiting_code IS NOT NULL")?.bind(task).update().await? > 0 {
@@ -1480,7 +1480,7 @@ pub(crate) async fn release_refused_slot(task: i64, instance: i64) -> Result<()>
 }
 
 /// A stopped VM keeps its placement. Power alone cannot prove the VM stopped:
-/// a failed or interrupted wake can start it before Gateway records it awake.
+/// a failed or interrupted wake can start it before Hub records it awake.
 /// Test the binding, active claims and last power order in the release itself.
 pub(crate) async fn release_parked_slot(task: i64, instance: i64) -> Result<bool> {
     Ok(sql(
@@ -1584,7 +1584,7 @@ fn may_hold(node: &NodeFacts, template: &str) -> bool {
     node.vm_templates.is_empty() || node.vm_templates.iter().any(|name| name == template)
 }
 
-/// Called inside the Gateway transaction that claims the queued template refresh `operation`. Goes
+/// Called inside the Hub transaction that claims the queued template refresh `operation`. Goes
 /// through all queued refreshes, oldest first, and gives each its Mac when:
 /// - the Mac reports the template, and no older refresh waits for the same Mac;
 /// - no start queued before it can use that Mac;
@@ -1685,7 +1685,7 @@ async fn failed_vm_remains(node: &str) -> Result<bool> {
     .unwrap_or(false))
 }
 
-/// Called inside the Gateway transaction that sends the held template refresh: the Mac runs and
+/// Called inside the Hub transaction that sends the held template refresh: the Mac runs and
 /// keeps no task VM. The Mac's own inspection then judges the template. A parked VM still owns its
 /// placement, even after returning its running slot. Starts that did not reach the Mac cannot reach
 /// it while the refresh holds it. Refuses

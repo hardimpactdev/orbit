@@ -323,11 +323,11 @@ pub(crate) fn arguments(prior: impl IntoIterator<Item = String>, launch: &Launch
     let mut args = Vec::new();
     let mut prior = prior.into_iter();
     while let Some(arg) = prior.next() {
-        if arg == crate::commander_transition::UPDATE_FROM_FLAG {
+        if arg == crate::app_transition::UPDATE_FROM_FLAG {
             prior.next();
             continue;
         }
-        if arg == crate::commander_transition::WAIT_FLAG {
+        if arg == crate::app_transition::WAIT_FLAG {
             continue;
         }
         if arg.starts_with(FLAG_PREFIX) {

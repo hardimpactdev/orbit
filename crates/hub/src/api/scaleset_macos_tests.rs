@@ -62,8 +62,8 @@ use uuid::Uuid;
 
 use crate::api::resource_tests::instance_environment::logs;
 use crate::api::tests::{
-    GatewayRequests, TestState, assert_operations_hold_none_of, call, operation_count,
-    record_serving, state,
+    HubRequests, TestState, assert_operations_hold_none_of, call, operation_count, record_serving,
+    state,
 };
 use crate::bus;
 use crate::db;
@@ -1611,7 +1611,7 @@ async fn overlapping_two_jobs_same_repo_distinct_labels_simultaneous_completion_
                 assert_eq!(run_ids.len(), 2);
                 assert_ne!(
                     run_ids[0], run_ids[1],
-                    "shared GitHub workflow_run_id must still dispatch distinct internal run_ids to Technician"
+                    "shared GitHub workflow_run_id must still dispatch distinct internal run_ids to Orbit Agent"
                 );
             }
             let rec_c = mdb::get_assignment(op_c.parse().unwrap())
@@ -2521,7 +2521,7 @@ async fn orphan_stale_job_and_shared_label_in_rest_attempt_fail_closed() {
     }
 
     let app = build_app(&gh, policy_single_repo(), |_, _, _| {
-        panic!("stale/orphan/ambiguous jobs must never dispatch to Technician")
+        panic!("stale/orphan/ambiguous jobs must never dispatch to Orbit Agent")
     });
 
     app.scope(async || {
@@ -2627,7 +2627,7 @@ async fn independent_cancellation_fenced_prestart_clears_slot_while_timeout_quar
         if kind == CancelOrder::KIND {
             let target_order = params["id"].as_str().unwrap_or_default().to_owned();
             cc.lock().unwrap().push(target_order);
-            // Prove pre-start fence: Technician never created a worker for the cancelled order!
+            // Prove pre-start fence: Orbit Agent never created a worker for the cancelled order!
             return orbit_proto::ActionResult::success(
                 Uuid::new_v4(),
                 serde_json::to_value(CancelOrderReply::Fenced).unwrap(),
@@ -2713,7 +2713,7 @@ async fn independent_cancellation_fenced_prestart_clears_slot_while_timeout_quar
             AssignmentPhase::Cleaned
         );
 
-        // Cancel running A -> Technician answers `CancelOrderReply::Fenced` -> A immediately
+        // Cancel running A -> Orbit Agent answers `CancelOrderReply::Fenced` -> A immediately
         // verifies cleanup WITHOUT needing a worker receipt and frees slot 0 for waiting C!
         let rec_a_before = mdb::get_assignment(op_a.parse().unwrap())
             .await
@@ -2818,7 +2818,7 @@ async fn denial_cases_opt_in_public_sabre_fork_untrusted_job_bad_actor_and_visib
     //    and refuses opt_in=false, public repo, Sabre fixture, Incus fields, and secrets with 422.
     let gh_disabled = SyntheticGitHub::start();
     let app_disabled = build_app(&gh_disabled, MacosNativePolicy::disabled(), |_, _, _| {
-        unreachable!("no Technician order may be dispatched on denial")
+        unreachable!("no Orbit Agent order may be dispatched on denial")
     });
     app_disabled
         .scope(async || {
@@ -2880,7 +2880,7 @@ async fn denial_cases_opt_in_public_sabre_fork_untrusted_job_bad_actor_and_visib
     //    live visibility flip to public all fail closed with ZERO JIT minted and ZERO orders!
     let gh = SyntheticGitHub::start();
     let app = build_app(&gh, policy_single_repo(), |_, _, _| {
-        panic!("no Technician order may ever be dispatched for denied jobs")
+        panic!("no Orbit Agent order may ever be dispatched for denied jobs")
     });
     app.scope(async || {
         let s = state(&app).await;
@@ -3449,7 +3449,7 @@ async fn lost_reply_and_mismatched_cleanup_evidence_quarantine_only_affected_slo
             .unwrap()
             .unwrap();
 
-        // Simulate a lost Technician reply for A while B continues running on slot 1!
+        // Simulate a lost Orbit Agent reply for A while B continues running on slot 1!
         assert!(s.bus.lose_order_reply(rec_a.order_id.as_deref().unwrap()));
 
         let done_a = finished_within(&s, &op_a, Duration::from_secs(10)).await;
@@ -3496,7 +3496,7 @@ async fn lost_reply_and_mismatched_cleanup_evidence_quarantine_only_affected_slo
         assert_eq!(occ_mid.quarantined_slots, 1);
         assert_eq!(occ_mid.free_slot, Some(1));
 
-        // Now run C on slot 1; Technician returns mismatched MacosCleanupEvidence -> quarantines
+        // Now run C on slot 1; Orbit Agent returns mismatched MacosCleanupEvidence -> quarantines
         // slot 1 too so both slots are quarantined!
         agent.hold(false);
         gh.state.lock().unwrap().enqueue_for_label(
@@ -3552,7 +3552,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
     let session_id_b = Uuid::new_v4().to_string();
     {
         let mut st = gh.state.lock().unwrap();
-        // Set A + idle runner A (Technician will reply `Fenced` -> cleans on restart!).
+        // Set A + idle runner A (Orbit Agent will reply `Fenced` -> cleans on restart!).
         st.scale_sets.insert(
             set_id_a,
             MockScaleSet {
@@ -3804,7 +3804,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
             .unwrap()
             .insert(order_b.clone(), CancelOrderReply::Recovering);
 
-        // 1. Trigger Gateway startup resume!
+        // 1. Trigger Hub startup resume!
         crate::operations::resume(&s).await.unwrap();
 
         // Waiting assignment cleans with no replay.
@@ -3820,7 +3820,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
             AssignmentPhase::Cleaned
         );
 
-        // Seed 2 (Fenced pre-start + idle runner) cleans BOTH Technician and Hub on restart!
+        // Seed 2 (Fenced pre-start + idle runner) cleans BOTH Orbit Agent and Hub on restart!
         let done_a = finished_within(&s, &op_a_id.to_string(), Duration::from_secs(10)).await;
         assert_eq!(done_a["error_code"], "scaleset.interrupted_recovered");
         assert_eq!(
@@ -3867,7 +3867,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
                 .all(|r| r.kind != action::CI_SCALESET_RUN)
         );
 
-        // 2. While runner B is STILL busy and Technician is Recovering, a fresh admission on label
+        // 2. While runner B is STILL busy and Orbit Agent is Recovering, a fresh admission on label
         //    B runs pre-admission recovery and stays 409 ci.scaleset_quarantined without deleting!
         let (st_still_q, b_still_q) = call(
             &s,
@@ -3880,7 +3880,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
         assert_eq!(b_still_q["error"]["code"], "ci.scaleset_quarantined");
         assert!(!gh.state.lock().unwrap().runners[&runner_id_b].deleted);
 
-        // A recovered Technician answers the expired probe with the failed job plus cleanup
+        // A recovered Orbit Agent answers the expired probe with the failed job plus cleanup
         // proof. This fixture is also checked against a real post-restart agent journal answer.
         let verified_journal_receipt: orbit_proto::ActionResult =
             serde_json::from_str(include_str!(

@@ -1,4 +1,4 @@
-//! `/mcp`: the T3 tool server that agents inside a thread, and outside callers such as Orbit's
+//! `/mcp`: the upstream tool server that agents inside a thread, and outside callers such as Orbit's
 //! Swamp, call over MCP's Streamable HTTP transport. `README.md` maps the TypeScript boundary
 //! this reproduces.
 //!
@@ -113,7 +113,7 @@ pub struct McpConfig {
     /// The server settings, for the environment preference tools.
     pub settings: Option<SettingsPort>,
     /// The server's GitHub pull request panel; without it the watch and guide tools answer
-    /// as T3 does when no host can be read.
+    /// as upstream does when no host can be read.
     pub pull_requests: Option<PullRequestHost>,
     /// `sourceControl.cloneRepository` (`SourceControlRepositoryService`), for
     /// `conn_project_clone`; without it the tool answers that the operation could not run.
@@ -214,7 +214,7 @@ fn endpoint(address: SocketAddr) -> String {
 /// Who calls. The route authenticates; the service only reads this.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Caller {
-    /// An agent T3 started, with the token [`McpService::issue_thread_credential`] issued.
+    /// An agent upstream started, with the token [`McpService::issue_thread_credential`] issued.
     Thread(ThreadCaller),
     /// A bearer session from outside a thread: a paired device, `t3 auth session issue`.
     Client(ClientCaller),
@@ -251,7 +251,7 @@ pub struct ClientCaller {
     /// A native bearer session's scopes (`None` for an MCP OAuth client, whose access level
     /// decides). Tools that change settings or links check them, as the RPC methods do.
     pub scopes: Option<Vec<String>>,
-    /// A native session the Orbit Gateway holds for another environment's Node
+    /// A native session the Orbit Hub holds for another environment's Node
     /// (`orbit-held-session`). Like a peer link it acts for that environment's agents, but it
     /// is not fenced: Orbit's node access grants it.
     pub orbit_held: bool,
@@ -304,14 +304,14 @@ impl std::fmt::Debug for McpServerEntry {
     }
 }
 
-/// T3 waits can block for an hour; providers' own MCP timeouts must stay above that.
+/// Upstream waits can block for an hour; providers' own MCP timeouts must stay above that.
 pub const TOOL_TIMEOUT_SECS: u64 = 65 * 60;
 pub const SERVER_NAME: &str = "conn";
 
 pub use conn_provider::{AGENT_INSTRUCTIONS, CLAUDE_INSTRUCTIONS, DEVICE_INSTRUCTIONS};
 
 /// One tool's advertised definition, as one JSON line whose keys keep the contract's order.
-/// The `t3 thread` CLI prints results in that order, as the T3 CLI does after decoding them.
+/// The `t3 thread` CLI prints results in that order, as the upstream CLI does after decoding them.
 pub fn tool_definition(name: &str) -> Option<&'static str> {
     catalog::line(name)
 }
@@ -405,7 +405,7 @@ impl McpService {
         Ok(())
     }
 
-    /// A worktree launch's setup script, as T3's launch preparation runs it
+    /// A worktree launch's setup script, as upstream's launch preparation runs it
     /// (`ThreadLaunchService.prepareInBackground` → `runForThread` with `observeCompletion`):
     /// the project's `runOnWorktreeCreate` script in terminal `setup-<id>`, followed to its
     /// end, its output lines handed to `on_line`. `None` when the project has no such script
@@ -625,7 +625,7 @@ impl McpService {
     }
 
     /// Whether the credential of `provider_session_id` still works and was issued for what
-    /// `request` asks (T3's `prepareMcpSession` reuse check).
+    /// `request` asks (upstream's `prepareMcpSession` reuse check).
     pub fn thread_credential_fits(
         &self,
         provider_session_id: &str,

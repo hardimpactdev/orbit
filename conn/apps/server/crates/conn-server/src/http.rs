@@ -120,7 +120,7 @@ async fn laravel_parity(
     response
 }
 
-/// Packaged T3 allows any origin: credentials are bearer tokens, never cookies.
+/// Packaged upstream allows any origin: credentials are bearer tokens, never cookies.
 async fn cors(request: Request, next: Next) -> Response {
     let mut response = if request.method() == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
@@ -293,7 +293,7 @@ async fn ws(
         let _ws_guard = ws_guard;
         let Ok(socket) = socket.await else { return };
         let _connected = auth.connect(&session_id);
-        // A revoked session loses its open sockets at once, as with the T3 server. Revocation
+        // A revoked session loses its open sockets at once, as with the upstream server. Revocation
         // closes the session's gate, so the session drops its calls and queued frames and ends
         // with `1008 access revoked`: clients tell withdrawn access from a dropped connection.
         let watch = async {
@@ -524,7 +524,7 @@ mod tests {
         assert_eq!(status, 200);
     }
 
-    /// A stored, historical code for a session the Orbit Gateway holds, with the standard
+    /// A stored, historical code for a session the Orbit Hub holds, with the standard
     /// scopes: the pairing that still grants a session that may enter (plan 227). No route
     /// issues one any more.
     fn held_code(auth: &AuthStore, ttl_ms: u64) -> auth::IssuedPairingCode {
@@ -826,7 +826,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A session the Orbit Gateway holds for another environment (CLI-issued under the held
+    /// A session the Orbit Hub holds for another environment (CLI-issued under the held
     /// subject) enters `/mcp` whatever the retired `linkedEnvironmentsEnabled` setting says; an
     /// ordinary device session is still refused with 401.
     #[tokio::test(flavor = "current_thread")]
@@ -881,7 +881,7 @@ mod tests {
             "an ordinary pairing session enters nowhere: {reply}"
         );
         let (status, reply) = open(admin.clone()).await;
-        assert_eq!(status, 200, "the Gateway's own session is no link: {reply}");
+        assert_eq!(status, 200, "the Hub's own session is no link: {reply}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1018,12 +1018,12 @@ mod tests {
                 .token
         }
 
-        /// The admin session Orbit's Technician issues for the Orbit Gateway.
-        fn gateway(&self) -> String {
+        /// The admin session Orbit's Orbit Agent issues for the Orbit Hub.
+        fn hub(&self) -> String {
             self.cli(None, "Orbit Gateway", Self::standard())
         }
 
-        /// Spends `credential` at `/oauth/token`, as the Gateway and the desktop do: (status, body).
+        /// Spends `credential` at `/oauth/token`, as the Hub and the desktop do: (status, body).
         async fn exchange(&self, credential: &str, label: &str) -> (u16, String) {
             let enc = conn_support::ids::encode_component;
             let form = format!(
@@ -1037,13 +1037,13 @@ mod tests {
             call(self.addr, INCOMING_EXCHANGE, &form).await
         }
 
-        /// The Gateway's host held session, as the Technician issues it with this server's CLI
+        /// The Hub's host held session, as the Orbit Agent issues it with this server's CLI
         /// (`auth session issue`, under the host held subject).
         fn host_held(&self, label: &str, scopes: Vec<String>) -> String {
             self.cli(Some(auth::SUBJECT_ORBIT_HELD), label, scopes)
         }
 
-        /// The Gateway's instance held session, as the Node agent issues it
+        /// The Hub's instance held session, as the Node agent issues it
         /// (`conn.session_issue`): CLI-issued under `orbit-held-<UUID>`.
         fn instance_held(&self) -> String {
             let subject = format!("orbit-held-{}", conn_support::uuid_v4().replace('-', ""));
@@ -1320,7 +1320,7 @@ mod tests {
 
     /// Sessions from an ordinary pairing code are obsolete under plan 227. On every incoming
     /// route they are refused: `/mcp`, `/ws` by bearer, ticket issue, protected HTTP. A client
-    /// label that copies the Gateway's or a held session's changes nothing, and the refusal
+    /// label that copies the Hub's or a held session's changes nothing, and the refusal
     /// creates, extends, revokes or marks nothing. The old client may still log out.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_refuses_ordinary_pairing_sessions() {
@@ -1396,15 +1396,15 @@ mod tests {
         assert_eq!(status, 200, "outside agent: {reply}");
     }
 
-    /// `POST /api/auth/pairing-token` is gone: Station mints no pairing code over HTTP. Hub held
-    /// sessions come from the CLI (`auth session issue`), and Station offers no peer-link
+    /// `POST /api/auth/pairing-token` is gone: Conn Server mints no pairing code over HTTP. Hub held
+    /// sessions come from the CLI (`auth session issue`), and Conn Server offers no peer-link
     /// pairing. An ordinary, an `orbitHeld` and a `purpose: "peer-link"` request all get the
-    /// empty 404 of an unknown route, from any caller, the Gateway's own admin session with
+    /// empty 404 of an unknown route, from any caller, the Hub's own admin session with
     /// every scope included. None issues a code or changes any grant.
     #[tokio::test(flavor = "current_thread")]
     async fn pairing_token_route_absent_for_every_request_and_caller() {
         let server = Incoming::start("pairing-token-absent", true).await;
-        let admin = server.gateway();
+        let admin = server.hub();
         let held = server.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
         let instance = server.instance_held();
         let bodies = [
@@ -1422,7 +1422,7 @@ mod tests {
             r#"{"access":"auto","purpose":"peer-link","orbitHeld":true}"#,
         ];
         let callers = [
-            ("gateway admin", Some(admin.as_str())),
+            ("Hub admin", Some(admin.as_str())),
             ("host held", Some(held.as_str())),
             ("instance held", Some(instance.as_str())),
             ("anonymous", None),
@@ -1441,11 +1441,11 @@ mod tests {
         assert!(server.auth.pairing_links().is_empty(), "a code was issued");
     }
 
-    /// The Gateway's admin bearer (`access:write`, as Orbit's Technician issues it) cannot mint
+    /// The Hub's admin bearer (`access:write`, as Orbit's Orbit Agent issues it) cannot mint
     /// a credential at `/api/auth/pairing-token` in any form: the route is not registered, so
     /// the path is not served at all.
     #[tokio::test]
-    async fn pairing_token_route_absent_with_a_gateway_admin_bearer() {
+    async fn pairing_token_route_absent_with_a_hub_admin_bearer() {
         assert!(!controllers::is_registered_path("/api/auth/pairing-token"));
         let (addr, auth) = serve().await;
         let admin = auth
@@ -1472,8 +1472,8 @@ mod tests {
         assert!(auth.pairing_links().is_empty());
     }
 
-    /// Both kinds of session the Orbit Gateway holds enter every route: a host's
-    /// (`orbit-held-session`, CLI-issued by the Technician) and an
+    /// Both kinds of session the Orbit Hub holds enter every route: a host's
+    /// (`orbit-held-session`, CLI-issued by the Orbit Agent) and an
     /// instance's (`orbit-held-<UUID>`, CLI-issued by the Node agent). Both enter `/mcp` whether
     /// the retired Linked environments setting is on or off. An MCP session stays with the
     /// principal that opened it.
@@ -1522,10 +1522,10 @@ mod tests {
             "the host session used the instance's MCP session"
         );
 
-        // With the retired setting off, both held sessions and the Gateway's own session still
+        // With the retired setting off, both held sessions and the Hub's own session still
         // enter `/mcp`, each isolated to its own MCP session.
         let off = Incoming::start("hub-off", false).await;
-        let admin = off.gateway();
+        let admin = off.hub();
         let host = off.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
         let instance = off.instance_held();
         let mut off_sessions = Vec::new();
@@ -1547,17 +1547,17 @@ mod tests {
             "the instance session used the host's MCP session while links were off"
         );
         let (status, _, reply) = off.mcp(Some(&admin), None, INCOMING_INIT).await;
-        assert_eq!(status, 200, "the Gateway's session: {reply}");
+        assert_eq!(status, 200, "the Hub's session: {reply}");
     }
 
-    /// The supported Gateway lifecycle, and the refusals around it: a held session needs the
+    /// The supported Hub lifecycle, and the refusals around it: a held session needs the
     /// scopes a route asks; an absent or unknown identity
     /// is refused; a revoked held session loses its routes, its tickets and its open socket;
-    /// the Gateway logs out last.
+    /// the Hub logs out last.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_withdraws_revoked_hub_sessions_and_their_tickets() {
         let server = Incoming::start("lifecycle", true).await;
-        let admin = server.gateway();
+        let admin = server.hub();
         assert!(server.auth.has_session_labeled("Orbit Gateway").unwrap());
 
         let held = server.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
@@ -1588,7 +1588,7 @@ mod tests {
         assert_eq!(server.mcp(Some(&unknown), None, INCOMING_INIT).await.0, 401);
 
         // Revocation: two Hub sessions, A (`held`) and B, each hold an open socket that
-        // completes authenticated requests. The Gateway lists A and revokes it.
+        // completes authenticated requests. The Hub lists A and revokes it.
         let held_b = server.host_held("mini via Orbit 9c0d1e2f", Incoming::standard());
         let (_, ticket) = server.ticket(Some(&held)).await;
         let ticket = ticket.unwrap();
@@ -1671,7 +1671,7 @@ mod tests {
         assert_eq!(server.ws(ticket_b.as_deref(), None).await, 101);
         assert_eq!(ws_ask(&mut socket_b, "b-4").await, "b-4");
 
-        // The Gateway logs out last; then its session is gone too.
+        // The Hub logs out last; then its session is gone too.
         let (status, reply) = server.http("POST /api/auth/logout", Some(&admin), "").await;
         assert_eq!(status, 200, "{reply}");
         assert_eq!(
@@ -1782,9 +1782,9 @@ mod tests {
             401
         );
 
-        // Registration: the Gateway's session is what peers look for.
+        // Registration: the Hub's session is what peers look for.
         assert!(!server.auth.has_session_labeled("Orbit Gateway").unwrap());
-        let admin = server.gateway();
+        let admin = server.hub();
         assert!(server.auth.has_session_labeled("Orbit Gateway").unwrap());
         assert_eq!(
             server
@@ -1859,7 +1859,7 @@ mod tests {
     }
 
     /// A refused caller opens no MCP session and cannot use another principal's: not an ordinary
-    /// pairing session (even one that names itself the Gateway), not a stored peer link, with
+    /// pairing session (even one that names itself the Hub), not a stored peer link, with
     /// or without an `mcp-session-id`. The Hub session whose id they name stays usable.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_gives_refused_callers_no_mcp_session_and_no_hold_on_anothers() {
@@ -1928,7 +1928,7 @@ mod tests {
         assert_eq!(server.ws(None, Some(&credential)).await, 401);
         assert_eq!(server.ticket(Some(&credential)).await.0, 401);
         assert_eq!(server.grants(), before);
-        // A client label alone does not grant Gateway access.
+        // A client label alone does not grant Hub access.
         let desktop = server.cli(None, "Orbit Gateway", Incoming::standard());
         assert!(server.signed_in(&desktop).await);
         let after_issue = server.grants();
@@ -2048,7 +2048,7 @@ mod tests {
             ("no-peers", None, false),
         ] {
             let server = Incoming::start_with(&format!("orbit-{mode}"), links_on, with_peers).await;
-            let admin = server.gateway();
+            let admin = server.hub();
             let host = server.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
             let instance = server.instance_held();
 
@@ -2553,7 +2553,7 @@ mod tests {
         // An unknown thread is a plain 404, never the structured not-found error.
         let (status, body) = get("/api/orchestration/threads/nope", &[header, &bearer]).await;
         assert_eq!((status, body.as_str()), (404, ""));
-        // The transcript route answers T3's structured not-found error, and needs the same
+        // The transcript route answers upstream's structured not-found error, and needs the same
         // header and bearer.
         let transcript = "/api/orchestration/threads/nope/transcript";
         assert_eq!(get(transcript, &[&bearer]).await.0, 400);
@@ -4227,7 +4227,7 @@ done
             async move { call(addr, &head, &body).await }
         };
 
-        // Two host held sessions the Technician issued with the CLI: one until revoked, and a
+        // Two host held sessions the Orbit Agent issued with the CLI: one until revoked, and a
         // 30-day one with a narrower grant.
         let held_session = |scopes: &[&str], ttl_ms| {
             auth.issue_session(auth::SessionRequest {
@@ -5421,7 +5421,7 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Station offers no peer-link sign-in: registering with the peer-link software id is
+    /// Conn Server offers no peer-link sign-in: registering with the peer-link software id is
     /// refused whether the retired Linked environments setting is unset, off or on, and never
     /// asks Orbit for a session. An ordinary registration still works in each case.
     #[tokio::test]
@@ -5571,7 +5571,7 @@ done
             .unwrap()
             .to_owned();
 
-        // 2. Issue an app approval code (as T3 carries one over) and approve with
+        // 2. Issue an app approval code (as upstream carries one over) and approve with
         // `x-forwarded-proto: https`. An ordinary pairing code signs in no MCP client since
         // plan 227 (`incoming_access_refuses_an_ordinary_pairing_code_at_mcp_sign_in`).
         let pairing = auth
@@ -5641,7 +5641,7 @@ done
     }
 
     /// An ordinary pairing code signs in no MCP OAuth client (plan 227), even one labelled as
-    /// the Gateway: the decision refuses it at every access, mints no authorization code,
+    /// the Hub: the decision refuses it at every access, mints no authorization code,
     /// leaves the code unspent and adds no session.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_refuses_an_ordinary_pairing_code_at_mcp_sign_in() {

@@ -3,7 +3,7 @@
 
 use super::{
     MAX_CONFLICT_ATTEMPTS, MAX_PROFILE_PANELS, OrbitProfileClient, OrbitProfileSettings,
-    PANELS_SECTION, ProfileError, ProfileResult, SectionPatch, gateway_value, invalid,
+    PANELS_SECTION, ProfileError, ProfileResult, SectionPatch, hub_value, invalid,
 };
 use crate::panels::{
     OrbitPanelDescriptor, decode_panel, is_valid_panel_url, panel_to_wire, panel_url_origin,
@@ -180,12 +180,12 @@ impl ProfilePanelEdit {
             Self::OrbitProject(s) => ("orbitProject", s.clone().map(Value::String)),
         };
         let (key, value) = field;
-        let normalized = value.map(|v| gateway_value(&v));
+        let normalized = value.map(|v| hub_value(&v));
         Ok((key, normalized))
     }
 }
 
-/// Parse an in-memory settings document. Gateway reads retain the raw tokens via
+/// Parse an in-memory settings document. Hub reads retain the raw tokens via
 /// [`OrbitProfileSettings::profile_panels`].
 pub fn parse_profile_panels(value: &Value) -> Option<ProfilePanelsSection> {
     ProfilePanelsSection::from_json(&value.to_string())

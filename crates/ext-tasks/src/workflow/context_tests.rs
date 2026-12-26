@@ -408,7 +408,7 @@ fn a_passing_check_states_its_report_output_and_how_to_use_them() {
     ));
     for expected in [
         &format!(
-            "- Verified check observations (from the Gateway, for delivery handoff 7 of {CANDIDATE}):"
+            "- Verified check observations (from the Hub, for delivery handoff 7 of {CANDIDATE}):"
         ),
         "  - Ran: the Project's task_check command.",
         "  - Status: passed, exit code 0",
@@ -557,7 +557,7 @@ fn dispatch_policy_the_output_tail_is_bounded_and_redacted() {
     assert!(prompt.contains("| line 39\n"), "{prompt}");
 }
 
-/// Records a delivery handoff of `commit` in `work` and the Gateway check that settled it.
+/// Records a delivery handoff of `commit` in `work` and the Hub check that settled it.
 async fn kept_check(group: i64, work: i64, commit: &Commit, status: &str) -> i64 {
     let agent = store::agent_for(group, Role::Implementer).await.unwrap();
     let handoff = tasks_store::sql(
@@ -648,7 +648,7 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
     let prompt = review_prompt(&group, context::Pins::default()).await;
     for expected in [
         &format!(
-            "- Verified check observations (from the Gateway, for delivery handoff {handoff} of {CANDIDATE}):"
+            "- Verified check observations (from the Hub, for delivery handoff {handoff} of {CANDIDATE}):"
         ),
         "  - Status: passed, exit code 0",
         "    - orbit / passed step: passed",

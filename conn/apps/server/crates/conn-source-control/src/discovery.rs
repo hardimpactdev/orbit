@@ -77,7 +77,7 @@ impl ProbeOutput {
     }
 }
 
-/// Why a probe child gave no output, with the T3 error's `message` as `detail`.
+/// Why a probe child gave no output, with the upstream error's `message` as `detail`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeFailure {
     /// The executable is not on `PATH` (`isMissingExecutable`).
@@ -155,7 +155,7 @@ fn cap(text: String) -> String {
     out
 }
 
-/// Runs one probe child as `VcsProcess.run` would, mapping failures to the T3 error messages.
+/// Runs one probe child as `VcsProcess.run` would, mapping failures to the upstream error messages.
 pub async fn run_probe(command: ProbeCommand<'_>) -> Result<ProbeOutput, ProbeFailure> {
     let cwd_text = command.cwd.to_string_lossy().into_owned();
     let mut git = GitCommand::host_cli(

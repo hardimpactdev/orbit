@@ -3,7 +3,7 @@ title: "Providers"
 description: "Official-protocol adapters for Claude, Codex, and ACP agents inside conn-provider, isolated by conn-provider-support."
 ---
 
-Conn Server treats every coding-agent provider as a strict protocol boundary defined by `apps/server/crates/conn-provider`. The guiding rule in `apps/server/AGENTS.md` is simple: **speak only the official protocol or SDK**, match upstream T3 byte-for-byte on what the provider sees, and **never read, store, or proxy a provider's credentials** inside Conn Server.
+Conn Server treats every coding-agent provider as a strict protocol boundary defined by `apps/server/crates/conn-provider`. The guiding rule in `apps/server/AGENTS.md` is simple: **speak only the official protocol or SDK**, match upstream byte-for-byte on what the provider sees, and **never read, store, or proxy a provider's credentials** inside Conn Server.
 
 ## Provider matrix
 
@@ -32,7 +32,7 @@ Rather than reimplementing private vendor wire protocols in Rust, SDK-based prov
 - Started lazily when the first SDK-backed session launches and shut down automatically after the last session ends — preserving Conn Server's ~4.5 MiB idle RSS when no Claude turn is running.
 - Streams root text deltas to Conn Server as compact `{"t":"d"}` frames instead of nested JSON events. On Linux it reads the Claude CLI's process tree from the CLI's transient systemd `.scope` (`cgroup.procs`) instead of polling `ps`.
 - Run `(cd apps/server/helpers/sdk-host && npm ci)` once in a fresh checkout before launching real Claude sessions.
-- Verified with stub-CLI conformance checks (`crates/conn-provider-claude/tools/conformance/run.sh`) asserting identical `argv`, environment, and stdin framing against the upstream T3 server, plus transcript replay (`tools/t3-replay/run.sh`).
+- Verified with stub-CLI conformance checks (`crates/conn-provider-claude/tools/conformance/run.sh`) asserting identical `argv`, environment, and stdin framing against the upstream server, plus transcript replay (`tools/t3-replay/run.sh`).
 
 ## ACP MCP bridge
 
@@ -46,7 +46,7 @@ The presence-driven `WarmPool` (`CONN_WARM_POOL`) removes cold CLI start-up from
 
 - **Capabilities & models:** `orchestrator_capabilities` exposes each provider's available instances, models, and effort/thinking options from the live server snapshot (`ServerConfig.providers`).
 - **Vendor release maintenance:** The monorepo-root skill `.agents/skills/audit-ai-cli-providers/SKILL.md` checks new vendor releases of Codex, Claude Code, the Claude Agent SDK, Grok Unified, Antigravity and the AI Router, and new models, against Conn's own drivers and stand-in vendor services. It records what it approves in Orbit's `core.yaml`, or only reports. The vendor's official CLI or SDK is the reference.
-- **Optional T3 comparison:** Conn keeps upstream T3 comparisons out of normal builds and CI. The same skill runs `apps/server/tools/audit.sh` against a separate pinned `CONN_T3_CHECKOUT` as a reference check. A T3 difference is a candidate to verify against the vendor, never a reason to port T3-only server machinery.
+- **Optional upstream comparison:** Conn keeps upstream comparisons out of normal builds and CI. The same skill runs `apps/server/tools/audit.sh` against a separate pinned `CONN_UPSTREAM_CHECKOUT` as a reference check. An upstream difference is a candidate to verify against the vendor, never a reason to port T3-only server machinery.
 
 ## Next steps
 

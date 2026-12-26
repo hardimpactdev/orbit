@@ -23,7 +23,7 @@ use tokio::{
 use tower::ServiceExt as _;
 
 use super::*;
-use crate::{api::tests::GatewayRequests as _, db, nats_auth::tests::Live};
+use crate::{api::tests::HubRequests as _, db, nats_auth::tests::Live};
 
 const NODE: &str = "model-node";
 const PROD_NODE: &str = "prod-node";
@@ -80,15 +80,15 @@ async fn expect_operation(app: &laravel::Application, operation: &Value, kind: &
 
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconnect() {
+async fn live_nats_bridge_models_and_grok_follow_hub_guard_pushes_and_reconnect() {
     let key = nkeys::KeyPair::new_user();
     let prod_key = nkeys::KeyPair::new_user();
     let live = Live::start(&[(NODE, &key), (PROD_NODE, &prod_key)]).await;
     // The test auth callout expects alt, and the HTTP relay checks the application's prefix.
     let prefix = "alt";
-    let nats = live.gateway.clone();
-    let gateway = bind().await;
-    let relay_address = gateway.local_addr().unwrap();
+    let nats = live.hub.clone();
+    let hub = bind().await;
+    let relay_address = hub.local_addr().unwrap();
     let app = crate::app::testing_mcp_with(move |state| {
         state.nats = nats.clone();
         state.subject_prefix = prefix.into();
@@ -149,7 +149,7 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
             .statement().await.unwrap();
 
         let router = app.clone().into_router().layer(Extension(ConnectInfo(peer)));
-        let gateway = tokio::spawn(async move { axum::serve(gateway, router).await.unwrap() });
+        let hub = tokio::spawn(async move { axum::serve(hub, router).await.unwrap() });
 
         let store = GuardStore::open(state.nats.clone(), prefix).await.unwrap();
         let model_policy = |model: &str| [(container.clone(), [model.to_owned()].into())].into();
@@ -163,7 +163,7 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
                 assert_eq!(error.kind(), async_nats::RequestErrorKind::NoResponders);
             }
         };
-        // The Gateway publishes on another connection. Wait for the broker to
+        // The Hub publishes on another connection. Wait for the broker to
         // register the subscription and observe each reconciliation separately.
         let mut updates = config_client.subscribe(activation_changed(prefix)).await.unwrap();
         Live::node_synced(&config_client, NODE).await;
@@ -188,9 +188,9 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
             );
         }
 
-        let mut requested = live.gateway.subscribe(snapshot_subject(prefix, NODE)).await.unwrap();
+        let mut requested = live.hub.subscribe(snapshot_subject(prefix, NODE)).await.unwrap();
         // Confirm this subscription before the forwarder sends its one initial request.
-        live.gateway.request("$JS.API.INFO", Bytes::new()).await.unwrap();
+        live.hub.request("$JS.API.INFO", Bytes::new()).await.unwrap();
         let nats_bridge = bind().await;
         let nats_address = nats_bridge.local_addr().unwrap();
         let upstream_address = live.url.strip_prefix("nats://").unwrap().parse().unwrap();
@@ -356,7 +356,7 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
         assert_eq!(completion().send().await.unwrap().status(), StatusCode::FORBIDDEN);
 
         requested.unsubscribe().await.unwrap();
-        live.gateway.flush().await.unwrap();
+        live.hub.flush().await.unwrap();
         crate::api::extensions::disable("ai-router").await.unwrap();
         timeout(LIMIT, updates.next()).await.unwrap().unwrap();
         assert_inactive().await;
@@ -368,7 +368,7 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
         timeout(LIMIT, updates.next()).await.unwrap().unwrap();
         assert_inactive().await;
 
-        for handle in [upstream.abort_handle(), gateway.abort_handle(),
+        for handle in [upstream.abort_handle(), hub.abort_handle(),
             transport.abort_handle(), watcher.abort_handle(), http.abort_handle()] {
             handle.abort();
         }

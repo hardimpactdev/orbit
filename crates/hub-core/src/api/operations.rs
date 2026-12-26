@@ -239,7 +239,7 @@ fn operation_record(
     }
 }
 
-/// A timestamp as the Gateway writes it everywhere else (chrono's serde form: RFC 3339, UTC, `Z`).
+/// A timestamp as the Hub writes it everywhere else (chrono's serde form: RFC 3339, UTC, `Z`).
 fn timestamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
 }
@@ -474,7 +474,7 @@ mod tests {
         assert_eq!(public_input(&db_destroy), json!({"slug": "pg"}));
     }
 
-    /// The shared record keeps the Gateway's timestamp form and public, redacted input, and answers the body every other
+    /// The shared record keeps the Hub's timestamp form and public, redacted input, and answers the body every other
     /// `202 Accepted` answers ([`view`]) for any stored input and result, an array result included.
     #[test]
     fn the_shared_record_answers_the_accepted_view_for_every_stored_shape() {
@@ -580,7 +580,7 @@ mod tests {
         v
     }
 
-    /// Every Operation the Gateway stored answers the body it answered before the shared contract, through the shared
+    /// Every Operation the Hub stored answers the body it answered before the shared contract, through the shared
     /// type: an object, an array (a teardown report) or a scalar input or result, and a phase state the contract does not
     /// list, keep their stored value, still redacted.
     #[laravel::test(app = crate::testing::testing)]
@@ -667,7 +667,7 @@ mod tests {
         "../../../../contracts/hub-shared-operations/tests/operation-show-node-action.json"
     );
 
-    /// The Gateway answers each shared `node.action` fixture byte for byte from a stored Operation (an array teardown
+    /// The Hub answers each shared `node.action` fixture byte for byte from a stored Operation (an array teardown
     /// report, a scalar input, a phase state the contract does not list), and the shared definition reads it.
     #[laravel::test(app = crate::testing::testing)]
     async fn operation_show_answers_the_shared_node_action_fixtures(app: Application) {

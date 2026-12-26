@@ -3,7 +3,7 @@
 //!
 //! Every phase is safe to run again. A phase whose result is already there is skipped: the container that exists, the
 //! checkout marked for this Instance, a setup step whose record matches, the seed of the commit. So an order that comes
-//! back after the agent or the Gateway restarted continues from the last finished phase instead of failing. Phases that
+//! back after the agent or the Hub restarted continues from the last finished phase instead of failing. Phases that
 //! converge (the `.env`, the Process units, the started units) run each time and change only what differs.
 //!
 //! The deploy action skips steps whose inputs match the record in `.git/orbit-deploy-steps/done`.
@@ -19,7 +19,7 @@ use sha2::{Digest as _, Sha256};
 use super::phpactor::{Pending as PendingIndex, Policy as IndexPolicy};
 use crate::executor::{cancellation, progress};
 
-/// One of the Project's setup steps (`instance.create`) or dev deploy steps (`instance.deploy`), as the Gateway sends
+/// One of the Project's setup steps (`instance.create`) or dev deploy steps (`instance.deploy`), as the Hub sends
 /// it. Its command may hold secrets: it never reaches a log, a progress report or an error.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Step {
@@ -141,7 +141,7 @@ pub trait Machine {
     fn first_checkout(&mut self) -> Result<(String, String), ActionError>;
     /// Converges the workspace origin and on-demand GitHub credential entry points.
     fn configure_github(&mut self) -> Result<(), ActionError>;
-    /// Merges the Gateway's `.env` into the workspace's. Answers the key names.
+    /// Merges the Hub's `.env` into the workspace's. Answers the key names.
     fn write_env(&mut self) -> Result<Value, ActionError>;
     /// Sets up the container's mail path to the fleet's Mailpit and, by the Project's mail setting, the stock mailer
     /// line. Answers `{proxy, mailer}`.
@@ -312,7 +312,7 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
     })?;
     // Before anything runs in it: a copy must not reach the servers its default attached.
     let access = phases.run("access", || m.own_access().map(Outcome::Done))?;
-    // The Gateway records this address as the site's upstream: the container keeps it on every boot.
+    // The Hub records this address as the site's upstream: the container keeps it on every boot.
     let address = m.address()?;
     m.pin_address(&address)?;
     let (branch, commit) = phases.run("checkout", || match m.checkout_mark()? {
@@ -1431,7 +1431,7 @@ mod tests {
         assert_eq!(out["phases"]["conn"]["state"], "done");
     }
 
-    /// The container keeps the address the create reports, which the Gateway records as its upstream: the create
+    /// The container keeps the address the create reports, which the Hub records as its upstream: the create
     /// reserves it on the NIC before anything runs in it, and a create that runs again keeps it. A copy reserves the
     /// address the bridge gave it, never its default's.
     #[test]

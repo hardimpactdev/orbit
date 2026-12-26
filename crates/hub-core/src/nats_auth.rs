@@ -1,11 +1,11 @@
 //! NATS authentication (Orbit's ADR 0271 auth callout, with per-node nkeys instead of the
-//! WireGuard address). `nats-server` admits only the Gateway's own nkey user directly and hands
-//! every other connection to the Gateway's auth callout. A node signs the server's nonce with
+//! WireGuard address). `nats-server` admits only the Hub's own nkey user directly and hands
+//! every other connection to the Hub's auth callout. A node signs the server's nonce with
 //! its nkey and receives a user JWT scoped to that node's subjects for about an hour.
 //!
 //! WebSocket clients present a peer-bound grant from `POST /api/v1/realtime/auth` and may only
 //! subscribe to fleet events and, for a profile grant, their profile's events. Replay grants also
-//! permit pulls through a Gateway subject and replies in the grant's private inbox.
+//! permit pulls through a Hub subject and replies in the grant's private inbox.
 //!
 //! Ported from Orbit's `NatsCredentials.php` (nkeys, JWTs in `nsc`'s format) and
 //! `NodeBusAccess.php` (the callout's answer and a node's permissions).
@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{AppState, access, db, db::nats_user::Phase};
 
-/// The account the Gateway and every node user join: the one that holds the streams.
+/// The account the Hub and every node user join: the one that holds the streams.
 pub const ACCOUNT: &str = orbit_proto::nats::ACCOUNT;
 
 /// The subject `nats-server` sends authorization requests on.
@@ -49,7 +49,7 @@ const REALTIME_GRANT_SECS: i64 = 15 * 60;
 pub struct Keys {
     issuer: KeyPair,
     hub: KeyPair,
-    gateway: KeyPair,
+    former: KeyPair,
     phase: Phase,
     realtime_grant: [u8; 32],
     pub(crate) remote_control: ed25519_dalek::SigningKey,
@@ -60,7 +60,7 @@ impl std::fmt::Debug for Keys {
         f.debug_struct("Keys")
             .field("issuer", &self.issuer.public_key())
             .field("hub", &self.hub.public_key())
-            .field("gateway", &self.gateway.public_key())
+            .field("gateway", &self.former.public_key())
             .field("phase", &self.phase)
             .finish()
     }
@@ -83,7 +83,7 @@ impl Keys {
         Ok(Self {
             issuer: nkey("orbit-nats-account:issuer", KeyPairType::Account)?,
             hub: nkey("orbit-nats-user:hub", KeyPairType::User)?,
-            gateway: nkey("orbit-nats-user:gateway", KeyPairType::User)?,
+            former: nkey("orbit-nats-user:gateway", KeyPairType::User)?,
             phase: Phase::Legacy,
             realtime_grant: derive("orbit-nats-realtime:grant:v1"),
             remote_control: ed25519_dalek::SigningKey::from_bytes(&derive(
@@ -103,7 +103,7 @@ impl Keys {
         let user = if self.phase.connects_as_hub() {
             &self.hub
         } else {
-            &self.gateway
+            &self.former
         };
         user.seed().expect("a derived key has its seed")
     }
@@ -118,20 +118,20 @@ impl Keys {
     /// only while a rotation admits both.
     pub fn authorization_in(&self, phase: Phase) -> orbit_proto::nats::Authorization {
         let (hub, former) = if phase.admits_hub() {
-            (&self.hub, phase.admits_legacy().then_some(&self.gateway))
+            (&self.hub, phase.admits_legacy().then_some(&self.former))
         } else {
-            (&self.gateway, None)
+            (&self.former, None)
         };
         orbit_proto::nats::Authorization {
             issuer: self.issuer.public_key(),
             hub: Some(hub.public_key()),
-            gateway: former.map(KeyPair::public_key),
+            former: former.map(KeyPair::public_key),
         }
     }
 
     /// The public key of the former user, `orbit-nats-user:gateway`.
     pub fn legacy_user(&self) -> String {
-        self.gateway.public_key()
+        self.former.public_key()
     }
 
     /// The authorization part of `nats.conf`: public keys only ([`orbit_proto::nats::authorization`]).
@@ -207,7 +207,7 @@ impl Keys {
     }
 }
 
-/// A new nkey user for a node: (public key, seed). The Gateway keeps only the public key.
+/// A new nkey user for a node: (public key, seed). The Hub keeps only the public key.
 pub fn issue_node_key() -> (String, String) {
     let key = KeyPair::new_user();
     (
@@ -218,7 +218,7 @@ pub fn issue_node_key() -> (String, String) {
 
 /// What a node's agent may publish and subscribe to: pull, acknowledge (and send progress for) its
 /// own orders, publish its own receipts and observations, put its own presence and state keys
-/// ([`orbit_proto::kv`]), receive replies on its own inbox and the Gateway's calls on its own `.rpc` subject, write objects into its own out-bucket and ask the Gateway's object relay for its own in-bucket's objects
+/// ([`orbit_proto::kv`]), receive replies on its own inbox and the Hub's calls on its own `.rpc` subject, write objects into its own out-bucket and ask the Hub's object relay for its own in-bucket's objects
 /// ([`orbit_proto::object`]). A node can request its model guard snapshot, its Instances' AI Router credentials and receive committed guard updates.
 /// Nothing else: no other node's orders or objects, no order publish, no stream changes, and
 /// no JetStream read API on any bucket, as the server sends a read's answer to whatever reply subject a request names.
@@ -267,9 +267,9 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
     (publish, subscribe)
 }
 
-/// How a node answers the Gateway's calls on its `.rpc` subject ([`orbit_proto::rpc`]): one message to the reply subject
-/// of each request it received, within the longest Gateway RPC budget. Publishing to `_INBOX.>` would let a node
-/// answer another node's requests or flood the Gateway's inbox.
+/// How a node answers the Hub's calls on its `.rpc` subject ([`orbit_proto::rpc`]): one message to the reply subject
+/// of each request it received, within the longest Hub RPC budget. Publishing to `_INBOX.>` would let a node
+/// answer another node's requests or flood the Hub's inbox.
 const NODE_RESPONSES: (u32, i64) = (
     1,
     crate::operations::DATABASE_READ_TIMEOUT.as_nanos() as i64,
@@ -439,7 +439,7 @@ impl Keys {
         )
     }
 
-    /// Tests: simulates `nats-server` asking the Gateway's auth callout to authorize a node
+    /// Tests: simulates `nats-server` asking the Hub's auth callout to authorize a node
     /// connecting with `seed` against the live SQLite database (`db::node_by_nats_key`), returning
     /// the decoded authorization response claims.
     #[cfg(any(test, feature = "test-fixtures"))]
@@ -580,8 +580,8 @@ async fn realtime_allowed(state: &AppState, grant: &RealtimeGrant) -> crate::api
         || !access::caller(grant.peer)
             .await?
             .is_some_and(|caller| caller.node == node)
-        // realtime:auth uses the same Gateway authority rule through Scope::Gateway.
-        || !access::has_gateway_authority(state, node).await?
+        // realtime:auth uses the same Hub authority rule through Scope::Gateway.
+        || !access::has_hub_authority(state, node).await?
     {
         return Ok(false);
     }
@@ -914,7 +914,7 @@ pub async fn serve(state: AppState, mut requests: async_nats::Subscriber) -> any
             node_for,
             async |grant| {
                 realtime_allowed(&state, grant).await.unwrap_or_else(|err| {
-                    tracing::error!(error = %err.text(), "look up realtime Gateway access");
+                    tracing::error!(error = %err.text(), "look up realtime Hub access");
                     false
                 })
             },
@@ -990,13 +990,13 @@ pub mod tests {
         jwt(&keys().issuer, response)
     }
 
-    /// A `nats-server` with JetStream and the Gateway's auth callout, which admits the nodes in `nodes` (public key,
+    /// A `nats-server` with JetStream and the Hub's auth callout, which admits the nodes in `nodes` (public key,
     /// node). Its log is in `log`. Runs only when `ORBIT_TEST_NATS_SERVER` names a `nats-server` binary.
     pub struct Live {
         _server: tokio::process::Child,
         pub url: String,
         pub websocket_url: String,
-        pub gateway: async_nats::Client,
+        pub hub: async_nats::Client,
         pub log: std::path::PathBuf,
         conf: std::path::PathBuf,
         ports: std::path::PathBuf,
@@ -1089,10 +1089,10 @@ pub mod tests {
                     .await;
             *live.known.lock().expect("known nodes lock") = nodes;
             let known = std::sync::Arc::clone(&live.known);
-            let mut requests = subscribe(&live.gateway)
+            let mut requests = subscribe(&live.hub)
                 .await
                 .expect("subscribe the test auth callout");
-            let answers = live.gateway.clone();
+            let answers = live.hub.clone();
             tokio::spawn(async move {
                 while let Some(msg) = requests.next().await {
                     let Some(reply) = msg.reply else { continue };
@@ -1121,7 +1121,7 @@ pub mod tests {
                     let _ = answers.publish(reply, answer.into()).await;
                 }
             });
-            synced(&live.gateway, "$JS.API.INFO".into()).await;
+            synced(&live.hub, "$JS.API.INFO".into()).await;
             live
         }
 
@@ -1181,23 +1181,23 @@ pub mod tests {
                 .as_str()
                 .expect("the ports file lists a WebSocket URL")
                 .to_owned();
-            let mut gateway = None;
+            let mut hub = None;
             for _ in 0..50 {
                 if let Ok(c) = async_nats::ConnectOptions::with_nkey(seed.to_owned())
                     .connect(&url)
                     .await
                 {
-                    gateway = Some(c);
+                    hub = Some(c);
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-            let gateway = gateway.expect("the Gateway connects to nats-server");
+            let hub = hub.expect("the Hub connects to nats-server");
             Self {
                 _server: server,
                 url,
                 websocket_url,
-                gateway,
+                hub,
                 log,
                 conf,
                 ports,
@@ -1231,9 +1231,9 @@ pub mod tests {
         }
 
         /// Stops the broker and starts another on the same listeners and store, which has another server ID. Its clients
-        /// reconnect on their own; this waits for the Gateway's.
+        /// reconnect on their own; this waits for the Hub's.
         pub async fn restart(&mut self, authorization: &str) {
-            let before = self.gateway.server_info().server_id;
+            let before = self.hub.server_info().server_id;
             self.rewrite_conf(authorization);
             self._server
                 .kill()
@@ -1248,12 +1248,12 @@ pub mod tests {
                 .spawn()
                 .expect("spawn the test NATS server again");
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while self.gateway.server_info().server_id == before {
+                while self.hub.server_info().server_id == before {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
             })
             .await
-            .expect("the Gateway reconnects to the restarted nats-server");
+            .expect("the Hub reconnects to the restarted nats-server");
         }
 
         /// Rewrites `nats.conf` with `authorization` (keeping the bound listeners) and sends SIGHUP.
@@ -1283,12 +1283,12 @@ pub mod tests {
                 .expect("connect with the test realtime grant")
         }
 
-        /// Another connection of the Gateway's own user, with its own statistics.
-        pub async fn gateway_again(&self) -> async_nats::Client {
+        /// Another connection of the Hub's own user, with its own statistics.
+        pub async fn hub_again(&self) -> async_nats::Client {
             async_nats::ConnectOptions::with_nkey(keys().connect_seed())
                 .connect(&self.url)
                 .await
-                .expect("connect as the test Gateway")
+                .expect("connect as the test Hub")
         }
 
         /// A node's agent connection, as the agent makes it.
@@ -1394,11 +1394,11 @@ mod unit_tests {
         ])
         .await;
         let mut state = crate::AppState::offline().await;
-        state.nats = live.gateway.clone();
+        state.nats = live.hub.clone();
         let users = async || {
             let mut kept = Vec::new();
             let mut revoked = 0;
-            for (conn, user, _) in fetch_connz(&live.gateway, PAGE).await.unwrap() {
+            for (conn, user, _) in fetch_connz(&live.hub, PAGE).await.unwrap() {
                 if user == "node-a" {
                     revoked += 1;
                 } else {
@@ -1433,12 +1433,12 @@ mod unit_tests {
         assert!(!left[0].1.starts_with("node-"));
     }
 
-    /// Makes `bucket` as the Gateway does.
-    async fn gateway_bucket(
+    /// Makes `bucket` as the Hub does.
+    async fn hub_bucket(
         live: &Live,
         bucket: String,
     ) -> async_nats::jetstream::object_store::ObjectStore {
-        crate::objects::bucket(&live.gateway, bucket).await.unwrap()
+        crate::objects::bucket(&live.hub, bucket).await.unwrap()
     }
 
     /// Reads object `name` from node `node`'s in-bucket through the relay, as the agent does.
@@ -1456,16 +1456,16 @@ mod unit_tests {
     }
 
     /// Through a real `nats-server` with the callout and the object relay: node A writes an export into its out-bucket,
-    /// the Gateway checks it and hands it to node B's in-bucket, and B reads it back through the relay, several chunks
-    /// long, without one permission violation. A database dump the Gateway stores for B reads the same way.
+    /// the Hub checks it and hands it to node B's in-bucket, and B reads it back through the relay, several chunks
+    /// long, without one permission violation. A database dump the Hub stores for B reads the same way.
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
     async fn live_nats_an_export_goes_from_one_node_to_another_through_their_own_buckets() {
         use orbit_proto::object;
         let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
         let live = Live::start(&[("a", &a), ("b", &b)]).await;
-        tokio::spawn(crate::objects::serve(live.gateway.clone(), "alt".into()));
-        let out_a = gateway_bucket(&live, object::out_bucket("alt", "a")).await;
+        tokio::spawn(crate::objects::serve(live.hub.clone(), "alt".into()));
+        let out_a = hub_bucket(&live, object::out_bucket("alt", "a")).await;
         let (node_a, node_b) = (live.node("a", &a).await, live.node("b", &b).await);
         let export: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
         let written = object::write(
@@ -1486,7 +1486,7 @@ mod unit_tests {
                 .collect::<String>()
         );
         crate::objects::copy_to_node(
-            &live.gateway,
+            &live.hub,
             "alt",
             &out_a,
             true,
@@ -1501,7 +1501,7 @@ mod unit_tests {
             export
         );
         crate::objects::put_in(
-            &live.gateway,
+            &live.hub,
             "alt",
             "b",
             "dump-0001.sql",
@@ -1535,7 +1535,7 @@ mod unit_tests {
 
     /// Through a real `nats-server` with the callout and the object relay: a node has no JetStream read API on any
     /// bucket, not even its own, makes, changes or purges no bucket, cannot have stored bytes or a relay answer sent to
-    /// another node's subjects, and cannot make the Gateway follow metadata that names another bucket.
+    /// another node's subjects, and cannot make the Hub follow metadata that names another bucket.
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
     async fn live_nats_a_node_cannot_read_a_bucket_or_choose_where_stored_bytes_go() {
@@ -1543,24 +1543,18 @@ mod unit_tests {
         use std::time::Duration;
         let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
         let live = Live::start(&[("a", &a), ("b", &b)]).await;
-        tokio::spawn(crate::objects::serve(live.gateway.clone(), "alt".into()));
+        tokio::spawn(crate::objects::serve(live.hub.clone(), "alt".into()));
         let (out_a, in_a) = (
             object::out_bucket("alt", "a"),
             object::in_bucket("alt", "a"),
         );
-        let out_store = gateway_bucket(&live, out_a.clone()).await;
-        gateway_bucket(&live, in_a.clone()).await;
+        let out_store = hub_bucket(&live, out_a.clone()).await;
+        hub_bucket(&live, in_a.clone()).await;
+        crate::objects::put_in(&live.hub, "alt", "b", "dump-0001.sql", &mut &b"secret"[..])
+            .await
+            .unwrap();
         crate::objects::put_in(
-            &live.gateway,
-            "alt",
-            "b",
-            "dump-0001.sql",
-            &mut &b"secret"[..],
-        )
-        .await
-        .unwrap();
-        crate::objects::put_in(
-            &live.gateway,
+            &live.hub,
             "alt",
             "a",
             "mine-0001",
@@ -1612,8 +1606,8 @@ mod unit_tests {
             None
         );
         // Stored bytes and relay answers never reach another node's subjects.
-        let mut orders = live.gateway.subscribe("alt.agent.b.orders").await.unwrap();
-        live.gateway.flush().await.unwrap();
+        let mut orders = live.hub.subscribe("alt.agent.b.orders").await.unwrap();
+        live.hub.flush().await.unwrap();
         let ask = serde_json::to_vec(&object::ReadRequest {
             name: "mine-0001".into(),
             after: 0,
@@ -1645,7 +1639,7 @@ mod unit_tests {
                 .is_err(),
             "stored bytes reached another node's orders"
         );
-        // Metadata that links to node B's in-bucket: the Gateway refuses to copy it.
+        // Metadata that links to node B's in-bucket: the Hub refuses to copy it.
         let js = async_nats::jetstream::new(client.clone());
         let mut forged =
             serde_json::to_value(out_store.put("forge-0001", &mut &b"x"[..]).await.unwrap())
@@ -1665,7 +1659,7 @@ mod unit_tests {
         .await
         .unwrap();
         let copied = crate::objects::copy_to_node(
-            &live.gateway,
+            &live.hub,
             "alt",
             &out_store,
             true,
@@ -1692,13 +1686,13 @@ mod unit_tests {
         let mut b_calls = node_b.subscribe(subject::rpc("alt", "b")).await.unwrap();
         Live::node_synced(&node_a, "a").await;
         Live::node_synced(&node_b, "b").await;
-        let mut answers = live.gateway.subscribe("_INBOX.gw.call-1").await.unwrap();
-        live.gateway.flush().await.unwrap();
-        live.gateway
+        let mut answers = live.hub.subscribe("_INBOX.gw.call-1").await.unwrap();
+        live.hub.flush().await.unwrap();
+        live.hub
             .publish_with_reply(subject::rpc("alt", "a"), "_INBOX.gw.call-1", "ask".into())
             .await
             .unwrap();
-        live.gateway.flush().await.unwrap();
+        live.hub.flush().await.unwrap();
         let call = tokio::time::timeout(Duration::from_secs(2), own.next())
             .await
             .expect("node a gets its call")
@@ -1719,11 +1713,11 @@ mod unit_tests {
             "a second answer to one call got through"
         );
         // A call for node b reaches b only.
-        live.gateway
+        live.hub
             .publish_with_reply(subject::rpc("alt", "b"), "_INBOX.gw.call-2", "ask".into())
             .await
             .unwrap();
-        live.gateway.flush().await.unwrap();
+        live.hub.flush().await.unwrap();
         assert!(
             tokio::time::timeout(Duration::from_secs(2), b_calls.next())
                 .await
@@ -1756,7 +1750,7 @@ mod unit_tests {
     }
 
     /// Through a real `nats-server` with the callout: a node that names a reply subject it never received a request for,
-    /// the Gateway's inbox or another node's, gets nothing there.
+    /// the Hub's inbox or another node's, gets nothing there.
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
     async fn live_nats_a_forged_reply_subject_gets_nothing() {
@@ -1765,19 +1759,19 @@ mod unit_tests {
         let live = Live::start(&[("a", &a), ("b", &b)]).await;
         let node_a = live.node("a", &a).await;
         let node_b = live.node("b", &b).await;
-        let mut gateway_inbox = live.gateway.subscribe("_INBOX.gw.>").await.unwrap();
+        let mut hub_inbox = live.hub.subscribe("_INBOX.gw.>").await.unwrap();
         let mut b_inbox = node_b.subscribe("_INBOX.b.>").await.unwrap();
-        live.gateway.flush().await.unwrap();
+        live.hub.flush().await.unwrap();
         node_b.flush().await.unwrap();
         for target in ["_INBOX.gw.forged", "_INBOX.b.forged", "_INBOX.forged"] {
             node_a.publish(target, "forged".into()).await.unwrap();
         }
         node_a.flush().await.unwrap();
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), gateway_inbox.next())
+            tokio::time::timeout(Duration::from_secs(1), hub_inbox.next())
                 .await
                 .is_err(),
-            "a forged answer reached the Gateway"
+            "a forged answer reached the Hub"
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(300), b_inbox.next())
@@ -1835,7 +1829,7 @@ mod unit_tests {
         }
     }
 
-    /// Through a real `nats-server` with the callout: the Gateway's `process.logs` and `database.tables` calls reach the
+    /// Through a real `nats-server` with the callout: the Hub's `process.logs` and `database.tables` calls reach the
     /// node's call server under the node's own permissions and come back typed, the login sealed on the way; a call to a
     /// node with no call server fails at once.
     #[tokio::test]
@@ -1865,7 +1859,7 @@ mod unit_tests {
         let mut answer = None;
         // The call server subscribes on its own task; ask until it does.
         for _ in 0..50 {
-            match rpc::send::<rpc::ProcessLogs>(&live.gateway, "alt", "a", &request, wait).await {
+            match rpc::send::<rpc::ProcessLogs>(&live.hub, "alt", "a", &request, wait).await {
                 Err(rpc::CallError::NoResponders) => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -1896,7 +1890,7 @@ mod unit_tests {
         assert!(
             !String::from_utf8_lossy(&serde_json::to_vec(&request).unwrap()).contains("pw-sealed")
         );
-        let names = rpc::send::<rpc::DatabaseTables>(&live.gateway, "alt", "a", &request, wait)
+        let names = rpc::send::<rpc::DatabaseTables>(&live.hub, "alt", "a", &request, wait)
             .await
             .unwrap()
             .into_result()
@@ -1904,14 +1898,14 @@ mod unit_tests {
         assert_eq!(names.tables, ["shop", "pw-sealed"]);
         // A call sealed for another node does not open; one to a node without a call server fails at once.
         let other = rpc::request(&tables, "b", &recipient, expires).unwrap();
-        let refused = rpc::send::<rpc::DatabaseTables>(&live.gateway, "alt", "a", &other, wait)
+        let refused = rpc::send::<rpc::DatabaseTables>(&live.hub, "alt", "a", &other, wait)
             .await
             .unwrap()
             .into_result()
             .unwrap_err();
         assert!(refused.starts_with("seal.refused"), "{refused}");
         assert_eq!(
-            rpc::send::<rpc::DatabaseTables>(&live.gateway, "alt", "b", &request, wait).await,
+            rpc::send::<rpc::DatabaseTables>(&live.hub, "alt", "b", &request, wait).await,
             Err(rpc::CallError::NoResponders)
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1971,10 +1965,10 @@ mod unit_tests {
         let (a, b) = (keys(), keys());
         assert_eq!(a.issuer.public_key(), b.issuer.public_key());
         assert!(a.issuer.public_key().starts_with('A'));
-        assert!(a.gateway.public_key().starts_with('U'));
+        assert!(a.former.public_key().starts_with('U'));
         let conf = a.server_config();
         assert!(conf.contains(&a.issuer.public_key()));
-        assert!(conf.contains(&a.gateway.public_key()));
+        assert!(conf.contains(&a.former.public_key()));
         assert!(!conf.contains(&a.connect_seed()));
         assert!(!conf.contains(SEED.trim_start_matches("base64:")));
         assert!(Keys::from_seed("base64:AAAA").is_err());
@@ -1984,19 +1978,19 @@ mod unit_tests {
     #[test]
     fn a_rotation_admits_the_new_user_before_it_connects_and_the_former_until_it_is_retired() {
         let legacy = keys();
-        let (hub, gateway) = (legacy.hub.public_key(), legacy.gateway.public_key());
-        assert_ne!(hub, gateway);
+        let (hub, former) = (legacy.hub.public_key(), legacy.former.public_key());
+        assert_ne!(hub, former);
         for (phase, users, connects) in [
-            (Phase::Legacy, vec![&gateway], &gateway),
-            (Phase::Admitted, vec![&hub, &gateway], &gateway),
-            (Phase::Active, vec![&hub, &gateway], &hub),
+            (Phase::Legacy, vec![&former], &former),
+            (Phase::Admitted, vec![&hub, &former], &former),
+            (Phase::Active, vec![&hub, &former], &hub),
             (Phase::Retired, vec![&hub], &hub),
         ] {
             let keys = keys().in_phase(phase);
             let authorization = keys.authorization();
             assert_eq!(authorization.users(), users, "{phase:?}");
             assert_eq!(authorization.hub.as_ref(), Some(users[0]), "{phase:?}");
-            assert_eq!(authorization.gateway.as_ref(), users.get(1).copied());
+            assert_eq!(authorization.former.as_ref(), users.get(1).copied());
             let user = KeyPair::from_seed(&keys.connect_seed()).unwrap();
             assert_eq!(&user.public_key(), connects, "{phase:?}");
             assert_eq!(keys.authorization().issuer, legacy.issuer.public_key());
@@ -2322,10 +2316,10 @@ mod unit_tests {
         key: &KeyPair,
         lifetime: i64,
     ) -> (tokio::task::JoinHandle<()>, Arc<AtomicI64>) {
-        let mut requests = subscribe(&live.gateway)
+        let mut requests = subscribe(&live.hub)
             .await
             .expect("subscribe the test Hub callout");
-        let answers = live.gateway.clone();
+        let answers = live.hub.clone();
         let (known, node) = (key.public_key(), node.to_owned());
         let signed_exp = Arc::new(AtomicI64::new(0));
         let exp = Arc::clone(&signed_exp);
@@ -2350,7 +2344,7 @@ mod unit_tests {
                 let _ = answers.publish(reply, answer.into()).await;
             }
         });
-        gateway_synced(live).await;
+        hub_synced(live).await;
         (responder, signed_exp)
     }
 
@@ -2382,9 +2376,9 @@ mod unit_tests {
         assert_eq!(exp_deadline(106, at(106_500), inst), inst);
     }
 
-    /// Waits until the server has handled everything the Gateway connection sent so far.
-    async fn gateway_synced(live: &Live) {
-        live.gateway
+    /// Waits until the server has handled everything the Hub connection sent so far.
+    async fn hub_synced(live: &Live) {
+        live.hub
             .request("$JS.API.INFO", Default::default())
             .await
             .expect("nats-server answers a JetStream API request");
@@ -2401,7 +2395,7 @@ mod unit_tests {
             .await
     }
 
-    /// One round trip of node `a`'s own traffic: the Gateway's call reaches `a`, and `a`'s receipt reaches the Gateway.
+    /// One round trip of node `a`'s own traffic: the Hub's call reaches `a`, and `a`'s receipt reaches the Hub.
     async fn exchange(
         live: &Live,
         node: &async_nats::Client,
@@ -2409,7 +2403,7 @@ mod unit_tests {
         receipts: &mut async_nats::Subscriber,
     ) -> anyhow::Result<()> {
         let wait = Duration::from_secs(1);
-        live.gateway
+        live.hub
             .publish(subject::rpc("alt", "a"), "call".into())
             .await?;
         let call = tokio::time::timeout(wait, calls.next())
@@ -2437,11 +2431,11 @@ mod unit_tests {
         let key = KeyPair::new_user();
         let live = Live::boot().await;
         let mut receipts = live
-            .gateway
+            .hub
             .subscribe(subject::receipts("alt", "a"))
             .await
             .unwrap();
-        gateway_synced(&live).await;
+        hub_synced(&live).await;
 
         // 1. A short-lived session connects and exchanges its permitted traffic.
         let (hub, signed_exp) = hub_callout(&live, "a", &key, SESSION_SECS).await;
@@ -2475,7 +2469,7 @@ mod unit_tests {
         // 2. Only the Hub's responder stops; the broker keeps running.
         hub.abort();
         assert!(hub.await.unwrap_err().is_cancelled());
-        gateway_synced(&live).await;
+        hub_synced(&live).await;
 
         // 5. The established session keeps its permitted traffic during the outage.
         exchange(&live, &session, &mut calls, &mut receipts)

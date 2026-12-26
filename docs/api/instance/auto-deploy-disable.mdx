@@ -8,7 +8,7 @@ description: "Turn automatic deployment off for a production or development defa
 Turns automatic deployment off for a production or development default Instance. To resume, call [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable).
 
 ```sh
-curl -X POST  https://gateway.example/api/v1/instances/14/auto-deploy/disable
+curl -X POST  https://hub.example/api/v1/instances/14/auto-deploy/disable
 ```
 
 ## Behavior
@@ -22,7 +22,7 @@ curl -X POST  https://gateway.example/api/v1/instances/14/auto-deploy/disable
 <div className="flow-at" data-chart="instance/auto-deploy-disable"></div>
 
 <Accordion title="Changes from Orbit">
-- Clears `auto_deploy.enabled` in the Gateway.
+- Clears `auto_deploy.enabled` in the Hub.
 </Accordion>
 
 ## Error codes

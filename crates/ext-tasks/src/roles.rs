@@ -6,7 +6,7 @@
 //!   default, else the Hub default, else the built-in default. That request freezes it in `task_agent_turns`; an earlier turn is never
 //!   rewritten.
 //!
-//! Hub stores the configured key and resolves families only for policy and launch. The Station
+//! Hub stores the configured key and resolves families only for policy and launch. The Conn Server
 //! translates the neutral effort for its driver and refuses a model or effort it does not offer (`tasks.model_refused`,
 //! `tasks.effort_refused`), which the task shows as `turn_failed`.
 
@@ -575,11 +575,11 @@ pub(crate) async fn set_project(project: i64, value: &Value) -> HostResult<()> {
 /// What became of a relay request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnState {
-    /// Sent; the Station's answer is not known (no reply yet, a lost acknowledgement or a transport failure).
+    /// Sent; the Conn Server's answer is not known (no reply yet, a lost acknowledgement or a transport failure).
     Pending,
-    /// The Station accepted it.
+    /// The Conn Server accepted it.
     Accepted,
-    /// The Station positively refused its model or effort, or the task Instance's guard did; a new choice may
+    /// The Conn Server positively refused its model or effort, or the task Instance's guard did; a new choice may
     /// correct it.
     Refused,
 }

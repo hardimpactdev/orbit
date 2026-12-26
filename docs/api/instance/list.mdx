@@ -8,7 +8,7 @@ description: "List Instances with optional filters and cursor pagination."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Reads Instance records from the Gateway database ordered by `id` ascending, including each development Instance's `conn` (`environment_id` and `url`, or `null`). Stored `.env` secret values are never returned. Makes no node contact and starts no Operation.
+- **Execution**: Reads Instance records from the Hub database ordered by `id` ascending, including each development Instance's `conn` (`environment_id` and `url`, or `null`). Stored `.env` secret values are never returned. Makes no node contact and starts no Operation.
 - **Filtering**:
   - `project`: optional Project slug. Returns `404` if no Project has that slug.
   - `node`: optional node name.
@@ -19,7 +19,7 @@ description: "List Instances with optional filters and cursor pagination."
 <div className="flow-at" data-chart="instance/list"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the `auto_deploy` query parameter with `project`, `node`, `limit`, and `cursor` pagination in `orbit-gateway`; the `auto_deploy` query filter and inline Route/removal projections are not built yet (production Instances still include their `auto_deploy` state in `data`).
+- Replaced the `auto_deploy` query parameter with `project`, `node`, `limit`, and `cursor` pagination in `orbit-hub`; the `auto_deploy` query filter and inline Route/removal projections are not built yet (production Instances still include their `auto_deploy` state in `data`).
 - Removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
 

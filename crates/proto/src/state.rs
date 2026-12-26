@@ -1,5 +1,5 @@
 //! The node state digest the agent's observer puts into the node state bucket ([`crate::kv::node_state_subject`]), and
-//! the rules the Gateway uses to decide which converge items a node still needs.
+//! the rules the Hub uses to decide which converge items a node still needs.
 //!
 //! The digest is cheap to compute and carries no secret: role digests are keyed with a key that
 //! never leaves the node, so they only compare equal to digests from the same node. Tool versions
@@ -51,7 +51,7 @@ pub const STATE_INTERVAL_SECS: u64 = 30;
 /// What the agent observed on its node. Older reports may contain extra fields.
 ///
 /// Every serialized report also carries `known_roles`: the [`crate::ROLES`] of the `orbit-proto` the agent was built
-/// with ([`KnownRoles`]). The Gateway reads it from the same bytes to send a newer role (`dns`) only to an agent that
+/// with ([`KnownRoles`]). The Hub reads it from the same bytes to send a newer role (`dns`) only to an agent that
 /// accepts it; an agent from before the field sends none. `capabilities` ([`crate::CAPABILITIES`]) works the same way
 /// for newer orders such as `dns.converge`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,7 +102,7 @@ pub struct NodeState {
     /// Evidence for adoption from managed apt repositories, by repository name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub apt_repositories: BTreeMap<String, AptRepositoryState>,
-    /// Canonical SHA-256 digest of the Gateway [`crate::RoleSettings`] active on this node.
+    /// Canonical SHA-256 digest of the Hub [`crate::RoleSettings`] active on this node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_settings: Option<String>,
     /// The [`crate::pki::NodePki::digest`] of the Caddy PKI the node holds, when it holds one.
@@ -115,26 +115,26 @@ pub struct NodeState {
     /// container uses it and the node's own Mailpit is gone. `None` before that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub development_mail: Option<String>,
-    /// The [`crate::station::StationIdentity::digest`] of the active Conn Server installed on this node, when pinned.
+    /// The [`crate::conn_server::ConnServerIdentity::digest`] of the active Conn Server installed on this node, when pinned.
     ///
-    /// A report has it as `station` too, and [`Self::conn_server_observation`] as `station_observation`: a Hub that was
+    /// A report has it as `station` too, and [`Self::conn_server_observation`] as `former_conn_server_observation`: a Hub that was
     /// rolled back reads only those, and would take a healthy node of an updated Agent for one without a Conn Server.
     /// An Agent that has not updated yet reports the former names alone.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "station")]
     pub conn_server: Option<String>,
     /// The host Conn Server install state, its actual active release and each running Instance's reconciliation outcome,
-    /// from a Technician that reports them. [`Self::conn_server`] stays the digest of the verified active release.
+    /// from an Orbit Agent that reports them. [`Self::conn_server`] stays the digest of the verified active release.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         alias = "station_observation"
     )]
-    pub conn_server_observation: Option<crate::station::StationObservation>,
+    pub conn_server_observation: Option<crate::conn_server::ConnServerObservation>,
     /// The provider CLIs this machine holds and runs, from an Agent that takes them from the Hub
     /// ([`crate::provider_cli`]). `None` on an earlier Agent and on a machine that runs no provider CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_clis: Option<crate::provider_cli::Report>,
-    /// The IPv4 address of the node's Instance bridge (no prefix length), when the node has one. The Gateway compares
+    /// The IPv4 address of the node's Instance bridge (no prefix length), when the node has one. The Hub compares
     /// it with the bridge address the websocket listener and each database server last bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_address: Option<String>,
@@ -257,9 +257,11 @@ impl Serialize for NodeState {
             #[serde(flatten, serialize_with = "fields")]
             state: &'a NodeState,
             #[serde(skip_serializing_if = "Option::is_none")]
-            station: Option<&'a str>,
+            #[serde(rename = "station")]
+            former_conn_server: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
-            station_observation: Option<&'a crate::station::StationObservation>,
+            #[serde(rename = "station_observation")]
+            former_conn_server_observation: Option<&'a crate::conn_server::ConnServerObservation>,
             known_roles: &'static [&'static str],
             capabilities: Vec<&'a str>,
         }
@@ -271,8 +273,8 @@ impl Serialize for NodeState {
         }
         Report {
             state: self,
-            station: self.conn_server.as_deref(),
-            station_observation: self.conn_server_observation.as_ref(),
+            former_conn_server: self.conn_server.as_deref(),
+            former_conn_server_observation: self.conn_server_observation.as_ref(),
             known_roles: crate::ROLES,
             capabilities,
         }
@@ -399,7 +401,7 @@ impl RoleState {
     }
 }
 
-/// A Tool the Gateway wants on a node.
+/// A Tool the Hub wants on a node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesiredTool {
     pub manager: String,
@@ -769,7 +771,7 @@ mod tests {
         assert!(older.get("conn_server").is_none());
         assert_eq!(serde_json::from_value::<NodeState>(older).unwrap(), s);
 
-        let id = crate::station::StationIdentity {
+        let id = crate::conn_server::ConnServerIdentity {
             commit: "a".repeat(40),
             sha256: "b".repeat(64),
             bytes: 1024,
@@ -781,7 +783,7 @@ mod tests {
         assert!(report.get("station_observation").is_none());
         assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
 
-        // An older Technician's report: `station` but no `station_observation`, `known_roles` or `capabilities`.
+        // An older Orbit Agent's report: `station` but no `former_conn_server_observation`, `known_roles` or `capabilities`.
         let older: NodeState = serde_json::from_value(serde_json::json!({
             "node": "n1",
             "observed_at": "2026-01-01T00:00:00Z",
@@ -820,29 +822,29 @@ mod tests {
     }
 
     #[test]
-    fn station_observation_round_trips_and_tolerates_newer_states() {
-        use crate::station::{
-            InstanceStation, InstanceStationState, StationInstall, StationObservation,
+    fn conn_server_observation_round_trips_and_tolerates_newer_states() {
+        use crate::conn_server::{
+            ConnServerInstall, ConnServerObservation, InstanceConnServer, InstanceConnServerState,
         };
 
         let mut s = state();
-        s.conn_server_observation = Some(StationObservation {
+        s.conn_server_observation = Some(ConnServerObservation {
             host: None,
             provider_cli_pending: false,
-            install: StationInstall::Mismatched,
+            install: ConnServerInstall::Mismatched,
             active: Some("0.7.7".into()),
             instances: BTreeMap::from([
                 (
                     7,
-                    InstanceStation {
-                        state: InstanceStationState::DeferredBusy,
+                    InstanceConnServer {
+                        state: InstanceConnServerState::DeferredBusy,
                         target: Some("0.7.7".into()),
                     },
                 ),
                 (
                     8,
-                    InstanceStation {
-                        state: InstanceStationState::Failed,
+                    InstanceConnServer {
+                        state: InstanceConnServerState::Failed,
                         target: None,
                     },
                 ),
@@ -859,15 +861,15 @@ mod tests {
             s
         );
 
-        // States a newer Technician adds decode as unknown instead of failing the whole report.
+        // States a newer Orbit Agent adds decode as unknown instead of failing the whole report.
         report["conn_server_observation"]["install"] = "quarantined".into();
         report["conn_server_observation"]["instances"]["7"]["state"] = "draining".into();
         let back = serde_json::from_value::<NodeState>(report).unwrap();
         let observation = back.conn_server_observation.unwrap();
-        assert_eq!(observation.install, StationInstall::Unknown);
+        assert_eq!(observation.install, ConnServerInstall::Unknown);
         assert_eq!(
             observation.instances[&7].state,
-            InstanceStationState::Unknown
+            InstanceConnServerState::Unknown
         );
     }
 

@@ -46,7 +46,7 @@ cases:
     batch: enrolled-nodes
     covers: [drift, remove]
     summary: >-
-      Destroying a rule after its kernel table disappeared removes the Gateway record.
+      Destroying a rule after its kernel table disappeared removes the Hub record.
     setup:
       - api:
           method: POST

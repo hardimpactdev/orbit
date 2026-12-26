@@ -11,7 +11,7 @@ rust-version.workspace = true
 base64 = "=0.22.1"
 conn-orbit.workspace = true
 conn-vault-xpc.workspace = true
-# Also trust the macOS system keychain: Orbit's root CA (the Gateway, `*.test` app hosts and
+# Also trust the macOS system keychain: Orbit's root CA (the Hub, `*.test` app hosts and
 # local HTTPS services) lives there, as in Conn, which uses Chromium's network stack.
 reqwest = { workspace = true, features = ["rustls-tls-native-roots"] }
 serde.workspace = true

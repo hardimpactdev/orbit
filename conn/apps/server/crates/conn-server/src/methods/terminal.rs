@@ -1,7 +1,7 @@
 //! `terminal.*` and `subscribeTerminalMetadata`, served by one `conn_terminal::TerminalManager`.
 //! Owner: the terminal track.
 //!
-//! Inputs are checked against the contract's bounds here, as Effect's schema does in the T3
+//! Inputs are checked against the contract's bounds here, as Effect's schema does in the upstream
 //! server: a payload outside them is a defect, not a typed error.
 
 use std::{future::Future, path::PathBuf, sync::Arc};
@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// Values a stream may have waiting for the session. The session puts at most 64 KiB of them
-/// (by T3's charge) in one chunk, as T3's `takeBatch` does.
+/// (by upstream's charge) in one chunk, as upstream's `takeBatch` does.
 const STREAM_BUFFER: usize = 4;
 
 /// The manager terminals of this environment share; scrollback lives under the state folder.
@@ -35,7 +35,7 @@ pub fn manager(environment: Option<&crate::environment::Environment>) -> Termina
     })
 }
 
-/// T3 opens a terminal under the folder's workspace lease (`Manager.openLocked`), the one
+/// Upstream opens a terminal under the folder's workspace lease (`Manager.openLocked`), the one
 /// worktree cleanup removes a checkout under.
 async fn lease<'a>(
     leases: Option<&'a conn_vcs::locks::WorkspaceLocks>,
@@ -115,7 +115,7 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
             async move {
                 check_session(&input.thread_id, &input.terminal_id)?;
                 check_grid(input.cols, input.rows)?;
-                // A reconnect joins the running shell as it is (T3 resolves only to launch).
+                // A reconnect joins the running shell as it is (upstream resolves only to launch).
                 let launches = m.attach_starts_shell(&input);
                 let mut worktree = None;
                 if launches {
@@ -261,7 +261,7 @@ fn forward(mut source: impl Source) -> ItemStream {
     rx
 }
 
-/// `TerminalCwdRecovery` from `prepareTerminalLaunch` (T3 `restoreMissingWorktree.ts`): a
+/// `TerminalCwdRecovery` from `prepareTerminalLaunch` (upstream `restoreMissingWorktree.ts`): a
 /// terminal whose folder is inside its thread's managed worktree, gone with its branch kept,
 /// gets the checkout back before the open is tried again.
 #[derive(Clone)]
@@ -285,7 +285,7 @@ impl Restore {
     }
 
     /// The thread's worktree when the terminal's `cwd` lies in it; the launch records its path,
-    /// as T3's `prepareTerminalLaunch` does.
+    /// as upstream's `prepareTerminalLaunch` does.
     async fn worktree_of(&self, thread_id: &str, cwd: &str) -> Option<ThreadWorktree> {
         let worktree = self
             .engine
@@ -591,7 +591,7 @@ mod tests {
         }
     }
 
-    /// T3 `resolveLaunchInputEnvironment`: each instance's terminal gets that instance's
+    /// Upstream `resolveLaunchInputEnvironment`: each instance's terminal gets that instance's
     /// environment, a terminal without one gets none, and an unknown instance is refused with
     /// its typed error before any terminal exists.
     #[tokio::test(flavor = "current_thread")]
@@ -774,7 +774,7 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    /// T3 `prepareTerminalLaunch` with `restoreMissingWorktree`: two terminals opened in a
+    /// Upstream `prepareTerminalLaunch` with `restoreMissingWorktree`: two terminals opened in a
     /// removed managed worktree whose branch survives both open, after one restore of that
     /// branch; a missing folder outside the thread's worktree keeps its error.
     #[tokio::test(flavor = "current_thread")]
@@ -907,7 +907,7 @@ mod tests {
         client.request(2, "terminal.write", write);
 
         // Ack until the flood arrives, then stop: the session sends at most the window.
-        // Sizes are what T3 charges a chunk (`chunkSize`), not the encoded text: JSON escapes
+        // Sizes are what upstream charges a chunk (`chunkSize`), not the encoded text: JSON escapes
         // make the text longer than the output it carries.
         let size = |_: &str, frame: &Value| {
             frame["values"]
@@ -936,7 +936,7 @@ mod tests {
             pending.len() <= ack_window::MAX_PENDING_CHUNKS,
             "{pending:?}"
         );
-        // One chunk holds at most the window of events, plus T3's charge for the chunk itself.
+        // One chunk holds at most the window of events, plus upstream's charge for the chunk itself.
         assert!(
             largest <= ack_window::MAX_PENDING_BYTES + ack_window::VALUE_OVERHEAD_BYTES,
             "{pending:?}"

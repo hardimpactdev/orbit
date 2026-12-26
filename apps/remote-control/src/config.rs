@@ -1,9 +1,9 @@
 //! The files the service reads, and how it reads them.
 //!
-//! - `~/.orbit/remote-control/hub.pub`: the Hub's ed25519 public key. Technician writes it.
+//! - `~/.orbit/remote-control/hub.pub`: the Hub's ed25519 public key. Orbit Agent writes it.
 //! - `~/.orbit/remote-control/instance.json`: `{"instance_id": n}`, the Instance this VM is.
-//!   Technician writes it.
-//! - On a host, Technician writes `node.json` beside `hub.pub`.
+//!   Orbit Agent writes it.
+//! - On a host, Orbit Agent writes `node.json` beside `hub.pub`.
 //! - `~/.orbit/remote-control/config.json`: the screen view's switch, `{"enabled": true}`. Off when missing.
 //!   In a VM, `socket_path` names another helper socket. [`CONFIG_PATH_ENV`] names another file.
 //!   [`migrate`] moves the switch here from the `screen.json` earlier versions used.
@@ -342,7 +342,7 @@ mod tests {
         assert_eq!(migrate(&vm), Ok(None));
         assert!(!vm.screen.exists());
 
-        // A host never takes Factory's switch. A VM does, without the old default socket.
+        // A host never takes Conn Server's switch. A VM does, without the old default socket.
         let old_socket = home.path().join(".conn/run/screen.sock");
         let text = serde_json::json!({"enabled": true, "socket_path": old_socket}).to_string();
         std::fs::write(factory, text).unwrap();

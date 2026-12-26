@@ -30,8 +30,8 @@ pub struct CredentialFixture {
 pub const SERVING_NODE: &str = "gateway-host";
 pub const SERVING_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 44, 0, 7);
 
-/// HTTP requests act as the test Gateway's WireGuard peer unless a test sets another address.
-pub trait GatewayRequests {
+/// HTTP requests act as the test Hub's WireGuard peer unless a test sets another address.
+pub trait HubRequests {
     fn request(&self, method: Method, uri: impl AsRef<str>) -> TestRequest;
 
     fn get(&self, uri: impl AsRef<str>) -> TestRequest {
@@ -43,7 +43,7 @@ pub trait GatewayRequests {
     }
 }
 
-impl GatewayRequests for Application {
+impl HubRequests for Application {
     #[track_caller]
     fn request(&self, method: Method, uri: impl AsRef<str>) -> TestRequest {
         laravel::testing::MakesHttpRequests::request(self, method, uri).with_ip(SERVING_IP)
@@ -82,7 +82,7 @@ pub async fn record_serving() {
     seed_serving().await.expect("seed the serving node");
 }
 
-/// Seeds a private DNS answer already stored by an earlier Gateway.
+/// Seeds a private DNS answer already stored by an earlier Hub.
 pub async fn seed_private_dns_record(kind: &str, name: &str, address: &str, requester: &str) {
     db::sql(
         "INSERT INTO private_dns_records (kind, name, address, requester) VALUES (?1, ?2, ?3, ?4)",
@@ -100,7 +100,7 @@ pub async fn seed_private_dns_record(kind: &str, name: &str, address: &str, requ
 /// A well-formed host key pin.
 pub const FP: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-/// The Gateway's state with the laravel application that serves it.
+/// The Hub's state with the laravel application that serves it.
 #[derive(Clone)]
 pub struct TestState {
     pub app: Application,
@@ -180,7 +180,7 @@ pub async fn call_raw(
     )
 }
 
-/// How many Operations the Gateway recorded.
+/// How many Operations the Hub recorded.
 pub async fn operation_count() -> i64 {
     db::sql("SELECT COUNT(*) FROM operations")
         .expect("prepare the operation count query")
@@ -324,17 +324,15 @@ fn migrated_database() -> Vec<u8> {
     let path = dir.path().join("template.db");
     let app = test_app(ConnectionConfig::new("sqlite::memory:").max_connections(1)).create();
     laravel::testing::__run(app.scope(async || {
-        laravel::db::migrate()
-            .await
-            .expect("run Gateway migrations");
+        laravel::db::migrate().await.expect("run Hub migrations");
         db::sql("VACUUM INTO ?1")
-            .expect("open Gateway database")
+            .expect("open Hub database")
             .bind(path.to_str().expect("UTF-8 template path"))
             .statement()
             .await
-            .expect("snapshot Gateway database");
+            .expect("snapshot Hub database");
     }));
-    std::fs::read(path).expect("read Gateway template")
+    std::fs::read(path).expect("read Hub template")
 }
 
 pub fn builder(
@@ -349,7 +347,7 @@ pub fn builder(
         // The builder may already be inside Tokio. Run migrations on a separate runtime.
         std::thread::spawn(migrated_database)
             .join()
-            .expect("build Gateway template")
+            .expect("build Hub template")
     });
     let dir = ROOT.with(|root| {
         private_dir()
@@ -357,7 +355,7 @@ pub fn builder(
             .expect("create test directory")
     });
     let path = dir.path().join("gateway.db");
-    std::fs::write(&path, template).expect("copy Gateway template");
+    std::fs::write(&path, template).expect("copy Hub template");
     test_app(crate::app::sqlite(
         path.to_str().expect("UTF-8 test database path"),
     ))
@@ -395,7 +393,7 @@ pub fn with_routes(
     })
 }
 
-/// Runs an agent-backed Gateway against a persistent SQLite database for restart tests.
+/// Runs an agent-backed Hub against a persistent SQLite database for restart tests.
 pub fn file_builder(
     path: &std::path::Path,
     key: &str,

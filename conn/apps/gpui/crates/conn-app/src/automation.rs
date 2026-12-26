@@ -38,13 +38,13 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::live::RT;
 
 type Request = (Value, oneshot::Sender<Value>);
 
 /// Starts listening if `CONN_GPUI_AUTOMATION` names a file to write the port to.
-pub(crate) fn serve(app: &Entity<ConnApp>, window: AnyWindowHandle, cx: &mut App) {
+pub(crate) fn serve(app: &Entity<ConnMacApp>, window: AnyWindowHandle, cx: &mut App) {
     let Ok(file) = std::env::var("CONN_GPUI_AUTOMATION") else {
         return;
     };
@@ -117,13 +117,13 @@ async fn await_preview_reply(
 
 /// Runs `f` on the app with its window, as browser commands need to make a page.
 fn with_app_window<T>(
-    app: &WeakEntity<ConnApp>,
+    app: &WeakEntity<ConnMacApp>,
     window: AnyWindowHandle,
     cx: &mut AsyncApp,
     f: impl FnOnce(
-        &mut ConnApp,
+        &mut ConnMacApp,
         &mut gpui_kit::Window,
-        &mut gpui_kit::Context<'_, ConnApp>,
+        &mut gpui_kit::Context<'_, ConnMacApp>,
     ) -> Result<T, String>,
 ) -> Result<T, String> {
     let entity = app.upgrade().ok_or("app is gone")?;
@@ -135,7 +135,7 @@ fn with_app_window<T>(
 }
 
 pub(crate) async fn run(
-    app: &WeakEntity<ConnApp>,
+    app: &WeakEntity<ConnMacApp>,
     window: AnyWindowHandle,
     cmd: &Value,
     cx: &mut AsyncApp,

@@ -462,9 +462,7 @@ async fn role_writes_refresh_the_hub_dns_after_commit(app: Application) {
 }
 
 #[laravel::test(app = vpn_agent)]
-async fn serving_node_binds_authority_and_gateway_orbit_even_without_gateway_role(
-    app: Application,
-) {
+async fn serving_node_binds_authority_and_hub_orbit_even_without_hub_role(app: Application) {
     use crate::access;
     use crate::api::tests::{SERVING_IP, SERVING_NODE};
 
@@ -497,18 +495,18 @@ async fn serving_node_binds_authority_and_gateway_orbit_even_without_gateway_rol
             "{holder}"
         );
         assert!(
-            !access::has_gateway_authority(&s, holder).await.unwrap(),
+            !access::has_hub_authority(&s, holder).await.unwrap(),
             "{holder}"
         );
     }
     assert_eq!(
-        access::gateway_node(&s).await.unwrap().as_deref(),
+        access::hub_node(&s).await.unwrap().as_deref(),
         Some(SERVING_NODE)
     );
     db::access::add_grant("b-gw", "a-gw", Utc::now())
         .await
         .unwrap();
-    assert!(!access::has_gateway_authority(&s, "b-gw").await.unwrap());
+    assert!(!access::has_hub_authority(&s, "b-gw").await.unwrap());
 
     // `gateway.orbit` answers with the serving host, in the view and in the hub's DNS.
     let (status, reply) = call(
@@ -541,13 +539,13 @@ async fn serving_node_binds_authority_and_gateway_orbit_even_without_gateway_rol
     let mut unset = AppState::clone(&s);
     unset.serving_node = None;
     unset.node_http_address = None;
-    assert_eq!(access::gateway_node(&unset).await.unwrap(), None);
+    assert_eq!(access::hub_node(&unset).await.unwrap(), None);
     assert!(
         !access::has_control_plane_authority(&unset, "a-gw")
             .await
             .unwrap()
     );
-    assert!(!access::has_gateway_authority(&unset, "a-gw").await.unwrap());
+    assert!(!access::has_hub_authority(&unset, "a-gw").await.unwrap());
     let view = vpn::view(&unset).await.unwrap();
     for name in crate::vpn::zone::HUB_NAMES {
         assert_eq!(view["dns"]["records"][name], Value::Null, "{name}");
@@ -626,7 +624,7 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
     let agent = s.bus.agent().unwrap();
 
     // Fixture:
-    // - Serving Gateway host (`gateway-host` at 10.44.0.7): agentless, zero ordinary role rows.
+    // - Serving Hub host (`gateway-host` at 10.44.0.7): agentless, zero ordinary role rows.
     // - Distinct VPN domain (`mesh`): ordinary `<node>.mesh` answers cannot mask `.orbit` role answers.
     // - VPN hub role on `vpn` (10.44.0.1), application Reverb websocket role on `services` (10.44.0.20),
     //   and managed peer `beast` (10.44.0.5) with one requester LAN override.
@@ -643,7 +641,7 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
         .unwrap();
 
     // Serving identity vs access logic: the single agentless serving host has no ordinary role rows
-    // and cannot take managed roles, yet still holds control-plane and Gateway authority.
+    // and cannot take managed roles, yet still holds control-plane and Hub authority.
     let serving = db::get_node(SERVING_NODE).await.unwrap().unwrap();
     assert!(!serving.agent);
     assert_eq!(serving.wireguard_ip.as_deref(), Some("10.44.0.7"));
@@ -673,15 +671,11 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
             .unwrap()
     );
     assert_eq!(
-        access::gateway_node(&s).await.unwrap().as_deref(),
+        access::hub_node(&s).await.unwrap().as_deref(),
         Some(SERVING_NODE)
     );
-    assert!(
-        access::has_gateway_authority(&s, SERVING_NODE)
-            .await
-            .unwrap()
-    );
-    assert!(!access::has_gateway_authority(&s, "beast").await.unwrap());
+    assert!(access::has_hub_authority(&s, SERVING_NODE).await.unwrap());
+    assert!(!access::has_hub_authority(&s, "beast").await.unwrap());
 
     // Negative control: ungranted peer `beast` is refused on control-plane endpoints, naming `gateway-host`.
     let beast_ip = Ipv4Addr::new(10, 44, 0, 5);
@@ -696,7 +690,7 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
         );
     }
 
-    // Granting `beast` access to the serving host confers Gateway authority without adding any role row.
+    // Granting `beast` access to the serving host confers Hub authority without adding any role row.
     let (status, granted) = call(
         &s,
         Method::PUT,
@@ -705,7 +699,7 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{granted}");
-    assert!(access::has_gateway_authority(&s, "beast").await.unwrap());
+    assert!(access::has_hub_authority(&s, "beast").await.unwrap());
 
     // Configure VPN with hub on `vpn` and distinct domain (`mesh`), plus one requester override for `beast`.
     let (status, reply) = call(
@@ -1019,9 +1013,7 @@ async fn serving_agent_checks_in(s: &crate::api::tests::TestState, agent: &Agent
 /// The serving host keeps its roles when its Agent is removed, and may record the Hub's role under its former name. It
 /// adopts an Agent again with the roles the API shows: the one row stays, and another role still conflicts.
 #[laravel::test(app = serving_adopt_app)]
-async fn serving_host_readopts_with_the_public_name_of_a_role_it_recorded_as_gateway(
-    app: Application,
-) {
+async fn serving_host_readopts_with_the_public_name_of_a_role_it_recorded_as_hub(app: Application) {
     use orbit_hub_core::testing::{SERVING_IP, SERVING_NODE};
 
     let s = state(&app).await;
@@ -1126,7 +1118,7 @@ async fn serving_host_adoption_leaves_wireguard_alone_and_way_back_returns_to_ag
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["error"]["code"], "node.not_serving_host");
 
-    // Adopt Technician onto the serving host's existing record.
+    // Adopt Orbit Agent onto the serving host's existing record.
     let (status, reply) = call(
         &s,
         Method::POST,
@@ -1259,7 +1251,7 @@ async fn serving_host_adoption_leaves_wireguard_alone_and_way_back_returns_to_ag
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["error"]["code"], "node.serving_host");
 
-    // Way back: `DELETE /api/v1/nodes/{serving}/agent` contacts Technician with `remove_firewall: true` and returns the record to agentless.
+    // Way back: `DELETE /api/v1/nodes/{serving}/agent` contacts Orbit Agent with `remove_firewall: true` and returns the record to agentless.
     let (status, reply) = call(
         &s,
         Method::DELETE,

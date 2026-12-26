@@ -283,7 +283,7 @@ struct WorkerPrepareParams {
     application: String,
     #[serde(default)]
     shared_paths: Vec<String>,
-    /// The `.env` the Gateway rendered for the worker container. A secret.
+    /// The `.env` the Hub rendered for the worker container. A secret.
     environment: String,
     #[serde(default)]
     steps: Vec<Step>,
@@ -323,7 +323,7 @@ struct WebDeployParams {
     web: Web,
     #[serde(default)]
     shared_paths: Vec<String>,
-    /// The `.env` the Gateway rendered for the web container (with split SSR/NW overrides). A secret.
+    /// The `.env` the Hub rendered for the web container (with split SSR/NW overrides). A secret.
     environment: String,
     #[serde(default)]
     after_steps: Vec<Step>,

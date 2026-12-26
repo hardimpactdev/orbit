@@ -47,7 +47,7 @@ async fn app() -> String {
 
 /// A node with one sleeping Instance 7 at `shop.orbit` (development) and one, 8, at `live.orbit` (production). Its
 /// wake takes `delay`, counts the unfreezes and the visit each was started by, swaps the sites back and tells the
-/// Gateway.
+/// Hub.
 struct Fake {
     app: String,
     delay: Option<Duration>,

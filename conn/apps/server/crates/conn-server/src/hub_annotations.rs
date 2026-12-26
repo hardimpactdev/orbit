@@ -1,5 +1,5 @@
 //! Orbit-managed annotations (8D-1a Pt2c-i): the annotations of the Orbit Project this
-//! Station's Instance serves live in the Orbit Hub, not in `app.sqlite`.
+//! Conn Server's Instance serves live in the Orbit Hub, not in `app.sqlite`.
 //!
 //! A project is managed when both hold:
 //!
@@ -14,18 +14,18 @@
 //! `environment_id` is this server's own id, never one a caller sends, and the owner's
 //! `thread_id` comes from the thread the call is about.
 //!
-//! Calls reach the Hub at the Gateway, or, with `ORBIT_SERVICES_URL` set (a Mac VM guest
+//! Calls reach the Hub at the Hub, or, with `ORBIT_SERVICES_URL` set (a Mac VM guest
 //! without WireGuard), through the host's Orbit-services door with `ORBIT_MODEL_KEY` as the
 //! bearer ([`HubAnnotationClient::for_server`]). A broken door fails the call: it never falls
-//! back to the Gateway.
+//! back to the Hub.
 //!
-//! Hub ids are numbers; Station shows them as plain decimal strings. A managed call naming an
+//! Hub ids are numbers; Conn Server shows them as plain decimal strings. A managed call naming an
 //! id that is not a decimal number names no annotation.
 //!
 //! A pre-send draft capture stays staged in SQLite until its draft launches a thread. The
 //! launch ([`crate::methods::orchestration`]) then replays each staged capture through
 //! [`ManagedAnnotations::replay`]: the intake, owned by the launched thread, and the
-//! screenshot's bytes (`annotation:screenshot:upload`), before the staged row goes. Station
+//! screenshot's bytes (`annotation:screenshot:upload`), before the staged row goes. Conn Server
 //! keeps no local copy of a managed annotation's screenshot.
 
 use std::{
@@ -72,7 +72,7 @@ impl OrbitFacts {
     }
 }
 
-/// Hub's `POST /api/v1/annotations` for one Station capture: the body and the
+/// Hub's `POST /api/v1/annotations` for one Conn Server capture: the body and the
 /// `Idempotency-Key` it goes with.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HubIntake {
@@ -80,8 +80,8 @@ pub(crate) struct HubIntake {
     pub(crate) idempotency_key: String,
 }
 
-/// The Hub `capture_id` of Station annotation `annotation_id` in `project_id`:
-/// `sha256("{project_id}:{annotation_id}")` in hex, 64 characters. Station ids run to 200
+/// The Hub `capture_id` of Conn Server annotation `annotation_id` in `project_id`:
+/// `sha256("{project_id}:{annotation_id}")` in hex, 64 characters. Conn Server ids run to 200
 /// characters and Hub's to 128; the project in the hash keeps two projects' captures apart.
 /// The same value is the intake's `Idempotency-Key`, so a repeated capture replays.
 pub(crate) fn hub_capture_id(project_id: &str, annotation_id: &str) -> String {
@@ -232,7 +232,7 @@ fn invalid(reason: &str) -> AnnotationError {
     }
 }
 
-/// A Station id as a Hub id: a positive decimal number, else no annotation.
+/// A Conn Server id as a Hub id: a positive decimal number, else no annotation.
 fn hub_id(scope: &ManagedScope, id: &str) -> Result<i64, AnnotationError> {
     let not_found = || AnnotationError::NotFound {
         project_id: scope.project_id.clone(),
@@ -247,10 +247,10 @@ fn hub_id(scope: &ManagedScope, id: &str) -> Result<i64, AnnotationError> {
         .ok_or_else(not_found)
 }
 
-/// A Hub annotation as Station records it: the decimal id, the Station project, the owner
+/// A Hub annotation as Conn Server records it: the decimal id, the Conn Server project, the owner
 /// thread as `sourceThreadId`, the claimant as `claimedByThreadId`, and the capture's
 /// details. `None` for a row this version cannot read, or one of another Project.
-fn station_record(scope: &ManagedScope, hub: &Value) -> Option<Value> {
+fn conn_server_record(scope: &ManagedScope, hub: &Value) -> Option<Value> {
     let id = hub["id"].as_i64().filter(|id| *id > 0)?;
     if hub["project_id"].as_i64() != Some(scope.orbit_project_id) {
         return None;
@@ -312,8 +312,8 @@ fn station_record(scope: &ManagedScope, hub: &Value) -> Option<Value> {
     Some(Value::Object(record))
 }
 
-/// A failed Hub call as Station's annotation errors. `404` is a missing annotation, `409` a
-/// conflict; anything else is a loud store error that names the Gateway's code only.
+/// A failed Hub call as Conn Server's annotation errors. `404` is a missing annotation, `409` a
+/// conflict; anything else is a loud store error that names the Hub's code only.
 fn hub_error(error: HubCallError, scope: &ManagedScope, id: Option<&str>) -> AnnotationError {
     let id = id.unwrap_or_default().to_owned();
     match error {
@@ -432,7 +432,7 @@ async fn staged_screenshot(id: &str, path: &Path) -> Result<HubUpload, Annotatio
     })
 }
 
-/// One owned Hub annotation: its owner thread and the Station record.
+/// One owned Hub annotation: its owner thread and the Conn Server record.
 struct Owned {
     owner: String,
     record: Value,
@@ -555,7 +555,7 @@ impl HubAnnotations {
             .map_err(|e| hub_error(e, scope, None))?;
         Ok(rows
             .iter()
-            .filter_map(|row| station_record(scope, row))
+            .filter_map(|row| conn_server_record(scope, row))
             .map(|record| Owned {
                 owner: thread_id.to_owned(),
                 record,
@@ -617,7 +617,7 @@ impl HubAnnotations {
     }
 
     fn record(&self, scope: &ManagedScope, hub: &Value) -> Result<Value, AnnotationError> {
-        station_record(scope, hub).ok_or_else(|| hub_error(HubCallError::Invalid, scope, None))
+        conn_server_record(scope, hub).ok_or_else(|| hub_error(HubCallError::Invalid, scope, None))
     }
 
     async fn claim_one(
@@ -636,7 +636,7 @@ impl HubAnnotations {
     }
 
     /// A completion or release the Hub refused because the annotation already is where the
-    /// call would put it (`settled`): Station answers it unchanged, as the local store does.
+    /// call would put it (`settled`): Conn Server answers it unchanged, as the local store does.
     async fn unchanged(
         &self,
         scope: &ManagedScope,
@@ -671,7 +671,7 @@ impl HubAnnotations {
         not(test),
         expect(
             dead_code,
-            reason = "no Station path hands a managed annotation to another thread yet"
+            reason = "no Conn Server path hands a managed annotation to another thread yet"
         )
     )]
     pub(crate) async fn reassign(

@@ -7,7 +7,7 @@
 #   contracts/check-hub-negative.sh --routes FILE --skip-previous
 #   contracts/check-hub-negative.sh --list-previous  # the revisions proof o reads (CI fetches them)
 #
-# FILE is the router catalogue that the Gateway test
+# FILE is the router catalogue that the Hub test
 # `registered_routes_export_with_admission_and_idempotency` exported in the same run
 # (`check-hub-api.sh` passes its own; hosted CI keeps it with `--keep-routes`). Nothing here
 # edits the checkout, checks out a revision or makes a worktree: every mutation is a file in a
@@ -34,7 +34,7 @@
 # n. A production caller after regeneration: the copy's Rust definition renames the held
 #    session's `url` on the wire (`server_url`); the copy's exporter writes its document,
 #    conn-hub-api is regenerated from it, and conn-orbit's held-session read
-#    (OrbitFleetClient through the shared machine), built on that, refuses the Gateway's recorded
+#    (OrbitFleetClient through the shared machine), built on that, refuses the Hub's recorded
 #    answer in the untouched contracts/conn-session.json: exactly
 #    `held_session::tests::pending_accepted_completed_then_ready`. Conn's production callers read
 #    these operations with the Rust definitions, never a generated type, and the held-session
@@ -88,7 +88,7 @@ fi
 # Targets: never the checkout's. Cargo hashes a path package by its place in its workspace, not by
 # its absolute path, so a copy's crates land on the same artifacts as the checkout's, and a later
 # checkout build would take the copy's as fresh. Every build here goes to its own folder under one
-# ignored root, target/gateway-negative/ (CHECK_GATEWAY_NEGATIVE_TARGET moves it), reused across
+# ignored root, target/hub-negative/ (CHECK_HUB_NEGATIVE_TARGET moves it), reused across
 # copies and runs: every copy is made (with fresh mtimes) just before it builds, so cargo rebuilds
 # the copied crates and only the registry crates are reused. A root inside the checkout that Git
 # does not ignore is refused, so a run never leaves a build in `git status`.
@@ -208,7 +208,7 @@ EOF
 fi
 
 if [ "$only_routes" != 1 ]; then
-  say "m. a new Gateway call in a production client, not in the caller inventory, fails the caller gate"
+  say "m. a new Hub call in a production client, not in the caller inventory, fails the caller gate"
 # A copy of what contracts/hub-inventory/callers.py reads: its scanned roots (tracked and new,
 # unignored files: no target, node_modules or build output), its data and the document.
 callers_copy="$work/callers"
@@ -223,16 +223,16 @@ set +e; callers >"$work/m-base.log" 2>&1; code=$?; set -e
 [ "$code" = 0 ] || { cat "$work/m-base.log"; fail "m: the unmodified copy fails the caller gate (exit $code)"; }
 edit_rs "$callers_copy/conn/crates/conn-orbit/src/fleet.rs" \
   $'    /// Requests Orbit to wake a stopped Instance and returns the Operation UUID.\n' \
-  $'    /// Asks Orbit to hibernate an Instance: a route the Gateway does not serve.\n    pub async fn hibernate_instance(&self, instance_id: i64) -> ProfileResult<Value> {\n        let request = GatewayRequest::post(format!("/instances/{instance_id}/hibernate")).at_root();\n        list_rows(&*self.transport, request).await\n    }\n\n    /// Requests Orbit to wake a stopped Instance and returns the Operation UUID.\n'
-line=$(grep -n 'GatewayRequest::post(format!("/instances/{instance_id}/hibernate"))' "$callers_copy/conn/crates/conn-orbit/src/fleet.rs" | cut -d: -f1)
+  $'    /// Asks Orbit to hibernate an Instance: a route the Hub does not serve.\n    pub async fn hibernate_instance(&self, instance_id: i64) -> ProfileResult<Value> {\n        let request = HubRequest::post(format!("/instances/{instance_id}/hibernate")).at_root();\n        list_rows(&*self.transport, request).await\n    }\n\n    /// Requests Orbit to wake a stopped Instance and returns the Operation UUID.\n'
+line=$(grep -n 'HubRequest::post(format!("/instances/{instance_id}/hibernate"))' "$callers_copy/conn/crates/conn-orbit/src/fleet.rs" | cut -d: -f1)
 set +e; callers >"$work/m.log" 2>&1; code=$?; set -e
 expect_lines m "$work/m.log" "$code" 1 \
-  "FAIL undocumented Gateway call: POST /api/v1/instances/{}/hibernate at conn/crates/conn-orbit/src/fleet.rs:$line" FAIL
+  "FAIL undocumented Hub call: POST /api/v1/instances/{}/hibernate at conn/crates/conn-orbit/src/fleet.rs:$line" FAIL
 
 say "n. the held session's url renamed at its Rust definition, exported and regenerated, breaks the production read"
 # The whole chain from the definition: the copy's exporter writes the copy's document from it, the
 # copy's conn-hub-api is regenerated from it, and conn-orbit's held-session read, built
-# on that crate, reads the Gateway's recorded answers (contracts/conn-session.json, untouched).
+# on that crate, reads the Hub's recorded answers (contracts/conn-session.json, untouched).
 regen=$(conn_copy regenerated)
 edit_rs "$regen/contracts/hub-shared-operations/src/wire.rs" \
   $'    #[cfg_attr(feature = "schema", schemars(extend("format" = "uri")))]\n    pub url: String,\n' \
@@ -251,7 +251,7 @@ CARGO_TARGET_DIR="$run_target" run_in "$regen/$crate_rel" run --locked -q "${job
 conn_orbit_in "$regen" "$work/n-orbit.log" "${conn_orbit_fixture_tests[@]}" &&
   fail "n: conn-orbit on a renamed held-session field passed its caller tests"
 exactly_failed n/conn-orbit "$work/n-orbit.log" held_session::tests::pending_accepted_completed_then_ready \
-  'held after the Operation: Gateway { code: "conn.session_malformed", message: "Session answer with status 200 is malformed:'
+  'held after the Operation: Hub { code: "conn.session_malformed", message: "Session answer with status 200 is malformed:'
 
 say "o. an optional field added on open shapes: this tree's and the previous consumers still read it"
 # add_optional <copy root> <its shared definitions' folder>: this tree's answers (the newest
@@ -329,4 +329,4 @@ fi
 spilled=$(git -C "$repo" ls-files --others --exclude-standard -- contracts target conn docs | grep -E '(^|/)target[^/]*/' || true)
 [ -z "$spilled" ] || fail "build output outside ignored folders: $(head -n3 <<<"$spilled")"
 
-say "gateway negative proofs passed"
+say "Hub negative proofs passed"

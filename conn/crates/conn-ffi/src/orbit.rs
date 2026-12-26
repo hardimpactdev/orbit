@@ -1,4 +1,4 @@
-//! UniFFI Swift/iOS bridge over [`conn_orbit`]: Orbit Gateway identity, fleet discovery,
+//! UniFFI Swift/iOS bridge over [`conn_orbit`]: Orbit Hub identity, fleet discovery,
 //! primary `agent`-role node selection, auto-pairing into [`ConnCore`], read-only profile &
 //! workspace sync, Orbit project & General thread starts, Tasks board/detail/insights, and
 //! Orbit NATS realtime invalidations.
@@ -28,16 +28,16 @@ use conn_orbit::insights::{
 use conn_orbit::tasks::{
     AgentRole, AgentState, AttentionKind, ConversationRef, HubTaskState, ImplementerMode,
     InsightsPeriod, PowerState, PullRequestState, SubtaskCounts, TaskAction, TaskAttention,
-    TaskEnvironment, TaskInsights, TaskInsightsQuery, TaskLabelTone, TaskLane, TaskMetrics,
-    TaskObjective, TaskPower, TaskProject, TaskPullRequest, TaskReadinessIssue, TaskSetup,
-    TaskStartWaiting, TaskStation, TaskStatus, TaskSummary, TaskTodoReadiness, TaskWorkspace,
+    TaskConnServer, TaskEnvironment, TaskInsights, TaskInsightsQuery, TaskLabelTone, TaskLane,
+    TaskMetrics, TaskObjective, TaskPower, TaskProject, TaskPullRequest, TaskReadinessIssue,
+    TaskSetup, TaskStartWaiting, TaskStatus, TaskSummary, TaskTodoReadiness, TaskWorkspace,
     TasksListQuery,
 };
 use conn_orbit::{
-    APPEARANCE_SECTION, CachedProjectSync, GatewayTransport, HeldSessionRequest, HubFailure,
+    APPEARANCE_SECTION, CachedProjectSync, HeldSessionRequest, HubFailure, HubTransport,
     ORBIT_CLONE_WORKSPACE, OrbitBranch, OrbitBranchInstance, OrbitBranchPullRequest,
     OrbitBranchSelection, OrbitBranches, OrbitConnProject, OrbitConnProjectCheck,
-    OrbitConnProjectCheckStatus, OrbitFleetClient, OrbitGateway, OrbitInstanceNameCheck,
+    OrbitConnProjectCheckStatus, OrbitFleetClient, OrbitHub, OrbitInstanceNameCheck,
     OrbitInstanceNameReason, OrbitNode, OrbitProfile, OrbitProfileClient, OrbitProfileSettings,
     OrbitProjectIcon, OrbitPullRequestsClient, OrbitRealtimeEvent, OrbitReservation,
     OrbitReservationState, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus, OrbitTasksClient,
@@ -59,7 +59,7 @@ use crate::types::{FfiCredential, FfiError, FfiOrbitErrorReason};
 const CLONE_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_TASKS_LIMIT: u32 = 100;
 
-/// Foreign callback listener implemented in Swift to receive Orbit Gateway realtime invalidations.
+/// Foreign callback listener implemented in Swift to receive Orbit Hub realtime invalidations.
 ///
 /// Every method is called with no internal locks held. Invalidations only notify the app to
 /// re-read the authoritative state via [`OrbitCore`].
@@ -103,7 +103,7 @@ impl From<OrbitProfile> for FfiOrbitProfile {
     }
 }
 
-/// Caller Node identity seen by the Orbit Gateway (`GET /api/v1/conn/me`).
+/// Caller Node identity seen by the Orbit Hub (`GET /api/v1/conn/me`).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiOrbitMe {
     pub id: i64,
@@ -134,21 +134,21 @@ pub struct FfiOrbitSession {
 /// Why [`OrbitCore::connect_primary_agent`] could not connect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum FfiOrbitConnectFailure {
-    /// The Gateway doesn't know this device's WireGuard address.
+    /// The Hub doesn't know this device's WireGuard address.
     NotANode,
-    /// The Gateway did not answer: no route, a refused connection or a timeout.
-    GatewayUnreachable,
+    /// The Hub did not answer: no route, a refused connection or a timeout.
+    HubUnreachable,
     /// No registered Node carries the `agent` role.
     NoAgentNode,
-    /// The Gateway would not mint a pairing for the agent Node.
+    /// The Hub would not mint a pairing for the agent Node.
     PairingRefused,
-    /// The TLS handshake with the Gateway failed, or its certificate is not trusted.
-    GatewayCertificate,
+    /// The TLS handshake with the Hub failed, or its certificate is not trusted.
+    HubCertificate,
     /// The Hub is still holding or preparing the session (a hold that ran out of time, a pending
     /// or unavailable session).
     SessionHeld,
-    /// The Gateway answered with a server error, or an answer Conn can't use.
-    GatewayError,
+    /// The Hub answered with a server error, or an answer Conn can't use.
+    HubError,
     /// The Hub denied this device access to the server (`401`/`403`).
     AccessDenied,
     /// The Hub doesn't know the environment (`404`).
@@ -159,10 +159,10 @@ impl FfiOrbitConnectFailure {
     /// The failure of a Hub connection error ([`HubFailure`]).
     fn of_hub(failure: HubFailure) -> Self {
         match failure {
-            HubFailure::Unreachable => Self::GatewayUnreachable,
-            HubFailure::Certificate => Self::GatewayCertificate,
+            HubFailure::Unreachable => Self::HubUnreachable,
+            HubFailure::Certificate => Self::HubCertificate,
             HubFailure::Held => Self::SessionHeld,
-            HubFailure::Server { .. } | HubFailure::InvalidResponse => Self::GatewayError,
+            HubFailure::Server { .. } | HubFailure::InvalidResponse => Self::HubError,
             HubFailure::NotANode => Self::NotANode,
             HubFailure::AccessDenied => Self::AccessDenied,
             HubFailure::NotFound => Self::EnvironmentNotFound,
@@ -174,10 +174,7 @@ impl FfiOrbitConnectFailure {
     pub(crate) fn is_transient(self) -> bool {
         matches!(
             self,
-            Self::GatewayUnreachable
-                | Self::GatewayCertificate
-                | Self::SessionHeld
-                | Self::GatewayError
+            Self::HubUnreachable | Self::HubCertificate | Self::SessionHeld | Self::HubError
         )
     }
 }
@@ -207,12 +204,12 @@ impl FfiOrbitConnectFailure {
             Self::NotANode => {
                 "This iPhone isn't an Orbit Node. Turn on its WireGuard tunnel, then try again."
             }
-            Self::GatewayUnreachable => "Can't reach the Orbit Gateway.",
+            Self::HubUnreachable => "Can't reach the Orbit Hub.",
             Self::NoAgentNode => "Orbit has no agent Node to connect to.",
             Self::PairingRefused => "Orbit couldn't pair this iPhone.",
-            Self::GatewayCertificate => "Couldn't verify the Orbit Gateway's certificate (TLS).",
+            Self::HubCertificate => "Couldn't verify the Orbit Hub's certificate (TLS).",
             Self::SessionHeld => "Orbit is still preparing this iPhone's session.",
-            Self::GatewayError => "The Orbit Gateway answered with an error.",
+            Self::HubError => "The Orbit Hub answered with an error.",
             Self::AccessDenied => "Orbit denied this iPhone access to the server.",
             Self::EnvironmentNotFound => "Orbit doesn't know this server.",
         }
@@ -229,7 +226,7 @@ impl FfiOrbitConnectOutcome {
     }
 }
 
-/// Maps a Gateway error to a launch failure; `fallback` covers reasons with no closer match.
+/// Maps a Hub error to a launch failure; `fallback` covers reasons with no closer match.
 pub(crate) fn orbit_connect_failure(
     err: &FfiError,
     fallback: FfiOrbitConnectFailure,
@@ -239,7 +236,7 @@ pub(crate) fn orbit_connect_failure(
             FfiOrbitErrorReason::NotANode => FfiOrbitConnectFailure::NotANode,
             FfiOrbitErrorReason::AccessRequired => FfiOrbitConnectFailure::AccessDenied,
             FfiOrbitErrorReason::NotFound => FfiOrbitConnectFailure::EnvironmentNotFound,
-            FfiOrbitErrorReason::InvalidResponse => FfiOrbitConnectFailure::GatewayError,
+            FfiOrbitErrorReason::InvalidResponse => FfiOrbitConnectFailure::HubError,
             // A TLS failure is no answer either, but says so.
             FfiOrbitErrorReason::Unreachable => FfiOrbitConnectFailure::of_hub(HubFailure::of(
                 &conn_orbit::ProfileError::Unreachable(message.clone()),
@@ -329,7 +326,7 @@ impl fmt::Debug for SavedBearer {
     }
 }
 
-/// Registration status of an Orbit Node or Instance on the Gateway.
+/// Registration status of an Orbit Node or Instance on the Hub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum FfiOrbitTargetStatus {
     Registered,
@@ -366,7 +363,7 @@ impl From<PowerState> for FfiOrbitPowerState {
 /// One registered Orbit `conn-server` environment — either a host Node or a per-project Instance.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiOrbitEnvironment {
-    /// Gateway wire identifier (`environment_id` on the wire).
+    /// Hub wire identifier (`environment_id` on the wire).
     pub server_id: String,
     pub label: String,
     pub display_title: String,
@@ -651,7 +648,7 @@ impl From<OrbitProfileSettings> for FfiOrbitProfileSettings {
 /// The Hub and profile one `/me` read reached ([`OrbitCore::orbit_binding`]).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiOrbitBinding {
-    /// The Gateway origin and its Fleet Root CA's key id; `None` when the connection named none.
+    /// The Hub origin and its Fleet Root CA's key id; `None` when the connection named none.
     pub hub_identity: Option<String>,
     /// The bound profile; `None` when the device is bound to none.
     pub profile_id: Option<i64>,
@@ -1345,22 +1342,22 @@ impl From<TaskSetup> for FfiTaskSetup {
     }
 }
 
-/// Station availability according to Hub Gateway records.
+/// Conn Server availability according to Hub records.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum, serde::Serialize, serde::Deserialize,
 )]
-pub enum FfiTaskStation {
+pub enum FfiTaskConnServer {
     Unknown,
     Unavailable,
     Usable,
 }
 
-impl From<TaskStation> for FfiTaskStation {
-    fn from(value: TaskStation) -> Self {
+impl From<TaskConnServer> for FfiTaskConnServer {
+    fn from(value: TaskConnServer) -> Self {
         match value {
-            TaskStation::Unknown => Self::Unknown,
-            TaskStation::Unavailable => Self::Unavailable,
-            TaskStation::Usable => Self::Usable,
+            TaskConnServer::Unknown => Self::Unknown,
+            TaskConnServer::Unavailable => Self::Unavailable,
+            TaskConnServer::Usable => Self::Usable,
         }
     }
 }
@@ -1394,7 +1391,7 @@ impl From<TaskAction> for FfiTaskAction {
 pub struct FfiHubTaskState {
     pub power: FfiTaskPower,
     pub setup: FfiTaskSetup,
-    pub station: FfiTaskStation,
+    pub conn_server: FfiTaskConnServer,
     /// Hub's admitted transitions in Hub order, unfiltered. An empty list grants nothing.
     pub available_actions: Vec<FfiTaskAction>,
     /// The current verified approval while Hub offers `RequestChanges`, exactly as Hub sent it.
@@ -1407,7 +1404,7 @@ impl From<&HubTaskState> for FfiHubTaskState {
         Self {
             power: value.power.into(),
             setup: value.setup.into(),
-            station: value.conn_server.into(),
+            conn_server: value.conn_server.into(),
             available_actions: value
                 .available_actions
                 .iter()
@@ -2186,7 +2183,7 @@ const PROFILE_CHANNEL_RETRY: Duration = Duration::from_secs(30);
 
 /// Hands the private profile channel that each `GET /api/v1/conn/me` read returns to the
 /// active realtime follower. Any read may rotate the key, so reads run one at a time, each
-/// from sending the request to applying its channel: answers apply in the order the Gateway
+/// from sending the request to applying its channel: answers apply in the order the Hub
 /// served them, and a slow read never moves the follower back to an older key. Only the `/me`
 /// read is inside the gate; what a caller reads after it (settings, the fleet) is not.
 #[derive(Debug, Default)]
@@ -2202,7 +2199,7 @@ impl ProfileChannelFeed {
     /// Cancel-safe once sent: waiting for the gate can be cancelled, but the read itself runs
     /// in its own task that owns the gate. A caller that is dropped or aborted mid-read (a
     /// replaced follower's renewal, say) leaves the request to finish and apply its channel
-    /// to the follower attached by then, so no later read overtakes a request the Gateway
+    /// to the follower attached by then, so no later read overtakes a request the Hub
     /// may still be serving. The task holds only the client, the feed and the gate, never
     /// the `OrbitCore`.
     async fn read_me(
@@ -2237,11 +2234,11 @@ impl ProfileChannelFeed {
     }
 }
 
-/// UniFFI handle to the Orbit Gateway client, NATS realtime follower, and shared Tokio runtime handle.
+/// UniFFI handle to the Orbit Hub client, NATS realtime follower, and shared Tokio runtime handle.
 #[derive(uniffi::Object)]
 pub struct OrbitCore {
     runtime_handle: tokio::runtime::Handle,
-    transport: Arc<dyn GatewayTransport>,
+    transport: Arc<dyn HubTransport>,
     realtime: Mutex<Option<RealtimeHandle>>,
     profile_channels: Arc<ProfileChannelFeed>,
     /// Holds the last valid bulk Project sync snapshot across [`OrbitCore::sync_projects`] calls,
@@ -2283,11 +2280,9 @@ fn new_idempotency_key(prefix: &str) -> String {
 }
 
 impl OrbitCore {
-    /// Internal constructor injecting a custom [`GatewayTransport`] for unit tests.
+    /// Internal constructor injecting a custom [`HubTransport`] for unit tests.
     #[cfg(test)]
-    pub(crate) fn with_transport(
-        transport: Arc<dyn GatewayTransport>,
-    ) -> Result<Arc<Self>, FfiError> {
+    pub(crate) fn with_transport(transport: Arc<dyn HubTransport>) -> Result<Arc<Self>, FfiError> {
         Self::with_transport_and_hub(
             transport,
             conn_orbit::panels::bridge_guard::HubIdentity::fixed(&["https://gateway.orbit"], &[]),
@@ -2297,7 +2292,7 @@ impl OrbitCore {
     /// [`Self::with_transport`] with the Hub identity the panel bridge screens against.
     #[cfg(test)]
     pub(crate) fn with_transport_and_hub(
-        transport: Arc<dyn GatewayTransport>,
+        transport: Arc<dyn HubTransport>,
         hub: conn_orbit::panels::bridge_guard::HubIdentity,
     ) -> Result<Arc<Self>, FfiError> {
         let runtime_handle = crate::shared_runtime()?.handle().clone();
@@ -2498,7 +2493,7 @@ impl OrbitCore {
     }
 
     /// Connects with the held session the Hub confirms for `server_id`, or with `saved` when the
-    /// Hub cannot confirm for a reason that may pass (the Gateway is unreachable, a TLS failure,
+    /// Hub cannot confirm for a reason that may pass (the Hub is unreachable, a TLS failure,
     /// a hold that ran out of time, a server error; [`HubFailure::saved_session_may_stand_in`]).
     ///
     /// `saved` is used only when its server still answers as `server_id`; the Conn Server checks
@@ -2625,7 +2620,7 @@ impl OrbitCore {
                 return HubConnectError::hub(&hub_error).outcome();
             }
             Err(err) => {
-                return orbit_connect_failure(&err, FfiOrbitConnectFailure::GatewayUnreachable);
+                return orbit_connect_failure(&err, FfiOrbitConnectFailure::HubUnreachable);
             }
         };
         let target = select_primary_agent_node(&fleet.nodes, None)
@@ -2683,32 +2678,28 @@ impl OrbitCore {
 
 #[uniffi::export]
 impl OrbitCore {
-    /// Creates a new [`OrbitCore`] targeting `gateway_url` (or `https://hub.orbit` when
+    /// Creates a new [`OrbitCore`] targeting `hub_url` (or `https://hub.orbit` when
     /// `None`), backed by `rustls-platform-verifier` for macOS Keychain and iOS trust store roots.
     ///
     /// # Errors
     ///
-    /// Returns [`FfiError::InvalidUrl`] if `gateway_url` is not a valid `http://` or `https://`
+    /// Returns [`FfiError::InvalidUrl`] if `hub_url` is not a valid `http://` or `https://`
     /// URL, [`FfiError::Orbit`] if the TLS/HTTP client fails to initialize, or
     /// [`FfiError::Connection`] if the background Tokio runtime cannot be built.
     #[uniffi::constructor]
-    pub fn new(gateway_url: Option<String>) -> Result<Arc<Self>, FfiError> {
-        let gateway = match gateway_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(url) => OrbitGateway::with_base_url(url)?,
-            None => OrbitGateway::new()?,
+    pub fn new(hub_url: Option<String>) -> Result<Arc<Self>, FfiError> {
+        let hub_client = match hub_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(url) => OrbitHub::with_base_url(url)?,
+            None => OrbitHub::new()?,
         };
         let runtime_handle = crate::shared_runtime()?.handle().clone();
         // The panel bridge knows the Hub by the Hub this core targets and the default one under both of its names.
         let hub = conn_orbit::panels::bridge_guard::HubIdentity::resolving(&[
-            gateway.base_url().as_str(),
+            hub_client.base_url().as_str(),
             conn_orbit::DEFAULT_ORBIT_HUB_URL,
             conn_orbit::LEGACY_ORBIT_HUB_URL,
         ]);
-        let transport: Arc<dyn GatewayTransport> = Arc::new(gateway);
+        let transport: Arc<dyn HubTransport> = Arc::new(hub_client);
         Ok(Arc::new(Self {
             runtime_handle,
             project_sync: CachedProjectSync::new(
@@ -2724,8 +2715,8 @@ impl OrbitCore {
 
     /// Which Hub and profile this device is bound to now: one `GET /api/v1/conn/me` read, and the
     /// Hub identity of the connection that answered it, read right after the answer
-    /// ([`conn_orbit::gateway::GatewayTransport::hub_identity`]). The Hub identity tells Hubs that
-    /// share a Gateway origin apart; it is `None` when the connection named no Hub (no verified
+    /// ([`conn_orbit::hub::HubTransport::hub_identity`]). The Hub identity tells Hubs that
+    /// share a Hub origin apart; it is `None` when the connection named no Hub (no verified
     /// TLS chain with a Fleet CA key id).
     ///
     /// # Errors
@@ -3032,9 +3023,9 @@ impl OrbitCore {
     /// # Errors
     ///
     /// [`FfiError::InvalidInput`] before sending when `expected_icon_revision` is missing or
-    /// negative, or `slug` is not a Gateway path segment. [`FfiError::Orbit`] with the mapped
+    /// negative, or `slug` is not a Hub path segment. [`FfiError::Orbit`] with the mapped
     /// [`FfiOrbitErrorReason`] when the Hub refused the write (`401`/`403`, reason by its code:
-    /// `AccessRequired` for `node_access.required`, `NotANode`, else `Gateway`), was unreachable
+    /// `AccessRequired` for `node_access.required`, `NotANode`, else `Hub`), was unreachable
     /// or answered invalidly. A revision conflict is
     /// [`FfiOrbitProjectIconWriteOutcome::Conflict`], never an error.
     pub async fn write_project_icon(
@@ -3236,7 +3227,7 @@ impl OrbitCore {
     ///
     /// # Errors
     ///
-    /// Returns [`FfiError::InvalidInput`] if `text` is blank, [`FfiError::Orbit`] on Gateway
+    /// Returns [`FfiError::InvalidInput`] if `text` is blank, [`FfiError::Orbit`] on Hub
     /// errors, or any connection/RPC [`FfiError`].
     pub async fn start_project_thread(
         &self,
@@ -3378,7 +3369,7 @@ impl OrbitCore {
     /// # Errors
     ///
     /// Returns [`FfiError::Orbit`] if reading the task list fails. If reading `/task-insights`
-    /// fails independently (e.g. an older Gateway), `insights` degrades gracefully to `None`.
+    /// fails independently (e.g. an older Hub), `insights` degrades gracefully to `None`.
     pub async fn tasks_board(&self, query: FfiTasksBoardQuery) -> Result<FfiTasksBoard, FfiError> {
         let client = self.tasks_client();
         self.spawn_on_rt(async move {
@@ -3523,7 +3514,7 @@ impl OrbitCore {
             "file_contents" => PullRequestViewKind::FileContents,
             other => {
                 return Err(FfiError::Orbit {
-                    reason: FfiOrbitErrorReason::Gateway,
+                    reason: FfiOrbitErrorReason::Hub,
                     message: format!("Unsupported pull request view: {other}"),
                 });
             }
@@ -3624,7 +3615,7 @@ impl OrbitCore {
     ) -> Result<String, FfiError> {
         let payload: Value =
             serde_json::from_str(&payload_json).map_err(|err| FfiError::Orbit {
-                reason: FfiOrbitErrorReason::Gateway,
+                reason: FfiOrbitErrorReason::Hub,
                 message: format!("Invalid pull request write payload JSON: {err}"),
             })?;
         let client = self.pull_requests_client();
@@ -3663,9 +3654,7 @@ pub(crate) mod tests {
     use std::sync::{Condvar, Mutex};
 
     use conn_orbit::fixtures::{FixtureScenario, FixtureTransport};
-    use conn_orbit::gateway::{
-        BoxFuture, GatewayError, GatewayMethod, GatewayRequest, GatewayResponse,
-    };
+    use conn_orbit::hub::{BoxFuture, HubError, HubMethod, HubRequest, HubResponse};
     use conn_ws::{Exit, FromClient, FromServer, encode_server_frame};
     use futures::{SinkExt, StreamExt};
     use serde_json::json;
@@ -3677,14 +3666,13 @@ pub(crate) mod tests {
     use super::*;
     use crate::types::{FfiConnectionStatus, FfiSavedSession, FfiShellSnapshot, FfiThreadSnapshot};
 
-    pub(crate) struct MockGateway {
-        handler:
-            Mutex<Box<dyn FnMut(GatewayRequest) -> Result<GatewayResponse, GatewayError> + Send>>,
+    pub(crate) struct MockHub {
+        handler: Mutex<Box<dyn FnMut(HubRequest) -> Result<HubResponse, HubError> + Send>>,
     }
 
-    impl MockGateway {
+    impl MockHub {
         pub(crate) fn new(
-            f: impl FnMut(GatewayRequest) -> Result<GatewayResponse, GatewayError> + Send + 'static,
+            f: impl FnMut(HubRequest) -> Result<HubResponse, HubError> + Send + 'static,
         ) -> Arc<Self> {
             Arc::new(Self {
                 handler: Mutex::new(Box::new(f)),
@@ -3692,11 +3680,8 @@ pub(crate) mod tests {
         }
     }
 
-    impl GatewayTransport for MockGateway {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for MockHub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             let res = (self.handler.lock().unwrap_or_else(|e| e.into_inner()))(request);
             Box::pin(async move { res })
         }
@@ -3707,14 +3692,14 @@ pub(crate) mod tests {
     // -----------------------------------------------------------------------
 
     /// Answers `/me` with a fixed Node and every other request with the next scripted reply;
-    /// [`IconGateway::hold`] keeps the next non-`/me` reply until released.
-    struct IconGateway {
+    /// [`IconHub::hold`] keeps the next non-`/me` reply until released.
+    struct IconHub {
         replies: Mutex<std::collections::VecDeque<(u16, String)>>,
         gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-        sent: Mutex<Vec<GatewayRequest>>,
+        sent: Mutex<Vec<HubRequest>>,
     }
 
-    impl IconGateway {
+    impl IconHub {
         fn new(replies: Vec<(u16, Value)>) -> Arc<Self> {
             Arc::new(Self {
                 replies: Mutex::new(
@@ -3735,7 +3720,7 @@ pub(crate) mod tests {
         }
 
         /// The non-`/me` requests sent so far.
-        fn sent(&self) -> Vec<GatewayRequest> {
+        fn sent(&self) -> Vec<HubRequest> {
             self.sent.lock().expect("sent").clone()
         }
 
@@ -3752,16 +3737,13 @@ pub(crate) mod tests {
         }
     }
 
-    impl GatewayTransport for IconGateway {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for IconHub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             if request.path == "/me" {
                 let body =
                     json!({"data": {"id": 3, "name": "iphone", "wireguard_ip": "10.44.0.9"}});
                 return Box::pin(async move {
-                    Ok(GatewayResponse {
+                    Ok(HubResponse {
                         status: 200,
                         body: body.to_string(),
                     })
@@ -3779,7 +3761,7 @@ pub(crate) mod tests {
                 if let Some(gate) = gate {
                     let _ = gate.await;
                 }
-                Ok(GatewayResponse { status, body })
+                Ok(HubResponse { status, body })
             })
         }
 
@@ -3817,7 +3799,7 @@ pub(crate) mod tests {
         (status, json!({ "error": error }))
     }
 
-    fn sent_body(request: &GatewayRequest) -> Value {
+    fn sent_body(request: &HubRequest) -> Value {
         serde_json::from_str(request.body.as_deref().expect("a body")).expect("json body")
     }
 
@@ -3831,7 +3813,7 @@ pub(crate) mod tests {
 
     #[test]
     fn orbit_project_icon_write_sets_each_kind_and_clears_with_an_explicit_null() {
-        let gateway = IconGateway::new(vec![
+        let hub = IconHub::new(vec![
             icon_written(
                 json!({"kind": "lucide", "name": "rocket", "color": "sky"}),
                 4,
@@ -3843,7 +3825,7 @@ pub(crate) mod tests {
             ),
             icon_written(Value::Null, 7),
         ]);
-        let orbit = OrbitCore::with_transport(Arc::clone(&gateway) as _).expect("OrbitCore");
+        let orbit = OrbitCore::with_transport(Arc::clone(&hub) as _).expect("OrbitCore");
         let lucide = FfiOrbitProjectIcon::Lucide {
             name: "rocket".to_owned(),
             color: FfiOrbitProjectIconColor::Sky,
@@ -3870,9 +3852,11 @@ pub(crate) mod tests {
             );
         }
 
-        let sent = gateway.sent();
-        assert!(sent.iter().all(|r| (r.method, r.path.as_str(), r.root)
-            == (GatewayMethod::Patch, "/projects/acme", true)));
+        let sent = hub.sent();
+        assert!(
+            sent.iter().all(|r| (r.method, r.path.as_str(), r.root)
+                == (HubMethod::Patch, "/projects/acme", true))
+        );
         let bodies: Vec<Value> = sent.iter().map(sent_body).collect();
         assert_eq!(
             bodies,
@@ -3893,7 +3877,7 @@ pub(crate) mod tests {
 
     #[test]
     fn orbit_project_icon_write_maps_a_409_revision_conflict_to_conflict_without_retry() {
-        let gateway = IconGateway::new(vec![
+        let hub = IconHub::new(vec![
             icon_error(
                 409,
                 "project.icon_revision_conflict",
@@ -3902,7 +3886,7 @@ pub(crate) mod tests {
             icon_error(409, "project.icon_revision_conflict", None),
             icon_error(409, "extension.disabled", None),
         ]);
-        let orbit = OrbitCore::with_transport(Arc::clone(&gateway) as _).expect("OrbitCore");
+        let orbit = OrbitCore::with_transport(Arc::clone(&hub) as _).expect("OrbitCore");
 
         let conflict = write_icon(&orbit, None, Some(3));
         assert_eq!(
@@ -3915,7 +3899,7 @@ pub(crate) mod tests {
             conflict,
             Err(FfiError::Rpc { .. } | FfiError::Orbit { .. })
         ));
-        assert_eq!(gateway.sent().len(), 1, "a conflict is never resent");
+        assert_eq!(hub.sent().len(), 1, "a conflict is never resent");
 
         // A conflict that names no revision stays unnamed: never 0.
         assert_eq!(
@@ -3932,18 +3916,18 @@ pub(crate) mod tests {
                 ..
             })
         ));
-        assert_eq!(gateway.sent().len(), 3);
+        assert_eq!(hub.sent().len(), 3);
     }
 
     #[test]
     fn orbit_project_icon_write_refuses_bad_revisions_and_reports_denied_writes() {
-        let gateway = IconGateway::new(vec![
+        let hub = IconHub::new(vec![
             icon_error(403, "node_access.required", None),
             icon_error(403, "project.forbidden", None),
             icon_error(401, "auth.unauthenticated", None),
             (200, json!({"data": {"icon": null}})),
         ]);
-        let orbit = OrbitCore::with_transport(Arc::clone(&gateway) as _).expect("OrbitCore");
+        let orbit = OrbitCore::with_transport(Arc::clone(&hub) as _).expect("OrbitCore");
 
         for revision in [None, Some(-1)] {
             assert!(matches!(
@@ -3959,7 +3943,7 @@ pub(crate) mod tests {
             )),
             Err(FfiError::InvalidInput { .. })
         ));
-        assert!(gateway.sent().is_empty(), "nothing is sent unrevisioned");
+        assert!(hub.sent().is_empty(), "nothing is sent unrevisioned");
 
         assert!(matches!(
             write_icon(&orbit, None, Some(1)),
@@ -3972,7 +3956,7 @@ pub(crate) mod tests {
             assert!(matches!(
                 write_icon(&orbit, None, Some(1)),
                 Err(FfiError::Orbit {
-                    reason: FfiOrbitErrorReason::Gateway,
+                    reason: FfiOrbitErrorReason::Hub,
                     ..
                 })
             ));
@@ -3985,30 +3969,30 @@ pub(crate) mod tests {
                 ..
             })
         ));
-        assert_eq!(gateway.sent().len(), 4);
+        assert_eq!(hub.sent().len(), 4);
     }
 
     #[test]
     fn orbit_project_icon_write_runs_after_a_sync_in_flight_so_a_clear_is_never_undone() {
-        let gateway = IconGateway::new(vec![
+        let hub = IconHub::new(vec![
             icon_sync(json!({"kind": "emoji", "emoji": "🚀"}), 3),
             icon_written(Value::Null, 4),
             icon_sync(Value::Null, 4),
         ]);
-        let orbit = OrbitCore::with_transport(Arc::clone(&gateway) as _).expect("OrbitCore");
-        let release = gateway.hold();
+        let orbit = OrbitCore::with_transport(Arc::clone(&hub) as _).expect("OrbitCore");
+        let release = hub.hold();
         let delayed = std::thread::spawn({
             let orbit = Arc::clone(&orbit);
             move || futures::executor::block_on(orbit.sync_projects())
         });
-        gateway.wait_sent(1);
+        hub.wait_sent(1);
         let clear = std::thread::spawn({
             let orbit = Arc::clone(&orbit);
             move || write_icon(&orbit, None, Some(3))
         });
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(
-            gateway.sent().len(),
+            hub.sent().len(),
             1,
             "the clear waits for the sync before it"
         );
@@ -4036,21 +4020,21 @@ pub(crate) mod tests {
 
     #[test]
     fn orbit_project_icon_write_answer_after_sign_out_or_account_switch_is_superseded() {
-        let gateway = IconGateway::new(vec![
+        let hub = IconHub::new(vec![
             icon_written(Value::Null, 4),
             icon_written(json!({"kind": "emoji", "emoji": "🚀"}), 5),
         ]);
-        let orbit = OrbitCore::with_transport(Arc::clone(&gateway) as _).expect("OrbitCore");
+        let orbit = OrbitCore::with_transport(Arc::clone(&hub) as _).expect("OrbitCore");
         orbit
             .confirm_project_cache_identity("hub".to_owned(), "user-1".to_owned())
             .expect("confirm");
 
-        let release = gateway.hold();
+        let release = hub.hold();
         let write = std::thread::spawn({
             let orbit = Arc::clone(&orbit);
             move || write_icon(&orbit, None, Some(3))
         });
-        gateway.wait_sent(1);
+        hub.wait_sent(1);
         orbit.sign_out_project_cache();
         release.send(()).expect("release");
         assert_eq!(
@@ -4061,7 +4045,7 @@ pub(crate) mod tests {
         orbit
             .confirm_project_cache_identity("hub".to_owned(), "user-1".to_owned())
             .expect("confirm");
-        let release = gateway.hold();
+        let release = hub.hold();
         let write = std::thread::spawn({
             let orbit = Arc::clone(&orbit);
             move || {
@@ -4074,7 +4058,7 @@ pub(crate) mod tests {
                 )
             }
         });
-        gateway.wait_sent(2);
+        hub.wait_sent(2);
         orbit
             .confirm_project_cache_identity("hub".to_owned(), "user-2".to_owned())
             .expect("switch");
@@ -4100,19 +4084,19 @@ pub(crate) mod tests {
 
     #[test]
     fn orbit_project_icon_write_through_the_session_is_dropped_after_its_sign_out() {
-        let gateway = IconGateway::new(vec![
+        let hub = IconHub::new(vec![
             icon_sync(json!({"kind": "emoji", "emoji": "🚀"}), 3),
             icon_written(Value::Null, 4),
         ]);
         let session = crate::session::ConnSession::with_orbit(
-            OrbitCore::with_transport(Arc::clone(&gateway) as _).expect("OrbitCore"),
+            OrbitCore::with_transport(Arc::clone(&hub) as _).expect("OrbitCore"),
             None,
             Arc::new(QuietSession),
         );
         futures::executor::block_on(session.refresh_project_identity()).expect("refresh");
         assert_eq!(session.confirmed_account().as_deref(), Some("iphone"));
 
-        let release = gateway.hold();
+        let release = hub.hold();
         let write = std::thread::spawn({
             let session = Arc::clone(&session);
             move || {
@@ -4123,7 +4107,7 @@ pub(crate) mod tests {
                 ))
             }
         });
-        gateway.wait_sent(2);
+        hub.wait_sent(2);
         session.sign_out();
         release.send(()).expect("release");
         assert_eq!(
@@ -4153,23 +4137,23 @@ pub(crate) mod tests {
                 1,
                 json!({"kind": "monogram", "text": "AC", "color": "rose"}),
             )),
-            Err(GatewayError::Timeout),
+            Err(HubError::Timeout),
             Ok(snapshot(7, Value::Null)),
             Ok(snapshot(2, Value::Null)),
         ]
         .into_iter();
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
-        let transport = MockGateway::new(move |req| {
+        let transport = MockHub::new(move |req| {
             counter.fetch_add(1, Ordering::SeqCst);
             assert_eq!(
                 (req.method, req.path.as_str(), req.root),
-                (GatewayMethod::Get, "/project-sync", true)
+                (HubMethod::Get, "/project-sync", true)
             );
             replies
                 .next()
                 .expect("one request per sync")
-                .map(|body| GatewayResponse { status: 200, body })
+                .map(|body| HubResponse { status: 200, body })
         });
         let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
         assert_eq!(orbit.last_project_sync(), None);
@@ -4515,9 +4499,9 @@ pub(crate) mod tests {
 
     #[test]
     fn maps_me_fleet_primary_agent_profiles_and_bound_profile() {
-        let transport = MockGateway::new(|req| {
+        let transport = MockHub::new(|req| {
             match (req.method, req.path.as_str()) {
-            (GatewayMethod::Get, "/me") => Ok(GatewayResponse {
+            (HubMethod::Get, "/me") => Ok(HubResponse {
                 status: 200,
                 body: json!({
                     "data": {
@@ -4532,7 +4516,7 @@ pub(crate) mod tests {
                 })
                 .to_string(),
             }),
-            (GatewayMethod::Get, "/profiles") => Ok(GatewayResponse {
+            (HubMethod::Get, "/profiles") => Ok(HubResponse {
                 status: 200,
                 body: json!({
                     "data": [{
@@ -4544,7 +4528,7 @@ pub(crate) mod tests {
                 })
                 .to_string(),
             }),
-            (GatewayMethod::Get, "/profiles/7/settings") => Ok(GatewayResponse {
+            (HubMethod::Get, "/profiles/7/settings") => Ok(HubResponse {
                 status: 200,
                 body: json!({
                     "data": {
@@ -4581,19 +4565,19 @@ pub(crate) mod tests {
                 })
                 .to_string(),
             }),
-            (GatewayMethod::Get, "/nodes") => Ok(GatewayResponse {
+            (HubMethod::Get, "/nodes") => Ok(HubResponse {
                 status: 200, body: json!({"data":[{"name":"beast","roles":["app-dev"]}]}).to_string(),
             }),
-            (GatewayMethod::Get, "/projects") => Ok(GatewayResponse {
+            (HubMethod::Get, "/projects") => Ok(HubResponse {
                 status: 200, body: json!({"data":[{"id":78,"slug":"orbit","name":"Orbit"}]}).to_string(),
             }),
-            (GatewayMethod::Get, "/instances") => Ok(GatewayResponse {
+            (HubMethod::Get, "/instances") => Ok(HubResponse {
                 status: 200, body: json!({"data":[{
                     "id":42,"name":"task-42","project":"orbit","project_id":78,"node":"beast",
                     "status":"active","power":"awake","conn":{"environment_id":"inst-42","url":"http://10.44.0.7:3900"},
                 }]}).to_string(),
             }),
-            other => panic!("unexpected gateway call: {other:?}"),
+            other => panic!("unexpected Hub call: {other:?}"),
         }
         });
 
@@ -4674,16 +4658,13 @@ pub(crate) mod tests {
         .expect("task:show fixture")
     }
 
-    fn task_record_fixture(
-        task: Value,
-        roster: Result<GatewayResponse, GatewayError>,
-    ) -> Arc<OrbitCore> {
+    fn task_record_fixture(task: Value, roster: Result<HubResponse, HubError>) -> Arc<OrbitCore> {
         let fixtures = FixtureTransport::new(FixtureScenario::Default);
-        let gateway = MockGateway::new(move |request| {
+        let hub = MockHub::new(move |request| {
             assert!(request.root);
-            assert_eq!(request.method, GatewayMethod::Get);
+            assert_eq!(request.method, HubMethod::Get);
             match request.path.as_str() {
-                "/tasks/6296" => Ok(GatewayResponse {
+                "/tasks/6296" => Ok(HubResponse {
                     status: 200,
                     body: task.to_string(),
                 }),
@@ -4691,13 +4672,13 @@ pub(crate) mod tests {
                 _ => fixtures.answer(&request),
             }
         });
-        OrbitCore::with_transport(gateway).expect("fixture core")
+        OrbitCore::with_transport(hub).expect("fixture core")
     }
 
     fn read_task_with_empty_roster(task: Value) -> FfiTaskDetail {
         let orbit = task_record_fixture(
             task,
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data": []}).to_string(),
             }),
@@ -4771,14 +4752,12 @@ pub(crate) mod tests {
     fn task_detail_agents_failure_keeps_objectives_and_redacts_diagnostics() {
         const SECRET: &str = "synthetic-roster-token";
         for roster in [
-            Err(GatewayError::Network(format!(
-                "Authorization: Bearer {SECRET}"
-            ))),
-            Ok(GatewayResponse {
+            Err(HubError::Network(format!("Authorization: Bearer {SECRET}"))),
+            Ok(HubResponse {
                 status: 503,
                 body: json!({"error": {"code": "unavailable", "message": SECRET}}).to_string(),
             }),
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data": [{"id": SECRET}]}).to_string(),
             }),
@@ -4843,7 +4822,7 @@ pub(crate) mod tests {
 
         let orbit = task_record_fixture(
             task_show_fixture(),
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: include_str!("../../conn-orbit/testdata/task_agents_6296.json").to_owned(),
             }),
@@ -4918,11 +4897,11 @@ pub(crate) mod tests {
             "unused",
             ORBIT_CLONE_WORKSPACE,
         ));
-        let transport = MockGateway::new(move |req| {
+        let transport = MockHub::new(move |req| {
             assert_eq!(req.path, "/environments/env-feature/session");
-            assert_eq!(req.method, GatewayMethod::Get);
+            assert_eq!(req.method, HubMethod::Get);
             assert!(!req.root);
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data": {
                     "environment_id": "env-feature", "url": url, "token_type": "Bearer",
@@ -4950,7 +4929,7 @@ pub(crate) mod tests {
     /// A synthetic secret: it must never reach an FFI error.
     const HOLD_CANARY: &str = "canary-SECRET-7f3a91";
 
-    /// A `conn.session_hold` Operation in the Gateway's shape (`contracts/conn-session.json`).
+    /// A `conn.session_hold` Operation in the Hub's shape (`contracts/conn-session.json`).
     fn hold_operation(status: &str, error_code: Value) -> Value {
         json!({"data": {
             "id": HOLD_OP, "node": "dev", "kind": "conn.session_hold",
@@ -4968,8 +4947,8 @@ pub(crate) mod tests {
         }})
     }
 
-    fn hold_answer(status: u16, body: &Value) -> Result<GatewayResponse, GatewayError> {
-        Ok(GatewayResponse {
+    fn hold_answer(status: u16, body: &Value) -> Result<HubResponse, HubError> {
+        Ok(HubResponse {
             status,
             body: body.to_string(),
         })
@@ -4991,8 +4970,8 @@ pub(crate) mod tests {
         ));
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&calls);
-        let transport = MockGateway::new(move |req| {
-            assert!(conn_orbit::gateway::checked_url(&req).is_ok());
+        let transport = MockHub::new(move |req| {
+            assert!(conn_orbit::hub::checked_url(&req).is_ok());
             let mut seen = seen.lock().expect("calls");
             seen.push((req.path.clone(), req.root, req.timeout));
             match (seen.len(), req.path.as_str()) {
@@ -5037,18 +5016,17 @@ pub(crate) mod tests {
 
     #[test]
     fn held_session_ends_map_to_distinct_ffi_errors_without_secrets() {
-        let hold_error =
-            |instance_id: Option<i64>, replies: Vec<Result<GatewayResponse, GatewayError>>| {
-                let mut replies = replies.into_iter();
-                let transport = MockGateway::new(move |_| replies.next().expect("scripted reply"));
-                let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
-                futures::executor::block_on(orbit.connect_environment_for(
-                    "env-feature".to_owned(),
-                    instance_id,
-                    Arc::new(TestCoreListener::default()),
-                ))
-                .expect_err("no session")
-            };
+        let hold_error = |instance_id: Option<i64>, replies: Vec<Result<HubResponse, HubError>>| {
+            let mut replies = replies.into_iter();
+            let transport = MockHub::new(move |_| replies.next().expect("scripted reply"));
+            let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
+            futures::executor::block_on(orbit.connect_environment_for(
+                "env-feature".to_owned(),
+                instance_id,
+                Arc::new(TestCoreListener::default()),
+            ))
+            .expect_err("no session")
+        };
         let orbit_error = |error: FfiError| match error {
             FfiError::Orbit { message, reason } => {
                 assert!(!message.contains(HOLD_CANARY), "leaked: {message}");
@@ -5073,7 +5051,7 @@ pub(crate) mod tests {
                 &json!({"error": {"code": "conn.environment_unavailable", "message": HOLD_CANARY}}),
             )],
         ));
-        assert_eq!(reason, FfiOrbitErrorReason::Gateway);
+        assert_eq!(reason, FfiOrbitErrorReason::Hub);
         assert!(
             message.contains("conn.environment_unavailable"),
             "{message}"
@@ -5105,7 +5083,7 @@ pub(crate) mod tests {
                 }}),
             )],
         ));
-        assert_eq!(reason, FfiOrbitErrorReason::Gateway, "{message}");
+        assert_eq!(reason, FfiOrbitErrorReason::Hub, "{message}");
         assert!(
             !message.contains("10.44.0.5"),
             "the descriptor stays out: {message}"
@@ -5125,11 +5103,8 @@ pub(crate) mod tests {
                 self.0.store(true, Ordering::SeqCst);
             }
         }
-        impl conn_orbit::gateway::GatewayTransport for Hanging {
-            fn send(
-                &self,
-                _request: GatewayRequest,
-            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        impl conn_orbit::hub::HubTransport for Hanging {
+            fn send(&self, _request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
                 let flag = Flag(Arc::clone(&self.dropped));
                 Box::pin(async move {
                     let _flag = flag;
@@ -5165,12 +5140,12 @@ pub(crate) mod tests {
         }
         assert!(
             dropped.load(Ordering::SeqCst),
-            "the in-flight Gateway request was dropped with the connect"
+            "the in-flight Hub request was dropped with the connect"
         );
     }
 
-    pub(crate) fn gateway_error(status: u16, code: &str) -> Result<GatewayResponse, GatewayError> {
-        Ok(GatewayResponse {
+    pub(crate) fn hub_error(status: u16, code: &str) -> Result<HubResponse, HubError> {
+        Ok(HubResponse {
             status,
             body: json!({ "error": { "code": code, "message": code } }).to_string(),
         })
@@ -5190,31 +5165,31 @@ pub(crate) mod tests {
     fn connect_primary_agent_names_why_it_failed() {
         let cases: Vec<(
             &str,
-            Box<dyn FnMut(GatewayRequest) -> Result<GatewayResponse, GatewayError> + Send>,
+            Box<dyn FnMut(HubRequest) -> Result<HubResponse, HubError> + Send>,
             FfiOrbitConnectFailure,
         )> = vec![
             (
                 "unknown WireGuard address",
-                Box::new(|_| gateway_error(403, "peer.identity_unknown")),
+                Box::new(|_| hub_error(403, "peer.identity_unknown")),
                 FfiOrbitConnectFailure::NotANode,
             ),
             (
-                "Gateway down",
-                Box::new(|_| Err(GatewayError::Network("connection refused".to_owned()))),
-                FfiOrbitConnectFailure::GatewayUnreachable,
+                "Hub down",
+                Box::new(|_| Err(HubError::Network("connection refused".to_owned()))),
+                FfiOrbitConnectFailure::HubUnreachable,
             ),
             (
                 "no Conn Server on the node registry",
                 Box::new(|req| match req.path.as_str() {
-                    "/me" => Ok(GatewayResponse {
+                    "/me" => Ok(HubResponse {
                         status: 200,
                         body: json!({"data":{"name":"phone","profile":null}}).to_string(),
                     }),
-                    "/nodes" => Ok(GatewayResponse {
+                    "/nodes" => Ok(HubResponse {
                         status: 200,
                         body: json!({"data":[{"name":"agent","roles":["agent"]}]}).to_string(),
                     }),
-                    "/instances" | "/projects" => Ok(GatewayResponse {
+                    "/instances" | "/projects" => Ok(HubResponse {
                         status: 200,
                         body: json!({"data":[]}).to_string(),
                     }),
@@ -5224,18 +5199,17 @@ pub(crate) mod tests {
             ),
         ];
         for (name, handler, expected) in cases {
-            let orbit = OrbitCore::with_transport(MockGateway::new(handler)).expect("core");
+            let orbit = OrbitCore::with_transport(MockHub::new(handler)).expect("core");
             let outcome = futures::executor::block_on(
                 orbit.connect_primary_agent(None, Arc::new(TestCoreListener::default())),
             );
             assert_eq!(failure_reason(outcome), expected, "{name}");
         }
 
-        // A Gateway that answers and refuses this device is not bypassed by a saved session.
-        let orbit = OrbitCore::with_transport(MockGateway::new(|_| {
-            gateway_error(403, "peer.identity_unknown")
-        }))
-        .expect("core");
+        // A Hub that answers and refuses this device is not bypassed by a saved session.
+        let orbit =
+            OrbitCore::with_transport(MockHub::new(|_| hub_error(403, "peer.identity_unknown")))
+                .expect("core");
         let outcome = futures::executor::block_on(orbit.connect_primary_agent(
             Some(FfiOrbitSession {
                 server_id: "node-agent".to_owned(),
@@ -5250,7 +5224,7 @@ pub(crate) mod tests {
             "a 403 with a saved session still says not an Orbit Node"
         );
 
-        // A saved session whose server no longer answers opens nothing when the Gateway is
+        // A saved session whose server no longer answers opens nothing when the Hub is
         // down, and a Node the Hub no longer grants is never opened with its saved bearer.
         let saved = || {
             Some(FfiOrbitSession {
@@ -5259,8 +5233,8 @@ pub(crate) mod tests {
                 bearer: "good-bearer".to_owned(),
             })
         };
-        let down = OrbitCore::with_transport(MockGateway::new(|_| {
-            Err(GatewayError::Network("connection refused".to_owned()))
+        let down = OrbitCore::with_transport(MockHub::new(|_| {
+            Err(HubError::Network("connection refused".to_owned()))
         }))
         .expect("core");
         let outcome = futures::executor::block_on(
@@ -5268,15 +5242,15 @@ pub(crate) mod tests {
         );
         assert_eq!(
             failure_reason(outcome),
-            FfiOrbitConnectFailure::GatewayUnreachable,
-            "a saved server that doesn't answer is not used when the Gateway is down"
+            FfiOrbitConnectFailure::HubUnreachable,
+            "a saved server that doesn't answer is not used when the Hub is down"
         );
-        let no_node = OrbitCore::with_transport(MockGateway::new(|req| match req.path.as_str() {
-            "/me" => Ok(GatewayResponse {
+        let no_node = OrbitCore::with_transport(MockHub::new(|req| match req.path.as_str() {
+            "/me" => Ok(HubResponse {
                 status: 200,
                 body: json!({"data":{"name":"phone","profile":null}}).to_string(),
             }),
-            "/nodes" | "/instances" | "/projects" => Ok(GatewayResponse {
+            "/nodes" | "/instances" | "/projects" => Ok(HubResponse {
                 status: 200,
                 body: json!({"data":[]}).to_string(),
             }),
@@ -5315,9 +5289,9 @@ pub(crate) mod tests {
             })
         };
 
-        // The Gateway can't be read at all.
-        let down = OrbitCore::with_transport(MockGateway::new(|_| {
-            Err(GatewayError::Network("connection refused".to_owned()))
+        // The Hub can't be read at all.
+        let down = OrbitCore::with_transport(MockHub::new(|_| {
+            Err(HubError::Network("connection refused".to_owned()))
         }))
         .expect("core");
         let listener = Arc::new(TestCoreListener::default());
@@ -5325,7 +5299,7 @@ pub(crate) mod tests {
             futures::executor::block_on(down.connect_primary_agent(saved(), listener.clone()));
         assert!(
             matches!(&outcome, FfiOrbitConnectOutcome::Connected { server_id, .. } if server_id == "node-agent"),
-            "an unreachable Gateway falls back to the saved Node: {outcome:?}"
+            "an unreachable Hub falls back to the saved Node: {outcome:?}"
         );
         assert!(
             listener.wait_for(Duration::from_secs(10), |state| state.connected),
@@ -5336,7 +5310,7 @@ pub(crate) mod tests {
         }
 
         // The Hub grants the Node but its held session read runs out of time.
-        let held = OrbitCore::with_transport(MockGateway::new(|req| {
+        let held = OrbitCore::with_transport(MockHub::new(|req| {
             let data = match req.path.as_str() {
                 "/me" => json!({"name":"phone","profile":null}),
                 "/nodes" => json!([{
@@ -5347,11 +5321,11 @@ pub(crate) mod tests {
                 }]),
                 "/instances" | "/projects" => json!([]),
                 path if path.starts_with("/environments/") => {
-                    return gateway_error(504, "conn.session_timeout");
+                    return hub_error(504, "conn.session_timeout");
                 }
                 other => panic!("unexpected path: {other}"),
             };
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data": data}).to_string(),
             })
@@ -5483,25 +5457,25 @@ pub(crate) mod tests {
             ORBIT_CLONE_WORKSPACE,
         ));
         let me = || {
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data":{"name":"phone","profile":null}}).to_string(),
             })
         };
         let cases: Vec<(
             &str,
-            Box<dyn FnMut(GatewayRequest) -> Result<GatewayResponse, GatewayError> + Send>,
+            Box<dyn FnMut(HubRequest) -> Result<HubResponse, HubError> + Send>,
             FfiOrbitConnectFailure,
         )> = vec![
             (
                 "no Node granted, siblings down",
                 Box::new(move |req| match req.path.as_str() {
                     "/me" => me(),
-                    "/nodes" => Ok(GatewayResponse {
+                    "/nodes" => Ok(HubResponse {
                         status: 200,
                         body: json!({"data":[]}).to_string(),
                     }),
-                    _ => gateway_error(503, "http.503"),
+                    _ => hub_error(503, "http.503"),
                 }),
                 FfiOrbitConnectFailure::NoAgentNode,
             ),
@@ -5509,14 +5483,14 @@ pub(crate) mod tests {
                 "Node access revoked, siblings down",
                 Box::new(move |req| match req.path.as_str() {
                     "/me" => me(),
-                    "/nodes" => gateway_error(403, "node_access.required"),
-                    _ => gateway_error(503, "http.503"),
+                    "/nodes" => hub_error(403, "node_access.required"),
+                    _ => hub_error(503, "http.503"),
                 }),
                 FfiOrbitConnectFailure::AccessDenied,
             ),
         ];
         for (name, handler, expected) in cases {
-            let orbit = OrbitCore::with_transport(MockGateway::new(handler)).expect("core");
+            let orbit = OrbitCore::with_transport(MockHub::new(handler)).expect("core");
             let listener = Arc::new(TestCoreListener::default());
             let outcome = futures::executor::block_on(orbit.connect_primary_agent(
                 Some(FfiOrbitSession {
@@ -5549,14 +5523,14 @@ pub(crate) mod tests {
             "unused",
             ORBIT_CLONE_WORKSPACE,
         ));
-        let transport = MockGateway::new(move |req| {
+        let transport = MockHub::new(move |req| {
             let data = match req.path.as_str() {
                 "/me" => json!({"name":"phone","profile":null}),
                 "/nodes" => json!([{"name":"agent","roles":["agent"]}]),
                 "/instances" | "/projects" => json!([]),
                 other => panic!("unexpected path: {other}"),
             };
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data": data}).to_string(),
             })
@@ -5597,19 +5571,17 @@ pub(crate) mod tests {
             "unused",
             ORBIT_CLONE_WORKSPACE,
         ));
-        let gateway = MockGateway::new(move |request| {
-            assert!(conn_orbit::gateway::checked_url(&request).is_ok());
+        let hub = MockHub::new(move |request| {
+            assert!(conn_orbit::hub::checked_url(&request).is_ok());
             let (status, data) = match (request.method, request.path.as_str()) {
-                (GatewayMethod::Get, "/projects") => (
+                (HubMethod::Get, "/projects") => (
                     200,
                     json!([{
                         "id":78,"slug":"example","name":"Example","type":"package","default_branch":"main",
                     }]),
                 ),
-                (GatewayMethod::Get, "/nodes") => {
-                    (200, json!([{"name":"beast","roles":["app-dev"]}]))
-                }
-                (GatewayMethod::Get, "/instances") => (
+                (HubMethod::Get, "/nodes") => (200, json!([{"name":"beast","roles":["app-dev"]}])),
+                (HubMethod::Get, "/instances") => (
                     200,
                     json!([
                         {"id":41,"project_id":78,"project":"example","name":"default","node":"beast",
@@ -5619,7 +5591,7 @@ pub(crate) mod tests {
                          "conn":{"environment_id":"env-feature","url":url}}
                     ]),
                 ),
-                (GatewayMethod::Post, "/instances") => {
+                (HubMethod::Post, "/instances") => {
                     let body: Value =
                         serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
                     assert_eq!(
@@ -5639,12 +5611,12 @@ pub(crate) mod tests {
                                  "status":"running","input":{"instance_id":42},"poll_after_seconds":1}),
                     )
                 }
-                (GatewayMethod::Get, "/operations/9e0ca5d8-da15-4f2c-a30a-5e11629c94ec") => (
+                (HubMethod::Get, "/operations/9e0ca5d8-da15-4f2c-a30a-5e11629c94ec") => (
                     200,
                     json!({"id":"9e0ca5d8-da15-4f2c-a30a-5e11629c94ec","kind":"instance.create",
                                  "status":"succeeded","result":{"instance_id":42,"branch":"feature/checkout"}}),
                 ),
-                (GatewayMethod::Get, "/environments/env-feature/session") => (
+                (HubMethod::Get, "/environments/env-feature/session") => (
                     200,
                     json!({
                         "environment_id":"env-feature","url":url,"token_type":"Bearer",
@@ -5653,12 +5625,12 @@ pub(crate) mod tests {
                 ),
                 other => panic!("unexpected route: {other:?}"),
             };
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status,
                 body: json!({"data":data}).to_string(),
             })
         });
-        let orbit = OrbitCore::with_transport(gateway).expect("OrbitCore");
+        let orbit = OrbitCore::with_transport(hub).expect("OrbitCore");
         let listener = Arc::new(TestCoreListener::default());
         let started = futures::executor::block_on(orbit.start_project_thread(
             FfiOrbitProjectTarget::NewInstance {
@@ -5686,7 +5658,7 @@ pub(crate) mod tests {
         const PROFILE_CHANNEL: &str = "private-conn-profile.0123456789abcdef0123456789abcdef";
         let me_calls = Arc::new(AtomicUsize::new(0));
         let me_counter = Arc::clone(&me_calls);
-        let transport = MockGateway::new(move |req| {
+        let transport = MockHub::new(move |req| {
             let body = match req.path.as_str() {
                 "/realtime" => json!({ "data": {} }),
                 "/me" => {
@@ -5698,7 +5670,7 @@ pub(crate) mod tests {
                 }
                 _ => json!({}),
             };
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: body.to_string(),
             })
@@ -5771,11 +5743,8 @@ pub(crate) mod tests {
             release_first: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
         }
 
-        impl conn_orbit::gateway::GatewayTransport for GateTransport {
-            fn send(
-                &self,
-                req: GatewayRequest,
-            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        impl conn_orbit::hub::HubTransport for GateTransport {
+            fn send(&self, req: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
                 if req.path == "/me" {
                     let n = self.calls.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
@@ -5789,7 +5758,7 @@ pub(crate) mod tests {
                             if let Some(rx) = rx {
                                 let _ = rx.await;
                             }
-                            Ok(GatewayResponse {
+                            Ok(HubResponse {
                                 status: 200,
                                 body: json!({ "data": {
                                     "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
@@ -5800,7 +5769,7 @@ pub(crate) mod tests {
                         });
                     }
                     return Box::pin(async move {
-                        Ok(GatewayResponse {
+                        Ok(HubResponse {
                             status: 200,
                             body: json!({ "data": {
                                 "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
@@ -5811,7 +5780,7 @@ pub(crate) mod tests {
                     });
                 }
                 Box::pin(async move {
-                    Ok(GatewayResponse {
+                    Ok(HubResponse {
                         status: 200,
                         body: json!({ "data": {} }).to_string(),
                     })
@@ -5819,7 +5788,7 @@ pub(crate) mod tests {
             }
         }
 
-        let transport: Arc<dyn conn_orbit::gateway::GatewayTransport> = Arc::new(GateTransport {
+        let transport: Arc<dyn conn_orbit::hub::HubTransport> = Arc::new(GateTransport {
             calls: calls_ref,
             first_started_tx: Mutex::new(Some(first_started_tx)),
             release_first,
@@ -5864,8 +5833,8 @@ pub(crate) mod tests {
     /// feed points at its follower, never at one a later start replaced.
     #[test]
     fn concurrent_starts_attach_the_installed_follower() {
-        let transport = MockGateway::new(|_| {
-            Ok(GatewayResponse {
+        let transport = MockHub::new(|_| {
+            Ok(HubResponse {
                 status: 503,
                 body: "{}".to_owned(),
             })
@@ -5934,11 +5903,8 @@ pub(crate) mod tests {
             release_rx: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
         }
 
-        impl conn_orbit::gateway::GatewayTransport for SlowFirst {
-            fn send(
-                &self,
-                req: GatewayRequest,
-            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        impl conn_orbit::hub::HubTransport for SlowFirst {
+            fn send(&self, req: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
                 if req.path == "/me" {
                     let n = self.calls.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
@@ -5952,7 +5918,7 @@ pub(crate) mod tests {
                             if let Some(rx) = rx {
                                 let _ = rx.await;
                             }
-                            Ok(GatewayResponse {
+                            Ok(HubResponse {
                                 status: 200,
                                 body: json!({ "data": {
                                     "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
@@ -5963,7 +5929,7 @@ pub(crate) mod tests {
                         });
                     }
                     return Box::pin(async move {
-                        Ok(GatewayResponse {
+                        Ok(HubResponse {
                             status: 200,
                             body: json!({ "data": {
                                 "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
@@ -5974,7 +5940,7 @@ pub(crate) mod tests {
                     });
                 }
                 Box::pin(async move {
-                    Ok(GatewayResponse {
+                    Ok(HubResponse {
                         status: 200,
                         body: json!({ "data": {} }).to_string(),
                     })
@@ -5982,7 +5948,7 @@ pub(crate) mod tests {
             }
         }
 
-        let transport: Arc<dyn conn_orbit::gateway::GatewayTransport> = Arc::new(SlowFirst {
+        let transport: Arc<dyn conn_orbit::hub::HubTransport> = Arc::new(SlowFirst {
             calls: calls_ref,
             started_tx: Mutex::new(Some(started_tx)),
             release_rx: Mutex::new(Some(release_rx)),
@@ -6066,7 +6032,7 @@ pub(crate) mod tests {
             Some(FfiHubTaskState {
                 power: FfiTaskPower::Awake,
                 setup: FfiTaskSetup::Ready,
-                station: FfiTaskStation::Unknown,
+                conn_server: FfiTaskConnServer::Unknown,
                 available_actions: vec![FfiTaskAction::Start, FfiTaskAction::Cancel],
                 review_approval_id: None,
             })

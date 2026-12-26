@@ -47,11 +47,11 @@ Permission scoping is strictly monotonic: a thread or MCP caller can never launc
 
 ## Legacy Orbit thread outbox
 
-Older releases uploaded thread titles to Orbit Gateway (`POST /api/v1/conn/environments/{id}/threads`) from a `thread_push_outbox` table. Orbit retired that thread index, and plan 227, phase 2D-7 removed the upload:
+Older releases uploaded thread titles to Orbit Hub (`POST /api/v1/conn/environments/{id}/threads`) from a `thread_push_outbox` table. Orbit retired that thread index, and plan 227, phase 2D-7 removed the upload:
 
 - No thread change writes, refreshes, sends, retries or deletes a `thread_push_outbox` row.
 - The table and its index stay in `engine.sqlite`, so existing stores open and compact without loss. Retention still keeps a thread that has a legacy row.
-- Orbit learns that a thread needs the user from the Station event stream (`GET /api/orbit/events`). Project filing uses thread metadata.
+- Orbit learns that a thread needs the user from the Conn Server event stream (`GET /api/orbit/events`). Project filing uses thread metadata.
 
 ## Task history export for Orbit
 

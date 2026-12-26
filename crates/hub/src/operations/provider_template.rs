@@ -252,7 +252,7 @@ async fn take_approved(op: &Operation, mut target: Target) -> Result<Target, Job
         return Ok(target);
     }
     target.install = Install::ProviderClis(Box::new(approved));
-    target.recipe_revision = crate::gateway_release::VERSION.to_owned();
+    target.recipe_revision = crate::hub_release::VERSION.to_owned();
     db::sql("UPDATE operations SET params = ?2 WHERE id = ?1")
         .map_err(super::db_err)?
         .bind(op.id.to_string())

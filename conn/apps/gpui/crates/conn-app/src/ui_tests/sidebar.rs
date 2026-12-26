@@ -6,7 +6,7 @@ use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, MouseButton, Point, TestAppContext, px};
 use serde_json::json;
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 
 use super::{
     ThreadSeedSpec, center_by_label, click_row, drag_row, focus_sidebar_row, kitchen_sink_shell,
@@ -130,12 +130,12 @@ pub(super) fn project_sync_json(
     }})
 }
 
-fn sync_hub(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>) {
+fn sync_hub(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnMacApp>) {
     cx.update(|cx| app.update(cx, |app, cx| app.run_project_sync_for_test(cx)));
     render_twice(cx, window);
 }
 
-fn sidebar_key(cx: &mut TestAppContext, app: &Entity<ConnApp>, id: &str) -> String {
+fn sidebar_key(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, id: &str) -> String {
     cx.read(|cx| {
         let shell = app.read(cx).shell();
         shell
@@ -149,7 +149,7 @@ fn orbit_filing_filters_the_original_thread_and_tracks_refiling(cx: &mut TestApp
     let (window, app) = mount_app(cx);
     let mut shell = two_project_shell();
     let id = "thread-failed";
-    // Station's legacy metadata files the thread under 40: stale once the Hub covers it.
+    // Conn Server's legacy metadata files the thread under 40: stale once the Hub covers it.
     let thread = shell
         .threads
         .iter_mut()
@@ -171,7 +171,7 @@ fn orbit_filing_filters_the_original_thread_and_tracks_refiling(cx: &mut TestApp
     assert_eq!(
         sidebar_key(cx, &app, id),
         "orbit-project:40",
-        "no snapshot yet: Station's metadata is all there is"
+        "no snapshot yet: Conn Server's metadata is all there is"
     );
 
     let workspace = conn_desktop::orbit::OrbitWorkspace {
@@ -227,14 +227,14 @@ fn orbit_filing_filters_the_original_thread_and_tracks_refiling(cx: &mut TestApp
     }
 
     // A failed refresh keeps the last valid snapshot.
-    hub.push(Err(conn_desktop::orbit::GatewayError::Network(
+    hub.push(Err(conn_desktop::orbit::HubError::Network(
         "down".to_owned(),
     )));
     sync_hub(cx, window, &app);
     assert_eq!(sidebar_key(cx, &app, id), "orbit-project:84");
     assert!(labelled(cx, window, "Failed thread card"));
 
-    // Unfiled by the Hub: Station's stale 40 never comes back.
+    // Unfiled by the Hub: Conn Server's stale 40 never comes back.
     hub.push_json(&project_sync_json(&env, &projects, &[]));
     sync_hub(cx, window, &app);
     let changes = cx
@@ -349,7 +349,7 @@ fn open_icon_editor(
     revision: i64,
 ) -> (
     AnyWindowHandle,
-    Entity<ConnApp>,
+    Entity<ConnMacApp>,
     std::sync::Arc<crate::app::project_sync_tests::ScriptedHub>,
     String,
 ) {
@@ -393,12 +393,15 @@ fn open_icon_editor(
 
 fn editor(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
 ) -> Option<crate::sidebar::project_icon_editor::ProjectIconEditor> {
     cx.read(|cx| app.read(cx).project_icon_editor().cloned())
 }
 
-fn hub_icon(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<conn_state::HubProjectIcon> {
+fn hub_icon(
+    cx: &mut TestAppContext,
+    app: &Entity<ConnMacApp>,
+) -> Option<conn_state::HubProjectIcon> {
     cx.read(|cx| {
         app.read(cx)
             .shell()
@@ -720,7 +723,12 @@ fn the_settled_shelf_shows_ten_rows_and_its_footer_adds_a_page(cx: &mut TestAppC
     assert!(!sidebar_rows(cx, &app).contains(&"old-00".to_owned()));
 }
 
-fn reveal_row(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>, key: &str) {
+fn reveal_row(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<ConnMacApp>,
+    key: &str,
+) {
     cx.update(|cx| app.update(cx, |app, _| app.reveal_sidebar_row_for_test(key)));
     render_twice(cx, window);
 }

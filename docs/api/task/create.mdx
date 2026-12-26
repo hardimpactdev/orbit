@@ -8,13 +8,13 @@ description: "Create a task with ordered objectives."
 For new work, describe the outcome in one brief and use [objectives](#objectives) alone for acceptance criteria. This example queues an automated task for a Project with a health endpoint test. Omit `status` to save it in `backlog` instead.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks" \
+curl -s -X POST "$HUB/api/v1/tasks" \
   -H "Content-Type: application/json" \
   -d '{ "project_id": 7, "status": "todo", "title": "Add health endpoint",
         "brief": "## Problem\n- No health check\n## Expected outcome\n- GET /up returns 200\n## Guardrails\n- Keep the response private",
         "objectives": [
           {"id":"status","position":1,"title":"Return 200","verify_command":"python3 -B -m unittest tests.test_health","directory":"."},
-          {"id":"privacy","position":2,"title":"Hide details","area":"Gateway","verify_note":"Inspect the response for private data."}
+          {"id":"privacy","position":2,"title":"Hide details","area":"Hub","verify_note":"Inspect the response for private data."}
         ] }'
 ```
 
@@ -25,7 +25,7 @@ A successful create returns `201`. Entering `todo` records a start request. [Bri
 Use a `submission_id` to retry a save safely. Here the brief is incomplete, so the task has readiness issues.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks" \
+curl -s -X POST "$HUB/api/v1/tasks" \
   -H "Content-Type: application/json" \
   -d '{ "project_id": 7, "title": "Add health endpoint", "brief": "Draft.",
         "objectives": [{"id":"status","position":1,"title":"Return 200","verify_note":"Inspect the endpoint response."}],
@@ -77,7 +77,7 @@ Report only what you verified. Identify any skipped commands. Accepted delivery 
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Create in `todo`.** Supply a complete [brief and acceptance criteria](/api/task/update#behavior). Orbit checks readiness and runner admission before it saves anything. A valid task queues its start immediately with `brief_review.state` set to `pending`.
 - **Execution mode.** The default is `automated`. Choose `interactive` for user-directed edits followed by [Finish](/api/task/finish). See [runner admission](/api/task/start).
@@ -89,17 +89,17 @@ Report only what you verified. Identify any skipped commands. Accepted delivery 
 Use these fields only for backlog submissions. Combining them with `status: todo` returns `422 validation_failed`.
 
 - **Provenance.** Supply the Project’s `repo` (`owner/name`), `base_ref` paired with its full lowercase 40-character `base_commit`, `excluded_changes` or a private `source_link`. Reads show these under `provenance`. The previewed base does not pin the checkout. Orbit compares it with the actual starting commit and tells the implementer about drift.
-- **Source link**: A source link holds only letters, digits and `. _ ~ : / -`, so it carries no credentials, query tokens or transcript text, and it authorizes nothing. Saving a draft with a source link needs Gateway access, so a task instance cannot submit one (`403 node_access.required`).
+- **Source link**: A source link holds only letters, digits and `. _ ~ : / -`, so it carries no credentials, query tokens or transcript text, and it authorizes nothing. Saving a draft with a source link needs Hub access, so a task instance cannot submit one (`403 node_access.required`).
 - **Repository**: A `repo` other than the Project's GitHub repository, compared without case, is refused `422 tasks.repository_mismatch`.
 - **Retries.** Use a non-nil UUID for `submission_id`, scoped to the calling node. Concurrent or sequential retries of the same request return the original task with `201`. A conflict identifies it in `details.task_id`. To retry a draft converted from command deliverables, send its equivalent objectives with the original submission ID and other fields. If more than eight commands run at the repository root and the original request mixed explicit `"directory": "."` with omitted directories, keep that choice for each command. Orbit verifies the original request fingerprint. Sending `deliverables` still returns `422`.
-- **Save and start.** Send `start: true` with a `submission_id`. Orbit records the draft and `start_requested_at` together. After commit, on replay and on Gateway restart, Orbit promotes a requested draft once it passes the same checks as [moving to todo](/api/task/update). An incomplete draft keeps its request in backlog. Read `todo_readiness.issues` and edit the task in place. A task that already left backlog gets no second start.
+- **Save and start.** Send `start: true` with a `submission_id`. Orbit records the draft and `start_requested_at` together. After commit, on replay and on Hub restart, Orbit promotes a requested draft once it passes the same checks as [moving to todo](/api/task/update). An incomplete draft keeps its request in backlog. Read `todo_readiness.issues` and edit the task in place. A task that already left backlog gets no second start.
 - **Replay.** You can add `start: true` to a saved submission. Replaying the original save afterward keeps the start request.
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `409` | `extension.disabled` or conflict | The `tasks` extension switch is off, or a task state conflict occurred. |
 | `409` | `tasks.submission_conflict` | The `submission_id` was already used for a different request. |
 | `422` | `validation_failed`, `validation.failed` | Missing or invalid fields or runner. |

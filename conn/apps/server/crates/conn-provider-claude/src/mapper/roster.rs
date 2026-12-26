@@ -18,7 +18,7 @@ use conn_provider::ProviderEvent;
 
 /// Tasks in the roster at once.
 const ROSTER_CAP: usize = 64;
-/// Remembered task → tool call links and open Monitor calls (T3 keeps 64 links).
+/// Remembered task → tool call links and open Monitor calls (upstream keeps 64 links).
 const LINK_CAP: usize = 64;
 
 #[derive(Debug, Default)]
@@ -563,7 +563,7 @@ impl<E: Env> Mapper<E> {
                 for task in &next {
                     self.roster.remember(task);
                 }
-                // T3 sends the thread for every such frame, changed or not.
+                // Upstream sends the thread for every such frame, changed or not.
                 let tasks = &next;
                 self.roster
                     .awaited

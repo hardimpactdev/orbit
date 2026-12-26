@@ -2,7 +2,7 @@
 //!
 //! The agent points the Instance's sites at its own `wake.sock`, then freezes or stops the container and keeps its
 //! memory plan; a wake resumes or boots it, waits until the web answers and points the sites back. A visit to a sleeping
-//! Instance wakes it on its node without the Gateway, which only records the agent's notice
+//! Instance wakes it on its node without the Hub, which only records the agent's notice
 //! ([`crate::power_notices`]). Both actions are safe to repeat: the agent holds one lock per Instance.
 
 use chrono::Utc;
@@ -303,7 +303,7 @@ pub async fn sleep_frozen(state: AppState, id: i64) -> JobResult {
     sleep_with(state, id, action::INSTANCE_SLEEP_FROZEN).await
 }
 
-/// The input of a task instance's freeze-only `instance.sleep` ([`sleep_frozen`]): `freeze_only` tells a Gateway restart
+/// The input of a task instance's freeze-only `instance.sleep` ([`sleep_frozen`]): `freeze_only` tells a Hub restart
 /// to resume it.
 pub fn frozen_input(id: i64) -> Value {
     json!({"instance_id": id, "freeze_only": true})
@@ -378,7 +378,7 @@ async fn sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> JobResul
 
 /// instance.wake: resumes or boots the container, writes its `instance.env`, and waits for the web. With `conn`, for a
 /// task step that talks to the Instance's Conn Server next, the wake also waits until that server answers
-/// (`conn.unready` when it does not). The Gateway records it awake after pending Conn revocations have completed.
+/// (`conn.unready` when it does not). The Hub records it awake after pending Conn revocations have completed.
 pub async fn wake(state: AppState, id: i64, conn: bool) -> JobResult {
     let i = load(id).await?;
     require_online(&state, &i.node).await?;

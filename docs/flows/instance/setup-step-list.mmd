@@ -8,8 +8,8 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: List setup steps<br/>GET /api/v1/projects/{project}/setup-steps
   %%> Request:
   %%> - `GET /api/v1/projects/{project}/setup-steps` and Project `slug`

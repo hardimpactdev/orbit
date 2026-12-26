@@ -1,4 +1,4 @@
-//! Reports node state and events to the Gateway: the heartbeat in the presence bucket, and read-only facts the Gateway
+//! Reports node state and events to the Hub: the heartbeat in the presence bucket, and read-only facts the Hub
 //! asks for through a call (`tool.scan`) or an action (`tool.manager_list`).
 
 pub(crate) mod conn;

@@ -63,7 +63,7 @@ pub struct Manifest {
 
 impl Manifest {
     /// Refuses a manifest of another Instance, another live commit, another artifact or another shape than the
-    /// Gateway records.
+    /// Hub records.
     pub fn check(
         &self,
         instance_id: u64,
@@ -78,7 +78,7 @@ impl Manifest {
         {
             return Err(ActionError::coded(
                 "instance.transfer_archive_mismatch",
-                "the export carries another release than the Gateway records",
+                "the export carries another release than the Hub records",
             ));
         }
         Ok(())
@@ -538,15 +538,15 @@ pub struct StageParams {
     pub transfer: String,
     pub sha256: String,
     pub bytes: u64,
-    /// The live commit the Gateway records; the export must carry it.
+    /// The live commit the Hub records; the export must carry it.
     pub commit: String,
-    /// The live release's artifact digest the Gateway records; the release must carry it.
+    /// The live release's artifact digest the Hub records; the release must carry it.
     pub artifact: String,
     pub application: String,
     pub web: Web,
     pub routes: Vec<RouteSpec>,
     pub health_path: String,
-    /// The `.env` the Gateway rendered for this node. A secret.
+    /// The `.env` the Hub rendered for this node. A secret.
     pub environment: String,
     #[serde(default)]
     pub processes: Vec<Value>,
@@ -833,7 +833,7 @@ pub fn stage<R: Read>(
 pub struct RestoreParams {
     pub instance_id: u64,
     pub transfer: String,
-    /// The address the Gateway records for the live release; the export dropped its reservation.
+    /// The address the Hub records for the live release; the export dropped its reservation.
     pub address: String,
     pub application: String,
     pub routes: Vec<RouteSpec>,

@@ -4,7 +4,7 @@
 # queued by core exactly like every other Linux task copy; the start names no node.
 #
 # This proof checks the published review contract and rejects operator evidence at start.
-# The workflow and Gateway integration tests exercise the draft, hosted evidence, two combined
+# The workflow and Hub integration tests exercise the draft, hosted evidence, two combined
 # repair rounds and Ready. Live verification requires an isolated GitHub App and agent provider.
 #
 # Guided repair rounds need a parked task, which no public input can make without an agent provider. The accepted cases,
@@ -16,10 +16,10 @@
 # whose memory does not fit in swap (`instance.sleep_would_stop`), and a lagging node agent refusing it
 # (`action.unknown`). Those are proven by crates/ext-tasks/src/workflow/park_tests.rs, the hub-instances test
 # `a_task_sleep_only_freezes_and_a_refusal_leaves_the_instance_awake`, the agent's dispatch tests and the power crate's
-# freeze-only tests; the slot a park frees is proven by the Gateway test
+# freeze-only tests; the slot a park frees is proven by the Hub test
 # `linux_task_parked_task_instance_frees_its_slot_for_a_queued_start`. A park holds no task lock while the node freezes
 # the task instance (`feedback_and_green_ci_during_a_park_are_answered_and_the_round_runs_after_the_sleep`,
-# `task_cancel_during_a_park_is_admitted_at_once`), and a Gateway restart resumes its sleep
+# `task_cancel_during_a_park_is_admitted_at_once`), and a Hub restart resumes its sleep
 # (`a_restart_during_a_task_sleep_resumes_it_and_keeps_the_instance_held`).
 #
 # The Conn Server's model or effort refusal (`model_refused`, `effort_refused`; see docs/api/task/start.mdx, "When the
@@ -27,13 +27,13 @@
 # reason and neither the task nor its attention gains a field. Provisioning is not proof of either refusal: the cases
 # above stop at the task's own copy, and a first turn their clone cannot hand off proves nothing about why it failed.
 # The live refusal is `pending` below, because no public input chooses a task's model or effort and a fan-out clone has
-# no Conn Server provider instance that refuses one. Until it runs, these tests hold the refusal: the Station's marker in
+# no Conn Server provider instance that refuses one. Until it runs, these tests hold the refusal: the Conn Server's marker in
 # conn/apps/server/crates/conn-mcp (tools/task_refusal.rs, tests/threads_handoff.rs, tests/thread_send.rs), orbit-agent's
-# relay, bounds, old peers and lost acknowledgements in crates/agent/tests/conn_relay.rs, the Gateway's exact-code mapping
+# relay, bounds, old peers and lost acknowledgements in crates/agent/tests/conn_relay.rs, the Hub's exact-code mapping
 # in crates/ext-tasks/src/workflow/tests.rs, and a refused launch, a refused first send, the resent turn, redaction and the
 # generic fallback in crates/hub/src/api/tasks_interactive_tests.rs.
 # A macOS task VM starts only from a template verified for the provider CLIs the Hub approves now. A fan-out fleet has no
-# Mac, so the Gateway tests `provider_template_of_a_withdrawn_set_takes_no_task_until_it_is_refreshed`,
+# Mac, so the Hub tests `provider_template_of_a_withdrawn_set_takes_no_task_until_it_is_refreshed`,
 # `provider_template_failed_refresh_keeps_new_tasks_off_the_old_disk` and
 # `provider_template_the_mac_refuses_to_clone_requeues_the_task` prove the wait, and the agent test
 # `a_template_is_cloned_only_while_its_own_disk_is_verified_for_the_ordered_clis` the refusal to clone.
@@ -270,14 +270,14 @@ cases:
                   - {path: data.status, in: [running, reviewing, waiting_for_review]}
 
   # A task's allocated copy stays put across instance:promote, and only a start first requested afterwards uses the new
-  # default. The start that a Gateway restart cuts off between core's succeeded create and the task's binding cannot be
-  # driven through the public API; the Gateway regression in crates/hub/src/api/tasks_extension_tests.rs holds that
+  # default. The start that a Hub restart cuts off between core's succeeded create and the task's binding cannot be
+  # driven through the public API; the Hub regression in crates/hub/src/api/tasks_extension_tests.rs holds that
   # replay. The waiting-start cases above stay the control for a requested start with no created copy.
 
   - id: requested-start-retains-allocated-copy
     batch: enrolled-nodes
     exclusive: true
-    pending: "not run: instance:promote needs a staged nested default, so this needs the same host-level app-dev node as instance:create nested-default-staged-promoted-two-copies-retry-and-teardown (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all): 2,000,000-id host ranges and shifted mounts, settings.nested_fleet and settings.nested_memory_cap_gib=10 applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair made by the canonical fan-out tooling, GitHub read access to hardimpactdev/orbit for the Project. No implementer provider: AI Router's upstream is a stub that refuses model requests, which holds the task running. The pre-bind restart replay of the restricted create is not reachable through the public API and is proved only by the Gateway regression."
+    pending: "not run: instance:promote needs a staged nested default, so this needs the same host-level app-dev node as instance:create nested-default-staged-promoted-two-copies-retry-and-teardown (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all): 2,000,000-id host ranges and shifted mounts, settings.nested_fleet and settings.nested_memory_cap_gib=10 applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair made by the canonical fan-out tooling, GitHub read access to hardimpactdev/orbit for the Project. No implementer provider: AI Router's upstream is a stub that refuses model requests, which holds the task running. The pre-bind restart replay of the restricted create is not reachable through the public API and is proved only by the Hub regression."
     timeout: 28800
     covers:
       - "a task held running on its copy (its implementer's model upstream refuses every request, so no receipt advances it) is accepted by a repeated task:start"
@@ -1278,7 +1278,7 @@ cases:
   - id: start-conn-refusal-shows-reason-and-start-resends
     batch: enrolled-nodes
     exclusive: true
-    pending: "not run: needs a task Instance whose Conn Server has a provider instance that refuses the task role profile's model (launch refusal, model_refused) or effort (first queued send refusal, effort_refused). No public task, Project or task:start input chooses the model or effort (role profiles are out of scope), and a fan-out clone's task Instance has no such provider instance, so this waits for the installed proof (2H). Provisioning alone does not stand in for it. Until then the refusal is held by the Conn Server, orbit-agent and Gateway tests named in this file's header."
+    pending: "not run: needs a task Instance whose Conn Server has a provider instance that refuses the task role profile's model (launch refusal, model_refused) or effort (first queued send refusal, effort_refused). No public task, Project or task:start input chooses the model or effort (role profiles are out of scope), and a fan-out clone's task Instance has no such provider instance, so this waits for the installed proof (2H). Provisioning alone does not stand in for it. Until then the refusal is held by the Conn Server, orbit-agent and Hub tests named in this file's header."
     timeout: 1800
     covers:
       - "a refused launch or first queued send fails the turn: the task keeps running on its Instance and needs attention with reason turn_failed"

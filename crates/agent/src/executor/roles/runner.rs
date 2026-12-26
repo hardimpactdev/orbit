@@ -42,8 +42,8 @@ pub(super) fn describe(step: &Step) -> String {
         }
         Step::Link { path, target } => format!("link {path} -> {target}"),
         Step::Fetch { dest, .. } => format!("fetch {dest}"),
-        Step::FetchStation { id, .. } => format!("fetch station {id}"),
-        Step::RuntimeStation { id, .. } => format!("runtime conn-server {id}"),
+        Step::FetchConnServer { id, .. } => format!("fetch Conn Server {id}"),
+        Step::RuntimeConnServer { id, .. } => format!("runtime conn-server {id}"),
         Step::RuntimeRelease {
             language, version, ..
         } => format!("runtime {} {version}", language.folder()),
@@ -99,7 +99,7 @@ pub struct Run {
     apt_updated: bool,
     /// dpkg's installed packages, read once per run and again after an install.
     packages: Option<BTreeSet<String>>,
-    /// The address the Gateway records for each development container on the node, by container name, when
+    /// The address the Hub records for each development container on the node, by container name, when
     /// `node.converge` carries them: the instance-host step pins a running container's unpinned NIC to it.
     dev_addresses: Option<BTreeMap<String, String>>,
     /// Problems steps met that do not fail them, such as a development container app-dev could not pin, each naming
@@ -127,7 +127,7 @@ fn owner(o: &Owned) -> Owner {
 }
 
 impl Run {
-    /// Carries the Gateway's recorded development container addresses, by container name, to the instance-host step.
+    /// Carries the Hub's recorded development container addresses, by container name, to the instance-host step.
     pub fn with_dev_addresses(mut self, addresses: BTreeMap<String, String>) -> Self {
         self.dev_addresses = Some(addresses);
         self
@@ -270,7 +270,7 @@ impl Run {
                 self.mark(dest, changed);
                 Ok(changed)
             }
-            Step::FetchStation {
+            Step::FetchConnServer {
                 root,
                 id,
                 sha256,
@@ -289,7 +289,7 @@ impl Run {
                 self.mark(dest, changed);
                 Ok(changed)
             }
-            Step::RuntimeStation { root, id, archive } => {
+            Step::RuntimeConnServer { root, id, archive } => {
                 let changed =
                     super::runtime::install_conn_server(Path::new(root), id, Path::new(archive))?;
                 self.mark(root, changed);
@@ -1124,7 +1124,7 @@ pub(super) fn fetch(url: &str, sha256: &str, dest: &Path) -> Result<bool, String
     result
 }
 
-/// Downloads a dynamic Station archive with exact byte-cap and SHA-256 verification.
+/// Downloads a dynamic Conn Server archive with exact byte-cap and SHA-256 verification.
 ///
 /// Skips download if `<root>/conn-server/<id>` is already installed and valid, or if `dest`
 /// already holds the exact verified archive (`len == bytes` and `sha256` matches). Never logs
@@ -1168,19 +1168,19 @@ fn fetch_conn_server_with(
     {
         return Ok(false);
     }
-    if bytes == 0 || bytes > orbit_proto::station::MAX_STATION_BYTES {
+    if bytes == 0 || bytes > orbit_proto::conn_server::MAX_CONN_SERVER_BYTES {
         return Err(format!(
-            "invalid Station {id} byte size {bytes} (limit {})",
-            orbit_proto::station::MAX_STATION_BYTES
+            "invalid Conn Server {id} byte size {bytes} (limit {})",
+            orbit_proto::conn_server::MAX_CONN_SERVER_BYTES
         ));
     }
     let Some(url) = url else {
         return Err(format!(
-            "Station {id} archive is not installed or cached and no download URL was provided"
+            "Conn Server {id} archive is not installed or cached and no download URL was provided"
         ));
     };
     if matches!(transport, Transport::Https) {
-        orbit_proto::station::validate_url(url).map_err(str::to_owned)?;
+        orbit_proto::conn_server::validate_url(url).map_err(str::to_owned)?;
     }
     let folder = dest.parent().ok_or("download destination has no parent")?;
     fs::create_dir_all(folder).map_err(|error| format!("create {}: {error}", folder.display()))?;
@@ -1197,21 +1197,22 @@ fn fetch_conn_server_with(
     .map_err(|error| orbit_redact::redact_credentials(&error))?;
     let result = (|| {
         let actual_bytes = fs::metadata(&part)
-            .map_err(|error| format!("stat Station artifact: {error}"))?
+            .map_err(|error| format!("stat Conn Server artifact: {error}"))?
             .len();
         if actual_bytes != bytes {
             return Err(format!(
-                "downloaded Station artifact size mismatch: got {actual_bytes} bytes, expected {bytes}"
+                "downloaded Conn Server artifact size mismatch: got {actual_bytes} bytes, expected {bytes}"
             ));
         }
         let found =
-            sha256_file(&part).map_err(|error| format!("read Station artifact: {error}"))?;
+            sha256_file(&part).map_err(|error| format!("read Conn Server artifact: {error}"))?;
         if found != sha256 {
-            return Err("downloaded Station artifact checksum mismatch".into());
+            return Err("downloaded Conn Server artifact checksum mismatch".into());
         }
         fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o644))
-            .map_err(|error| format!("set Station artifact mode: {error}"))?;
-        fs::rename(&part, dest).map_err(|error| format!("publish Station artifact: {error}"))?;
+            .map_err(|error| format!("set Conn Server artifact mode: {error}"))?;
+        fs::rename(&part, dest)
+            .map_err(|error| format!("publish Conn Server artifact: {error}"))?;
         Ok(true)
     })();
     if result.is_err() {
@@ -2083,7 +2084,7 @@ exit 1
         let root = dir.path().join("opt/orbit-runtime");
         let dest = dir.path().join("cache/station.tar.gz");
         let id = "a".repeat(40);
-        let body = b"station-archive-payload";
+        let body = b"conn-server-archive-payload";
         let sha256: String = sha2::Sha256::digest(body)
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -2120,7 +2121,7 @@ exit 1
         assert!(!dest.exists());
 
         // Oversized stream rejected by exact byte cap; temp file cleaned up.
-        let oversized_url = serve(b"station-archive-payload-EXTRA".to_vec());
+        let oversized_url = serve(b"conn-server-archive-payload-EXTRA".to_vec());
         let err = fetch_conn_server_with(
             &root,
             &id,
@@ -2151,7 +2152,7 @@ exit 1
         assert!(!dest.exists());
 
         // Wrong checksum rejected.
-        let wrong_body_url = serve(b"station-archive-corrupt".to_vec());
+        let wrong_body_url = serve(b"conn-server-archive-corrupt".to_vec());
         let err = fetch_conn_server_with(
             &root,
             &id,
@@ -2188,7 +2189,7 @@ exit 1
         );
 
         // A symlinked cache file pointing to a valid payload must NOT count as a cache hit.
-        let outside = dir.path().join("outside-station.tar.gz");
+        let outside = dir.path().join("outside-conn-server.tar.gz");
         fs::rename(&dest, &outside).unwrap();
         std::os::unix::fs::symlink(&outside, &dest).unwrap();
         let err = fetch_conn_server(&root, &id, &sha256, bytes, None, &dest).unwrap_err();

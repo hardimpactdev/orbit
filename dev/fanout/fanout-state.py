@@ -145,7 +145,7 @@ def idle_problems(row, orbit_head, tooling):
     if not row.get("runtime_id"):
         problems.append("no runtime recorded")
     if row.get("health") != "ok":
-        problems.append(f"inner Gateway health {row.get('health') or 'unrecorded'}")
+        problems.append(f"inner Hub health {row.get('health') or 'unrecorded'}")
     return problems
 
 

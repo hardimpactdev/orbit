@@ -1,13 +1,13 @@
-"""The services a Gateway uses outside its fleet, for one disposable proof world.
+"""The services a Hub uses outside its fleet, for one disposable proof world.
 
 It runs inside the gateway guest and answers three addresses:
 
 - 127.0.0.1:8099, GitHub's REST API for one App and one repository with published builds;
 - 127.0.0.1:8446, two S3 buckets over TLS, `orbit-releases` in bucket/ and `proof-documents` in documents/, which
   check every request's Signature Version 4 in full and answer 503 to each method named in the file `refuse`;
-- 0.0.0.0:8445, the TLS front of the Gateway itself, which names the calling peer.
+- 0.0.0.0:8445, the TLS front of the Hub itself, which names the calling peer.
 
-Only what stands outside Orbit is imitated. Every Gateway and Agent in the world is real.
+Only what stands outside Orbit is imitated. Every Hub and Agent in the world is real.
 
 usage: outside.py DIR
 DIR holds host.crt and host.key, the buckets' folders with their objects, and state.json:

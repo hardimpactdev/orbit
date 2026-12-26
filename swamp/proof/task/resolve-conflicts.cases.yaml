@@ -7,7 +7,7 @@
 # Signed push delivery to a task Project (untrusted, duplicate, unrelated and ineligible) runs in
 # swamp/proof/github/app.cases.yaml against a synthetic App.
 #
-# Gateway admission fixtures in tasks_merge::conflict and tasks_merge::webhook cover the managed path.
+# Hub admission fixtures in tasks_merge::conflict and tasks_merge::webhook cover the managed path.
 # conflicted_draft_and_checked_successor_recover_once_without_ci checks duplicate events and polls,
 # the hosted-evidence wait, stale heads and a second round pinned to the checked successor.
 # conflicted_draft_preserves_fix_comment_and_queued_successor and
@@ -21,7 +21,7 @@
 # a_revision_leaves_a_racing_reset_or_deletion_untouched checks the remote ref at push time.
 # tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_one_round_with_auto_merge_off
 # checks unknown mergeability through approval and a later positive answer before Ready.
-# Other Gateway cases in those modules cover Ready pull requests, identity and capacity refusals,
+# Other Hub cases in those modules cover Ready pull requests, identity and capacity refusals,
 # wake, replay, dispatch recovery and publication retries against GitHub, node and Conn fixtures.
 command: task:resolve-conflicts
 chart: task/resolve-conflicts
@@ -298,14 +298,14 @@ cases:
         expect:
           - api: {method: GET, path: "instances/${task_instance}", expect: {status: 404}}
 
-  - id: resolve-conflicts-refuses-callers-without-gateway-access
+  - id: resolve-conflicts-refuses-callers-without-hub-access
     batch: no-grant
     exclusive: true
     covers:
-      - "POST /api/v1/tasks/{task}/resolve-conflicts from app-prod without Gateway access refuses 403 node_access.required"
-      - "MCP task-resolve-conflicts from app-prod without Gateway access refuses 403 node_access.required"
+      - "POST /api/v1/tasks/{task}/resolve-conflicts from app-prod without Hub access refuses 403 node_access.required"
+      - "MCP task-resolve-conflicts from app-prod without Hub access refuses 403 node_access.required"
       - "the refusals start no Operation and leave the task unchanged"
-    summary: Verify task:resolve-conflicts refuses a caller without Gateway access over HTTP and MCP, with no Operation and no change to the task.
+    summary: Verify task:resolve-conflicts refuses a caller without Hub access over HTTP and MCP, with no Operation and no change to the task.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
@@ -356,7 +356,7 @@ cases:
       request, auto_merge off) and github_conflict_fixture (the synthetic GitHub API answering mergeable false, null or
       true for that pull request at a pinned head and base, and moving either), neither of which the 3-guest fan-out
       clone provides. The signed push itself runs in swamp/proof/github/app.cases.yaml. The admitted path, replay, resume, publication-only retry and the GitHub-dependent refusals are proven by the
-      Gateway's isolated tests in crates/hub/src/api/extensions_tests/tasks_merge/ (webhook.rs and conflict.rs).
+      Hub's isolated tests in crates/hub/src/api/extensions_tests/tasks_merge/ (webhook.rs and conflict.rs).
       The same admission path accepts a checked, published App-owned managed draft before CI settles.
       See conflicted_draft_and_checked_successor_recover_once_without_ci,
       conflicted_draft_preserves_fix_comment_and_queued_successor and

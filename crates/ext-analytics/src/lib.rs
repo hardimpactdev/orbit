@@ -89,7 +89,7 @@ impl Extension for Analytics {
     }
 }
 
-/// Adds Analytics to the Gateway's extension registry.
+/// Adds Analytics to the Hub's extension registry.
 pub fn register(registry: &mut Registry) {
     registry.register(Analytics);
 }

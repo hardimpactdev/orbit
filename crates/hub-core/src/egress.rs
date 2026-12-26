@@ -405,7 +405,7 @@ mod tests {
         let app = crate::testing::testing();
         app.scope(async || {
             let mut state = (*app.resolve::<AppState>().await).clone();
-            state.nats = live.gateway.clone();
+            state.nats = live.hub.clone();
             state.subject_prefix = "alt".into();
             let id = instance("shop").await;
             let project_id = db::instances::get(id).await.unwrap().unwrap().project_id;
@@ -498,7 +498,7 @@ mod tests {
         let app = crate::testing::testing();
         app.scope(async || {
             let mut state = (*app.resolve::<AppState>().await).clone();
-            state.nats = live.gateway.clone();
+            state.nats = live.hub.clone();
             state.subject_prefix = "alt".into();
             state.node_http_address = Some("10.0.0.1:8080".parse().unwrap());
             let id = instance("shop").await;

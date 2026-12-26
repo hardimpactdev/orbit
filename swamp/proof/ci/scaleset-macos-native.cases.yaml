@@ -16,7 +16,7 @@ cases:
       - "POST /api/v1/ci/scaleset/macos-native refuses non-nick nodes with 422 validation.failed"
       - "POST /api/v1/ci/scaleset/macos-native permanently refuses public hardimpactdev/orbit and Linux Sabre fixture repositories with 422 validation.failed"
       - "POST /api/v1/ci/scaleset/macos-native refuses labels outside orbit-ci-nick-* and unknown/Incus/secret input fields with 422 validation.failed"
-      - "POST /api/v1/ci/scaleset/macos-native returns 409 ci.macos_native_disabled when Gateway opt-in is disabled by default"
+      - "POST /api/v1/ci/scaleset/macos-native returns 409 ci.macos_native_disabled when Hub opt-in is disabled by default"
     summary: Verify fail-closed validation of explicit opt-in, nick pinning, permanent public/Sabre repository exclusions, zero Incus/secret fields, and default disabled 409 without external GitHub calls.
     act:
       - api:
@@ -200,11 +200,11 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: refuses-without-gateway-grant
+  - id: refuses-without-hub-grant
     batch: no-grant
     exclusive: true
     covers:
-      - "POST /api/v1/ci/scaleset/macos-native from a peer without Gateway authority returns 403 node_access.required with no Operation"
+      - "POST /api/v1/ci/scaleset/macos-native from a peer without Hub authority returns 403 node_access.required with no Operation"
     summary: An ungranted WireGuard peer (app-prod in no-grant) cannot admit a native macOS Scale Set assignment and starts no Operation.
     act:
       - api:
@@ -244,10 +244,10 @@ cases:
       hermetic integration coverage runs in crates/hub/src/api/scaleset_macos_tests.rs.
     covers:
       - "Two independent private assignments execute concurrently on nick (same repo shared Scale Set and across two allowlisted private repos), enforcing host-wide hard cap 2 without VM dependency"
-      - "A third assignment waits reactively until a running assignment completes verified Hub and Technician cleanup, then claims and reuses the freed slot"
+      - "A third assignment waits reactively until a running assignment completes verified Hub and Orbit Agent cleanup, then claims and reuses the freed slot"
       - "Independent cancellation cancels one assignment cleanly with verified MacosCleanupEvidence while the concurrent sibling completes unaffected"
-      - "Lost replies, missing/mismatched MacosCleanupEvidence, or Gateway restart while in flight durably quarantine only that slot across restarts without replaying or admitting untrusted jobs"
-      - "After Technician restart or late helper exit, CancelOrder and expired journal recall keep the original job failed and allow reuse only with exact verified cleanup from both sides"
+      - "Lost replies, missing/mismatched MacosCleanupEvidence, or Hub restart while in flight durably quarantine only that slot across restarts without replaying or admitting untrusted jobs"
+      - "After Orbit Agent restart or late helper exit, CancelOrder and expired journal recall keep the original job failed and allow reuse only with exact verified cleanup from both sides"
     summary: Prove concurrent 2-slot macos_native execution, third-assignment waiting and slot reuse, independent cancellation, denial controls, lost-reply quarantine, and restart recovery against an isolated synthetic fixture.
     act: []
     expect: []

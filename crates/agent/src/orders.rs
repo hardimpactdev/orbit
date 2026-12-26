@@ -23,7 +23,7 @@ use orbit_proto::{
 
 use crate::journal::{Answered, Journal, Recall, answer};
 
-/// The longest wait before the agent pulls from its durable consumer again after a failed pull, such as while the Gateway
+/// The longest wait before the agent pulls from its durable consumer again after a failed pull, such as while the Hub
 /// has not made the consumer yet.
 const CONSUMER_WAIT: Duration = Duration::from_secs(2);
 /// Orders running concurrently per node.
@@ -49,7 +49,7 @@ pub(crate) fn finalize(
             orbit_redact::redact_command_output(kind, &mut output);
             ActionResult::success(id, output)
         }
-        // One place for every action: a failed step's output can carry a secret, and the error reaches the Gateway.
+        // One place for every action: a failed step's output can carry a secret, and the error reaches the Hub.
         Err(error) => ActionResult::failure(
             id,
             error.map_message(|text| orbit_redact::redact_credentials(&text)),
@@ -326,9 +326,9 @@ where
 
 impl<H: OrderHandler> OrderConsumer<H, JetStreamReceipts> {
     /// Pulls orders on demand from this node's durable JetStream consumer until a fatal consumer or connection error
-    /// ends the loop. The Gateway makes the consumer; until it has, each pull fails and is tried again.
+    /// ends the loop. The Hub makes the consumer; until it has, each pull fails and is tried again.
     ///
-    /// `ack_wait` is the consumer's acknowledgement wait: [`ACK_WAIT`] on every consumer the Gateway makes, so the agent
+    /// `ack_wait` is the consumer's acknowledgement wait: [`ACK_WAIT`] on every consumer the Hub makes, so the agent
     /// does not ask the server for it.
     pub async fn run(
         self: Arc<Self>,
@@ -691,7 +691,7 @@ mod tests {
     }
 
     /// The order loop of an agent that may not ask for consumer or stream information, as in an account without
-    /// JetStream. It starts before the Gateway made its consumer, handles one order, reconnects and handles another,
+    /// JetStream. It starts before the Hub made its consumer, handles one order, reconnects and handles another,
     /// without one refused request. Another node used each order's id as its `Nats-Msg-Id` first; the receipts are
     /// stored all the same.
     #[tokio::test]

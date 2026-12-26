@@ -26,37 +26,37 @@ use crate::{
     presence::Liveness,
 };
 
-/// How long the Gateway waits for an agent to answer an action.
+/// How long the Hub waits for an agent to answer an action.
 pub const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long the Gateway waits for `conn.session_issue` and `conn.session_revoke`: covers one full
+/// How long the Hub waits for `conn.session_issue` and `conn.session_revoke`: covers one full
 /// JetStream [`orbit_proto::jetstream::ACK_WAIT`] redelivery (30 s) if `orbit-agent` restarts right after
 /// pulling the order during a swap, plus normal execution margin.
 pub const CONN_SESSION_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long the Gateway waits for `role.add` and `role.remove`, which download and install software.
+/// How long the Hub waits for `role.add` and `role.remove`, which download and install software.
 pub const ROLE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// How long the Gateway waits for a whole Instance action that runs no step list: a rollback, a transfer's restore, the
+/// How long the Hub waits for a whole Instance action that runs no step list: a rollback, a transfer's restore, the
 /// Process definitions.
 pub const INSTANCE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-/// How long the Gateway waits for an Instance action that runs a step list (`instance.create`, `instance.setup`,
+/// How long the Hub waits for an Instance action that runs a step list (`instance.create`, `instance.setup`,
 /// `instance.deploy`, `instance.destroy`): its steps alone may take an hour together
 /// ([`orbit_proto::step_limits::MAX_TOTAL_SECONDS`]), besides the container, checkout, Processes and seed.
 pub const STEPS_ACTION_TIMEOUT: Duration = Duration::from_secs(90 * 60);
-/// How long the Gateway waits for `instance.transfer_export` and `instance.transfer_import`: the agent gives the Incus
+/// How long the Hub waits for `instance.transfer_export` and `instance.transfer_import`: the agent gives the Incus
 /// export or import and the object store copy up to an hour each.
 pub const TRANSFER_ACTION_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
-/// How long the Gateway waits for a Process unit change: systemd may wait out a unit's stop
+/// How long the Hub waits for a Process unit change: systemd may wait out a unit's stop
 /// timeout before it starts it again.
 pub const PROCESS_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// How long the Gateway waits for a Docker Process create or update: up to 600 s image pull,
+/// How long the Hub waits for a Docker Process create or update: up to 600 s image pull,
 /// 180 s container change, 155 s readiness and health check, and on a failed update up to 180 s
 /// rollback plus 155 s restored-container check (1300 s worst case).
 pub const DOCKER_PROCESS_ACTION_TIMEOUT: Duration = Duration::from_secs(25 * 60);
 
-/// How long the Gateway waits for `instance.connection_environment`: a device change, a `.env` edit and unit restarts.
+/// How long the Hub waits for `instance.connection_environment`: a device change, a `.env` edit and unit restarts.
 pub const ATTACH_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// The room a production `instance.release_environment` gets above its agent's command waits
@@ -64,7 +64,7 @@ pub const ATTACH_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// configuration-cache check.
 pub const RELEASE_ENVIRONMENT_MARGIN: Duration = Duration::from_secs(2 * 60);
 
-/// How long the Gateway waits for `database_server.create`: an image pull, the first start, a login and the restart
+/// How long the Hub waits for `database_server.create`: an image pull, the first start, a login and the restart
 /// without the password.
 pub const DATABASE_SERVER_ACTION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -72,20 +72,20 @@ pub const DATABASE_SERVER_ACTION_TIMEOUT: Duration = Duration::from_secs(15 * 60
 /// The node's reply permission uses the same budget, and the HTTP routes allow extra time around the RPC.
 pub const DATABASE_READ_TIMEOUT: Duration = Duration::from_secs(150);
 
-/// How long the Gateway waits for a `database.write` order.
+/// How long the Hub waits for a `database.write` order.
 pub const DATABASE_SQL_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// How long the Gateway waits for a `database.import` order: the load's hard limit
+/// How long the Hub waits for a `database.import` order: the load's hard limit
 /// ([`orbit_proto::database_limits::IMPORT_LOAD`], its rollback and recount included) and two minutes to pull the
 /// order and send the receipt.
 pub const DATABASE_IMPORT_ACTION_TIMEOUT: Duration =
     orbit_proto::database_limits::IMPORT_LOAD.saturating_add(Duration::from_secs(120));
 
-/// How long the Gateway waits for `database_user.create`: three logins and the role, grant and
+/// How long the Hub waits for `database_user.create`: three logins and the role, grant and
 /// check statements, each at its 30 s limit.
 pub const DATABASE_USER_ACTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// How long the Gateway waits for `database_server.destroy` to remove its Docker containers.
+/// How long the Hub waits for `database_server.destroy` to remove its Docker containers.
 pub const DATABASE_SERVER_DESTROY_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// The part of a `database.create`, `database.register`, `database.test_clean` or
@@ -97,7 +97,7 @@ pub const DATABASE_POOL_ACTION_BASE: Duration = Duration::from_secs(15 * 60);
 /// limit.
 pub const DATABASE_POOL_ACTION_PER_NAME: Duration = Duration::from_secs(5 * 60);
 
-/// How long the Gateway waits for the agent to bind the Instance listener through Caddy.
+/// How long the Hub waits for the agent to bind the Instance listener through Caddy.
 pub const WEBSOCKET_LISTENER_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How long instance.sleep or instance.wake may take: a sleep reclaims the container's memory, and a wake waits up to
@@ -136,19 +136,19 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::INSTANCE_DESTROY => STEPS_ACTION_TIMEOUT,
         action::INSTANCE_CHECK => orbit_proto::instance_check::CHECK_BUDGET,
         // mini downloads the input ZIP (TRANSFER_TIMEOUT), signs and verifies (ACTION_TIMEOUT),
-        // and uploads the signed ZIP (TRANSFER_TIMEOUT), plus Gateway delivery margin.
+        // and uploads the signed ZIP (TRANSFER_TIMEOUT), plus Hub delivery margin.
         action::MACOS_APP_SIGN => {
             orbit_proto::macos_signing::ACTION_TIMEOUT
                 + orbit_proto::macos_signing::TRANSFER_TIMEOUT * 2
                 + ACTION_TIMEOUT
         }
         // Managed macOS node streams the signed .app ZIP from presigned S3, verifies deep
-        // codesign + helpers, and swaps atomically, plus Gateway delivery margin.
+        // codesign + helpers, and swaps atomically, plus Hub delivery margin.
         action::MACOS_APP_INSTALL => {
             orbit_proto::macos_app_install::ACTION_TIMEOUT + ACTION_TIMEOUT
         }
         // Delivery Mac prepares CI-built unsigned iOS app (prepare: 10m) or signs & installs on
-        // the configured device (deliver: 15m), plus cleanup margin and Gateway delivery margin.
+        // the configured device (deliver: 15m), plus cleanup margin and Hub delivery margin.
         action::MACOS_IOS_DELIVERY => {
             orbit_proto::ios_delivery::DELIVER_TIMEOUT
                 + orbit_proto::ios_delivery::CLEANUP_MARGIN
@@ -210,7 +210,7 @@ pub fn action_timeout(kind: &str) -> Duration {
     }
 }
 
-/// How long the Gateway waits for the answer to a call ([`orbit_proto::rpc`]).
+/// How long the Hub waits for the answer to a call ([`orbit_proto::rpc`]).
 pub fn call_timeout(kind: &str) -> Duration {
     match kind {
         rpc::kind::WEBSOCKET_HEALTH
@@ -249,7 +249,7 @@ fn database_names(params: &Value) -> usize {
 /// clean or destroy grows with the databases and logins it touches.
 pub fn order_timeout(kind: &str, params: &Value) -> Duration {
     // A nested Instance's create or deploy also runs its fleet phase and stops and starts its inner guests around the
-    // paired seed: the Gateway waits for that too, so a copy's hold on the default's seed lasts as long as the agent
+    // paired seed: the Hub waits for that too, so a copy's hold on the default's seed lasts as long as the agent
     // may still be working.
     let nested = matches!(kind, action::INSTANCE_CREATE | action::INSTANCE_DEPLOY)
         && params.get("nested").is_some_and(|n| !n.is_null());
@@ -323,7 +323,7 @@ fn ci_scaleset_run_timeout(params: &Value) -> Duration {
 }
 
 /// The budget of a `macos.ios_delivery` order: phase timeout (10m prepare / 15m deliver) plus
-/// cleanup margin and Gateway delivery margin.
+/// cleanup margin and Hub delivery margin.
 fn ios_delivery_timeout(params: &Value) -> Duration {
     use orbit_proto::ios_delivery as id;
     let phase = match params.get("phase").and_then(Value::as_str) {
@@ -370,7 +370,7 @@ pub type Job = Pin<Box<dyn Future<Output = JobResult> + Send>>;
 /// The orders of the Operation a job runs for. Each order's id names its Operation, its action kind and its step:
 /// `<operation>.<kind>.<step>`. A job that sends one kind more than once in a varying set names each send's step
 /// ([`send_step`]); otherwise the step is the count of that kind's earlier sends in the run ([`send_action`]). A job
-/// that runs again after a Gateway restart sends the same ids, so the agent's journal answers what already ran, the
+/// that runs again after a Hub restart sends the same ids, so the agent's journal answers what already ran, the
 /// action in flight is waited for, not run twice, and a journal answer is never another action's result.
 struct Steps {
     operation: Uuid,
@@ -729,7 +729,7 @@ pub(crate) async fn hold_at(op: &Operation, rowid: i64) -> crate::db::Result<boo
     if resource_keys.is_empty() && node_plan.is_none() {
         return Ok(true);
     }
-    // A tool run of the Gateway binary has no state and runs no Operation.
+    // A tool run of the Hub binary has no state and runs no Operation.
     let Ok(state) = laravel::container::resolve::<AppState>().await else {
         return Ok(true);
     };
@@ -828,7 +828,7 @@ pub fn run_held<G, Fut>(
     drop(spawn(state, op, job(state.clone()), guard, true));
 }
 
-/// The job of a durable Operation a Gateway restart resumes, and the guard it holds until its outcome is stored
+/// The job of a durable Operation a Hub restart resumes, and the guard it holds until its outcome is stored
 /// ([`run_held`]).
 pub struct Resumed {
     job: Job,
@@ -1130,7 +1130,7 @@ async fn finish(
         && let Some(settle_release) = settle_release
     {
         if let Err(err) = settle_release(op, outcome).await {
-            tracing::error!(%err, id = %op.id, "store Gateway release outcome");
+            tracing::error!(%err, id = %op.id, "store Hub release outcome");
         }
         return;
     }
@@ -1184,8 +1184,8 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
     tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, status = op.status.as_str(), error = ?op.error, "operation finished");
 }
 
-/// The Operation kinds a Gateway restart resumes. Agent jobs resend under the same order IDs and
-/// read the agent's journal. The Gateway release job reads the transient swap unit's journal.
+/// The Operation kinds a Hub restart resumes. Agent jobs resend under the same order IDs and
+/// read the agent's journal. The Hub release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
 pub const DURABLE: [&str; 13] = [
     kind::NODE_ADD,
@@ -1204,7 +1204,7 @@ pub const DURABLE: [&str; 13] = [
     kinds::INSTANCE_SLEEP,
 ];
 
-/// After a Gateway restart: every running durable Operation runs again and waits for the orders it already sent;
+/// After a Hub restart: every running durable Operation runs again and waits for the orders it already sent;
 /// every other one ends `failed` with [`interrupt::error`], and its records take the state its failure path leaves
 /// ([`interrupt::release`]), so its caller runs it again, or, for a task's Operation, checks the task the tasks
 /// extension reconciles.
@@ -1277,7 +1277,7 @@ pub async fn resume(
     Ok(())
 }
 
-/// Point-in-time liveness of `node` from the Gateway's single liveness rule; `None` when no node
+/// Point-in-time liveness of `node` from the Hub's single liveness rule; `None` when no node
 /// has that name.
 pub async fn node_liveness(state: &AppState, node: &str) -> Result<Option<Liveness>, String> {
     Ok(load_node(node).await?.map(|n| state.presence.of(&n)))
@@ -1456,7 +1456,7 @@ pub async fn send_order_receipt(
 }
 
 /// Sends one action as order `id` ([`step_order_id`]) and returns [`OrderReceiptOutcome`],
-/// preserving the distinction between a delivered receipt and a Technician-proven pre-start fence
+/// preserving the distinction between a delivered receipt and an Orbit Agent-proven pre-start fence
 /// (`CancelOrderReply::Fenced`). Order timeouts, transport failures, and dropped waiters return
 /// `Err` and are never reported as [`OrderReceiptOutcome::FencedPreStart`].
 pub async fn send_order_receipt_outcome(
@@ -1531,7 +1531,7 @@ pub async fn wait_order_receipt(
     state.bus.wait_receipt(node, order_id, timeout).await
 }
 
-/// Recalls a finished order's authoritative result from the Technician's durable journal without
+/// Recalls a finished order's authoritative result from the Orbit Agent's durable journal without
 /// ever executing or replaying the action. Sends an already-expired, secret-free empty-params
 /// order under the exact persisted `(order_id, kind)` so the agent's journal answers stored
 /// results directly and refuses execution if no journal entry exists.

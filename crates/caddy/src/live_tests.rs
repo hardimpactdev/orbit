@@ -142,7 +142,7 @@ async fn a_full_load_serves_every_site() {
         .await
         .unwrap();
     assert_eq!(again, Applied::Unchanged);
-    // A site the Gateway no longer sends goes.
+    // A site the Hub no longer sends goes.
     live.caddy
         .reconcile(vec![dev(1, "a.orbit", a)], &[])
         .await
@@ -458,7 +458,7 @@ async fn a_converge_during_sleep_keeps_the_wake_upstream_and_a_live_release() {
         .unwrap();
     assert_eq!(swapped, Applied::Patched);
     serves(live.http, "dev.orbit", 200, "waker").await;
-    // The Gateway converges the node while the Instance sleeps; neither the swap nor the release goes back.
+    // The Hub converges the node while the Instance sleeps; neither the swap nor the release goes back.
     assert_eq!(
         live.caddy.reconcile(sites(), &[]).await.unwrap(),
         Applied::Unchanged

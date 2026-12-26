@@ -1,17 +1,17 @@
-# The Station -> Technician -> Hub event path (Phase 2D-6). One interactive web task runs in a task copy on app-dev. Its
-# Station (the candidate Conn Server built from the clone's own checkout) reports each open request; the Technician
+# The Conn Server -> Orbit Agent -> Hub event path (Phase 2D-6). One interactive web task runs in a task copy on app-dev. Its
+# Conn Server (the candidate Conn Server built from the clone's own checkout) reports each open request; the Orbit Agent
 # (orbit-agent on app-dev) relays each one to the clone's JetStream stream; Hub (the tasks extension in the inner
-# Gateway) keeps every open request of the turn and the attention it raises. The case follows the task through
+# Hub) keeps every open request of the turn and the attention it raises. The case follows the task through
 # startup, filing, rename, a question and an approval open at once, the hidden question answered while the relay is
 # disconnected, the reconnect, the stop of the turn and the stop of the task, and after each transition checks:
 #
 # - the exact event IDs Hub received, oldest first, from the clone's stream `ORBIT_CONN_OBSERVATIONS` (`conn_events`,
 #   swamp/proof/runner/step_ops/conn_event_path.py): each expected event once, nothing else, in order;
 # - Hub's exact state: the open requests of the accepted turn in `task_workflows` and the task's attention;
-# - the Station's own view of the thread (title, Orbit Project, pending question and approval), read in the copy.
+# - the Conn Server's own view of the thread (title, Orbit Project, pending question and approval), read in the copy.
 #
-# What it proves of the Technician (crates/agent/src/conn_relay.rs, `OpenRequests`): it keeps every open request of a
-# thread, the hidden question as well as the approval shown over it, and when it reconnects to a Station that no longer
+# What it proves of the Orbit Agent (crates/agent/src/conn_relay.rs, `OpenRequests`): it keeps every open request of a
+# thread, the hidden question as well as the approval shown over it, and when it reconnects to a Conn Server that no longer
 # reports the question it relays `<thread>:input_resolved:<question>` once and leaves the approval open. On the base
 # relay, which kept one request per thread, the approval replaced the question and that resolution never reached Hub:
 # the reconnect stage fails there with `dropped event <thread>:input_resolved:<question>` and Hub still holds both.
@@ -24,10 +24,10 @@
 #   thread runs in full access. Both calls are concurrency-safe, so the agent asks both at once and the question is
 #   open, hidden behind the approval, when the approval arrives. If an agent build runs them one after the other, the
 #   start stage fails visibly: the task never needs attention for the approval while the question is open.
-# - The relay disconnect is the Technician's own connection to the Station: `relay_cut` resets that TCP connection on
-#   app-dev and rejects new ones with a rule in its own nftables table until the case restores it, so the Technician
-#   stays running with its open requests in memory and reconnects to a fresh Station snapshot. Stopping the Technician
-#   unit would drop that memory, and blocking NATS leaves the Station stream connected; neither reaches the
+# - The relay disconnect is the Orbit Agent's own connection to the Conn Server: `relay_cut` resets that TCP connection on
+#   app-dev and rejects new ones with a rule in its own nftables table until the case restores it, so the Orbit Agent
+#   stays running with its open requests in memory and reconnects to a fresh Conn Server snapshot. Stopping the Orbit Agent
+#   unit would drop that memory, and blocking NATS leaves the Conn Server stream connected; neither reaches the
 #   reconnect reconciliation this case proves. Cleanup always deletes the table.
 # - Rename, filing, the answer and the stop of the turn are Conn MCP calls (`conn_thread_update`,
 #   `conn_thread_organize`, `conn_pending_request`, `conn_thread_interrupt`) made inside the copy with a session the
@@ -35,13 +35,13 @@
 #
 # Guarded, isolated and disposable. `event_path_guard` runs first and refuses unless the runner works inside a
 # disposable fan-out clone (its /etc/orbit/orbit-fanout marker names this container, its base and its host), the
-# inner guests are the clone's own addresses, the inner Gateway and the Technician use the clone's own NATS server
-# (nats://127.0.0.1:4222 on `gateway`, nats://10.232.2.11:4222 for agents), and the Technician on app-dev runs the
-# agent binary the inner Gateway distributes. The stream is read with the inner Gateway's own NATS user, derived in the
+# inner guests are the clone's own addresses, the inner Hub and the Orbit Agent use the clone's own NATS server
+# (nats://127.0.0.1:4222 on `gateway`, nats://10.232.2.11:4222 for agents), and the Orbit Agent on app-dev runs the
+# agent binary the inner Hub distributes. The stream is read with the inner Hub's own NATS user, derived in the
 # guest from its seed, which is never printed. Nothing reaches the live fleet or live NATS.
 #
-# One build. The Gateway (Hub) and the agent (Technician) are the clone runtime built from the clone's HEAD (the
-# fan-out proof refuses a stale runtime), and the Station is the candidate built from the same checkout, mounted by
+# One build. The Hub and the agent (Orbit Agent) are the clone runtime built from the clone's HEAD (the
+# fan-out proof refuses a stale runtime), and the Conn Server is the candidate built from the same checkout, mounted by
 # `candidate_conn_server`. Build it once per clone before the case, as swamp/proof/task/model-set.cases.yaml says:
 #   dev/fanout/fanout-build.sh <host> --clone <clone> --cwd conn/apps/server -- build-musl-release
 #   dev/fanout/fanout-x.sh --host <host> --cwd /srv/workspace/conn/apps/server <clone> -- \
@@ -49,7 +49,7 @@
 #
 # Run it on a disposable clone (the case enrolls its own nodes, so it needs no batch setup):
 #   dev/fanout/fanout-proof.sh --host <host> --reset <clone> proof-conn-event-path -- \
-#     python3 swamp/proof/runner/runner.py case station-technician-hub-event-path --file swamp/proof/conn/event-path.cases.yaml
+#     python3 swamp/proof/runner/runner.py case conn-server-agent-hub-event-path --file swamp/proof/conn/event-path.cases.yaml
 #
 # Teardown: the task is cancelled and its copy removed in the last stage, and the case's cleanup cancels the task,
 # removes the Project with its Instances, the scripted provider, the candidate Conn Server mount and the relay cut, also
@@ -62,16 +62,16 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  - id: station-technician-hub-event-path
+  - id: conn-server-agent-hub-event-path
     batch: fresh-fleet
     exclusive: true
     fails_on_base: true
     timeout: 3600
     covers:
-      - "startup: on a guarded disposable clone with its own NATS, one Station, Technician and Hub build runs an interactive task whose first turn asks a question and an approval at once through the scripted provider; Hub receives <thread>:waiting_for_input:<question> (input) then <thread>:waiting_for_input:<approval> (approval), keeps both open in that order and needs attention for the approval"
-      - "filing and rename: the thread renamed and filed to the task's Project in the Station relays no event, and Hub's open requests and attention stay as they were"
-      - "the hidden question answered in the Station while the Technician is disconnected from it reaches Hub as nothing until the reconnect: Hub still holds both requests"
-      - "on reconnect the Technician relays <thread>:input_resolved:<question> exactly once and keeps the approval open: Hub holds only the approval and still needs attention for it"
+      - "startup: on a guarded disposable clone with its own NATS, one Conn Server, Orbit Agent and Hub build runs an interactive task whose first turn asks a question and an approval at once through the scripted provider; Hub receives <thread>:waiting_for_input:<question> (input) then <thread>:waiting_for_input:<approval> (approval), keeps both open in that order and needs attention for the approval"
+      - "filing and rename: the thread renamed and filed to the task's Project in the Conn Server relays no event, and Hub's open requests and attention stay as they were"
+      - "the hidden question answered in the Conn Server while the Orbit Agent is disconnected from it reaches Hub as nothing until the reconnect: Hub still holds both requests"
+      - "on reconnect the Orbit Agent relays <thread>:input_resolved:<question> exactly once and keeps the approval open: Hub holds only the approval and still needs attention for it"
       - "stopping the turn resolves the approval: Hub receives <thread>:input_resolved:<approval> exactly once, holds no open request and needs no attention"
       - "stopping the task cancels it and removes its copy; no event follows, and the relay cut is gone"
       - "the base relay, which kept one request per thread, never relays the question's resolution: the reconnect stage fails with a dropped event"
@@ -162,7 +162,7 @@ cases:
                   - {path: data.needs_attention, equals: true}
                   - {path: data.attention.reason, equals: approval}
         expect:
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               thread: "${thread}"
               save: {pending_question: question, pending_approval: approval}
@@ -191,16 +191,16 @@ cases:
                 - {path: rows.0.second_id, equals: "${approval}"}
                 - {path: rows.0.second_reason, equals: approval}
                 - {path: rows.0.attention, equals: approval}
-      # Filing and rename: the Station records both, and Hub receives nothing new.
+      # Filing and rename: the Conn Server records both, and Hub receives nothing new.
       - act:
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               tool: conn_thread_update
               arguments: {threadId: "${thread}", action: rename, title: Proof event path renamed}
               expect:
                 - {path: is_error, equals: false}
                 - {path: result.title, equals: Proof event path renamed}
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               tool: conn_thread_organize
               arguments:
@@ -210,7 +210,7 @@ cases:
               expect:
                 - {path: is_error, equals: false}
         expect:
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               thread: "${thread}"
               expect:
@@ -231,10 +231,10 @@ cases:
               expect:
                 - {path: rows.0.n, equals: 2}
                 - {path: rows.0.attention, equals: approval}
-      # The relay disconnects, and the hidden question is answered in the Station meanwhile.
+      # The relay disconnects, and the hidden question is answered in the Conn Server meanwhile.
       - act:
           - relay_cut: {on: app-dev, instance: "${copy_id}", cut: true}
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               tool: conn_pending_request
               arguments:
@@ -244,7 +244,7 @@ cases:
                 answers: {"Proceed with the event path proof?": "Yes"}
               expect:
                 - {path: is_error, equals: false}
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               thread: "${thread}"
               until_seconds: 120
@@ -297,7 +297,7 @@ cases:
                 json:
                   - {path: data.needs_attention, equals: true}
                   - {path: data.attention.reason, equals: approval}
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               thread: "${thread}"
               expect:
@@ -305,7 +305,7 @@ cases:
                 - {path: pending_approval, equals: "${approval}"}
       # Stop the turn: the approval resolves once, and Hub holds no open request.
       - act:
-          - conn_station:
+          - conn_server:
               instance: "${copy_id}"
               tool: conn_thread_interrupt
               arguments: {threadId: "${thread}"}

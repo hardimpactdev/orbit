@@ -95,7 +95,7 @@ pub async fn token(
             ));
         }
     };
-    // The exchange writes `auth.json` and may read T3's pairing table: blocking work.
+    // The exchange writes `auth.json` and may read upstream's pairing table: blocking work.
     let exchanged =
         tokio::task::spawn_blocking(move || exchange_token(&state, peer, &headers, request)).await;
     no_store(exchanged.unwrap_or_else(|_| internal_reason("access_token_issuance_failed")))
@@ -262,7 +262,7 @@ pub async fn revoke_pairing_link(Json(request): Json<IdRequest>) -> Response {
     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// `GET /api/auth/clients`: the Gateway checks a session's owner here before revoking it.
+/// `GET /api/auth/clients`: the Hub checks a session's owner here before revoking it.
 pub async fn clients(Extension(principal): Extension<Principal>) -> Response {
     let state = match app_state().await {
         Ok(state) => state,

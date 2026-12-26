@@ -5,29 +5,29 @@ openapi: "/openapi.json POST /api/v1/tasks/{task}/turns"
 description: "Send a user-directed follow-up edit turn to an active interactive task."
 ---
 
-Send a follow-up edit instruction to an active interactive task (`mode: interactive`). The Gateway reuses the task's existing Instance (a macOS guest, or a restricted Linux copy with a private preview) and Conn agent thread in `/srv/workspace` without triggering automated checks, independent review, publication, or cleanup between turns.
+Send a follow-up edit instruction to an active interactive task (`mode: interactive`). The Hub reuses the task's existing Instance (a macOS guest, or a restricted Linux copy with a private preview) and Conn agent thread in `/srv/workspace` without triggering automated checks, independent review, publication, or cleanup between turns.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks/1/turns" \
+curl -s -X POST "$HUB/api/v1/tasks/1/turns" \
   -H "Content-Type: application/json" \
   -d '{ "prompt": "Adjust the toolbar padding and commit the change." }'
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Interactive tasks only**: Refuses automated tasks (`409 tasks.not_interactive`), subtasks (`409 tasks.subtask_lifecycle`), tasks that have not started (`409 tasks.not_running`), and interactive tasks that have already called [`task:finish`](/api/task/finish) (`409 tasks.already_finishing`).
 - **One active turn at a time**: Refuses when a turn is already running (`409 tasks.turn_in_progress`) or waiting on a question or approval in Conn (`409 tasks.awaiting_input`). When Conn reported a terminal run failure (`interactive.phase: turn_failed`), a new follow-up turn recovers on the same agent and clears the failure.
-- **Unacknowledged dispatch reconciliation**: If a prior dispatch timed out or lost its acknowledgement (`interactive.phase: dispatch_failed`, `interactive.pending_request_id` set), Conn may already have started or completed that turn. The Gateway never overwrites an unresolved dispatch with a new request:
+- **Unacknowledged dispatch reconciliation**: If a prior dispatch timed out or lost its acknowledgement (`interactive.phase: dispatch_failed`, `interactive.pending_request_id` set), Conn may already have started or completed that turn. The Hub never overwrites an unresolved dispatch with a new request:
   - If the initial turn from [`task:start`](/api/task/start) was not acknowledged, `task:turn` refuses `409 tasks.dispatch_unacknowledged`; retry [`task:start`](/api/task/start) to reconcile with the original `clientRequestId` and task brief.
   - If a follow-up `task:turn` was not acknowledged, replay `task:turn` with the same `request_id` (from your request or `interactive.pending_request_id`) and the original `prompt`; sending a different prompt or `request_id` refuses `409 tasks.dispatch_unacknowledged` (or `409 tasks.idempotency_conflict` when reusing `request_id` with a different prompt). Any Conn completion, failure, or input-wait observations that arrived before the delayed acknowledgement are buffered durably and replayed atomically once Conn confirms `(thread_id, run_id)`.
 - **Same copy and preview**: Every turn edits the same Instance, Conn thread and branch. An interactive Linux task's private preview keeps its URL (`interactive.preview.url`) and serves the copy's working tree as the agent edits it, with no new Route, deploy or publication. Between turns the copy may sleep; the next request to the preview wakes it.
-- **Explicit prompt only**: Send only the explicit edit instruction in `prompt` (1 to 16,000 characters). Never send private conversation history. The Gateway stores only `request_id` and `prompt_sha256` — follow-up prompt text is never written to the database, task views, or Activity records.
+- **Explicit prompt only**: Send only the explicit edit instruction in `prompt` (1 to 16,000 characters). Never send private conversation history. The Hub stores only `request_id` and `prompt_sha256` — follow-up prompt text is never written to the database, task views, or Activity records.
 - **Waking task instance**: A turn sent while the task instance is asleep or held by another Operation is refused `409 tasks.instance_waking` after its wake is requested; nothing is recorded or sent. Send the same turn again (with the same `request_id`, if you sent one) once the task instance is awake.
-- **Model for the turn**: The Gateway freezes the effective model selection of the implementer in the turn's record before it contacts Conn (see [`task:model-set`](/api/task/model-set#turn-records-and-retries)). A replay of a pending or accepted `request_id` reuses that selection. After the Conn Server refuses the model or effort (`turn_failed` with `model_refused` or `effort_refused`), set a new selection and send the turn again with the same `request_id` and the original `prompt`: the retry resolves the selection that is effective then. When the task Instance runs under a model guard that does not list the frozen model, the turn fails with `turn_failed` and a message that begins `model_not_allowed`; a default guard takes the model instead.
+- **Model for the turn**: The Hub freezes the effective model selection of the implementer in the turn's record before it contacts Conn (see [`task:model-set`](/api/task/model-set#turn-records-and-retries)). A replay of a pending or accepted `request_id` reuses that selection. After the Conn Server refuses the model or effort (`turn_failed` with `model_refused` or `effort_refused`), set a new selection and send the turn again with the same `request_id` and the original `prompt`: the retry resolves the selection that is effective then. When the task Instance runs under a model guard that does not list the frozen model, the turn fails with `turn_failed` and a message that begins `model_not_allowed`; a default guard takes the model instead.
 - **AI Router credential**: When the AI Router is enabled and set up, a task Instance on a Linux app-dev node sends no turn until it holds its own active Hub-issued credential. Otherwise the turn stays pending and fails with `turn_failed` and a message that begins `credential_missing` (no credential yet), `credential_unavailable` (the record could not be read), `credential_revoked` or `credential_mismatch` (another Instance's credential, or a wrong digest or guard tag). Orbit never reissues a revoked or mismatched credential; an operator must. The message never contains the credential, and ends with how to send the turn again. A follow-up turn's prompt is not saved, so nothing retries it: once the credential is ready, replay `task:turn` with the same `request_id` and prompt. A turn of a conflict round resumes with [`task:resolve-conflicts`](/api/task/resolve-conflicts). Only a saved agent prompt outside a conflict round is retried automatically (`credential_missing`, `credential_unavailable`) or sent by [`task:start`](/api/task/start). A macOS runner keeps its own placeholders and is not checked.
-- **Safe retries**: Pass `Idempotency-Key` or an optional UUID `request_id` in the body. Retrying the same `request_id` with the same `prompt` after a disconnect, lost reply, or Gateway restart reconciles or returns the recorded turn without starting a duplicate turn; reusing a `request_id` with a different `prompt` returns `409 tasks.idempotency_conflict`.
+- **Safe retries**: Pass `Idempotency-Key` or an optional UUID `request_id` in the body. Retrying the same `request_id` with the same `prompt` after a disconnect, lost reply, or Hub restart reconciles or returns the recorded turn without starting a duplicate turn; reusing a `request_id` with a different `prompt` returns `409 tasks.idempotency_conflict`.
 - **Asynchronous**: Returns HTTP `202 Accepted` with a `tasks.turn` Operation. On success its result names `task_id`, `agent_id`, `request_id`, `thread_id`, `run_id`, and `deduplicated`.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-turn` when `tasks` is enabled.
 
@@ -39,7 +39,7 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/turns" \
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another start, turn, finish, cancel, or complete Operation holds the task. |

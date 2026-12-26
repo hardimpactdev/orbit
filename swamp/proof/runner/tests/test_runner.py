@@ -28,7 +28,7 @@ class FakeFleet:
             'app-dev': {'instance': 'app-dev', 'name': 'app-dev', 'ip': '10.232.2.12'},
             'app-prod': {'instance': 'app-prod', 'name': 'app-prod', 'ip': '10.232.2.13'},
         }
-        self.gateway_url = 'http://10.232.2.11:8080'
+        self.hub_url = 'http://10.232.2.11:8080'
         self.responses = list(responses or [])
         self.sh_responses = list(sh_responses or [])
         self.api_calls = []
@@ -57,14 +57,14 @@ class FakeFleet:
         self.enrolled.append((name, list(roles)))
         return {'name': name, 'online': True}
 
-    def wait_gateway_ready(self, seconds=120):
+    def wait_hub_ready(self, seconds=120):
         return {'database_ok': True, 'nats_connected': True}
 
     def reset(self, snapshot='base', ready_seconds=120):
         return {'snapshot': snapshot, 'secs': 0.1}
 
     def fingerprint(self):
-        return {'gateway_url': self.gateway_url, 'nodes': []}
+        return {'hub_url': self.hub_url, 'nodes': []}
 
     def attest_placement(self):
         return {'ok': True, 'failure': None, 'problems': [], 'processes': [], 'participating': [], 'roles': {}}
@@ -753,13 +753,13 @@ class FleetTransportTest(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, result, '')
 
         with patch.object(fleet_module.subprocess, 'run', side_effect=run), \
-             patch.object(transport, 'wait_gateway_ready'), patch.object(transport, 'wait_nodes_online'):
+             patch.object(transport, 'wait_hub_ready'), patch.object(transport, 'wait_nodes_online'):
             transport.reset()
         restore = ['incus', 'storage', 'volume', 'snapshot', 'restore', 'inner', 'app-dev-instance-pool', 'base']
         self.assertIn(restore, calls)
         self.assertLess(calls.index(restore), calls.index(['incus', 'start', 'app-dev']))
 
-    def test_default_request_runs_from_gateway_without_authorization_in_both_clone_modes(self):
+    def test_default_request_runs_from_hub_without_authorization_in_both_clone_modes(self):
         for clone in ('', 'proof-clone'):
             with self.subTest(clone=clone):
                 fleet = fleet_module.Fleet(FakeFleet().nodes, outer_clone=clone)
@@ -871,7 +871,7 @@ class RunnerExecutionTest(unittest.TestCase):
             'app-dev': {'instance': 'app-dev', 'name': 'app-dev', 'ip': '10.232.2.12'},
             'app-prod': {'instance': 'app-prod', 'name': 'app-prod', 'ip': '10.232.2.13'},
         }
-        fleet = fleet_module.Fleet(nodes, gateway_url='http://10.232.2.11:8080')
+        fleet = fleet_module.Fleet(nodes, hub_url='http://10.232.2.11:8080')
         calls = []
         responses = [
             {'status': 200, 'body': {'data': {'name': 'app-prod', 'online': False}}},
@@ -900,10 +900,10 @@ class RunnerExecutionTest(unittest.TestCase):
 
     def test_wait_nodes_online_waits_for_agents_and_ignores_the_serving_record(self):
         fleet = fleet_module.Fleet(FakeFleet().nodes)
-        gateway = {'name': 'gateway', 'agent': {'state': 'agentless', 'since': None}, 'online': False}
+        hub_node = {'name': 'gateway', 'agent': {'state': 'agentless', 'since': None}, 'online': False}
         responses = [
-            {'status': 200, 'body': {'data': [gateway, {'name': 'app-dev', 'agent': {'state': 'offline', 'since': None}, 'online': False}]}},
-            {'status': 200, 'body': {'data': [gateway, {'name': 'app-dev', 'agent': {'state': 'online', 'since': None}, 'online': True}]}},
+            {'status': 200, 'body': {'data': [hub_node, {'name': 'app-dev', 'agent': {'state': 'offline', 'since': None}, 'online': False}]}},
+            {'status': 200, 'body': {'data': [hub_node, {'name': 'app-dev', 'agent': {'state': 'online', 'since': None}, 'online': True}]}},
         ]
         with patch.object(fleet, 'api', side_effect=responses) as api, patch.object(fleet_module.time, 'sleep') as sleep:
             fleet.wait_nodes_online(seconds=5)
@@ -921,7 +921,7 @@ class RunnerExecutionTest(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, out, '')
 
         with patch.object(fleet_module.subprocess, 'run', side_effect=run), \
-                patch.object(fleet, 'wait_gateway_ready', return_value={}), patch.object(fleet, 'wait_nodes_online'):
+                patch.object(fleet, 'wait_hub_ready', return_value={}), patch.object(fleet, 'wait_nodes_online'):
             fleet.reset()
         restores = [c[1:] for c in calls if c[1:3] in (['snapshot', 'restore'], ['storage', 'volume'])]
         self.assertIn(['storage', 'volume', 'snapshot', 'restore', 'inner', 'app-dev-instance-pool', 'base'], restores)
@@ -1092,9 +1092,9 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
         import sqlite3
 
         with sqlite3.connect(path) as connection:
-            latest, gateway_sha, agent_sha = connection.execute(
+            latest, hub_sha, agent_sha = connection.execute(
                 'SELECT latest, last_rolled_out_hub_sha, last_rolled_out_agent_sha FROM hub_fleet_rollout').fetchone()
-        return json.loads(latest), gateway_sha, agent_sha
+        return json.loads(latest), hub_sha, agent_sha
 
     def test_the_unhealthy_release_reaches_the_switch(self):
         import re
@@ -1123,11 +1123,11 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
             before = datetime.now(timezone.utc)
             done = subprocess.run([sys.executable, '-I', '-c', slice5.RETRY_DUE, path], capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
-            latest, gateway_sha, agent_sha = self.read_rollout(path)
+            latest, hub_sha, agent_sha = self.read_rollout(path)
             due = datetime.fromisoformat(latest.pop('next_retry_at'))
             self.assertLessEqual(abs((due - before).total_seconds()), 5)
             self.assertEqual(latest, {k: v for k, v in deferred.items() if k != 'next_retry_at'})
-            self.assertEqual((gateway_sha, agent_sha), ('g0', 'a0'))
+            self.assertEqual((hub_sha, agent_sha), ('g0', 'a0'))
 
     def test_retry_due_refuses_anything_but_a_stored_deferred_retry(self):
         import step_ops.slice5 as slice5
@@ -1142,16 +1142,16 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
                 self.assertIn('no deferred busy-swap retry is stored', done.stderr)
                 self.assertEqual(self.read_rollout(path)[0], latest)
 
-    def test_gateway_restart_makes_the_retry_due_while_the_gateway_is_stopped(self):
+    def test_hub_restart_makes_the_retry_due_while_the_hub_is_stopped(self):
         import step_ops.slice5 as slice5
 
         with tempfile.TemporaryDirectory() as evidence:
             fleet = FakeFleet()
             with self.assertRaises(steps.Infra):
-                slice5.gateway_restart(runner.Run(fleet, None, evidence, target='gateway'), {})
+                slice5.hub_restart(runner.Run(fleet, None, evidence, target='gateway'), {})
             fleet.slice5_clone = True
             run = runner.Run(fleet, None, evidence, target='gateway')
-            self.assertEqual(slice5.gateway_restart(run, {'retry_due': True}), [])
+            self.assertEqual(slice5.hub_restart(run, {'retry_due': True}), [])
             node, command, _ = fleet.sh_calls[0]
             self.assertEqual(node, 'gateway')
             stop, due, start = command.split(' && ')
@@ -1160,11 +1160,11 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
             self.assertTrue(due.endswith('/var/lib/orbit/hub.db'))
 
             fleet.sh_calls.clear()
-            self.assertEqual(slice5.gateway_restart(run, {}), [])
+            self.assertEqual(slice5.hub_restart(run, {}), [])
             self.assertNotIn('hub_fleet_rollout', fleet.sh_calls[0][1])
 
             fleet.sh_calls.clear()
             fleet.sh_responses = [subprocess.CompletedProcess([], 1, '', 'no deferred busy-swap retry is stored')]
-            failed = slice5.gateway_restart(run, {'retry_due': True})
+            failed = slice5.hub_restart(run, {'retry_due': True})
             self.assertIn('no deferred busy-swap retry is stored', failed[0])
             self.assertEqual(fleet.sh_calls[-1][1], 'systemctl start orbit-hub.service')

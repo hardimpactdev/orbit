@@ -8,21 +8,21 @@ description: "Show one task or subtask with its orchestration state and receipts
 Inspect the [lifecycle status](/concepts/tasks#task-lifecycle), evidence and pull request of a task or subtask. On a task, read `needs_attention` separately from `status`. A published automated draft can still be `reviewing` while hosted checks or review are pending.
 
 ```bash
-curl -s "$GATEWAY/api/v1/tasks/1"
+curl -s "$HUB/api/v1/tasks/1"
 ```
 
 For [ordered objectives](/concepts/tasks#ordered-objectives), match each ID across `objectives`, `evidence.deliveries[].objective_evidence`, `evidence.checks[].objective_results` and `evidence.reviews[].objective_evidence` for the same commit. A note-only objective has no command result. A checked flag records implementer progress only.
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Readiness.** In backlog, `todo_readiness` lists structural and evidence issues. A clean task can move to todo once its runner checks pass. The optional [brief verdict](/api/task/brief-review) applies only to the current version. Implementation review remains mandatory.
 - **Queued starts.** A requested start can wait for blockers or capacity. You can [edit](/api/task/update) or [remove](/api/task/destroy) an unreserved todo task. A null `instance_id` alone cannot tell you whether provisioning has reserved it.
 - **Interactive state**: Interactive tasks (`mode: interactive`) include a durable `interactive` object (`phase`, `turns`, `candidate_commit`, `ready_to_finish`, `pending_request_id`, `last_run_id`, `agent` thread link, and `preview`) without exposing prompt text or conversation history. `preview` is `{ "url", "node" }` for an interactive Linux task whose copy is active with a live private Route, and `null` before then, after cancellation, or on a macOS runner. Automated tasks return `interactive: null`.
 - **Hub actions.** `hub.available_actions` reflects recorded state. An offered `complete` can still require live merge confirmation. When `request_changes` is offered, send `hub.head_sha` to [task:request-changes](/api/task/request-changes). Orbit checks the published head on GitHub before accepting feedback. The compatibility field `hub.review_approval_id` cannot replace `head_sha`.
 - **Wake action.** An idle sleeping Linux container or parked macOS VM can offer `wake` to a caller with node access. [task:wake](/api/task/wake) rechecks identity and capacity using `hub.instance_id`.
-- **Passive read**: Reading a task never wakes its task instance, never acquires a Conn session, never pulls agent metrics, and never starts, resumes or advances the task, however often it is read. Every Hub fact and all evidence come from the Gateway's records.
+- **Passive read**: Reading a task never wakes its task instance, never acquires a Conn session, never pulls agent metrics, and never starts, resumes or advances the task, however often it is read. Every Hub fact and all evidence come from the Hub's records.
 - **MCP.** Use `task-show` on [POST /mcp](/api/mcp/tools) when `tasks` is enabled.
 
 ### Evidence by commit
@@ -31,16 +31,16 @@ Earlier tasks retain their `deliverables`, `subtasks`, agent scopes and receipts
 
 Each list in `evidence` is oldest first.
 
-- `checks`: each check the Gateway ran or refused on a delivered commit. `kind` is `command` (a Project or objective command) or `verification` (neither is set). `status` is `passed`, `failed`, `refused` (the delivery named a commit that cannot have changed, so nothing ran), `unverified` (no clean checkout at the candidate commit) or `error`. Each check has its overall `exit_code` when it ran, a bounded `summary`, the `failure` class (`check`, `setup` or `null`) and the Project’s own `report` when available. A passing Project report can accompany a failed objective. The record contains no raw output.
+- `checks`: each check the Hub ran or refused on a delivered commit. `kind` is `command` (a Project or objective command) or `verification` (neither is set). `status` is `passed`, `failed`, `refused` (the delivery named a commit that cannot have changed, so nothing ran), `unverified` (no clean checkout at the candidate commit) or `error`. Each check has its overall `exit_code` when it ran, a bounded `summary`, the `failure` class (`check`, `setup` or `null`) and the Project’s own `report` when available. A passing Project report can accompany a failed objective. The record contains no raw output.
 - `checks[].objective_results` lists results in objective position order. Match each `id` to a saved objective. Each command reports `status` (`passed` or `failed`), `exit_code`, elapsed `seconds` and `output` (the last 2 KiB of redacted combined output). A check that ran no objectives has an empty list.
 - `checks[].deliverables` lists historical command results in declaration order. Each has an `id`, `command`, `status` (`passed`, `failed`, `covered` or `not_run`), `seconds` and the command’s own `exit_code` (`null` for a timeout or a command that did not run). A command that exits zero but changes the checkout fails. Checks without command results return an empty list.
-- `deliveries`: each delivery receipt, with the `reported_checks` the implementer says it ran and its `verification_summary`. The Gateway did not run `reported_checks`; `checks` holds the checks it ran.
+- `deliveries`: each delivery receipt, with the `reported_checks` the implementer says it ran and its `verification_summary`. The Hub did not run `reported_checks`; `checks` holds the checks it ran.
 - `reviews`: each review receipt with its verdict and that verdict's own fields.
 - `findings`: every blocking finding a reviewer raised, including ones a later round resolved.
 - `conversations`: every Conn conversation the task's agents ran in, each with its own latest `usage` and `line_diff`. A correction or conflict round's new conversation does not erase an earlier one.
 - `usage`: those conversations' usage summed, each conversation's latest cumulative usage counted once, or `null` when none has usage. `costUsd` is `null` and `costSource` is `unreported` unless every conversation with usage reports a cost.
 
-A historical subtask’s `evidence` holds its own checks, receipts and findings, and the conversations of its own `per_subtask` agents. A completed, cancelled or torn-down task answers the evidence it recorded. Conversations from before the Gateway kept them are recorded only if an agent still held them then. [`task:agent:list`](/api/task/agent-list) lists each agent's `conversations` and `usage_total` too.
+A historical subtask’s `evidence` holds its own checks, receipts and findings, and the conversations of its own `per_subtask` agents. A completed, cancelled or torn-down task answers the evidence it recorded. Conversations from before the Hub kept them are recorded only if an agent still held them then. [`task:agent:list`](/api/task/agent-list) lists each agent's `conversations` and `usage_total` too.
 
 A top-level task’s read adds `delivery_revisions`, each revision Orbit published on the task's pull request, oldest first. It is empty before the first publication. A subtask read, [`task:list`](/api/task/list) rows and broadcast task events never carry it. See [Delivery revisions](#delivery-revisions).
 
@@ -51,14 +51,14 @@ A top-level task's `hub` reports four facts that change independently: the task'
 | `instance_state` | Meaning |
 | --- | --- |
 | `unassigned` | No verified copy is visible for this backlog or todo task. Provisioning can already hold a reservation. |
-| `creating` | The task reserved its task instance, and creation has not finished. This also covers the short time after the restricted copy exists in the Project under the task's reserved name and before the Gateway records it on the task. |
+| `creating` | The task reserved its task instance, and creation has not finished. This also covers the short time after the restricted copy exists in the Project under the task's reserved name and before the Hub records it on the task. |
 | `asleep` | The task instance is active and asleep, and no wake is requested or running. |
 | `waking` | A wake of the task instance is requested or running, whether a step that needs it or [`task:wake`](/api/task/wake) asked for it. |
 | `awake` | The task instance is active and awake. It can still be waiting for setup or Conn Server. |
 | `failed` | Creating the task instance failed. |
 | `removing` | The task instance is being destroyed. |
 | `missing` | The task's binding names an Instance that no longer exists. |
-| `unknown` | The record cannot be read or no longer matches the task's binding (another Project, node or name, not a restricted copy, or a production Instance), the task has ended, or the caller lacks Gateway access. |
+| `unknown` | The record cannot be read or no longer matches the task's binding (another Project, node or name, not a restricted copy, or a production Instance), the task has ended, or the caller lacks Hub access. |
 
 `waking` means a task wake only. A task instance that another Operation holds, such as a sleep, a deploy or a clone, keeps reporting `asleep` or `awake`, and no `wake` action is offered while it is held. An `unknown` state never offers an action that needs the task instance.
 
@@ -66,18 +66,18 @@ A top-level task's `hub` reports four facts that change independently: the task'
 
 `hub.instance_id` names the verified task instance that `hub.instance_state` describes: the Instance the task holds, checked against the task's binding (same Project, node and name, a restricted copy, not a production Instance). Send it as `instance_id` to [`task:wake`](/api/task/wake).
 
-`hub.instance_id` is `null` when no task instance is verified: for `unassigned`, `missing` and `unknown`, and when the caller lacks Gateway access. It is also `null` while a restricted copy exists under the task's reserved name but the Gateway has not recorded it on the task yet. That copy reports `creating` (or `failed` or `removing`, as its own status says) and grants nothing: `power`, `setup` and `conn_server` stay `unknown`, no `wake` action is offered, and `task:wake` refuses it with `409 tasks.instance_unavailable`. Reading it still sends nothing to the node and opens no session.
+`hub.instance_id` is `null` when no task instance is verified: for `unassigned`, `missing` and `unknown`, and when the caller lacks Hub access. It is also `null` while a restricted copy exists under the task's reserved name but the Hub has not recorded it on the task yet. That copy reports `creating` (or `failed` or `removing`, as its own status says) and grants nothing: `power`, `setup` and `conn_server` stay `unknown`, no `wake` action is offered, and `task:wake` refuses it with `409 tasks.instance_unavailable`. Reading it still sends nothing to the node and opens no session.
 
 ## Delivery revisions
 
-`delivery_revisions` lists every revision of a top-level task that Orbit published: the first publication, and each correction or conflict round that put a new commit on its pull request. Each entry has `revision` (from 1), `commit`, `published_at`, `current` (true on the latest only) and `stages`. The read builds it from the Gateway's records only: it never asks GitHub and never wakes the task instance. A task published before the Gateway kept every revision lists only its latest one.
+`delivery_revisions` lists every revision of a top-level task that Orbit published: the first publication, and each correction or conflict round that put a new commit on its pull request. Each entry has `revision` (from 1), `commit`, `published_at`, `current` (true on the latest only) and `stages`. The read builds it from the Hub's records only: it never asks GitHub and never wakes the task instance. A task published before the Hub kept every revision lists only its latest one.
 
 `stages` always holds the same eight stages. Each has a `state` (`passed`, `active`, `pending`, `failed`, `blocked`, `superseded` or `not_applicable`), and a `detail`, `url` and `at` that are `null` when they do not apply.
 
 | Stage | States |
 | --- | --- |
 | `review` | The latest review receipt for the commit: `passed` (approved, with `at`), `failed` (changes requested) or `blocked` on historical receipts. `not_applicable` when no review of the commit was recorded. |
-| `checks` | On the current revision, a red GitHub check recorded on the commit is `failed`, with the check's name in `detail`. Otherwise the latest check the Gateway ran on the delivered commit: `passed`, `failed` (also refused or errored) or `pending` (unverified). With no check, `pending` while the current revision's pull request is open, otherwise `not_applicable`. |
+| `checks` | On the current revision, a red GitHub check recorded on the commit is `failed`, with the check's name in `detail`. Otherwise the latest check the Hub ran on the delivered commit: `passed`, `failed` (also refused or errored) or `pending` (unverified). With no check, `pending` while the current revision's pull request is open, otherwise `not_applicable`. |
 | `preview` | `active` with its `url` only for the current revision of an interactive task that has not ended and shows a live `interactive.preview`. Otherwise `not_applicable`. |
 | `pr` | `superseded` for an earlier revision. On the current one: `passed` once merged, `failed` when the task was cancelled or the pull request was last seen closed unmerged, otherwise `active` with the pull request `url`. |
 | `queue` | `superseded` for an earlier revision. `passed` once merged, `not_applicable` when the task was cancelled or the Project has `auto_merge` off, `blocked` when GitHub dequeued the commit or the last queue admission was refused (`detail` says why), otherwise `pending`. |
@@ -91,7 +91,7 @@ A merged pull request never implies a deployment or its verification, and a miss
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `422` | `validation.failed` | Invalid task identifier. |

@@ -394,7 +394,7 @@ fn derived_schemas_agree_with_the_wire_types() {
             "DeviceToken"
         ]
     );
-    // A required field the Gateway writes as null keeps null in its type.
+    // A required field the Hub writes as null keeps null in its type.
     assert_eq!(
         derived["ConnHeldSession"]["properties"]["expires_at"]["type"],
         json!(["string", "null"])
@@ -541,7 +541,7 @@ fn node_network_health_is_optional_and_shares_one_unknown_convention() {
     );
 }
 
-/// The Gateway writes all seven keys even when the agent reported only some facts.
+/// The Hub writes all seven keys even when the agent reported only some facts.
 #[test]
 fn kernel_observations_are_additive_and_unknown_is_not_false() {
     #[derive(serde::Deserialize)]
@@ -730,7 +730,7 @@ fn wake_keeps_its_parameters_and_refusals() {
     );
 }
 
-/// `conn:me` publishes the wire type the Gateway writes, and the bound answer of the hand-written
+/// `conn:me` publishes the wire type the Hub writes, and the bound answer of the hand-written
 /// `PUT /conn/me/profile` (the same body) keeps the same fields and types.
 #[test]
 fn conn_me_names_its_wire_type() {

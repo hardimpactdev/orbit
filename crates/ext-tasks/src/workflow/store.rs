@@ -424,7 +424,7 @@ pub(crate) async fn provisioned_runner(task: i64) -> HostResult<Option<crate::ru
     Ok(checkout(task).await?.and_then(|copy| copy.runner))
 }
 
-/// The task Instance's checkout as the Gateway records it: its branch, the commit it started from, its effective
+/// The task Instance's checkout as the Hub records it: its branch, the commit it started from, its effective
 /// root (the Instance's, else its Project's), and the macOS node and `VMPal` template it was cloned on, which a Linux
 /// Instance does not have. `None` before the task has an Instance.
 pub(super) async fn checkout(task: i64) -> HostResult<Option<super::context::Checkout>> {

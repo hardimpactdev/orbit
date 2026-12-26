@@ -1,10 +1,10 @@
-//! Hub annotation screenshots: durable files under `<data_dir>/annotation-assets/`, beside the Gateway's database,
+//! Hub annotation screenshots: durable files under `<data_dir>/annotation-assets/`, beside the Hub's database,
 //! with their metadata in `annotation_assets` ([`crate::db::annotation_assets`]). Unlike the transfer buckets above,
 //! nothing here expires: a screenshot stays until the task archive purge or its annotation's removal removes it.
 //!
 //! Those delete the row and queue its file in `annotation_purge_files` in their own transaction; a file is never
 //! unlinked inside a transaction that could still roll back. [`Store::drain_purged`] unlinks the queued files after
-//! the commit, and [`Store::sweep`] retries whatever a failed unlink or a stopped Gateway left, at startup.
+//! the commit, and [`Store::sweep`] retries whatever a failed unlink or a stopped Hub left, at startup.
 //!
 //! An upload streams through [`Store::ingest`] into a temp file under `.tmp/`: it counts and hashes each chunk,
 //! refuses the chunk that would pass [`MAX_BYTES`] before writing it, reads the format and dimensions from the first
@@ -34,10 +34,10 @@ use self::header::{Header, Sniff};
 use crate::db::annotation_assets::{self, Asset, Standing};
 use crate::db::annotations::Owner;
 
-/// The largest screenshot: 8 MiB, as Conn Station accepts.
+/// The largest screenshot: 8 MiB, as Conn Server accepts.
 pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The store's directory under the Gateway's data directory.
+/// The store's directory under the Hub's data directory.
 pub const DIR: &str = "annotation-assets";
 
 /// The temp directory under the store's, on the same file system so publishing is a rename.
@@ -63,7 +63,7 @@ pub enum IngestError {
     },
     /// The client's stream failed, such as a dropped connection.
     Read(String),
-    /// The Gateway could not write the file.
+    /// The Hub could not write the file.
     Store(io::Error),
 }
 
@@ -163,7 +163,7 @@ pub enum Attach {
 /// What [`Store::sweep`] cleared at startup.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Swept {
-    /// Temp files of uploads a stopped Gateway left half way.
+    /// Temp files of uploads a stopped Hub left half way.
     pub uploads: usize,
     /// Queued files of purged or removed screenshots unlinked now.
     pub purged: usize,
@@ -194,7 +194,7 @@ impl Store {
         Self { root: root.into() }
     }
 
-    /// The store beside the Gateway database at `database`: `<data_dir>/annotation-assets`.
+    /// The store beside the Hub database at `database`: `<data_dir>/annotation-assets`.
     #[must_use]
     pub fn beside(database: &Path) -> Self {
         Self::new(database.parent().unwrap_or(Path::new("")).join(DIR))
@@ -209,7 +209,7 @@ impl Store {
         self.root.join(TEMP)
     }
 
-    /// Removes the temp files a stopped Gateway left and unlinks the files still queued in `annotation_purge_files`
+    /// Removes the temp files a stopped Hub left and unlinks the files still queued in `annotation_purge_files`
     /// ([`Self::drain_purged`]). Call once at startup, before uploads are accepted: an upload in progress keeps its
     /// file there.
     pub async fn sweep(&self) -> laravel::Result<Swept> {

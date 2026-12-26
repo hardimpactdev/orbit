@@ -1,5 +1,5 @@
 //! `openPullRequestCode`: a bridged panel opens one revision-bound pull request file in the
-//! native Diff panel, read from the sending panel's own Station environment with no workspace,
+//! native Diff panel, read from the sending panel's own Conn Server environment with no workspace,
 //! and Back returns to the caller's panel, pull request, file and scroll position.
 
 use std::cell::RefCell;
@@ -14,25 +14,25 @@ use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 use serde_json::{Value, json};
 
 use super::{kitchen_sink_shell, linked_environments::pull_request_addon, mount_app, render_twice};
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::panels::{PullRequestCodeRefusal, RightPanel};
 
 type Reply = Result<ReviewDiffFileContentsResult, PullRequestDiffError>;
 
-/// A Station the test answers by hand, recording every contents request.
+/// A Conn Server the test answers by hand, recording every contents request.
 #[derive(Default)]
-struct FakeStation {
+struct FakeConnServer {
     requests: RefCell<Vec<PullRequestDiffFileContentsInput>>,
     replies: RefCell<Vec<Option<oneshot::Sender<Reply>>>>,
 }
 
-impl FakeStation {
+impl FakeConnServer {
     fn loader(self: &Rc<Self>) -> PullRequestContentsLoader {
-        let station = Rc::clone(self);
+        let conn_server = Rc::clone(self);
         PullRequestContentsLoader::new(move |input| {
-            station.requests.borrow_mut().push(input);
+            conn_server.requests.borrow_mut().push(input);
             let (tx, rx) = oneshot::channel();
-            station.replies.borrow_mut().push(Some(tx));
+            conn_server.replies.borrow_mut().push(Some(tx));
             Box::pin(async move {
                 rx.await
                     .unwrap_or_else(|_| Err(PullRequestDiffError::Failed("dropped".into())))
@@ -65,15 +65,15 @@ fn contents(old: &str, new: &str) -> Reply {
 
 struct Fixture {
     window: AnyWindowHandle,
-    app: Entity<ConnApp>,
+    app: Entity<ConnMacApp>,
     panel: Entity<RightPanel>,
-    station: Rc<FakeStation>,
+    conn_server: Rc<FakeConnServer>,
     environment: String,
     _pr_dir: tempfile::TempDir,
 }
 
 /// The kitchen-sink app on `thread-selected`, its Pull requests panel registered, and its
-/// panels reading pull request contents from a [`FakeStation`].
+/// panels reading pull request contents from a [`FakeConnServer`].
 fn fixture(cx: &mut TestAppContext) -> Fixture {
     fixture_with_shell(cx, kitchen_sink_shell())
 }
@@ -92,7 +92,7 @@ fn fixture_with_shell(cx: &mut TestAppContext, shell: conn_state::ShellState) ->
     });
     render_twice(cx, window);
     let panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
-    let station = Rc::new(FakeStation::default());
+    let conn_server = Rc::new(FakeConnServer::default());
     let environment = cx.read(|cx| {
         panel
             .read(cx)
@@ -103,14 +103,14 @@ fn fixture_with_shell(cx: &mut TestAppContext, shell: conn_state::ShellState) ->
     });
     cx.update(|cx| {
         panel.update(cx, |panel, _| {
-            panel.set_pull_request_loader_for_test(Some(station.loader()));
+            panel.set_pull_request_loader_for_test(Some(conn_server.loader()));
         });
     });
     Fixture {
         window,
         app,
         panel,
-        station,
+        conn_server,
         environment,
         _pr_dir: pr_dir,
     }
@@ -121,7 +121,7 @@ fn body(environment: &str) -> Value {
     json!({
         "action": "openPullRequestCode",
         "environmentId": environment,
-        "projectId": "proj-station",
+        "projectId": "proj-conn-server",
         "host": "github.com",
         "expectedAccountId": "acct-1",
         "repository": "nckrtl/conn",
@@ -230,9 +230,9 @@ fn open_pull_request_code_opens_native_diff_without_workspace_and_restores_back(
     cx.read(|cx| {
         assert_eq!(f.app.read(cx).layout().right_panel_tab, RightPanelTab::Diff);
     });
-    assert_eq!(f.station.count(), 1);
-    let request = f.station.request(0);
-    assert_eq!(request.project_id, "proj-station");
+    assert_eq!(f.conn_server.count(), 1);
+    let request = f.conn_server.request(0);
+    assert_eq!(request.project_id, "proj-conn-server");
     // The shown thread's project (`proj-parity`) is never substituted.
     assert_ne!(request.project_id, "proj-parity");
     assert_eq!(request.host.as_deref(), Some("github.com"));
@@ -245,7 +245,8 @@ fn open_pull_request_code_opens_native_diff_without_workspace_and_restores_back(
     assert_eq!(request.head_sha.as_deref(), Some("2".repeat(40).as_str()));
     assert_eq!(request.allow_stale, Some(false));
 
-    f.station.answer(0, contents("a\nb\nold\n", "a\nb\nnew\n"));
+    f.conn_server
+        .answer(0, contents("a\nb\nold\n", "a\nb\nnew\n"));
     cx.run_until_parked();
     assert_eq!(
         diff_summary(cx, &f),
@@ -285,13 +286,13 @@ fn open_pull_request_code_opens_with_no_thread_or_workspace(cx: &mut TestAppCont
     cx.run_until_parked();
     let panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
     let owner = cx.read(|cx| panel.read(cx).owner_for_test().cloned());
-    let station = Rc::new(FakeStation::default());
+    let conn_server = Rc::new(FakeConnServer::default());
     cx.update(|cx| {
         panel.update(cx, |panel, cx| {
             // No project, workspace or thread for the panel, as on a fresh window.
             panel.set_context(None, None, None, None, None, cx);
             panel.set_environment("nick".to_owned(), cx);
-            panel.set_pull_request_loader_for_test(Some(station.loader()));
+            panel.set_pull_request_loader_for_test(Some(conn_server.loader()));
             panel.set_tab(RightPanelTab::PullRequests, cx);
         });
     });
@@ -305,8 +306,8 @@ fn open_pull_request_code_opens_with_no_thread_or_workspace(cx: &mut TestAppCont
         });
     });
     cx.run_until_parked();
-    assert_eq!(station.count(), 1);
-    station.answer(0, contents("x\n", "y\n"));
+    assert_eq!(conn_server.count(), 1);
+    conn_server.answer(0, contents("x\n", "y\n"));
     cx.run_until_parked();
     cx.read(|cx| {
         let panel = panel.read(cx);
@@ -349,12 +350,12 @@ fn open_pull_request_code_accepts_the_environment_the_page_context_names(cx: &mu
     assert_eq!(page_context["environmentId"], json!(f.environment));
 
     assert_eq!(
-        open(cx, &f, None, &decode(body("some-other-station"))),
+        open(cx, &f, None, &decode(body("some-other-conn-server"))),
         Err(PullRequestCodeRefusal::EnvironmentMismatch)
     );
-    assert_eq!(f.station.count(), 0);
+    assert_eq!(f.conn_server.count(), 0);
     open(cx, &f, None, &decode(body(&environment))).expect("its own environment opens");
-    assert_eq!(f.station.count(), 1);
+    assert_eq!(f.conn_server.count(), 1);
     assert_eq!(tab(cx, &f), RightPanelTab::Diff);
 }
 
@@ -387,7 +388,7 @@ fn open_pull_request_code_rejects_stale_and_unauthorized_requests(cx: &mut TestA
 
     // Another environment's pull request is never read through this panel's connection.
     assert_eq!(
-        open(cx, &f, None, &decode(body("some-other-station"))),
+        open(cx, &f, None, &decode(body("some-other-conn-server"))),
         Err(PullRequestCodeRefusal::EnvironmentMismatch)
     );
     // A parked panel of a thread that is not on screen may not take over the Diff.
@@ -410,7 +411,7 @@ fn open_pull_request_code_rejects_stale_and_unauthorized_requests(cx: &mut TestA
         open(cx, &f, None, &action),
         Err(PullRequestCodeRefusal::NotConnected)
     );
-    assert_eq!(f.station.count(), 0, "nothing refused was read");
+    assert_eq!(f.conn_server.count(), 0, "nothing refused was read");
     assert_eq!(
         tab(cx, &f),
         RightPanelTab::PullRequests,
@@ -419,7 +420,7 @@ fn open_pull_request_code_rejects_stale_and_unauthorized_requests(cx: &mut TestA
     assert_eq!(shown_pull_request(cx, &f), None);
     cx.update(|cx| {
         f.panel.update(cx, |panel, _| {
-            panel.set_pull_request_loader_for_test(Some(f.station.loader()))
+            panel.set_pull_request_loader_for_test(Some(f.conn_server.loader()))
         });
     });
 
@@ -432,10 +433,10 @@ fn open_pull_request_code_rejects_stale_and_unauthorized_requests(cx: &mut TestA
     });
     dispatch(cx, &f, &first);
     dispatch(cx, &f, &newer);
-    assert_eq!(f.station.count(), 2);
-    f.station.answer(1, contents("a\n", "newest\nline\n"));
+    assert_eq!(f.conn_server.count(), 2);
+    f.conn_server.answer(1, contents("a\n", "newest\nline\n"));
     cx.run_until_parked();
-    f.station.answer(0, contents("a\n", "stale\n"));
+    f.conn_server.answer(0, contents("a\n", "stale\n"));
     cx.run_until_parked();
     assert_eq!(
         diff_summary(cx, &f),
@@ -455,7 +456,7 @@ fn open_pull_request_code_rejects_stale_and_unauthorized_requests(cx: &mut TestA
     });
     assert_eq!(saved.map(|s| s.tab), Some(RightPanelTab::PullRequests));
 
-    // Station says the pull request moved past the bound pair: an error, never another revision.
+    // Conn Server says the pull request moved past the bound pair: an error, never another revision.
     cx.update(|cx| {
         f.panel.update(cx, |panel, cx| {
             if let Some(diff) = panel.diff_for_test() {
@@ -463,7 +464,7 @@ fn open_pull_request_code_rejects_stale_and_unauthorized_requests(cx: &mut TestA
             }
         });
     });
-    f.station.answer(
+    f.conn_server.answer(
         2,
         Err(PullRequestDiffError::RevisionChanged(
             "The pull request changed. Reload it first.".into(),
@@ -475,11 +476,11 @@ fn open_pull_request_code_rejects_stale_and_unauthorized_requests(cx: &mut TestA
         Some(Err("The pull request changed. Reload it first.".to_owned()))
     );
     assert_eq!(
-        f.station.request(2).head_sha.as_deref(),
+        f.conn_server.request(2).head_sha.as_deref(),
         Some("3".repeat(40).as_str())
     );
 
-    // Station refuses the environment or account.
+    // Conn Server refuses the environment or account.
     dispatch(cx, &f, &first);
     let denied = PullRequestDiffError::from_client(&conn_client::ClientError::Rpc(json!([{
         "_tag": "Fail",
@@ -489,7 +490,7 @@ fn open_pull_request_code_rejects_stale_and_unauthorized_requests(cx: &mut TestA
             "requiredScope": "read",
         },
     }])));
-    f.station.answer(3, Err(denied));
+    f.conn_server.answer(3, Err(denied));
     cx.run_until_parked();
     let summary = diff_summary(cx, &f);
     assert!(
@@ -530,12 +531,13 @@ fn open_pull_request_code_handles_removed_and_renamed_files(cx: &mut TestAppCont
         "changeType": "rename-changed", "oldPath": "src/old.rs", "newPath": "src/new.rs",
     }));
     dispatch(cx, &f, &renamed);
-    let request = f.station.request(0);
+    let request = f.conn_server.request(0);
     assert_eq!(
         (request.old_path.as_str(), request.new_path.as_str()),
         ("src/old.rs", "src/new.rs")
     );
-    f.station.answer(0, contents("keep\nold\n", "keep\nnew\n"));
+    f.conn_server
+        .answer(0, contents("keep\nold\n", "keep\nnew\n"));
     cx.run_until_parked();
     assert_eq!(
         diff_summary(cx, &f),
@@ -563,7 +565,7 @@ fn open_pull_request_code_handles_removed_and_renamed_files(cx: &mut TestAppCont
             "changeType": "rename-pure", "oldPath": "a.rs", "newPath": "b.rs",
         })),
     );
-    f.station.answer(1, contents("same\n", "same\n"));
+    f.conn_server.answer(1, contents("same\n", "same\n"));
     cx.run_until_parked();
     assert_eq!(
         diff_summary(cx, &f),
@@ -576,21 +578,21 @@ fn open_pull_request_code_handles_removed_and_renamed_files(cx: &mut TestAppCont
         &f,
         &with_file(json!({ "changeType": "deleted", "oldPath": "gone.rs" })),
     );
-    assert_eq!(f.station.request(2).new_path, "");
-    f.station.answer(2, contents("one\ntwo\n", ""));
+    assert_eq!(f.conn_server.request(2).new_path, "");
+    f.conn_server.answer(2, contents("one\ntwo\n", ""));
     cx.run_until_parked();
     assert_eq!(
         diff_summary(cx, &f),
         Some(Ok(vec![("gone.rs".to_owned(), 0, 2)]))
     );
 
-    // A file Station says is no longer part of the pull request.
+    // A file Conn Server says is no longer part of the pull request.
     dispatch(
         cx,
         &f,
         &with_file(json!({ "changeType": "new", "newPath": "added.rs" })),
     );
-    f.station.answer(
+    f.conn_server.answer(
         3,
         Err(PullRequestDiffError::FileNotFound(
             "This file is not part of the change request.".into(),
@@ -612,7 +614,7 @@ fn open_pull_request_code_handles_removed_and_renamed_files(cx: &mut TestAppCont
             "changeType": "change", "oldPath": "logo.png", "newPath": "logo.png", "binary": true,
         })),
     );
-    assert_eq!(f.station.count(), 4);
+    assert_eq!(f.conn_server.count(), 4);
     assert_eq!(
         diff_summary(cx, &f),
         Some(Ok(vec![("logo.png".to_owned(), 0, 0)]))
@@ -628,7 +630,7 @@ fn open_pull_request_code_handles_removed_and_renamed_files(cx: &mut TestAppCont
         open(cx, &f, None, &contradictory),
         Err(PullRequestCodeRefusal::Invalid(_))
     ));
-    assert_eq!(f.station.count(), 4);
+    assert_eq!(f.conn_server.count(), 4);
 }
 
 /// Review threads the test serves from the same environment, recording every write.
@@ -642,7 +644,7 @@ struct FakeThreads {
     head: RefCell<Option<String>>,
 }
 
-struct ThreadsStation(Rc<FakeThreads>);
+struct ThreadsConnServer(Rc<FakeThreads>);
 
 fn review_thread(comments: usize) -> conn_contract::PullRequestReviewThread {
     conn_contract::PullRequestReviewThread {
@@ -671,7 +673,7 @@ fn review_thread(comments: usize) -> conn_contract::PullRequestReviewThread {
     }
 }
 
-impl conn_panel_diff::PullRequestThreadsStation for ThreadsStation {
+impl conn_panel_diff::PullRequestThreadsConnServer for ThreadsConnServer {
     fn revision(
         &self,
         _input: conn_contract::PullRequestRef,
@@ -698,7 +700,7 @@ impl conn_panel_diff::PullRequestThreadsStation for ThreadsStation {
         input: conn_contract::PullRequestRef,
     ) -> conn_panel_diff::review_threads::ReviewThreadFuture<conn_contract::PullRequestActivity>
     {
-        assert_eq!(input.project_id, "proj-station");
+        assert_eq!(input.project_id, "proj-conn-server");
         assert_eq!(input.expected_account_id.as_deref(), Some("acct-1"));
         self.0.calls.borrow_mut().push("activity");
         let comments = if self.0.replied.get() { 2 } else { 1 };
@@ -756,7 +758,9 @@ fn open_pull_request_code_shows_review_threads_replies_and_back_still_returns(
     cx.update(|cx| {
         f.panel.update(cx, |panel, cx| {
             panel.set_pull_request_threads_for_test(
-                conn_panel_diff::PullRequestThreadsLoader::new(ThreadsStation(Rc::clone(&threads))),
+                conn_panel_diff::PullRequestThreadsLoader::new(ThreadsConnServer(Rc::clone(
+                    &threads,
+                ))),
             );
             panel.set_tab(RightPanelTab::PullRequests, cx);
         });
@@ -767,7 +771,8 @@ fn open_pull_request_code_shows_review_threads_replies_and_back_still_returns(
         threads.calls.borrow().is_empty(),
         "threads load only after the pinned diff"
     );
-    f.station.answer(0, contents("a\nb\nold\n", "a\nb\nnew\n"));
+    f.conn_server
+        .answer(0, contents("a\nb\nold\n", "a\nb\nnew\n"));
     cx.run_until_parked();
 
     let diff = cx
@@ -793,7 +798,7 @@ fn open_pull_request_code_shows_review_threads_replies_and_back_still_returns(
     let sent = threads.replies.borrow()[0].clone();
     assert_eq!(sent.allow_stale, Some(false));
     assert_eq!(sent.expected_account_id.as_deref(), Some("acct-1"));
-    assert_eq!(sent.project_id, "proj-station");
+    assert_eq!(sent.project_id, "proj-conn-server");
     cx.read(|cx| {
         let review = diff.read(cx).review_threads().expect("review threads");
         let thread = review
@@ -835,7 +840,7 @@ fn shell_bound_to(canonical_key: Option<&str>) -> conn_state::ShellState {
     shell
 }
 
-/// A Station definition lookup that records each request and answers with one target, as
+/// A Conn Server definition lookup that records each request and answers with one target, as
 /// `conn-client` hands over a verified answer.
 fn verified_definitions(
     requests: &Rc<RefCell<Vec<(conn_contract::source::DefinitionRequest, bool)>>>,
@@ -869,8 +874,8 @@ fn open_php_file(cx: &mut TestAppContext, f: &Fixture) {
         "newPath": "app/Http/Controller.php",
     });
     dispatch(cx, f, &decode(raw));
-    let index = f.station.count() - 1;
-    f.station.answer(
+    let index = f.conn_server.count() - 1;
+    f.conn_server.answer(
         index,
         contents(
             "Base::keep();\nUser::old();\n",
@@ -1021,31 +1026,31 @@ fn open_pull_request_code_ignores_a_definition_from_another_thread(cx: &mut Test
     );
 }
 
-/// One request Orbit Hub saw: method, root path, query, body, and whether the Gateway
+/// One request Orbit Hub saw: method, root path, query, body, and whether the Hub
 /// allowlist accepts it.
 #[derive(Clone, Debug)]
 struct HubSeen {
-    method: conn_desktop::orbit::gateway::GatewayMethod,
+    method: conn_desktop::orbit::hub::HubMethod,
     path: String,
     query: std::collections::BTreeMap<String, String>,
     body: Option<Value>,
     allowed: bool,
 }
 
-type HubAnswer = Result<conn_desktop::orbit::GatewayResponse, conn_desktop::orbit::GatewayError>;
+type HubAnswer = Result<conn_desktop::orbit::HubResponse, conn_desktop::orbit::HubError>;
 
 /// Orbit Hub behind the app's real review adapter and `conn-orbit` client: it answers the
 /// pull request lookup with the Hub project `conn-hub`, and each review with `review_status`,
 /// or, while `gated`, when the test releases it.
 #[derive(Default)]
-struct HubGateway {
+struct HubServer {
     seen: std::sync::Mutex<Vec<HubSeen>>,
     review_status: std::sync::Mutex<Option<u16>>,
     gated: std::sync::atomic::AtomicBool,
     gates: std::sync::Mutex<Vec<Option<futures::channel::oneshot::Sender<()>>>>,
 }
 
-impl HubGateway {
+impl HubServer {
     fn seen(&self) -> Vec<HubSeen> {
         self.seen.lock().expect("seen").clone()
     }
@@ -1100,13 +1105,13 @@ fn hub_entry(number: i64) -> Value {
     })
 }
 
-impl conn_desktop::orbit::GatewayTransport for HubGateway {
+impl conn_desktop::orbit::HubTransport for HubServer {
     fn send(
         &self,
-        request: conn_desktop::orbit::GatewayRequest,
-    ) -> conn_desktop::orbit::gateway::BoxFuture<'_, HubAnswer> {
+        request: conn_desktop::orbit::HubRequest,
+    ) -> conn_desktop::orbit::hub::BoxFuture<'_, HubAnswer> {
         let base = url::Url::parse("https://gateway.invalid").expect("a base URL");
-        let allowed = conn_desktop::orbit::gateway::checked_url_with_base(&base, &request).is_ok();
+        let allowed = conn_desktop::orbit::hub::checked_url_with_base(&base, &request).is_ok();
         self.seen.lock().expect("seen").push(HubSeen {
             method: request.method,
             path: request.path.clone(),
@@ -1117,7 +1122,7 @@ impl conn_desktop::orbit::GatewayTransport for HubGateway {
                 .map(|body| serde_json::from_str(body).expect("a JSON body")),
             allowed,
         });
-        let ok = |data: Value| conn_desktop::orbit::GatewayResponse {
+        let ok = |data: Value| conn_desktop::orbit::HubResponse {
             status: 200,
             body: json!({ "data": data }).to_string(),
         };
@@ -1134,7 +1139,7 @@ impl conn_desktop::orbit::GatewayTransport for HubGateway {
         let response = if status == 200 {
             ok(json!({ "id": 1, "state": "COMMENTED" }))
         } else {
-            conn_desktop::orbit::GatewayResponse {
+            conn_desktop::orbit::HubResponse {
                 status,
                 body: json!({ "error": { "code": "github.write_failed", "message": "GitHub refused the review." } })
                     .to_string(),
@@ -1160,22 +1165,24 @@ impl conn_desktop::orbit::GatewayTransport for HubGateway {
 struct ReviewFixture {
     f: Fixture,
     threads: Rc<FakeThreads>,
-    hub: std::sync::Arc<HubGateway>,
+    hub: std::sync::Arc<HubServer>,
     diff: Entity<conn_panel_diff::DiffPanel>,
 }
 
 /// The canonical pull request file open in Diff with its threads, submitting reviews through
-/// the app's Hub adapter on a [`HubGateway`]. Contents: `a`, `b`, then old line 3 `old`
+/// the app's Hub adapter on a [`HubServer`]. Contents: `a`, `b`, then old line 3 `old`
 /// replaced by new line 3 `new` (rows 2 and 3 of the only hunk).
 fn review_fixture(cx: &mut TestAppContext) -> ReviewFixture {
     let f = fixture(cx);
     let threads = Rc::new(FakeThreads::default());
-    let hub = std::sync::Arc::new(HubGateway::default());
-    let transport: std::sync::Arc<dyn conn_desktop::orbit::GatewayTransport> = hub.clone();
+    let hub = std::sync::Arc::new(HubServer::default());
+    let transport: std::sync::Arc<dyn conn_desktop::orbit::HubTransport> = hub.clone();
     cx.update(|cx| {
         f.panel.update(cx, |panel, cx| {
             panel.set_pull_request_threads_for_test(
-                conn_panel_diff::PullRequestThreadsLoader::new(ThreadsStation(Rc::clone(&threads))),
+                conn_panel_diff::PullRequestThreadsLoader::new(ThreadsConnServer(Rc::clone(
+                    &threads,
+                ))),
             );
             panel
                 .set_pull_request_review_for_test(RightPanel::hub_reviews_over_for_test(transport));
@@ -1183,8 +1190,8 @@ fn review_fixture(cx: &mut TestAppContext) -> ReviewFixture {
         });
     });
     dispatch(cx, &f, &decode(body(&f.environment)));
-    let index = f.station.count() - 1;
-    f.station
+    let index = f.conn_server.count() - 1;
+    f.conn_server
         .answer(index, contents("a\nb\nold\n", "a\nb\nnew\n"));
     cx.run_until_parked();
     let diff = cx
@@ -1292,16 +1299,13 @@ fn pull_request_code_review_sends_the_pinned_commit_to_the_resolved_hub_project(
         Some("github.com")
     );
     assert!(lookup.allowed);
-    // The review goes to that slug, never the Station project ID, through the allowlisted
+    // The review goes to that slug, never the Conn Server project ID, through the allowlisted
     // shared write path, with the pinned head as `commitId`.
     let review = &seen[1];
-    assert_eq!(
-        review.method,
-        conn_desktop::orbit::gateway::GatewayMethod::Post
-    );
+    assert_eq!(review.method, conn_desktop::orbit::hub::HubMethod::Post);
     assert_eq!(review.path, "/pull-requests/conn-hub/715/review");
-    assert!(!review.path.contains("proj-station"));
-    assert!(review.allowed, "the Gateway allowlist accepts the review");
+    assert!(!review.path.contains("proj-conn-server"));
+    assert!(review.allowed, "the Hub allowlist accepts the review");
     assert_eq!(
         review.body,
         Some(json!({
@@ -1427,8 +1431,8 @@ fn pull_request_code_review_ignores_a_response_for_an_earlier_pull_request(
     let mut raw = body(&r.f.environment);
     raw["number"] = json!(716);
     dispatch(cx, &r.f, &decode(raw));
-    let index = r.f.station.count() - 1;
-    r.f.station
+    let index = r.f.conn_server.count() - 1;
+    r.f.conn_server
         .answer(index, contents("a\nb\nold\n", "a\nb\nnew\n"));
     cx.run_until_parked();
     let other = r.draft(cx, "On PR 716");
@@ -1507,7 +1511,7 @@ fn pull_request_code_review_keeps_replies_resolution_and_back_working(cx: &mut T
         .expect("starts");
     assert!(r.drafts(cx).is_empty());
 
-    // Replies and resolution still go through Station, not Hub.
+    // Replies and resolution still go through Conn Server, not Hub.
     let hub_requests = r.hub.seen().len();
     cx.update(|cx| {
         r.diff.update(cx, |diff, cx| {
@@ -1527,7 +1531,7 @@ fn pull_request_code_review_keeps_replies_resolution_and_back_working(cx: &mut T
     assert_eq!(r.hub.seen().len(), hub_requests, "Hub saw neither");
     let reply = r.threads.replies.borrow()[0].clone();
     assert_eq!(reply.body, "Thanks");
-    assert_eq!(reply.project_id, "proj-station");
+    assert_eq!(reply.project_id, "proj-conn-server");
     let resolution = r.threads.resolutions.borrow()[0].clone();
     assert!(resolution.resolved);
     assert_eq!(resolution.thread_id, "thread-1");
@@ -1543,8 +1547,8 @@ fn pull_request_code_review_keeps_replies_resolution_and_back_working(cx: &mut T
     assert_eq!(tab(cx, &r.f), RightPanelTab::PullRequests);
     cx.read(|cx| assert!(r.diff.read(cx).pull_request_source().is_none()));
     dispatch(cx, &r.f, &decode(body(&r.f.environment)));
-    let index = r.f.station.count() - 1;
-    r.f.station
+    let index = r.f.conn_server.count() - 1;
+    r.f.conn_server
         .answer(index, contents("a\nb\nold\n", "a\nb\nnew\n"));
     cx.run_until_parked();
     assert_eq!(r.drafts(cx), [(kept, "Survives Back".to_owned())]);

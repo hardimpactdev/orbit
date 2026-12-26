@@ -19,7 +19,7 @@
 //!    refuses a peer, the same requirement is checked once more against what the kernel says the
 //!    peer runs (`csops_audittoken`: status flags, validation category, Team ID, identifier and
 //!    code directory hash; [`evaluate_csops_facts`]). Anything missing or different fails closed
-//!    with the framework's refusal. Every user of this module gets the same check: Commander,
+//!    with the framework's refusal. Every user of this module gets the same check: Conn,
 //!    the CEF host and `conn-panel-service`.
 
 use super::sys::{self, CfOwned};
@@ -27,10 +27,10 @@ use std::fmt;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use thiserror::Error;
 
-/// Apple Developer Team that signs Commander and the CEF host.
+/// Apple Developer Team that signs Conn and the CEF host.
 pub const TEAM_ID: &str = crate::official::TRUSTED_TEAM_ID;
-/// Signing identifier of Commander (`Conn.app`).
-pub const COMMANDER_SIGNING_ID: &str = crate::official::OFFICIAL_BUNDLE_ID;
+/// Signing identifier of Conn (`Conn.app`).
+pub const CONN_MAC_SIGNING_ID: &str = crate::official::OFFICIAL_BUNDLE_ID;
 /// Signing identifier of the persistent CEF host executable.
 pub const CEF_HOST_SIGNING_ID: &str = "dev.hardimpact.conn.cef-host";
 /// Signing identifier of the persistent web-panel service executable (`conn-panel-service`).
@@ -44,11 +44,11 @@ const DEVELOPER_ID_APPLICATION_OID: &str = "1.2.840.113635.100.6.1.13";
 /// Which end of the host socket a peer is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerRole {
-    /// Commander (`conn-app`), the host's client.
-    Commander,
-    /// The persistent CEF host, Commander's server.
+    /// Conn (`conn-app`), the host's client.
+    ConnMac,
+    /// The persistent CEF host, Conn's server.
     CefHost,
-    /// The persistent web-panel service (`conn-panel-service`), Commander's server for panel
+    /// The persistent web-panel service (`conn-panel-service`), Conn's server for panel
     /// bridges.
     PanelService,
 }
@@ -58,7 +58,7 @@ impl PeerRole {
     #[must_use]
     pub fn signing_identifier(self) -> &'static str {
         match self {
-            Self::Commander => COMMANDER_SIGNING_ID,
+            Self::ConnMac => CONN_MAC_SIGNING_ID,
             Self::CefHost => CEF_HOST_SIGNING_ID,
             Self::PanelService => PANEL_SERVICE_SIGNING_ID,
         }
@@ -935,12 +935,12 @@ mod tests {
              and certificate leaf[subject.OU] = \"9SVJ4SYB9B\"",
             "release requirement text"
         );
-        let commander = PeerRequirement::developer_id(COMMANDER_SIGNING_ID)
+        let conn_mac = PeerRequirement::developer_id(CONN_MAC_SIGNING_ID)
             .requirement_text()
             .unwrap_or_default();
         assert!(
-            commander.starts_with("identifier \"dev.hardimpact.conn\" and"),
-            "Commander requirement pins its exact identifier: {commander}"
+            conn_mac.starts_with("identifier \"dev.hardimpact.conn\" and"),
+            "Conn requirement pins its exact identifier: {conn_mac}"
         );
     }
 
@@ -967,7 +967,7 @@ mod tests {
 
     #[test]
     fn release_requirement_never_reduces_to_the_team_alone() {
-        for role in [PeerRole::Commander, PeerRole::CefHost] {
+        for role in [PeerRole::ConnMac, PeerRole::CefHost] {
             let text = PeerRequirement::developer_id(role.signing_identifier())
                 .requirement_text()
                 .unwrap_or_default();
@@ -1053,7 +1053,7 @@ mod tests {
 
     // ---- The running-code check (`csops_audittoken`) -----------------------------------------
 
-    /// A Developer ID, hardened, valid Commander CEF host as the kernel reports it.
+    /// A Developer ID, hardened, valid Conn CEF host as the kernel reports it.
     fn developer_id_facts() -> CsopsFacts {
         CsopsFacts {
             status: Some(CS_VALID | CS_RUNTIME),
@@ -1261,8 +1261,8 @@ mod tests {
             "same-user never needs the running-code check"
         );
         // Ad-hoc code never satisfies Developer ID.
-        let commander = PeerRequirement::developer_id(COMMANDER_SIGNING_ID);
-        assert_eq!(evaluate_csops_facts(&ad_hoc, &commander), Err(R::AdHoc));
+        let conn_mac = PeerRequirement::developer_id(CONN_MAC_SIGNING_ID);
+        assert_eq!(evaluate_csops_facts(&ad_hoc, &conn_mac), Err(R::AdHoc));
     }
 
     #[test]
@@ -1460,7 +1460,7 @@ mod tests {
         use std::os::fd::AsFd as _;
         let root = tempfile::tempdir().expect("tempdir");
         let bundle = root.path().join("Swap.app");
-        ad_hoc_bundle(&bundle, COMMANDER_SIGNING_ID, "377787db");
+        ad_hoc_bundle(&bundle, CONN_MAC_SIGNING_ID, "377787db");
         let socket = root.path().join("s.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
         let child = Child(
@@ -1481,16 +1481,16 @@ mod tests {
         let token = peer_audit_token(stream.as_fd()).expect("token");
         assert_eq!(u32::try_from(token.pid()).ok(), Some(child.0.id()));
         let ad_hoc = PeerRequirement::AdHocIdentifier {
-            identifier: COMMANDER_SIGNING_ID.to_owned(),
+            identifier: CONN_MAC_SIGNING_ID.to_owned(),
         };
-        let commander = PeerRequirement::developer_id(COMMANDER_SIGNING_ID);
+        let conn_mac = PeerRequirement::developer_id(CONN_MAC_SIGNING_ID);
 
         // Before the swap: the on-disk check passes, and the kernel agrees.
         let code = guest_code(&token).expect("guest");
         assert_eq!(check_validity(&code, None), Ok(()), "valid before the swap");
         drop(code);
         let before = CsopsFacts::of(&token);
-        assert_eq!(before.identity.as_deref(), Some(COMMANDER_SIGNING_ID));
+        assert_eq!(before.identity.as_deref(), Some(CONN_MAC_SIGNING_ID));
         let status = before.status.expect("status");
         assert_ne!(status & CS_VALID, 0, "{status:#x}");
         // macOS 27 reports ad-hoc code without `CS_ADHOC`, with no Team ID and in a category of
@@ -1504,8 +1504,8 @@ mod tests {
         );
         assert_eq!(evaluate_csops_facts(&before, &ad_hoc), Ok(()));
         assert!(
-            evaluate_csops_facts(&before, &commander).is_err(),
-            "an ad-hoc dev.hardimpact.conn is never the Developer ID Commander"
+            evaluate_csops_facts(&before, &conn_mac).is_err(),
+            "an ad-hoc dev.hardimpact.conn is never the Developer ID Conn"
         );
         let (peer, _) = authenticate(stream.as_fd(), &ad_hoc).expect("before the swap");
         assert_eq!(
@@ -1514,13 +1514,13 @@ mod tests {
             "the framework and the kernel name the same code"
         );
         assert!(matches!(
-            authenticate(stream.as_fd(), &commander),
+            authenticate(stream.as_fd(), &conn_mac),
             Err(PeerRejection::Requirement(_))
         ));
 
         // The bundle is replaced in place by another build, as an update does.
         let next = root.path().join("Next.app");
-        ad_hoc_bundle(&next, COMMANDER_SIGNING_ID, "27fef461");
+        ad_hoc_bundle(&next, CONN_MAC_SIGNING_ID, "27fef461");
         std::fs::remove_dir_all(&bundle).expect("remove the old bundle");
         std::fs::rename(&next, &bundle).expect("swap");
         assert_ne!(
@@ -1543,12 +1543,12 @@ mod tests {
         let (peer, _) = authenticate(stream.as_fd(), &ad_hoc).expect("the running-code check");
         assert_eq!(
             peer.signing_identifier.as_deref(),
-            Some(COMMANDER_SIGNING_ID)
+            Some(CONN_MAC_SIGNING_ID)
         );
         assert_eq!(peer.cdhash, before.cdhash.map(|hash| hash.to_vec()));
-        assert!(evaluate_csops_facts(&after, &commander).is_err());
+        assert!(evaluate_csops_facts(&after, &conn_mac).is_err());
         assert!(matches!(
-            authenticate(stream.as_fd(), &commander),
+            authenticate(stream.as_fd(), &conn_mac),
             Err(PeerRejection::Requirement(_))
         ));
         let other = PeerRequirement::AdHocIdentifier {

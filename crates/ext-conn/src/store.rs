@@ -1,4 +1,4 @@
-//! The extension's tables, `conn_profiles` and `conn_profile_bindings`, on the Gateway's SQLite connection. Every
+//! The extension's tables, `conn_profiles` and `conn_profile_bindings`, on the Hub's SQLite connection. Every
 //! function joins the caller's transaction when there is one.
 
 use laravel::db::{Query, Row};

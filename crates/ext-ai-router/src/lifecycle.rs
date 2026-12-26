@@ -188,7 +188,7 @@ mod tests {
     use super::SetupInput;
 
     #[test]
-    fn setup_accepts_a_gateway_reachable_url_and_an_optional_client_key() {
+    fn setup_accepts_a_hub_reachable_url_and_an_optional_client_key() {
         let input = SetupInput::parse(
             br#"{
             "cliproxy_url": "https://router.example.test/cli-proxy",

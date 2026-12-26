@@ -1,9 +1,9 @@
-//! The Hub client: how this server, as its own Node, asks the Orbit Gateway
+//! The Hub client: how this server, as its own Node, asks the Orbit Hub
 //! (`/api/v1/conn`) for the environments it may reach and for its held sessions there. It
 //! serves [`PeerLinks`](crate::peers::PeerLinks) on demand: `GET /api/v1/nodes` and
 //! `GET /api/v1/instances` list the host and container environments this Node may reach, and
 //! `GET /api/v1/conn/environments/{id}/session` hands out this Node's held session there
-//! ([`Gateway::held_session`]). Its bearer stays in memory. This client never pairs: it only
+//! ([`Hub::held_session`]). Its bearer stays in memory. This client never pairs: it only
 //! reads.
 //!
 //! Orbit knows callers by their WireGuard address, so the request carries no credential. The
@@ -31,14 +31,14 @@ use crate::{
 };
 
 pub const DEFAULT_HUB_URL: &str = "https://hub.orbit";
-/// Overrides the Gateway address, ahead of [`GATEWAY_VAR`].
+/// Overrides the Hub address, ahead of [`FORMER_HUB_VAR`].
 pub const HUB_VAR: &str = "ORBIT_HUB_URL";
 /// The older name of [`HUB_VAR`], still read.
-pub const GATEWAY_VAR: &str = "ORBIT_GATEWAY_URL";
+pub const FORMER_HUB_VAR: &str = "ORBIT_GATEWAY_URL";
 const REQUEST_TIMEOUT_SECONDS: u64 = 60;
-/// The largest Gateway text answer read.
+/// The largest Hub text answer read.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-/// Rows asked per page of a Gateway list, and the most pages read of one list.
+/// Rows asked per page of a Hub list, and the most pages read of one list.
 const LIST_PAGE_LIMIT: u32 = 200;
 const MAX_LIST_PAGES: usize = 50;
 /// The end of a held session Orbit gives without one (`"expires_at": null`): the latest time
@@ -46,15 +46,15 @@ const MAX_LIST_PAGES: usize = 50;
 /// environment refuses it; then it is read again.
 pub(crate) const NO_EXPIRY_MS: u64 = 8_640_000_000_000_000;
 
-/// `OrbitGatewayError`: the Gateway's code, or `gateway.unreachable` /
-/// `gateway.response_invalid`. Never the Gateway's body.
+/// `OrbitGatewayError`: the Hub's code, or `gateway.unreachable` /
+/// `gateway.response_invalid`. Never the Hub's body.
 #[derive(Clone, Debug)]
-pub(crate) struct GatewayError {
+pub(crate) struct HubError {
     pub(crate) code: String,
 }
 
-fn gateway_error(code: &str) -> GatewayError {
-    GatewayError {
+fn hub_error(code: &str) -> HubError {
+    HubError {
         code: code.to_owned(),
     }
 }
@@ -91,7 +91,7 @@ pub(crate) struct HeldSession {
 pub(crate) enum HeldReadError {
     /// The environment id cannot name an environment (empty, too long, or with whitespace).
     Target,
-    /// A request did not reach the Gateway, or its answer was too large.
+    /// A request did not reach the Hub, or its answer was too large.
     Unreachable,
     /// The policy ended the read: a refusal, a failed or cancelled Operation, an identity or
     /// shape check, or the deadline.
@@ -107,17 +107,17 @@ impl HeldReadError {
     }
 }
 
-/// A Gateway transport: `(method, absolute API path)` to `(status, body)`, or `Err` when
-/// the Gateway could not be reached.
+/// A Hub transport: `(method, absolute API path)` to `(status, body)`, or `Err` when
+/// the Hub could not be reached.
 pub type Transport = Arc<
     dyn Fn(&'static str, String) -> conn_engine::BoxFuture<'static, Result<(u16, String), String>>
         + Send
         + Sync,
 >;
 
-/// `OrbitGateway.request` through `laravel::http::client::Client` (trusting OS/Orbit CAs).
-pub fn http_transport(gateway_url: &str) -> Transport {
-    let base = gateway_url.trim_end_matches('/').to_owned();
+/// `OrbitHub.request` through `laravel::http::client::Client` (trusting OS/Orbit CAs).
+pub fn http_transport(hub_url: &str) -> Transport {
+    let base = hub_url.trim_end_matches('/').to_owned();
     Arc::new(move |method, path| {
         let url = format!("{base}{path}");
         Box::pin(async move {
@@ -135,7 +135,7 @@ pub fn http_transport(gateway_url: &str) -> Transport {
 }
 
 /// Whether answers from `url` may carry bearers: https, or plain http to this machine only.
-pub(crate) fn protected_gateway_url(url: &str) -> bool {
+pub(crate) fn protected_hub_url(url: &str) -> bool {
     url::Url::parse(url).ok().is_some_and(|u| match u.scheme() {
         "https" => u.host_str().is_some_and(|h| !h.is_empty()),
         "http" => u.host_str().is_some_and(crate::peers::is_loopback_host),
@@ -143,16 +143,16 @@ pub(crate) fn protected_gateway_url(url: &str) -> bool {
     })
 }
 
-/// The transport for held sessions: `gateway_url` must be protected, requests never go
+/// The transport for held sessions: `hub_url` must be protected, requests never go
 /// through `HTTP_PROXY`/`ALL_PROXY` (an answer holds a bearer), and the server trusts the
 /// system CA bundle.
-pub(crate) fn held_transport(gateway_url: &str) -> Result<Transport, String> {
-    if !protected_gateway_url(gateway_url) {
+pub(crate) fn held_transport(hub_url: &str) -> Result<Transport, String> {
+    if !protected_hub_url(hub_url) {
         return Err(format!(
-            "the Orbit Gateway address {gateway_url} is neither https nor this machine"
+            "the Orbit Hub address {hub_url} is neither https nor this machine"
         ));
     }
-    let base = gateway_url.trim_end_matches('/').to_owned();
+    let base = hub_url.trim_end_matches('/').to_owned();
     Ok(Arc::new(move |method, path| {
         let url = format!("{base}{path}");
         Box::pin(async move {
@@ -200,36 +200,32 @@ pub async fn send_json(
     Ok((response.status, response.text()))
 }
 
-/// The Gateway client, as far as environment listing and held sessions need it
+/// The Hub client, as far as environment listing and held sessions need it
 /// (`createOrbitGatewayClient`).
-pub(crate) struct Gateway {
+pub(crate) struct Hub {
     transport: Transport,
 }
 
-impl std::fmt::Debug for Gateway {
+impl std::fmt::Debug for Hub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Gateway").finish_non_exhaustive()
+        f.debug_struct("Hub").finish_non_exhaustive()
     }
 }
 
-impl Gateway {
+impl Hub {
     pub(crate) fn new(transport: Transport) -> Self {
         Self { transport }
     }
 
-    /// One call: the whole envelope, which holds `data`, or the Gateway's error.
-    async fn call_envelope(
-        &self,
-        method: &'static str,
-        path: String,
-    ) -> Result<Value, GatewayError> {
+    /// One call: the whole envelope, which holds `data`, or the Hub's error.
+    async fn call_envelope(&self, method: &'static str, path: String) -> Result<Value, HubError> {
         let (status, body) = (self.transport)(method, path)
             .await
-            .map_err(|_| gateway_error("gateway.unreachable"))?;
+            .map_err(|_| hub_error("gateway.unreachable"))?;
         let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
             let error = &parsed["error"];
-            return Err(GatewayError {
+            return Err(HubError {
                 code: error["code"]
                     .as_str()
                     .unwrap_or("gateway.request_failed")
@@ -239,12 +235,12 @@ impl Gateway {
         if parsed.is_object() && parsed.get("data").is_some() {
             Ok(parsed)
         } else {
-            Err(gateway_error("gateway.response_invalid"))
+            Err(hub_error("gateway.response_invalid"))
         }
     }
 
     /// Every row of the list at `path`, following `meta.next_cursor`.
-    async fn list(&self, path: &str) -> Result<Vec<Value>, GatewayError> {
+    async fn list(&self, path: &str) -> Result<Vec<Value>, HubError> {
         let mut rows = Vec::new();
         let mut cursors = std::collections::HashSet::new();
         let mut cursor: Option<String> = None;
@@ -258,7 +254,7 @@ impl Gateway {
             };
             let mut envelope = self.call_envelope("GET", page).await?;
             let Value::Array(data) = envelope["data"].take() else {
-                return Err(gateway_error("gateway.response_invalid"));
+                return Err(hub_error("gateway.response_invalid"));
             };
             rows.extend(data);
             match envelope.get("meta").and_then(|m| m.get("next_cursor")) {
@@ -266,16 +262,16 @@ impl Gateway {
                 Some(Value::String(next)) if cursors.insert(next.clone()) => {
                     cursor = Some(next.clone());
                 }
-                Some(_) => return Err(gateway_error("gateway.response_invalid")),
+                Some(_) => return Err(hub_error("gateway.response_invalid")),
             }
         }
-        Err(gateway_error("gateway.response_invalid"))
+        Err(hub_error("gateway.response_invalid"))
     }
 
     /// Every environment this Node may reach: host Nodes and container Instances that run a
     /// Conn server. A row this version cannot read, or one without a server (`conn: null`), is
     /// left out, so one odd row hides only itself.
-    pub(crate) async fn environments(&self) -> Result<Vec<OrbitEnvironment>, GatewayError> {
+    pub(crate) async fn environments(&self) -> Result<Vec<OrbitEnvironment>, HubError> {
         let (nodes, instances) =
             tokio::try_join!(self.list("/api/v1/nodes"), self.list("/api/v1/instances"))?;
         let mut environments: Vec<OrbitEnvironment> =
@@ -287,7 +283,7 @@ impl Gateway {
     /// This Node's held session on `environment_id`, read by the shared held-session policy
     /// (`conn_hub_api::held_session`). This is only its transport: each request is bounded
     /// by the time the policy gives it, each wait sleeps on the tokio clock, and the status goes
-    /// to the policy as the Gateway sent it. The whole read ends within `limit`, at most
+    /// to the policy as the Hub sent it. The whole read ends within `limit`, at most
     /// [`held_session::MAX_DEADLINE`]. Dropping the future cancels the request or wait in
     /// flight. It never wakes an Instance and never pairs.
     pub(crate) async fn held_session(
@@ -378,7 +374,7 @@ fn instance_environment(row: &Value) -> Option<OrbitEnvironment> {
 }
 
 /// A failed held-session read in words an agent can act on: only codes and our own text, never
-/// the Gateway's body, its message or a bearer. Every end is terminal for this read; nothing
+/// the Hub's body, its message or a bearer. Every end is terminal for this read; nothing
 /// here wakes an Instance or falls back to pairing.
 pub(crate) fn session_failure(error: &HeldReadError, environment_id: &str) -> PeerLinkError {
     let fail = |reason, message: String| PeerLinkError::new(reason, message);
@@ -394,7 +390,7 @@ pub(crate) fn session_failure(error: &HeldReadError, environment_id: &str) -> Pe
         fail(
             "orbit",
             format!(
-                "Orbit answered with a session on {environment_id} this version cannot use. Update Conn or the Orbit Gateway, then try again."
+                "Orbit answered with a session on {environment_id} this version cannot use. Update Conn or the Orbit Hub, then try again."
             ),
         )
     };
@@ -411,7 +407,7 @@ pub(crate) fn session_failure(error: &HeldReadError, environment_id: &str) -> Pe
         HeldReadError::Unreachable => {
             return fail(
                 "orbit",
-                "The Orbit Gateway did not answer. Check this machine's WireGuard link to Orbit."
+                "The Orbit Hub did not answer. Check this machine's WireGuard link to Orbit."
                     .to_owned(),
             );
         }
@@ -491,7 +487,7 @@ pub(crate) fn session_failure(error: &HeldReadError, environment_id: &str) -> Pe
     }
 }
 
-/// Our words for a Gateway code we know. An unknown code is text from outside: it is never
+/// Our words for a Hub code we know. An unknown code is text from outside: it is never
 /// shown, so this gives `None` for it.
 fn coded_failure(code: &str, environment_id: &str) -> Option<PeerLinkError> {
     let fail = |reason, message: String| Some(PeerLinkError::new(reason, message));
@@ -523,7 +519,7 @@ fn coded_failure(code: &str, environment_id: &str) -> Option<PeerLinkError> {
         "conn.environment_not_instance" => fail(
             "orbit",
             format!(
-                "The Orbit Gateway hands out sessions only for container Instances, and {environment_id} is a host server. Update the Orbit Gateway, then try again."
+                "The Orbit Hub hands out sessions only for container Instances, and {environment_id} is a host server. Update the Orbit Hub, then try again."
             ),
         ),
         "instance.removal_conflict" => fail(
@@ -540,10 +536,10 @@ fn coded_failure(code: &str, environment_id: &str) -> Option<PeerLinkError> {
     }
 }
 
-/// The Orbit Gateway as this server's [`PeerLinks`](crate::peers::PeerLinks) uses it.
+/// The Orbit Hub as this server's [`PeerLinks`](crate::peers::PeerLinks) uses it.
 #[derive(Debug)]
 pub struct OrbitAccess {
-    pub(crate) gateway: Gateway,
+    pub(crate) hub: Hub,
     /// Orbit is known to serve this server from the start: `ORBIT_HUB_URL` or
     /// `ORBIT_GATEWAY_URL`, or a test. Otherwise Orbit counts once it has registered this server
     /// ([`crate::auth::AuthStore::orbit_registered`]).
@@ -554,7 +550,7 @@ impl OrbitAccess {
     /// Orbit through `transport`, on from the start.
     pub fn with_transport(transport: Transport) -> Self {
         Self {
-            gateway: Gateway::new(transport),
+            hub: Hub::new(transport),
             configured: true,
         }
     }
@@ -563,7 +559,7 @@ impl OrbitAccess {
     /// http only to this machine). Requests trust the system CA bundle; there is no custom CA
     /// file or flag.
     pub fn for_server() -> Result<Self, String> {
-        Self::at(configured_gateway())
+        Self::at(configured_hub())
     }
 
     /// The Hub at `configured`, else [`DEFAULT_HUB_URL`].
@@ -572,7 +568,7 @@ impl OrbitAccess {
             .clone()
             .unwrap_or_else(|| DEFAULT_HUB_URL.to_owned());
         Ok(Self {
-            gateway: Gateway::new(held_transport(&url)?),
+            hub: Hub::new(held_transport(&url)?),
             configured: configured.is_some(),
         })
     }
@@ -584,16 +580,16 @@ fn url_of(value: Option<&str>) -> Option<String> {
     (value.starts_with("https://") || value.starts_with("http://")).then(|| value.to_owned())
 }
 
-/// The first of `candidates` that is an address: [`HUB_VAR`], then [`GATEWAY_VAR`].
+/// The first of `candidates` that is an address: [`HUB_VAR`], then [`FORMER_HUB_VAR`].
 fn pick_configured(candidates: [Option<&str>; 2]) -> Option<String> {
     candidates.into_iter().find_map(url_of)
 }
 
-/// The Hub address set for this server, by [`HUB_VAR`] or [`GATEWAY_VAR`]; `None` when neither
+/// The Hub address set for this server, by [`HUB_VAR`] or [`FORMER_HUB_VAR`]; `None` when neither
 /// names one.
-pub(crate) fn configured_gateway() -> Option<String> {
-    let [hub, gateway] = [HUB_VAR, GATEWAY_VAR].map(|name| std::env::var(name).ok());
-    pick_configured([hub.as_deref(), gateway.as_deref()])
+pub(crate) fn configured_hub() -> Option<String> {
+    let [hub, former] = [HUB_VAR, FORMER_HUB_VAR].map(|name| std::env::var(name).ok());
+    pick_configured([hub.as_deref(), former.as_deref()])
 }
 
 /// One Hub request with an optional JSON body or binary upload and `Idempotency-Key`: a
@@ -621,14 +617,14 @@ pub struct HubUpload {
 }
 
 /// A Hub transport returning the raw HTTP response, or `Err` when the
-/// Gateway could not be reached.
+/// Hub could not be reached.
 pub type HubTransport = Arc<
     dyn Fn(HubRequest) -> conn_engine::BoxFuture<'static, Result<HttpResponse, String>>
         + Send
         + Sync,
 >;
 
-/// Sends Hub annotation calls to the host's Orbit-services door instead of the Gateway. A Mac
+/// Sends Hub annotation calls to the host's Orbit-services door instead of the Hub. A Mac
 /// VM guest has no WireGuard, so the host forwards its calls to the Hub.
 pub const SERVICES_URL_VAR: &str = "ORBIT_SERVICES_URL";
 /// The Instance credential the services door checks, sent as `Authorization: Bearer`.
@@ -650,16 +646,16 @@ fn http_send() -> HttpSend {
 }
 
 /// The transport for Hub annotation calls. Orbit knows this machine by its WireGuard address,
-/// which is the call's authentication: `gateway_url` must be protected (https, or plain http
+/// which is the call's authentication: `hub_url` must be protected (https, or plain http
 /// to this machine) and requests never go through `HTTP_PROXY`/`ALL_PROXY`, which would hide
 /// that address. The response body is bounded.
-pub(crate) fn hub_transport(gateway_url: &str) -> Result<HubTransport, String> {
-    if !protected_gateway_url(gateway_url) {
+pub(crate) fn hub_transport(hub_url: &str) -> Result<HubTransport, String> {
+    if !protected_hub_url(hub_url) {
         return Err(format!(
-            "the Orbit Gateway address {gateway_url} is neither https nor this machine"
+            "the Orbit Hub address {hub_url} is neither https nor this machine"
         ));
     }
-    let base = gateway_url.trim_end_matches('/').to_owned();
+    let base = hub_url.trim_end_matches('/').to_owned();
     Ok(hub_http_transport(base, None, http_send()))
 }
 
@@ -690,7 +686,7 @@ fn services_door_base(services_url: &str) -> Result<String, String> {
 
 /// The transport for Hub annotation calls through the services door at `services_url`, with
 /// `model_key` as the bearer. It fails closed: a bad address or a missing key is an error,
-/// never the Gateway. Like [`hub_transport`] it bypasses the proxy and bounds the answer.
+/// never the Hub. Like [`hub_transport`] it bypasses the proxy and bounds the answer.
 pub(crate) fn services_door_transport(
     services_url: &str,
     model_key: Option<&str>,
@@ -755,11 +751,11 @@ fn hub_http_request(
     Ok(http)
 }
 
-/// Why a Hub annotation call failed. It keeps the status, the Gateway's code and its
+/// Why a Hub annotation call failed. It keeps the status, the Hub's code and its
 /// `details`, never the message.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum HubCallError {
-    /// The request did not reach the Gateway, or its answer was too large.
+    /// The request did not reach the Hub, or its answer was too large.
     Unreachable,
     /// A non-2xx answer.
     Refused {
@@ -877,7 +873,7 @@ impl HubOwner<'_> {
     }
 }
 
-/// The Hub's HTTP annotation routes (`/api/v1/annotations`), as Station calls them for the
+/// The Hub's HTTP annotation routes (`/api/v1/annotations`), as Conn Server calls them for the
 /// Orbit Project its Instance serves: intake, list, claim, complete, release, update (PATCH),
 /// reassign, screenshot upload and download, and delete.
 #[derive(Clone)]
@@ -899,7 +895,7 @@ impl HubAnnotationClient {
 
     /// The client for this server. With [`SERVICES_URL_VAR`] set, every call goes
     /// through that services door with [`MODEL_KEY_VAR`] as its bearer, and a bad door is an
-    /// error, never the Gateway. Otherwise the configured Hub, else
+    /// error, never the Hub. Otherwise the configured Hub, else
     /// [`DEFAULT_HUB_URL`].
     pub(crate) fn for_server() -> Result<Self, String> {
         // A value that is not UTF-8 counts as set and invalid, so it never means "unset".
@@ -908,9 +904,7 @@ impl HubAnnotationClient {
         let model_key = std::env::var(MODEL_KEY_VAR).ok();
         let transport = match services_url {
             Some(url) => services_door_transport(&url, model_key.as_deref())?,
-            None => {
-                hub_transport(&configured_gateway().unwrap_or_else(|| DEFAULT_HUB_URL.to_owned()))?
-            }
+            None => hub_transport(&configured_hub().unwrap_or_else(|| DEFAULT_HUB_URL.to_owned()))?,
         };
         Ok(Self::new(transport))
     }
@@ -1082,7 +1076,7 @@ impl HubAnnotationClient {
             upload: Some(upload),
             ..Sent::default()
         };
-        // One line: the Gateway caller scan (`contracts/hub-inventory`) reads each line.
+        // One line: the Hub caller scan (`contracts/hub-inventory`) reads each line.
         #[rustfmt::skip]
         let put = self.call("PUT", format!("/api/v1/annotations/{id}/screenshot?{query}"), sent);
         put.await
@@ -1096,7 +1090,7 @@ impl HubAnnotationClient {
     ) -> Result<HubUpload, HubCallError> {
         let query = owner.query();
         let sent = Sent::default();
-        // Keep the method and path together for the Gateway caller scan.
+        // Keep the method and path together for the Hub caller scan.
         #[rustfmt::skip]
         let get = self.call("GET", format!("/api/v1/annotations/{id}/screenshot?{query}"), sent);
         get.await
@@ -1363,7 +1357,7 @@ mod tests {
     }
 
     #[test]
-    fn orbit_link_hub_annotation_transport_needs_a_protected_gateway() {
+    fn orbit_link_hub_annotation_transport_needs_a_protected_hub() {
         assert!(hub_transport("https://hub.orbit").is_ok());
         assert!(hub_transport("http://127.0.0.1:8080").is_ok());
         assert!(hub_transport("http://hub.orbit").is_err());
@@ -1655,7 +1649,7 @@ mod tests {
         }
     }
 
-    /// A door without its key is no client at all: nothing is sent, not even to the Gateway.
+    /// A door without its key is no client at all: nothing is sent, not even to the Hub.
     #[test]
     fn services_door_missing_credential_fails_closed() {
         for key in [None, Some(""), Some("   ")] {
@@ -1713,7 +1707,7 @@ mod tests {
         );
     }
 
-    /// Without the door, Hub calls go to the Gateway exactly as before: the same URL, the same
+    /// Without the door, Hub calls go to the Hub exactly as before: the same URL, the same
     /// headers in the same order, no bearer, no proxy.
     #[tokio::test]
     async fn services_door_unset_keeps_direct_calls_unchanged() {
@@ -1751,7 +1745,7 @@ mod tests {
             );
             assert_eq!(request.max_response_bytes, 4 * 1024 * 1024);
         }
-        // The Gateway rule is unchanged: plain http only to this machine.
+        // The Hub rule is unchanged: plain http only to this machine.
         assert!(hub_transport("http://192.168.64.1:8319").is_err());
         assert!(hub_transport(DEFAULT_HUB_URL).is_ok());
         if std::env::var_os(SERVICES_URL_VAR).is_none() {
@@ -1802,7 +1796,7 @@ mod tests {
     /// `ORBIT_HUB_URL` wins over the older `ORBIT_GATEWAY_URL`; anything else names no Hub.
     #[test]
     fn the_configured_hub_is_the_newer_setting_then_the_older_one() {
-        for (hub, gateway, want) in [
+        for (hub, former, want) in [
             (None, None, None),
             (Some(" "), Some("garbage"), None),
             (
@@ -1822,9 +1816,9 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                pick_configured([hub, gateway]).as_deref(),
+                pick_configured([hub, former]).as_deref(),
                 want,
-                "hub {hub:?}, gateway {gateway:?}"
+                "hub {hub:?}, gateway {former:?}"
             );
         }
         // Without a setting the default serves, and Orbit counts only once it registered this server.
@@ -1837,7 +1831,7 @@ mod tests {
         );
     }
 
-    /// A held session's bearer comes back from the Gateway: only https carries it, or plain
+    /// A held session's bearer comes back from the Hub: only https carries it, or plain
     /// http to this machine (for tests).
     #[test]
     fn held_sessions_come_only_over_protected_addresses() {
@@ -1848,7 +1842,7 @@ mod tests {
             "http://localhost:8080",
             "http://[::1]:8080",
         ] {
-            assert!(protected_gateway_url(good), "{good}");
+            assert!(protected_hub_url(good), "{good}");
             assert!(held_transport(good).is_ok(), "{good}");
         }
         for bad in [
@@ -1859,14 +1853,14 @@ mod tests {
             "gateway.orbit",
             "https://",
         ] {
-            assert!(!protected_gateway_url(bad), "{bad}");
+            assert!(!protected_hub_url(bad), "{bad}");
             assert!(held_transport(bad).is_err(), "{bad}");
         }
     }
 
     /// A setting naming a plain-http Hub turns Orbit off for peer links, never on.
     #[test]
-    fn a_plain_http_gateway_is_refused() {
+    fn a_plain_http_hub_is_refused() {
         let refused = OrbitAccess::at(Some("http://gateway.example".to_owned())).unwrap_err();
         assert!(refused.contains("neither https"), "{refused}");
     }
@@ -1901,7 +1895,7 @@ mod tests {
                 .with(HOLD, succeeded(HOLD_ID))
                 .prevent_stray_requests();
 
-            Gateway::new(held_transport(BASE).unwrap())
+            Hub::new(held_transport(BASE).unwrap())
                 .held_session("env-1", None)
                 .await
                 .unwrap();
@@ -1939,15 +1933,15 @@ mod tests {
                 answer
             })
             .await;
-        assert_eq!(status, 200, "gateway status");
+        assert_eq!(status, 200, "Hub status");
         let parsed: Value = serde_json::from_str(&body).expect("valid json");
         assert_eq!(parsed["data"][0]["environment_id"], "env-1");
     }
 
-    /// A Gateway that answers each path from `answer`, recording the paths asked.
+    /// A Hub that answers each path from `answer`, recording the paths asked.
     fn canned(
         answer: impl Fn(&str) -> (u16, Value) + Send + Sync + 'static,
-    ) -> (Gateway, Arc<std::sync::Mutex<Vec<String>>>) {
+    ) -> (Hub, Arc<std::sync::Mutex<Vec<String>>>) {
         let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let seen = asked.clone();
         let answer = Arc::new(answer);
@@ -1956,7 +1950,7 @@ mod tests {
             let (status, body) = answer(&path);
             Box::pin(async move { Ok((status, body.to_string())) })
         });
-        (Gateway::new(transport), asked)
+        (Hub::new(transport), asked)
     }
 
     fn session(expires_at: Value) -> Value {
@@ -1967,8 +1961,8 @@ mod tests {
     /// Orbit 0.1.0 hands out held sessions with `"expires_at": null`: one without an end.
     #[tokio::test(flavor = "current_thread")]
     async fn a_held_session_may_have_no_end() {
-        let (gateway, _) = canned(|_| (200, session(Value::Null)));
-        let held = gateway.held_session("env-1", None).await.unwrap();
+        let (hub, _) = canned(|_| (200, session(Value::Null)));
+        let held = hub.held_session("env-1", None).await.unwrap();
         assert_eq!(held.expires_at_ms, NO_EXPIRY_MS);
         assert_eq!(held.url, "http://10.44.0.7:3800");
         assert_eq!(
@@ -1976,8 +1970,8 @@ mod tests {
             "+275760-09-13T00:00:00.000Z"
         );
 
-        let (gateway, _) = canned(|_| (200, session(json!("2099-01-01T00:00:00.000Z"))));
-        let held = gateway.held_session("env-1", None).await.unwrap();
+        let (hub, _) = canned(|_| (200, session(json!("2099-01-01T00:00:00.000Z"))));
+        let held = hub.held_session("env-1", None).await.unwrap();
         assert_eq!(
             conn_support::time::iso_from_ms(held.expires_at_ms),
             "2099-01-01T00:00:00.000Z"
@@ -1989,8 +1983,8 @@ mod tests {
             (json!("9999-99-99T99:99:99Z"), "adapter"),
             (json!(5), "Json"),
         ] {
-            let (gateway, _) = canned(move |_| (200, session(odd.clone())));
-            let error = gateway.held_session("env-1", None).await.unwrap_err();
+            let (hub, _) = canned(move |_| (200, session(odd.clone())));
+            let error = hub.held_session("env-1", None).await.unwrap_err();
             match (expected, &error) {
                 ("adapter", HeldReadError::ExpiresAt) => {}
                 (
@@ -2016,7 +2010,7 @@ mod tests {
     /// a server, an inactive Instance or a malformed row hides only itself.
     #[tokio::test(flavor = "current_thread")]
     async fn environments_come_from_nodes_and_instances() {
-        let (gateway, asked) = canned(|path| match path {
+        let (hub, asked) = canned(|path| match path {
             "/api/v1/nodes?limit=200" => (
                 200,
                 json!({"data": [
@@ -2051,7 +2045,7 @@ mod tests {
             ),
             other => panic!("unexpected path {other}"),
         });
-        let environments = gateway.environments().await.unwrap();
+        let environments = hub.environments().await.unwrap();
         let shown: Vec<_> = environments
             .iter()
             .map(|e| {
@@ -2103,8 +2097,8 @@ mod tests {
     /// A cursor seen before ends the list as unreadable rather than looping.
     #[tokio::test(flavor = "current_thread")]
     async fn a_repeated_cursor_is_refused() {
-        let (gateway, _) = canned(|_| (200, json!({"data": [], "meta": {"next_cursor": "a"}})));
-        let error = gateway.environments().await.unwrap_err();
+        let (hub, _) = canned(|_| (200, json!({"data": [], "meta": {"next_cursor": "a"}})));
+        let error = hub.environments().await.unwrap_err();
         assert_eq!(error.code, "gateway.response_invalid");
     }
 
@@ -2124,7 +2118,7 @@ mod tests {
         format!("/api/v1/operations/{id}")
     }
 
-    /// A `conn.session_hold` Operation as the deployed Gateway sends it: every field of
+    /// A `conn.session_hold` Operation as the deployed Hub sends it: every field of
     /// `Operation`, a UUID id, `error_code`, and `input` naming the Instance and consumer.
     fn hold_operation(
         id: &str,
@@ -2168,7 +2162,7 @@ mod tests {
         json!({"error": {"code": code, "message": format!("{CANARY} in the message")}})
     }
 
-    /// One scripted Gateway answer: a status and body, a transport failure, or no answer.
+    /// One scripted Hub answer: a status and body, a transport failure, or no answer.
     #[derive(Clone)]
     enum Reply {
         Answer(u16, String),
@@ -2183,9 +2177,9 @@ mod tests {
     /// When (since the start, on the tokio clock) each path was asked.
     type Seen = Arc<std::sync::Mutex<Vec<(String, Duration)>>>;
 
-    /// A Gateway that answers from `script` in order, each answer for the path it names. A
+    /// A Hub that answers from `script` in order, each answer for the path it names. A
     /// request the script does not expect fails the test.
-    fn scripted(script: Vec<(String, Reply)>) -> (Gateway, Seen) {
+    fn scripted(script: Vec<(String, Reply)>) -> (Hub, Seen) {
         let script = Arc::new(std::sync::Mutex::new(
             script
                 .into_iter()
@@ -2202,8 +2196,8 @@ mod tests {
         })
     }
 
-    /// A Gateway that answers each request with `answer(path, n)`, `n` counting requests.
-    fn dynamic(answer: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> (Gateway, Seen) {
+    /// A Hub that answers each request with `answer(path, n)`, `n` counting requests.
+    fn dynamic(answer: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> (Hub, Seen) {
         let seen: Seen = Arc::default();
         let start = tokio::time::Instant::now();
         let answer = Arc::new(answer);
@@ -2224,7 +2218,7 @@ mod tests {
                 }
             })
         });
-        (Gateway::new(transport), seen)
+        (Hub::new(transport), seen)
     }
 
     fn paths(seen: &Seen) -> Vec<String> {
@@ -2269,11 +2263,11 @@ mod tests {
     /// A held session at once: one read, the deployed shape, no wait.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn an_immediate_session_is_one_read() {
-        let (gateway, seen) = scripted(vec![(
+        let (hub, seen) = scripted(vec![(
             SESSION_PATH.into(),
             reply(200, held_answer("env-1", "held-1", Value::Null)),
         )]);
-        let held = gateway.held_session("env-1", None).await.unwrap();
+        let held = hub.held_session("env-1", None).await.unwrap();
         assert_eq!(held.url, "http://10.44.0.7:3800");
         assert_eq!(held.token, Secret::new("held-1"));
         assert_eq!(held.expires_at_ms, NO_EXPIRY_MS);
@@ -2284,7 +2278,7 @@ mod tests {
     /// and on success the session is read again at once.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_pending_session_follows_its_operation_then_reads_again() {
-        let (gateway, seen) = scripted(vec![
+        let (hub, seen) = scripted(vec![
             (
                 SESSION_PATH.into(),
                 reply(
@@ -2308,7 +2302,7 @@ mod tests {
                 ),
             ),
         ]);
-        let held = gateway.held_session("env-1", None).await.unwrap();
+        let held = hub.held_session("env-1", None).await.unwrap();
         assert_eq!(held.token, Secret::new("held-1"));
         assert_eq!(times(&seen), [0, 3, 4, 4]);
     }
@@ -2318,8 +2312,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn session_pending_retries_until_one_overall_deadline() {
         let started = tokio::time::Instant::now();
-        let (gateway, seen) = dynamic(|_, _| reply(409, refusal(held_session::SESSION_PENDING)));
-        let error = gateway.held_session("env-1", None).await.unwrap_err();
+        let (hub, seen) = dynamic(|_, _| reply(409, refusal(held_session::SESSION_PENDING)));
+        let error = hub.held_session("env-1", None).await.unwrap_err();
         assert_eq!(
             hold_error(error.clone()),
             HoldError::TimedOut { operation_id: None }
@@ -2335,8 +2329,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_shorter_limit_bounds_the_whole_read() {
         let started = tokio::time::Instant::now();
-        let (gateway, seen) = dynamic(|_, _| reply(409, refusal(held_session::SESSION_PENDING)));
-        let error = gateway
+        let (hub, seen) = dynamic(|_, _| reply(409, refusal(held_session::SESSION_PENDING)));
+        let error = hub
             .held_session("env-1", Some(Duration::from_secs(5)))
             .await
             .unwrap_err();
@@ -2346,8 +2340,8 @@ mod tests {
 
         // A longer limit than the policy's is cut to 60 s.
         let started = tokio::time::Instant::now();
-        let (gateway, _) = dynamic(|_, _| Reply::Hang);
-        let error = gateway
+        let (hub, _) = dynamic(|_, _| Reply::Hang);
+        let error = hub
             .held_session("env-1", Some(Duration::from_secs(600)))
             .await
             .unwrap_err();
@@ -2360,7 +2354,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_hanging_request_ends_at_the_deadline() {
         let started = tokio::time::Instant::now();
-        let (gateway, _) = scripted(vec![
+        let (hub, _) = scripted(vec![
             (
                 SESSION_PATH.into(),
                 reply(
@@ -2370,7 +2364,7 @@ mod tests {
             ),
             (op_path(HOLD_ID), Reply::Hang),
         ]);
-        let error = gateway.held_session("env-1", None).await.unwrap_err();
+        let error = hub.held_session("env-1", None).await.unwrap_err();
         assert_eq!(
             hold_error(error.clone()),
             HoldError::TimedOut {
@@ -2392,7 +2386,7 @@ mod tests {
                 hold_operation(id, HOLD_KIND, "running", Value::Null, Value::Null, 1),
             )
         };
-        let (gateway, seen) = scripted(vec![
+        let (hub, seen) = scripted(vec![
             (SESSION_PATH.into(), started_op(HOLD_ID)),
             (op_path(HOLD_ID), reply(200, succeeded(HOLD_ID))),
             (SESSION_PATH.into(), started_op(OTHER_ID)),
@@ -2404,7 +2398,7 @@ mod tests {
                 reply(200, held_answer("env-1", "held-3", Value::Null)),
             ),
         ]);
-        let held = gateway.held_session("env-1", None).await.unwrap();
+        let held = hub.held_session("env-1", None).await.unwrap();
         assert_eq!(held.token, Secret::new("held-3"));
         assert_eq!(times(&seen), [0, 1, 1, 2, 4, 5, 7]);
     }
@@ -2507,8 +2501,8 @@ mod tests {
             ),
         ];
         for (name, script, expected) in cases {
-            let (gateway, _) = scripted(script);
-            let error = gateway.held_session("env-1", None).await.unwrap_err();
+            let (hub, _) = scripted(script);
+            let error = hub.held_session("env-1", None).await.unwrap_err();
             assert_eq!(hold_error(error.clone()), expected, "{name}");
             assert_eq!(session_failure(&error, "env-1").reason, "orbit", "{name}");
             assert_clean(&error);
@@ -2653,8 +2647,8 @@ mod tests {
         ];
         for (script, expected, reason, words) in cases {
             let expected_requests = script.len();
-            let (gateway, seen) = scripted(script);
-            let error = gateway.held_session("env-1", None).await.unwrap_err();
+            let (hub, seen) = scripted(script);
+            let error = hub.held_session("env-1", None).await.unwrap_err();
             assert_eq!(hold_error(error.clone()), expected);
             assert_eq!(paths(&seen).len(), expected_requests, "{expected:?}");
             let failure = session_failure(&error, "env-1");
@@ -2665,16 +2659,16 @@ mod tests {
         }
     }
 
-    /// The status is the Gateway's own: a held session's body under another status is never
+    /// The status is the Hub's own: a held session's body under another status is never
     /// taken as a session, and a refusal's body under 200 is not a refusal.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn the_status_decides_before_the_body() {
         for status in [201, 204, 401, 500, 503] {
-            let (gateway, _) = scripted(vec![(
+            let (hub, _) = scripted(vec![(
                 SESSION_PATH.into(),
                 reply(status, held_answer("env-1", CANARY, Value::Null)),
             )]);
-            let error = gateway.held_session("env-1", None).await.unwrap_err();
+            let error = hub.held_session("env-1", None).await.unwrap_err();
             assert!(
                 matches!(
                     hold_error(error.clone()),
@@ -2687,11 +2681,11 @@ mod tests {
             );
             assert_clean(&error);
         }
-        let (gateway, _) = scripted(vec![(
+        let (hub, _) = scripted(vec![(
             SESSION_PATH.into(),
             reply(200, refusal(held_session::SESSION_PENDING)),
         )]);
-        let error = gateway.held_session("env-1", None).await.unwrap_err();
+        let error = hub.held_session("env-1", None).await.unwrap_err();
         assert!(
             matches!(
                 hold_error(error.clone()),
@@ -2721,8 +2715,8 @@ mod tests {
             reply(200, held_answer("env-1", "", Value::Null)),
         ];
         for answer in replies {
-            let (gateway, _) = scripted(vec![(SESSION_PATH.into(), answer)]);
-            let error = gateway.held_session("env-1", None).await.unwrap_err();
+            let (hub, _) = scripted(vec![(SESSION_PATH.into(), answer)]);
+            let error = hub.held_session("env-1", None).await.unwrap_err();
             assert!(
                 matches!(error, HeldReadError::Hold(HoldError::Malformed { .. })),
                 "{error:?}"
@@ -2731,45 +2725,45 @@ mod tests {
             assert_eq!(session_failure(&error, "env-1").reason, "orbit");
         }
         // A transport failure keeps none of its text either.
-        let (gateway, _) = scripted(vec![(SESSION_PATH.into(), Reply::Unreachable)]);
-        let error = gateway.held_session("env-1", None).await.unwrap_err();
+        let (hub, _) = scripted(vec![(SESSION_PATH.into(), Reply::Unreachable)]);
+        let error = hub.held_session("env-1", None).await.unwrap_err();
         assert_eq!(error, HeldReadError::Unreachable);
         assert_clean(&error);
         // A session's bearer never shows in `Debug`.
-        let (gateway, _) = scripted(vec![(
+        let (hub, _) = scripted(vec![(
             SESSION_PATH.into(),
             reply(200, held_answer("env-1", CANARY, Value::Null)),
         )]);
-        let held = gateway.held_session("env-1", None).await.unwrap();
+        let held = hub.held_session("env-1", None).await.unwrap();
         assert!(!format!("{held:?}").contains(CANARY));
     }
 
-    /// An environment id that cannot name one never reaches the Gateway.
+    /// An environment id that cannot name one never reaches the Hub.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn an_unusable_environment_id_is_not_sent() {
-        let (gateway, seen) = scripted(vec![]);
+        let (hub, seen) = scripted(vec![]);
         for id in ["", "a b", "a\nb"] {
             assert_eq!(
-                gateway.held_session(id, None).await.unwrap_err(),
+                hub.held_session(id, None).await.unwrap_err(),
                 HeldReadError::Target
             );
         }
         assert!(paths(&seen).is_empty());
         // A slash is percent-encoded into one path segment.
-        let (gateway, seen) = scripted(vec![(
+        let (hub, seen) = scripted(vec![(
             "/api/v1/conn/environments/a%2Fb/session".into(),
             reply(404, refusal("resource.not_found")),
         )]);
-        gateway.held_session("a/b", None).await.unwrap_err();
+        hub.held_session("a/b", None).await.unwrap_err();
         assert_eq!(paths(&seen).len(), 1);
     }
 
-    /// Dropping the read cancels it: nothing more is asked of the Gateway.
+    /// Dropping the read cancels it: nothing more is asked of the Hub.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_dropped_read_asks_nothing_more() {
-        let (gateway, seen) = dynamic(|_, _| reply(409, refusal(held_session::SESSION_PENDING)));
+        let (hub, seen) = dynamic(|_, _| reply(409, refusal(held_session::SESSION_PENDING)));
         let cut =
-            tokio::time::timeout(Duration::from_secs(3), gateway.held_session("env-1", None)).await;
+            tokio::time::timeout(Duration::from_secs(3), hub.held_session("env-1", None)).await;
         assert!(cut.is_err(), "the read outlived its caller");
         let asked = paths(&seen).len();
         assert_eq!(asked, 2);

@@ -1,6 +1,6 @@
-//! `blocked_by` over the API on the Gateway's own schema: a task that waits for other tasks never starts while a
+//! `blocked_by` over the API on the Hub's own schema: a task that waits for other tasks never starts while a
 //! blocker has not completed, on any start path (manual `task:start`, copy-admission and capacity wakes, the macOS and
-//! Linux start queues, the Gateway's start), starts exactly once after its blockers complete, is flagged when a blocker
+//! Linux start queues, the Hub's start), starts exactly once after its blockers complete, is flagged when a blocker
 //! is cancelled, and starts from a commit that holds every same-Project blocker's merge.
 //!
 //! No node answers the copies here, so a start that goes through clones the reserved name and the copy fails: a start
@@ -193,7 +193,7 @@ async fn wakes_and_both_start_queues_never_start_a_blocked_task_and_its_blocker_
         assert_eq!(provisions().await, before + 1, "{code}");
         assert_eq!(copies(project, &id).await, 0, "{code}");
     }
-    // The Gateway's start puts it back on its blockers.
+    // The Hub's start puts it back on its blockers.
     crate::extensions::reconcile_runtime("tasks").await;
     task_settled(&app, &id).await;
     waits_for(&s, project, &id, &[&blocker]).await;
@@ -214,7 +214,7 @@ async fn wakes_and_both_start_queues_never_start_a_blocked_task_and_its_blocker_
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn a_gateway_restart_before_and_after_the_blocker_completes(app: Application) {
+async fn a_hub_restart_before_and_after_the_blocker_completes(app: Application) {
     let s = state(&app).await;
     let (_, project) = waiting_fixture(&s, "restart", 7200).await;
     // Another Project's blocker: only its completion counts.
@@ -237,7 +237,7 @@ async fn a_gateway_restart_before_and_after_the_blocker_completes(app: Applicati
     assert_eq!(provisions().await, 0);
     waits_for(&s, project, &id, &[&blocker]).await;
 
-    // The blocker completed while no Gateway listened: the next start releases the task once.
+    // The blocker completed while no Hub listened: the next start releases the task once.
     db::sql("UPDATE tasks SET status = 'completed', ended_at = ?2 WHERE id = ?1")
         .unwrap()
         .bind(blocker.as_i64().unwrap())
@@ -295,7 +295,7 @@ async fn a_cancelled_blocker_flags_the_task_until_it_is_removed(app: Application
 
 // ---- the starting commit, with a node that makes the copies ----
 
-/// A Gateway whose node makes each copy from the commit in `commit` and removes copies, on GitHub through the App.
+/// A Hub whose node makes each copy from the commit in `commit` and removes copies, on GitHub through the App.
 fn seed_app(commit: std::sync::Arc<std::sync::Mutex<&'static str>>) -> Application {
     crate::app::testing_mcp_with(move |state| {
         state.github_api = "https://api.github.test".into();
@@ -332,7 +332,7 @@ async fn an_older_seed_waits_for_a_newer_one_that_holds_every_merge() {
     let commit = std::sync::Arc::new(std::sync::Mutex::new(C2));
     let app = seed_app(std::sync::Arc::clone(&commit));
     app.scope(async || {
-        let (s, project, _) = super::wake_placing_gateway(&app).await;
+        let (s, project, _) = super::wake_placing_hub(&app).await;
         orbit_hub_test_support::github::store_app(orbit_hub_test_support::github::TEST_KEY).await;
         let _http = client::fake()
             .with(
@@ -390,7 +390,7 @@ async fn an_older_seed_waits_for_a_newer_one_that_holds_every_merge() {
         let name = reserved(&id).await.unwrap();
         let copy = db::instances::by_name(project, &name).await.unwrap();
         let shown = show(&s, &id).await;
-        // The copy passed the blocker check: what stopped it next is the model guard, which this Gateway's offline NATS
+        // The copy passed the blocker check: what stopped it next is the model guard, which this Hub's offline NATS
         // cannot write, never its blockers or its base.
         assert_eq!(shown["start_waiting"], Value::Null, "{shown}");
         assert_eq!(

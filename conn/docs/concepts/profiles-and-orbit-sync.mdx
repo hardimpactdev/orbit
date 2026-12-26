@@ -9,8 +9,8 @@ All sync networking, optimistic merge rules, and realtime invalidation live in o
 
 ## Zero-token WireGuard authentication
 
-- Clients call `https://hub.orbit/api/v1/conn/...` over WireGuard with **no `Authorization` header**. Orbit Gateway authenticates the calling Mac or iPhone strictly by its WireGuard peer IP (`GET /api/v1/conn/me` returns the `OrbitNode` record and its bound `profile_id`).
-- Both HTTPS (`OrbitGateway`) and Orbit NATS WebSockets verify TLS natively through **`rustls-platform-verifier`**, trusting the Orbit Root CA installed in macOS Keychain, iOS trust store, or Linux CA bundle.
+- Clients call `https://hub.orbit/api/v1/conn/...` over WireGuard with **no `Authorization` header**. Orbit Hub authenticates the calling Mac or iPhone strictly by its WireGuard peer IP (`GET /api/v1/conn/me` returns the `OrbitNode` record and its bound `profile_id`).
+- Both HTTPS (`OrbitHub`) and Orbit NATS WebSockets verify TLS natively through **`rustls-platform-verifier`**, trusting the Orbit Root CA installed in macOS Keychain, iOS trust store, or Linux CA bundle.
 
 ## Synced profile sections (`PROFILE_SCHEMA_VERSION = 1`)
 
@@ -28,7 +28,7 @@ Each Orbit Conn profile stores four independently versioned sections under `GET 
 Every section carries a monotonically increasing version number inside `SectionMeta`:
 
 1. When a user edits a theme, panel route, or workspace locally, the client applies the pure merge helper from `conn-orbit::profile` and sends an all-or-nothing `PATCH /api/v1/conn/profiles/{id}/settings` with expected base versions.
-2. If another device saved first, Orbit Gateway rejects the write with **`409 conn.settings_version_conflict`** (`ProfileError::VersionConflict`).
+2. If another device saved first, Orbit Hub rejects the write with **`409 conn.settings_version_conflict`** (`ProfileError::VersionConflict`).
 3. `conn-orbit` automatically re-fetches the latest settings document, replays the pure merge onto the newer server state, and retries up to **`MAX_CONFLICT_ATTEMPTS = 3`** times — no lost edits and no manual conflict dialogs.
 
 ## Realtime invalidation via Orbit NATS WSS

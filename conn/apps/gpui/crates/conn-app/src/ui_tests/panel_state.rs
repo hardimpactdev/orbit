@@ -5,7 +5,7 @@ use std::time::Duration;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use serde_json::json;
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 
 use super::{
     linked_mini_shell, mount_two_thread_app, open_thread_browser, panel_request, render_frames,
@@ -374,7 +374,7 @@ fn the_primary_keeps_its_panels_by_its_last_environment_id(cx: &mut TestAppConte
         render_frames(cx, window);
         app
     };
-    let tabs = |cx: &mut TestAppContext, app: &Entity<ConnApp>| {
+    let tabs = |cx: &mut TestAppContext, app: &Entity<ConnMacApp>| {
         cx.update(|cx| app.read(cx).right_panel_tabs().tabs().to_vec())
     };
     let same = relaunch(cx);

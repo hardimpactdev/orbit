@@ -102,17 +102,17 @@ fn path_first(root: &str, path: &str) -> String {
         .join(":")
 }
 
-pub(super) struct Station {
-    station: HostConnServer,
+pub(super) struct ConnServer {
+    conn_server: HostConnServer,
     user: bool,
     configured_path: Option<String>,
     shell: Option<String>,
 }
 
-impl Station {
-    fn scoped(station: HostConnServer, scope: RunAs) -> Self {
+impl ConnServer {
+    fn scoped(conn_server: HostConnServer, scope: RunAs) -> Self {
         Self {
-            station,
+            conn_server,
             user: matches!(scope, RunAs::Owner(_)),
             configured_path: None,
             shell: None,
@@ -120,7 +120,7 @@ impl Station {
     }
 }
 
-fn discover(host: &dyn HostSystem) -> Result<Option<Station>, &'static str> {
+fn discover(host: &dyn HostSystem) -> Result<Option<ConnServer>, &'static str> {
     let mut units = host.descriptors();
     let Some(unit) = units.pop() else {
         return Ok(None);
@@ -129,7 +129,7 @@ fn discover(host: &dyn HostSystem) -> Result<Option<Station>, &'static str> {
         return Err("conn.host_station_ambiguous");
     }
     let unit = unit.map_err(|_| UNAVAILABLE)?;
-    let station = host::resolve(host, &unit).map_err(|_| "conn.host_station_missing")?;
+    let conn_server = host::resolve(host, &unit).map_err(|_| "conn.host_station_missing")?;
     let env = |name: &str| {
         unit.environment
             .iter()
@@ -144,8 +144,8 @@ fn discover(host: &dyn HostSystem) -> Result<Option<Station>, &'static str> {
     {
         return Err(UNAVAILABLE);
     }
-    Ok(Some(Station {
-        station,
+    Ok(Some(ConnServer {
+        conn_server,
         user: matches!(unit.user, RunAs::Owner(_)),
         configured_path: env("PATH"),
         shell: env("SHELL"),
@@ -368,19 +368,20 @@ trait Manager {
     fn local_listener(&self, at: SocketAddrV4) -> SocketAddrV4 {
         at
     }
-    fn process(&self, service: &Station) -> Result<Option<Process>, Unready>;
-    fn control(&self, service: &Station, args: &[&str]) -> Result<String, &'static str>;
+    fn process(&self, service: &ConnServer) -> Result<Option<Process>, Unready>;
+    fn control(&self, service: &ConnServer, args: &[&str]) -> Result<String, &'static str>;
 }
 
 struct Systemd;
 
 impl Manager for Systemd {
-    fn control(&self, service: &Station, args: &[&str]) -> Result<String, &'static str> {
+    fn control(&self, service: &ConnServer, args: &[&str]) -> Result<String, &'static str> {
         let mut command = BoundedCommand::new("systemctl", Duration::from_secs(90));
         if service.user {
-            command
-                .arg("--user")
-                .arg(format!("--machine={}@.host", service.station.account.name));
+            command.arg("--user").arg(format!(
+                "--machine={}@.host",
+                service.conn_server.account.name
+            ));
         }
         // systemctl prints timestamps in its own time zone.
         command.args(args).env("TZ", "UTC").sensitive();
@@ -391,7 +392,7 @@ impl Manager for Systemd {
         Ok(out.stdout_lossy())
     }
 
-    fn process(&self, service: &Station) -> Result<Option<Process>, Unready> {
+    fn process(&self, service: &ConnServer) -> Result<Option<Process>, Unready> {
         let out = self
             .control(
                 service,
@@ -411,7 +412,7 @@ impl Manager for Systemd {
                 })
                 .ok_or(Unready::unavailable(key))
         };
-        if Path::new(prop("FragmentPath")?) != service.station.source {
+        if Path::new(prop("FragmentPath")?) != service.conn_server.source {
             return Err(Unready::unavailable("FragmentPath"));
         }
         match prop("ActiveState")? {
@@ -446,7 +447,7 @@ impl Manager for Systemd {
 }
 
 fn read_process(
-    service: &Station,
+    service: &ConnServer,
     pid: u32,
     started: DateTime<Utc>,
     root: &Path,
@@ -454,7 +455,7 @@ fn read_process(
 ) -> Result<Process, Unready> {
     let dir = root.join(pid.to_string());
     let entry = fs::metadata(&dir).map_err(|_| Unready::unavailable("process entry"))?;
-    if entry.uid() != service.station.account.uid {
+    if entry.uid() != service.conn_server.account.uid {
         return Err(Unready::unavailable("owner"));
     }
     let executable = fs::read_link(dir.join("exe")).map_err(|_| Unready::unavailable("program"))?;
@@ -507,15 +508,15 @@ fn read_process(
 /// Whether the server at `at` accepts a session issued on this service's state and names its environment. The release
 /// that runs and the one that replaces it both answer this. Ask only a process that holds the port, since the session
 /// goes to whoever does.
-fn serves(at: SocketAddrV4, service: &Station) -> bool {
-    conn_guest::with_provider_session(at, &|args| service.station.cli(args), |token| {
+fn serves(at: SocketAddrV4, service: &ConnServer) -> bool {
+    conn_guest::with_provider_session(at, &|args| service.conn_server.cli(args), |token| {
         conn_guest::session_environment(at, token)
     })
-    .is_ok_and(|id| id == service.station.environment_id)
+    .is_ok_and(|id| id == service.conn_server.environment_id)
 }
 
 pub(super) struct PreparedRefresh {
-    service: Station,
+    service: ConnServer,
     was_running: bool,
     install_failed: bool,
 }
@@ -527,7 +528,7 @@ pub(crate) struct Host<'a> {
     startup_timeout: Duration,
     vpn: orbit_agent_vpn::Host,
     cache: String,
-    station: Option<orbit_proto::station::StationIdentity>,
+    conn_server: Option<orbit_proto::conn_server::ConnServerIdentity>,
     systemd: PathBuf,
     pending: PathBuf,
     host: &'a dyn HostSystem,
@@ -549,7 +550,7 @@ impl Host<'_> {
             cache: runtime::cache(s),
             #[cfg(test)]
             cache: format!("{}/runtime-parts", s.state),
-            station: s.station.clone(),
+            conn_server: s.conn_server.clone(),
             systemd: "/etc/systemd".into(),
             pending: Path::new(&s.state).join("provider-refresh.pending"),
             #[cfg(not(test))]
@@ -603,11 +604,11 @@ impl Host<'_> {
         Ok(at)
     }
 
-    fn process(&self, service: &Station) -> Result<Option<Process>, Unready> {
+    fn process(&self, service: &ConnServer) -> Result<Option<Process>, Unready> {
         let process = self.manager.process(service)?;
         if let Some(current) = &process
             && !service
-                .station
+                .conn_server
                 .binary
                 .canonicalize()
                 .is_ok_and(|binary| current.executable == binary)
@@ -621,7 +622,7 @@ impl Host<'_> {
     /// start program, a root-owned entry and a server that does not listen yet are all "not ready" until the timeout.
     fn restarted(
         &self,
-        service: &Station,
+        service: &ConnServer,
         accept: impl Fn(&Process) -> Result<(), Unready>,
     ) -> Result<Process, Unready> {
         let identity = |check| Unready {
@@ -657,12 +658,12 @@ impl Host<'_> {
 
     fn idle(
         &self,
-        service: &Station,
+        service: &ConnServer,
         process: &Process,
         at: SocketAddrV4,
     ) -> Result<(), &'static str> {
         let idle =
-            conn_guest::with_provider_session(at, &|args| service.station.cli(args), |token| {
+            conn_guest::with_provider_session(at, &|args| service.conn_server.cli(args), |token| {
                 conn_guest::idle_for_adoption(at, token, process.started)
             });
         let (code, reason) = match &idle {
@@ -695,36 +696,36 @@ impl Host<'_> {
 
     // Registration always dials WireGuard, even for a wildcard service.
     // Use the running unit's environment and socket ownership just as for adoption.
-    pub(crate) fn registration_station(
+    pub(crate) fn registration_conn_server(
         &self,
         ip: Ipv4Addr,
     ) -> Result<Option<HostConnServer>, String> {
-        let Some((station, scope)) = host::discover_with_scope(self.host)? else {
+        let Some((conn_server, scope)) = host::discover_with_scope(self.host)? else {
             return Ok(None);
         };
-        let mut service = Station::scoped(station, scope);
+        let mut service = ConnServer::scoped(conn_server, scope);
         let unready = "conn.unready: cannot resolve the host Conn Server on WireGuard";
         let process = self
             .process(&service)
             .map_err(|_| unready)?
             .ok_or(unready)?;
-        service.station.port = self.endpoint_at(&process, ip).map_err(|_| unready)?.port();
-        Ok(Some(service.station))
+        service.conn_server.port = self.endpoint_at(&process, ip).map_err(|_| unready)?.port();
+        Ok(Some(service.conn_server))
     }
 
     pub(super) fn relay_prompt(
         &self,
         environment: &str,
     ) -> Result<orbit_agent::conn_relay::Session, String> {
-        let (station, scope) = host::locate_with_scope(self.host, environment)?;
-        let service = Station::scoped(station, scope);
+        let (conn_server, scope) = host::locate_with_scope(self.host, environment)?;
+        let service = ConnServer::scoped(conn_server, scope);
         let process = self
             .process(&service)
             .map_err(|problem| problem.code)?
             .ok_or(UNAVAILABLE)?;
         let address = self.endpoint(&process)?;
         conn_guest::relay_session(
-            &|args| service.station.cli(args),
+            &|args| service.conn_server.cli(args),
             format!("http://{address}"),
             orbit_agent::conn_relay::Access::Prompt,
         )
@@ -744,7 +745,7 @@ impl Host<'_> {
     }
 
     /// Whether the machine's own Conn Server uses the managed CLIs: any user or system service provider maintenance
-    /// adopts, whether or not the Hub can replace its Station. Publishing the CLIs is not enough. A busy service keeps
+    /// adopts, whether or not the Hub can replace its Conn Server. Publishing the CLIs is not enough. A busy service keeps
     /// its earlier environment, and the pending marker stays until it was refreshed.
     fn conn_use(&self) -> Option<HostUse> {
         if Target::native() != Some(Target::LinuxX64) {
@@ -771,7 +772,7 @@ impl Host<'_> {
         (app || host.is_some()).then(|| provider_cli::report(state, Path::new(&self.root), host))
     }
 
-    fn provider_paths(&self, service: &Station) -> (PathBuf, PathBuf, String) {
+    fn provider_paths(&self, service: &ConnServer) -> (PathBuf, PathBuf, String) {
         let scope = if service.user { "user" } else { "system" };
         let folder = self.systemd.join(scope).join("conn-server.service.d");
         let file = if service.user {
@@ -782,13 +783,17 @@ impl Host<'_> {
         let config = folder.join(file);
         let dropin = format!("[Service]\nEnvironmentFile=-{}\n", config.display());
         (
-            folder.join(file.replace("%U", &service.station.account.uid.to_string())),
+            folder.join(file.replace("%U", &service.conn_server.account.uid.to_string())),
             folder.join("99-orbit-provider.conf"),
             dropin,
         )
     }
 
-    fn login(&self, service: &Station, process: Option<&Process>) -> Result<Login, &'static str> {
+    fn login(
+        &self,
+        service: &ConnServer,
+        process: Option<&Process>,
+    ) -> Result<Login, &'static str> {
         let mut path = process
             .map(|p| p.path.clone())
             .or_else(|| service.configured_path.clone())
@@ -828,7 +833,7 @@ impl Host<'_> {
     // through a user-owned parent directory as root.
     fn files(
         &self,
-        service: &Station,
+        service: &ConnServer,
         process: Option<&Process>,
     ) -> Result<[(PathBuf, String, u32); 3], &'static str> {
         let (config, dropin, contents) = self.provider_paths(service);
@@ -855,7 +860,7 @@ impl Host<'_> {
         self.managed_path(p) && self.managed_shell(p) && !p.needs_reload
     }
 
-    fn drift(&self, service: &Station) -> Result<bool, &'static str> {
+    fn drift(&self, service: &ConnServer) -> Result<bool, &'static str> {
         let process = self.process(service)?;
         Ok(process.as_ref().is_some_and(|p| !self.correct(p))
             || self
@@ -891,7 +896,7 @@ impl Host<'_> {
         runtime::disposable_parts(
             Path::new(&self.root),
             Path::new(&self.cache),
-            &[self.station.as_ref()],
+            &[self.conn_server.as_ref()],
         )
         .next()
         .is_some()
@@ -901,12 +906,12 @@ impl Host<'_> {
         runtime::reclaim_parts(
             Path::new(&self.root),
             Path::new(&self.cache),
-            &[planned.station.as_ref(), persisted.station.as_ref()],
+            &[planned.conn_server.as_ref(), persisted.conn_server.as_ref()],
         );
     }
 
     // Publish the login files and reload systemd under the role lock. Leave
-    // the pending marker until Station adoption and provider refresh succeed.
+    // the pending marker until Conn Server adoption and provider refresh succeed.
     pub(super) fn prepare(
         &self,
         run: &mut roles::Run,
@@ -1001,20 +1006,20 @@ impl Host<'_> {
         Ok(())
     }
 
-    fn refresh(&self, service: &Station, process: &Process) -> Result<(), &'static str> {
-        let station = &service.station;
+    fn refresh(&self, service: &ConnServer, process: &Process) -> Result<(), &'static str> {
+        let conn_server = &service.conn_server;
         if process.needs_reload {
             return Err(PENDING);
         }
         let at = self.endpoint(process)?;
-        let cli = |args: &[&str]| station.cli(args);
+        let cli = |args: &[&str]| conn_server.cli(args);
         if !self.listens(process) || !serves(at, service) {
             return Err(UNAVAILABLE);
         }
         let serving_pid = if self.correct(process) {
             process.pid
         } else {
-            if station.binary == self.opt.join("conn-server/current/conn-server") {
+            if conn_server.binary == self.opt.join("conn-server/current/conn-server") {
                 self.verified_release(process)?;
             }
             self.idle(service, process, at)?;

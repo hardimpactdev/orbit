@@ -221,7 +221,7 @@ async fn a_stored_intermediate_serves_until_renewal_or_a_new_root_or_domain() {
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn the_gateway_makes_one_root_and_imports_only_with_replace() {
+async fn the_hub_makes_one_root_and_imports_only_with_replace() {
     assert!(summary().await.unwrap().is_none());
     let first = root().await.unwrap();
     assert_eq!(root().await.unwrap().certificate, first.certificate);
@@ -291,11 +291,11 @@ async fn a_node_keeps_its_intermediate_until_the_root_changes() {
     );
 }
 
-/// The Gateway renews a due intermediate on its own: at its start for a deadline that passed, and for an offline node
+/// The Hub renews a due intermediate on its own: at its start for a deadline that passed, and for an offline node
 /// once it is back. The new intermediate goes sealed in one `pki.renew` order, verifies to the root, and is stored only
 /// once the node took it.
 #[test]
-fn the_gateway_renews_due_intermediates_without_a_converge() {
+fn the_hub_renews_due_intermediates_without_a_converge() {
     use laravel::crypt::{Cipher, Encrypter};
     use orbit_proto::action;
     use serde_json::json;
@@ -354,7 +354,7 @@ fn the_gateway_renews_due_intermediates_without_a_converge() {
             .unwrap_or_else(|_| panic!("no renewal of {node}"))
         };
 
-        // The Gateway starts: n1's deadline passed, so it renews at once.
+        // The Hub starts: n1's deadline passed, so it renews at once.
         let timer = laravel::task::spawn(renewal::run(state.clone()));
         let (run, stored) = renewed("n1").await;
         let pki: NodePki = serde_json::from_value(run.params["pki"].clone()).unwrap();
@@ -418,7 +418,7 @@ fn the_gateway_renews_due_intermediates_without_a_converge() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A node that does not take the renewal stays due: the Gateway stores nothing.
+/// A node that does not take the renewal stays due: the Hub stores nothing.
 #[test]
 fn a_renewal_the_node_refuses_keeps_the_node_due() {
     use laravel::crypt::{Cipher, Encrypter};

@@ -1,14 +1,14 @@
 # conn-mcp
 
-`/mcp` for the Conn Server: the T3 tool server that agents inside a thread, and outside callers
-such as Orbit's Swamp, call over MCP. The T3 server (`apps/server/src/mcp/McpHttpServer.ts`) is
+`/mcp` for the Conn Server: the upstream tool server that agents inside a thread, and outside callers
+such as Orbit's Swamp, call over MCP. The upstream server (`apps/server/src/mcp/McpHttpServer.ts`) is
 the reference; this crate is our own implementation on the `Engine` trait.
 
 | Path                              | Holds                                                             |
 | --------------------------------- | ----------------------------------------------------------------- |
 | `src/transport.rs`                | Streamable HTTP, JSON-RPC, MCP sessions                           |
 | `src/credentials.rs`              | Agent tokens per provider session                                 |
-| `src/catalog.rs`, `catalog.jsonl` | The T3 tool definitions we serve, hand-owned; argument checks     |
+| `src/catalog.rs`, `catalog.jsonl` | The upstream tool definitions we serve, hand-owned; argument checks     |
 | `src/null-arguments.txt`          | Arguments whose schema takes `null`                               |
 | `src/running-task-next.txt`       | The `next` text of a running task                                 |
 | `src/tools/`                      | The handlers: threads, tasks, projects and environment            |
@@ -16,25 +16,25 @@ the reference; this crate is our own implementation on the `Engine` trait.
 | `tools.implemented`               | The tools we serve, one per line                                  |
 | `src/outside-hidden.txt`          | Tools that act as the calling thread, hidden from outside clients |
 | `src/peers.rs`                    | Linked environments: forwarding, the fence, the link tools        |
-| `src/linked-targets.txt`, `src/links-hidden.txt`, `src/preference-defaults.json` | Tools that run in a linked environment, tools hidden without peer links, T3's preference defaults |
+| `src/linked-targets.txt`, `src/links-hidden.txt`, `src/preference-defaults.json` | Tools that run in a linked environment, tools hidden without peer links, upstream's preference defaults |
 | `src/subagent-hidden.txt`         | Tools hidden from delegated children (the PR watch tools)         |
-| `fixtures/ts-tools-list.json`     | A live T3 server's `tools/list` (42 tools, outside caller)        |
+| `fixtures/ts-tools-list.json`     | A live upstream server's `tools/list` (42 tools, outside caller)        |
 | `fixtures/t3-tool-names.txt`      | Every tool `apps/server` registers                                |
 
 The route is `crates/conn-server/src/routes/mcp.rs`; `serve.rs` builds the service.
 
 ## Transport
 
-Measured on a live T3 server at the pinned commit (`tools/mcp-client.mjs` drives both servers).
+Measured on a live upstream server at the pinned commit (`tools/mcp-client.mjs` drives both servers).
 
 - One endpoint, `POST /mcp`, protocol **2025-06-18**. Any `initialize` version gets 2025-06-18,
-  as the T3 server answers. The T3 server also serves sessionless 2026-07-28; no T3 caller uses it.
+  as the upstream server answers. The upstream server also serves sessionless 2026-07-28; no upstream caller uses it.
 - **Sessions:** `initialize` returns `Mcp-Session-Id`. Every later request names it: missing →
   400 with JSON-RPC `-32600` (`MCP-Session-Id header is required…`), unknown → 404, `DELETE` → 204. Ours are bound to the credential that opened them, capped at 256, idle after 24 h.
 - Replies use JSON and a `mcp-protocol-version` header. A successful `tool_search` with
   matches sends SSE: `notifications/tools/list_changed` before the result. Notifications get
   202. `GET` is 405 (`allow: POST, DELETE`).
-- Checks in the T3 order: auth 401, an `Origin` header 403, a content type other than JSON 415,
+- Checks in the upstream order: auth 401, an `Origin` header 403, a content type other than JSON 415,
   an `Accept` without both `application/json` and `text/event-stream` 406, a bad body `-32700`,
   a JSON-RPC batch 400, an unknown `mcp-protocol-version` 400 (`-32022`).
 - Methods: `initialize`, `ping`, `tools/list`, `tools/call`, `logging/setLevel`; others `-32601`.
@@ -47,9 +47,9 @@ Measured on a live T3 server at the pinned commit (`tools/mcp-client.mjs` drives
   such as `conn_queue`'s `beforeRunId`). Type, length, range and literal failures use Effect's
   words: `Expected string` (`| null` for an optional field), `Expected a value with a length of
   at most 4000`, `Expected a value between 1 and 100`, `Expected an integer`, `Expected "a" |
-  "b"`; parity checks each against the T3 server. String lengths count UTF-16 units.
+  "b"`; parity checks each against the upstream server. String lengths count UTF-16 units.
   `environmentId` naming another environment runs the tool there (see "Linked
-  environments"); with linked environments off it is `capability_denied`, as in T3.
+  environments"); with linked environments off it is `capability_denied`, as in upstream.
 
 ## Auth
 
@@ -58,16 +58,16 @@ Measured on a live T3 server at the pinned commit (`tools/mcp-client.mjs` drives
 | Agent in a thread | `Authorization: Bearer <token>` from `McpService::issue_thread_credential`                       | Acts as its thread: default target, modes capped at the thread's |
 | MCP OAuth client  | A session from `/oauth/mcp/*` of an outside agent. A stored peer link's session is refused (plan 227) | Its approved access, narrowed by `Conn-Mode-Limit` |
 | Outside client    | An environment bearer session (the desktop's bootstrap session, `t3 auth session issue`) with `orchestration:read`. A session an ordinary pairing code granted is refused (plan 227) | `orchestration:operate`: any runtime mode, narrowed by `Conn-Mode-Limit`; else read-only |
-| Orbit held session | An environment bearer session the Orbit Gateway holds: a host's, issued by the Technician through the CLI (subject `orbit-held-session`; a stored historical `orbitHeld` code grants the same), or an instance's, issued by the Node agent through the CLI (subject `orbit-held-<UUID>`). Never decided by a label | As an outside client. It also names its sender thread and a launch's `delegatedFrom`, and does not require Linked environments to be on |
+| Orbit held session | An environment bearer session the Orbit Hub holds: a host's, issued by the Orbit Agent through the CLI (subject `orbit-held-session`; a stored historical `orbitHeld` code grants the same), or an instance's, issued by the Node agent through the CLI (subject `orbit-held-<UUID>`). Never decided by a label | As an outside client. It also names its sender thread and a launch's `delegatedFrom`, and does not require Linked environments to be on |
 
 - Agent tokens: 32 random bytes, hex, stored as SHA-256 per provider session; valid while used
   at least once in 24 h (`touch_thread` renews); revoked per thread or provider session; at
   most 1024. This is `McpSessionRegistry.ts`.
-- **Differs from the T3 server.** There an outside caller needs an MCP OAuth client token,
+- **Differs from the upstream server.** There an outside caller needs an MCP OAuth client token,
   and an environment session is refused with 401. The Conn Server serves MCP OAuth (register, a
   `pairing-code` decision, the token; no browser approval page), but refuses the session of a
   stored peer link on `/mcp` with 401 (plan 227). It still takes an environment session from
-  the desktop, the CLI or the Orbit Gateway, and refuses one an ordinary pairing code granted.
+  the desktop, the CLI or the Orbit Hub, and refuses one an ordinary pairing code granted.
   Orbit's Swamp driver authenticates with an `Orbit Swamp`
   session from `t3 auth session issue`. A session that may already drive threads over `/ws`
   gains nothing new on `/mcp`. `Conn-Sender-Thread` is read, not stored (no `linkedSender`).
@@ -86,23 +86,23 @@ Measured on a live T3 server at the pinned commit (`tools/mcp-client.mjs` drives
 
 ## Tools
 
-The T3 server registers 87 tools. Context filters: `tool_search` is listed
+The upstream server registers 87 tools. Context filters: `tool_search` is listed
 only to clients that send `conn-tool-exposure: deferred`; `conn_environment_links` is
 hidden while linked environments are off; `watch_pull_request`/`unwatch_pull_request` are hidden
 from delegated children. Only main threads can discover or call Desktop tools. They can
 still discover browser tools when Agent browser access is off. The server checks the
 session’s `preview` capability when a tool tries to control a browser tab.
 
-Served tool definitions are copies of `apps/server`'s, hand-owned since upstream T3 Code
+Served tool definitions are copies of `apps/server`'s, hand-owned since upstream
 `05e3674636`; files listed above were generated until then. Each served tool has a unit test.
 
 Where they differ, because the engine does not do it yet:
 
 - The pull request link tools (`tools/pull_requests.rs`) read a project's `repositoryIdentity`,
-  which this engine does not resolve yet (T3's `RepositoryIdentityResolver`). A target named by
+  which this engine does not resolve yet (upstream's `RepositoryIdentityResolver`). A target named by
   `repository` and `number` without `host` therefore fails with "This thread's project has no
-  recognised remote", where T3 uses the project's remote. URL targets and targets with a host
-  answer as T3's.
+  recognised remote", where upstream uses the project's remote. URL targets and targets with a host
+  answer as upstream's.
 
 - `conn_thread_send` maps its modes as `ThreadManagementService` does. Only a run with a
   running provider turn can be steered (`latestSteerableRun`): `steer` and `restart` without one
@@ -139,34 +139,34 @@ Where they differ, because the engine does not do it yet:
   as `foldSearchQuery` (wrapping quotes, NFC, case and accents), and so do the fields. Then
   message hits from the engine's index (one per thread, outside the title hits), with a fifth of
   the slots kept for messages. Not ported: typos and joined words ("vscode" for "VS Code"),
-  T3's title scoring and message ranking (`rankMessageMatches`, `compareHits`). Ours orders titles by activity and takes each thread's newest message hit;
-  T3 takes the best match, then the user's words. Parity compares titles and sources in order
+  upstream's title scoring and message ranking (`rankMessageMatches`, `compareHits`). Ours orders titles by activity and takes each thread's newest message hit;
+  upstream takes the best match, then the user's words. Parity compares titles and sources in order
   for three queries on one thread, so this gap is not covered there.
 - `conn_thread_organize`: the own agent's settle mid-turn waits in the background for the run
-  (`settleAfterRun`, 24 h, at most one wait per thread). It does not check T3's "a watch
+  (`settleAfterRun`, 24 h, at most one wait per thread). It does not check upstream's "a watch
   started after the request keeps the thread active".
 - Delegation: `delegate_task` dispatches the engine's `delegated_task.request`, which makes the
   child (lineage `subagent`) and wakes the parent (`always`; `settled_only` for `mode: wait`,
   upgraded when the wait gives up). Task ids are `node:delegated-task:<commandId>`.
-  `isolation: worktree` (T3 `OrchestratorMcpService.delegate`): the tool resolves the parent
-  checkout's `HEAD` (refused with T3's texts when there is none, or when the project root lacks
+  `isolation: worktree` (upstream `OrchestratorMcpService.delegate`): the tool resolves the parent
+  checkout's `HEAD` (refused with upstream's texts when there is none, or when the project root lacks
   that commit), and sends `workspaceStrategy {type: worktree, baseRef: <sha>}`. The engine
   makes the child's worktree on a temporary `conn/<8 hex>` branch before the command commits,
   binds the child thread to it, and removes it again when the command is refused or was
   already accepted. Then the project's `runOnWorktreeCreate` script starts in the child's
-  terminal, as the worktree handoff starts it. Not as T3: the script does not hold the child
+  terminal, as the worktree handoff starts it. Not as upstream: the script does not hold the child
   back, and the branch keeps its temporary name (no generated name, as in a worktree launch).
   Remote targets: see "Linked environments".
 - `orchestrator_capabilities`: no option descriptors, favourites or model preferences.
-- `send_to_user` stores nothing, as in T3: the provider records the call as a `dynamic_tool`
+- `send_to_user` stores nothing, as in upstream: the provider records the call as a `dynamic_tool`
   item, and the client shows its `sentMessage`. Our engine sends tool items whole (no wire
   projection, no bounded history yet), so the item reaches the client with its output.
 - Results keep the TS keys; serde_json sorts keys, so the `text` copy orders them differently.
 - Device tools (`tools/devices.rs`): the logic is `conn_devices::tool_api`; a thread has the
   `device` capability when its provider session started with device support and agent access
-  on, as T3 grants it.
+  on, as upstream grants it.
 
-A tool we do not serve is not listed: an unknown tool is `-32602 Tool 'x' not found`, as the T3
+A tool we do not serve is not listed: an unknown tool is `-32602 Tool 'x' not found`, as the upstream
 server answers a hidden one.
 
 ### All 88 tools
@@ -286,8 +286,8 @@ port). Reference: `PeerForwarding.ts`, `McpToolAccess.routed`, the link handlers
   sessions; agents cannot create or forget links, so
   `conn_environment_unlink` is absent from the served tools.
   `conn_environment_preferences_update` patches the settings; `conn_environment_read` reports them
-  over T3's defaults (`src/preference-defaults.json`).
-- Remote delegation (`src/remote_tasks.rs`, T3's `RemoteDelegation.ts`): `delegate_task` with
+  over upstream's defaults (`src/preference-defaults.json`).
+- Remote delegation (`src/remote_tasks.rs`, upstream's `RemoteDelegation.ts`): `delegate_task` with
   `target.environmentId` launches the child there with the peer-to-peer `delegate_task_launch`
   (`src/delegate-launch.json`, never listed), whose `delegatedFrom` names the parent. There it
   keeps that parent for any client that may start threads, an Orbit held session included. A
@@ -309,7 +309,7 @@ port). Reference: `PeerForwarding.ts`, `McpToolAccess.routed`, the link handlers
 `tools.implemented` is the served set. `agent_texts_name_only_known_unserved_tools` checks
 which unserved tools the agent instructions mention.
 
-**`conn_background_wait`** (`tools/background.rs`; T3: `toolkits/orchestrator/handlers.ts`,
+**`conn_background_wait`** (`tools/background.rs`; upstream: `toolkits/orchestrator/handlers.ts`,
 `ThreadManagementService.awaitBackgroundTasks`): `actsAsCaller`, so a live thread caller only.
 `taskIds` holds 1 to 20 strings, each trimmed as JavaScript trims; a blank one is `-32602`
 (`Expected a non-blank string` at its index). `waiting` defaults to `true`. The engine
@@ -317,7 +317,7 @@ which unserved tools the agent instructions mention.
 thread, with a 15 s limit; Claude marks (or clears) the ids on its roster and reports it, so
 the thread stays Working. Codex marks the running background commands the ids name (process
 id or item id) and reports them as awaited commands until each ends and asks for its wake. The answer is `{matched, unmatched}`: matched ids once each, the
-others in the given order. Refusals, with T3's messages: no live session `orchestration_error`
+others in the given order. Refusals, with upstream's messages: no live session `orchestration_error`
 (`unavailable`); a provider without a roster (Grok) `invalid_request`
 (`unsupported`); marking that matches nothing `invalid_request` (`unmatched`); a provider
 failure or timeout `orchestration_error` (`failed`). Clearing that matches nothing succeeds.
@@ -341,7 +341,7 @@ To serve one: add its name to `tools.implemented`, its definition to `src/catalo
 From Orbit `origin/main` at `77f6bf5c22` (read by ref; the local checkout is older).
 
 - **MCP (planned Swamp `t3` driver)** — `docs/reference/development-containers.md`, "Swamp drives
-  T3": `POST <url>/mcp`, `Authorization: Bearer <Orbit Swamp session>`; `conn_project_list` (the
+  upstream": `POST <url>/mcp`, `Authorization: Bearer <Orbit Swamp session>`; `conn_project_list` (the
   project at `/srv/workspace`); `conn_thread_launch` (`projectId, title, message, modelSelection
   {instanceId, model, options:{effort}}, runtimeMode: full-access, interactionMode: default,
   workspaceStrategy:{type: root}, clientRequestId: operation-<id>`); `conn_thread_send`
@@ -356,7 +356,7 @@ From Orbit `origin/main` at `77f6bf5c22` (read by ref; the local checkout is old
 - **HTTP** — `GET /.well-known/conn/environment` (readiness, 30 × 1 s, `instance-container-phase.yml:866`;
   `HttpT3ServerClient.php:56`); `GET /api/auth/session` (`:72`, `instance-container-phase.yml:922`);
   `POST /api/auth/clients/revoke` and `/api/auth/pairing-links/revoke` (`workflow-operation-conn-pairing-revoke.yaml:148,197`).
-- **CLI** — `t3 auth session issue --label "Orbit Gateway"|"Orbit Swamp"
+- **CLI** — `t3 auth session issue --label "Orbit Hub"|"Orbit Swamp"
   --token-only` (stdout: the token only, `:917`).
 - **Start** — `t3 serve --host=0.0.0.0 --port=3773 --no-browser` as `agent`, state in
   `~/.t3/userdata`, `settings.json` merged with `linkedEnvironmentsEnabled: true`
@@ -379,7 +379,7 @@ build is commit `35cfdba72b`). macOS arm64, release profile, `ps` RSS and `footp
 about 0.12 MB per open session: each session runs a worker task with its own channels until 5
 idle minutes pass. Agents keep a session per CLI process and Swamp may open one per step, so that
 is the cost that grows. It also always answers over SSE. Ours is about 300 lines (`transport.rs`,
-`sessions.rs`). We keep ours. Revisit when T3 moves to a protocol revision we do not serve;
+`sessions.rs`). We keep ours. Revisit when upstream moves to a protocol revision we do not serve;
 `35cfdba72b` shows the SDK wiring.
 
 ## Checks and drift
@@ -397,7 +397,7 @@ subagent })` returns an `McpServerEntry { url, authorization, .. }` for one prov
 
 - Claude: `entry.claude_server()` is the `mcpServers["conn"]` value (`type: http`, `url`,
   `headers.Authorization`, `timeout` 65 min); `entry.claude_mcp_config()` is the whole
-  `--mcp-config` JSON. Pre-approve `mcp__conn__*` as the T3 adapter does.
+  `--mcp-config` JSON. Pre-approve `mcp__conn__*` as the upstream adapter does.
 - Codex: the provider writes `mcp_servers.conn` (wait tool disabled) and
   `mcp_servers.conn-direct` (only `conn_thread_wait`, out of code mode) into its thread
   config (`conn-provider-codex/src/launch.rs`).
@@ -430,7 +430,7 @@ Effect decodes `create_threads`' `threads`.
 `html_render` publishes a finished page to the calling thread. It is hidden from outside
 clients and checks that the caller still owns a live run. Plan mode may pass inline HTML;
 only full-access threads may pass a file path. The files service prepares the page and saves
-its attachment. The result is the normal client render reference and T3's success message.
+its attachment. The result is the normal client render reference and upstream's success message.
 `html_preview` runs on the server without the session’s `preview` capability. Delegated
 children can use it and ask their parent to publish with `html_render`.
 
@@ -445,7 +445,7 @@ panel request or contacting a tab. With access, the [desktop relay](../conn-prev
 navigates the thread’s tab to `url` or selects the tab named by `tabId`. Either makes that
 tab current for the agent.
 
-`mcp_call` and `mcp_connect` go through the same panel broker, with T3's 90-second action
+`mcp_call` and `mcp_connect` go through the same panel broker, with upstream's 90-second action
 timeout.
 
 ## Test logins and database panel
@@ -458,5 +458,5 @@ capability, captured from global or project “Agent browser access” at sessio
 
 `database_query` sends the SQL and connection name to the existing desktop panel broker,
 waits up to 90 seconds, and returns the desktop's result with `shownOn`. The desktop owns
-read-only enforcement, query limits and the 20-row preview, as in T3. The Linux server
+read-only enforcement, query limits and the 20-row preview, as in upstream. The Linux server
 opens no database connection and needs no database driver. No desktop means a clear error.

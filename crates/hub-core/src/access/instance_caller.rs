@@ -10,8 +10,8 @@
 //! - the route is an annotation route ([`ROUTES`]).
 //!
 //! The header only narrows. The call still acts as its node ([`super::Caller`]) under every access check that node
-//! meets, and the handlers narrow it further to the Instance ([`InstanceCaller`]). A header the Gateway cannot vouch
-//! for is refused, never ignored: a container that reaches the Gateway as its host node cannot name an Instance.
+//! meets, and the handlers narrow it further to the Instance ([`InstanceCaller`]). A header the Hub cannot vouch
+//! for is refused, never ignored: a container that reaches the Hub as its host node cannot name an Instance.
 
 use axum::http::{HeaderMap, StatusCode};
 
@@ -63,7 +63,7 @@ impl InstanceCaller {
     }
 }
 
-/// The refusal for every Instance call the Gateway does not vouch for. It never says which check failed.
+/// The refusal for every Instance call the Hub does not vouch for. It never says which check failed.
 #[must_use]
 pub fn refused() -> ApiError {
     ApiError::new(

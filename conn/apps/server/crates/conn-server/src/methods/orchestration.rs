@@ -396,7 +396,7 @@ async fn replay_drafts(
     Ok(removed)
 }
 
-/// T3's `withCreationProvenance` (`ws.ts`): a client's command is the user's. Only the server
+/// Upstream's `withCreationProvenance` (`ws.ts`): a client's command is the user's. Only the server
 /// stamps a link's origin, folds in a first message, or names an agent that sent a message,
 /// so a client cannot. The engine then refuses a user's notice or delegated result.
 fn with_creation_provenance(command: &mut Command) {
@@ -427,7 +427,7 @@ mod tests {
     use conn_engine::{EngineConfig, ProjectConfig, SqliteEngine};
     use serde_json::json;
 
-    /// T3's `withCreationProvenance`: only the server folds a first message into a create, so a
+    /// Upstream's `withCreationProvenance`: only the server folds a first message into a create, so a
     /// client's `initialMessage` is dropped and cannot skip admission; a client's message is
     /// the user's.
     #[tokio::test(flavor = "current_thread")]

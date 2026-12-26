@@ -2,7 +2,7 @@
 //! completes on a Claude instance set to `beforeCacheExpires`, a timer waits until shortly
 //! before the cache of the run's last request expires and sends `/compact` as a server turn.
 //! At the deadline every condition is checked again; a newer completed run takes the timer
-//! over. Timers live in memory, as T3's, so a restart skips the ones still waiting.
+//! over. Timers live in memory, as upstream's, so a restart skips the ones still waiting.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -280,7 +280,7 @@ impl IdleCompaction {
                 run_id = latest["id"].as_str().unwrap_or_default().to_owned();
                 continue;
             }
-            // The shell adds the thread's pull request watches; T3's window passes no links
+            // The shell adds the thread's pull request watches; upstream's window passes no links
             // to `derivePendingBackgroundWork` (`IdleCompaction.ts:75`), so they do not count.
             let pending: Vec<Value> = match self.engine.thread_shell(thread_id.to_owned()).await {
                 Ok(Some(shell)) => shell["pendingBackgroundTasks"]

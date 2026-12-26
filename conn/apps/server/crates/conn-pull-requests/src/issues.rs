@@ -1,4 +1,4 @@
-//! `issues.*`: T3's `IssueService` for GitHub, on the panel's projects and pinned credentials.
+//! `issues.*`: upstream's `IssueService` for GitHub, on the panel's projects and pinned credentials.
 //! A project's issues live in its GitHub repository (`resolveGitHostBinding`); another
 //! repository on the same host is read through it and marked read-only.
 //!
@@ -274,7 +274,7 @@ impl Panel {
     /// `list`: every GitHub repository the projects check out, each scope read once.
     async fn issue_list(&self, input: &Value) -> Result<Value, Failure> {
         let supported = self
-            // An absent projectId lists every project, as in T3.
+            // An absent projectId lists every project, as in upstream.
             .projects(&match input.get("projectId").filter(|id| !id.is_null()) {
                 Some(id) => json!({ "projectId": id }),
                 None => json!({}),

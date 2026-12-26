@@ -1,4 +1,4 @@
-//! A Gateway restart in the middle of an Operation: the first Gateway stops while its order is with the agent, the
+//! A Hub restart in the middle of an Operation: the first Hub stops while its order is with the agent, the
 //! second one, on the same database file, starts again. A durable Operation (`node.add`, `instance.create`,
 //! `instance.deploy`, `instance.transfer`, `node.converge`, `node.role_relocate`) resumes from its input, steps and
 //! records and finishes, and the agent carried out each order once: the order sent again is answered from its journal.
@@ -34,7 +34,7 @@ const VPN_PEER_KEY: &str = "PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPA=";
 /// The install id of every agent swap the fake agent starts.
 const SWAP: &str = "6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b";
 
-/// The agent's answer to each action, as far as the Gateway reads it.
+/// The agent's answer to each action, as far as the Hub reads it.
 fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     if kind == action::WEBSOCKET_LISTENER && params["listener"]["address"] == UNREACHABLE_LISTENER {
         return Err("the registry did not reach Reverb".into());
@@ -122,7 +122,7 @@ fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError>
     })
 }
 
-/// What the second Gateway makes of the Operation the first one left running.
+/// What the second Hub makes of the Operation the first one left running.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum After {
     /// A durable job resumes: it sends its order again, the agent answers from its journal, and it succeeds.
@@ -134,8 +134,8 @@ enum After {
     RolledBack,
 }
 
-/// Runs the request `setup` answers on a Gateway and stops that Gateway while the agent holds the receipt of its
-/// order; then starts the Gateway again on the same file, resumes, and hands `check` the finished Operation and every
+/// Runs the request `setup` answers on a Hub and stops that Hub while the agent holds the receipt of its
+/// order; then starts the Hub again on the same file, resumes, and hands `check` the finished Operation and every
 /// order the agent carried out. The Operation is short: it ends interrupted.
 fn interrupted_during(
     setup: impl AsyncFnOnce(&Agent) -> (Method, String, Option<Value>),
@@ -150,8 +150,8 @@ fn interrupted_during(
     );
 }
 
-/// A durable Operation across a restart, where `setup` also sees the first Gateway's state and `between` the second
-/// one's before it resumes: the node reports and heartbeats each Gateway holds in memory.
+/// A durable Operation across a restart, where `setup` also sees the first Hub's state and `between` the second
+/// one's before it resumes: the node reports and heartbeats each Hub holds in memory.
 fn restart_with(
     setup: impl AsyncFnOnce(&Agent, &TestState) -> (Method, String, Option<Value>),
     between: impl AsyncFnOnce(&TestState),
@@ -161,7 +161,7 @@ fn restart_with(
 }
 
 /// The agent holds the receipts of orders of `held` from its Nth (1-based) order of that kind on (every receipt when
-/// `None`): the first Gateway stops once the agent carried out the Nth order of that kind.
+/// `None`): the first Hub stops once the agent carried out the Nth order of that kind.
 fn restart(
     after: After,
     held: Option<(&str, usize)>,
@@ -209,7 +209,7 @@ fn restart(
         assert_eq!(op["data"]["status"], "running");
         id
     }));
-    // The first Gateway's runtime is gone, and its job with it: the receipt never reached it.
+    // The first Hub's runtime is gone, and its job with it: the receipt never reached it.
     agent.hold(false);
 
     let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
@@ -508,7 +508,7 @@ fn node_converge_resumes_with_the_plan_it_stored() {
             report(state, &[]).await;
             (Method::POST, "/api/v1/nodes/n/converge".into(), None)
         },
-        // The new Gateway hears ripgrep installed (by the order in flight). A plan made now would send jq alone, and
+        // The new Hub hears ripgrep installed (by the order in flight). A plan made now would send jq alone, and
         // the agent's journal would answer for both: ripgrep would never be recorded.
         async |state| report(state, &["ripgrep"]).await,
         async |done, runs| {
@@ -525,7 +525,7 @@ fn node_converge_resumes_with_the_plan_it_stored() {
 }
 
 #[test]
-#[ignore = "starts a Gateway test process and interrupts it with SIGKILL"]
+#[ignore = "starts a Hub test process and interrupts it with SIGKILL"]
 fn node_converge_resumes_after_sigkill() {
     use std::{io::Write as _, os::unix::process::ExitStatusExt as _, process::Stdio};
 
@@ -582,10 +582,10 @@ fn node_converge_resumes_after_sigkill() {
                     return serde_json::from_str(data).unwrap();
                 }
             }
-            panic!("Gateway exited before the agent held a receipt");
+            panic!("Hub exited before the agent held a receipt");
         })
         .await
-        .expect("Gateway should issue the converge order");
+        .expect("Hub should issue the converge order");
         child.start_kill().unwrap();
         assert_eq!(child.wait().await.unwrap().signal(), Some(9));
         data
@@ -629,7 +629,7 @@ fn converge_of_several_nodes_resumes_and_each_node_converges_once() {
             let body = json!({"nodes": ["n", "db2"]});
             (Method::POST, "/api/v1/nodes/converge".into(), Some(body))
         },
-        // The new Gateway hears `n` report, so it compares the bridge its server and listener bind.
+        // The new Hub hears `n` report, so it compares the bridge its server and listener bind.
         async |state| report(state, &[]).await,
         async |done, runs| {
             let mut nodes: Vec<_> = runs
@@ -662,7 +662,7 @@ fn a_converge_that_stored_no_plan_plans_from_the_next_report() {
     laravel::testing::__run(app.scope(async || {
         let state = state(&app).await;
         fleet(&agent).await;
-        // A Gateway that stopped right after it recorded the Operation.
+        // A Hub that stopped right after it recorded the Operation.
         let op = crate::operations::record(
             "n",
             crate::operations::kind::NODE_CONVERGE,
@@ -696,7 +696,7 @@ fn a_resumed_converge_with_an_empty_plan_rebinds_from_the_next_report() {
         ddb::set_server_active(server.id, "10.0.0.7", None, Utc::now())
             .await
             .unwrap();
-        // A Gateway that stopped after it recorded a plan with no work.
+        // A Hub that stopped after it recorded a plan with no work.
         let op = crate::operations::record(
             "n",
             crate::operations::kind::NODE_CONVERGE,
@@ -709,7 +709,7 @@ fn a_resumed_converge_with_an_empty_plan_rebinds_from_the_next_report() {
             .await
             .unwrap();
         crate::operations::resume(&state).await.unwrap();
-        // The node's next report reaches the new Gateway a moment later.
+        // The node's next report reaches the new Hub a moment later.
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         report(&state, &[]).await;
         let done = finished(&state, &op.id.to_string()).await;
@@ -775,7 +775,7 @@ fn a_resumed_converge_without_a_node_state_rebinds_rather_than_drop_a_rebind() {
     }));
 }
 
-/// `node.converge` names each database server on the node with the Gateway's status, so the agent starts only the
+/// `node.converge` names each database server on the node with the Hub's status, so the agent starts only the
 /// containers of active servers again: never one whose create failed.
 #[test]
 fn node_converge_names_each_database_server_with_its_status() {
@@ -822,17 +822,17 @@ fn node_converge_names_each_database_server_with_its_status() {
     }));
 }
 
-/// What a node.add across a Gateway restart came to.
+/// What a node.add across a Hub restart came to.
 struct NodeAdd {
     id: String,
     done: Value,
     runs: Vec<Run>,
     resent: Vec<String>,
-    /// The SSH steps both Gateways ran.
+    /// The SSH steps both Hubs ran.
     bootstraps: usize,
     /// Each role of `n` with its status, after the Operation.
     roles: Vec<(String, String)>,
-    /// The NATS key the SSH step installed, and the one the Gateway holds at the end.
+    /// The NATS key the SSH step installed, and the one the Hub holds at the end.
     installed_key: String,
     stored_key: Option<String>,
 }
@@ -847,8 +847,8 @@ async fn agent_heartbeat(agent: &Agent) {
         .unwrap();
 }
 
-/// Adds node `n` with `roles` on a Gateway whose agent holds the receipts of `held` and heartbeats when
-/// `heartbeat_first` is set; stops that Gateway once `stopped` holds for the Operation, then starts it again on the same
+/// Adds node `n` with `roles` on a Hub whose agent holds the receipts of `held` and heartbeats when
+/// `heartbeat_first` is set; stops that Hub once `stopped` holds for the Operation, then starts it again on the same
 /// file. If the agent already joined, restart after the check-in deadline with no fresh presence entry.
 fn node_add_across_a_restart(
     roles: &[&str],
@@ -905,7 +905,7 @@ fn node_add_across_a_restart(
         let op: uuid::Uuid = id.parse().unwrap();
         let mut beat = false;
         for _ in 0..500 {
-            // The agent runs with node.add's key once the Gateway issued it.
+            // The agent runs with node.add's key once the Hub issued it.
             if heartbeat_first
                 && !beat
                 && db::get_node("n").await.unwrap().unwrap().nats_key.is_some()
@@ -920,7 +920,7 @@ fn node_add_across_a_restart(
         }
         assert!(
             stopped(&agent, op).await,
-            "the first Gateway never reached the stop"
+            "the first Hub never reached the stop"
         );
         if !heartbeat_first {
             agent.wait_for_held_receipt().await;
@@ -945,7 +945,7 @@ fn node_add_across_a_restart(
         }
         id
     }));
-    // The first Gateway's runtime is gone, and its job with it.
+    // The first Hub's runtime is gone, and its job with it.
     agent.hold(false);
     agent.drain_pending();
 
@@ -1002,7 +1002,7 @@ fn assert_added_once(add: &NodeAdd, roles: &[&str]) {
         "the resumed node.add logged in over SSH again"
     );
     assert_eq!(add.done["result"]["roles_added"], json!(roles));
-    // The key the agent runs with is the one the Gateway holds: no second key after the SSH step.
+    // The key the agent runs with is the one the Hub holds: no second key after the SSH step.
     assert_eq!(add.stored_key.as_deref(), Some(add.installed_key.as_str()));
     let setup = of(&add.runs, action::NODE_SETUP);
     assert_eq!(setup.len(), 1);
@@ -1230,7 +1230,7 @@ fn resumed_node_add_holds_the_per_node_lock() {
         assert_eq!(res["error"]["code"], "operation.target_busy");
     }));
 
-    // Release node.setup and finish node.add on a third Gateway instance.
+    // Release node.setup and finish node.add on a third Hub instance.
     agent.hold(false);
     let third = app();
     laravel::testing::__run(third.scope(async || {
@@ -1402,14 +1402,14 @@ fn online_node_remove_keeps_node_and_records_when_a_role_removal_refuses() {
     }));
 }
 
-/// Finding 2 regression test: an `instance.transfer` whose rollback is cut short by a Gateway
+/// Finding 2 regression test: an `instance.transfer` whose rollback is cut short by a Hub
 /// restart finishes the rollback, keeps the Instance on the source node (never sending
 /// `instance.destroy` to the source), and reports `failed` — even when the transient failure that
 /// triggered the rollback has cleared before the restart.
 #[test]
 fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fails() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    /// The destination's wake fails until the first Gateway stops: a transient failure before cutover.
+    /// The destination's wake fails until the first Hub stops: a transient failure before cutover.
     static DESTINATION_WAKE_FAILS: AtomicBool = AtomicBool::new(true);
 
     fn transfer_answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
@@ -1503,7 +1503,7 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
             production: None,
         };
 
-        // Hold rollback's restore order so the first Gateway stops mid-rollback, AFTER rollback
+        // Hold rollback's restore order so the first Hub stops mid-rollback, AFTER rollback
         // has already destroyed the destination container.
         agent.hold_kind(action::INSTANCE_TRANSFER_RESTORE);
         let op = operations::start(
@@ -1622,13 +1622,13 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
 }
 
 /// A single-node production `instance.transfer` whose destination import fails, and whose rollback is cut short by a
-/// Gateway restart while the source restore is with the agent, finishes the rollback after the restart: the destination's
+/// Hub restart while the source restore is with the agent, finishes the rollback after the restart: the destination's
 /// partial release goes once, the source's live release is restored with its routes and readiness, no forward step
 /// replays, and the Instance keeps its live and old releases on the source.
 #[test]
 fn instance_transfer_production_resumed_mid_rollback_restores_the_source_release() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    /// The destination's readiness check fails until the first Gateway stops.
+    /// The destination's readiness check fails until the first Hub stops.
     static IMPORT_FAILS: AtomicBool = AtomicBool::new(true);
     const LIVE: &str = "1111111111111111111111111111111111111111";
     const OLD: &str = "0000000000000000000000000000000000000000";
@@ -1824,7 +1824,7 @@ fn instance_transfer_production_resumed_mid_rollback_restores_the_source_release
     }));
 }
 
-/// A Gateway restart while the destination imports the server: the resumed transfer sends the same import again, the
+/// A Hub restart while the destination imports the server: the resumed transfer sends the same import again, the
 /// agent answers it from its journal, and the move goes on to the switch, the attached Instance's rebind and the source's
 /// retire, each once.
 #[test]
@@ -1899,7 +1899,7 @@ fn instance_create_resumed_mid_rollback_stays_failed_and_keeps_route_withdrawn()
         .await
         .unwrap()
         .unwrap();
-        // Route was still pending when Gateway crashed after recording rollback.start & rollback.status.
+        // Route was still pending when Hub crashed after recording rollback.start & rollback.status.
         let op = operations::record(
             "n",
             operations::instances::CREATE,
@@ -2045,7 +2045,7 @@ fn online_node_remove_removes_active_and_failed_roles_together() {
 
 /// Finding 2: when `role.remove` succeeds for `app-dev` and `websocket` and then `node.remove`
 /// refuses, both roles and the `websocket_nodes` row are already deleted from SQLite so the
-/// Gateway never keeps routing to removed software, while the node stays and its claim is freed.
+/// Hub never keeps routing to removed software, while the node stays and its claim is freed.
 #[test]
 fn online_node_remove_deletes_removed_roles_and_websocket_nodes_when_node_remove_refuses() {
     fn refuse_node_remove(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
@@ -2269,7 +2269,7 @@ fn database_create_wire_order_seals_owner_password_and_opens_for_the_agent() {
 }
 
 #[test]
-fn every_order_kind_sent_by_the_gateway_seals_all_secret_fields_on_the_wire() {
+fn every_order_kind_sent_by_the_hub_seals_all_secret_fields_on_the_wire() {
     let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(|_, _| Ok(json!({})));
@@ -2456,11 +2456,11 @@ fn secret_bearing_endpoints_emit_no_plain_secrets_on_the_wire() {
     }));
 }
 
-/// The attachments travel in the `instance.create` order, which the node carries out before the setup steps: a Gateway
+/// The attachments travel in the `instance.create` order, which the node carries out before the setup steps: a Hub
 /// that stops while the node attaches resends the same order with the same attachments, and records them once the node
 /// answers.
 #[test]
-fn instance_create_resumes_mid_attach_after_gateway_restart() {
+fn instance_create_resumes_mid_attach_after_hub_restart() {
     restart(
         After::Resumed,
         Some((action::INSTANCE_CREATE, 1)),
@@ -2708,10 +2708,10 @@ fn production_branch_head_deploy_resumes_with_its_recorded_commit_after_a_new_pu
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(reached(), "first Gateway never sent instance.deploy");
+        assert!(reached(), "first Hub never sent instance.deploy");
         (op_id, id)
     }));
-    // Gateway stops; a new commit `commit_b` is pushed to `main` before the restart.
+    // Hub stops; a new commit `commit_b` is pushed to `main` before the restart.
     agent.hold(false);
 
     let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
@@ -2871,12 +2871,12 @@ fn a_short_operation_keeps_its_secret_out_of_the_database() {
     );
 }
 
-/// One Gateway restart in the middle of a `node:role:relocate` from `src` to `dst`.
+/// One Hub restart in the middle of a `node:role:relocate` from `src` to `dst`.
 struct RelocateInterrupt {
     role: &'static str,
-    /// The agent holds receipts from the Nth order of this kind on: the first Gateway stops there.
+    /// The agent holds receipts from the Nth order of this kind on: the first Hub stops there.
     held: (&'static str, usize),
-    /// The step the relocation recorded last before the Gateway stopped.
+    /// The step the relocation recorded last before the Hub stopped.
     recorded: &'static str,
     /// A later step it had not recorded yet.
     unrecorded: &'static str,
@@ -2985,8 +2985,8 @@ async fn relocation_fleet(agent: &Agent, role: &str, target: &str, domain: &str)
     }
 }
 
-/// A Gateway restart after each step a `websocket` or `ingress` relocation records, forward and in its rollback: the
-/// restarted Gateway retakes both nodes, sends the order it was waiting on again under the same id, carries out every
+/// A Hub restart after each step a `websocket` or `ingress` relocation records, forward and in its rollback: the
+/// restarted Hub retakes both nodes, sends the order it was waiting on again under the same id, carries out every
 /// other order once and in order, and ends with the role on exactly one node.
 #[test]
 fn relocate_resumes_cleanly_after_prepare_cutover_and_rollback_interrupts() {
@@ -3132,7 +3132,7 @@ fn relocate_resumes_cleanly_after_prepare_cutover_and_rollback_interrupts() {
                 )
             },
             async |_| {
-                // Presence lives in each Gateway's memory: the restarted one hears the nodes again.
+                // Presence lives in each Hub's memory: the restarted one hears the nodes again.
                 for node in ["src", "dst", "apps"] {
                     crate::presence::test_seen(node, "0.1.0", Utc::now())
                         .await
@@ -3224,8 +3224,8 @@ fn relocate_resumes_cleanly_after_prepare_cutover_and_rollback_interrupts() {
     }
 }
 
-/// A Gateway restart while an `app-dev` relocation prepares the target, moves its first or second Instance (before and
-/// after that Instance's own cutover), and retires the source: the restarted Gateway goes on with the Instance it was
+/// A Hub restart while an `app-dev` relocation prepares the target, moves its first or second Instance (before and
+/// after that Instance's own cutover), and retires the source: the restarted Hub goes on with the Instance it was
 /// moving under the same order ids, moves every Instance once and in order, and ends with all of them and the role on
 /// the target.
 #[test]
@@ -3310,8 +3310,8 @@ fn relocate_resumes_cleanly_while_app_dev_instances_move() {
     }
 }
 
-/// A Gateway restart while an `app-prod` relocation prepares the target, moves its first or second production Instance,
-/// and retires the source: the restarted Gateway goes on with the Instance it was moving under the same order ids and
+/// A Hub restart while an `app-prod` relocation prepares the target, moves its first or second production Instance,
+/// and retires the source: the restarted Hub goes on with the Instance it was moving under the same order ids and
 /// its recorded transfer plan, moves every Instance once and in order, and ends with all of them and the role on the
 /// target.
 #[test]
@@ -3451,8 +3451,8 @@ const VPN_MOVED: &[&str] = &[
     "src vpn.hub-retire.retire-hub",
 ];
 
-/// A Gateway restart while a `vpn` relocation stages, fences, switches, verifies, records the role on the target,
-/// confirms and retires the old hub: the restarted Gateway sends the order it waited on again under the same id (the
+/// A Hub restart while a `vpn` relocation stages, fences, switches, verifies, records the role on the target,
+/// confirms and retires the old hub: the restarted Hub sends the order it waited on again under the same id (the
 /// staged switches keep their deadline), carries out every other order once and in order, never removes a role, and
 /// ends with one active hub on the target and `dns` still on the source.
 #[test]

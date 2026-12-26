@@ -30,8 +30,8 @@ pub enum Error {
     /// The endpoint must be a URL without embedded credentials, query, or fragment.
     #[error("invalid Vaultwarden server URL")]
     InvalidServer,
-    /// The Gateway is missing its deployment settings for the pinned CLI.
-    #[error("configure ORBIT_BW_PATH and ORBIT_BW_SHA256 on the Gateway")]
+    /// The Hub is missing its deployment settings for the pinned CLI.
+    #[error("configure ORBIT_BW_PATH and ORBIT_BW_SHA256 on the Hub")]
     Deployment,
     /// The personal API key authenticated a different account.
     #[error("the Vaultwarden API key belongs to a different account")]
@@ -169,7 +169,7 @@ pub trait Vaultwarden {
     fn sync(&mut self) -> Result<(), Error>;
 }
 
-/// Runs a deployment-pinned official Bitwarden CLI on the Gateway host.
+/// Runs a deployment-pinned official Bitwarden CLI on the Hub host.
 pub struct BwRunner {
     binary: PathBuf,
     expected_sha256: [u8; 32],

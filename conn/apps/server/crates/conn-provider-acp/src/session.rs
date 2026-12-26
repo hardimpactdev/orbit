@@ -1,4 +1,4 @@
-//! [`AcpSession`]: one engine session = one agent process and one ACP session, as T3 runs one
+//! [`AcpSession`]: one engine session = one agent process and one ACP session, as upstream runs one
 //! `AcpSessionRuntime` per adapter session.
 //!
 //! All mapper changes and the deliveries they cause happen under one async mutex, so events
@@ -60,7 +60,7 @@ const MAX_ECHO_BUFFER_BYTES: usize = 256 * 1024;
 /// Separators an ACP agent may use when concatenating multi-block text prompts in echoes.
 const ECHO_SEPARATORS: [&str; 3] = ["", "\n", "\n\n"];
 
-/// The cap on the first prompt's wait for the profile's MCP servers (T3: 10 seconds).
+/// The cap on the first prompt's wait for the profile's MCP servers (upstream: 10 seconds).
 const PROFILE_MCP_WAIT: Duration = Duration::from_secs(10);
 /// How often that wait asks agy (tightened from 250 ms to 40 ms so ready servers unblock promptly).
 const PROFILE_MCP_POLL: Duration = Duration::from_millis(40);
@@ -74,7 +74,7 @@ pub(crate) struct Spawned {
     pub writer: StdinWriter,
     pub events: mpsc::Receiver<ProcEvent>,
     /// Antigravity: the `--log-file` of this agy process, when the profile listed enabled MCP
-    /// servers at the spawn (T3's `profileMcpLogFile`).
+    /// servers at the spawn (upstream's `profileMcpLogFile`).
     pub profile_mcp_log: Option<std::path::PathBuf>,
     /// Ends the agent. `Kill` at session close, `Terminate` for Stop's hard restart.
     pub stop: Box<dyn FnOnce(StopKind) -> BoxFuture<'static, ()> + Send>,
@@ -95,7 +95,7 @@ impl Spawned {
     }
 }
 
-/// How a runtime ends (T3 `AcpSessionRuntime`, owned detached process group).
+/// How a runtime ends (upstream `AcpSessionRuntime`, owned detached process group).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopKind {
     /// The scope finalizer: SIGKILL to the process group, no end of input first.
@@ -136,10 +136,10 @@ pub(crate) type Spawner = Arc<dyn Fn() -> Result<Spawned, SpawnError> + Send + S
 /// Why a [`Spawner`] started no agent.
 #[derive(Debug)]
 pub(crate) enum SpawnError {
-    /// A step the server owns before the spawn failed: T3's `ProviderSetupError`, whose text
+    /// A step the server owns before the spawn failed: upstream's `ProviderSetupError`, whose text
     /// the user sees.
     Setup(&'static str),
-    /// The process did not start (T3's spawn error, shown as a fixed text).
+    /// The process did not start (upstream's spawn error, shown as a fixed text).
     Io(std::io::Error),
 }
 
@@ -150,9 +150,9 @@ impl From<std::io::Error> for SpawnError {
 }
 
 pub(crate) struct Config {
-    /// `None` holds streamed text until the segment closes, as T3's paused test clock does.
+    /// `None` holds streamed text until the segment closes, as upstream's paused test clock does.
     pub flush_interval: Option<Duration>,
-    /// `ACP_DEFERRED_FINALIZE_DEBOUNCE` (3 s); the replay shortens it, as T3's test clock
+    /// `ACP_DEFERRED_FINALIZE_DEBOUNCE` (3 s); the replay shortens it, as upstream's test clock
     /// skips it.
     pub finalize_debounce: Duration,
     #[cfg(feature = "fixture-replay")]
@@ -191,7 +191,7 @@ pub(crate) struct Config {
     pub lazy_session_new: bool,
 }
 
-/// What the agent reported about the session's catalog (T3's `ConfigOptionsUpdated` and
+/// What the agent reported about the session's catalog (upstream's `ConfigOptionsUpdated` and
 /// `AvailableCommandsUpdated` events).
 #[derive(Debug)]
 pub(crate) enum CatalogUpdate<'a> {
@@ -224,7 +224,7 @@ type StopFn = Box<dyn FnOnce(StopKind) -> BoxFuture<'static, ()> + Send>;
 
 /// Ends one agent and removes its files, once, whoever comes first: an explicit stop, or the
 /// drive task when the agent exited on its own. A later caller waits until the first is done,
-/// as T3's scope finalizer runs once whatever ended the scope.
+/// as upstream's scope finalizer runs once whatever ended the scope.
 struct Stopper {
     stop: std::sync::Mutex<Option<StopFn>>,
     done: tokio::sync::OnceCell<()>,
@@ -280,7 +280,7 @@ struct State<E: Env> {
     turn_prompt: Option<i64>,
     /// The running agy process's own log, until its first prompt has waited for the profile's
     /// `mcp_config.json` servers (`waitForAntigravityProfileMcpServers`). Stays when Stop ends
-    /// the wait, so the next turn on the same process waits again (T3's `profileMcpChecked`).
+    /// the wait, so the next turn on the same process waits again (upstream's `profileMcpChecked`).
     profile_mcp_log: Option<std::path::PathBuf>,
     /// Until attributable peer evidence arrives, the initial request could still fail as busy.
     initial_prompt: InitialPrompt,
@@ -364,7 +364,7 @@ struct State<E: Env> {
     ordered_calls: Vec<(i64, OrderedReply)>,
     /// `config_option_update`s seen: a write's reply older than one of them stays out.
     config_updates: u64,
-    /// T3's `startupMetadata`: metadata updates that arrived before the root session was
+    /// Upstream's `startupMetadata`: metadata updates that arrived before the root session was
     /// known, the latest per session and kind; the root's are applied once it is.
     startup_updates: Vec<Value>,
     /// Antigravity's open `update_steps` calls ([`crate::antigravity::update_steps_plan`]).
@@ -826,7 +826,7 @@ fn is_superseded_prompt_reply(result: &Result<Value, CallError>) -> bool {
 
 type OrderedReply = tokio::sync::oneshot::Sender<Result<Value, CallError>>;
 
-/// What a prompt carried (`promptParts`): recorded only when the prompt succeeds, as T3
+/// What a prompt carried (`promptParts`): recorded only when the prompt succeeds, as upstream
 /// records `promptInstructionStates` and `promptRuntimeInstructions` in the reply callback.
 #[derive(Debug, Default)]
 struct Delivery {
@@ -933,7 +933,7 @@ fn protocol_error(detail: impl Into<String>) -> ProviderError {
 pub(crate) enum OpenError {
     /// [`OpenControl::abort`] fired.
     Aborted,
-    /// The agent answered `method` with a JSON-RPC error (T3's `AcpRequestError`), with
+    /// The agent answered `method` with a JSON-RPC error (upstream's `AcpRequestError`), with
     /// what the flavor recognised in it (`Flavor::rpc_failure`).
     Rpc {
         method: &'static str,
@@ -969,10 +969,10 @@ impl From<OpenError> for ProviderError {
 /// `selectAcpAgentAuthMethod`: the configured method, else the first the agent can run itself
 /// (no `type`, or `agent`).
 ///
-/// **Deliberate difference from T3:** with no configured method, only a method the agent marks
-/// `_meta.external_provider: true` is chosen. T3 takes any untyped method, but Grok's plain
+/// **Deliberate difference from upstream:** with no configured method, only a method the agent marks
+/// `_meta.external_provider: true` is chosen. Upstream takes any untyped method, but Grok's plain
 /// `grok.com` method (no `type`, no `_meta`: a signed-out CLI without an auth provider) starts
-/// an interactive browser sign-in on `authenticate` and does not answer. T3 retired Grok before
+/// an interactive browser sign-in on `authenticate` and does not answer. Upstream retired Grok before
 /// it met this. Such an agent now gets the original "Authentication required" at once.
 fn select_auth_method<'a>(initialize: &'a Value, configured: Option<&str>) -> Option<&'a Value> {
     let methods = initialize["authMethods"].as_array()?;
@@ -985,10 +985,10 @@ fn select_auth_method<'a>(initialize: &'a Value, configured: Option<&str>) -> Op
     }
 }
 
-/// T3's session setup (`session/new`, `session/load`, `session/resume`, `session/fork`) with
+/// Upstream's session setup (`session/new`, `session/load`, `session/resume`, `session/fork`) with
 /// `authenticateAfterRequired`: when the agent answers "Authentication required" (-32000), it
 /// authenticates with the configured method, or the first external-provider method the agent
-/// runs itself (see [`select_auth_method`] for the difference from T3), and asks
+/// runs itself (see [`select_auth_method`] for the difference from upstream), and asks
 /// once more. Grok offers its external auth provider this way (`grok.com` with
 /// `_meta.external_provider`).
 pub(crate) async fn setup_call_authenticating(
@@ -1023,7 +1023,7 @@ pub(crate) async fn setup_call_authenticating(
     }
 }
 
-/// What to do about a failed setup call, by T3's `authenticateAfterRequired` with Conn's
+/// What to do about a failed setup call, by upstream's `authenticateAfterRequired` with Conn's
 /// external-provider rule ([`select_auth_method`]). Sessions and text generation share it.
 #[derive(Debug, PartialEq)]
 pub(crate) enum AuthAfterRequired {
@@ -1180,7 +1180,7 @@ impl AcpSession {
         let attachments: Vec<Value> = input.message.attachments.iter().map(to_json).collect();
         let image_blocks = inner.image_blocks(&attachments).await?;
         inner.check_abandoned(run_id)?;
-        // `compactThread`: T3's orchestrator sends `/compact` in any case as exactly
+        // `compactThread`: upstream's orchestrator sends `/compact` in any case as exactly
         // `/compact` to a flavor that compacts.
         let agent_compacts = if flavor.compact_via_advertised_command
             && attachments.is_empty()
@@ -1390,7 +1390,7 @@ impl AcpSession {
                     .iter()
                     .any(|s| s.name == "conn" && s.device_tools),
             };
-            // A compacted session gets T3's instructions and notes again.
+            // A compacted session gets upstream's instructions and notes again.
             let compaction_marker = state.mapper.compaction_marker();
             let compaction_epoch = state.mapper.compaction_epoch();
             let previous = if compaction_marker.is_some() {
@@ -1556,7 +1556,7 @@ impl AcpSession {
         Ok(())
     }
 
-    /// Starts the agent, `initialize`, then `session/new` (T3's `openSession` start).
+    /// Starts the agent, `initialize`, then `session/new` (upstream's `openSession` start).
     pub(crate) async fn open(
         config: Config,
         spawner: Spawner,
@@ -1569,7 +1569,7 @@ impl AcpSession {
     }
 
     /// [`Self::open`] with an abort and step reports. On any failure the agent is stopped
-    /// and its files are removed before this returns, as T3's scoped runtime does.
+    /// and its files are removed before this returns, as upstream's scoped runtime does.
     pub(crate) async fn open_with(
         config: Config,
         spawner: Spawner,
@@ -1789,7 +1789,7 @@ impl AcpSession {
         Ok(state.setup["configOptions"].clone())
     }
 
-    /// The driver published the session (T3's `onSessionStarted`): the catalog updates held
+    /// The driver published the session (upstream's `onSessionStarted`): the catalog updates held
     /// since the start reach the observer now, in order, and later ones as they come.
     pub(crate) async fn release_catalog_updates(&self) {
         let mut state = self.inner.state.lock().await;
@@ -1847,7 +1847,7 @@ impl AcpSession {
 }
 
 impl Inner {
-    /// T3's `waitForAntigravityProfileMcpServers` before a runtime's first prompt: agy loads
+    /// Upstream's `waitForAntigravityProfileMcpServers` before a runtime's first prompt: agy loads
     /// `config/mcp_config.json` servers after the session starts, so a prompt sent at once
     /// misses their tools. Asks this agy process's own language server (its port is in the
     /// process's `--log-file`) every `PROFILE_MCP_POLL` (40 ms) until each enabled server is
@@ -1922,7 +1922,7 @@ impl Inner {
         Ok(())
     }
 
-    /// Resolves when Stop abandoned `run_id`'s start or the session closed: T3's
+    /// Resolves when Stop abandoned `run_id`'s start or the session closed: upstream's
     /// `stopProfileMcpWait`, checked every 100 ms.
     async fn stopped(&self, run_id: &str) -> ProviderError {
         loop {
@@ -2003,9 +2003,9 @@ impl Inner {
         Ok(connection)
     }
 
-    /// `initialize`, `session/new` and the model (T3's `start`): returns the root session id.
+    /// `initialize`, `session/new` and the model (upstream's `start`): returns the root session id.
     /// Startup metadata the agent sent for that session before its reply is applied then.
-    /// `step` hears T3's check steps; `session_new` follows what became of `session/new`.
+    /// `step` hears upstream's check steps; `session_new` follows what became of `session/new`.
     async fn start_session(
         self: &Arc<Self>,
         connection: &Connection,
@@ -2074,7 +2074,7 @@ impl Inner {
             self.state.lock().await.session_id = None;
             return Err(err.into());
         }
-        // T3's start commits only when no termination was recorded (Antigravity's sign-in
+        // Upstream's start commits only when no termination was recorded (Antigravity's sign-in
         // URL right behind the last reply).
         if let Some(failure) = connection.failure() {
             return Err(failure.into());
@@ -2879,7 +2879,7 @@ impl Inner {
         Ok(initialize)
     }
 
-    /// The `initialize` request alone (T3's `runtime.initialize()`).
+    /// The `initialize` request alone (upstream's `runtime.initialize()`).
     async fn send_initialize(&self, connection: &Connection) -> Result<Value, OpenError> {
         let flavor = self.config.flavor;
         let (name, version) = match flavor.client_info {
@@ -2893,7 +2893,7 @@ impl Inner {
             .map_err(|e| call_failed(flavor, "initialize", e))
     }
 
-    /// The eager `authenticate` that T3's `start` sends first, for a flavor that wants it.
+    /// The eager `authenticate` that upstream's `start` sends first, for a flavor that wants it.
     async fn authenticate(
         &self,
         connection: &Connection,
@@ -3036,7 +3036,7 @@ impl Inner {
         Ok(())
     }
 
-    /// The chosen thinking level, after the model. Unlike T3, a level the live session does not
+    /// The chosen thinking level, after the model. Unlike upstream, a level the live session does not
     /// offer goes out too, and a refusal is the caller's error.
     async fn configure_thinking(
         &self,
@@ -3068,7 +3068,7 @@ impl Inner {
     }
 
     /// A `session/set_config_option` reply: its options, or the value written, unless the
-    /// agent pushed an update while the write was in flight; that update is newer (T3's
+    /// agent pushed an update while the write was in flight; that update is newer (upstream's
     /// `configOptionUpdates` check). The observer hears the options it applied.
     fn apply_config_reply(
         &self,
@@ -3116,7 +3116,7 @@ impl Inner {
             .filter(|s| s.attachments_directory)
             .and(self.config.attachments_dir.as_ref())
             .map(|dir| J::Arr(vec![J::from(dir.display().to_string())]));
-        // T3 #51858: agy keeps both copies of a same-named server and renames the second
+        // Upstream #51858: agy keeps both copies of a same-named server and renames the second
         // `<name>_<hash>`, so drop servers the profile's own config already loads.
         let profile_mcp: std::collections::HashSet<String> =
             if self.config.flavor.driver == "antigravity" {
@@ -3158,7 +3158,7 @@ impl Inner {
 
     /// `sessionMcpServers` over `acpMcpContext`: the HTTP entry when the agent offers HTTP
     /// and the flavor sets `mcpOverHttp`; otherwise the stdio bridge, which every ACP agent
-    /// must accept. T3's `acp` entry (MCP over ACP) is not built: an agent that offers `acp`
+    /// must accept. Upstream's `acp` entry (MCP over ACP) is not built: an agent that offers `acp`
     /// gets the same as one that does not (no built flavor offers it).
     fn session_mcp_servers(&self, initialize: &Value, servers: &[McpServer]) -> Vec<J> {
         mcp_entries(
@@ -3313,7 +3313,7 @@ impl Inner {
                 Out::Timer(timer) => self.run_timer(timer),
             }
         }
-        // `None` (replays) holds both flushes, as T3's paused test clock does.
+        // `None` (replays) holds both flushes, as upstream's paused test clock does.
         let Some(interval) = self.config.flush_interval else {
             return replies;
         };
@@ -4195,7 +4195,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                         .is_none_or(|d| tokio::time::Instant::now() < d) =>
                             {
                                 // Transient busy error on steer `session/prompt`: retry when idle
-                                // (mirroring T3's `sendPromptWhenIdle`), aborting cleanly on
+                                // (mirroring upstream's `sendPromptWhenIdle`), aborting cleanly on
                                 // interrupt, finalize, or supersede. After
                                 // `STEER_BUSY_RETRY_LIMIT` the next busy reply declines it.
                                 steer.busy_deadline.get_or_insert_with(|| {
@@ -5096,8 +5096,8 @@ fn mcp_entries(
             }
             let env = |name: &str, value: String| obj().with("name", name).with("value", value);
             let mut vars = vec![
-                // T3 sets it so an Electron executable runs as Node; this server's
-                // binary ignores it. Kept so the agent sees T3's environment list.
+                // Upstream sets it so an Electron executable runs as Node; this server's
+                // binary ignores it. Kept so the agent sees upstream's environment list.
                 env("ELECTRON_RUN_AS_NODE", "1".into()),
                 env("CONN_ACP_MCP_ENDPOINT", server.url.clone()),
             ];
@@ -5699,7 +5699,7 @@ impl Session for AcpSession {
 
     /// Stop ended the run before the agent accepted the turn: the start finishes the step it
     /// is in (an agent restart is not cut short, so no half-started process is left) and
-    /// sends nothing more, no prompt, as T3's interrupted `startTurn` sends none.
+    /// sends nothing more, no prompt, as upstream's interrupted `startTurn` sends none.
     fn abandon_turn_start(&self, input: conn_provider::AbandonTurnStartInput) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             *self
@@ -5761,7 +5761,7 @@ impl Session for AcpSession {
                 StopStyle::KillProcessGroup => {
                     state.abort_pending_superseded_settle();
                     let _ = inner.queue_outs(&mut state, non_reply_outs, true);
-                    // Finalize before the kill, as T3 does for a hard restart.
+                    // Finalize before the kill, as upstream does for a hard restart.
                     let outs = state.mapper.finalize("interrupted", None);
                     let _ = inner.queue_outs(&mut state, outs, true);
                     state.active_prompt = None;
@@ -6002,7 +6002,7 @@ impl Session for AcpSession {
     }
 
     fn set_mcp_servers(&self, _servers: Vec<McpServer>) -> BoxFuture<'_, ProviderResult<()>> {
-        // ACP declares MCP servers at session setup; T3 passes them at open only.
+        // ACP declares MCP servers at session setup; upstream passes them at open only.
         Box::pin(async {
             Err(ProviderError::Unsupported {
                 operation: "set_mcp_servers",
@@ -6185,7 +6185,7 @@ mod spawn_tests {
         assert!(pid > 0 && wait_gone(pid, Duration::from_secs(5)).await);
     }
 
-    /// T3's `authenticateAfterRequired`, as Grok 1.0.106 asks for it with an external auth
+    /// Upstream's `authenticateAfterRequired`, as Grok 1.0.106 asks for it with an external auth
     /// provider (`GROK_AUTH_PROVIDER_COMMAND`, the AI router's token): `session/new` answers
     /// -32000, the client authenticates with the advertised `grok.com` method and asks again.
     /// Frames recorded from the live run, ids and the token left out.
@@ -6423,14 +6423,14 @@ mod spawn_tests {
     }
 
     #[test]
-    fn auth_methods_are_chosen_as_t3_chooses_them() {
+    fn auth_methods_are_chosen_as_upstream_chooses_them() {
         let init = json!({"authMethods": [
             {"id": "browser", "type": "terminal"},
             {"id": "grok.com", "_meta": {"external_provider": true}},
             {"id": "agent-key", "type": "agent"},
         ]});
         assert_eq!(select_auth_method(&init, None).unwrap()["id"], "grok.com");
-        // Conn's difference from T3: an untyped or `agent` method without the external
+        // Conn's difference from upstream: an untyped or `agent` method without the external
         // provider marker is never chosen on its own (Grok's browser sign-in).
         let signed_out = json!({"authMethods": [
             {"id": "grok.com", "name": "Grok", "description": "Sign in with Grok"},
@@ -6830,7 +6830,7 @@ mod spawn_tests {
         (session, profile)
     }
 
-    /// T3 05d9838: another process's fresh `antigravity-acp/mcp/<name>/` does not release the
+    /// Upstream 05d9838: another process's fresh `antigravity-acp/mcp/<name>/` does not release the
     /// first prompt; this process's language server does, once every enabled server settled.
     #[tokio::test(flavor = "current_thread")]
     async fn the_profile_mcp_wait_asks_this_agy_process() {
@@ -6871,7 +6871,7 @@ mod spawn_tests {
     }
 
     /// Stop during the wait ends it, and the check stays pending: the next turn on the same
-    /// agy process waits again (T3 leaves `profileMcpChecked` false).
+    /// agy process waits again (upstream leaves `profileMcpChecked` false).
     #[tokio::test(flavor = "current_thread")]
     async fn stop_during_the_profile_mcp_wait_keeps_the_check_pending() {
         let ready = Arc::new(AtomicBool::new(false));
@@ -6913,7 +6913,7 @@ mod spawn_tests {
         std::fs::remove_dir_all(&profile).unwrap();
     }
 
-    /// A broken server does not hold the prompt longer than T3's 10 seconds.
+    /// A broken server does not hold the prompt longer than upstream's 10 seconds.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn the_profile_mcp_wait_gives_up_after_ten_seconds() {
         let (port, mut requests) = mcp_states_server(Arc::new(AtomicBool::new(false))).await;
@@ -6939,7 +6939,7 @@ mod spawn_tests {
         std::fs::remove_dir_all(&profile).unwrap();
     }
 
-    /// T3 #51392: a plugin's MCP server (`config/plugins/<name>/mcp_config.json`) holds the first
+    /// Upstream #51392: a plugin's MCP server (`config/plugins/<name>/mcp_config.json`) holds the first
     /// prompt until `agy` reports `<plugin>_<server>` settled, even with no `config/mcp_config.json`.
     #[tokio::test(flavor = "current_thread")]
     async fn the_profile_mcp_wait_waits_for_plugin_mcp_servers() {
@@ -7036,7 +7036,7 @@ mod spawn_tests {
         std::fs::remove_dir_all(&profile).unwrap();
     }
 
-    /// T3 #51858: Antigravity's `session/new` and `session/load` drop MCP servers that the
+    /// Upstream #51858: Antigravity's `session/new` and `session/load` drop MCP servers that the
     /// profile's own `mcp_config.json` already loads so `agy` does not keep a duplicate copy.
     #[tokio::test(flavor = "current_thread")]
     async fn session_setup_params_omits_antigravity_profile_mcp_servers() {
@@ -7145,7 +7145,7 @@ mod mcp_tests {
         }
     }
 
-    /// Conn diverges from T3 here: T3 sends agy 1.5.26+ Conn's server as HTTP with the bearer
+    /// Conn diverges from upstream here: upstream sends agy 1.5.26+ Conn's server as HTTP with the bearer
     /// in `headers`. Conn keeps agy on the stdio bridge on every version, and the entry carries
     /// no bearer, because agy persists entries per conversation and resumes other threads'
     /// conversations in the same process.

@@ -40,7 +40,7 @@ use gpui_kit::{
 };
 
 use crate::a11y::ConnA11yExt as _;
-use crate::app::{ConnApp, PressMode};
+use crate::app::{ConnMacApp, PressMode};
 use crate::icons;
 use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
 use crate::shell::{CardJoin, MACOS_TRAFFIC_LIGHTS_INSET_PX, inset_card};
@@ -225,7 +225,7 @@ pub(crate) fn render_thread_sidebar(
     tokens: &Tokens,
     geometry: &ShellGeometry,
     window: &mut Window,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     tree.begin();
     turning.begin();
@@ -587,7 +587,7 @@ pub(crate) fn render_thread_sidebar(
     let mut thread_group = |thread: &ThreadShell,
                             card: gpui_kit::Div,
                             tree: &mut SidebarTree,
-                            cx: &mut Context<'_, ConnApp>| {
+                            cx: &mut Context<'_, ConnMacApp>| {
         let mut group = div()
             .flex_none()
             .flex()
@@ -937,7 +937,7 @@ pub(crate) fn render_thread_sidebar(
 fn render_update_button(
     update: SidebarUpdate<'_>,
     tokens: &Tokens,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::AnyElement {
     use crate::app::HandoverUiState;
     // `(tint, spinner, ax_label, tooltip)`.
@@ -1035,7 +1035,7 @@ fn render_project_filter_menu(
     active_workspace: Option<&str>,
     tokens: &Tokens,
     geometry: &ShellGeometry,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::AnyElement {
     let fg = hsla(tokens.popover_foreground);
     let muted = hsla(tokens.muted_foreground);
@@ -1313,7 +1313,7 @@ impl ThreadHoverView<'_> {
 /// Inline rename field (`ThreadRenameInput`): Enter and blur commit, Escape cancels.
 fn render_rename_field(
     rename_input: &Entity<InputState>,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::AnyElement {
     div()
         .flex_1()
@@ -1369,7 +1369,7 @@ impl DropLook {
 fn attach_row_interactions(
     row: gpui_kit::Stateful<gpui_kit::Div>,
     ctx: &RowCtx<'_>,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let thread = ctx.thread;
     let is_renaming = ctx.is_renaming;
@@ -1456,7 +1456,7 @@ fn measure_row(focus: &RowFocus) -> gpui_kit::AnyElement {
 fn attach_row_keyboard(
     row_el: gpui_kit::Stateful<gpui_kit::Div>,
     ctx: &RowCtx<'_>,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let key = ctx.thread.id.clone();
     let ring = focus_ring(ctx.tokens);
@@ -1620,7 +1620,7 @@ fn render_show_more(
     state: MoreState,
     focus: RowFocus,
     tokens: &Tokens,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::AnyElement {
     let label = more_label(state, shelf.hidden);
     let muted = hsla(tokens.sidebar_muted_foreground);
@@ -1703,7 +1703,7 @@ fn render_excerpt(excerpt: &Excerpt, query: &str, tokens: &Tokens) -> gpui_kit::
 /// `pinIndicator`: a `12px` pin that turns into the `PinOff` "Unpin thread" button on hover.
 fn render_pin_indicator(
     row: &RowCtx<'_>,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let tokens = row.tokens;
     let rest = hsla_alpha(tokens.muted_foreground, 0.65);
@@ -2220,7 +2220,7 @@ pub(crate) fn badged_mark<E: gpui_kit::IntoElement>(
 fn render_subagent(
     row: &RowCtx<'_>,
     first: bool,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::AnyElement {
     let t = row.thread;
     let muted = hsla(row.tokens.sidebar_muted_foreground);
@@ -2320,7 +2320,7 @@ struct SubagentRecordRow<'a> {
 
 fn render_subagent_record(
     row: &SubagentRecordRow<'_>,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::AnyElement {
     let record = row.record;
     let tokens = row.tokens;
@@ -2456,7 +2456,7 @@ fn render_subagent_record(
     .into_any_element()
 }
 
-fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_kit::Div {
+fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpui_kit::Div {
     let tokens = row.tokens;
     let thread = row.thread;
     let fg = hsla(tokens.foreground);
@@ -2600,7 +2600,7 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_k
 
 /// Settled row (`SidebarThreadRow.tsx` slim variant, `h-9 gap-2.5 px-2.5`): grayscale `opacity-40`
 /// favicon that regains color on hover, single-line muted title and hover-only Un-settle button.
-fn render_settled_row(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_kit::Div {
+fn render_settled_row(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpui_kit::Div {
     let tokens = row.tokens;
     let thread = row.thread;
     let fg = hsla(tokens.foreground);
@@ -2792,7 +2792,7 @@ struct SearchResultRow<'a> {
 /// (`onPointerDown` `preventDefault`), and the pointer moves the highlight (`onMouseMove`).
 fn render_search_result_row(
     row: &SearchResultRow<'_>,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::AnyElement {
     let tokens = row.tokens;
     let thread = row.thread;
@@ -3006,7 +3006,7 @@ fn render_unsent_indicator(row: &RowCtx<'_>) -> gpui_kit::AnyElement {
 fn render_discard_thread_draft_button(
     row: &RowCtx<'_>,
     group: &SharedString,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::AnyElement {
     let tokens = row.tokens;
     let muted = hsla(tokens.muted_foreground);

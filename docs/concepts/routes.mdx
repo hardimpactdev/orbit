@@ -21,10 +21,10 @@ An `app` Route for a production Instance whose first release has not been deploy
 
 | Concept | Role |
 | --- | --- |
-| **Domain** | Fleet-unique hostname of at least two labels with no wildcards (such as `acme-dev.orbit` or `acme.example.com`). Changeable with [`route:update`](/api/route/update) (and [`instance:rename`](/api/instance/rename) for a development Instance's own Route); reserved platform names (`gateway`, `metrics`, `reverb`, and `analytics` under the Gateway's private suffix or `.orbit`) cannot be claimed (`409 route.domain_conflict`). |
-| **Publication** | `private` (domains ending in the Gateway's domain suffix, default `.orbit`, served with a certificate that chains to the [Fleet Root CA](/concepts/certificates)) or `public` (a certificate from ACME). |
+| **Domain** | Fleet-unique hostname of at least two labels with no wildcards (such as `acme-dev.orbit` or `acme.example.com`). Changeable with [`route:update`](/api/route/update) (and [`instance:rename`](/api/instance/rename) for a development Instance's own Route); reserved platform names (`gateway`, `metrics`, `reverb`, and `analytics` under the Hub's private suffix or `.orbit`) cannot be claimed (`409 route.domain_conflict`). |
+| **Publication** | `private` (domains ending in the Hub's domain suffix, default `.orbit`, served with a certificate that chains to the [Fleet Root CA](/concepts/certificates)) or `public` (a certificate from ACME). |
 | **Target** | The destination serving requests for that domain: an Instance on the serving node, a web root, or an upstream URL. |
-| **Status** | Lifecycle state on the Gateway: `pending`, `active`, `removing`, or `failed`. |
+| **Status** | Lifecycle state on the Hub: `pending`, `active`, `removing`, or `failed`. |
 | **Web proxy** | The node-level HTTP and HTTPS proxy that terminates TLS and forwards requests to the target. |
 
 Separating the Route from the underlying container keeps a domain stable across container updates and production deploys. When an Instance is created with a `domain`, [`instance:create`](/api/instance/create) (or [`instance:clone`](/api/instance/clone)) reserves and publishes its Route automatically; [`instance:destroy`](/api/instance/destroy) withdraws its Routes during cleanup.
@@ -46,12 +46,12 @@ Use [`route:target:set`](/api/route/target-set) (`route.target_set` Operation) t
 
 ## Keeping the web proxy in step
 
-The Gateway is the single source of truth for every Route on a node. Each node runs its own Caddy (`orbit-caddy`), and `orbit-agent` changes it only through Caddy's admin socket (`/run/orbit-caddy/admin.sock`). The agent keeps what Caddy serves in its own state file and builds Caddy's whole configuration from it, so the configuration never drifts from what the Gateway sent.
+The Hub is the single source of truth for every Route on a node. Each node runs its own Caddy (`orbit-caddy`), and `orbit-agent` changes it only through Caddy's admin socket (`/run/orbit-caddy/admin.sock`). The agent keeps what Caddy serves in its own state file and builds Caddy's whole configuration from it, so the configuration never drifts from what the Hub sent.
 
 Whenever a Route is created, updated ([`route:update`](/api/route/update)), retargeted, or removed—or when you call [`route:converge`](/api/route/converge) (`POST /api/v1/routes/converge`)—Orbit runs a full web proxy convergence (`route.caddy_converge`) on the serving node:
 
-1. **Record desired state.** The Gateway validates the Route change and commits the updated Route set.
-2. **Send full state to the agent.** The Gateway sends the node's complete set of Routes to `orbit-agent`.
+1. **Record desired state.** The Hub validates the Route change and commits the updated Route set.
+2. **Send full state to the agent.** The Hub sends the node's complete set of Routes to `orbit-agent`.
 3. **Apply through the admin socket.** When the only change is a Route's target, the agent sends Caddy one `PATCH` for that Route. Any other change (a new or removed Route, a new domain, another publication) loads the node's whole configuration at once. Caddy checks a configuration before it applies it. The agent runs one change at a time. Caddy starts a new admin endpoint with every change and stops the old one in the background, which can close the next request's connection before it answers. The agent then sends that request again on a new connection, at most three times. Every request it sends is a whole configuration, a whole object, or a read, so sending it again is safe.
 
 A converge publishes `active` Routes, plus the `pending` Route its own Operation makes live. While `instance:create` or `instance:clone` runs, its `pending` Route stays out of every other converge on the node. A production Route whose Instance has no release yet is served too: it answers HTTP `503` with `Orbit Route unavailable` until the first release. A create or clone that fails marks its Routes `failed`, also when the node is offline; the next converge leaves them out.
@@ -66,19 +66,19 @@ If Caddy refuses a configuration, it keeps serving its previous one and the [Ope
 
 A Route Operation (`route.create`, `route.update`, `route.target_set` or `route.destroy`) holds only its own Route while it runs. Another Operation on the same Route answers `409 operation.target_busy`. Operations on other Routes of the same node run side by side with it, and so do Operations on other Instances there, such as `instance:create`, `instance:destroy`, `instance:transfer`, `instance:clone`, `instance:deploy` and `instance:sleep`.
 
-Each converge names the Routes that another running Operation holds in `keep`. The node leaves those Routes as it serves them, and their own Operation publishes or withdraws them. Sends to one node run one at a time: a converge waits while another send to the same node runs, so the node applies the site sets in the order the Gateway computed them. This wait is short and never refuses the Operation.
+Each converge names the Routes that another running Operation holds in `keep`. The node leaves those Routes as it serves them, and their own Operation publishes or withdraws them. Sends to one node run one at a time: a converge waits while another send to the same node runs, so the node applies the site sets in the order the Hub computed them. This wait is short and never refuses the Operation.
 
 A Route change also holds the Instances it touches, since it rewrites their domain, `APP_URL`, `.env`, and `instance.env`. `route:create`, `route:update`, `route:target:set`, `route:destroy` and a domain `instance:rename` answer `409 operation.target_busy` while a deploy, rollback, `env:sync`, Process change or another Operation holds the target Instance (or, for `route:target:set`, the Route's current Instance). While the Route change runs, it holds its Instances the same way (`route:target:set` holds both the new and the previous Instance): a deploy, rollback or other Instance change is refused or waits.
 
 ## Serving a Cluster through its Router
 
 <Note>
-  **Being built:** Cluster Router actions on the node, Gateway Cluster endpoints, the production cluster's Router on `ingress`, and private production Routes are being built.
+  **Being built:** Cluster Router actions on the node, Hub Cluster endpoints, the production cluster's Router on `ingress`, and private production Routes are being built.
 </Note>
 
 A Cluster can have one **Router**: a member node whose web proxy serves the Cluster's Routes for every member. Private DNS answers the Cluster's names with the Router's address, and the Router forwards each request over HTTPS to the member node that hosts the Instance.
 
-- **Certificates.** The Router and each member serve their Routes with certificates signed by the Gateway's Orbit CA. Each node generates its own private key, and the key never leaves the node. The Gateway signs the node's certificate request (with the domain in the SAN) and sends back only the certificate. A certificate that does not match the node's key or domain is refused before anything changes.
+- **Certificates.** The Router and each member serve their Routes with certificates signed by the Hub's Orbit CA. Each node generates its own private key, and the key never leaves the node. The Hub signs the node's certificate request (with the domain in the SAN) and sends back only the certificate. A certificate that does not match the node's key or domain is refused before anything changes.
 - **Checked forwarding.** The Router verifies each member's certificate against the Orbit root CA for the Route's domain. Before private DNS moves to the Router, the Router probes every member and its own sites over TLS.
 - **Shared firewall tuples.** LAN forwarding (`443/tcp` from the Router's LAN address) and public ingress (`80/tcp` and `443/tcp`) converge as deduplicated `(port, protocol, source)` tuples—with no silent fallback from a configured LAN path to WireGuard—and remove unused tuples only after sites withdraw and any DNS grace window finishes.
 - **Who reaches what.** Only the Cluster's members reach the Router's sites; other connections are closed. Once the Router serves a Route, the member that hosts it answers only the Router and sends everyone else HTTP `421` with `Orbit Route served by the Cluster Router`.
@@ -87,7 +87,7 @@ A Cluster can have one **Router**: a member node whose web proxy serves the Clus
 ## Why it works this way
 
 - **Routes own domains, not Instances.** A Route can serve a zero-downtime production release swap or point at an explicit upstream without coupling the domain to one container.
-- **Whole-configuration convergence avoids drift.** The agent builds Caddy's complete configuration from the Gateway's Route set, and Caddy applies it in one step or not at all, which keeps every node consistent with the Gateway.
+- **Whole-configuration convergence avoids drift.** The agent builds Caddy's complete configuration from the Hub's Route set, and Caddy applies it in one step or not at all, which keeps every node consistent with the Hub.
 - **Release switches drop no request.** A production release switch replaces the file Caddy reads the live address from and reloads nothing. A configuration reload can close connections that Caddy accepted but had not read yet.
 - **Direct local and fleet upstreams.** Because Route upstreams live on the node or inside the fleet, bypassing the node's egress proxy prevents container bridge addresses from failing with proxy errors.
 - **Separate Ingress, Router, and workload.** Separating public TLS (`ingress`), backend routing (`router`), and app serving (`app-prod`) keeps public DNS and certificates stable across workload deploys and moves.

@@ -33,7 +33,7 @@ use std::{future::Future, pin::Pin};
 /// while that was no exact ID. In every other selection the model is exactly the one named.
 pub const SESSION_MODEL_OPTION: &str = "sessionModel";
 
-/// T3's `GROK_DEFAULT_MODEL_SLUG`: Conn's own entry for "the session's model" until the Hub's
+/// Upstream's `GROK_DEFAULT_MODEL_SLUG`: Conn's own entry for "the session's model" until the Hub's
 /// catalog replaced the built-in lists. Now it is a model ID like any other.
 pub const GROK_PLACEHOLDER_MODEL: &str = "grok-build";
 
@@ -64,11 +64,11 @@ use serde::{Deserialize, Serialize};
 pub use set::ProviderSet;
 use tokio::sync::mpsc;
 
-/// What T3 appends to an agent's system prompt when it has the `conn` server
+/// What upstream appends to an agent's system prompt when it has the `conn` server
 /// (`T3_CODE_ORCHESTRATION_INSTRUCTIONS`), hand-owned.
 pub const AGENT_INSTRUCTIONS: &str = include_str!("instructions.txt");
 
-/// What T3's Claude adapter appends after [`AGENT_INSTRUCTIONS`]: its own texts, in its order
+/// What upstream's Claude adapter appends after [`AGENT_INSTRUCTIONS`]: its own texts, in its order
 /// (`CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS + CLAUDE_SEND_TO_USER_INSTRUCTIONS` at the pin),
 /// without the device-tool text. Hand-owned.
 pub const CLAUDE_INSTRUCTIONS: &str = include_str!("claude-instructions.txt");
@@ -137,7 +137,7 @@ pub trait Provider: Send + Sync {
     }
 
     /// `ProviderTextGeneration` through this provider's own CLI or SDK, outside any session:
-    /// one prompt with a JSON output schema, answered with one JSON object (T3's text
+    /// one prompt with a JSON output schema, answered with one JSON object (upstream's text
     /// generation runner, `TextGenerationOperations.Request`; the caller builds the prompt
     /// and checks the object's fields). Thread titles use it when the title model is this
     /// provider's instance. `Unsupported` when the provider has no text generation.
@@ -170,7 +170,7 @@ pub trait Provider: Send + Sync {
         Box::pin(async {})
     }
 
-    /// T3's `ProviderInstance.refreshModels`, for `server.refreshProviders` with
+    /// Upstream's `ProviderInstance.refreshModels`, for `server.refreshProviders` with
     /// `refreshModels`: list the models again even when the last check listed them. `None`:
     /// this provider has no such refresh. An error's `Failed` detail is shown to the user.
     fn refresh_models(&self) -> Option<BoxFuture<'_, ProviderResult<()>>> {
@@ -184,7 +184,7 @@ pub trait Provider: Send + Sync {
         false
     }
 
-    /// A check of the credentials the instance's settings hold, as T3's Antigravity sign-in
+    /// A check of the credentials the instance's settings hold, as upstream's Antigravity sign-in
     /// does without a browser. It reports its steps through `check.on_step`. When
     /// `check.abort` fires, it stops its process and removes its files before it returns.
     /// An error's `Failed` detail is shown to the user.
@@ -224,14 +224,14 @@ pub struct TextRoute {
 /// One text generation request (`TextGenerationOperations.Request`).
 #[derive(Clone, Debug)]
 pub struct TextGenerationRequest {
-    /// T3's operation name, such as `generateThreadTitle`; it names the request in errors.
+    /// Upstream's operation name, such as `generateThreadTitle`; it names the request in errors.
     pub operation: String,
     /// The folder the CLI runs in.
     pub cwd: String,
     /// Original project checkout when a helper reads a disposable worktree.
     pub project_cwd: Option<String>,
     pub prompt: String,
-    /// The JSON Schema of the answer as the text T3 writes for it
+    /// The JSON Schema of the answer as the text upstream writes for it
     /// (`JSON.stringify(toJsonSchemaObject(schema))`, key order kept).
     pub output_schema: String,
     /// The text generation model selection, on this provider's instance.
@@ -285,7 +285,7 @@ impl std::fmt::Debug for OpenedSession {
     }
 }
 
-/// What [`Session::close`] left running. T3 revokes a session's MCP credential when its
+/// What [`Session::close`] left running. Upstream revokes a session's MCP credential when its
 /// process ends (`releaseEntry` in `ProviderSessionManager.ts`), and keeps it while a shared
 /// process still runs: that process's MCP client may still use it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,7 +370,7 @@ pub trait Session: Send + Sync {
     }
 
     /// Whether [`Session::inject_history`] can add history to a native thread
-    /// (`injectHistory` on T3's session). Without it, the engine sends the history inline,
+    /// (`injectHistory` on upstream's session). Without it, the engine sends the history inline,
     /// ahead of the user's text.
     fn injects_history(&self) -> bool {
         false
@@ -387,10 +387,10 @@ pub trait Session: Send + Sync {
     fn interrupt_turn(&self, input: InterruptInput) -> BoxFuture<'_, ProviderResult<()>>;
 
     /// Stop arrived before the provider accepted this run's turn: the engine already ended the
-    /// run, as T3's `dispatchRunInterrupt` does "before provider start", and T3's effect
+    /// run, as upstream's `dispatchRunInterrupt` does "before provider start", and upstream's effect
     /// worker interrupts the running `provider-turn.start`. A [`Session::start_turn`] for the
     /// run that is in flight, or that begins after this call, should stop and close what it
-    /// opened as T3's interruption does, then return an error. It may be called while
+    /// opened as upstream's interruption does, then return an error. It may be called while
     /// `start_turn` runs, so it must not wait for it. The default changes nothing: the start
     /// runs to its end, and the engine interrupts a turn the provider then reports.
     fn abandon_turn_start(&self, _input: AbandonTurnStartInput) -> BoxFuture<'_, ()> {
@@ -497,7 +497,7 @@ pub trait Session: Send + Sync {
     /// `normalizeThreadLoadModelSelection`: the part of a model selection that the loaded
     /// native thread depends on. The engine resumes the thread at a turn start when the
     /// native thread, this selection or the runtime policy differ from the last load
-    /// (`providerThreadLoadKey` in T3's `ProviderSessionManager`). The default keeps all of it.
+    /// (`providerThreadLoadKey` in upstream's `ProviderSessionManager`). The default keeps all of it.
     fn thread_load_model_selection(&self, selection: &ModelSelection) -> ModelSelection {
         selection.clone()
     }
@@ -519,7 +519,7 @@ pub trait Session: Send + Sync {
 
     /// `uploadFeedback`: sends this provider thread and the provider's logs to the vendor
     /// through the official binary, and answers the vendor's feedback id. Only Codex has it in
-    /// T3; `Unsupported` means "does not support feedback uploads".
+    /// Upstream; `Unsupported` means "does not support feedback uploads".
     fn upload_feedback(
         &self,
         _input: UploadFeedbackInput,
@@ -554,8 +554,8 @@ pub struct McpServer {
     /// Local instruction selection only. This is not part of the MCP transport.
     #[serde(skip)]
     pub desktop: DesktopAccess,
-    /// The session may use the device tools (T3's `device` MCP capability): the agent then
-    /// gets T3's device text.
+    /// The session may use the device tools (upstream's `device` MCP capability): the agent then
+    /// gets upstream's device text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_tools: bool,
 }
@@ -621,7 +621,7 @@ pub struct ForkThreadInput {
     pub provider_turn_id: Option<ProviderTurnId>,
     pub target_thread_id: ThreadId,
     pub owner_node_id: Option<NodeId>,
-    /// The fork's run selection (T3 passes `run.modelSelection`). Codex sends its model.
+    /// The fork's run selection (upstream passes `run.modelSelection`). Codex sends its model.
     pub model_selection: Option<ModelSelection>,
     /// The fork's resolved runtime policy. Codex sends its `cwd`.
     pub runtime_policy: Option<RuntimePolicy>,
@@ -760,7 +760,7 @@ impl std::fmt::Debug for HostHandle {
 
 /// What an agent may ask of the server through its provider: read and write files and run
 /// terminals, as ACP clients serve them (`fs/read_text_file`, `fs/write_text_file`,
-/// `terminal/*`; T3: `AntigravityClientFiles.ts`, `clientTerminals.ts`). The server decides
+/// `terminal/*`; upstream: `AntigravityClientFiles.ts`, `clientTerminals.ts`). The server decides
 /// which roots a session may touch; a request outside them is [`HostError::InvalidParams`].
 ///
 /// Only the trait and a file host for tests exist; no provider calls it yet.
@@ -1218,7 +1218,7 @@ impl std::fmt::Debug for CredentialCheck {
     }
 }
 
-/// The steps of T3's `runSignIn` that its auth flow shows.
+/// The steps of upstream's `runSignIn` that its auth flow shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckStep {
     /// The agent answered `initialize`.
@@ -1241,7 +1241,7 @@ pub enum ProviderError {
     /// `ProviderAdapterThreadInUseError`: another process owns the native thread's writes
     /// (Codex: "already has an active writer"). Starting a replacement would split the
     /// conversation, so the engine must not fall back to a new native thread; `detail` is
-    /// T3's text and is shown as the failure message.
+    /// Upstream's text and is shown as the failure message.
     ThreadInUse { detail: String },
     /// `ProviderAdapterInterruptTimeoutError`: the provider did not confirm a stop in time and
     /// its turn stays open, so the agent may still run. The engine marks the Stop unresponsive

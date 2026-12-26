@@ -1,19 +1,19 @@
-//! `node.converge`: converges the roles the Gateway names (`node.role_converge` each), in order.
+//! `node.converge`: converges the roles the Hub names (`node.role_converge` each), in order.
 //!
-//! The Gateway sends only roles whose reported state is not in sync. The agent reads the node
+//! The Hub sends only roles whose reported state is not in sync. The agent reads the node
 //! once more and skips a role that is in sync by now, unless `full`. A role that runs repeats its
 //! install steps, and each step does its own work only when its result is not in place. All roles
 //! run in one [`roles::Run`], so a path one role changes, such as a new runtime's `current` link,
 //! restarts the services of a later role that run from it. The first
 //! failing role stops the run; later roles do not run. The answer carries each role's outcome
-//! and the node's fresh state, so the Gateway records it without waiting for the observer.
+//! and the node's fresh state, so the Hub records it without waiting for the observer.
 //! A role outcome lists in `problems` what its steps met without failing, such as a development container app-dev
 //! could not pin; each also drifts the role, so the next converge tries again.
 //!
 //! The Hub's role has two names, `hub` and the older `gateway`. An order under one name moves the node's record from the
 //! other ([`role::adopt_name`]) and finds the role in sync: a rename never runs a step or uninstalls anything.
 //!
-//! `database_servers` is every database server the Gateway records on the node, with its status. The agent first makes
+//! `database_servers` is every database server the Hub records on the node, with its status. The agent first makes
 //! its list of active servers match it ([`database_server::sync_active`]); only those servers' containers are watched
 //! and started again.
 
@@ -35,11 +35,11 @@ use crate::observer::state::{RUNTIME_PARTS_DRIFT, observe};
 #[derive(Deserialize)]
 struct DatabaseServer {
     slug: String,
-    /// The Gateway's status of the server: `active`, `pending`, `failed` and so on.
+    /// The Hub's status of the server: `active`, `pending`, `failed` and so on.
     status: String,
 }
 
-/// A development Instance on the node and the address the Gateway records as its upstream.
+/// A development Instance on the node and the address the Hub records as its upstream.
 #[derive(Deserialize)]
 struct DevInstance {
     id: u64,
@@ -52,7 +52,8 @@ struct Params {
     #[serde(default)]
     provider_cli: bool,
     #[serde(default)]
-    host_station: bool,
+    #[serde(rename = "host_station")]
+    host_conn_server: bool,
     #[serde(default)]
     full: bool,
     #[serde(default)]
@@ -73,7 +74,7 @@ struct Params {
     runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
     /// The dynamic Conn Server pin for either or both Linux installations. An earlier Hub names it `station`.
     #[serde(default, alias = "station")]
-    conn_server: Option<orbit_proto::station::StationPin>,
+    conn_server: Option<orbit_proto::conn_server::ConnServerPin>,
     /// The provider CLI releases the Hub approved. The node keeps them and installs no other CLI; an order without them
     /// keeps the set the node holds.
     #[serde(default)]
@@ -217,7 +218,7 @@ pub(super) fn converge_with_hooks(
         .with_broker(broker)?
         .with_provider_clis(p.provider_clis)?
         .effective();
-    // Stage any incoming StationPin in memory only; `<state>/conn-server.json` is written only after
+    // Stage any incoming ConnServerPin in memory only; `<state>/conn-server.json` is written only after
     // `app-dev` successfully installs, verifies, and flips `conn-server/current`.
     // When `p.conn_server` is `None`, `s` keeps the persisted `<state>/conn-server.json` loaded by
     // `effective()` even when `p.runtimes` is `Some(...)`.
@@ -226,7 +227,7 @@ pub(super) fn converge_with_hooks(
         .as_ref()
         .filter(|_| p.roles.iter().any(|r| r == "app-dev"))
     {
-        Some(pin) => s.with_station_pin(pin),
+        Some(pin) => s.with_conn_server_pin(pin),
         None => s.clone(),
     };
     if let Some(servers) = &p.database_servers {
@@ -271,9 +272,9 @@ pub(super) fn converge_with_hooks(
         if !p.full && before.roles.get(name).is_some_and(|r| r.in_sync()) {
             if name == "app-dev" {
                 if let Some(pin) = &p.conn_server
-                    && s.read_persisted_station().as_ref() != Some(&pin.identity)
+                    && s.read_persisted_conn_server().as_ref() != Some(&pin.identity)
                 {
-                    s.save_station(&pin.identity)?;
+                    s.save_conn_server(&pin.identity)?;
                 }
                 app_dev_ready = true;
             }
@@ -307,7 +308,7 @@ pub(super) fn converge_with_hooks(
                     roles::runtime::agent_cli_step_changed(&plan_settings, &changed_names);
                 if name == "app-dev" {
                     if let Some(pin) = &p.conn_server
-                        && let Err(error) = s.save_station(&pin.identity)
+                        && let Err(error) = s.save_conn_server(&pin.identity)
                     {
                         let _ = run.take_problems();
                         outcomes.insert(
@@ -345,17 +346,21 @@ pub(super) fn converge_with_hooks(
             break;
         }
     }
-    // Reload `<state>/conn-server.json` fresh from disk: if `app-dev` upgraded Station A -> B and
-    // saved B, `after.station` sees B; if `app-dev` failed, `after.station` keeps A (never the
+    // Reload `<state>/conn-server.json` fresh from disk: if `app-dev` upgraded Conn Server A -> B and
+    // saved B, `after.conn_server` sees B; if `app-dev` failed, `after.conn_server` keeps A (never the
     // failed pin).
-    let after = s.reload_station();
+    let after = s.reload_conn_server();
     runtime_cli_changed |= run.provider_changed;
     let prepared = host.prepare(&mut run, p.provider_cli, runtime_cli_changed, app_attempted);
     // A provider preparation failure leaves its own pending problem. Never
     // restart through a partially written or unreloaded environment.
-    let station_problem = if p.host_station && prepared.is_ok() {
-        host.reconcile_station(p.conn_server.as_ref().ok_or("missing host Station pin")?)
-            .err()
+    let conn_server_problem = if p.host_conn_server && prepared.is_ok() {
+        host.reconcile_conn_server(
+            p.conn_server
+                .as_ref()
+                .ok_or("missing host Conn Server pin")?,
+        )
+        .err()
     } else {
         None
     };
@@ -363,7 +368,7 @@ pub(super) fn converge_with_hooks(
     // provider refresh. A successful cutover already loaded the repaired files.
     let problem = match prepared {
         Err(code) => Some(code),
-        Ok(Some(refresh)) if station_problem.is_none() => host.finish(refresh).err(),
+        Ok(Some(refresh)) if conn_server_problem.is_none() => host.finish(refresh).err(),
         Ok(_) => None,
     };
     runtime_cli_changed |= run.provider_changed;
@@ -413,7 +418,7 @@ pub(super) fn converge_with_hooks(
         }
     }
     configure_firewall(&after, p.transport_ports)?;
-    if station_problem.is_none()
+    if conn_server_problem.is_none()
         && problem.is_none()
         && run.provider_failure.is_none()
         && !outcomes
@@ -422,7 +427,7 @@ pub(super) fn converge_with_hooks(
     {
         host.reclaim_parts(&plan_settings, &after);
     }
-    let state = crate::observer::state::with_instance_stations(
+    let state = crate::observer::state::with_instance_conn_servers(
         observe_state(&after, &ctx.node, &ctx.session_key),
         &ctx.deferred_conn_servers,
     );
@@ -434,7 +439,7 @@ pub(super) fn converge_with_hooks(
     if let Some(mail) = mail {
         result["mail"] = mail;
     }
-    if let Some(code) = station_problem {
+    if let Some(code) = conn_server_problem {
         let field = if super::providers::defers(code) {
             "host_station_problem"
         } else {
@@ -643,7 +648,7 @@ mod tests {
     #[test]
     fn an_in_sync_role_is_skipped_unless_full() {
         let ctx = ctx();
-        // gateway installs nothing, so converging it touches nothing on the host.
+        // Hub installs nothing, so converging it touches nothing on the host.
         let out = converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
         assert_eq!(out["roles"]["gateway"]["status"], "converged");
         assert!(out["state"]["roles"]["gateway"]["applied"].is_string());
@@ -684,7 +689,7 @@ mod tests {
     fn converge_records_the_runtime_set_reports_its_digest_and_drops_unpinned_minors() {
         use orbit_proto::runtimes::NodeRuntimes;
         let ctx = ctx();
-        // Before a Gateway sends a set, the node serves the default PHP minor alone.
+        // Before a Hub sends a set, the node serves the default PHP minor alone.
         let out = converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
         assert_eq!(out["state"]["runtimes"], NodeRuntimes::default().digest());
 
@@ -833,13 +838,13 @@ mod tests {
             ctx.roles.state = dir.path().display().to_string();
             let cache = dir.path().join("runtime-parts");
             fs::DirBuilder::new().mode(0o755).create(&cache).unwrap();
-            let seed = orbit_proto::station::StationIdentity {
+            let seed = orbit_proto::conn_server::ConnServerIdentity {
                 commit: "a".repeat(40),
                 sha256: orbit_proto::pki::sha256_hex(b"seed"),
                 bytes: 4,
             };
             if name == "app-prod" {
-                ctx.roles.save_station(&seed).unwrap();
+                ctx.roles.save_conn_server(&seed).unwrap();
             }
             let plan = roles::install(name, &ctx.roles.effective());
             role::record_applied(&ctx.roles, name, &roles::check::plan_digest(&plan)).unwrap();
@@ -917,12 +922,12 @@ mod tests {
         // Match the role's cache mode even under the task runner's 0002 umask.
         fs::DirBuilder::new().mode(0o755).create(&cache).unwrap();
         let part = cache.join(roles::pins::NODE.sha256);
-        let seed = orbit_proto::station::StationIdentity {
+        let seed = orbit_proto::conn_server::ConnServerIdentity {
             commit: "a".repeat(40),
             sha256: "b".repeat(64),
             bytes: 42,
         };
-        ctx.roles.save_station(&seed).unwrap();
+        ctx.roles.save_conn_server(&seed).unwrap();
         fs::write(cache.join(&seed.sha256), [1; 42]).unwrap();
         let run = |full: bool, fail: bool| {
             converge_with_hooks(
@@ -1014,7 +1019,7 @@ mod tests {
     }
 
     #[test]
-    fn converge_rejects_invalid_station_pin_and_never_persists_uninstalled_station() {
+    fn converge_rejects_invalid_conn_server_pin_and_never_persists_uninstalled_conn_server() {
         let ctx = ctx();
 
         // Invalid commit SHA is refused before locking or mutating state.
@@ -1045,8 +1050,8 @@ mod tests {
         assert!(err.starts_with("invalid conn_server:"), "{err}");
         assert!(!err.contains("secret"), "{err}");
 
-        // Converging a non-app-dev role with a valid StationPin does not write conn-server.json
-        // and NodeState.conn_server stays absent (truthful reporting: Station not installed).
+        // Converging a non-app-dev role with a valid ConnServerPin does not write conn-server.json
+        // and NodeState.conn_server stays absent (truthful reporting: Conn Server not installed).
         let valid_pin = json!({
             "roles": ["gateway"],
             "conn_server": {
@@ -1058,16 +1063,16 @@ mod tests {
         });
         let out = converge_for_test(&ctx, &valid_pin).unwrap();
         assert!(out["state"].get("conn_server").is_none(), "{out}");
-        assert!(!std::path::Path::new(&ctx.roles.station_path()).exists());
+        assert!(!std::path::Path::new(&ctx.roles.conn_server_path()).exists());
         assert!(!out.to_string().contains("secret"), "{out}");
 
-        // Station step change detection covers fetch, unpack, and current symlink flip of the
+        // Conn Server step change detection covers fetch, unpack, and current symlink flip of the
         // digest-keyed install and of any other folder `current` is moved to.
         let s = crate::executor::roles::tests::settings("orbit");
         let digest = "b".repeat(64);
         assert!(roles::runtime::conn_server_step_changed(
             &s,
-            &[format!("fetch station {digest}").as_str()]
+            &[format!("fetch Conn Server {digest}").as_str()]
         ));
         assert!(roles::runtime::conn_server_step_changed(
             &s,
@@ -1090,30 +1095,30 @@ mod tests {
     }
 
     #[test]
-    fn station_lifecycle_preserves_pin_across_runtimes_updates_reloads_on_upgrade_and_heals_in_sync()
+    fn conn_server_lifecycle_preserves_pin_across_runtimes_updates_reloads_on_upgrade_and_heals_in_sync()
      {
-        use orbit_proto::station::StationIdentity;
+        use orbit_proto::conn_server::ConnServerIdentity;
 
         let ctx = ctx();
-        let pin_a = StationIdentity {
+        let pin_a = ConnServerIdentity {
             commit: "a".repeat(40),
             sha256: "1".repeat(64),
             bytes: 10_000,
         };
-        let pin_b = StationIdentity {
+        let pin_b = ConnServerIdentity {
             commit: "b".repeat(40),
             sha256: "2".repeat(64),
             bytes: 20_000,
         };
         let bun = orbit_proto::runtimes::bun().default;
 
-        // Seed `<state>/conn-server.json` with Station A.
-        ctx.roles.save_station(&pin_a).unwrap();
+        // Seed `<state>/conn-server.json` with Conn Server A.
+        ctx.roles.save_conn_server(&pin_a).unwrap();
 
-        // (i) params.runtimes = Some(...), params.conn_server = None must preserve persisted Station A
+        // (i) params.runtimes = Some(...), params.conn_server = None must preserve persisted Conn Server A
         // in both plan_settings (app-dev install steps) and post-converge reconcile settings.
-        let planned_station = std::cell::RefCell::new(None);
-        let reconciled_station = std::cell::RefCell::new(None);
+        let planned_conn_server = std::cell::RefCell::new(None);
+        let reconciled_conn_server = std::cell::RefCell::new(None);
         converge_with_hooks(
             &super::super::providers::Host::live(&ctx.roles),
             &ctx,
@@ -1126,28 +1131,28 @@ mod tests {
             |_, _| Ok(()),
             |s, role, steps, _| {
                 assert_eq!(role, "app-dev");
-                *planned_station.borrow_mut() = s.station.clone();
-                // Must plan Station A, never silently drop the persisted pin.
+                *planned_conn_server.borrow_mut() = s.conn_server.clone();
+                // Must plan Conn Server A, never silently drop the persisted pin.
                 assert!(steps.iter().any(|st| matches!(
                     st,
-                    roles::Step::RuntimeStation { id, .. } if id == &pin_a.sha256
+                    roles::Step::RuntimeConnServer { id, .. } if id == &pin_a.sha256
                 )));
                 role::record_applied(s, role, &roles::check::plan_digest(steps))?;
                 Ok(vec![])
             },
             observe,
             |_, s, _, _| {
-                *reconciled_station.borrow_mut() = s.station.clone();
+                *reconciled_conn_server.borrow_mut() = s.conn_server.clone();
                 Ok(Default::default())
             },
         )
         .unwrap();
-        assert_eq!(*planned_station.borrow(), Some(pin_a.clone()));
-        assert_eq!(*reconciled_station.borrow(), Some(pin_a.clone()));
-        assert_eq!(ctx.roles.read_persisted_station(), Some(pin_a.clone()));
+        assert_eq!(*planned_conn_server.borrow(), Some(pin_a.clone()));
+        assert_eq!(*reconciled_conn_server.borrow(), Some(pin_a.clone()));
+        assert_eq!(ctx.roles.read_persisted_conn_server(), Some(pin_a.clone()));
 
-        // (ii) Upgrading Station A -> B with params.runtimes = None and params.conn_server = Some(pin_B)
-        // must reload `after.station == Some(pin_B)` for observe, reconcile, and the installed layout.
+        // (ii) Upgrading Conn Server A -> B with params.runtimes = None and params.conn_server = Some(pin_B)
+        // must reload `after.conn_server == Some(pin_B)` for observe, reconcile, and the installed layout.
         let observed_after = std::cell::RefCell::new(None);
         let reconciled_after = std::cell::RefCell::new(None);
         converge_with_hooks(
@@ -1159,17 +1164,17 @@ mod tests {
                     "commit": pin_b.commit,
                     "sha256": pin_b.sha256,
                     "bytes": pin_b.bytes,
-                    "url": "https://s3.example.test/station-b.tar.gz?X-Amz-Signature=sig-b"
+                    "url": "https://s3.example.test/conn-server-b.tar.gz?X-Amz-Signature=sig-b"
                 }
             }),
             || Ok(()),
             |_, _| unreachable!(),
             |_, _| Ok(()),
             |s, role, steps, _| {
-                assert_eq!(s.station.as_ref(), Some(&pin_b));
+                assert_eq!(s.conn_server.as_ref(), Some(&pin_b));
                 assert!(steps.iter().any(|st| matches!(
                     st,
-                    roles::Step::RuntimeStation { id, .. } if id == &pin_b.sha256
+                    roles::Step::RuntimeConnServer { id, .. } if id == &pin_b.sha256
                 )));
                 role::record_applied(s, role, &roles::check::plan_digest(steps))?;
                 Ok(vec![json!({
@@ -1178,15 +1183,15 @@ mod tests {
                 })])
             },
             |s, node, key| {
-                *observed_after.borrow_mut() = s.station.clone();
+                *observed_after.borrow_mut() = s.conn_server.clone();
                 let mut state = observe(s, node, key);
                 // Simulate disk matching pin_b once installed.
-                state.conn_server = s.station.as_ref().map(StationIdentity::digest);
+                state.conn_server = s.conn_server.as_ref().map(ConnServerIdentity::digest);
                 state
             },
             |_, s, _, conn_server_changed| {
                 assert!(conn_server_changed);
-                *reconciled_after.borrow_mut() = s.station.clone();
+                *reconciled_after.borrow_mut() = s.conn_server.clone();
                 Ok(Default::default())
             },
         )
@@ -1200,8 +1205,8 @@ mod tests {
         assert_eq!(layout_after.conn_server.as_ref(), Some(&pin_b.sha256));
 
         // (iii) `in_sync` fast-path heals missing or stale `<state>/conn-server.json`.
-        std::fs::remove_file(ctx.roles.station_path()).unwrap();
-        assert_eq!(ctx.roles.read_persisted_station(), None);
+        std::fs::remove_file(ctx.roles.conn_server_path()).unwrap();
+        assert_eq!(ctx.roles.read_persisted_conn_server(), None);
         let apply_called = std::cell::Cell::new(false);
         let reconciled_healed = std::cell::RefCell::new(None);
         let out = converge_with_hooks(
@@ -1213,7 +1218,7 @@ mod tests {
                     "commit": pin_b.commit,
                     "sha256": pin_b.sha256,
                     "bytes": pin_b.bytes,
-                    "url": "https://s3.example.test/station-b.tar.gz?X-Amz-Signature=sig-b-2"
+                    "url": "https://s3.example.test/conn-server-b.tar.gz?X-Amz-Signature=sig-b-2"
                 }
             }),
             || Ok(()),
@@ -1237,18 +1242,18 @@ mod tests {
                         },
                     );
                 }
-                state.conn_server = s.station.as_ref().map(StationIdentity::digest);
+                state.conn_server = s.conn_server.as_ref().map(ConnServerIdentity::digest);
                 state
             },
             |_, s, _, _| {
-                *reconciled_healed.borrow_mut() = s.station.clone();
+                *reconciled_healed.borrow_mut() = s.conn_server.clone();
                 Ok(Default::default())
             },
         )
         .unwrap();
         assert!(!apply_called.get(), "in_sync fast-path must skip apply");
         assert_eq!(out["roles"]["app-dev"]["status"], "unchanged");
-        assert_eq!(ctx.roles.read_persisted_station(), Some(pin_b.clone()));
+        assert_eq!(ctx.roles.read_persisted_conn_server(), Some(pin_b.clone()));
         assert_eq!(*reconciled_healed.borrow(), Some(pin_b.clone()));
         assert_eq!(out["state"]["conn_server"], pin_b.digest());
         // A Hub rolled back to before the rename reads this.
@@ -1257,15 +1262,15 @@ mod tests {
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }
 
-    /// Without an approved Station from the Gateway's promoted release (no `station` in the order and no
-    /// `<state>/conn-server.json`), `app-dev` plans no Station at all, never an embedded version, and both a new and an
+    /// Without an approved Conn Server from the Hub's promoted release (no `station` in the order and no
+    /// `<state>/conn-server.json`), `app-dev` plans no Conn Server at all, never an embedded version, and both a new and an
     /// existing Instance on the cold node fail closed with the named missing-release error.
     #[test]
-    fn station_converge_fails_closed_without_promotion() {
+    fn conn_server_converge_fails_closed_without_promotion() {
         use roles::runtime::ConnServerUse;
 
         let ctx = ctx();
-        assert_eq!(ctx.roles.read_persisted_station(), None);
+        assert_eq!(ctx.roles.read_persisted_conn_server(), None);
         let bun = orbit_proto::runtimes::bun().default;
         let planned = std::cell::RefCell::new(None);
         let reconciled = std::cell::RefCell::new(None);
@@ -1278,15 +1283,15 @@ mod tests {
             |_, _| Ok(()),
             |s, role, steps, _| {
                 assert_eq!(role, "app-dev");
-                assert_eq!(s.station, None);
+                assert_eq!(s.conn_server, None);
                 *planned.borrow_mut() = Some(steps.to_vec());
                 role::record_applied(s, role, &roles::check::plan_digest(steps))?;
                 Ok(vec![])
             },
             observe,
             |_, s, _, conn_server_changed| {
-                assert!(!conn_server_changed, "no Station was installed");
-                *reconciled.borrow_mut() = Some(s.station.clone());
+                assert!(!conn_server_changed, "no Conn Server was installed");
+                *reconciled.borrow_mut() = Some(s.conn_server.clone());
                 Ok(Default::default())
             },
         )
@@ -1295,9 +1300,9 @@ mod tests {
         assert!(
             !steps.iter().any(|st| matches!(
                 st,
-                roles::Step::FetchStation { .. } | roles::Step::RuntimeStation { .. }
+                roles::Step::FetchConnServer { .. } | roles::Step::RuntimeConnServer { .. }
             )),
-            "no Station install without an approved release: {steps:?}"
+            "no Conn Server install without an approved release: {steps:?}"
         );
         assert!(!steps.iter().any(|st| matches!(
             st,
@@ -1317,12 +1322,12 @@ mod tests {
         assert_eq!(keep.conn_server, None);
         assert_eq!(*reconciled.borrow(), Some(None));
         assert!(out["state"].get("conn_server").is_none(), "{out}");
-        assert_eq!(ctx.roles.read_persisted_station(), None);
+        assert_eq!(ctx.roles.read_persisted_conn_server(), None);
 
         // The `conn` phase installs nothing either: an explicit missing-release error for both uses. A prefix of its
         // own keeps a real runtime folder on the test host out of it.
         let mut s = ctx.roles.effective();
-        s.prefix = "orbit-station-fails-closed".into();
+        s.prefix = "orbit-conn-server-fails-closed".into();
         for purpose in [ConnServerUse::NewInstance, ConnServerUse::ExistingInstance] {
             let err = roles::runtime::ensure_host_conn_server(&s, purpose).unwrap_err();
             assert!(

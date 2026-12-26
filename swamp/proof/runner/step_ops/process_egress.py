@@ -89,7 +89,7 @@ def docker_egress_check(run, args):
     result = run.fleet.sh(args['on'], ' && '.join(checks), timeout=40)
     return [] if result.returncode == 0 else [f'{mode} packet check failed: {result.stderr[-500:]}']
 
-# Read as the Gateway guest. Signal the writer only after the snapshot is complete,
+# Read as the Hub guest. Signal the writer only after the snapshot is complete,
 # then close the HTTP response as soon as the new access-log entry arrives.
 FOLLOW_LOG = """
 import json, sys, urllib.request
@@ -118,7 +118,7 @@ with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, time
 def confined_process_log_follow(run, args):
     actor = int(args['actor'])
     path = f'/?orbit-follow-{actor}'
-    url = f'{run.fleet.gateway_url}/api/v1/processes/{actor}/logs?follow=true&lines=1'
+    url = f'{run.fleet.hub_url}/api/v1/processes/{actor}/logs?follow=true&lines=1'
     guest = run.fleet.nodes['gateway']['instance']
     reader = run.fleet._incus_cmd('exec', guest, '--', 'timeout', '25', 'python3', '-c',
                                  FOLLOW_LOG, url, f'GET {path} HTTP/')

@@ -1,12 +1,12 @@
 //! The shared FIFO queue of macOS task starts (`task/start`, `task/slot-release`).
 //!
-//! Apple's Virtualization.framework runs at most two macOS VMs per host, so the Gateway holds one slot per task
+//! Apple's Virtualization.framework runs at most two macOS VMs per host, so the Hub holds one slot per task
 //! Instance per host (`max_concurrent_vms`, default `2`) and queues a start that finds none free. Queue entries
 //! move to `task_instances` when they claim a slot. Existing copies retain their reservations.
 //!
 //! The Mac pool has one drain worker, parked on a [`Notify`]. Nothing polls and no timer runs: the worker
 //! wakes only on a typed [`wake`] that comes after a change commits (a VM removed, a start refused or failed at once, a
-//! cap raised, or the Gateway starting). A wake that comes while a drain runs stores one permit, so the worker reads the
+//! cap raised, or the Hub starting). A wake that comes while a drain runs stores one permit, so the worker reads the
 //! queue again once the drain ends.
 
 use std::sync::{
@@ -144,7 +144,7 @@ pub(crate) async fn settled() {
     }
 }
 
-/// Wakes the Mac FIFO and the Linux FIFO queue if any start is queued: the Gateway just
+/// Wakes the Mac FIFO and the Linux FIFO queue if any start is queued: the Hub just
 /// started, so a wake it lost still runs.
 pub(crate) async fn wake_queued(host: &Arc<dyn Host>) -> HostResult<()> {
     if store::has_mac_queued_starts().await?

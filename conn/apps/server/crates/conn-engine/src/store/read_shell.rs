@@ -110,7 +110,7 @@ impl StoreRead<'_> {
             .transpose()
     }
 
-    /// What worktree cleanup weighs (T3 `storageCleanup.ts`): the shells of live and archived
+    /// What worktree cleanup weighs (upstream `storageCleanup.ts`): the shells of live and archived
     /// threads, and deleted threads that had a worktree and a branch, each
     /// with its project's root as `workspaceRoot`, or `null` when this server has no row for
     /// its project. Such a thread stays in the list, so cleanup keeps its worktree and says

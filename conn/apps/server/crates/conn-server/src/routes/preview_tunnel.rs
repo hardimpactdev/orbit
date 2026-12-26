@@ -194,7 +194,7 @@ async fn pump(
             }
             let _ = upstream_tx.shutdown().await;
         };
-        // Either side ending ends the tunnel, as `raceFirst` does in the T3 server.
+        // Either side ending ends the tunnel, as `raceFirst` does in the upstream server.
         tokio::select! {
             () = wait_shutdown(&mut shutdown) => {
                 restart_requested = true;

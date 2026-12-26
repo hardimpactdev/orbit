@@ -8,8 +8,8 @@ description: "Show one Project by slug."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Reads the Project record from the Gateway database by `slug`. Makes no node contact and starts no Operation.
-- **Task models** With the Tasks extension enabled, `task_models` shows each role's Project default. The `source` is `project` for a Project selection or `default` for either inherited selection. Use [`task-models:show`](/api/task-models/show) to distinguish them. For each turn, the Gateway takes the first selection set for the role, starting with the task override ([`task:model-set`](/api/task/model-set)), followed by the Project default ([`task_models`](/api/project/update#task-models-setting)), the Hub default ([`task-models:update`](/api/task-models/update)), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
+- **Execution**: Reads the Project record from the Hub database by `slug`. Makes no node contact and starts no Operation.
+- **Task models** With the Tasks extension enabled, `task_models` shows each role's Project default. The `source` is `project` for a Project selection or `default` for either inherited selection. Use [`task-models:show`](/api/task-models/show) to distinguish them. For each turn, the Hub takes the first selection set for the role, starting with the task override ([`task:model-set`](/api/task/model-set)), followed by the Project default ([`task_models`](/api/project/update#task-models-setting)), the Hub default ([`task-models:update`](/api/task-models/update)), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
 - **Instructions**: `instructions` holds the Project's Markdown guidance for its agents, or `null` when it has none.
 - **Tasks settings**: With the Tasks extension enabled, `data` also carries the Project settings `task_models`, `task_check`, and `task_runner`. `task_check` is the Project's check command, or `null` when it has none.
 
@@ -18,7 +18,7 @@ description: "Show one Project by slug."
 <div className="flow-at" data-chart="project/show"></div>
 
 <Accordion title="Changes from Orbit">
-- Removed the PHP/Rust proxy contrast and the derived `merge_check` field; looks up the Project by `slug` in `orbit-gateway`. `task_check` is a stored Tasks Project setting rather than a derived field.
+- Removed the PHP/Rust proxy contrast and the derived `merge_check` field; looks up the Project by `slug` in `orbit-hub`. `task_check` is a stored Tasks Project setting rather than a derived field.
 - Replaced `agent_instructions` (derived from Project Documents) with the Project's stored `instructions` field (Markdown text or `null`).
 </Accordion>
 

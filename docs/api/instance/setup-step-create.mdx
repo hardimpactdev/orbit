@@ -8,7 +8,7 @@ description: "Add a named setup step to a Project."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Adds a named setup step to the Project in the Gateway database and returns HTTP `200 OK` with the created step. Changes Project configuration only; makes no node contact and starts no Operation. Unknown JSON fields are rejected with `422`. Steps run as `agent` in the application folder during [`instance:create`](/api/instance/create). [`instance:deploy`](/api/instance/deploy) runs the [dev deploy steps](/concepts/projects-and-instances#dev-deploy-steps) instead.
+- **Execution**: Adds a named setup step to the Project in the Hub database and returns HTTP `200 OK` with the created step. Changes Project configuration only; makes no node contact and starts no Operation. Unknown JSON fields are rejected with `422`. Steps run as `agent` in the application folder during [`instance:create`](/api/instance/create). [`instance:deploy`](/api/instance/deploy) runs the [dev deploy steps](/concepts/projects-and-instances#dev-deploy-steps) instead.
 - **Validation**:
   - `name`: required, 1 to 63 lowercase ASCII letters, digits, or inner hyphens, unique within the Project.
   - `command`: required shell command, 1 to 4096 characters, with no NUL bytes. Commands find PHP, Composer, Node.js (`npm`, `npx`) and Vite+ (`vp`) on the path, and apt works through the node's egress proxy, so `sudo apt-get install …` needs no proxy settings.
@@ -21,7 +21,7 @@ description: "Add a named setup step to a Project."
 <div className="flow-at" data-chart="instance/setup-step-create"></div>
 
 <Accordion title="Changes from Orbit">
-- Added the `inputs` field and aligned the status code (`200 OK`) and validation errors (`422 validation.failed` for duplicate names, unknown target steps, and budget overflows) with `orbit-gateway`.
+- Added the `inputs` field and aligned the status code (`200 OK`) and validation errors (`422 validation.failed` for duplicate names, unknown target steps, and budget overflows) with `orbit-hub`.
 - Every step list keeps one limit: 900 seconds a step and 3,600 seconds a list. The `rebalance` field is gone.
 - Removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>

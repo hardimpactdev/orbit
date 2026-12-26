@@ -117,7 +117,7 @@ cases:
     batch: fresh-fleet
     exclusive: true
     covers:
-      - "POST /api/v1/github/app/install begins a pending registration and returns the Gateway manifest redirect URL"
+      - "POST /api/v1/github/app/install begins a pending registration and returns the Hub manifest redirect URL"
       - "GET /api/v1/github/app shows status pending while a registration awaits GitHub's callback"
       - "GET /api/v1/github/app/register serves HTML with the App manifest form for a valid pending state"
       - "GET /api/v1/github/app/register and /callback refuse unknown or missing registration states with 422 github.registration_invalid"

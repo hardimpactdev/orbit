@@ -1,4 +1,4 @@
-//! The T3 text a Codex turn carries in `additionalContext` when the thread has T3's MCP
+//! The upstream text a Codex turn carries in `additionalContext` when the thread has upstream's MCP
 //! server: `buildCodexAdditionalContext` (`CodexDeveloperInstructions.ts`) and
 //! `buildRuntimeInstructions` (`runtimeInstructions.ts`). The texts in [`crate::instructions`]
 //! are hand-owned. Tests keep the original TS samples and check each Conn change explicitly.

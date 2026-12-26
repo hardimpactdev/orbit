@@ -356,7 +356,7 @@ async fn shares_the_smallest_viewer_grid() {
     );
 }
 
-/// T3's "keeps a viewer's resized grid when the same viewer attaches again": a client's
+/// Upstream's "keeps a viewer's resized grid when the same viewer attaches again": a client's
 /// attach retry resends its first size, which a later resize replaced.
 #[tokio::test(flavor = "current_thread")]
 async fn keeps_a_viewers_resized_grid_when_the_same_viewer_attaches_again() {
@@ -403,7 +403,7 @@ async fn keeps_a_viewers_resized_grid_when_the_same_viewer_attaches_again() {
     assert_eq!(manager.read("t12", "term-1", Some(0)).unwrap().pid, pid);
 }
 
-/// A viewer's grid belongs to the viewer, not to the stream that first reported it (T3's
+/// A viewer's grid belongs to the viewer, not to the stream that first reported it (upstream's
 /// `retainViewer`): it stays until the viewer's last stream closes.
 #[tokio::test(flavor = "current_thread")]
 async fn keeps_a_viewers_grid_while_any_of_its_streams_stays_open() {
@@ -433,7 +433,7 @@ async fn keeps_a_viewers_grid_while_any_of_its_streams_stays_open() {
     until(&mut wide, |e| grid(e) == (Some(130), Some(15))).await;
 }
 
-// T3 `open`: a reused terminal keeps its grid where the input omits a dimension
+// Upstream `open`: a reused terminal keeps its grid where the input omits a dimension
 // (`input.cols ?? liveSession.cols`). The desktop reruns a project action this way.
 #[tokio::test(flavor = "current_thread")]
 async fn reopening_without_a_size_keeps_the_live_grid() {

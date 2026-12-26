@@ -1,4 +1,4 @@
-//! Durable identities shared by Commander and the host.
+//! Durable identities shared by Conn and the host.
 
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +12,7 @@ macro_rules! id {
 }
 
 id!(
-    /// A browser page. It outlives Commander restarts: the host keeps the page and its id.
+    /// A browser page. It outlives Conn restarts: the host keeps the page and its id.
     PageId
 );
 id!(

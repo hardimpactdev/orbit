@@ -2,12 +2,12 @@
 //! owner, through sqlx. Ported from the old Orbit agent's `sql_load.rs` on `feat/gateway-rust-migration`.
 //!
 //! One long order: the action checks the input, logs in as the owner, proves the database is the one Orbit recorded and
-//! empty, opens the dump through the Gateway's object relay, loads it and answers the result as the order's receipt. It
+//! empty, opens the dump through the Hub's object relay, loads it and answers the result as the order's receipt. It
 //! runs on its own order task, which keeps the order alive with progress acknowledgements, so a load of up to an hour
 //! never holds up another order on the node. A refusal before the load answers with `database_state: unchanged`.
 //!
 //! The dump streams from the object store through the statement splitter into the session: no copy is held in memory
-//! or written to disk. Its size and SHA-256 must match what the Gateway admitted; a mismatch at the end fails the load
+//! or written to disk. Its size and SHA-256 must match what the Hub admitted; a mismatch at the end fails the load
 //! before the commit. The load is one transaction with a hard limit of [`LOAD_LIMIT`], its rollback and recount
 //! included, so it always ends with a result. The result carries counts and an error code and line, never names, text
 //! or data.
@@ -30,7 +30,7 @@ use crate::server::Driver;
 use super::dump::{Dialect, Escapes, Item, Refusal, Source, Splitter};
 use super::{privilege, session, valid_name_max};
 
-/// The largest dump the Gateway may store for one import, compressed or not.
+/// The largest dump the Hub may store for one import, compressed or not.
 pub const DUMP_MAX: u64 = 4 * 1024 * 1024 * 1024;
 /// The load's hard limit from its start, rollback and recount included.
 const LOAD_LIMIT: Duration = orbit_proto::database_limits::IMPORT_LOAD;
@@ -46,8 +46,8 @@ const CHUNKS: usize = 16;
 /// load's deadline cannot interrupt a wait.
 const STALL: Duration = Duration::from_secs(60);
 
-/// Where the Gateway put the dump: an object in this node's in-bucket (`bucket`, which the agent reads only through the
-/// Gateway's object relay), its size and its SHA-256 (hex).
+/// Where the Hub put the dump: an object in this node's in-bucket (`bucket`, which the agent reads only through the
+/// Hub's object relay), its size and its SHA-256 (hex).
 #[derive(Deserialize)]
 struct DumpObject {
     bucket: String,
@@ -124,7 +124,7 @@ fn login_failed() -> Answer {
     Answer::refused("login_failed")
 }
 
-/// An import key: the 32 lowercase hex digits the Gateway gave the import.
+/// An import key: the 32 lowercase hex digits the Hub gave the import.
 fn valid_key(key: &str) -> bool {
     key.len() == 32 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -307,7 +307,7 @@ impl Read for ObjectReader {
     }
 }
 
-/// Where the dump comes from: this node's in-bucket, read through the Gateway's object relay as this node.
+/// Where the dump comes from: this node's in-bucket, read through the Hub's object relay as this node.
 struct DumpSource {
     client: async_nats::Client,
     runtime: tokio::runtime::Handle,
@@ -315,7 +315,7 @@ struct DumpSource {
     node: String,
 }
 
-/// Opens the object through the Gateway's object relay on the agent's runtime and streams it from a thread of its own.
+/// Opens the object through the Hub's object relay on the agent's runtime and streams it from a thread of its own.
 /// Answers once the relay answered with the first chunk. The reader checks the admitted size and SHA-256 and waits for
 /// no chunk past `deadline`.
 fn open_object(

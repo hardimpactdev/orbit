@@ -6,7 +6,7 @@ use conn_state::ThreadState;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, MouseButton, TestAppContext};
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 
 use super::{
     center_by_label, click_row, command, focus_sidebar_row, has_label, hold, kitchen_sink_shell,
@@ -17,7 +17,7 @@ use super::{
 fn focused_sidebar_row(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
 ) -> Option<String> {
     cx.update_window(window, |_, window, cx| {
         app.read(cx).sidebar_focused_row_for_test(window)
@@ -477,7 +477,7 @@ fn tab_closes_the_thread_menu_and_goes_on_from_its_row(cx: &mut TestAppContext) 
     );
 }
 
-fn search_highlight(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<String> {
+fn search_highlight(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Option<String> {
     cx.read(|cx| app.read(cx).search_highlight_for_test(cx))
 }
 

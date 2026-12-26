@@ -2,7 +2,7 @@
 //!
 //! A `conn://document/<project>/<entry>` link opens the document read-only in the file tab. The
 //! panel does not fetch it itself: `conn-app` hands it an [`OrbitDocumentSource`] that reads the
-//! document through the Orbit Gateway. The panel shows the result with the same viewer a
+//! document through the Orbit Hub. The panel shows the result with the same viewer a
 //! workspace file gets (Markdown with its source toggle, highlighted text, tables, images),
 //! under a read-only header naming the project, the document's path and its revision, with a
 //! refresh button.
@@ -39,7 +39,7 @@ use super::{
 /// A future the panel awaits on its own thread.
 pub type LocalFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 
-/// Reads Orbit documents for the panel. `conn-app` implements it over the Orbit Gateway; tests
+/// Reads Orbit documents for the panel. `conn-app` implements it over the Orbit Hub; tests
 /// script it.
 pub trait OrbitDocumentSource {
     /// The document, or the message to show in its place.
@@ -1014,7 +1014,7 @@ mod panel_tests {
     fn a_long_path_ends_in_an_ellipsis_but_the_revision_stays_visible(cx: &mut TestAppContext) {
         use gpui_kit::{Bounds, Point, WindowBounds, px, size};
         let hub = Rc::new(Hub::default());
-        let path = "Orbit - Hub and Commander implementation plan/Migration orchestrator guide.md";
+        let path = "Orbit - Hub and Conn implementation plan/Migration orchestrator guide.md";
         hub.answers.borrow_mut().insert(
             341,
             text("Migration orchestrator guide.md", path, 1, "# Guide\n"),
@@ -1055,7 +1055,7 @@ mod panel_tests {
     #[gpui_kit::test]
     fn opens_read_only_with_header_markdown_toggle_and_fresh_refresh(cx: &mut TestAppContext) {
         let hub = Rc::new(Hub::default());
-        let path = "Orbit - Hub and Commander implementation plan/Migration orchestrator guide.md";
+        let path = "Orbit - Hub and Conn implementation plan/Migration orchestrator guide.md";
         hub.answers.borrow_mut().insert(
             341,
             text(
@@ -1187,7 +1187,7 @@ mod panel_tests {
         );
         hub.answers.borrow_mut().insert(
             6,
-            Err("The Orbit Gateway is unreachable: connection refused".into()),
+            Err("The Orbit Hub is unreachable: connection refused".into()),
         );
         let (window, files) = open(cx, Some(hub));
         for (entry, message) in [
@@ -1196,7 +1196,7 @@ mod panel_tests {
                 5,
                 "This Orbit document cannot be shown here (application/gzip).",
             ),
-            (6, "The Orbit Gateway is unreachable: connection refused"),
+            (6, "The Orbit Hub is unreachable: connection refused"),
         ] {
             files.update(cx, |files, cx| files.show_orbit_document(doc(entry), cx));
             cx.run_until_parked();

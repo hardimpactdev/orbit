@@ -8,7 +8,7 @@ description: "List a Project's dev deploy steps in run order."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Reads the Gateway database and returns `200 OK` with the Project's ordered dev deploy steps. Makes no node contact and starts no Operation. Each step has `name`, `command`, `timeout_seconds`, `required`, and `inputs`. Commands may hold secrets and are shown in full only to authenticated callers.
+- **Execution**: Reads the Hub database and returns `200 OK` with the Project's ordered dev deploy steps. Makes no node contact and starts no Operation. Each step has `name`, `command`, `timeout_seconds`, `required`, and `inputs`. Commands may hold secrets and are shown in full only to authenticated callers.
 - **Lifecycle**: Dev deploy steps run in order as `agent` in the application folder during [`instance:deploy`](/api/instance/deploy), after the checkout and before Processes start and the seed is taken again.
 
 ## Flow

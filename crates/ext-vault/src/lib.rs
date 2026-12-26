@@ -1,4 +1,4 @@
-//! Gateway-side Vaultwarden access through the pinned official Bitwarden CLI.
+//! Hub-side Vaultwarden access through the pinned official Bitwarden CLI.
 //!
 //! The CLI owns authentication and encryption. Each synchronous run gets a private
 //! RAM-backed directory and ends with logout and directory removal. Call the runner
@@ -82,7 +82,7 @@ impl Extension for Vault {
     }
 }
 
-/// Adds Vault to the Gateway's extension registry.
+/// Adds Vault to the Hub's extension registry.
 pub fn register(registry: &mut Registry) {
     registry.register(Vault);
 }

@@ -8,12 +8,12 @@ description: "Cancel a task via a tasks.cancel Operation."
 Stop a queued or active task before merge. Cancellation first handles the task’s recorded pull request, then stops the start attempt and any running check before removing the Instance. A completed task or one with a recorded merge refuses cancellation, even with `force`.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks/1/cancel"
+curl -s -X POST "$HUB/api/v1/tasks/1/cancel"
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Asynchronous**: Returns HTTP `202 Accepted` with a running `tasks.cancel` Operation and `poll_after_seconds`.
 - **Task lock.** If another Operation holds the task, including a start creating its copy, wait for that Operation to finish before retrying.
@@ -45,7 +45,7 @@ Preserve any work you need before retrying. The only optional body field is the 
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another start, cancel, complete, publication or merge step holds the task. |

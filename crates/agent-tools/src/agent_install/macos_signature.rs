@@ -2,7 +2,7 @@
 //! binaries and `Orbit Agent.app` bundles before activation.
 //!
 //! Enforces the closed signing policy from [`orbit_proto::macos_signing`] for
-//! [`ApprovedBinary::DarwinTechnician`] and [`ApprovedBundle::OrbitAgent`]:
+//! [`ApprovedBinary::DarwinAgent`] and [`ApprovedBundle::OrbitAgent`]:
 //! - `codesign --verify --strict --verbose=2 --test-requirement =<designated_requirement>`
 //!   (with `--deep` for `Orbit Agent.app` bundles)
 //! - `codesign -dvv` (rejects ad-hoc signatures and requires exact `Identifier`,
@@ -175,7 +175,7 @@ fn extract_self_team_id(details: &str) -> Result<String, ToolError> {
 }
 
 /// Verifies that `binary` carries a valid Apple Developer ID Application signature matching the
-/// closed [`ApprovedBinary::DarwinTechnician`] signing policy before activation.
+/// closed [`ApprovedBinary::DarwinAgent`] signing policy before activation.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn verify_binary(binary: &Path) -> Result<(), ToolError> {
     let trusted_team_id = resolve_trusted_team_id()?;
@@ -235,10 +235,10 @@ pub(super) fn verify_binary_with(
             "trusted Apple Team ID must be 10 uppercase ASCII alphanumeric characters",
         ));
     }
-    let target = ApprovedBinary::DarwinTechnician;
+    let target = ApprovedBinary::DarwinAgent;
     if !target.allowed_entitlements().is_empty() {
         return Err(invalid(
-            "Darwin Technician signing policy unexpectedly allows entitlements",
+            "Darwin Agent signing policy unexpectedly allows entitlements",
         ));
     }
     // A standalone executable has no plist. Use the displayed ID only to select
@@ -996,7 +996,7 @@ Internal requirements count=1 size=216\n",
     }
 
     pub(super) fn valid_designated_requirement() -> String {
-        let req = ApprovedBinary::DarwinTechnician
+        let req = ApprovedBinary::DarwinAgent
             .designated_requirement(TEST_TEAM_ID)
             .replace("exists", "/* exists */")
             .replace(&format!(r#""{TEST_TEAM_ID}""#), TEST_TEAM_ID);
@@ -1159,7 +1159,7 @@ mod tests {
     #[test]
     fn valid_developer_id_signature_passes_and_runs_exact_checks() {
         let binary = Path::new("/opt/orbit-agent/.v2.fetch/unpacked/orbit-agent");
-        let expected_req = ApprovedBinary::DarwinTechnician.designated_requirement(TEST_TEAM_ID);
+        let expected_req = ApprovedBinary::DarwinAgent.designated_requirement(TEST_TEAM_ID);
         let expected_test_req = format!("={expected_req}");
         let mut calls: Vec<Vec<String>> = Vec::new();
         let mut responder = valid_runner(binary, "");
@@ -1255,7 +1255,7 @@ Signature=adhoc\n\
 TeamIdentifier=not set\n";
         let err = verify_signature_details(
             adhoc_details,
-            ApprovedBinary::DarwinTechnician.identifiers(),
+            ApprovedBinary::DarwinAgent.identifiers(),
             TEST_TEAM_ID,
         )
         .unwrap_err();
@@ -1267,7 +1267,7 @@ TeamIdentifier=not set\n";
             valid_details(binary).replace("flags=0x10000(runtime)", "flags=0x10002(adhoc,runtime)");
         let err = verify_signature_details(
             &adhoc_runtime,
-            ApprovedBinary::DarwinTechnician.identifiers(),
+            ApprovedBinary::DarwinAgent.identifiers(),
             TEST_TEAM_ID,
         )
         .unwrap_err();
@@ -1275,7 +1275,7 @@ TeamIdentifier=not set\n";
         assert!(err.detail.contains("ad-hoc"), "{err}");
 
         // Ad-hoc CDHash designated requirement rejected.
-        let expected = ApprovedBinary::DarwinTechnician.designated_requirement(TEST_TEAM_ID);
+        let expected = ApprovedBinary::DarwinAgent.designated_requirement(TEST_TEAM_ID);
         let err = verify_designated_requirement(
             "designated => cdhash H\"0123456789abcdef0123456789abcdef01234567\"\n",
             &expected,
@@ -1288,7 +1288,7 @@ TeamIdentifier=not set\n";
     fn wrong_team_and_authority_chain_are_rejected() {
         let binary = Path::new("/tmp/orbit-agent");
         let base = valid_details(binary);
-        let expected_id = ApprovedBinary::DarwinTechnician.identifiers();
+        let expected_id = ApprovedBinary::DarwinAgent.identifiers();
 
         // Wrong TeamIdentifier + wrong leaf org team.
         let wrong_team = base.replace(TEST_TEAM_ID, "OTHER12345");
@@ -1340,7 +1340,7 @@ TeamIdentifier=not set\n";
         );
 
         // Embedded designated requirement naming a different team.
-        let expected_req = ApprovedBinary::DarwinTechnician.designated_requirement(TEST_TEAM_ID);
+        let expected_req = ApprovedBinary::DarwinAgent.designated_requirement(TEST_TEAM_ID);
         let wrong_req = format!(
             "designated => {}\n",
             expected_req.replace(TEST_TEAM_ID, "OTHER12345")
@@ -1357,7 +1357,7 @@ TeamIdentifier=not set\n";
     fn wrong_identifier_and_drifted_designated_requirement_are_rejected() {
         let binary = Path::new("/tmp/orbit-agent");
         let base = valid_details(binary);
-        let expected_id = ApprovedBinary::DarwinTechnician.identifiers();
+        let expected_id = ApprovedBinary::DarwinAgent.identifiers();
 
         let wrong_id = base.replace(
             "Identifier=dev.hardimpact.orbit.agent",
@@ -1377,7 +1377,7 @@ TeamIdentifier=not set\n";
         );
 
         // Wrong identifier in embedded designated requirement.
-        let expected_req = ApprovedBinary::DarwinTechnician.designated_requirement(TEST_TEAM_ID);
+        let expected_req = ApprovedBinary::DarwinAgent.designated_requirement(TEST_TEAM_ID);
         let wrong_id_req = format!(
             "designated => {}\n",
             expected_req.replace("dev.hardimpact.orbit.agent", "orbit-agent")
@@ -1413,7 +1413,7 @@ TeamIdentifier=not set\n";
     fn missing_hardened_runtime_or_secure_timestamp_is_rejected() {
         let binary = Path::new("/tmp/orbit-agent");
         let base = valid_details(binary);
-        let expected_id = ApprovedBinary::DarwinTechnician.identifiers();
+        let expected_id = ApprovedBinary::DarwinAgent.identifiers();
 
         // Missing hardened runtime.
         let no_runtime = base.replace("flags=0x10000(runtime)", "flags=0x0(none)");
@@ -1529,7 +1529,7 @@ TeamIdentifier=not set\n";
     }
 
     #[test]
-    fn technician_requires_one_consistent_approved_identity() {
+    fn agent_requires_one_consistent_approved_identity() {
         const CURRENT: &str = "dev.hardimpact.orbit.agent";
         const RETAINED: &str = "dev.hardimpact.orbit-agent";
         const UNKNOWN: &str = "synthetic-untrusted-value";

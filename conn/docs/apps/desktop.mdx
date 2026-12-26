@@ -1,9 +1,9 @@
 ---
-title: "Commander on Mac (GPUI)"
-description: "Commander on Mac: native macOS 120 fps Metal desktop application built on GPUI, shared Rust core, native side panels, on-demand CEF, and Orbit-hosted Bun web panels."
+title: "Conn for Mac (GPUI)"
+description: "Conn for Mac: native macOS 120 fps Metal desktop application built on GPUI, shared Rust core, native side panels, on-demand CEF, and Orbit-hosted Bun web panels."
 ---
 
-`apps/gpui` is Commander on Mac, the native macOS client (Conn Desktop in code and build paths). It combines a **120 fps Metal GPUI shell** (`gpui-kit = "=0.9.0"`) with the shared GPUI-free Rust core (`crates/`), native workspace panels, an on-demand Chromium engine (`conn-web`) for the collaborative browser and web-panel add-ons, and full macOS Accessibility instrumentation.
+`apps/gpui` is Conn for Mac, the native macOS client (Conn Desktop in code and build paths). It combines a **120 fps Metal GPUI shell** (`gpui-kit = "=0.9.0"`) with the shared GPUI-free Rust core (`crates/`), native workspace panels, an on-demand Chromium engine (`conn-web`) for the collaborative browser and web-panel add-ons, and full macOS Accessibility instrumentation.
 
 ## Threading model
 
@@ -48,23 +48,23 @@ GPUI runs on the macOS main thread without a Tokio runtime. To keep scrolling, t
 
 ## Shell geometry and theming
 
-Commander on Mac follows strict geometric and token rules defined in `apps/gpui/docs/design-spec.md` and `crates/conn-theme`:
+Conn for Mac follows strict geometric and token rules defined in `apps/gpui/docs/design-spec.md` and `crates/conn-theme`:
 
 - **Geometry:** 18 px window corner radius, 4 px shell inset, 14 px concentric card corners (`--shell-corner`), 44 px transparent glass header (`--shell-header-height`) with traffic lights centered on 44 px, 0.5 px inner borders, and 1 px two-tone dividers switching at 44 px.
 - **Typography:** `13 px` (`text-ui`, `20 px` line height) sans-serif for chrome, trees, and controls; monospace only for code and terminal surfaces; `tabular-nums` for aligned counters.
 - **Icons:** Every chrome and timeline icon is a `superheroicons` 16/solid glyph mapped in `crates/conn-app/src/superhero.rs`.
-- **Themes:** Views read semantic tokens derived from `crates/conn-theme` (built-ins like Dark Ocean, T3 Light/Dark, Grove, Ocean, Ember, Iris, plus up to 50 Orbit-synced custom themes).
+- **Themes:** Views read semantic tokens derived from `crates/conn-theme` (built-ins like Dark Ocean, upstream Light/Dark, Grove, Ocean, Ember, Iris, plus up to 50 Orbit-synced custom themes).
 
 ## Orbit-hosted web panels
 
-Alongside native GPUI panels, Commander on Mac supports two kinds of web-panel add-ons hosted inside `conn-web`:
+Alongside native GPUI panels, Conn for Mac supports two kinds of web-panel add-ons hosted inside `conn-web`:
 
 1. **Conn's own Bun panels:** Sources live in `apps/gpui/panels/` (`api`, `mcp`, `linked-items` and `pull-request`). `Conn.app` ships none of them: the Hub panel registry serves each instance-hosted build, and the desktop build scripts stage no `Contents/Resources/panels`. Each pins its Bun version in `package.json`, declares a `conn-panel.json` manifest, and CI typechecks, tests and builds it on its own. Conn keeps all four ids reserved (`api-addon`, `mcp-addon`, `linked-items-addon`, `pull-request-addon`), so a local add-on can never claim one, and without a registration each place shows an unavailable state with Retry.
 2. **Orbit profile panels:** Synced via the `panels` section of the user's Orbit profile (up to 64 descriptors). Agents can inspect their schemas with `panel_list_tools`, call them live with `panel_call_tool`, or temporarily point an Orbit-backed panel to a feature instance URL with `panel_set_route`. Orbit web panels such as Mission Control reach the Hub this way, through the panel bridge.
 
 ### Mission Control holds Orbit tasks
 
-Mission Control is the profile's `orbit` panel. Its Workloads → Tasks section holds the Tasks board, task pages and insights, so Commander has no built-in Tasks or Fleet tab. `K` and the command palette's **Open Mission Control** open it. A chat task card, a task link in the thread details card and an agent's `panel_open` for the retired `tasks-addon` open Mission Control and ask its page to show the task, through the first of its WebMCP tools `orbit_inspect` (`kind: "task"`), `open_task` or `orbit_navigate` (`tab: "tasks"`) whose input schema admits that call. Without the panel in the profile, the place says Mission Control is not installed. A saved `tasks` or `addon:tasks-addon` tab is dropped when a layout loads; if it was the shown tab, the surviving tab before it is shown instead.
+Mission Control is the profile's `orbit` panel. Its Workloads → Tasks section holds the Tasks board, task pages and insights, so Conn has no built-in Tasks or Fleet tab. `K` and the command palette's **Open Mission Control** open it. A chat task card, a task link in the thread details card and an agent's `panel_open` for the retired `tasks-addon` open Mission Control and ask its page to show the task, through the first of its WebMCP tools `orbit_inspect` (`kind: "task"`), `open_task` or `orbit_navigate` (`tab: "tasks"`) whose input schema admits that call. Without the panel in the profile, the place says Mission Control is not installed. A saved `tasks` or `addon:tasks-addon` tab is dropped when a layout loads; if it was the shown tab, the surviving tab before it is shown instead.
 
 ### A registration serves a reserved panel
 
@@ -96,8 +96,8 @@ A Bun panel's Vite dev server runs in an Orbit development Instance as a managed
 
 A panel's bridge has one switch, **`api.send`** (decision 2026-12-16). A registration that declares it, packaged or not, gets the whole bridge at the address it is mounted at:
 
-- **Requests from the Mac:** `POST /api/send` relays any HTTP request through Commander on Mac.
-- **Conn data:** `POST /conn/rpc` runs the allowed Conn calls through the owning thread's Factory connection (primary or linked environment), and `POST /conn/pull-requests/diff` returns a pull request diff page. Server tokens never enter the page.
+- **Requests from the Mac:** `POST /api/send` relays any HTTP request through Conn for Mac.
+- **Conn data:** `POST /conn/rpc` runs the allowed Conn calls through the owning thread's Conn Server connection (primary or linked environment), and `POST /conn/pull-requests/diff` returns a pull request diff page. Server tokens never enter the page.
 - **Events:** `GET /conn/events` streams every feed: linked pull request refreshes, pull request refreshes, shell updates and Orbit Tasks status and invalidations.
 - **Host actions:** `POST /conn/host-action` opens pull requests, the inbox, issues, external links and tabs, sends prompts, starts orchestrator threads and opens or closes task agents. There is no second, per-domain grant.
 - **Orchestrator threads:** `{"action":"startOrchestratorThread","prompt":"..."}` starts a new General thread on the fleet's orchestrator (primary agent) Node, which may be the primary server, with the prompt as its first message, and shows it. The prompt has the same checks as `sendPrompt`. `{"ok":true}` means accepted: when the Node is unknown or not connected, or the launch fails, Conn shows the error itself. An unavailable Node starts nothing, never a thread on another machine. Each request opens a draft of its own, so parked drafts and the open composer keep their text, and a failed launch leaves the prompt in that new draft. When nothing could start (no Node, no connection, or no General project on it), a banner of its own keeps the exact prompt behind Copy prompt until it is dismissed, one banner per refused prompt, and a maximized panel gives the chat its column back so the banner shows. The iPhone does not offer this action.
@@ -116,7 +116,7 @@ Safety checks that hold for every bridged panel:
 - A panel that holds the bridge runs no agent scripts on its desktop tabs.
 - **No host/TLD allowlist on `/api/send`:** When a relayed request targets the Hub (`hub.orbit` or the older `gateway.orbit`), `WebBridge` strips caller routing headers (`Host`, `:authority`, `Origin`, `Referer`, `Forwarded`, `X-Forwarded-*`) and does not follow redirects.
 
-Still tied to one packaged panel: saved API requests and the Laravel toolbar feed (the API Client), the Commander Nodes relay (the Orbit panel) and the legacy MCP server recovery banner (the MCP Client).
+Still tied to one packaged panel: saved API requests and the Laravel toolbar feed (the API Client), the Conn Nodes relay (the Orbit panel) and the legacy MCP server recovery banner (the MCP Client).
 
 <Warning>
   Web-panel hosts can outlive closed tabs. Explicit tab close revokes the panel's Nodes session, whereas switching tabs keeps the session alive.

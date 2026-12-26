@@ -2,7 +2,7 @@
 //! `conn_devices` (simulators on this machine or on a Mac over SSH). Each payload decodes as
 //! its contract type first, so a bad one fails as Effect's decoder fails it.
 //!
-//! `device.easAccount` and `device.simlockIdentity` answer with the T3 device service's own
+//! `device.easAccount` and `device.simlockIdentity` answer with the upstream device service's own
 //! typed error for a service without Expo or Simlock hosts; the state never offers those hosts
 //! (`supportsEasHosts` and `supportsSimlockHosts` are left out).
 
@@ -235,7 +235,7 @@ impl conn_devices::SettingsAccess for EnvironmentSettings {
     }
 }
 
-/// Starts the device service for this environment. Tools install under the T3 home, the
+/// Starts the device service for this environment. Tools install under the upstream home, the
 /// parent of the state folder (`<home>/userdata`).
 pub(crate) fn start(environment: std::sync::Arc<crate::environment::Environment>) -> Devices {
     let state_dir = environment.state_dir.clone();

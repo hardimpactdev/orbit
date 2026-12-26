@@ -1,4 +1,4 @@
-//! `conn_thread_send` against a run whose provider turn is not running yet, as T3's
+//! `conn_thread_send` against a run whose provider turn is not running yet, as upstream's
 //! `ThreadManagementService.sendToThread` resolves it: steer and restart need a running turn
 //! (`latestSteerableRun`), and auto queues its own run behind a starting one.
 
@@ -112,7 +112,7 @@ async fn a_send_steers_a_running_turn() {
             (Some("steered"), launched["runId"].as_str()),
             "{mode}: {sent}"
         );
-        // A retry after the turn ended replays the first send (T3's `hasReceipt`).
+        // A retry after the turn ended replays the first send (upstream's `hasReceipt`).
         let ended = c
             .ok(
                 "conn_thread_wait",
@@ -145,12 +145,12 @@ fn claude_model(slug: &str, efforts: Option<&[&str]>) -> Value {
     model
 }
 
-/// The custom Claude instance the Station runs; its slug is no driver name.
+/// The custom Claude instance the Conn Server runs; its slug is no driver name.
 const CLAUDE: &str = "claude-research";
-/// A Codex instance on the same Station, for the driver control.
+/// A Codex instance on the same Conn Server, for the driver control.
 const CODEX: &str = "codex-west";
 
-/// The index of each fake provider in [`Station`]'s `sessions` and `calls`.
+/// The index of each fake provider in [`ConnServer`]'s `sessions` and `calls`.
 const CLAUDE_PROVIDER: usize = 0;
 const CODEX_PROVIDER: usize = 1;
 
@@ -165,10 +165,10 @@ fn codex_model(slug: &str, efforts: &[&str]) -> Value {
     }]}})
 }
 
-/// A Station with a ready custom Claude instance and a Codex instance on isolated fake
+/// A Conn Server with a ready custom Claude instance and a Codex instance on isolated fake
 /// providers. `claude` and `codex` are the instances' live model listings: a test changes
 /// them as discovery would.
-struct Station {
+struct ConnServer {
     f: Fixture,
     claude: Arc<std::sync::Mutex<Vec<Value>>>,
     codex: Arc<std::sync::Mutex<Vec<Value>>>,
@@ -176,7 +176,7 @@ struct Station {
     calls: Vec<Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
-fn station(name: &str, claude: Vec<Value>, codex: Vec<Value>) -> Station {
+fn conn_server(name: &str, claude: Vec<Value>, codex: Vec<Value>) -> ConnServer {
     let claude = Arc::new(std::sync::Mutex::new(claude));
     let codex = Arc::new(std::sync::Mutex::new(codex));
     let claude_provider = FakeProvider::new(CLAUDE);
@@ -211,7 +211,7 @@ fn station(name: &str, claude: Vec<Value>, codex: Vec<Value>) -> Station {
         None,
         None,
     );
-    Station {
+    ConnServer {
         f,
         claude,
         codex,
@@ -230,7 +230,7 @@ struct Work {
     starts: usize,
 }
 
-impl Station {
+impl ConnServer {
     async fn work(&self, thread: &str) -> Work {
         self.work_on(thread, &[CLAUDE_PROVIDER, CODEX_PROVIDER])
             .await
@@ -322,7 +322,7 @@ async fn completed(c: &mut Client<'_>, thread: &str, run: &Value) {
 
 /// A send's MCP reply. A success here is the stale selection starting work: the failure names the
 /// run and the provider start it made.
-async fn refused(s: &Station, c: &mut Client<'_>, send: &Value) -> (String, String) {
+async fn refused(s: &ConnServer, c: &mut Client<'_>, send: &Value) -> (String, String) {
     let reply = c
         .request(
             "tools/call",
@@ -367,7 +367,7 @@ async fn refused(s: &Station, c: &mut Client<'_>, send: &Value) -> (String, Stri
 #[tokio::test(flavor = "current_thread")]
 async fn first_queued_send_rechecks_claude_effort() {
     let model = "claude-opus-5-5";
-    let s = station(
+    let s = conn_server(
         "send-effort",
         vec![claude_model(model, Some(&["low", "medium", "high"]))],
         vec![],
@@ -465,7 +465,7 @@ async fn first_queued_send_rechecks_claude_effort() {
 #[tokio::test(flavor = "current_thread")]
 async fn first_queued_send_keeps_other_selections() {
     let all = ["low", "medium", "high", "xhigh", "max"];
-    let s = station(
+    let s = conn_server(
         "send-effort-controls",
         vec![
             claude_model("ranked", Some(&all)),
@@ -546,7 +546,7 @@ async fn first_queued_send_keeps_other_selections() {
 /// with the dispatch's own refusal, not a first send's: its saved effort is no longer offered.
 #[tokio::test(flavor = "current_thread")]
 async fn first_queued_send_leaves_delegated_children() {
-    let s = station(
+    let s = conn_server(
         "send-effort-delegated",
         vec![claude_model("ranked", Some(&["medium", "high"]))],
         vec![],
@@ -602,7 +602,7 @@ async fn assert_engine_refusal(c: &mut Client<'_>, send: &Value) {
 async fn first_queued_send_rechecks_codex_effort() {
     let model = "gpt-research-7";
     let tuned = "gpt-tuned-2";
-    let s = station(
+    let s = conn_server(
         "send-codex-effort",
         vec![],
         vec![
@@ -742,7 +742,7 @@ async fn first_queued_send_rechecks_codex_effort() {
     ] {
         assert!(message.contains(part), "{part} missing: {message}");
     }
-    // The provider counters are the Station's: they still hold only the first thread's work.
+    // The provider counters are the Conn Server's: they still hold only the first thread's work.
     assert_eq!(
         s.work_on(&persistent, &codex).await,
         Work {
@@ -763,7 +763,7 @@ async fn first_queued_send_keeps_other_codex_selections() {
     let boolean = json!({"slug": "boolean", "name": "boolean", "isCustom": true,
         "capabilities": {"optionDescriptors": [
             {"id": "reasoningEffort", "label": "Reasoning", "type": "boolean"}]}});
-    let s = station(
+    let s = conn_server(
         "send-codex-controls",
         // A Claude model whose `reasoningEffort` select lacks `high`: only the driver tells it
         // apart.
@@ -883,7 +883,7 @@ async fn first_queued_send_keeps_other_codex_selections() {
 /// admission with the dispatch's own refusal: its saved effort is no longer offered.
 #[tokio::test(flavor = "current_thread")]
 async fn first_queued_send_leaves_delegated_codex_children() {
-    let s = station(
+    let s = conn_server(
         "send-codex-delegated",
         vec![],
         vec![codex_model("ranked", &["medium", "high"])],
@@ -965,15 +965,15 @@ fn high(instance: &str, model: &str, id: &str) -> Value {
     json!({"instanceId": instance, "model": model, "options": [{"id": id, "value": "high"}]})
 }
 
-/// A Station whose Claude and Codex instances each list one model at low, medium and high;
+/// A Conn Server whose Claude and Codex instances each list one model at low, medium and high;
 /// every name holds the private marker. Returns it with the two models.
-fn refusal_station(name: &str) -> (Station, [String; 2]) {
+fn refusal_conn_server(name: &str) -> (ConnServer, [String; 2]) {
     let models = [
         format!("claude-{PRIVATE_MARKER}"),
         format!("gpt-{PRIVATE_MARKER}"),
     ];
     let efforts: &[&str] = &["low", "medium", "high"];
-    let s = station(
+    let s = conn_server(
         name,
         vec![claude_model(&models[0], Some(efforts))],
         vec![codex_model(&models[1], efforts)],
@@ -982,7 +982,7 @@ fn refusal_station(name: &str) -> (Station, [String; 2]) {
 }
 
 /// Discovery after the idle launches: `high` is gone from both models.
-fn tighten(s: &Station, models: &[String; 2]) {
+fn tighten(s: &ConnServer, models: &[String; 2]) {
     *s.claude.lock().unwrap() = vec![claude_model(&models[0], Some(&["low", "medium"]))];
     s.codex.lock().unwrap()[0] = codex_model(&models[1], &["low", "medium"]);
 }
@@ -991,7 +991,7 @@ fn tighten(s: &Station, models: &[String; 2]) {
 /// prompt twice: both are refused with the same `expected` task refusal, and the thread stays
 /// idle with no message, run, session or turn.
 async fn assert_first_send_refused(name: &str, pick: usize, expected: &str) {
-    let (s, models) = refusal_station(name);
+    let (s, models) = refusal_conn_server(name);
     let mut c = Client::open(&s.f.service, client(true)).await;
     let selection = match pick {
         0 => high(CLAUDE, &models[0], "effort"),
@@ -1029,7 +1029,7 @@ async fn task_safe_refusal_marks_first_send_codex_effort() {
 /// `task_refusal`.
 #[tokio::test(flavor = "current_thread")]
 async fn task_safe_refusal_leaves_other_sends_unmarked() {
-    let (s, models) = refusal_station("refusal-unmarked");
+    let (s, models) = refusal_conn_server("refusal-unmarked");
     let mut c = Client::open(&s.f.service, client(true)).await;
     let claude_thread = idle_launch(&mut c, "claude", high(CLAUDE, &models[0], "effort")).await;
     let codex_thread =

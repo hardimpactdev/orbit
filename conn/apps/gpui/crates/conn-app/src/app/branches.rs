@@ -2,9 +2,9 @@
 
 use gpui_kit::Context;
 
-use super::ConnApp;
+use super::ConnMacApp;
 
-impl ConnApp {
+impl ConnMacApp {
     /// Workspace facts for the composer's context strip.
     pub(super) fn branch_context(
         &self,

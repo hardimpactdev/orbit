@@ -15,7 +15,7 @@ Every statement carries its source:
 
 ## The answer
 
-The direction this document serves is Nick's latest lean: **a loose fork of T3 Code.** Conn
+The direction this document serves is Nick's latest lean: **a loose fork of upstream.** Conn
 keeps its client stack. In the end it uses only the Conn Server. It changes what it must for
 Orbit. Upstream changes come in when we choose. The client and the server move as one
 pinned pair.
@@ -24,7 +24,7 @@ pinned pair.
 | --- | --- | --- | --- | --- |
 | (a) Orbit container only | **0** of 67 needed (all served); 1 useful method remains | **0** needed or useful | **0** needed; 3 useful routes remain | Profile remainder not re-estimated; Orbit additions about 2 to 4 k (section 4) |
 | (b) Container and host, what the client really uses | **1** needed (37 with the useful ones the rip-out list keeps) | **1** needed (9 with the useful ones) | **0** needed (8 with the useful ones) | Remaining work not re-estimated |
-| (c) Full parity with the T3 server | **54**, including 1 unclassified method | **9** | **35** | Remaining work not re-estimated |
+| (c) Full parity with the upstream server | **54**, including 1 unclassified method | **9** | **35** | Remaining work not re-estimated |
 
 The dated size basis is about 140 k lines of Rust [measured on 2026-11-14, `wc -l` over
 `crates/*/src`]. Current coverage is 185 of 237 methods, 79 of 87 tools and 22 of 57 HTTP
@@ -36,14 +36,14 @@ Five points carry the rest of the document:
 
 1. **A container is already served.** Every method a container needs is served, and since
    2026-11-14 every `/mcp` tool too: `conn_background_wait`, which our Claude instructions tell
-   the agent to call, is served as T3 serves it. A Stop during a Claude cold start now ends the
-   run at once, as in T3 (it waited for the boot, up to about 6.5 minutes).
+   the agent to call, is served as upstream serves it. A Stop during a Claude cold start now ends the
+   run at once, as in upstream (it waited for the boot, up to about 6.5 minutes).
    Orbit's task-turn path also uses four CLI items; they are built (section 1b).
    **Proven in a container on 2026-11-15** [measured, Beast]: in a container made from
    Orbit's Instance image, Orbit's create flow and task-turn path give the same exit codes and
-   the same fields Orbit reads as the image's own T3, after two fixes found there (an abort 5
+   the same fields Orbit reads as the image's own upstream, after two fixes found there (an abort 5
    minutes after start; a turn lost to a systemd restart). The server holds 2.8 MiB anon
-   (15.8 MiB `Pss` with its binary's pages) against 353 to 376 MiB for T3, and answers 90 ms
+   (15.8 MiB `Pss` with its binary's pages) against 353 to 376 MiB for upstream, and answers 90 ms
    after its start against 1.1 to 2.0 s. `docs/status.md`, "Proof on Beast".
 2. **Selectivity buys little in bytes.** The macOS release binary is 17.1 MB; the Linux musl
    binary 22.9 MB [measured, 2026-11-15]. The generated
@@ -52,7 +52,7 @@ Five points carry the rest of the document:
    upstream churn we follow. The real lever on upkeep is the loose fork, not a container
    build.
 3. **The three Orbit additions that save the most** (section 4): a credential that the
-   Gateway signs, which ends pairing, hourly renewal and vault round trips; start-up from
+   Hub signs, which ends pairing, hourly renewal and vault round trips; start-up from
    files Orbit writes, which ends the `t3` CLI calls in `clone-t3`; and Swamp on `/mcp`
    with a service credential, which ends the CLI and WebSocket workaround for task turns.
 4. **Maintenance.** The host target (b) still needs 11 methods and 5 tools, and no HTTP
@@ -101,7 +101,7 @@ Only one method has no client caller: `sourceControl.cloneRepository`. `server.g
 appears only as a type; the client reads its config from `subscribeServerConfig`. Only mobile
 calls `vcs.createWorktree`. About 75 methods are called from the web only.
 
-### 1b. Swamp and the Gateway (Orbit, today)
+### 1b. Swamp and the Hub (Orbit, today)
 
 Every call Orbit makes to the server in a container [code, `O/`]:
 
@@ -115,11 +115,11 @@ Every call Orbit makes to the server in a container [code, `O/`]:
 | `clone-t3` | `curl --retry 30 /.well-known/t3/environment` | waits for readiness | `instance_clone_guest.py:584-604` |
 | `clone-t3` | `t3 project add /srv/workspace --title <name>` | the project | `instance_clone_guest.py:610-613` |
 | `clone-sessions` | `GET /.well-known/t3/environment`, `GET /api/auth/session` per token | checks both sessions | `instance_clone_guest.py:631-672` |
-| Hourly renewal | `incus exec … t3 auth session issue --label 'Orbit Gateway' --json`, then `/api/auth/session` | a new Gateway session | `apps/gateway/extensions/conn/src/ConnServiceProvider.php:66`; `swamp/workflows/workflow-operation-conn-environment-renew.yaml:94` |
-| Gateway registration | `GET /.well-known/t3/environment`, `/api/auth/session` | `POST /conn/environments` | `extensions/conn/src/Infrastructure/HttpT3ServerClient.php:34,50` |
+| Hourly renewal | `incus exec … t3 auth session issue --label 'Orbit Gateway' --json`, then `/api/auth/session` | a new Hub session | `apps/gateway/extensions/conn/src/ConnServiceProvider.php:66`; `swamp/workflows/workflow-operation-conn-environment-renew.yaml:94` |
+| Hub registration | `GET /.well-known/t3/environment`, `/api/auth/session` | `POST /conn/environments` | `extensions/conn/src/Infrastructure/HttpT3ServerClient.php:34,50` |
 | Thread index (each minute, **off by default**) | `GET /api/orchestration/shell` with `x-t3-orchestration-protocol: 2`, all servers at once | `GET /conn/threads` | `HttpT3ServerClient.php:79-101`; `docs/reference/conn.md:349` |
 | Idle sleep | `GET /api/orchestration/shell` | is the agent active? | `Domain/ConnAgentActivity.php:37` |
-| Held session | the Technician runs `auth session issue` on the host (PR #592, 7D-6a); no HTTP call | the Gateway's held session for a host Node | Technician local session issue |
+| Held session | the Orbit Agent runs `auth session issue` on the host (PR #592, 7D-6a); no HTTP call | the Hub's held session for a host Node | Orbit Agent local session issue |
 | Revocation | `/ws` `subscribeAuthAccess`, `POST /api/auth/clients/revoke`, `POST /api/auth/pairing-links/revoke` | ends sessions and links | `swamp/extensions/behaviors/operations/conn-revocation/read_sessions.ts:26-47` |
 | Task turn | `cat settings.json`, `cat model-manifest.json` | checks the model | `swamp/ansible/task-copy-turn.yml:68-100` |
 | Task turn | `t3 thread start --provider P --model M --wait --json`, `t3 thread send --wait --json`, `t3 thread list --json`, `t3 thread show --messages 200 --json` | runs and reads a turn | `task-copy-turn.yml:147,251,379-381,466,480` |
@@ -134,22 +134,22 @@ path needs are built [code, `R/crates/conn-server/src/cli_thread.rs`, `cli.rs`,
 `model_manifest.rs`]:
 
 1. `t3 thread start|send|list|show`, with every option Orbit passes, the same output, error
-   texts and exit codes as the T3 CLI (0, 1, and 2 for a run that waits for an answer).
+   texts and exit codes as the upstream CLI (0, 1, and 2 for a run that waits for an answer).
 2. `auth session issue` with a repeated `--scope`; `--scopes <list>` stays.
 3. `model-manifest.json` in `userdata`: the Hub's catalog, once the Orbit Agent delivered one.
-4. `auth session issue --json` in T3's key order, with the `sessionId` that
+4. `auth session issue --json` in upstream's key order, with the `sessionId` that
    `t3_copy_rpc.mjs` revokes with `t3 auth session revoke`.
 
 Proof [measured, macOS, before the TypeScript checks were removed]: `thread-cli-diff.mjs` ran Orbit's commands
-on the T3 server with its own `t3` and on the Conn Server with ours, with a stub `codex` and
-T3's recorded transcripts: 30 steps, no difference beyond two fields the engine fills
+on the upstream server with its own `t3` and on the Conn Server with ours, with a stub `codex` and
+Upstream's recorded transcripts: 30 steps, no difference beyond two fields the engine fills
 differently (`branch`, `itemCount`). It covers a turn that completes, fails or asks, a send,
 unknown thread, model and provider, and `t3_copy_rpc.mjs`'s read, interrupt and revoke.
 `orbit-flow.mjs` runs the path in Orbit's order on the fake provider. `R/crates/conn-server/DROP-IN.md` section 1 has the table.
 
 **In a real container** [measured, Beast, 2026-11-15]: every call in the table above, issued as
 Orbit's scripts issue it through `incus exec` in a container from Orbit's image, on our musl
-binary and on the image's own T3 0.1.7 (42 steps): the same exit codes and HTTP statuses, and
+binary and on the image's own upstream 0.1.7 (42 steps): the same exit codes and HTTP statuses, and
 the same values or forms in every field Orbit reads. The rest differs only in key order, extra
 fields and id forms (Orbit takes ids as `\S{1,255}`). Codex was a stand-in, so a real model turn
 in a container is not proven. `docs/status.md`, "Proof on Beast".
@@ -160,12 +160,12 @@ Section 4c proposes to replace the CLI path rather than copy it.
 for Claude and Codex, so the binary, home, launch arguments, environment and `enabled` that a
 container's settings name did not apply, and the task copies' `claudeLow` … `claudeMax`
 instances did not exist. They are built now, from the settings written before the first
-start and again on each change, as the T3 server builds them [code,
+start and again on each change, as the upstream server builds them [code,
 `R/crates/conn-server/src/instances.rs`; proof, `R/crates/conn-server/tools/instances-flow.mjs`].
 Claude also uses each instance’s `customModels`
 for model discovery and selection and applies its `autoCompactWindow` when starting a query.
 
-**Closed on 2026-11-15: the Codex status probe.** Each Codex instance is probed as the T3
+**Closed on 2026-11-15: the Codex status probe.** Each Codex instance is probed as the upstream
 server probes it: its own `codex app-server` with its binary, home and environment, then
 `initialize`, `account/read`, skills, models, config and usage. A missing or broken binary, a
 bad `CODEX_HOME` or a signed-out account now shows in the provider list, not at the first
@@ -173,7 +173,7 @@ turn; in a container the entry is `ready` with the router as its endpoint and no
 probe's process ends after it; an idle container starts no Codex process [code,
 `R/crates/conn-provider-codex/src/status.rs` and its tests, `instances-flow.mjs`].
 Also on 2026-11-15: a Stop that abandons a Codex start stops the turn
-when its `turn/start` reached Codex anyway (Nick's decision; the T3 server leaves it running).
+when its `turn/start` reached Codex anyway (Nick's decision; the upstream server leaves it running).
 
 **The brief's facts, checked against Orbit's code and docs:**
 
@@ -181,11 +181,11 @@ when its `turn/start` reached Codex anyway (Nick's decision; the T3 server leave
 | --- | --- |
 | Usable in 17 to 26 s | Not found. The docs say about 24 s to success, and the app answers 502 for 10 to 20 s more (`development-containers.md:1018,1038`). |
 | `clone-t3` took 6.9 s | Not found. The level that holds both `clone-workspace` and `clone-t3` takes 4.2 s (`:1014`). |
-| About 1 s per `t3` CLI call | Not found in the docs. Measured in a container (2026-11-15): 0.54 to 0.65 s for T3 0.1.7, 34 to 75 ms for the Conn Server. |
+| About 1 s per `t3` CLI call | Not found in the docs. Measured in a container (2026-11-15): 0.54 to 0.65 s for upstream 0.1.7, 34 to 75 ms for the Conn Server. |
 | About 6 s for 48 servers | **Contradicted.** 43 servers take 150 to 190 ms per pass, and 200 servers take 0.6 s (`conn.md:371-376`). The poll is off by default. |
-| A sleeping container frees 408 to 496 MiB | Not found. A frozen clone holds about 13 MiB of RAM and about 340 MiB of swap (`development-containers.md:1263`). Measured awake (2026-11-15): a container from Orbit's image with no app holds 503 to 505 MiB (`memory.current`; 378 to 381 MiB anon) with T3 0.1.7, and 145 MiB (33 MiB anon) with the Conn Server. |
+| A sleeping container frees 408 to 496 MiB | Not found. A frozen clone holds about 13 MiB of RAM and about 340 MiB of swap (`development-containers.md:1263`). Measured awake (2026-11-15): a container from Orbit's image with no app holds 503 to 505 MiB (`memory.current`; 378 to 381 MiB anon) with upstream 0.1.7, and 145 MiB (33 MiB anon) with the Conn Server. |
 | Five `providerInstances` | Only for task copies. Every clone gets `{"linkedEnvironmentsEnabled": true}` (`InstanceContainer.php:461-485`). The Conn Server builds them since 2026-11-14. |
-| `401 invalid_mcp_credential` | Correct for T3: `M/apps/server/src/mcp/McpHttpServer.ts:132,288`. Orbit's docs only say "refused". |
+| `401 invalid_mcp_credential` | Correct for upstream: `M/apps/server/src/mcp/McpHttpServer.ts:132,288`. Orbit's docs only say "refused". |
 | Everything else (gate file, `model.env`, state path, label, ports, hourly renewal, two users, the AI router, the cloned files) | Confirmed in code. |
 
 **A container that freezes and wakes** [tests, `docs/status.md` "Timers after a clock
@@ -195,27 +195,27 @@ freezer the monotonic clock runs on, so each deadline fires once at the thaw; me
 periodic checks (the socket revocation check, the desktop parent watch) caught up with
 thousands of ticks at once; client activity leases and `/mcp` credential liveness counted only
 monotonic time. A turn that was running stays running at the thaw; whether it ends is the
-CLI's choice, as in T3. In a container on Beast a held turn stayed `running` through 10
+CLI's choice, as in upstream. In a container on Beast a held turn stayed `running` through 10
 minutes and completed, a scheduled task due during a pause ran at the thaw
 [measured, `docs/status.md` "Proof on Beast"]. A client socket open across a pause stays open:
-the server has no idle timer, as in T3 [test, `a_suspended_client_stays_connected`].
+the server has no idle timer, as in upstream [test, `a_suspended_client_stays_connected`].
 
 **The checks touch nothing of the host** [check, `R/tools/canary.mjs`, the last check of
 `tools/check.sh`]: no read of a provider, `gh` or `git` setting or credential, no real provider
 or host CLI, no connection outside loopback. See `docs/status.md`, "The canary".
 
-**The idle check, proven against T3** [check, `idle-diff.mjs`, until the TypeScript checks
+**The idle check, proven against upstream** [check, `idle-diff.mjs`, until the TypeScript checks
 were removed]. Orbit's idle sleep reads `status`, `activityRunStatus`,
 `blockedOnThreadWait`, `pendingBackgroundTasks`, `pendingRuntimeRequest` (`createdAt`,
 `blocking`), `latestUserAuthoredMessageAt` or `latestUserMessageAt` and `latestRunCompletedAt`
 from `threads` and `archivedThreads` (`ConnAgentActivity.php:52-118`). The thread index also
 reads `id` and `title` (`ConnThreadIndex.php:187-216`), and a refusal's `reason`
-(`HttpT3ServerClient.php:132-135`). The check brings the T3 server and the Conn Server into
+(`HttpT3ServerClient.php:132-135`). The check brings the upstream server and the Conn Server into
 the same 14 states on the Codex stub and compares those fields, Orbit's verdicts, the HTTP
 status and content type. The same in all but one state. Fixed on the way: the shell showed
-`running` where T3 shows `queued` while a message waits, and a SIGTERM ended a running turn
-where T3 continues it on the next start; and since 2026-11-15 a Codex subagent that ends after
-its turn wakes the agent with a new turn, as in T3 (before, Orbit read idle where T3 read
+`running` where upstream shows `queued` while a message waits, and a SIGTERM ended a running turn
+where upstream continues it on the next start; and since 2026-11-15 a Codex subagent that ends after
+its turn wakes the agent with a new turn, as in upstream (before, Orbit read idle where upstream read
 active). One known difference is left: the Conn Server no longer sends `blockedOnThreadWait`,
 which it only ever sent as `false`; Orbit reads a missing one as `false`.
 
@@ -228,7 +228,7 @@ the calling thread are hidden from outside clients [code,
 `R/crates/conn-mcp/src/outside-hidden.txt`].
 
 **The Conn Server already accepts an environment session on `/mcp`**, with
-`orchestration:read`. T3 accepts only an MCP OAuth client there. This is one deliberate
+`orchestration:read`. Upstream accepts only an MCP OAuth client there. This is one deliberate
 difference [code, `R/crates/conn-mcp/README.md`, "Auth"]. So Swamp could drive turns over
 `/mcp` today on the Conn Server.
 
@@ -290,7 +290,7 @@ in the `server` area.
   `provider.consumeResetCredit`.
 - **Host:** all 152 needed methods are served; `preview.stopLocalServer` and its port scan
   (`subscribeDiscoveredLocalServers`) since 2026-11-19. `device.*` and `peerLinks.*` are served since 2026-11-19.
-- **Not needed anywhere: 16 methods.** These are T3 Connect (`cloud.*`, `guestShare`), the
+- **Not needed anywhere: 16 methods.** These are upstream Connect (`cloud.*`, `guestShare`), the
   ACP registry's download and install (9; Nick ruled out installs), the Electron tab relay
   (`preview.desktop*`, 3) and `server.commitDesktopUpdate`.
 
@@ -315,7 +315,7 @@ in the `server` area.
   `POST /api/pull-requests/diff` and all four webhook routes are served.
 - Appendix C also lists eight served endpoints outside `EnvironmentHttpApi`; these do not
   add gaps or C/H verdicts to the profile.
-- Not needed on either: the 16 voice routes, the 10 T3 Connect routes (with
+- Not needed on either: the 16 voice routes, the 10 upstream Connect routes (with
   `connect-devices`) and `browser-session`.
 - Useful: `bounded` and `history`. The client falls back to the socket snapshot without them
   [code, `M/packages/client-runtime/src/state/boundedThreadSnapshotHttp.ts:111-121`].
@@ -325,7 +325,7 @@ in the `server` area.
 | Item | Served | C | H | Evidence |
 | --- | --- | --- | --- | --- |
 | Claude (Agent SDK through the SDK host) | yes, every `providerInstances` instance | N | N | Every run Orbit has seen uses Claude [brief]; task copies use five instances, `claudeLow` to `claudeMax` |
-| Codex (`codex app-server`) | yes, every instance, probed as T3 probes it | U | N | Orbit writes `~/.codex/config.toml` for the router [code, `InstanceContainer.php:422-424`]. No live Codex turn has run here [docs, `R/docs/status.md`]. |
+| Codex (`codex app-server`) | yes, every instance, probed as upstream probes it | U | N | Orbit writes `~/.codex/config.toml` for the router [code, `InstanceContainer.php:422-424`]. No live Codex turn has run here [docs, `R/docs/status.md`]. |
 | Grok (ACP) | yes, off by default | U | U | See section 8 |
 | Kiro, fx, Antigravity, ACP registry (offline part) | no | U | U | Section 8 |
 | Cursor, OpenCode, Muse (SDK) | no | X | U | Not used by Orbit |
@@ -353,7 +353,7 @@ implemented areas have no remaining-size estimate.
 | The rest | useful features in appendices A to C | Not re-estimated |
 
 **What full parity still adds beyond (b):** 16 methods and 27 routes that the section 11
-list removes (T3 Connect, voice, guest share, ACP registry installs, Electron relay), plus
+list removes (upstream Connect, voice, guest share, ACP registry installs, Electron relay), plus
 the unclassified `server.getSettings`. Their remaining size has not been re-estimated.
 
 ---
@@ -379,7 +379,7 @@ is **17,397,232 bytes** [measured, `ls -l`, read only].
 | Hosts beyond GitHub | Removed | None | No host-specific API or CLI | No longer followed | None in Orbit | Removed (Nick, 2026-11-16; `docs/scope.md`) |
 | Repository lookup, clone, publish | about 52 K (`repository`, `repositories`) | None | `git` child processes; outbound calls | in source control's 238 commits | Orbit clones and publishes. On the mini: "new project from a GitHub repository" from a phone. | Keep, off in the container profile |
 | TLS stack (rustls, ring, webpki) | about 330 K, plus about 0.2 MB of roots [estimate] | None | Every outbound HTTPS call | n/a | Needed only for GitHub's API and a text generator over HTTPS. In a container the router is plain HTTP on the bridge. `ring` also verifies Ed25519, which section 4b needs. | Keep |
-| Grok and the ACP runtime (`conn-provider-acp`) | 157 K (Grok's own part 31 K) | 310 KiB per idle Grok session, 11 KiB after close (`R/docs/status.md`, ACP part 3) | A child process when enabled; CLI probes every 5 minutes when enabled; off by default | 187 commits / 20.8 k lines | ACP agents in containers once the router serves them (section 8) | Keep on, off by setting as T3 has it |
+| Grok and the ACP runtime (`conn-provider-acp`) | 157 K (Grok's own part 31 K) | 310 KiB per idle Grok session, 11 KiB after close (`R/docs/status.md`, ACP part 3) | A child process when enabled; CLI probes every 5 minutes when enabled; off by default | 187 commits / 20.8 k lines | ACP agents in containers once the router serves them (section 8) | Keep on, off by setting as upstream has it |
 | Payload limits (`conn-server::limits`) | 14 K | None | Reduces surface | hand-owned table, `limits::check` tests | Keeps a misbehaving client from filling a small container | Keep on |
 | The secret store (settings secrets inline in `settings.json`, `secrets/*.bin` read for text generator keys) | in `settings` (22 K) | None | Secrets at rest in the container | `settingsSecrets.ts` 10 commits | The router's placeholder key needs no secret. A host keeps user keys here. | Keep |
 | Keybindings | 21 K | None | None | 18 commits / 413 lines | The desktop's shortcuts | Keep on |
@@ -427,7 +427,7 @@ cargo build --release -p conn-server --no-default-features --features container
 
 ---
 
-## 4. What Orbit needs that no T3 server gives
+## 4. What Orbit needs that no upstream server gives
 
 These are proposals for Nick and the Orbit orchestrator. Nothing here is built. The loose
 fork makes them possible: the contract outside the provider protocols becomes ours.
@@ -443,7 +443,7 @@ fork makes them possible: the contract outside the provider protocols becomes ou
   `clone-container` with the other boot files. The server reads it at start:
   - `projects`: `[{root, title}]`. The server adds them as `--project` does now
     (`projects.json`).
-  - `trust`: the Gateway's public keys (4b).
+  - `trust`: the Hub's public keys (4b).
   - `label`: or keep `/etc/machine-info`, read live (4e).
   - `providers`: the default provider instance, and the effort per turn instead of five
     instances (4c).
@@ -451,26 +451,26 @@ fork makes them possible: the contract outside the provider protocols becomes ou
 - **Orbit must change:** write the file; drop the session and project steps from
   `clone-t3`; `clone-sessions` checks one signed token instead of two stored sessions.
 
-### 4b. Trust in a credential that the Gateway signs
+### 4b. Trust in a credential that the Hub signs
 
 - **Replaces:** CLI-issued sessions and pairing codes (then `/oauth/token`), the hourly renewal, the
   vault's stored sessions, held sessions, and the revocation cleanup.
 - **Proposal:**
-  - The Gateway signs a short token: Ed25519, as a JWS or PASETO `v4.public`. Its claims are
-    `aud` (the environment id), `sub` (Gateway, Swamp, or a person and device), `scope`,
+  - The Hub signs a short token: Ed25519, as a JWS or PASETO `v4.public`. Its claims are
+    `aud` (the environment id), `sub` (Hub, Swamp, or a person and device), `scope`,
     `exp` of an hour or less, and `jti`.
   - The server verifies it offline against the public keys in the boot file. There is no
     server-side session row.
-  - The Conn client gets the token from the Gateway when it opens the environment. That is
+  - The Conn client gets the token from the Hub when it opens the environment. That is
     Nick's "Orbit hands it to the Conn client at the moment the client needs it". The
-    desktop already talks to the Gateway (`M/apps/desktop/src/ipc/methods/orbitGateway.ts:14`).
+    desktop already talks to the Hub (`M/apps/desktop/src/ipc/methods/orbitHub.ts:14`).
   - The server then issues its normal WebSocket ticket.
 - **Key material:**
-  - The private key lives only at the Gateway (its vault).
+  - The private key lives only at the Hub (its vault).
   - The container holds the public keys and its own environment id.
   - A stolen container image gives an attacker public keys only: they cannot mint a token.
     They can read what the image holds (the workspace, state, the router's placeholder key).
-  - The risk moves to the Gateway key. Keep one key per Node or per cluster. List several
+  - The risk moves to the Hub key. Keep one key per Node or per cluster. List several
     keys to rotate. Keep `exp` short. Keep a small `jti` deny list for revocation.
 - **Cost:** no new dependency. `ring`, already in the tree for TLS, verifies Ed25519
   [code, `R/crates/conn-source-control/Cargo.toml:25`]. About 300 lines [estimate].
@@ -485,23 +485,23 @@ fork makes them possible: the contract outside the provider protocols becomes ou
 | Interrupt | `t3_copy_rpc.mjs`: a one-minute session, a ticket, `/ws`, `run.interrupt` | `conn_thread_interrupt`, served now |
 | Send and wait | `t3 thread send --wait --json` | `conn_thread_send` plus `conn_thread_wait`, served now |
 | List providers and models | `cat settings.json` and `model-manifest.json` | `orchestrator_capabilities`, served now |
-| Effort per turn | Five provider instances with `CLAUDE_CODE_EFFORT_LEVEL`, because "Claude Code takes `CLAUDE_CODE_EFFORT_LEVEL` over the `--effort` that T3 passes" (`:1623`) | Effort as a model option on the turn. The client already sends options with `thread.model-selection.set`. Whether `conn_thread_send` or `conn_thread_configure` takes the effort is **to check**. The router env file must not set the variable. |
-| Token use per turn | "T3's CLI reports no token use" (`TaskCopyTurnProjection.php:20`) | Usage is in the thread projection; expose it in `conn_thread_read` |
+| Effort per turn | Five provider instances with `CLAUDE_CODE_EFFORT_LEVEL`, because "Claude Code takes `CLAUDE_CODE_EFFORT_LEVEL` over the `--effort` that upstream passes" (`:1623`) | Effort as a model option on the turn. The client already sends options with `thread.model-selection.set`. Whether `conn_thread_send` or `conn_thread_configure` takes the effort is **to check**. The router env file must not set the variable. |
+| Token use per turn | "upstream's CLI reports no token use" (`TaskCopyTurnProjection.php:20`) | Usage is in the thread projection; expose it in `conn_thread_read` |
 | A service credential | Sessions from the CLI | A 4b token with `sub: swamp` and `orchestration:operate` |
 
 The Conn Server already accepts an environment session on `/mcp`. So the only server work
 is effort per turn, token use, and the 4b verifier. **Orbit must change:** replace
 `task-copy-turn.yml`'s CLI calls and `t3_copy_rpc.mjs` with one MCP client.
 
-### 4d. A thread index the Gateway can read cheaply
+### 4d. A thread index the Hub can read cheaply
 
 - **Today:** a full `GET /api/orchestration/shell` per server, each minute. It is off by
   default, and 43 servers take 150 to 190 ms per pass [docs, `conn.md:349,371-376`].
 - **Proposal:** a delta read, `GET /api/orchestration/shell?since=<sequence>`, answered from
   the engine's `shell_changes` table [code, `R/crates/conn-engine/src/store/schema.rs`]. It
   answers `304` with no change.
-- A push (the server calls the Gateway) needs an outbound path from the container to the
-  Gateway and a credential. Keep it for later.
+- A push (the server calls the Hub) needs an outbound path from the container to the
+  Hub and a credential. Keep it for later.
 - **Orbit must change:** store the last sequence per server.
 
 ### 4e. The instance descriptor, live (the "Orbit row")
@@ -519,22 +519,22 @@ is effort per turn, token use, and the 4b verifier. **Orbit must change:** repla
 
 ### 4f. A GitHub view that fits Orbit's flow
 
-- **Facts:** Swamp pushes and opens the PR with a GitHub App token that the Gateway mints.
+- **Facts:** Swamp pushes and opens the PR with a GitHub App token that the Hub mints.
   The token never enters the container [code, `workflow-operation-task-publish.yaml:764-946`].
-  The Gateway already reads PRs for branches with the App
+  The Hub already reads PRs for branches with the App
   (`GET /projects/{id}/branches`, `conn.md:430-438`).
 - **What the panel should show in a container:** the PR linked to the thread, read only:
   its state, checks, reviews and a link. There are no review actions in the container; they
   stay on the host or on GitHub.
 - **Where the data comes from:**
   - Swamp calls `link_pull_request` on the thread after it opens the PR. This is served now.
-  - The client reads the PR detail from the Gateway, which holds the App. The server does
+  - The client reads the PR detail from the Hub, which holds the App. The server does
     not call GitHub from a container.
-- **Client change:** the thread PR panel takes its data from the Gateway when the
+- **Client change:** the thread PR panel takes its data from the Hub when the
   environment is an Orbit container.
 - **Server change:** none beyond the link tools. The link sweep (since 2026-11-19) reads
   GitHub only with a credential (`GH_TOKEN` or a `gh` login). Without one, a link has no
-  snapshot and is tried again every 15 minutes, as in T3.
+  snapshot and is tried again every 15 minutes, as in upstream.
 
 ---
 
@@ -603,12 +603,12 @@ one server.**
 What moves out:
 
 - **Orbit's workarounds:** the CLI and WebSocket path for task turns, the five effort
-  instances, hourly renewals, held sessions, pairing for the Gateway, the full-shell poll,
+  instances, hourly renewals, held sessions, pairing for the Hub, the full-shell poll,
   and `model-manifest.json` reads. Sections 4a to 4d replace them.
 - **Conn's fork pain:** Conn's own server features (annotations, scheduled tasks, panels,
   test logins) no longer collide with upstream's `apps/server` on each nightly merge. They
   live in this repository.
-- **Two server kinds:** once the T3 server leaves Conn, the client needs no capability flag
+- **Two server kinds:** once the upstream server leaves Conn, the client needs no capability flag
   to tell them apart.
 
 What is new to maintain:
@@ -621,7 +621,7 @@ What is new to maintain:
 
 **How the client behaves today when a method is not served** [code, `M/`]:
 
-- **The wire.** An unknown tag is a defect (`Die`), in T3 (`effect RpcServer.ts:286`) and
+- **The wire.** An unknown tag is a defect (`Die`), in upstream (`effect RpcServer.ts:286`) and
   here (`R/crates/conn-server/src/table.rs:60`).
 - **Streams.** A transport failure resubscribes with backoff, from 1 s up to 30 s, with no
   limit (`client-runtime/src/rpc/client.ts:119-124,396-416`). A defect is different. On the
@@ -644,7 +644,7 @@ remain separate from registration):
 | --- | --- | --- |
 | Git actions control (commit, push, PR) | `git.runStackedAction` | Registered; commit is served, push and PR creation return a typed error |
 | Thread PR panel, when a PR is linked | `pullRequests.*` | All 35 methods are registered; disabled guide generation and unavailable actions return typed errors |
-| Provider sign-in and install in Settings | `provider.auth.*`, `provider.install.*` | Sign-in is served as in T3: Claude, Codex and Grok are CLI-owned (`setup.canAuthenticate: false`), so the UI shows no sign-in and every `provider.auth.*` call answers T3's `ProviderSetupError`. Install and update are not served, by decision (Nick, 2026-11-20): Orbit installs and updates every provider CLI, every entry says `setup.canInstall: false`, and `provider.install.*` and `server.updateProvider` answer "not supported" (status.md) |
+| Provider sign-in and install in Settings | `provider.auth.*`, `provider.install.*` | Sign-in is served as in upstream: Claude, Codex and Grok are CLI-owned (`setup.canAuthenticate: false`), so the UI shows no sign-in and every `provider.auth.*` call answers upstream's `ProviderSetupError`. Install and update are not served, by decision (Nick, 2026-11-20): Orbit installs and updates every provider CLI, every entry says `setup.canInstall: false`, and `provider.install.*` and `server.updateProvider` answer "not supported" (status.md) |
 | Device panel | `device.*` | Served on this machine and on SSH hosts; Expo and Simlock hosts are not offered |
 | Test logins and credentials | `testLogins.*`, `credentials.*` | Test-login methods are served; the two site-credential methods remain unserved |
 | Secret request card | `secrets.answerRequest` | Served |
@@ -661,10 +661,10 @@ remain separate from registration):
 mapper, tools, permissions, prompts, Stop and close). A flavor that speaks plain ACP needs
 only a small `flavor` entry.
 
-**What is not free** [code, `R/crates/conn-provider-acp/README.md`; T3 line counts measured
+**What is not free** [code, `R/crates/conn-provider-acp/README.md`; upstream line counts measured
 without tests]:
 
-| Agent | Beyond the plain path | T3 size | Upstream churn, 30 days [measured] |
+| Agent | Beyond the plain path | upstream size | Upstream churn, 30 days [measured] |
 | --- | --- | --- | --- |
 | Grok (built) | Background work and subagents: wake buffer, deferred finalize, continuation, subagent carryover (5 failing transcripts); Grok extras | `provider-grok` 4,002 lines; the shared `provider-acp` adapter 15,801 | 44 commits / 2.2 k (Grok); 107 / 9.8 k (shared) |
 | Kiro | ACP protocol 2 replies | 1,534 | 9 / 1.7 k |
@@ -703,28 +703,28 @@ Every stage is built and proven in isolation first:
   own bundle id (for example `…conn.lab`), its own URL scheme, and its own data folder.
 - Tests use temp state folders and scratch containers.
 - Each switch needs **Nick's explicit word and a way back.** The switches are a container,
-  the mini, his Mac, dropping the T3 server, and changing the upstream merge.
+  the mini, his Mac, dropping the upstream server, and changing the upstream merge.
 
 | Stage | Proven before it (checkable) | State that moves | How it ships and starts | In isolation, in practice | First live step | Way back |
 | --- | --- | --- | --- | --- | --- | --- |
 | 0. The isolated client copy | The copy builds with its own identity. The 22 recorder scenarios pass against the Conn Server in the copy. No file in `nckrtl/conn` changes. | None | A separate repository or fork branch of the client, never merged into Conn | Its own bundle id, URL scheme and data folder, so it never reads Conn's saved environments | Nick installs the copy beside Conn | Delete the copy |
-| 1. Orbit containers | (a) is complete: `conn_background_wait` (done 2026-11-14); the four CLI items (built 2026-11-14) or Swamp on `/mcp`. Orbit's container flow passes in a scratch container on Linux. The 4b verifier, if chosen. The section 7 flags hide what a container does not serve. A week of real use shows no "not supported" on the paths people take. | New containers start fresh. An existing container keeps settings, keybindings, its environment id, attachments and annotations (same files). Threads, pairings and scheduled tasks need the converter (below). | The musl binary in the agent bundle; `bin/t3` points at it (`DROP-IN.md` §6a) | A scratch Instance only, opened from the isolated client copy | One new scratch Instance with the Conn Server, with Nick's word | Point `bin/t3` back at the T3 tarball, then `try-restart` |
-| 2. The Mac mini | (b) for what Nick uses there: `peerLinks`, linked environments, scheduled tasks, PR panels. A supervisor for `server.restart`. The converter, proven on a **copy** of a T3 home that Nick makes. | Threads and projects: one import event per thread from T3's projection rows, keeping ids. Scheduled tasks: from the `scheduled_tasks` table into JSON. Settings secrets: from `secrets/*.bin` back into `settings.json`. Sessions **cannot** move (T3 signs tokens; we store hashes), so devices pair again. | A launchd service running `conn-server serve`, with its own `--base-dir` and port | A second server with its own state folder and port, beside the T3 server; the T3 service is untouched | The isolated client connects to it; Nick runs one orchestrator thread there | Stop the Conn Server service; the T3 server never stopped |
-| 3. The Mac with the desktop app | (b) for the desktop: previews and the agent browser, devices, PR panels, provider sign-in. A native spawn path (no `ELECTRON_RUN_AS_NODE`, `--bootstrap-fd 3`). A replacement for fds 4 to 7 (updates, telemetry, the in-app browser), or an explicit drop. Signed binaries. | As stage 2, from a copy of the Mac's T3 home | The binary in the isolated desktop copy's bundle. The desktop updates the server by updating itself. The SDK host could run on Electron's own Node (`ELECTRON_RUN_AS_NODE`) instead of a 152 MB single executable [estimate]. | The isolated desktop copy, with its own data folder and home; Conn's desktop keeps its T3 server | Nick uses the isolated desktop for one project | Use the normal Conn app |
-| 4. The T3 server leaves Conn | Stages 1 to 3 have run for an agreed time. The loose fork's merge gate (section 10) works. | None new | Conn's desktop and mobile take the client copy's changes | Only now does `nckrtl/conn` change | A Conn release with the Conn Server | The previous Conn release, which still bundles the T3 server |
+| 1. Orbit containers | (a) is complete: `conn_background_wait` (done 2026-11-14); the four CLI items (built 2026-11-14) or Swamp on `/mcp`. Orbit's container flow passes in a scratch container on Linux. The 4b verifier, if chosen. The section 7 flags hide what a container does not serve. A week of real use shows no "not supported" on the paths people take. | New containers start fresh. An existing container keeps settings, keybindings, its environment id, attachments and annotations (same files). Threads, pairings and scheduled tasks need the converter (below). | The musl binary in the agent bundle; `bin/t3` points at it (`DROP-IN.md` §6a) | A scratch Instance only, opened from the isolated client copy | One new scratch Instance with the Conn Server, with Nick's word | Point `bin/t3` back at the upstream tarball, then `try-restart` |
+| 2. The Mac mini | (b) for what Nick uses there: `peerLinks`, linked environments, scheduled tasks, PR panels. A supervisor for `server.restart`. The converter, proven on a **copy** of an upstream home that Nick makes. | Threads and projects: one import event per thread from upstream's projection rows, keeping ids. Scheduled tasks: from the `scheduled_tasks` table into JSON. Settings secrets: from `secrets/*.bin` back into `settings.json`. Sessions **cannot** move (upstream signs tokens; we store hashes), so devices pair again. | A launchd service running `conn-server serve`, with its own `--base-dir` and port | A second server with its own state folder and port, beside the upstream server; the upstream service is untouched | The isolated client connects to it; Nick runs one orchestrator thread there | Stop the Conn Server service; the upstream server never stopped |
+| 3. The Mac with the desktop app | (b) for the desktop: previews and the agent browser, devices, PR panels, provider sign-in. A native spawn path (no `ELECTRON_RUN_AS_NODE`, `--bootstrap-fd 3`). A replacement for fds 4 to 7 (updates, telemetry, the in-app browser), or an explicit drop. Signed binaries. | As stage 2, from a copy of the Mac's upstream home | The binary in the isolated desktop copy's bundle. The desktop updates the server by updating itself. The SDK host could run on Electron's own Node (`ELECTRON_RUN_AS_NODE`) instead of a 152 MB single executable [estimate]. | The isolated desktop copy, with its own data folder and home; Conn's desktop keeps its upstream server | Nick uses the isolated desktop for one project | Use the normal Conn app |
+| 4. The upstream server leaves Conn | Stages 1 to 3 have run for an agreed time. The loose fork's merge gate (section 10) works. | None new | Conn's desktop and mobile take the client copy's changes | Only now does `nckrtl/conn` change | A Conn release with the Conn Server | The previous Conn release, which still bundles the upstream server |
 
-**The converter.** Built for threads and projects (2026-11-21): `conn-engine/src/t3_import.rs`,
-run by `serve` at the first start in a T3 state folder (`docs/status.md`, "T3 state import").
+**The converter.** Built for threads and projects (2026-11-21): `conn-engine/src/upstream_import.rs`,
+run by `serve` at the first start in an upstream state folder (`docs/status.md`, "upstream state import").
 Scheduled tasks, peer links and sessions are not converted.
 
-- T3 keeps `userdata/statev2.sqlite`: events, about 20 projection tables, auth, scheduled
+- Upstream keeps `userdata/statev2.sqlite`: events, about 20 projection tables, auth, scheduled
   tasks, peer links, PR review data [code, `M/apps/server/src/persistence/Migrations`].
 - We keep `engine.sqlite` with our own schema, plus `auth.json`, `scheduled-tasks.json` and
   `projects.json`.
 - The same files: `settings.json`, `keybindings.json`, `environment-id`,
   `server-runtime.json`, `attachments/` and `annotations/`.
 - **One difference to fix or record:** our worktrees default to `userdata/worktrees`, while
-  T3 uses `<home>/worktrees` [code, `R/crates/conn-server/src/host.rs:45-53`;
+  upstream uses `<home>/worktrees` [code, `R/crates/conn-server/src/host.rs:45-53`;
   `M/apps/server/src/config.ts:162`].
 
 ---
@@ -734,7 +734,7 @@ Scheduled tasks, peer links and sessions are not converted.
 > Outcome: the nightly merges ended after 2026-11-19. Conn now ports only upstream provider
 > fixes (see [provider upkeep](upkeep.md)). The analysis below is kept as written.
 
-**The choice (Nick's lean):** a loose fork. Conn stays very close to T3 Code, keeps its
+**The choice (Nick's lean):** a loose fork. Conn stays very close to upstream, keeps its
 client stack, uses only the Conn Server in the end, and changes what Orbit needs. **The
 client and the Conn Server move as one pinned pair.** Upstream changes come in by choice.
 
@@ -757,15 +757,15 @@ client and the Conn Server move as one pinned pair.** Upstream changes come in b
 | Client and server or contract together | **475**: these need a matching Conn Server change before the pair can move |
 | Contract | 423 |
 | The provider layer (adapters, `apps/server/src/provider`, the ACP and Codex packages, `provider-core/src/server`, `package.json`) | **783** commits / 58,033 lines |
-| The T3 testkit (recorded transcripts we replay as proofs) | 94 / 21,371 |
+| The upstream testkit (recorded transcripts we replay as proofs) | 94 / 21,371 |
 | Claude Agent SDK pin | moved 3 times (0.3.276 → 0.3.284 → 0.3.316 → 0.3.321) |
 
 ### What keeps a loose fork cheap
 
 | Cheap to merge | Expensive to merge |
 | --- | --- |
-| Whole folders removed (`apps/server`, T3 Connect, voice) | Edits inside upstream files that upstream also edits often |
-| New files and folders (Orbit row, Gateway token source, Gateway PR data) | Changing a shared type in `packages/contracts` |
+| Whole folders removed (`apps/server`, upstream Connect, voice) | Edits inside upstream files that upstream also edits often |
+| New files and folders (Orbit row, Hub token source, Hub PR data) | Changing a shared type in `packages/contracts` |
 | A feature hidden by a capability or a setting, in one place | Forking `client-runtime` state files: they hold most RPC call sites |
 | Our own contract additions as new optional fields | Renaming upstream methods |
 
@@ -797,7 +797,7 @@ three additions:**
 1. **The provider layer.** 783 commits / 58 k lines in 30 days [measured]. These are the
    rules for driving the Claude Agent SDK, `codex app-server` and ACP agents.
 2. **SDK and CLI pins** (`apps/server/package.json`). Rule 3 of `AGENTS.md` asks for the same
-   versions as T3.
+   versions as upstream.
 3. **The agent-facing texts:** `orchestrationInstructions.ts` (27 commits) and
    `runtimeInstructions.ts` (11).
 4. **The testkit transcripts** (94 commits), which are our recorded proofs.
@@ -823,16 +823,16 @@ whole folders. This list and the profile table agree.
 | Settings, keybindings, text generators, scheduled tasks, annotations | Keep | none | none |
 | Provider and model pickers | Adjust for Orbit: effort as a turn option; the provider list from the server | none | low (one setting) |
 | Provider sign-in and install | Hide in a container (a capability); keep on a host | C: 13 `provider.*`; H: none | low |
-| PR panel and rail | Adjust for Orbit: in a container, a read-only panel from Gateway data; keep in full on a host | C: 27 `pullRequests.*`, 2 `git.*`; H: none | **medium**: `client-runtime/state/pullRequests.ts` is a busy upstream file |
+| PR panel and rail | Adjust for Orbit: in a container, a read-only panel from Hub data; keep in full on a host | C: 27 `pullRequests.*`, 2 `git.*`; H: none | **medium**: `client-runtime/state/pullRequests.ts` is a busy upstream file |
 | Git actions control | Adjust: commit only in a container; push and PR from Orbit | C: push and PR part of `git.runStackedAction` | medium |
 | Previews and agent browser | Hide in a container (`serverBrowser` off); keep on a host | C: 12 `preview.*`, 2 streams | low (the gate exists) |
 | Devices | Hide in a container; keep on the Mac | C: 10 `device.*` | low (a new gate) |
 | Test logins, credentials | Hide in a container; keep on a host | C: 7 | low |
 | Source control sign-in, repository clone and publish | Hide in a container (Orbit does it) | C: 9 `sourceControl.*`, `projectClone.*` (3) | low |
-| Environment list and pairing | Adjust for Orbit: environments from the Gateway, with a Gateway token, no pairing link | none (pairing routes stay for hosts) | medium (new files, plus one hook in `environments/`) |
+| Environment list and pairing | Adjust for Orbit: environments from the Hub, with a Hub token, no pairing link | none (pairing routes stay for hosts) | medium (new files, plus one hook in `environments/`) |
 | Orbit row | Add (new files) | none | low |
 | Peer links, linked environments | Keep on a host (the mini) | C: 4 | none |
-| T3 Connect, Clerk, cloud relay, guest share | **Remove** | 3 methods, 10 routes (with `connect-devices`), DPoP | low if removed as folders (`apps/web/src/cloud`, `components/clerk`) |
+| upstream Connect, Clerk, cloud relay, guest share | **Remove** | 3 methods, 10 routes (with `connect-devices`), DPoP | low if removed as folders (`apps/web/src/cloud`, `components/clerk`) |
 | Voice through the server | **Remove**, or keep on-device only (iOS already transcribes on the device) | 16 routes | low |
 | ACP registry download and install | **Remove** (Nick ruled installs out) | 9 methods | low |
 | Electron tab relay and desktop update through the server | **Remove**; the desktop updates by updating itself | 4 methods | medium (desktop files) |
@@ -851,7 +851,7 @@ This option is set aside. The facts, briefly:
   - guest pages;
   - Windows and WSL host code (about 200 lines);
   - Android device code;
-  - T3 Connect with Clerk (about 9,700 lines in `cloud/`);
+  - Upstream Connect with Clerk (about 9,700 lines in `cloud/`);
   - server-side voice models.
 - **Shaped by upstream's stack:**
   - Effect's RPC framing on `/ws`: `Exit` and `Cause`, an `Ack` per chunk, 5 s pings and
@@ -888,8 +888,8 @@ Surfaces Nick's container and host use need (the start list for a later client p
 | Files and search | yes | yes |
 | Checkpoints, rollback, fork | yes | yes |
 | Settings, keybindings, text generators | yes | yes |
-| Orbit row; environments from the Gateway | yes | — |
-| PR panel | read only, from the Gateway | full |
+| Orbit row; environments from the Hub | yes | — |
+| PR panel | read only, from the Hub | full |
 | Git actions | commit only | full |
 | Previews and agent browser | — (the app Route) | yes |
 | Devices | — | yes (Mac) |
@@ -904,26 +904,26 @@ Surfaces Nick's container and host use need (the start list for a later client p
 **For Nick:**
 
 1. The loose fork with merges by choice: weekly, or per release?
-2. The Gateway-signed credential (4b): yes? With one key per Node, or one per cluster?
+2. The Hub-signed credential (4b): yes? With one key per Node, or one per cluster?
 3. Effort per turn instead of five provider instances: yes?
-4. The PR panel in a container: read only, from the Gateway?
+4. The PR panel in a container: read only, from the Hub?
 5. Voice: remove the server routes and keep on-device only?
 6. Should a container run the agent browser? It needs a 105 to 128 MB Chromium in the
    image.
 7. When may stage 1's first scratch Instance run?
-8. Converting the mini's and the Mac's T3 threads: is a fresh start acceptable?
+8. Converting the mini's and the Mac's upstream threads: is a fresh start acceptable?
 
 **For the Orbit orchestrator:**
 
 1. Can the AI router serve xAI, AWS (Kiro) or Google (Antigravity)?
 2. Can Swamp move task turns to `/mcp` (4c)?
-3. Who writes `/etc/orbit/conn-server.json`, and can it hold the Gateway's public keys?
-4. Is the delta read (4d) enough, or does the Gateway want a push?
+3. Who writes `/etc/orbit/conn-server.json`, and can it hold the Hub's public keys?
+4. Is the delta read (4d) enough, or does the Hub want a push?
 5. Why does every clone set `linkedEnvironmentsEnabled: true`? Does any container use
    linked environments?
 6. Should default Instances sleep? A frozen clone holds about 13 MiB of RAM and about
    340 MiB of swap [docs]. Awake, a container from the image without an app holds 503 to
-   505 MiB with T3 and 145 MiB with the Conn Server [measured, 2026-11-15].
+   505 MiB with upstream and 145 MiB with the Conn Server [measured, 2026-11-15].
 7. Can Swamp call `link_pull_request` after it opens a PR?
 
 ---
@@ -935,7 +935,7 @@ Surfaces Nick's container and host use need (the start list for a later client p
 - **Idle memory per part.**
 - **Linux sizes.** Measured since, on Beast on 2026-11-15: see section 3.
 - **Conn's own edits inside upstream files.** The checkout has no `upstream` remote, so I
-  could not measure how far Conn has already moved from T3 Code.
+  could not measure how far Conn has already moved from upstream.
 - **The client's churn per area.** The measurement did not finish in time.
 - **Whether `conn_thread_send` or `conn_thread_configure` carries effort.**
 - **The brief's timing facts** (6.9 s, 1 s per call, 6 s for 48 servers): not in Orbit's
@@ -963,8 +963,8 @@ C is the container verdict, H the host verdict. "Size if built": S under 300 lin
 | `assets.persistChatAttachments` | yes | N | N |  | images and files in the composer |
 | `attachments.createUploadUrl` | yes | N | N |  | images and files in the composer |
 | `attachments.delete` | yes | N | N |  | images and files in the composer |
-| `cloud.getRelayClientStatus` | no | X | X | L | T3 Connect relay (Clerk); Orbit gives WireGuard |
-| `cloud.installRelayClient` | no | X | X | L | T3 Connect relay (Clerk); Orbit gives WireGuard |
+| `cloud.getRelayClientStatus` | no | X | X | L | upstream Connect relay (Clerk); Orbit gives WireGuard |
+| `cloud.installRelayClient` | no | X | X | L | upstream Connect relay (Clerk); Orbit gives WireGuard |
 | `credentials.fillForSite` | no | X | U | M | autofill test logins into preview tabs |
 | `credentials.listForSite` | no | X | U | M | autofill test logins into preview tabs |
 | `device.action` | yes | X | N |  | simulators on this machine or an SSH host |
@@ -982,7 +982,7 @@ C is the container verdict, H the host verdict. "Size if built": S under 300 lin
 | `git.preparePullRequestThread` | yes | O | N |  | pull request checkout into a thread |
 | `git.resolvePullRequest` | yes | O | N |  | pull request checkout into a thread |
 | `git.runStackedAction` | yes | U | N |  | commit only; push and PR creation return a typed error |
-| `guestShare.create` | no | X | X | L | guest link through T3 Connect |
+| `guestShare.create` | no | X | X | L | guest link through upstream Connect |
 | `mcpApps.callTool` | yes | U | U |  | MCP App UIs inside a thread |
 | `mcpApps.readResource` | yes | U | U |  | MCP App UIs inside a thread |
 | `mcpApps.toolInfo` | yes | U | U |  | MCP App UIs inside a thread |
@@ -1041,12 +1041,12 @@ C is the container verdict, H the host verdict. "Size if built": S under 300 lin
 | `projects.searchContents` | yes | N | N |  | file tree, search, editor |
 | `projects.searchEntries` | yes | N | N |  | file tree, search, editor |
 | `projects.writeFile` | yes | N | N |  | file tree, search, editor |
-| `provider.auth.cancel` | yes | X | N |  | provider sign-in: T3's `ProviderSetupError` for CLI-owned providers |
-| `provider.auth.complete` | yes | X | N |  | provider sign-in: T3's `ProviderSetupError` for CLI-owned providers |
-| `provider.auth.logout` | yes | X | N |  | provider sign-in: T3's `ProviderSetupError` for CLI-owned providers |
-| `provider.auth.removeMethod` | yes | X | N |  | provider sign-in: T3's `ProviderSetupError` for CLI-owned providers |
-| `provider.auth.respond` | yes | X | N |  | provider sign-in: T3's `ProviderSetupError` for CLI-owned providers |
-| `provider.auth.start` | yes | X | N |  | provider sign-in: T3's `ProviderSetupError` for CLI-owned providers |
+| `provider.auth.cancel` | yes | X | N |  | provider sign-in: upstream's `ProviderSetupError` for CLI-owned providers |
+| `provider.auth.complete` | yes | X | N |  | provider sign-in: upstream's `ProviderSetupError` for CLI-owned providers |
+| `provider.auth.logout` | yes | X | N |  | provider sign-in: upstream's `ProviderSetupError` for CLI-owned providers |
+| `provider.auth.removeMethod` | yes | X | N |  | provider sign-in: upstream's `ProviderSetupError` for CLI-owned providers |
+| `provider.auth.respond` | yes | X | N |  | provider sign-in: upstream's `ProviderSetupError` for CLI-owned providers |
+| `provider.auth.start` | yes | X | N |  | provider sign-in: upstream's `ProviderSetupError` for CLI-owned providers |
 | `provider.auth.subscribe` | yes | N | N |  | sign-in state stream |
 | `provider.chatgpt.handoff.subscribe` | no | X | U | M | ChatGPT profile handoff for Codex |
 | `provider.chatgpt.import-profile` | no | X | U | M | ChatGPT profile handoff for Codex |
@@ -1059,21 +1059,21 @@ C is the container verdict, H the host verdict. "Size if built": S under 300 lin
 | `provider.uploadFeedback` | no | U | U | S |  |
 | `pullRequests.activity` | yes | O | N |  | PR panel: list, review, comment, merge |
 | `pullRequests.changeBreakdown` | yes | O | N |  | PR panel: list, review, comment, merge |
-| `pullRequests.checks` | yes | U | N |  | read-only PR view; in a container the data would come from the Gateway |
+| `pullRequests.checks` | yes | U | N |  | read-only PR view; in a container the data would come from the Hub |
 | `pullRequests.comment` | yes | O | N |  | PR panel: list, review, comment, merge |
-| `pullRequests.detail` | yes | U | N |  | read-only PR view; in a container the data would come from the Gateway |
+| `pullRequests.detail` | yes | U | N |  | read-only PR view; in a container the data would come from the Hub |
 | `pullRequests.diffFileContents` | yes | O | N |  | PR panel: list, review, comment, merge |
 | `pullRequests.filesViewed` | yes | O | N |  | PR panel: list, review, comment, merge |
 | `pullRequests.filterOptions` | yes | O | N |  | PR panel: list, review, comment, merge |
 | `pullRequests.generateReviewGuide` | yes | X | U |  | writes a guide in a temporary checkout (`guide_writer.rs`) |
-| `pullRequests.invalidate` | yes | U | N |  | read-only PR view; in a container the data would come from the Gateway |
+| `pullRequests.invalidate` | yes | U | N |  | read-only PR view; in a container the data would come from the Hub |
 | `pullRequests.labelCandidates` | yes | O | N |  | PR panel: list, review, comment, merge |
-| `pullRequests.linkedThreads` | yes | U | N |  | read-only PR view; in a container the data would come from the Gateway |
+| `pullRequests.linkedThreads` | yes | U | N |  | read-only PR view; in a container the data would come from the Hub |
 | `pullRequests.list` | yes | O | N |  | PR panel: list, review, comment, merge |
 | `pullRequests.listStats` | yes | O | N |  | PR panel: list, review, comment, merge |
 | `pullRequests.preview` | yes | O | N |  | PR panel: list, review, comment, merge |
 | `pullRequests.replyToThread` | yes | O | N |  | PR panel: list, review, comment, merge |
-| `pullRequests.reportState` | yes | U | N |  | read-only PR view; in a container the data would come from the Gateway |
+| `pullRequests.reportState` | yes | U | N |  | read-only PR view; in a container the data would come from the Hub |
 | `pullRequests.requestReviewers` | yes | O | N |  | PR panel: list, review, comment, merge |
 | `pullRequests.reviewGuide` | yes | X | U |  | AI review guide |
 | `pullRequests.reviewerCandidates` | yes | O | N |  | PR panel: list, review, comment, merge |
@@ -1086,9 +1086,9 @@ C is the container verdict, H the host verdict. "Size if built": S under 300 lin
 | `pullRequests.setThreadResolution` | yes | O | N |  | PR panel: list, review, comment, merge |
 | `pullRequests.stack` | yes | O | N |  | PR panel: list, review, comment, merge |
 | `pullRequests.submitReview` | yes | O | N |  | PR panel: list, review, comment, merge |
-| `pullRequests.subscribeLinkedThreadRefreshes` | yes | U | N |  | read-only PR view; in a container the data would come from the Gateway |
-| `pullRequests.subscribeRefreshes` | yes | U | N |  | read-only PR view; in a container the data would come from the Gateway |
-| `pullRequests.summary` | yes | U | N |  | read-only PR view; in a container the data would come from the Gateway |
+| `pullRequests.subscribeLinkedThreadRefreshes` | yes | U | N |  | read-only PR view; in a container the data would come from the Hub |
+| `pullRequests.subscribeRefreshes` | yes | U | N |  | read-only PR view; in a container the data would come from the Hub |
+| `pullRequests.summary` | yes | U | N |  | read-only PR view; in a container the data would come from the Hub |
 | `pullRequests.threadComments` | yes | O | N |  | PR panel: list, review, comment, merge |
 | `pullRequests.update` | yes | O | N |  | PR panel: list, review, comment, merge |
 | `pullRequests.updateComment` | yes | O | N |  | PR panel: list, review, comment, merge |
@@ -1241,7 +1241,7 @@ C is the container verdict, H the host verdict. "Size if built": S under 300 lin
 | `send_to_user` | yes | N | N |  | core orchestration |
 | `conn_attachment_discard` | yes | U | N |  | attachments between threads |
 | `conn_attachment_prepare_upload` | yes | U | N |  | attachments between threads |
-| `conn_background_wait` | yes | N | N |  | agents wait on background commands; named in T3's instructions |
+| `conn_background_wait` | yes | N | N |  | agents wait on background commands; named in upstream's instructions |
 | `conn_environment_link` | yes | X | N |  | linked machines |
 | `conn_environment_links` | yes | X | N |  | linked machines |
 | `conn_environment_preferences_update` | yes | X | N |  | linked machines |
@@ -1302,33 +1302,33 @@ counted as a separate profile row.
 | `GET /api/auth/clients` | yes | N | N |  | connect and sign in; Orbit reads session and revokes clients |
 | `POST /api/auth/clients/revoke` | yes | N | N |  | connect and sign in; Orbit reads session and revokes clients |
 | `POST /api/auth/clients/revoke-others` | yes | N | N |  | connect and sign in; Orbit reads session and revokes clients |
-| `POST /api/auth/connect-devices/approve` | no | X | X | L | T3 Connect relay (Clerk, DPoP) |
-| `POST /api/auth/connect-devices/revoke` | no | X | X | L | T3 Connect relay (Clerk, DPoP) |
+| `POST /api/auth/connect-devices/approve` | no | X | X | L | upstream Connect relay (Clerk, DPoP) |
+| `POST /api/auth/connect-devices/revoke` | no | X | X | L | upstream Connect relay (Clerk, DPoP) |
 | `POST /api/auth/pairing-links/revoke` | yes | U | N |  | pairing; Orbit uses it today, a signed trust root would replace it |
-| `POST /api/auth/pairing-token` | no | X | X |  | removed (7D-6b): Hub held sessions are CLI-issued (`auth session issue`), and Station offers no peer-link pairing; the path answers 404 |
+| `POST /api/auth/pairing-token` | no | X | X |  | removed (7D-6b): Hub held sessions are CLI-issued (`auth session issue`), and Conn Server offers no peer-link pairing; the path answers 404 |
 | `GET /api/auth/session` | yes | N | N |  | connect and sign in; Orbit reads session and revokes clients |
 | `POST /api/auth/websocket-ticket` | yes | N | N |  | connect and sign in; Orbit reads session and revokes clients |
 | `POST /api/auth/websocket-ticket/:use` | yes | N | N |  | connect and sign in; Orbit reads session and revokes clients |
-| `POST /api/connect/link-proof` | no | X | X | L | T3 Connect relay (Clerk, DPoP) |
-| `GET /api/connect/link-state` | no | X | X | L | T3 Connect relay (Clerk, DPoP) |
-| `POST /api/connect/preferences` | no | X | X | L | T3 Connect relay (Clerk, DPoP) |
-| `POST /api/connect/reachability` | no | X | X | L | T3 Connect relay (Clerk, DPoP) |
-| `POST /api/connect/relay-config` | no | X | X | L | T3 Connect relay (Clerk, DPoP) |
-| `POST /api/connect/unlink` | no | X | X | L | T3 Connect relay (Clerk, DPoP) |
+| `POST /api/connect/link-proof` | no | X | X | L | upstream Connect relay (Clerk, DPoP) |
+| `GET /api/connect/link-state` | no | X | X | L | upstream Connect relay (Clerk, DPoP) |
+| `POST /api/connect/preferences` | no | X | X | L | upstream Connect relay (Clerk, DPoP) |
+| `POST /api/connect/reachability` | no | X | X | L | upstream Connect relay (Clerk, DPoP) |
+| `POST /api/connect/relay-config` | no | X | X | L | upstream Connect relay (Clerk, DPoP) |
+| `POST /api/connect/unlink` | no | X | X | L | upstream Connect relay (Clerk, DPoP) |
 | `GET /api/hooks/:hookId/:token` | yes | U | U |  | scheduled-task webhooks |
 | `PATCH /api/hooks/:hookId/:token` | yes | U | U |  | scheduled-task webhooks |
 | `POST /api/hooks/:hookId/:token` | yes | U | U |  | scheduled-task webhooks |
 | `PUT /api/hooks/:hookId/:token` | yes | U | U |  | scheduled-task webhooks |
-| `GET /api/orchestration/shell` | yes | N | N |  | Gateway's thread index; thread snapshot |
-| `GET /api/orchestration/threads/:threadId` | yes | N | N |  | Gateway's thread index; thread snapshot |
+| `GET /api/orchestration/shell` | yes | N | N |  | Hub's thread index; thread snapshot |
+| `GET /api/orchestration/threads/:threadId` | yes | N | N |  | Hub's thread index; thread snapshot |
 | `GET /api/orchestration/threads/:threadId/bounded` | no | U | U | M | long threads; the client falls back to the socket snapshot |
 | `GET /api/orchestration/threads/:threadId/history` | no | U | U | M | long threads; the client falls back to the socket snapshot |
 | `GET /api/orchestration/threads/:threadId/transcript` | yes | U | N |  | import a thread's context into the composer |
 | `GET /api/projects` | no | U | U | S | `t3 project add` reads it; not needed once projects come from boot files |
 | `POST /api/projects/mutate` | yes | N | U |  | `t3 project add` |
 | `POST /api/pull-requests/diff` | yes | X | N |  | PR code tab |
-| `POST /api/t3-connect/health` | no | X | X | L | T3 Connect relay (Clerk, DPoP) |
-| `POST /api/t3-connect/mint-credential` | no | X | X | L | T3 Connect relay (Clerk, DPoP) |
+| `POST /api/t3-connect/health` | no | X | X | L | upstream Connect relay (Clerk, DPoP) |
+| `POST /api/t3-connect/mint-credential` | no | X | X | L | upstream Connect relay (Clerk, DPoP) |
 | `POST /api/voice/acceleration` | no | X | X | L | server-side speech models; iOS transcribes on the device |
 | `POST /api/voice/cloud/:provider/key` | no | X | X | L | server-side speech models; iOS transcribes on the device |
 | `POST /api/voice/cloud/:provider/transcribe` | no | X | X | L | server-side speech models; iOS transcribes on the device |

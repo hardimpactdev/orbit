@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { parseStationSidecar, resolveStation, selectLatestStation, validateStationPin } from "../lib/apps";
+import { parseConnServerSidecar, resolveConnServer, selectLatestConnServer, validateConnServerPin } from "../lib/apps";
 import { hash, manifest, sha, testStamp, verifiedBuild } from "../lib/candidates";
 import { sources, verifiedConnServer } from "../lib/conn-server";
 import { topologies } from "../lib/topology";
@@ -11,33 +11,33 @@ import { topologies } from "../lib/topology";
 const workflow = Bun.YAML.parse(readFileSync(".github/workflows/proofs-spike.yml", "utf8")) as any;
 const { jobs } = workflow;
 
-test("the manual workflow proves every topology against one build, image and Station pin", () => {
+test("the manual workflow proves every topology against one build, image and Conn Server pin", () => {
   const { proof } = jobs;
   expect(proof.strategy.matrix.topology).toEqual(Object.keys(topologies));
   expect(proof.needs).toEqual(["build", "image"]);
   expect(proof.env).toEqual({
     WORLD_IMAGE_FINGERPRINT: "${{ needs.image.outputs.fingerprint }}",
-    WORLD_STATION_COMMIT: "${{ needs.build.outputs.station_commit }}",
-    WORLD_STATION_SHA256: "${{ needs.build.outputs.station_sha256 }}",
+    WORLD_CONN_SERVER_COMMIT: "${{ needs.build.outputs.conn_server_commit }}",
+    WORLD_CONN_SERVER_SHA256: "${{ needs.build.outputs.conn_server_sha256 }}",
   });
   expect(proof.steps.some((s: any) => s.run?.includes("proofs/build.ts"))).toBe(false);
   expect(proof.steps.some((s: any) => s.run?.includes("bun proofs/run.ts $TOPOLOGY"))).toBe(true);
 });
 
-test("Station pin resolution validates strict hex tuples and sidecars offline", () => {
+test("Conn Server pin resolution validates strict hex tuples and sidecars offline", () => {
   const commit = "e712ee31b697fc56600b5f6d84b1e03faf39647e";
   const digest = "2f27e65b5acecc20124d32c1827d2037018a36af1695d4e2e16a922f1a2b36b6";
   const filename = `conn-server-${commit}-linux-x86_64.tar.gz`;
-  expect(resolveStation({ WORLD_STATION_COMMIT: commit, WORLD_STATION_SHA256: digest })).toEqual({
+  expect(resolveConnServer({ WORLD_CONN_SERVER_COMMIT: commit, WORLD_CONN_SERVER_SHA256: digest })).toEqual({
     commit,
     sha256: digest,
   });
-  expect(() => resolveStation({ WORLD_STATION_COMMIT: commit })).toThrow();
-  expect(() => validateStationPin("not-a-sha", digest)).toThrow();
-  expect(() => validateStationPin(commit, "bad;rm -rf /")).toThrow();
-  expect(parseStationSidecar(`${digest}  ${filename}\n`, filename)).toBe(digest);
-  expect(() => parseStationSidecar(`${digest}  wrong.tar.gz`, filename)).toThrow();
-  const picked = selectLatestStation([
+  expect(() => resolveConnServer({ WORLD_CONN_SERVER_COMMIT: commit })).toThrow();
+  expect(() => validateConnServerPin("not-a-sha", digest)).toThrow();
+  expect(() => validateConnServerPin(commit, "bad;rm -rf /")).toThrow();
+  expect(parseConnServerSidecar(`${digest}  ${filename}\n`, filename)).toBe(digest);
+  expect(() => parseConnServerSidecar(`${digest}  wrong.tar.gz`, filename)).toThrow();
+  const picked = selectLatestConnServer([
     {
       name: `conn-server-${"a".repeat(40)}-linux-x86_64.tar.gz`,
       state: "uploaded",

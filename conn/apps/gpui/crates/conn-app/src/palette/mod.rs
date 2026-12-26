@@ -39,7 +39,7 @@ const PALETTE_RADIUS_PX: f32 = 12.0;
 const ROW_RADIUS_PX: f32 = 8.0;
 const LIST_MAX_HEIGHT_PX: f32 = 360.0;
 
-/// Events emitted by [`CommandPalette`] for `ConnApp` to handle.
+/// Events emitted by [`CommandPalette`] for `ConnMacApp` to handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PaletteEvent {
     SelectThread(String),

@@ -1,7 +1,7 @@
 //! The document's component schemas derived from the wire types.
 //!
 //! `schemars` derives each schema under the Serialize contract, because the document describes
-//! what the Gateway sends: a field the Gateway always writes is `required`, `null` included, and a
+//! what the Hub sends: a field the Hub always writes is `required`, `null` included, and a
 //! field it skips is optional. [`components`] then applies the document's conventions, so the
 //! derived bytes read like the rest of the document:
 //!
@@ -124,7 +124,7 @@ pub(crate) fn delivery_revisions() -> Value {
         "type": "array",
         "description": "Only on `task:show` (`GET /api/v1/tasks/{task}`) and its MCP tool for a top-level task, never on \
             a subtask, `task:list` rows or a broadcast. Each published revision of the task, oldest first, with its \
-            delivery stages; empty before the first publication. Read from the Gateway's records only.",
+            delivery stages; empty before the first publication. Read from the Hub's records only.",
         "items": revision,
     });
     normalize(&mut schema);

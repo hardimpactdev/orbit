@@ -4,7 +4,7 @@
 //! Operation kind, `instance.sync_environment`: the node writes the named keys' lines into `.env` and leaves every other
 //! line as it is ([`action::INSTANCE_SYNC_ENVIRONMENT`]). The Operation's input holds key names only. `env:sync` reads
 //! the values from the store when it runs; `env:update` holds its new value in the running task ([`update`]) and
-//! stores it after the node confirms the value is in the file. A kept reference fails an explicit update. A Gateway
+//! stores it after the node confirms the value is in the file. A kept reference fails an explicit update. A Hub
 //! restart fails these short Operations. The result names keys and never a value.
 //!
 //! Admission checks the stored configuration as Orbit's `InstanceEnvironmentValidator` does: key names, value size, the
@@ -131,7 +131,7 @@ pub async fn update(state: AppState, instance_id: i64, set: Map<String, Value>) 
 }
 
 /// [`job`]'s `update` of `keys`, sent as the job's named step `step`, so a job that writes the same keys more than
-/// once (a rollback after a forward write) keeps each order's id when it runs again after a Gateway restart.
+/// once (a rollback after a forward write) keeps each order's id when it runs again after a Hub restart.
 pub async fn write_step(
     state: &AppState,
     instance_id: i64,
@@ -298,7 +298,7 @@ async fn write(
     }))
 }
 
-/// env.sync of a production Instance (Orbit's production `env:sync`): the live release gets the `.env` the Gateway
+/// env.sync of a production Instance (Orbit's production `env:sync`): the live release gets the `.env` the Hub
 /// renders from the Instance's values, its configuration cache again when it has one and a web server reload; then the
 /// Instance's running Processes that restart on deploy restart. The next deploy renders the same `.env`. Before the
 /// first release it contacts no node and answers `release: pending`.
@@ -442,7 +442,7 @@ async fn sync_environment_with(
 /// Writes development Instance `instance_id`'s `instance.env` for its domain now and restarts its running dev servers
 /// when the file changed: after a Route domain change (`route:create`, `route:update`, `route:target:set`,
 /// `instance:rename`). Only an active development Instance gets it. A sleeping one's node keeps the file and writes it
-/// on the next wake, also a wake on a visit without the Gateway, before visitors reach it. Answers whether it was sent.
+/// on the next wake, also a wake on a visit without the Hub, before visitors reach it. Answers whether it was sent.
 pub async fn sync_dev_env(
     state: &AppState,
     i: &idb::Instance,

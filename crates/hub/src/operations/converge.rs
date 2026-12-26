@@ -1,20 +1,20 @@
 //! `node.converge`: one node, a list of nodes or every node, one request per node per action.
 //!
-//! For each node the Gateway compares the node's reported state with what it should have
+//! For each node the Hub compares the node's reported state with what it should have
 //! ([`crate::converge::plan`]) and sends work only for the items that differ: one `node.converge`
 //! action with the roles, then one `tool.converge` action with the Tools. A node whose items all
 //! match gets no request. Nodes run concurrently, except that a change of the agent Tool goes to
 //! one node first. Active orders defer that node and pass the canary to the next candidate.
 //! The rest follow only when the canary runs the new agent and passes its checks. A node whose work
 //! converges `nats` reloads the broker every order travels through, so it goes alone, after every other node, one
-//! broker host at a time; a broker that is in sync gets no order and no reload. The Gateway's serving host
+//! broker host at a time; a broker that is in sync gets no order and no reload. The Hub's serving host
 //! always converges alone last, after every other non-deferred node has succeeded.
 //! Each request has the role action timeout as its deadline, so the gather ends within it.
 //!
 //! The plans come from the node states in the node state bucket, so the job records them as its `plan` step before it
-//! sends anything (they hold no secret), and takes its order ids per node up front, in node order. After a Gateway
+//! sends anything (they hold no secret), and takes its order ids per node up front, in node order. After a Hub
 //! restart the job ([`resume`]) sends the recorded work under the same ids: the agent answers an order it already ran
-//! from its journal. A resumed job that recorded no plan yet plans from the states the Gateway seeded from the bucket
+//! from its journal. A resumed job that recorded no plan yet plans from the states the Hub seeded from the bucket
 //! at start.
 //!
 //! A node with a missing websocket listener configures it before the role becomes active.
@@ -200,7 +200,7 @@ fn changes_agent(p: &Prepared) -> bool {
 
 /// Agent Tool rollout pin deferred while a fleet `node.converge` waits in Hub FIFO behind
 /// earlier shared work. Persisted in the Operation's input (non-secret URL + SHA-256 + source) so
-/// a Gateway restart preserves both the FIFO queue position and the pending pin.
+/// a Hub restart preserves both the FIFO queue position and the pending pin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeferredAgentPin {
     pub sha: String,
@@ -298,7 +298,7 @@ async fn apply_ready<F: Future<Output = (usize, JobResult)>>(
     ready: Vec<(usize, Prepared)>,
     apply_node: impl Fn((usize, Prepared)) -> F,
 ) -> impl Iterator<Item = (usize, JobResult)> {
-    // The serving host runs the Gateway itself and converges alone last.
+    // The serving host runs the Hub itself and converges alone last.
     let (serving, ready): (Vec<_>, Vec<_>) = ready
         .into_iter()
         .partition(|(i, _)| serving_node == Some(targets[*i].node.as_str()));
@@ -649,8 +649,8 @@ async fn prepare(
             .as_ref()
             .and_then(|s| s.conn_server_observation.as_ref())
             .is_some_and(|o| o.host.is_some());
-    let station = if target.roles.iter().any(|(role, _)| role == "app-dev") || standalone {
-        crate::gateway_release::station::station_target(&node).await?
+    let conn_server = if target.roles.iter().any(|(role, _)| role == "app-dev") || standalone {
+        crate::hub_release::conn_server::conn_server_target(&node).await?
     } else {
         None
     };
@@ -666,8 +666,8 @@ async fn prepare(
             .await
             .map_err(db_err)?,
         mail: development_mail::target().await.map_err(db_err)?,
-        station: station.as_ref().map(|pin| pin.digest()),
-        host_station: station.filter(|_| standalone).map(|pin| pin.sha256),
+        conn_server: conn_server.as_ref().map(|pin| pin.digest()),
+        host_conn_server: conn_server.filter(|_| standalone).map(|pin| pin.sha256),
         provider_clis: db::provider_approval::of(&target.node)
             .await
             .map_err(db_err)?,
@@ -812,14 +812,14 @@ async fn apply(
             &state.github_api,
         )
         .await?;
-        if work.host_station {
+        if work.host_conn_server {
             if !work.roles.iter().any(|role| role == "app-dev") {
-                attach_station(&mut params, &target.node, &state.github_api).await?;
+                attach_conn_server(&mut params, &target.node, &state.github_api).await?;
             }
             if params.get("conn_server").is_none() {
                 return Err(JobError::coded(
                     "conn.conn_server_release_missing",
-                    "no verified host Station pin at dispatch",
+                    "no verified host Conn Server pin at dispatch",
                 ));
             }
             params["host_station"] = json!(true);
@@ -834,7 +834,7 @@ async fn apply(
         {
             params["mail_target"] = json!(mail);
         }
-        if work.provider_cli || work.host_station {
+        if work.provider_cli || work.host_conn_server {
             attach_provider_clis(&mut params, &target.node).await?;
         }
         attach_dns_pin(&mut params, &work.roles, &target.node, &state.github_api).await;
@@ -1048,12 +1048,12 @@ async fn record_node_outcome(
         out["problems"] = json!(problems);
     }
     if let Some(code) = receipt["host_station_error"].as_str() {
-        return Err(JobError::coded(code, "host Station upgrade failed"));
+        return Err(JobError::coded(code, "host Conn Server upgrade failed"));
     }
     Ok(())
 }
 
-/// Projects matching observations onto owned Tool records, including after a Gateway restart.
+/// Projects matching observations onto owned Tool records, including after a Hub restart.
 async fn settle_tools(node: &str, met: &[MetTool]) -> Result<(), JobError> {
     if met.is_empty() {
         return Ok(());
@@ -1146,11 +1146,11 @@ pub(crate) async fn role_params(
         // Mint the ephemeral 35-minute presigned S3 GET URL ONLY at dispatch time inside the
         // sealed `node.converge` payload (never persisted to `operations`, `operation_steps`, or logs).
         // Without an active release at or above the reader-capable floor
-        // (`station::STATION_FLOOR_COMMIT`, by commit ancestry) the payload carries no `conn_server`:
-        // the agent keeps running existing Instances on their installed Station and refuses to
+        // (`conn_server::CONN_SERVER_FLOOR_COMMIT`, by commit ancestry) the payload carries no `conn_server`:
+        // the agent keeps running existing Instances on their installed Conn Server and refuses to
         // create new ones.
         if node.agent && node.platform == "linux" {
-            attach_station(&mut params, &target.node, github_api).await?;
+            attach_conn_server(&mut params, &target.node, github_api).await?;
         }
     }
     Ok(params)
@@ -1165,14 +1165,18 @@ async fn attach_provider_clis(params: &mut Value, node: &str) -> Result<(), Stri
     Ok(())
 }
 
-async fn attach_station(params: &mut Value, node: &str, github_api: &str) -> Result<(), String> {
-    match crate::gateway_release::station::mint_active_station_pin(github_api).await {
+async fn attach_conn_server(
+    params: &mut Value,
+    node: &str,
+    github_api: &str,
+) -> Result<(), String> {
+    match crate::hub_release::conn_server::mint_active_conn_server_pin(github_api).await {
         Ok(pin) => params["conn_server"] = json!(pin),
         Err(err) if err.is_unavailable() => {
             tracing::warn!(
                 %node,
                 code = err.code(),
-                "node converge carries no Linux Station pin: {err}"
+                "node converge carries no Linux Conn Server pin: {err}"
             );
         }
         Err(err) => return Err(err.to_string()),
@@ -1199,7 +1203,7 @@ async fn dns_pin_for(node: &str, github_api: &str) -> Option<Value> {
         Ok(Some(n)) if n.agent && n.platform == "linux" => {}
         _ => return None,
     }
-    match crate::gateway_release::agent_assets::dns_pin(github_api, node).await {
+    match crate::hub_release::agent_assets::dns_pin(github_api, node).await {
         Ok(pin) => pin.map(|pin| json!(pin)),
         Err(err) => {
             tracing::warn!(%node, "dns order carries no orbit-dns pin: {err}");
@@ -1316,7 +1320,7 @@ impl Rebind {
     }
 }
 
-/// The job of a running `node.converge`, rebuilt after a Gateway restart: its nodes and roles from the records, its plans
+/// The job of a running `node.converge`, rebuilt after a Hub restart: its nodes and roles from the records, its plans
 /// from the Operation's `plan` step ([`plans`]). It holds the nodes again until it ends; none when one is held.
 pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
     if op.kind != kind::NODE_CONVERGE {

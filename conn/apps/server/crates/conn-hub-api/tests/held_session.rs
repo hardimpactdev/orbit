@@ -608,7 +608,7 @@ fn session_failed_502_ends_the_read_as_upstream_failed() {
 }
 
 /// A documented status with a code its definition does not list ends the read by its status,
-/// with the checked code, after one request: never retried, never a session. The Gateway's
+/// with the checked code, after one request: never retried, never a session. The Hub's
 /// middleware answers `403 peer.identity_unknown` on any route, and 1B kept unknown codes apart
 /// the same way.
 #[test]
@@ -796,7 +796,7 @@ fn unknown_operation_states_end_the_read() {
 #[test]
 fn a_hold_with_a_non_object_input_or_result_ends_the_read() {
     let contract = contract();
-    // The array the Gateway answers for a `node.action` teardown (`orbit-gateway-core`
+    // The array the Hub answers for a `node.action` teardown (`orbit-hub-core`
     // `operation_show_answers_the_shared_node_action_fixtures`).
     let node_actions: Value = serde_json::from_str(
         &std::fs::read_to_string(format!(

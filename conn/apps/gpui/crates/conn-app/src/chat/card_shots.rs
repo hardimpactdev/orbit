@@ -13,7 +13,7 @@ use gpui_kit::{
     WindowOptions, point, px, size,
 };
 
-use crate::app::{ConnApp, register_keybindings};
+use crate::app::{ConnMacApp, register_keybindings};
 
 const WIDTH_PX: f32 = 1100.0;
 const HEIGHT_PX: f32 = 800.0;
@@ -156,7 +156,7 @@ pub(super) fn open_thread_scene_app(
     height: f32,
     thread: ThreadState,
     edit_shell: impl FnOnce(&mut conn_state::ShellState),
-) -> (AnyWindowHandle, Tokens, gpui_kit::Entity<ConnApp>) {
+) -> (AnyWindowHandle, Tokens, gpui_kit::Entity<ConnMacApp>) {
     let theme = conn_theme::theme_by_id(theme_id)
         .unwrap_or_else(|| panic!("{theme_id} is not a built-in theme"));
     let tokens = Tokens::derive(&theme);
@@ -178,7 +178,7 @@ pub(super) fn open_thread_scene_app(
             cx,
             {
                 let tokens = tokens.clone();
-                move |window, cx| cx.new(|cx| ConnApp::new(theme.id, tokens, None, window, cx))
+                move |window, cx| cx.new(|cx| ConnMacApp::new(theme.id, tokens, None, window, cx))
             },
         )
         .unwrap_or_else(|error| panic!("no window: {error}"))

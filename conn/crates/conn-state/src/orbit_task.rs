@@ -49,7 +49,7 @@ pub fn is_orbit_task_create_tool(name: &str) -> bool {
 }
 
 /// The row of a task-create result, as a result may wrap it: the wire's compact `{ orbitTask }`,
-/// the Gateway's `{ data }`, JSON text, or MCP content blocks.
+/// the Hub's `{ data }`, JSON text, or MCP content blocks.
 fn unwrap_row(output: &Value, wraps: usize) -> Option<&Value> {
     if wraps > MAX_WRAPS {
         return None;

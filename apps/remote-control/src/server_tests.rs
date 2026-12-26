@@ -1,5 +1,5 @@
 //! The service end to end: a real listener, the real watcher on a temporary home, and a fake
-//! helper on a Unix socket that speaks the helper protocol. Viewer-session tests follow Factory's
+//! helper on a Unix socket that speaks the helper protocol. Viewer-session tests follow Conn Server's
 //! `screen_tests.rs` where they still apply to one viewer.
 
 use std::{
@@ -479,7 +479,7 @@ async fn the_descriptor_names_the_instance() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn connections_not_from_the_gateway_are_closed_unanswered() {
+async fn connections_not_from_the_hub_are_closed_unanswered() {
     let server = start(Setup {
         peer: "192.168.64.1",
         ..READY
@@ -1571,7 +1571,7 @@ async fn udp_wrong_token_and_blocked_bind_leave_video_on_ws() {
 }
 
 #[tokio::test]
-async fn udp_filter_rejects_even_a_valid_bind_from_a_non_gateway() {
+async fn udp_filter_rejects_even_a_valid_bind_from_a_non_hub() {
     let endpoint = Endpoint {
         socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
         filter: Arc::new(PeerFilter::Only("192.0.2.1".parse().unwrap())),
@@ -1770,7 +1770,7 @@ async fn udp_close_revoke_and_disable_cancel_video_and_resends() {
 use orbit_proto::host_link::{self, Command};
 use tokio::net::UnixStream;
 
-fn technician_listener(server: &Harness) -> UnixListener {
+fn agent_listener(server: &Harness) -> UnixListener {
     let path = server.socket_path().with_file_name("tech.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let service = server.service.clone();
@@ -1788,29 +1788,29 @@ fn technician_listener(server: &Harness) -> UnixListener {
     listener
 }
 
-async fn technician(server: &Harness) -> (UnixStream, UnixListener) {
-    let listener = technician_listener(server);
+async fn agent(server: &Harness) -> (UnixStream, UnixListener) {
+    let listener = agent_listener(server);
     (activate(server, &listener).await, listener)
 }
 
 async fn activate(server: &Harness, listener: &UnixListener) -> UnixStream {
-    let (technician, _) = listener.accept().await.unwrap();
-    send_activation(server, technician).await
+    let (agent, _) = listener.accept().await.unwrap();
+    send_activation(server, agent).await
 }
 
-async fn send_activation(server: &Harness, mut technician: UnixStream) -> UnixStream {
+async fn send_activation(server: &Harness, mut agent: UnixStream) -> UnixStream {
     let identity = server.service.snapshot.borrow().identity().unwrap();
-    host_link::write(&mut technician, &Command::Activate { identity })
+    host_link::write(&mut agent, &Command::Activate { identity })
         .await
         .unwrap();
-    let _: host_link::Report = host_link::read(&mut technician).await.unwrap();
-    technician
+    let _: host_link::Report = host_link::read(&mut agent).await.unwrap();
+    agent
 }
 
 #[tokio::test]
 async fn host_report_viewer_connect_and_disconnect_push_immediately() {
     let host = start_in_mode(READY, true).await;
-    let (mut link, _listener) = technician(&host).await;
+    let (mut link, _listener) = agent(&host).await;
     let _helper = FakeHelper::listen(&host.socket_path());
     let mut viewer = host.viewer().await;
     for expected in [Some("viewer"), None] {
@@ -1832,7 +1832,7 @@ async fn host_report_viewer_connect_and_disconnect_push_immediately() {
 #[tokio::test]
 async fn host_report_pause_closes_the_stream_and_refuses_reconnects() {
     let host = start_in_mode(READY, true).await;
-    let (mut link, _listener) = technician(&host).await;
+    let (mut link, _listener) = agent(&host).await;
     let _helper = FakeHelper::listen(&host.socket_path());
     let mut viewer = host.viewer().await;
     let next = async |link: &mut UnixStream| {
@@ -1881,7 +1881,7 @@ async fn host_installed_with_a_config_path_obeys_the_switch_saved_there() {
         ..READY
     };
     let host = start_with(setup, root, paths).await;
-    let (_link, _listener) = technician(&host).await;
+    let (_link, _listener) = agent(&host).await;
     let _helper = FakeHelper::listen(&host.socket_path());
     let mut viewer = host.viewer().await;
     replace_atomically(&custom, br#"{"enabled":false}"#);
@@ -1899,7 +1899,7 @@ async fn host_and_vm_reject_each_others_tokens_and_host_checks_the_signed_source
     let valid = host.token();
     assert_eq!(refusal(vm.open(Some(&valid)).await).await.0, 401);
     assert_eq!(refusal(host.open(Some(&valid)).await).await.0, 401);
-    let (_link, _listener) = technician(&host).await;
+    let (_link, _listener) = agent(&host).await;
     assert_eq!(
         host.get("/.well-known/remote-control").await,
         (200, json!({"version":1,"node":"mini"}))
@@ -1930,7 +1930,7 @@ async fn host_first_activation_honors_an_offline_revocation_before_an_unused_tok
     let host = start_in_mode(READY, true).await;
     let _helper = FakeHelper::listen(&host.socket_path());
     let unused = host.token();
-    let listener = technician_listener(&host);
+    let listener = agent_listener(&host);
     let (mut link, _) = listener.accept().await.unwrap();
     host_link::write(
         &mut link,
@@ -1952,7 +1952,7 @@ async fn host_first_activation_honors_an_offline_revocation_before_an_unused_tok
 async fn host_drop_peer_and_link_loss_cancel_tcp_and_udp_and_recover() {
     for revoke in [true, false] {
         let host = start_in_mode(READY, true).await;
-        let (mut link, listener) = technician(&host).await;
+        let (mut link, listener) = agent(&host).await;
         let helper = FakeHelper::listen(&host.socket_path());
         let mut viewer = UdpViewer::open(&host).await;
         assert_eq!(next_binary(&mut viewer.ws).await, b"\x02idr-1");
@@ -1998,7 +1998,7 @@ async fn host_drop_peer_and_link_loss_cancel_tcp_and_udp_and_recover() {
                 host.viewer().await;
             })
             .await
-            .expect("host did not recover after Technician restart");
+            .expect("host did not recover after Orbit Agent restart");
         }
     }
 }

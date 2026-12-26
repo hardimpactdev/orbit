@@ -25,8 +25,8 @@ use orbit_hub_core::converge;
 use orbit_hub_core::db;
 mod extension_host;
 mod extensions;
-mod gateway_release;
 mod hub_backup;
+mod hub_release;
 mod hub_rename;
 mod hub_restore;
 use orbit_hub_core::lan;
@@ -76,19 +76,17 @@ use anyhow::Context;
 
 fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
-        println!("orbit-hub {}", gateway_release::VERSION);
+        println!("orbit-hub {}", hub_release::VERSION);
         return ExitCode::SUCCESS;
     }
-    if std::env::args_os().nth(1).as_deref()
-        == Some(std::ffi::OsStr::new(gateway_release::SWAP_ARG))
-    {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(hub_release::SWAP_ARG)) {
         return match std::env::args_os().nth(2) {
-            Some(plan) => gateway_release::run_helper(std::path::Path::new(&plan)),
+            Some(plan) => hub_release::run_helper(std::path::Path::new(&plan)),
             None => ExitCode::FAILURE,
         };
     }
     // `orbit-hub hub-restore` recreates the Hub database on a new host from an encrypted
-    // backup. It needs no database, Gateway configuration or NATS, so it runs before all of them.
+    // backup. It needs no database, Hub configuration or NATS, so it runs before all of them.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(hub_restore::COMMAND)) {
         return hub_restore::main(std::env::args_os().skip(2).collect());
     }
@@ -204,7 +202,7 @@ fn main() -> ExitCode {
         };
     }
     let (config, release_source, asset_origin) = match Config::from_env().and_then(|c| {
-        let source = gateway_release::source_from_env()?;
+        let source = hub_release::source_from_env()?;
         let asset_origin = orbit_hub_core::state::hub_var("ORBIT_HUB_RELEASE_URL")
             .ok()
             .map(|origin| orbit_hub_core::release_assets::AssetOrigin::parse(&origin))
@@ -318,7 +316,7 @@ fn fleet_ca(args: Vec<String>) -> anyhow::Result<()> {
 
 /// `actions-preflight --installation <id> --repository <id> --name <owner/name>`: the one-off, read-only check that the
 /// stored GitHub App can read the source's Actions runs and jobs and one of its webhook deliveries. It opens the
-/// Gateway's database read-only (`ORBIT_DB`, the App key decrypted with `APP_KEY`), so it stores nothing.
+/// Hub's database read-only (`ORBIT_DB`, the App key decrypted with `APP_KEY`), so it stores nothing.
 fn actions_preflight(args: Vec<String>) -> anyhow::Result<github::actions::preflight::Report> {
     use github::actions::preflight;
     let expected = preflight::Expected::parse(&args).map_err(|usage| anyhow::anyhow!(usage))?;
@@ -330,7 +328,7 @@ fn actions_preflight(args: Vec<String>) -> anyhow::Result<github::actions::prefl
     );
     let db_path = std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into());
     let db_path = std::path::Path::new(&db_path);
-    anyhow::ensure!(db_path.exists(), "no Gateway database at ORBIT_DB");
+    anyhow::ensure!(db_path.exists(), "no Hub database at ORBIT_DB");
     let app = app::offline_tool(db_path, true);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -344,7 +342,7 @@ fn actions_preflight(args: Vec<String>) -> anyhow::Result<github::actions::prefl
 
 /// `broker-probe --node <name> [--owner hub|external] [--ca <root.pem>]` or `broker-probe --legacy-colocated`: the
 /// read-only installed-broker probe ([`orbit_hub_core::broker_probe`]). It reads `ORBIT_DB` read-only, the broker
-/// URLs as the Gateway resolves them, `ORBIT_NATS_SEED` for the Gateway's nkey, `ORBIT_SUBJECT_PREFIX` and
+/// URLs as the Hub resolves them, `ORBIT_NATS_SEED` for the Hub's nkey, `ORBIT_SUBJECT_PREFIX` and
 /// `ORBIT_REALTIME_URL`, and connects with its own bounded client: no `Bus`, no migrations, no config render.
 fn broker_probe(
     mut args: Vec<String>,

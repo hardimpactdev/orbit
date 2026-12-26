@@ -12,7 +12,7 @@ async fn live_nats_websocket_registry_has_role_scoped_push_and_private_snapshot_
     let (ws, worker) = (KeyPair::new_user(), KeyPair::new_user());
     let live = Live::with_websocket_roles(&[("ws", &ws, true), ("worker", &worker, false)]).await;
     let mut state = (*app.resolve::<AppState>().await).clone();
-    state.nats = live.gateway.clone();
+    state.nats = live.hub.clone();
     state.subject_prefix = "alt".into();
     db::insert_node("ws", "10.0.0.7", &["websocket".into()], chrono::Utc::now())
         .await
@@ -66,7 +66,7 @@ async fn live_nats_websocket_registry_has_role_scoped_push_and_private_snapshot_
     );
     assert!(SealKey::generate().open_sealed(&sealed["ws"]).is_err());
     assert_eq!(sealed.len(), 1);
-    live.gateway
+    live.hub
         .publish("$KV.alt_other.private", "other".into())
         .await
         .unwrap();

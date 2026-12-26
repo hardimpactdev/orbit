@@ -1,6 +1,6 @@
 //! One viewer, one helper link.
 //!
-//! Started from Factory's `ScreenHub` (`conn-server/src/routes/screen.rs`), without its
+//! Started from Conn Server's `ScreenHub` (`conn-server/src/routes/screen.rs`), without its
 //! multi-viewer fan-out, control lease and shared-encoder keyframe coordination:
 //!
 //! - **One viewer at a time.** The Hub approved it, so it controls: its `hello` always has
@@ -11,7 +11,7 @@
 //!   keyframe. Each new viewer first makes the helper release every held key and button.
 //! - **The helper link lives only while a viewer is connected.** The hub dials the helper's socket
 //!   for the first viewer and hangs up after the last, so the helper captures only while someone
-//!   watches, and the service never holds the helper while Factory's copy may need it.
+//!   watches, and the service never holds the helper while Conn Server's copy may need it.
 //! - **Backpressure.** The viewer has a bounded queue. When it is full, delta frames are dropped
 //!   until the next keyframe and the helper is asked for one; the newest queued decoder record
 //!   stays ahead of that keyframe. The helper's reader never waits for the viewer. A viewer that

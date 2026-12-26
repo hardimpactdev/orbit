@@ -79,7 +79,7 @@ pub fn load_managed_cache(state_dir: &str) -> managed::Inventory {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-/// Persists the node's last Gateway-managed policy list atomically for offline fallback.
+/// Persists the node's last Hub-managed policy list atomically for offline fallback.
 pub fn save_managed_cache(state_dir: &str, inventory: &managed::Inventory) -> Result<(), String> {
     let dest = managed_cache_path(state_dir);
     let body =

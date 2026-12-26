@@ -42,7 +42,7 @@ impl<'a> OpenThreadRecord<'a> {
         self.thread
     }
 
-    /// The active provider thread's current Station goal, when set.
+    /// The active provider thread's current Conn Server goal, when set.
     #[must_use]
     pub fn goal(self) -> Option<&'a ProviderGoal> {
         self.goal.flatten()
@@ -155,7 +155,7 @@ impl<'a> ThreadRecord<'a> {
         }
     }
 
-    /// The thread's current Station goal, when set.
+    /// The thread's current Conn Server goal, when set.
     ///
     /// A listed thread reads its authoritative shell row; an open-only thread falls back to its
     /// active provider thread's retained goal.
@@ -218,7 +218,7 @@ impl<'a> ThreadRecord<'a> {
 }
 
 /// How a thread record binds the thread to its own folder (`folderPath`), from the record
-/// alone. It mirrors the Station's `directory::resolve` and never touches the filesystem:
+/// alone. It mirrors the Conn Server's `directory::resolve` and never touches the filesystem:
 /// this crate also runs on the iPhone, and a linked thread's folder is on another machine.
 /// Whether the folder still exists is checked only where a local shell starts in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,7 +241,7 @@ impl<'a> ThreadFolder<'a> {
         let Some(path) = folder_path else {
             return Self::Unbound;
         };
-        // The Station refuses a folder beside any stored worktree value, even an empty one.
+        // The Conn Server refuses a folder beside any stored worktree value, even an empty one.
         if worktree_path.is_some() || !is_canonical_absolute(path) {
             return Self::InvalidBinding;
         }
@@ -268,7 +268,7 @@ impl<'a> ThreadFolder<'a> {
 }
 
 /// `path` is absolute and already normalized: no empty part, no `.` or `..`, no trailing
-/// separator, no NUL. Only the string is read (the Station's `check_form`).
+/// separator, no NUL. Only the string is read (the Conn Server's `check_form`).
 fn is_canonical_absolute(path: &str) -> bool {
     use std::path::{Component, Path, PathBuf};
     if path.is_empty() || path.contains('\0') {
@@ -1781,7 +1781,7 @@ mod tests {
         };
 
         let empty_shell = ShellState::default();
-        // Station shell rule (`shell.rs:345-351`): `goal: null` when `activeProviderThreadId` is null.
+        // Conn Server shell rule (`shell.rs:345-351`): `goal: null` when `activeProviderThreadId` is null.
         let listed_null_shell = ShellState::from_parts(
             Vec::new(),
             vec![thread(&tid, "p", |row| {

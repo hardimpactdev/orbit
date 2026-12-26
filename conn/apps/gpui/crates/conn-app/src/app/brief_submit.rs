@@ -1,6 +1,6 @@
 //! Save draft and Save and start of a brief proposal card (`task:create`).
 //!
-//! [`ConnApp`] owns the whole flow; the chat only draws the state pushed to it and emits
+//! [`ConnMacApp`] owns the whole flow; the chat only draws the state pushed to it and emits
 //! [`crate::chat::ChatEvent::SubmitBrief`] and [`crate::chat::ChatEvent::DiscardBriefSubmission`].
 //!
 //! - Every proposal keeps one `submission_id`, minted once, in memory only (nothing outlives the
@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use conn_desktop::orbit::{OrbitTasksClient, TaskDraftSubmission, TaskSubmitError, TaskSummary};
 use gpui_kit::Context;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::chat::{
     BriefKey, BriefSubmissionView, BriefSubmitStatus, SavedBriefTask, draft_submission, source_link,
 };
@@ -46,10 +46,10 @@ struct SubmissionEntry {
     request: u64,
 }
 
-/// The in-memory submission store and its Gateway client.
+/// The in-memory submission store and its Hub client.
 #[derive(Default)]
 pub(super) struct BriefSubmissions {
-    /// The Gateway client tests give the app in place of the live one.
+    /// The Hub client tests give the app in place of the live one.
     #[cfg(test)]
     client: Option<OrbitTasksClient>,
     entries: HashMap<(BriefKey, SubmissionScope), SubmissionEntry>,
@@ -62,7 +62,7 @@ struct Outgoing {
     start: bool,
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// The Orbit account scope submissions are kept under now.
     pub(crate) fn submission_scope(&self) -> SubmissionScope {
         let confirmed = self.orbit.project_sync.confirmed_scope();
@@ -308,13 +308,12 @@ impl ConnApp {
             return Ok(client.clone());
         }
         if conn_ui::in_test() {
-            return Err("The Orbit Gateway is not available in tests.".to_owned());
+            return Err("The Orbit Hub is not available in tests.".to_owned());
         }
-        OrbitTasksClient::live()
-            .map_err(|error| format!("The Orbit Gateway is unreachable: {error}"))
+        OrbitTasksClient::live().map_err(|error| format!("The Orbit Hub is unreachable: {error}"))
     }
 
-    /// Submits briefs through `client` instead of the live Gateway.
+    /// Submits briefs through `client` instead of the live Hub.
     #[cfg(test)]
     pub(crate) fn set_brief_submission_client_for_test(&mut self, client: OrbitTasksClient) {
         self.brief_submissions.client = Some(client);

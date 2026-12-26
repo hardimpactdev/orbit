@@ -192,7 +192,7 @@ impl Seen {
 }
 
 /// Runs a `docker` source until it cannot be read. A missing or stopped container is read again every 2 seconds; the
-/// Gateway's list bounds how long. Following resumes after the last line sent.
+/// Hub's list bounds how long. Following resumes after the last line sent.
 pub async fn run(
     container: String,
     process_id: u64,

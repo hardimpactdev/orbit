@@ -14,10 +14,10 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-/// The account the Gateway and every node user join: the one that holds the streams.
+/// The account the Hub and every node user join: the one that holds the streams.
 pub const ACCOUNT: &str = "ORBIT";
 
-/// The prefix of the `nats-server` system requests the Gateway may call through its account.
+/// The prefix of the `nats-server` system requests the Hub may call through its account.
 pub const SERVER_REQUEST: &str = "$SYS.REQ.SERVER";
 
 /// The `CONNZ` system request scoped to [`ACCOUNT`]. The Hub reads every account through [`SERVER_REQUEST`]; the broker
@@ -96,14 +96,15 @@ pub struct Authorization {
     pub hub: Option<String>,
     /// The Hub's former user `orbit-nats-user:gateway`, only while a rotation admits it beside [`Self::hub`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gateway: Option<String>,
+    #[serde(rename = "gateway")]
+    pub former: Option<String>,
 }
 
 impl Authorization {
     /// The Hub's allowlisted users, the new one first. A usable authorization has at least one.
     #[must_use]
     pub fn users(&self) -> Vec<&str> {
-        [&self.hub, &self.gateway]
+        [&self.hub, &self.former]
             .into_iter()
             .flatten()
             .map(String::as_str)
@@ -149,7 +150,7 @@ impl ServerBinary {
 /// `role.add` or `node.converge` order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrokerConfig {
-    /// The client listener, which the Gateway and the agents connect to.
+    /// The client listener, which the Hub and the agents connect to.
     pub listen: SocketAddr,
     /// The JetStream store directory.
     pub store_dir: String,
@@ -239,7 +240,7 @@ mod tests {
         Authorization {
             issuer: "AISSUER".into(),
             hub: Some("UGATEWAY".into()),
-            gateway: None,
+            former: None,
         }
     }
 
@@ -319,14 +320,14 @@ mod tests {
             serde_json::json!({"issuer": "AISSUER", "hub": "UGATEWAY"}),
             "before a rotation the Hub's one user is `hub`"
         );
-        keys.gateway = keys.hub.replace("UHUB".into());
+        keys.former = keys.hub.replace("UHUB".into());
         let both = authorization(&keys);
         assert!(both.contains("auth_users: [ UHUB, UGATEWAY ] }"), "{both}");
         for user in ["UHUB", "UGATEWAY"] {
             let user = format!("{{ nkey: {user}, allowed_connection_types: [ STANDARD ] }}");
             assert!(both.contains(&user), "{both}");
         }
-        keys.gateway = None;
+        keys.former = None;
         let hub = authorization(&keys);
         assert!(hub.contains("auth_users: [ UHUB ] }"), "{hub}");
         assert!(!hub.contains("UGATEWAY"), "{hub}");

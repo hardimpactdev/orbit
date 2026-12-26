@@ -1,4 +1,4 @@
-//! Connects the app-dev and macOS runner model forwarders to Gateway-owned guards and the CLIProxyAPI relay.
+//! Connects the app-dev and macOS runner model forwarders to Hub-owned guards and the CLIProxyAPI relay.
 
 use std::net::SocketAddr;
 

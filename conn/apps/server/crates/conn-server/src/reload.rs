@@ -305,7 +305,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, crate::router(state)).await });
         start_with(env.clone(), Duration::from_secs(3600), hangup().unwrap());
 
-        // A host's Orbit held session, CLI-issued as the Technician issues it.
+        // A host's Orbit held session, CLI-issued as the Orbit Agent issues it.
         let session = auth
             .issue_session(crate::auth::SessionRequest {
                 scopes: crate::auth::STANDARD_SCOPES

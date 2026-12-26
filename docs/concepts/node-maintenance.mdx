@@ -1,16 +1,16 @@
 ---
 title: "Node maintenance"
-description: "How Orbit keeps Core YAML machine pins, Linux OS packages, and Gateway-tracked Tools current without lock contention or surprise reboots."
+description: "How Orbit keeps Core YAML machine pins, Linux OS packages, and Hub-tracked Tools current without lock contention or surprise reboots."
 ---
 
-Orbit separates fleet updates into two tracks under one maintenance model. **Track A** updates the Git-versioned Core YAML machine recipe through an isolated task instance and targeted proofs. **Track B** runs a serialized maintenance pass per managed node from the Gateway to update Linux OS packages and non-pinned Tools, verify node health, and record a structured receipt.
+Orbit separates fleet updates into two tracks under one maintenance model. **Track A** updates the Git-versioned Core YAML machine recipe through an isolated task instance and targeted proofs. **Track B** runs a serialized maintenance pass per managed node from the Hub to update Linux OS packages and non-pinned Tools, verify node health, and record a structured receipt.
 
 ## Two-track model
 
 | Track | What it updates | Where it runs | How it is enabled |
 | --- | --- | --- | --- |
 | **Track A: Core YAML** | Pinned runtime and role artifacts in `crates/core-yaml/core.yaml` | Nightly GitHub Actions workflow on a self-hosted runner with an isolated Orbit task instance | Repository variable `ORBIT_CORE_YAML_NIGHTLY=enabled` |
-| **Track B: Node maintenance** | Linux OS `apt` packages and non-pinned Gateway-tracked Tools | Serialized `node.maintenance` Operation per node under the node write lock | Gateway env `ORBIT_NODE_MAINTENANCE_UTC=HH:MM` (for example `03:00`) or on demand via [`node:maintenance:run`](/api/node/maintenance-run) |
+| **Track B: Node maintenance** | Linux OS `apt` packages and non-pinned Hub-tracked Tools | Serialized `node.maintenance` Operation per node under the node write lock | Hub env `ORBIT_NODE_MAINTENANCE_UTC=HH:MM` (for example `03:00`) or on demand via [`node:maintenance:run`](/api/node/maintenance-run) |
 
 Both tracks are opt-in until enabled for your fleet. You can run Track B on demand for any managed node at any time with [`node:maintenance:run`](/api/node/maintenance-run).
 
@@ -47,13 +47,13 @@ The `.github/workflows/core-yaml-nightly.yml` workflow runs daily at `02:00` UTC
 3. **Verify workspace Rust checks.** If every targeted proof passes, the workflow runs workspace Rust tests and Clippy against the candidate commit.
 4. **Open and merge or hold.** When all proofs and Rust checks pass, the workflow opens a PR with the version diff and proof summary and merges it automatically. If any proof or check fails, it opens or updates a draft PR with the failure logs and leaves `main` untouched.
 
-## Track B: Gateway node maintenance
+## Track B: Hub node maintenance
 
-Track B updates host OS packages and Gateway-tracked Tools on managed Linux and macOS nodes. Each node runs as its own `node.maintenance` Operation under the Gateway's per-node write lock, so maintenance never collides with deploys, converges, or Tool installs.
+Track B updates host OS packages and Hub-tracked Tools on managed Linux and macOS nodes. Each node runs as its own `node.maintenance` Operation under the Hub's per-node write lock, so maintenance never collides with deploys, converges, or Tool installs.
 
 ### Scheduling and on-demand runs
 
-Set `ORBIT_NODE_MAINTENANCE_UTC` on the Gateway to an `HH:MM` UTC time (such as `03:00`) to enable the nightly scheduler. At each window, the Gateway lists managed Linux and macOS nodes that are currently online, excluding the Gateway's serving host, and starts a `node.maintenance` Operation for each one. Failures on one node are isolated and never block maintenance on other nodes.
+Set `ORBIT_NODE_MAINTENANCE_UTC` on the Hub to an `HH:MM` UTC time (such as `03:00`) to enable the nightly scheduler. At each window, the Hub lists managed Linux and macOS nodes that are currently online, excluding the Hub's serving host, and starts a `node.maintenance` Operation for each one. Failures on one node are isolated and never block maintenance on other nodes.
 
 To run maintenance immediately for one node, including the serving host when you want to maintain it intentionally, call [`node:maintenance:run`](/api/node/maintenance-run).
 
@@ -62,7 +62,7 @@ To run maintenance immediately for one node, including the serving host when you
 Orbit owns Linux `apt` updates on managed nodes so background system timers never contend for dpkg locks or mutate packages outside Orbit's audit trail.
 
 - **Unattended upgrades disabled.** Linux node convergence and the OS upgrade step stop and disable `apt-daily-upgrade.timer`, `apt-daily.timer`, and `unattended-upgrades.service` (skipping any unit that is not installed). Node state reports whether these units are disabled.
-- **Core and Tool pins protected.** During `apt-get update && apt-get upgrade -y`, `orbit-agent` generates a temporary scoped apt preferences file that pins Core `.deb` packages (`caddy`, `incus-base`, `incus-client`) and every Gateway-tracked `apt` Tool on that node to `Pin-Priority: -1`. Those packages are upgraded only through their owning Core YAML or Tool path, never by the OS pass.
+- **Core and Tool pins protected.** During `apt-get update && apt-get upgrade -y`, `orbit-agent` generates a temporary scoped apt preferences file that pins Core `.deb` packages (`caddy`, `incus-base`, `incus-client`) and every Hub-tracked `apt` Tool on that node to `Pin-Priority: -1`. Those packages are upgraded only through their owning Core YAML or Tool path, never by the OS pass.
 - **Lock draining and non-interactive defaults.** The agent wraps `apt-get` with `flock -w 60 /var/lib/apt/daily_lock`, sets `DEBIAN_FRONTEND=noninteractive` and `NEEDRESTART_MODE=l`, and passes `DPkg::Lock::Timeout=60`, `--force-confdef`, and `--force-confold`.
 
 macOS nodes skip the OS `apt` phase (`os_status: "skipped"`).
@@ -75,7 +75,7 @@ Set `pinned: true` on a Tool to opt it out of nightly and on-demand maintenance 
 
 ### Maintenance receipts
 
-Every maintenance run persists a structured receipt in the Gateway database, readable with [`node:maintenance:receipts`](/api/node/maintenance-receipts) (up to 100 completed receipts per node, newest first). Each receipt records:
+Every maintenance run persists a structured receipt in the Hub database, readable with [`node:maintenance:receipts`](/api/node/maintenance-receipts) (up to 100 completed receipts per node, newest first). Each receipt records:
 
 - `id`, `node_id`, `started_at`, `completed_at`, and overall `status` (`succeeded` or `failed`)
 - `os_status` (`succeeded`, `failed`, or `skipped`)
@@ -85,7 +85,7 @@ Every maintenance run persists a structured receipt in the Gateway database, rea
 - `reboot_required` (`true`, `false`, or `null` if the agent could not confirm it)
 - `errors`: phase-scoped failure codes (`prepare`, `os`, `doctor`, or `interrupted`)
 
-If the Gateway stops while a maintenance Operation is running, startup recovery closes the open receipt as `failed` with `phase: "interrupted"` and `code: "operation.interrupted"`.
+If the Hub stops while a maintenance Operation is running, startup recovery closes the open receipt as `failed` with `phase: "interrupted"` and `code: "operation.interrupted"`.
 
 ## Provider rollout
 
@@ -126,7 +126,7 @@ Nightly maintenance never changes the AI Router (`skipped_core`), and the fleet 
 Use [`node:show`](/api/node/show) to check which kernel is running and whether Ubuntu offers a newer security image. [`node:list`](/api/node/list) and [`doctor`](/api/node/doctor) return the same `kernel` object. The corresponding MCP tools are `node-show`, `node-list` and `doctor`. Reading the status starts no Operation, installs no packages and never reboots the node.
 
 ```bash
-curl -s https://gateway.example/api/v1/nodes/web-1 | jq '.data | {kernel, reboot_required}'
+curl -s https://hub.example/api/v1/nodes/web-1 | jq '.data | {kernel, reboot_required}'
 ```
 
 For example, the node below still runs release `6.8.0-85-generic`. It has already installed `6.8.0-86-generic`, and the security archive offers a newer package than the installed one.
@@ -158,7 +158,7 @@ For example, the node below still runs release `6.8.0-85-generic`. It has alread
 
 ### When the result is unknown
 
-Treat a missing or `null` observation as unknown. The Gateway returns `kernel: null` for operator nodes, non-Linux nodes, agents that omit the observation, and nodes that have not reported state yet. While a managed Linux node is online, its last reported `kernel` stays current with no age cutoff. While it is offline, the Gateway keeps the last reported `kernel` and marks the node `possibly_outdated: true` with `agent.since`. Each field can also be `null`. For example, a container can report the host’s running release without an installed image package of its own.
+Treat a missing or `null` observation as unknown. The Hub returns `kernel: null` for operator nodes, non-Linux nodes, agents that omit the observation, and nodes that have not reported state yet. While a managed Linux node is online, its last reported `kernel` stays current with no age cutoff. While it is offline, the Hub keeps the last reported `kernel` and marks the node `possibly_outdated: true` with `agent.since`. Each field can also be `null`. For example, a container can report the host’s running release without an installed image package of its own.
 
 The agent compares package versions using the local Ubuntu security index. It checks signed generic images for Ubuntu 24.04 (`6.8.0`) and 26.04 (`7.0.0`). The agent can reuse a comparison for up to 15 minutes.
 

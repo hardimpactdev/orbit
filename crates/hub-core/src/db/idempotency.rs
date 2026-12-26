@@ -2,10 +2,10 @@
 //!
 //! Ported from Orbit's `operations.idempotency_key`, `idempotency_fingerprint`, and
 //! `idempotency_secret_verifier` (ADR 0229). Keyed Operations are never pruned, so stored keys never
-//! expire and survive Gateway restarts.
+//! expire and survive Hub restarts.
 //!
 //! A keyed request stores its receipt in the transaction that records its Operation
-//! ([`admitting`]). A Gateway that stops after it admitted the Operation therefore still has the
+//! ([`admitting`]). A Hub that stops after it admitted the Operation therefore still has the
 //! key, and a receipt that cannot be stored admits no Operation: a retry never starts a second one.
 
 use std::sync::Mutex;

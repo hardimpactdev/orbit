@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gpui_kit::{Context, Task};
 
-use super::ConnApp;
+use super::ConnMacApp;
 
 /// Maximum wait for a targeted authoritative thread refresh before unlocking a pending question
 /// card with an error so a stalled or offline server never locks the user out.
@@ -67,7 +67,7 @@ pub(super) struct QuestionRecovery {
 }
 
 #[cfg(test)]
-impl ConnApp {
+impl ConnMacApp {
     /// Reads the bounded stream retry state for `(env, thread_id)` as
     /// `(attempts, task_pending, unhealthy)`, or `None` when no retry is tracked.
     pub(super) fn stream_retry_state_for_test(
@@ -82,7 +82,7 @@ impl ConnApp {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Drops all pending question reconciliations and stream retries (e.g. on server switch).
     pub(super) fn reset_question_recovery(&mut self) {
         self.question_recovery.reconciles.clear();

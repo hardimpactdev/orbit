@@ -82,7 +82,7 @@ fn thread_of(snapshot: serde_json::Value) -> ThreadState {
     state
 }
 
-fn mount(cx: &mut TestAppContext, thread: ThreadState) -> (AnyWindowHandle, Entity<ConnApp>) {
+fn mount(cx: &mut TestAppContext, thread: ThreadState) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -95,13 +95,13 @@ fn mount(cx: &mut TestAppContext, thread: ThreadState) -> (AnyWindowHandle, Enti
 }
 
 /// Clicks the element labelled `label`, then brings the card back into view.
-fn click(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>, label: &str) {
+fn click(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnMacApp>, label: &str) {
     click_row(cx, window, label, MouseButton::Left);
     reveal(cx, window, app);
 }
 
 /// Scrolls the card to the top of the timeline and draws it.
-fn reveal(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>) {
+fn reveal(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnMacApp>) {
     cx.update(|cx| {
         let chat = app.read(cx).chat_for_test();
         chat.update(cx, |chat, cx| chat.reveal_brief_for_test(ITEM, cx));
@@ -109,14 +109,14 @@ fn reveal(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp
     render_twice(cx, window);
 }
 
-fn model(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<BriefCardModel> {
+fn model(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Option<BriefCardModel> {
     cx.read(|cx| app.read(cx).chat_for_test().read(cx).brief_card_model(ITEM))
 }
 
 fn set_field(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     field: &str,
     text: &str,
 ) {
@@ -444,7 +444,7 @@ use crate::chat::BriefSubmitStatus;
 
 const SAVED_TASK: i64 = 812;
 
-/// A Gateway that answers `POST /tasks` from a queue, records each body, and can hold every
+/// A Hub that answers `POST /tasks` from a queue, records each body, and can hold every
 /// answer until the test releases it. `None` is no answer (a network failure).
 struct HubDrafts {
     replies: std::sync::Mutex<std::collections::VecDeque<Option<(u16, serde_json::Value)>>>,
@@ -472,13 +472,13 @@ impl HubDrafts {
     }
 }
 
-impl conn_desktop::orbit::GatewayTransport for HubDrafts {
+impl conn_desktop::orbit::HubTransport for HubDrafts {
     fn send(
         &self,
-        request: conn_desktop::orbit::GatewayRequest,
+        request: conn_desktop::orbit::HubRequest,
     ) -> futures::future::BoxFuture<
         '_,
-        Result<conn_desktop::orbit::GatewayResponse, conn_desktop::orbit::GatewayError>,
+        Result<conn_desktop::orbit::HubResponse, conn_desktop::orbit::HubError>,
     > {
         assert_eq!(request.path, "/tasks");
         let body = serde_json::from_str(request.body.as_deref().unwrap_or("null")).expect("JSON");
@@ -490,11 +490,11 @@ impl conn_desktop::orbit::GatewayTransport for HubDrafts {
             }
             self.answered.fetch_add(1, Ordering::SeqCst);
             match reply {
-                Some((status, body)) => Ok(conn_desktop::orbit::GatewayResponse {
+                Some((status, body)) => Ok(conn_desktop::orbit::HubResponse {
                     status,
                     body: body.to_string(),
                 }),
-                None => Err(conn_desktop::orbit::GatewayError::Network(
+                None => Err(conn_desktop::orbit::HubError::Network(
                     "connection reset".to_owned(),
                 )),
             }
@@ -533,7 +533,7 @@ fn mount_submitting(
     cx: &mut TestAppContext,
     hub: &std::sync::Arc<HubDrafts>,
     environment: Option<&str>,
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     mount_proposal(cx, hub, environment, proposal_json())
 }
 
@@ -542,8 +542,8 @@ fn mount_proposal(
     hub: &std::sync::Arc<HubDrafts>,
     environment: Option<&str>,
     proposal: serde_json::Value,
-) -> (AnyWindowHandle, Entity<ConnApp>) {
-    // The Gateway call runs on the shared runtime's threads.
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
+    // The Hub call runs on the shared runtime's threads.
     cx.executor().allow_parking();
     let (window, app) = mount(cx, thread_of(snapshot(Some(proposal), None)));
     let client = conn_desktop::orbit::OrbitTasksClient::new(hub.clone());
@@ -566,7 +566,7 @@ fn mount_proposal(
 fn settle(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     hub: &HubDrafts,
     answers: usize,
 ) {
@@ -585,7 +585,7 @@ fn settle(
 
 fn submission(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
 ) -> (String, Option<serde_json::Value>) {
     let (id, sent) = cx
         .read(|cx| app.read(cx).brief_submission_for_test(THREAD, ITEM))
@@ -913,7 +913,7 @@ fn brief_proposal_definitive_refusals_keep_the_editor_open(cx: &mut TestAppConte
         refusal(
             403,
             "node_access.required",
-            "This Node has no Gateway access.",
+            "This Node has no Hub access.",
             json!({}),
         ),
         refusal(429, "rate_limited", "Slow down.", json!({})),
@@ -921,7 +921,7 @@ fn brief_proposal_definitive_refusals_keep_the_editor_open(cx: &mut TestAppConte
     let expected = [
         "title: is too long",
         "Not the Project's repository.",
-        "This Node has no Gateway access. (node_access.required)",
+        "This Node has no Hub access. (node_access.required)",
         "Slow down. (429 rate_limited)",
     ];
     let hub = HubDrafts::new(replies, false);

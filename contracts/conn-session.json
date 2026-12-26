@@ -77,7 +77,7 @@
   },
   "admin_session_expired": {
     "status": 409,
-    "answer": {"error": {"code": "conn.admin_session_expired", "message": "Orbit Gateway's admin session on dev was rejected (HTTP 401 Unauthorized)"}}
+    "answer": {"error": {"code": "conn.admin_session_expired", "message": "Orbit Hub's admin session on dev was rejected (HTTP 401 Unauthorized)"}}
   },
   "session_failed": {
     "status": 502,
@@ -89,6 +89,6 @@
   },
   "unregister_revoke_failed": {
     "status": 502,
-    "answer": {"error": {"code": "conn.revoke_failed", "message": "Revoking the held Conn sessions failed. Repeat the request to finish revocation, or force it (Gateway authority) when the server is gone."}}
+    "answer": {"error": {"code": "conn.revoke_failed", "message": "Revoking the held Conn sessions failed. Repeat the request to finish revocation, or force it (Hub authority) when the server is gone."}}
   }
 }

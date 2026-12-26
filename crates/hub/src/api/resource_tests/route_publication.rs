@@ -499,7 +499,7 @@ fn a_rename_rewrites_instance_env_and_a_sleeping_instance_gets_it_on_wake() {
         );
 
         // Asleep, a rename still sends the file: the node keeps it for the next wake, also a wake on a visit, which
-        // runs without the Gateway. A wake through the Gateway carries it too.
+        // runs without the Hub. A wake through the Hub carries it too.
         idb::set_power(copy.id, idb::power::ASLEEP, Utc::now())
             .await
             .unwrap();

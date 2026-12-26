@@ -31,7 +31,7 @@ description: "Run a PostgreSQL, MySQL, or Valkey database server on a database n
 <div className="flow-at" data-chart="database/server-create"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP`, plain `orbit-gateway` and `orbit-agent` naming, and an admission refusal branch (`403`, `404`, `409`, `422`) including `Idempotency-Key` safe retries.
+- Replaced the CLI lane with `HTTP / MCP`, plain `orbit-hub` and `orbit-agent` naming, and an admission refusal branch (`403`, `404`, `409`, `422`) including `Idempotency-Key` safe retries.
 - Order parameters (including the admin password and Valkey ACL user passwords) are sealed to the node's X25519 key before publishing to NATS; on the node, SQL admin passwords live only in a tmpfs file during first start and Valkey writes only SHA-256 hashes to `/data/users.acl`.
 - Kept the `failed` server retry path and added `operation:show` polling.
 </Accordion>

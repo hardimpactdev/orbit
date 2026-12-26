@@ -1,11 +1,11 @@
-//! Desktop-private wire protocol between Commander (`conn-app`) and the persistent web-panel
+//! Desktop-private wire protocol between Conn (`conn-app`) and the persistent web-panel
 //! service (`conn-panel-service`).
 //!
 //! The protocol has two layers, both carried in the raw frames of `conn-web`'s authenticated Unix
 //! socket (at most [`MAX_FRAME_BYTES`] each):
 //!
 //! - The **preamble** ([`Preamble`], [`HelloReply`]): one JSON document per raw frame. Its
-//!   encoding is frozen across every protocol version so that any Commander and any service can
+//!   encoding is frozen across every protocol version so that any Conn and any service can
 //!   tell each other they do not match. The peers proceed only when
 //!   `(protocol_version, channel)` match exactly; there is no compatibility layer between
 //!   versions.

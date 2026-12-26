@@ -1,10 +1,10 @@
-//! Node state lives in a JetStream KV bucket the Gateway makes, one key per node:
+//! Node state lives in a JetStream KV bucket the Hub makes, one key per node:
 //!
 //! - [`node_state_bucket`] `<prefix>_node_state`: the observer's [`crate::state::NodeState`], kept
 //!   without a max age so a quiet online node's state stays current and an offline node's last
 //!   state remains visible until it reconnects or is forgotten.
 //!
-//! Legacy agents still put [`crate::Heartbeat`] on [`presence_subject`]; the Gateway no longer creates or reads
+//! Legacy agents still put [`crate::Heartbeat`] on [`presence_subject`]; the Hub no longer creates or reads
 //! `<prefix>_presence`, and decides online state from NATS connection advisories instead.
 //!
 //! A node may only publish a raw KV put on its own key subject ([`presence_subject`], [`node_state_subject`]). It has

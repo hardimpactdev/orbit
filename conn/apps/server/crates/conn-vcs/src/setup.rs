@@ -9,7 +9,7 @@
 //! The engine owns launch. It calls [`provision`] for the `fetch`, `checkout`, `submodules`
 //! and `setup-script` stages, then [`WorktreeSetups::agent_started`] when the agent starts.
 //! The setup script runs through a [`SetupRunner`]; the server's runs it in the thread's
-//! terminal, as T3 does.
+//! terminal, as upstream does.
 
 use std::{
     collections::HashMap,

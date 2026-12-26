@@ -13,7 +13,7 @@ cases:
     covers: [main, succeeded, auth, refused]
     summary: >-
       GET /api/v1/realtime returns the fleet event subject, auth_endpoint, and event types without starting an Operation,
-      and refuses a peer without a Gateway grant with 403 node_access.required.
+      and refuses a peer without a Hub grant with 403 node_access.required.
     act:
       - api:
           method: GET

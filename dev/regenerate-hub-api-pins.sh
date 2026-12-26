@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates every consumer of the Gateway API document from the current docs/openapi.json. Run it
+# Regenerates every consumer of the Hub API document from the current docs/openapi.json. Run it
 # from anywhere after the document changes, and again after every rebase or merge of main.
 #
 #   dev/regenerate-hub-api-pins.sh

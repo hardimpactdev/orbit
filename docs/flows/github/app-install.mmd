@@ -6,10 +6,10 @@ sequenceDiagram
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane GH icon=server pill=target tone=purple
-  %% deviation: HTTP / MCP caller replaces CLI lane (`orbit github:app:install`) — API and MCP tools drive the Gateway directly
+  %% deviation: HTTP / MCP caller replaces CLI lane (`orbit github:app:install`) — API and MCP tools drive the Hub directly
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway label replaces Laravel API — plain Orbit naming
-  participant GW as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub label replaces Laravel API — plain Orbit naming
+  participant GW as Hub<br/>orbit-hub
   participant GH as GitHub<br/>App registration
   C->>GW: github:app:install<br/>POST /api/v1/github/app/install
   %%> Request:
@@ -55,8 +55,8 @@ sequenceDiagram
     %%> - missing, expired, or replayed `state`: `422 github.registration_invalid`
     GW->>GH: Exchange the code<br/>POST /app-manifests/{code}/conversions
     %%> What it does:
-    %%> - Gateway exchanges the one-time code for the App identity, RSA private key, and optional webhook secret
-    %%> - touches no node and starts no Operation; secrets never leave the Gateway
+    %%> - Hub exchanges the one-time code for the App identity, RSA private key, and optional webhook secret
+    %%> - touches no node and starts no Operation; secrets never leave the Hub
     alt GitHub returns the App
       GH-->>GW: App identity, key, webhook secret
       %%> Returns:

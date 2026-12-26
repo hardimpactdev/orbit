@@ -587,7 +587,7 @@ cases:
           schedule: prod-tick
           process: prod-worker
 
-  - id: production-rollback-resumes-after-gateway-restart
+  - id: production-rollback-resumes-after-hub-restart
     batch: prod-fleet
     pending: >-
       the fan-out clone has one app-prod node; resuming a rollback needs a second active app-prod node app-prod-2
@@ -596,7 +596,7 @@ cases:
     timeout: 1800
     covers: [production, failed, rollback, resume, single-job-effect]
     summary: >-
-      When the Gateway restarts after the first recorded rollback step of a failed production transfer, the resumed
+      When the Hub restarts after the first recorded rollback step of a failed production transfer, the resumed
       job finishes the rollback and never resumes the move: the source serves its live release with its Route,
       Process and Schedule timer, the destination keeps nothing, and each Schedule tick runs once.
     setup:
@@ -629,7 +629,7 @@ cases:
             status: 202
             operation: [{path: status, equals: succeeded}]
       - prod_shared_marker: {on: app-prod, instance_id: "${prod_id}", marker: before-transfer}
-      - transfer_fault: {on: app-prod-2, at: readiness, restart_gateway: rollback}
+      - transfer_fault: {on: app-prod-2, at: readiness, restart_hub: rollback}
     act:
       - api:
           method: POST

@@ -185,7 +185,7 @@ async fn a_blocked_todo_task_waits_with_no_instance_slot_or_queue_place(_app: Ap
     assert!(!store::requested_starts(None).await.unwrap().contains(&id));
     assert!(!store::unqueued_todo().await.unwrap().contains(&id));
     assert!(!store::linux_queued_starts().await.unwrap().contains(&id));
-    // A Gateway start and a copy-admission signal start nothing.
+    // A Hub start and a copy-admission signal start nothing.
     recover(&host(&fake)).await.unwrap();
     crate::lifecycle::queue_unqueued(&*host(&fake))
         .await
@@ -512,9 +512,7 @@ async fn a_same_project_blocker_without_merge_evidence_flags_and_clones_nothing(
 }
 
 #[laravel::test(app = app)]
-async fn a_gateway_start_releases_a_task_whose_blocker_completed_while_it_was_down(
-    _app: Application,
-) {
+async fn a_hub_start_releases_a_task_whose_blocker_completed_while_it_was_down(_app: Application) {
     let fake = fake("awake").await;
     let blocker = backlog(2).await;
     let id = todo(&[blocker]).await;
@@ -527,7 +525,7 @@ async fn a_gateway_start_releases_a_task_whose_blocker_completed_while_it_was_do
         .unwrap();
     settled(&fake).await;
     assert_eq!(fake.clone_calls(), 1);
-    // A second Gateway start does not start it again: the failed start waits for its operator.
+    // A second Hub start does not start it again: the failed start waits for its operator.
     recover(&host(&fake)).await.unwrap();
     crate::lifecycle::resume_waiting(&host(&fake), None, crate::lifecycle::Claim::Try)
         .await

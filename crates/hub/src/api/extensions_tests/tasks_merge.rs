@@ -52,14 +52,14 @@ const MOVED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const PENDING: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const WRONG_CHECK: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const BRANCH: &str = "task-1-d3b88a7cb0954fe7adfe94c539c4aec2";
-const TOKEN: &str = "ghs_factory_merge";
+const TOKEN: &str = "ghs_tasks_merge";
 /// The merge-queue token GitHub mints once [`TOKEN`] is revoked.
-const REFRESHED: &str = "ghs_factory_merge_refreshed";
-const READ_TOKEN: &str = "ghs_factory_read";
+const REFRESHED: &str = "ghs_tasks_merge_refreshed";
+const READ_TOKEN: &str = "ghs_tasks_read";
 const BASE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 /// A synthetic merge group commit.
 const GROUP: &str = "ffffffffffffffffffffffffffffffffffffffff";
-const ACTIONS_TOKEN: &str = "ghs_factory_actions";
+const ACTIONS_TOKEN: &str = "ghs_tasks_actions";
 /// The first job ID the fixture gives a run with a log.
 const JOB: u64 = 9000;
 const BUILD_NODE: &str = "factory-build";

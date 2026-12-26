@@ -10,7 +10,7 @@ use conn_theme::Tokens;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
 
-use crate::app::{ConnApp, register_keybindings};
+use crate::app::{ConnMacApp, register_keybindings};
 
 pub(super) const WIDTH_PX: f32 = 1100.0;
 const HEIGHT_PX: f32 = 720.0;
@@ -63,7 +63,7 @@ pub(super) fn open_picker(
             cx,
             |window, cx| {
                 let tokens = tokens.clone();
-                cx.new(|cx| ConnApp::new(theme.id, tokens, None, window, cx))
+                cx.new(|cx| ConnMacApp::new(theme.id, tokens, None, window, cx))
             },
         )
         .expect("a window")

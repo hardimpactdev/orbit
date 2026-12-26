@@ -191,7 +191,7 @@ class Fixture(unittest.TestCase):
             self.assertFalse([f for f in fx.app_files(app) if f.startswith(('vendor/', 'var/'))])
 
     def test_the_case_projects_have_distinct_repository_identities(self):
-        # The Gateway refuses a second Project with a repository another Project holds (409
+        # The Hub refuses a second Project with a repository another Project holds (409
         # project.repository_identity_conflict); project_fixture defaults every URL to laravel/prompts.
         import yaml
         cases = yaml.safe_load((REPO / 'swamp/proof/instance/create.cases.yaml').read_text())['cases']

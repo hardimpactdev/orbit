@@ -18,13 +18,13 @@ export const SCENARIOS: ScenarioMeta[] = [
     id: "enroll-on-net",
     label: "Enroll (On Orbit Network)",
     short: "On-Net Enroll",
-    description: "First launch from .dmg when gateway.orbit recognizes this Mac's IP.",
+    description: "First launch from .dmg when hub.orbit recognizes this Mac's IP.",
   },
   {
     id: "enroll-unknown-ip",
     label: "Enroll (Unknown IP)",
     short: "Unknown IP",
-    description: "On Orbit network, but this Mac's IP is not registered on the Gateway yet.",
+    description: "On Orbit network, but this Mac's IP is not registered on the Hub yet.",
   },
   {
     id: "enroll-off-net",

@@ -334,12 +334,12 @@ fn a_threads_web_panel_registers_as_a_desktop_tab(cx: &mut TestAppContext) {
     let owner = cx.update(|cx| app.read(cx).panel_owner_for_test("thread-selected"));
     let addon = PanelAddon {
         manifest: PanelAddonManifest {
-            id: "gateway-demo".to_owned(),
-            name: "Gateway Demo".to_owned(),
+            id: "hub-demo".to_owned(),
+            name: "Hub Demo".to_owned(),
             icon: None,
             needs_project: false,
             entry: None,
-            url: Some("https://gateway-demo.example/".to_owned()),
+            url: Some("https://hub-demo.example/".to_owned()),
             preview_url: None,
             orbit_project: None,
             dev_url: None,
@@ -357,7 +357,7 @@ fn a_threads_web_panel_registers_as_a_desktop_tab(cx: &mut TestAppContext) {
         bundled: false,
         placeholder: None,
     };
-    let tab = conn_state::RightPanelTab::Addon("gateway-demo".to_owned());
+    let tab = conn_state::RightPanelTab::Addon("hub-demo".to_owned());
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.select_thread("thread-selected", cx);
@@ -380,7 +380,7 @@ fn a_threads_web_panel_registers_as_a_desktop_tab(cx: &mut TestAppContext) {
         server.registrations().len() == 1
     });
     assert_eq!(server.registrations()[0].0, "thread-selected");
-    let id = panel_tab_id(&owner, "gateway-demo");
+    let id = panel_tab_id(&owner, "hub-demo");
     assert!(is_panel_tab(id));
     assert_eq!(
         cx.update(|cx| app.read(cx).preview_hosted_for_test()),
@@ -391,7 +391,7 @@ fn a_threads_web_panel_registers_as_a_desktop_tab(cx: &mut TestAppContext) {
     // only B's tab takes the new address, and the host reports it. A's agent still sees the
     // address its own tab last had, not the page B shows.
     let other = cx.update(|cx| app.read(cx).panel_owner_for_test("thread-other"));
-    let other_id = panel_tab_id(&other, "gateway-demo");
+    let other_id = panel_tab_id(&other, "hub-demo");
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.select_thread("thread-other", cx);
@@ -402,17 +402,17 @@ fn a_threads_web_panel_registers_as_a_desktop_tab(cx: &mut TestAppContext) {
     wait_for("thread B's panel registration", || {
         server.registrations().len() == 2
     });
-    let route = "https://gateway-demo.example/b-route";
+    let route = "https://hub-demo.example/b-route";
     cx.update(|cx| {
         let panel = app.read(cx).right_panel_for_test().clone();
         panel.update(cx, |panel, cx| {
-            panel.addon_address_changed_for_test("gateway-demo", route, cx)
+            panel.addon_address_changed_for_test("hub-demo", route, cx)
         });
     });
     let url_of =
         |cx: &mut TestAppContext, id| cx.update(|cx| app.read(cx).preview_url_for_test(id));
     assert_eq!(url_of(cx, other_id), route);
-    assert_eq!(url_of(cx, id), "https://gateway-demo.example/");
+    assert_eq!(url_of(cx, id), "https://hub-demo.example/");
     let (a_record, b_record) = (
         server.registrations()[0].1.clone(),
         server.registrations()[1].1.clone(),
@@ -425,13 +425,13 @@ fn a_threads_web_panel_registers_as_a_desktop_tab(cx: &mut TestAppContext) {
     // Returning to A restores its own page and address. B keeps its route.
     cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
     frames(cx);
-    assert_eq!(url_of(cx, id), "https://gateway-demo.example/");
+    assert_eq!(url_of(cx, id), "https://hub-demo.example/");
     assert_eq!(url_of(cx, other_id), route);
-    let a_route = "https://gateway-demo.example/a-route";
+    let a_route = "https://hub-demo.example/a-route";
     cx.update(|cx| {
         let panel = app.read(cx).right_panel_for_test().clone();
         panel.update(cx, |panel, cx| {
-            panel.addon_address_changed_for_test("gateway-demo", a_route, cx)
+            panel.addon_address_changed_for_test("hub-demo", a_route, cx)
         });
     });
     assert_eq!(url_of(cx, id), a_route);
@@ -451,7 +451,7 @@ fn a_threads_web_panel_registers_as_a_desktop_tab(cx: &mut TestAppContext) {
         app.read(cx)
             .right_panel_for_test()
             .read(cx)
-            .addon_mounted_for_test("gateway-demo")
+            .addon_mounted_for_test("hub-demo")
     }));
     // An agent closes B's server record while A is shown. B's parked tab and host go too.
     cx.update(|cx| app.update(cx, |app, cx| app.close_panel_record(&other, &b_record, cx)));
@@ -460,7 +460,7 @@ fn a_threads_web_panel_registers_as_a_desktop_tab(cx: &mut TestAppContext) {
         app.read(cx)
             .right_panel_for_test()
             .read(cx)
-            .addon_mounted_for_test("gateway-demo")
+            .addon_mounted_for_test("hub-demo")
     }));
     frames(cx);
     wait_for("B's stream to end", || server.live_streams() == 0);

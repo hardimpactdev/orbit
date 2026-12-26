@@ -114,7 +114,7 @@ async fn instance_update_opts_production_out_of_metrics_and_resets_to_default(ap
     }
 }
 
-/// The agent's answers, as far as the Gateway reads them. The node has 15 GiB of its pool free: one release reserves
+/// The agent's answers, as far as the Hub reads them. The node has 15 GiB of its pool free: one release reserves
 /// 10 GiB of it (a tenth of the pool beside the release).
 fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     Ok(match kind {

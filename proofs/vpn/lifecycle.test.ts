@@ -188,7 +188,7 @@ socketserver.ThreadingTCPServer(("0.0.0.0", ${port}), Peer).serve_forever()'`,
         outcomes.push({ id: "traffic", lane: "N", status: "succeeded", code: "handshake" });
       }
 
-      // The Gateway knows a caller by its address on the tunnel, not by its LAN address.
+      // The Hub knows a caller by its address on the tunnel, not by its LAN address.
       function identity() {
         quiet(() => expect(ok("GET", "/nodes/whoami", undefined, { as: hub, source: vpn(hub) }).data).toMatchObject({ node: hub, ip: vpn(hub) }));
         refuse([

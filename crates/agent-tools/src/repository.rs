@@ -6,7 +6,7 @@
 //! and the `.sources` file, and reads the repository's package index. It downloads the key in-process and stores
 //! apt logins in a root-only `auth.conf.d` file. A downloaded keyring may hold more primary keys than the recorded one
 //! when a vendor publishes the next key alongside the current one. The agent exports only the recorded key into the
-//! keyring apt trusts. The agent sets `Architectures` from the Gateway's list when present. Otherwise apt uses the
+//! keyring apt trusts. The agent sets `Architectures` from the Hub's list when present. Otherwise apt uses the
 //! node's architecture.
 
 use std::fs;
@@ -26,7 +26,7 @@ use super::{ToolError, write_file};
 /// The most bytes a signing key download may have.
 const MAX_KEY_BYTES: u64 = 1024 * 1024;
 
-/// One signed apt repository, as the Gateway records it.
+/// One signed apt repository, as the Hub records it.
 #[derive(Clone, Deserialize)]
 pub struct Repository {
     pub name: String,

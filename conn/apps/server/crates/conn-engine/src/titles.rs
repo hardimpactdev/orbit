@@ -54,7 +54,7 @@ impl Inner {
                     let project = tx.project(project_id.as_deref().unwrap_or_default())?;
                     let messages = tx.entities(&id, "messages")?;
                     let kind = if regenerate {
-                        // T3 reads the finished user and assistant messages.
+                        // Upstream reads the finished user and assistant messages.
                         TitleKind::Regenerate {
                             previous_title: thread["title"].as_str().unwrap_or_default().to_owned(),
                             messages: messages

@@ -6,20 +6,20 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP<br/>API
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant H as Mac<br/>Remote Control
-  participant T as Technician
+  participant T as Orbit Agent
   C->>G: Request one host connection<br/>POST /api/v1/nodes/{node}/remote-control/token
   %%> Request:
   %%> - HTTP only, with no body. No MCP tool receives a token.
   Note over G: Authenticate the WireGuard peer and check node access
   alt unknown peer, forbidden origin or missing grant
     G--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required
-  else grant to the node or Gateway authority
+  else grant to the node or Hub authority
     G->>D: Read the target node and viewer address
     D-->>G: Node records
-    alt unknown target with Gateway authority
+    alt unknown target with Hub authority
       G--xC: 404 not_found
     else target runs another platform
       G--xC: 409 node.unsupported_platform
@@ -55,13 +55,13 @@ sequenceDiagram
       else valid single-use node token from its signed address
         H-->>C: Replace prior viewer (4409) and offer UDP to this address only
         %%> - The viewer sends the bind at 0, 30 and 80 ms until `udp_ready`. Without a bind in 300 ms, a UDP socket error or 500 ms without a report, video stays on or returns to the WebSocket and both sides log why. A new `config` epoch or decoder record clears the unacknowledged frames.
-        %%> - The viewer asks for a gap 8 ms after it is seen and for trailing fragments after 40 ms without one; the frame it waits for gets 120 ms from its newest fragment. A recovery keyframe is asked for again every second, three times, then the viewer is closed with 1011 and reconnects. A socket that paints no frame within 5 s of `hello` reconnects too; Commander closes the old socket first. A codeless close of a socket open less than 10 s backs off 1, 2, 4, 8 then 10 s instead of reconnecting at once.
+        %%> - The viewer asks for a gap 8 ms after it is seen and for trailing fragments after 40 ms without one; the frame it waits for gets 120 ms from its newest fragment. A recovery keyframe is asked for again every second, three times, then the viewer is closed with 1011 and reconnects. A socket that paints no frame within 5 s of `hello` reconnects too; Conn closes the old socket first. A codeless close of a socket open less than 10 s backs off 1, 2, 4, 8 then 10 s instead of reconnecting at once.
         %%> - The helper waits up to 250 ms for the first `configure`, so the first epoch is the requested mode and codec. A failed encoder on the main display is rebuilt once; failing again, or capture out of restarts, closes the helper connection (1011 to the viewer).
         H->>T: Report the current viewer on upgrade, replacement and disconnect
         %%> - Orbit shows a red menu bar dot and the viewing node in the flyout. Losing the link clears the viewer and permissions.
         opt link or trust lost, peer revoked or screen turned off
           H--xC: Stop UDP and close WebSocket (4401 or 4403)
-          %%> - An unscoped drop_peer covers the device relay too (see `devices/node-token`). It blocks that address for 70 seconds. The Technician saves the deadline before acknowledging the order, even while the app is offline. A restart preserves the remaining time. An Instance-specific order affects only that VM.
+          %%> - An unscoped drop_peer covers the device relay too (see `devices/node-token`). It blocks that address for 70 seconds. The Orbit Agent saves the deadline before acknowledging the order, even while the app is offline. A restart preserves the remaining time. An Instance-specific order affects only that VM.
         end
       end
     end

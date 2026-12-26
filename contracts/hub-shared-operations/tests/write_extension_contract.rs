@@ -1,5 +1,5 @@
 //! `instance:wake` and `conn:me` read and write their fixtures byte for byte as JSON values:
-//! `tests/instance-wake.json` (synthetic) and `contracts/conn-me.json` (shared with the Gateway's
+//! `tests/instance-wake.json` (synthetic) and `contracts/conn-me.json` (shared with the Hub's
 //! and Conn's tests).
 #![allow(clippy::expect_used, reason = "test fixtures")]
 

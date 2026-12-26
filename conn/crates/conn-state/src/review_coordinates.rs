@@ -3,7 +3,7 @@
 //! A native diff view knows the rows it draws. GitHub needs a review comment's place as
 //! `line`/`side` and, for a range, `start_line`/`start_side`, all relative to one
 //! `(base_sha, head_sha)` pair. This module turns a selected row (or range of rows) into those
-//! coordinates, the same way Station's `conn-source-control` maps a submitted position:
+//! coordinates, the same way Conn Server's `conn-source-control` maps a submitted position:
 //!
 //! - an added line is the new (right) line;
 //! - a deleted line is the old (left) line;

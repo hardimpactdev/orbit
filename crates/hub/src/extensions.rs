@@ -1,5 +1,5 @@
-//! The Gateway's one registration point for extensions. Each extension is its own crate (`crates/ext-<name>`) and
-//! appears here on exactly one line, `<crate>::register(&mut registry);`. No other Gateway code names an extension;
+//! The Hub's one registration point for extensions. Each extension is its own crate (`crates/ext-<name>`) and
+//! appears here on exactly one line, `<crate>::register(&mut registry);`. No other Hub code names an extension;
 //! `tests/extension_boundary.rs` fails the build when one does.
 
 use orbit_extension::Registry;

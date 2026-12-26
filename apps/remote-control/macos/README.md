@@ -29,7 +29,7 @@ its own bundle: macOS ties Screen Recording and Accessibility grants to its bund
 `dev.hardimpact.orbit.remote-control.helper`.
 
 Every log line starts with the UTC time to the millisecond and `pid=`, like the service's `orbit-remote-control.log` and
-Commander's `handover.log`, and a serving helper first logs `starting version=… commit=…` from its `Info.plist`.
+Conn's `handover.log`, and a serving helper first logs `starting version=… commit=…` from its `Info.plist`.
 
 ## Permissions
 
@@ -63,7 +63,7 @@ released. Capture runs only while a connection is open.
 
 `Resources/dev.hardimpact.orbit.remote-control.helper.plist` is a LaunchAgent template; the bundle carries it in `Contents/Resources`.
 `orbit-remote-control install` fills `__APP_PATH__`, `__SOCKET_PATH__` (`~/.orbit/remote-control/screen.sock`) and `__LOG_PATH__`
-(`~/Library/Logs/orbit-remote-control-helper.log`), retires Factory's `com.nckrtl.conn-screen` job
+(`~/Library/Logs/orbit-remote-control-helper.log`), retires Conn Server's `com.nckrtl.conn-screen` job
 and loads the Orbit helper with `launchctl bootstrap gui/$(id -u)`.
 
 The agent has no `KeepAlive`. On macOS 27, launchd starts the helper once when it loads the agent, to set up the
@@ -89,7 +89,7 @@ IDR, in that order. Every later IDR, also one forced by `request_keyframe`, foll
 epoch is dropped and releases all held input.
 
 A new connection waits up to 250 ms for the client's first `configure` before capture starts, so the
-first epoch is already in the mode and codec the client asks for. Commander sends it right after
+first epoch is already in the mode and codec the client asks for. Conn sends it right after
 `hello`. Without one, capture starts on the main display with H.264.
 
 Capture updates and display changes run one at a time. Only the newest `configure` that

@@ -1,4 +1,4 @@
-//! Desktop-private IPC between Commander and the persistent CEF host.
+//! Desktop-private IPC between Conn and the persistent CEF host.
 //!
 //! - [`IpcServer`] / [`connect`]: a `0700` Unix socket with a single-server lock
 //!   ([`HostLock`], [`host_lock_is_held`]), stale-socket recovery, and mutual peer
@@ -9,7 +9,7 @@
 //! - [`FrameRingWriter`] / [`FrameRingReader`]: a triple-buffered seqlock frame ring in
 //!   `shm_open` memory, shared by descriptor.
 //!
-//! Nothing here is wired into Commander or the in-process browser yet; the host process uses it
+//! Nothing here is wired into Conn or the in-process browser yet; the host process uses it
 //! first.
 
 mod auth;
@@ -20,7 +20,7 @@ mod sys;
 mod transport;
 
 pub use auth::{
-    CEF_HOST_SIGNING_ID, COMMANDER_SIGNING_ID, PANEL_SERVICE_SIGNING_ID, PeerIdentity,
+    CEF_HOST_SIGNING_ID, CONN_MAC_SIGNING_ID, PANEL_SERVICE_SIGNING_ID, PeerIdentity,
     PeerRejection, PeerRequirement, PeerRole, RunningCode, TEAM_ID, executable_cdhash, own_euid,
     own_signing_identifier,
 };

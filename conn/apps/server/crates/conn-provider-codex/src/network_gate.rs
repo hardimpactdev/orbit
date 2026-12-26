@@ -1,4 +1,4 @@
-//! The Orbit MCP network wait (`codexMcpNetworkGate.ts`, a Conn addition to the T3 server).
+//! The Orbit MCP network wait (`codexMcpNetworkGate.ts`, a Conn addition to the upstream server).
 //!
 //! Codex starts MCP servers once per thread, so after a reboot it can spawn before the Orbit
 //! network is up. Before the first spawn the gate holds until every enabled `*.orbit` MCP URL

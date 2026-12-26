@@ -350,7 +350,7 @@ async fn a_retried_command_returns_its_receipt() {
     assert_eq!(to_json(&error)["commandId"], "c9");
     let refused = to_json(&error)["detail"].as_str().unwrap().to_owned();
 
-    // T3's `Orchestrator.control-reads.test.ts` ("a duplicate create is rejected"): the
+    // Upstream's `Orchestrator.control-reads.test.ts` ("a duplicate create is rejected"): the
     // refusal is recorded, so a retry answers it again and changes nothing.
     let events = engine.inner().db(|s| s.event_count("t1")).await;
     let retried = rejection(&engine, create("t1", "c9")).await;
@@ -370,7 +370,7 @@ async fn a_retried_command_returns_its_receipt() {
     );
 }
 
-/// Audit 1.6 and 1.7, T3's receipts (`Orchestrator.ts` `replayCommandReceipt` and
+/// Audit 1.6 and 1.7, upstream's receipts (`Orchestrator.ts` `replayCommandReceipt` and
 /// `commitRejectedCommand`, `ProjectionMaintenance.ts`): after the store reopens, a refused id
 /// is refused again though its precondition now holds, and an accepted archive replays as its
 /// receipt after an undo and more than 4,096 later writes. A new id runs normally.
@@ -472,7 +472,7 @@ async fn a_fork_receipt_belongs_to_its_target_thread() {
     dispatch(&engine, fork("b")).await;
 }
 
-/// T3's deciders emit their event even when nothing changes: a re-pin records `thread.pinned`
+/// Upstream's deciders emit their event even when nothing changes: a re-pin records `thread.pinned`
 /// with the thread's `updatedAt` kept. A command with no event answers its own thread's latest
 /// sequence, not another thread's.
 #[tokio::test(flavor = "current_thread")]
@@ -536,7 +536,7 @@ impl crate::EngineHost for Switchable {
     }
 }
 
-/// T3's queue start holds the queue when the next run's provider is off for its project
+/// Upstream's queue start holds the queue when the next run's provider is off for its project
 /// (`startNextQueuedRun`): a replayed `queue.resume` answers its recorded sequence and starts
 /// nothing.
 #[tokio::test(flavor = "current_thread")]
@@ -697,9 +697,9 @@ async fn a_partial_receipt_upgrade_finishes_on_open() {
     assert_eq!(columns, 3);
 }
 
-/// A project command's typed refusal from planning is its receipt, as T3's
+/// A project command's typed refusal from planning is its receipt, as upstream's
 /// `commitRejectedProjectCommand`: a retry gets it again even after the conflict is gone. A
-/// refusal before planning (the folder) stays retryable. `project.update` records T3's
+/// refusal before planning (the folder) stays retryable. `project.update` records upstream's
 /// `project.meta.update`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_planned_project_refusal_is_replayed() {
@@ -766,7 +766,7 @@ async fn a_planned_project_refusal_is_replayed() {
         .await
         .unwrap();
     assert_eq!(kind, "project.meta.update");
-    // An offline folder another project holds: T3 checks the folder before planning, so the
+    // An offline folder another project holds: upstream checks the folder before planning, so the
     // refusal stays retryable and the id works once the folder is back and free.
     std::fs::remove_dir_all(&missing).unwrap();
     let offline = cause(mutate(create_project("c4", "project:p4", &missing)).await);
@@ -800,7 +800,7 @@ async fn a_planned_project_refusal_is_replayed() {
     }
 }
 
-/// T3's `readCommitted`: a replay whose project row is gone is a typed read error, not null.
+/// Upstream's `readCommitted`: a replay whose project row is gone is a typed read error, not null.
 #[tokio::test(flavor = "current_thread")]
 async fn a_project_replay_without_its_row_is_a_read_error() {
     let db = TempDb::new("project-replay-row");
@@ -834,7 +834,7 @@ async fn a_project_replay_without_its_row_is_a_read_error() {
     }
 }
 
-/// T3's queue start (`startNextQueuedRun`) checks and starts the queued run on its effective
+/// Upstream's queue start (`startNextQueuedRun`) checks and starts the queued run on its effective
 /// selection: a message that follows the thread's selection takes the thread's current one.
 /// An unpinned scheduled send and a delegated-task completion both follow it.
 #[tokio::test(flavor = "current_thread")]
@@ -934,7 +934,7 @@ async fn queued_run_follows_selection(queued: Queued) {
     assert_eq!(p["runs"][1]["providerInstanceId"], "other", "{queued:?}");
 }
 
-/// A project write reads its receipt in its own transaction, as T3's `commitProjectCommand`:
+/// A project write reads its receipt in its own transaction, as upstream's `commitProjectCommand`:
 /// a thread command's id, or another project's or command's, is refused and the receipt kept.
 #[tokio::test(flavor = "current_thread")]
 async fn a_project_write_checks_the_receipt_it_would_reuse() {
@@ -997,7 +997,7 @@ async fn a_project_write_checks_the_receipt_it_would_reuse() {
     );
 }
 
-/// A visit is compared with the stored read mark as T3 reads it, whatever form main stored.
+/// A visit is compared with the stored read mark as upstream reads it, whatever form main stored.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stale_visit_loses_to_a_mark_in_mains_format() {
     let db = TempDb::new("visit-main-format");
@@ -1026,7 +1026,7 @@ async fn a_stale_visit_loses_to_a_mark_in_mains_format() {
     assert!(command_events(&engine, "v1").await.is_empty());
 }
 
-/// T3 replays `queue.resume` and `queued-run.start` by checking the queue again
+/// Upstream replays `queue.resume` and `queued-run.start` by checking the queue again
 /// (`replayCommandReceipt`), and answers the recorded sequence.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replayed_queue_resume_starts_what_waits() {
@@ -1067,7 +1067,7 @@ async fn a_replayed_queue_resume_starts_what_waits() {
     );
 }
 
-/// `thread.auto-settle` as T3's: a thread the user set active, or that changed after the
+/// `thread.auto-settle` as upstream's: a thread the user set active, or that changed after the
 /// sweep's snapshot, is refused; then it is a settle, archive guard first.
 #[tokio::test(flavor = "current_thread")]
 async fn auto_settle_rechecks_the_thread_against_its_snapshot() {
@@ -1257,7 +1257,7 @@ async fn a_run_that_ends_on_a_settled_thread_closes_its_sessions() {
     assert_eq!(effects, 0);
 }
 
-/// A settle sent for a run that is no longer the thread's latest is refused, as T3's
+/// A settle sent for a run that is no longer the thread's latest is refused, as upstream's
 /// (`expectedLatestRunId`, every run by ordinal); a thread with no run has none to match.
 #[tokio::test(flavor = "current_thread")]
 async fn a_settle_for_a_stale_run_is_refused() {
@@ -1295,7 +1295,7 @@ async fn a_settle_for_a_stale_run_is_refused() {
     assert_eq!(shell["threads"][0]["settledOverride"], "settled");
 }
 
-/// T3's settle refuses a thread with a queued user message (`Orchestrator.ts`): a stopped
+/// Upstream's settle refuses a thread with a queued user message (`Orchestrator.ts`): a stopped
 /// turn's follow-up must be sent or removed first, so a settle never hides it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_settle_waits_for_a_queued_user_message() {
@@ -1337,7 +1337,7 @@ async fn a_settle_waits_for_a_queued_user_message() {
     assert!(refused.contains("has a queued message"), "{refused}");
     let shell = engine.shell_snapshot().await.unwrap();
     assert_eq!(shell["threads"][0]["settledOverride"], Value::Null);
-    // With the user's message removed, the settle cancels the scheduled run (T3's cohort
+    // With the user's message removed, the settle cancels the scheduled run (upstream's cohort
     // cancel), so a later resume never runs it.
     dispatch(
         &engine,
@@ -1360,7 +1360,7 @@ async fn a_settle_waits_for_a_queued_user_message() {
     assert_eq!(p["runs"][2]["status"], "cancelled", "{}", p["runs"][2]);
 }
 
-/// T3's queue start moves the thread to the run's selection (`startNextQueuedRun`): an
+/// Upstream's queue start moves the thread to the run's selection (`startNextQueuedRun`): an
 /// unpinned scheduled run queued behind a pinned one starts on the pinned run's model.
 #[tokio::test(flavor = "current_thread")]
 async fn a_queued_run_moves_the_thread_to_its_selection() {
@@ -1416,7 +1416,7 @@ async fn a_queued_run_moves_the_thread_to_its_selection() {
     );
 }
 
-/// `thread.visit` as T3's: a visit older than the stored one keeps the later time and records
+/// `thread.visit` as upstream's: a visit older than the stored one keeps the later time and records
 /// nothing; a newer one records `thread.visit-recorded`, not a copy of the thread.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delayed_visit_keeps_the_later_time() {
@@ -1446,7 +1446,7 @@ async fn a_delayed_visit_keeps_the_later_time() {
 }
 
 /// The first message after a merge-back carries the handoff and transfers, written before its
-/// run: their envelopes name the destination instance, as T3's.
+/// run: their envelopes name the destination instance, as upstream's.
 #[tokio::test(flavor = "current_thread")]
 async fn a_merge_back_first_message_names_its_instance() {
     let db = TempDb::new("merge-back-instance");
@@ -1494,7 +1494,7 @@ async fn a_merge_back_first_message_names_its_instance() {
     }
 }
 
-/// T3's `runtimeLayer.test.ts`, "persists rejected command receipts across retries".
+/// Upstream's `runtimeLayer.test.ts`, "persists rejected command receipts across retries".
 #[tokio::test(flavor = "current_thread")]
 async fn persists_rejected_command_receipts_across_retries() {
     let db = TempDb::new("rejected-receipt");
@@ -1519,7 +1519,7 @@ async fn persists_rejected_command_receipts_across_retries() {
 }
 
 /// An old retry, after an undo and after more receipts than a short-lived cache would keep,
-/// is answered from its receipt and changes nothing: T3 keeps every receipt.
+/// is answered from its receipt and changes nothing: upstream keeps every receipt.
 #[tokio::test(flavor = "current_thread")]
 async fn an_old_retry_after_an_undo_leaves_the_thread_as_it_is() {
     let db = TempDb::new("old-retry");
@@ -1604,7 +1604,7 @@ async fn streams_resume_after_a_sequence() {
         .unwrap();
     assert_eq!(next(&mut shell).await, json!({"kind": "snapshot-required"}));
 
-    // A client that missed the deletion resumes into `thread.deleted`, as on T3.
+    // A client that missed the deletion resumes into `thread.deleted`, as on upstream.
     let visited = dispatch(
         &engine,
         json!({"type": "thread.visit", "commandId": "c3",
@@ -1748,11 +1748,11 @@ fn append_message_updates(db: &TempDb, event: &Value, copies: &[(usize, bool)]) 
     last as u64
 }
 
-/// T3 bounds a resume's replay twice at 1 MiB (`ws.ts`): the stored payload JSON of the
+/// Upstream bounds a resume's replay twice at 1 MiB (`ws.ts`): the stored payload JSON of the
 /// events after the cursor, then the items it would send once streamed updates of one
 /// message are coalesced (`coalesceLiveUpdatedEvents`).
 #[tokio::test(flavor = "current_thread")]
-async fn a_resume_bounds_stored_payloads_and_coalesced_items_as_t3() {
+async fn a_resume_bounds_stored_payloads_and_coalesced_items_as_upstream() {
     const LIMIT: usize = 1_048_576;
     let db = TempDb::new("resume-bytes");
     let (engine, _) = open(&db);
@@ -1846,7 +1846,7 @@ async fn a_resume_bounds_stored_payloads_and_coalesced_items_as_t3() {
     assert_eq!(resume(after).await[0]["kind"], "snapshot");
 }
 
-/// `changesAfterSequence` (`wire.md`): a gap past T3's replay limit but within the changes
+/// `changesAfterSequence` (`wire.md`): a gap past upstream's replay limit but within the changes
 /// budget gets each changed row's last event once, in order, then `synchronized` and live
 /// events; a longer gap, a rollback or a foreign cursor gets the bounded snapshot instead.
 #[tokio::test(flavor = "current_thread")]
@@ -1873,7 +1873,7 @@ async fn a_changes_resume_sends_each_changed_row_once_and_resets_on_a_rollback()
         .unwrap();
     assert!(
         events.len() > 128,
-        "past T3's replay limit: {}",
+        "past upstream's replay limit: {}",
         events.len()
     );
 
@@ -1967,7 +1967,7 @@ async fn a_changes_resume_sends_each_changed_row_once_and_resets_on_a_rollback()
     drop(current);
     until_run_ends(&mut live).await;
 
-    // The same read without the flag is T3's: a snapshot.
+    // The same read without the flag is upstream's: a snapshot.
     let mut plain = subscribe(json!({"threadId": "t1", "afterSequence": after}))
         .await
         .unwrap();
@@ -2151,7 +2151,7 @@ async fn interrupt_and_permission_answers_reach_the_provider() {
         .unwrap();
     assert_eq!(answer.1["text"], "approval: accept");
     assert_eq!(events.last().unwrap().1["status"], "completed");
-    // A request answered through its live session names that session's instance, as T3's
+    // A request answered through its live session names that session's instance, as upstream's
     // `dispatchRuntimeRequestRespond`.
     assert_eq!(request["responseCapability"]["type"], "live");
     let log = engine
@@ -2200,7 +2200,7 @@ async fn a_failed_turn_shows_its_error() {
     );
 }
 
-/// T3 #48908: a Claude CLI that exits before `init` drops its prompt and writes no session.
+/// Upstream #48908: a Claude CLI that exits before `init` drops its prompt and writes no session.
 /// `nativeThreadHasTurns` counts only accepted provider turns that were not dropped, so the
 /// first retry opens a fresh session instead of resuming one that never existed.
 #[tokio::test(flavor = "current_thread")]
@@ -2415,7 +2415,7 @@ async fn die_during_a_turn(db: &TempDb, command: &str) {
     settled_statuses(db, "provider-turn.start").await;
 }
 
-/// Audit 5.1, T3's `reconcile` (`resolveProjectSettings(..).continueThreadsAfterServerUpdate`):
+/// Audit 5.1, upstream's `reconcile` (`resolveProjectSettings(..).continueThreadsAfterServerUpdate`):
 /// the restart continues a cut turn only where the setting allows it, and a project override
 /// wins in both directions.
 #[tokio::test(flavor = "current_thread")]
@@ -2499,7 +2499,7 @@ async fn a_restart_continues_the_running_turn_in_the_same_provider_thread() {
     assert_eq!(shell["threads"][0]["status"], "completed");
 }
 
-/// A clean stop (SIGTERM, a service restart) keeps the running turn for the next start, as T3
+/// A clean stop (SIGTERM, a service restart) keeps the running turn for the next start, as upstream
 /// does: the closing session's end of the turn is not stored, so the next start continues it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_shutdown_leaves_the_running_turn_for_the_next_start() {
@@ -2740,7 +2740,7 @@ async fn a_shutdown_drain_still_delivers_live_controls_without_starting_new_turn
         "t3's start stays pending while t1's answer and t2's steer both delivered"
     );
     let conn = rusqlite::Connection::open(db.path()).unwrap();
-    let t3_attempts: i64 = conn
+    let upstream_attempts: i64 = conn
         .query_row(
             "SELECT attempt_count FROM effect_outbox
              WHERE thread_id = 't3' AND effect_type = 'provider-turn.start'",
@@ -2749,7 +2749,7 @@ async fn a_shutdown_drain_still_delivers_live_controls_without_starting_new_turn
         )
         .unwrap();
     assert_eq!(
-        t3_attempts, 0,
+        upstream_attempts, 0,
         "a start submitted after begin_shutdown() must never be claimed"
     );
 }
@@ -3486,7 +3486,7 @@ async fn a_shared_runtime_close_leaves_native_subagents_open() {
 }
 
 /// After that close the process still reports what it runs for the session: a subagent that
-/// ends later reaches the store, as T3's adapter keeps a child's turn context past a release.
+/// ends later reaches the store, as upstream's adapter keeps a child's turn context past a release.
 /// The pump reads on until the session drops its events.
 #[tokio::test(flavor = "current_thread")]
 async fn a_shared_runtime_close_still_stores_a_subagents_later_end() {
@@ -3539,7 +3539,7 @@ async fn a_shared_runtime_close_still_stores_a_subagents_later_end() {
 }
 
 /// A confirmed Stop ends the run's own native subagent with it: record, node, item and its
-/// child's runless turn together (T3's `cascadeTerminalizeRunOwnedSubagents`).
+/// child's runless turn together (upstream's `cascadeTerminalizeRunOwnedSubagents`).
 #[tokio::test(flavor = "current_thread")]
 async fn a_confirmed_stop_ends_the_runs_native_subagents() {
     let db = TempDb::new("orphans-stop");
@@ -3582,8 +3582,8 @@ async fn a_confirmed_stop_ends_the_runs_native_subagents() {
 }
 
 /// A Stop after the subagent's record settled still settles the open work the run's child
-/// link leads to: its item and the child's runless root turn and item (T3 keeps
-/// `linkedChildThreadIds` for the run's lifetime). Ports the `stopped` case of T3's "ends a
+/// link leads to: its item and the child's runless root turn and item (upstream keeps
+/// `linkedChildThreadIds` for the run's lifetime). Ports the `stopped` case of upstream's "ends a
 /// subagent that outlived its root when the provider stream fails": the record keeps its
 /// result.
 #[tokio::test(flavor = "current_thread")]
@@ -3767,7 +3767,7 @@ async fn stop_t1<E: serde::Serialize>(
     assert_eq!(ended.last().unwrap().1["status"], "interrupted");
 }
 
-/// Ports T3's "ends a nested native subagent and its thread when the root run is
+/// Ports upstream's "ends a nested native subagent and its thread when the root run is
 /// interrupted": a native subagent nested on the child thread (no run) and its own thread's
 /// root turn end with the run that owns them.
 #[tokio::test(flavor = "current_thread")]
@@ -3861,7 +3861,7 @@ async fn a_confirmed_stop_ends_an_open_item_under_a_settled_child_turn() {
     );
 }
 
-/// T3 picks a child thread's open nodes and items by run, not by kind: any node or item with
+/// Upstream picks a child thread's open nodes and items by run, not by kind: any node or item with
 /// no run or with the root run ends, and a streaming item stops streaming.
 #[tokio::test(flavor = "current_thread")]
 async fn a_confirmed_stop_ends_every_open_child_node_and_item_of_the_run() {
@@ -4205,7 +4205,7 @@ async fn restart_continuations_stop_after_three_in_a_row() {
     }
 }
 
-/// T3's "recovers starting work after restart": a user's prompt the provider never took waits
+/// Upstream's "recovers starting work after restart": a user's prompt the provider never took waits
 /// at the head of the held queue; the user sends it again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_restart_holds_an_undelivered_message_for_the_user() {
@@ -4240,7 +4240,7 @@ async fn a_restart_holds_an_undelivered_message_for_the_user() {
     assert_eq!(p["messages"][1]["text"], "echo: late");
 }
 
-/// A restart during workspace preparation cancels the run, as T3's recovery does
+/// A restart during workspace preparation cancels the run, as upstream's recovery does
 /// (`ProviderRuntimeRecoveryService.test.ts`, "preparing"): its setup died with the process, so
 /// the provider never starts in a half-built checkout.
 #[tokio::test(flavor = "current_thread")]
@@ -4655,7 +4655,7 @@ async fn archive_row(engine: &SqliteEngine) -> (String, Option<String>) {
         .unwrap()
 }
 
-/// T3's "terminalizes a process-bound claim when success settlement fails"
+/// Upstream's "terminalizes a process-bound claim when success settlement fails"
 /// (`EffectWorker.test.ts`), and the gate's probe: a settlement write that fails once must not
 /// hold the thread. The row ends `failed`, the effect does not run again, and the thread's next
 /// turn starts.
@@ -4730,7 +4730,7 @@ async fn a_settlement_stops_retrying_once_another_engine_owns_the_store() {
     );
 }
 
-/// T3's "keeps requeueing a failed claim while the database is locked" (`retryWhileLocked`),
+/// Upstream's "keeps requeueing a failed claim while the database is locked" (`retryWhileLocked`),
 /// and the second gate's probe: another connection holds the write lock while the worker
 /// settles. The settlement waits for the lock, then the row succeeds and the next turn starts.
 #[tokio::test(flavor = "current_thread")]
@@ -4774,7 +4774,7 @@ async fn a_settlement_waits_out_a_locked_store() {
     assert_eq!(host.closed.lock().unwrap().len(), 1, "the effect ran once");
 }
 
-/// Beside T3's "prunes settled effects past retention in batches and keeps the rest"
+/// Beside upstream's "prunes settled effects past retention in batches and keeps the rest"
 /// (`outbox/tests.rs`): the prune lets the store go between batches, so a read that comes
 /// while it prunes runs before the last batch.
 #[tokio::test(flavor = "current_thread")]
@@ -5084,7 +5084,7 @@ async fn a_dropped_engine_s_running_effect_writes_nothing() {
     );
 }
 
-/// T3's "does not reclaim a running effect after its process-local lease expires", for a
+/// Upstream's "does not reclaim a running effect after its process-local lease expires", for a
 /// newer engine, and the gate's probe: an engine replaced while its effect runs must not write
 /// into the new engine's store. Before the fence, the old task committed its title with a stale sequence
 /// and the new engine's next command failed on `events.seq`.
@@ -5184,7 +5184,7 @@ async fn a_replay_safe_effect_runs_again_after_a_restart() {
     }
 }
 
-/// One case of T3's "recovers $0 work after restart" (`ProviderRuntimeRecoveryService.test.ts`).
+/// One case of upstream's "recovers $0 work after restart" (`ProviderRuntimeRecoveryService.test.ts`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LostStart {
     /// A user's prompt whose start the process was running (`starting`).
@@ -5384,7 +5384,7 @@ async fn leave_lost_start(engine: &SqliteEngine, case: LostStart) {
     }
 }
 
-/// T3's "recovers $0 work after restart", and the gate's probes. A prompt the provider never
+/// Upstream's "recovers $0 work after restart", and the gate's probes. A prompt the provider never
 /// accepted is not sent again on its own: a user's prompt waits at the head of the held queue
 /// (Codex may have it already, and an archived thread must not get it). Unattended work is sent
 /// again, at most 3 times, and never to a resting thread. A provider turn alone is no proof: our
@@ -5468,7 +5468,7 @@ async fn a_prompt_the_provider_never_accepted_is_held_resent_or_cancelled() {
 }
 
 /// The #268 gate's probe: a project opted out of continuing after a restart. The cut run A is
-/// cancelled, and the user prompt B queued behind it waits in the held queue (T3's
+/// cancelled, and the user prompt B queued behind it waits in the held queue (upstream's
 /// `reconcileProjection`); it does not start on its own.
 #[tokio::test(flavor = "current_thread")]
 async fn an_opted_out_restart_holds_the_queued_prompt() {
@@ -6138,7 +6138,7 @@ async fn a_launch_reuses_only_an_empty_active_thread_of_its_project() {
     assert_eq!(user_messages(&again["projection"]), 1);
     assert_eq!(record_count(&again["projection"], "runs"), 1);
 
-    // A reuse without a message still records its claim (T3's `thread.metadata.update`).
+    // A reuse without a message still records its claim (upstream's `thread.metadata.update`).
     dispatch(&engine, create("t-quiet", "c-quiet")).await;
     let mut quiet = reuse("l-quiet", "t-quiet");
     quiet.as_object_mut().unwrap().remove("initialMessage");
@@ -6148,7 +6148,7 @@ async fn a_launch_reuses_only_an_empty_active_thread_of_its_project() {
     assert_eq!(again["resumed"], true);
 }
 
-/// T3's `replayCommandReceipt` and claim check: a launch's id is bound to its thread and
+/// Upstream's `replayCommandReceipt` and claim check: a launch's id is bound to its thread and
 /// project, so a replay elsewhere starts nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn a_launch_replay_stays_on_its_thread_and_project() {
@@ -6194,7 +6194,7 @@ async fn an_agent_launch_message_keeps_its_mode_limit() {
         "Thread t-wide now runs in full-access/default mode, above what this caller may change."
     );
     assert_eq!(user_messages(&projection(&engine, "t-wide").await), 0);
-    // T3 records no receipt for this refusal: once the user lowers the thread's modes, the
+    // Upstream records no receipt for this refusal: once the user lowers the thread's modes, the
     // same launch goes through.
     dispatch(
         &engine,
@@ -6479,7 +6479,7 @@ fn launch_refusal(result: Result<Value, EngineError<Value>>) -> String {
     }
 }
 
-/// T3 reads the committed thread's project before the first message, and the message's own
+/// Upstream reads the committed thread's project before the first message, and the message's own
 /// write sees the thread as it is then. A scratch thread promoted to a project while a legacy
 /// launch replays gets no message.
 #[tokio::test(flavor = "current_thread")]
@@ -6521,7 +6521,7 @@ async fn a_launch_message_checks_its_project_in_its_own_write() {
     assert_eq!(user_messages(&projection(&engine, "t-old").await), 0);
 }
 
-/// T3 stores each receipt's thread: a launch id another thread's command already used is a
+/// Upstream stores each receipt's thread: a launch id another thread's command already used is a
 /// conflict, even when that command wrote no event under its id.
 #[tokio::test(flavor = "current_thread")]
 async fn a_launch_id_another_thread_used_is_a_conflict() {
@@ -6575,7 +6575,7 @@ async fn a_launch_dropped_during_its_claim_still_cleans_up() {
     assert_eq!(retry["projection"]["messages"][0]["text"], "hi");
 }
 
-/// T3 lets an accepted launch replay whatever the provider's state now: also a reuse an older
+/// Upstream lets an accepted launch replay whatever the provider's state now: also a reuse an older
 /// build completed with only its `:initial-message` receipt.
 #[tokio::test(flavor = "current_thread")]
 async fn an_older_reuse_replays_after_its_provider_is_off() {
@@ -6694,7 +6694,7 @@ async fn a_refused_launch_keeps_attachments_it_did_not_claim() {
     assert_eq!(*host.released.lock().unwrap(), Vec::<String>::new());
 }
 
-/// T3's `replayCommandReceipt` needs the receipt's thread. A receipt that names none (an old
+/// Upstream's `replayCommandReceipt` needs the receipt's thread. A receipt that names none (an old
 /// one whose command wrote no event) cannot prove the command ran for this thread.
 #[tokio::test(flavor = "current_thread")]
 async fn a_receipt_without_an_owner_replays_for_no_thread() {
@@ -6746,7 +6746,7 @@ async fn a_reused_thread_runs_in_the_launch_checkout() {
     assert_eq!(p["providerSessions"][0]["cwd"], json!(b.to_string_lossy()));
 }
 
-/// Round 3. Only a first message proves a send: T3 needs an accepted `message.dispatch` with
+/// Round 3. Only a first message proves a send: upstream needs an accepted `message.dispatch` with
 /// its run (`ThreadLaunchService.ts`, "Initial message was accepted without a durable run").
 /// A metadata command that used the message's id is not one.
 #[tokio::test(flavor = "current_thread")]
@@ -6834,7 +6834,7 @@ async fn a_replayed_launch_releases_the_copies_its_claim_made() {
     assert_eq!(*host.released.lock().unwrap(), vec!["claimed-1".to_owned()]);
 }
 
-/// Round 3, T3's "does not let a failing same-command caller strand a concurrent durable
+/// Round 3, upstream's "does not let a failing same-command caller strand a concurrent durable
 /// launch": an invalid reuse is refused at admission and records nothing, so a valid launch
 /// with the same id still runs.
 #[tokio::test(flavor = "current_thread")]
@@ -6973,7 +6973,7 @@ async fn shutdown_cancels_a_stalled_worktree_setup() {
     assert_eq!(launch_refusal(launch.await), "Worktree setup cancelled.");
 }
 
-/// Round 4. T3 reads the `:initial-message` receipt only when the claim needs a separate first
+/// Round 4. Upstream reads the `:initial-message` receipt only when the claim needs a separate first
 /// message: a stray command under that id does not change a fresh launch's admission.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stray_message_id_does_not_change_admission() {
@@ -7037,7 +7037,7 @@ async fn a_continuation_under_the_launch_id_is_no_launch() {
     );
 }
 
-/// Guidance proof: a send wins a race against a conditional delete. T3 decides
+/// Guidance proof: a send wins a race against a conditional delete. Upstream decides
 /// `onlyIfUnused` under the thread lock; a thread with a message or run stays, and the delete
 /// is accepted with no change.
 #[tokio::test(flavor = "current_thread")]
@@ -7090,7 +7090,7 @@ async fn a_send_wins_against_a_reuse_claim() {
     assert_eq!(p["messages"][0]["text"], "mine");
 }
 
-/// Guidance proof: receipts are durable (T3 keeps them) and record refusals too. An old
+/// Guidance proof: receipts are durable (upstream keeps them) and record refusals too. An old
 /// retry after an undo, and after more than 4,400 unrelated writes, changes nothing; a
 /// refused command replays its refusal after the state that refused it changed.
 #[tokio::test(flavor = "current_thread")]
@@ -7133,7 +7133,7 @@ async fn an_old_retry_after_an_undo_and_many_writes_changes_nothing() {
     );
 }
 
-/// T3 checks the provider again in the commit: one turned off while the worktree is made, or
+/// Upstream checks the provider again in the commit: one turned off while the worktree is made, or
 /// during the attachment claim, refuses the launch and leaves no thread.
 #[tokio::test(flavor = "current_thread")]
 async fn a_provider_turned_off_mid_launch_refuses_it() {
@@ -7271,7 +7271,7 @@ async fn only_the_scheduler_lets_a_missing_base_fall_back() {
     );
 }
 
-/// An `auto` send (T3's `deliveryIntent: "auto"`) to a run whose provider turn is not running
+/// An `auto` send (upstream's `deliveryIntent: "auto"`) to a run whose provider turn is not running
 /// yet keeps its own run: it never becomes a deferred steer that the turn would cancel.
 #[tokio::test(flavor = "current_thread")]
 async fn an_auto_send_before_the_provider_turn_runs_keeps_its_own_run() {
@@ -7547,7 +7547,7 @@ async fn a_message_sent_during_a_turn_queues_and_starts_after_it() {
     assert_eq!(p["runs"][1]["queuePosition"], 1);
     assert_eq!(p["runs"][2]["queuePosition"], 2);
     // Queued messages have no turn item yet. The shell's latest run is the newest queued one
-    // (T3's `latestUnheldRun`); the running
+    // (upstream's `latestUnheldRun`); the running
     // run stays the active and the activity run.
     assert_eq!(item_texts(&p), ["turn_start hang"]);
     let shell = engine.shell_snapshot().await.unwrap();
@@ -7604,7 +7604,7 @@ async fn a_message_sent_during_a_turn_queues_and_starts_after_it() {
 }
 
 /// `thread.metadata.update` with a `continuation` queues that message in the same commit, as
-/// the agent through /mcp (T3's `metadataUpdateContinuation`, used by the worktree handoff).
+/// the agent through /mcp (upstream's `metadataUpdateContinuation`, used by the worktree handoff).
 #[tokio::test(flavor = "current_thread")]
 async fn a_metadata_update_queues_its_continuation() {
     let db = TempDb::new("metadata-continuation");
@@ -8167,7 +8167,7 @@ async fn refuses_goal_pause_and_resume(driver: &'static str, name: &str) {
 }
 
 /// Clients name a message's sender from its turn item (`session-logic.ts`): a direct start
-/// and a queued run's start both carry `senderThreadId` and `linkedSender`, as T3's do.
+/// and a queued run's start both carry `senderThreadId` and `linkedSender`, as upstream's do.
 #[tokio::test(flavor = "current_thread")]
 async fn turn_items_name_the_sender_of_started_and_queued_messages() {
     let db = TempDb::new("sender-items");
@@ -8282,7 +8282,7 @@ async fn declined_steers_keep_their_message_ids_and_fifo_priority() {
         ],
         "the steer item now waits in the queue"
     );
-    // T3's timeline rule: a queued user message is not shown until its run starts.
+    // Upstream's timeline rule: a queued user message is not shown until its run starts.
     assert_eq!(item_texts(&p), ["turn_start hang"]);
     let stored = |id: &str| {
         p["messages"]
@@ -8880,7 +8880,7 @@ fn every_contract_command_is_handled_or_refused_with_a_reason() {
     assert_eq!(conn_contract::COMMAND_TYPES.len(), 58);
 }
 
-/// The link sweep's syncs, as T3's decider writes them: `thread.pull-request-link.sync`
+/// The link sweep's syncs, as upstream's decider writes them: `thread.pull-request-link.sync`
 /// replaces a link's snapshot and stack and leaves `updatedAt`; `thread.pull-request.sync`
 /// sets the branch's pull request when the thread is still as the lookup saw it, and shows in
 /// the shell row, where the sidebar chip reads it.
@@ -8938,7 +8938,7 @@ async fn link_and_branch_syncs_write_what_the_host_read() {
                 "linkedPullRequest": null, "branchPullRequest": expected_pr},
             "branchPullRequest": branch_pr})
     };
-    // The lookup saw another branch: refused, as T3 refuses it.
+    // The lookup saw another branch: refused, as upstream refuses it.
     let refused = engine
         .dispatch(from_json(sync("b0", json!("other"), Value::Null)).unwrap())
         .await;
@@ -8972,7 +8972,7 @@ async fn link_and_branch_syncs_write_what_the_host_read() {
 }
 
 /// A watch starts with a link, its sync from the watch loop records what the host showed and
-/// wakes the thread with T3's notice, and Stop ends it (`dispatchPullRequestWatchSync`).
+/// wakes the thread with upstream's notice, and Stop ends it (`dispatchPullRequestWatchSync`).
 #[tokio::test(flavor = "current_thread")]
 async fn a_pull_request_watch_sync_wakes_the_thread_with_a_notice() {
     let db = TempDb::new("pr-watch");
@@ -9264,7 +9264,7 @@ async fn a_push_reopens_watched_checks_and_an_old_read_cannot_close_them() {
     assert_eq!(after["headSha"], "old", "the rest of the read lands");
 }
 
-/// Every event of a turn names the provider instance in its envelope, as T3's: the thread's,
+/// Every event of a turn names the provider instance in its envelope, as upstream's: the thread's,
 /// the run's and the provider session's are all the thread's instance here.
 #[tokio::test(flavor = "current_thread")]
 async fn a_turns_events_name_the_provider_instance() {
@@ -9287,11 +9287,11 @@ async fn a_turns_events_name_the_provider_instance() {
     assert!(events.len() > 5, "the turn wrote its events");
 }
 
-/// Which thread commands move the thread's `updatedAt` (the sidebar order), as T3's deciders
+/// Which thread commands move the thread's `updatedAt` (the sidebar order), as upstream's deciders
 /// in `dispatchThreadMutation`: a command that changes nothing keeps it, and so do a tag, a
 /// visit and an Active reorder.
 #[tokio::test(flavor = "current_thread")]
-async fn thread_commands_move_updated_at_as_t3() {
+async fn thread_commands_move_updated_at_as_upstream() {
     let db = TempDb::new("updated-at");
     let clock = Arc::new(crate::clock::ManualClock::at(1_800_000_000_000));
     let mut config = EngineConfig::new(db.path());
@@ -9376,7 +9376,7 @@ async fn thread_commands_move_updated_at_as_t3() {
         );
     }
 
-    // A visit time is read as T3's `DateTime.make` reads it, and stored in the wire form.
+    // A visit time is read as upstream's `DateTime.make` reads it, and stored in the wire form.
     let visit = |id: &str, at: &str| json!({"type": "thread.visit", "commandId": id, "threadId": "t1", "visitedAt": at});
     dispatch(&engine, visit("v1", "Jan 2 2028 10:00 GMT+1")).await;
     assert_eq!(
@@ -9398,7 +9398,7 @@ async fn thread_commands_move_updated_at_as_t3() {
     );
 }
 
-/// T3's `dispatchThreadMutation` refuses these commands on an archived thread, and checks
+/// Upstream's `dispatchThreadMutation` refuses these commands on an archived thread, and checks
 /// that before anything else it reads: a run id, a snooze time, a pin.
 #[tokio::test(flavor = "current_thread")]
 async fn an_archived_thread_refuses_lifecycle_commands_first() {
@@ -9512,7 +9512,7 @@ async fn thread_lifecycle_commands_reach_the_shell_row() {
     assert_eq!(r["settledOverride"], "active");
     assert!(r["unsettledAt"].is_string());
 
-    // An undo of a settle restores the Active anchor it cleared, as T3 does.
+    // An undo of a settle restores the Active anchor it cleared, as upstream does.
     let anchor = r["unsettledAt"].clone();
     let restore = |n: u32, at: Value| {
         cmd(
@@ -9527,7 +9527,7 @@ async fn thread_lifecycle_commands_reach_the_shell_row() {
     assert_eq!(r["settledOverride"], "active");
     assert_eq!(r["unsettledAt"], "2020-01-02T03:04:05.006Z");
     assert_ne!(r["unsettledAt"], anchor);
-    // The envelope names the thread's provider instance, as T3's does.
+    // The envelope names the thread's provider instance, as upstream's does.
     let restored = command_events(&engine, "l72").await;
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0]["type"], "thread.unsettled");
@@ -9559,7 +9559,7 @@ async fn thread_lifecycle_commands_reach_the_shell_row() {
     let r = row(&engine.shell_snapshot().await.unwrap());
     assert_eq!(r["settledOverride"], "active");
     assert_eq!(r["unsettledAt"], Value::Null);
-    // T3's `DateTime.make` reads a time without a zone as UTC.
+    // Upstream's `DateTime.make` reads a time without a zone as UTC.
     dispatch(&engine, cmd(77, "thread.settle", json!({}))).await;
     dispatch(&engine, restore(78, json!("2020-01-02T03:04:05"))).await;
     let r = row(&engine.shell_snapshot().await.unwrap());
@@ -9978,7 +9978,7 @@ async fn older_settled_threads_page_and_trim() {
         "2026-01-01T00:00:05.000Z"
     );
     assert_eq!(snapshot["olderSettled"]["counts"][0]["count"], 5);
-    // Filings are the Hub's: Station counts the filed thread under its Conn project and sends
+    // Filings are the Hub's: Conn Server counts the filed thread under its Conn project and sends
     // no `filedCounts`.
     assert!(
         snapshot["olderSettled"].get("filedCounts").is_none(),
@@ -9987,7 +9987,7 @@ async fn older_settled_threads_page_and_trim() {
     );
     let all = vec!["s04", "s03", "s02", "s01", "s00"];
     for (physical, orbit, expected) in [
-        // An older Commander scoped by a filing: its ids are accepted and ignored, and its empty
+        // An older Conn scoped by a filing: its ids are accepted and ignored, and its empty
         // `projectIds` no longer hides the filed rows it now matches itself.
         (json!([]), Some(json!([85])), all.clone()),
         (json!([project_id()]), Some(json!([])), all.clone()),
@@ -10586,7 +10586,7 @@ async fn a_delegated_task_runs_as_a_child_thread_and_wakes_its_parent() {
     assert_eq!(row["status"], "completed");
     assert_eq!(row["result"], "echo: look around");
     assert_eq!(row["completionDelivery"]["state"], "pending");
-    // The shell counts the parent's subagents, as T3's `subagentCount`; a child has none.
+    // The shell counts the parent's subagents, as upstream's `subagentCount`; a child has none.
     let shells = engine
         .inner()
         .db(move |store| {
@@ -10654,7 +10654,7 @@ async fn a_delegated_task_runs_as_a_child_thread_and_wakes_its_parent() {
             "Delegated task node:delegated-task:d2 (Helper) [completed]:\necho: second"
         )
     );
-    // `delegatedCompletion` names the task, as T3's wake does: clients link it to the child.
+    // `delegatedCompletion` names the task, as upstream's wake does: clients link it to the child.
     assert_eq!(
         wake["delegatedCompletion"],
         json!({"parentRunId": "run:t1:1", "generation": 1, "taskIds": ["node:delegated-task:d2"]})
@@ -10702,7 +10702,7 @@ async fn a_delegated_task_runs_as_a_child_thread_and_wakes_its_parent() {
 }
 
 /// Results that wait for the parent to settle are delivered one wake per spawning run, as
-/// T3 keeps one cohort per run: two tasks of run 2 share a wake, run 1's task gets its own,
+/// Upstream keeps one cohort per run: two tasks of run 2 share a wake, run 1's task gets its own,
 /// and each takes its run's next generation, an imported `nextGeneration` included.
 #[tokio::test(flavor = "current_thread")]
 async fn settled_results_wake_once_per_spawning_run() {
@@ -10721,7 +10721,7 @@ async fn settled_results_wake_once_per_spawning_run() {
     let stop = |command: &str, thread: &str, run: &str| json!({"type": "run.interrupt", "commandId": command, "threadId": thread, "runId": run});
     dispatch(&engine, stop("s1", "t1", "run:t1:1")).await;
     run_to_end(&engine, "t1", "run:t1:1").await;
-    // Imported from T3, run 1's cohort already used generations 1 to 6.
+    // Imported from upstream, run 1's cohort already used generations 1 to 6.
     engine
         .inner()
         .write(|tx| {
@@ -10789,7 +10789,7 @@ async fn settled_results_wake_once_per_spawning_run() {
 }
 
 /// A result that waited for its parent to settle does not jump the queue: a prompt the user
-/// queued before the result arrived runs first. In T3 the run end starts the prompt before
+/// queued before the result arrived runs first. In upstream the run end starts the prompt before
 /// the wake's continuation dispatches; here the shared selector picks (`QueuedRunOrder.ts`).
 #[tokio::test(flavor = "current_thread")]
 async fn a_settled_wake_runs_after_an_older_queued_prompt() {
@@ -11578,7 +11578,7 @@ impl JumpClock {
     }
 }
 
-/// An engine with T3's idle limits (30 minutes, a 4-hour hold) on a [`JumpClock`].
+/// An engine with upstream's idle limits (30 minutes, a 4-hour hold) on a [`JumpClock`].
 async fn engine_on_jump_clock(name: &str, first: &str) -> (TempDb, SqliteEngine, Arc<JumpClock>) {
     let db = TempDb::new(name);
     let clock = Arc::new(JumpClock {
@@ -11606,7 +11606,7 @@ async fn engine_on_jump_clock(name: &str, first: &str) -> (TempDb, SqliteEngine,
 /// The idle release reads the engine's wall clock when the reaper wakes (every 15 minutes
 /// of monotonic time). After a wall jump with a still monotonic clock, the jump counts as
 /// idle time: 10 minutes plus one 15-minute reaper wait keeps the session; 2 hours or
-/// 3 days release it at that wait. T3 waits on `Effect.sleep(idleTimeoutMs)`
+/// 3 days release it at that wait. Upstream waits on `Effect.sleep(idleTimeoutMs)`
 /// (`ProviderSessionManager.ts`), monotonic, so there it would wait 30 minutes after the
 /// thaw. With a monotonic clock that ran on, both release at the thaw.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -11620,7 +11620,7 @@ async fn an_idle_session_after_a_wall_clock_jump() {
 }
 
 /// Background work holds an idle session up to 4 hours from the first idle check that finds
-/// it, by the wall clock, as T3's `pinnedSinceMs` (`Clock.currentTimeMillis`). A 2-hour
+/// it, by the wall clock, as upstream's `pinnedSinceMs` (`Clock.currentTimeMillis`). A 2-hour
 /// jump starts the hold; a 3-day jump after it ends the hold at the next reaper wait.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn background_work_holds_through_a_jump_until_the_wall_clock_passes_the_hold() {
@@ -11657,7 +11657,7 @@ async fn an_idle_session_closes_and_the_next_turn_resumes_it() {
     // The paused clock jumps past the idle limit; the reaper closes the session.
     tokio::time::sleep(Duration::from_secs(120)).await;
     assert_eq!(engine.inner().live_count(), 0);
-    // T3's release record: the session's row says it stopped.
+    // Upstream's release record: the session's row says it stopped.
     let p = projection(&engine, "t1").await;
     assert_eq!(
         p["providerSessions"][0]["status"], "stopped",
@@ -11922,7 +11922,7 @@ async fn a_steer_status_moves_the_user_item() {
     assert_eq!(steer_item, ["completed", "pending", "completed"]);
 }
 
-/// Codex's wakes carry their whole text (`delivery: "message_text"`): T3's
+/// Codex's wakes carry their whole text (`delivery: "message_text"`): upstream's
 /// `ProviderContinuationService` then creates the message as the server's, not the
 /// provider's, with the provider's notice, and its turn sends that text.
 #[tokio::test(flavor = "current_thread")]
@@ -11970,7 +11970,7 @@ async fn a_continuation_request_runs_a_provider_turn_after_the_run() {
             ("run:t1:2".into(), "completed".into())
         ]
     );
-    // T3 lists messages by the turn item that shows them; the wake has a notification item,
+    // Upstream lists messages by the turn item that shows them; the wake has a notification item,
     // so it is found by its source, not by its place.
     let wake = p["messages"]
         .as_array()
@@ -12051,7 +12051,7 @@ async fn background_work_holds_an_idle_session_up_to_the_limit() {
 }
 
 /// Process-bound background work (e.g. Claude background tasks / `/loop`) is not killed when
-/// `idle_max_hold` elapses, and releases normally once that work ends (T3 #49438).
+/// `idle_max_hold` elapses, and releases normally once that work ends (upstream #49438).
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn process_bound_background_work_spares_session_past_idle_max_hold() {
     let db = TempDb::new("idle-hold-process-bound");
@@ -12092,7 +12092,7 @@ async fn process_bound_background_work_spares_session_past_idle_max_hold() {
 }
 
 /// `background_work.updated` (pending) holds an idle session as the provider's own probe does,
-/// and the shell row lists the still-running background command as T3's
+/// and the shell row lists the still-running background command as upstream's
 /// `derivePendingBackgroundWork` does: `/mcp` and the client read it there.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn reported_background_work_holds_the_session_and_shows_in_the_shell() {
@@ -12396,7 +12396,7 @@ async fn the_host_grants_tools_claims_attachments_and_hears_closes() {
 }
 
 /// A workspace handoff releases the per-thread provider process and revokes its MCP
-/// credential, as T3's `releaseEntry` does; the continuation's session gets a new one.
+/// credential, as upstream's `releaseEntry` does; the continuation's session gets a new one.
 #[tokio::test(flavor = "current_thread")]
 async fn a_workspace_handoff_revokes_the_old_session_tools() {
     let db = TempDb::new("handoff-revokes");
@@ -12440,7 +12440,7 @@ async fn a_workspace_handoff_revokes_the_old_session_tools() {
 }
 
 /// On a process shared by several threads (Codex's `app-server`), a handoff keeps the old
-/// session's credential and the continuation reuses it, as T3 does; it is revoked once the
+/// session's credential and the continuation reuses it, as upstream does; it is revoked once the
 /// shared process ends.
 #[tokio::test(flavor = "current_thread")]
 async fn a_handoff_on_a_shared_process_keeps_and_reuses_the_tools() {
@@ -12599,7 +12599,7 @@ async fn the_provider_plans_a_model_change() {
     assert_eq!(count(&provider.closed), 1, "the session was released");
 }
 
-/// A Stop the provider does not confirm (Codex since T3 b5b470542a) leaves the run running and
+/// A Stop the provider does not confirm (Codex since upstream b5b470542a) leaves the run running and
 /// marks its `run_interrupt_request` unresponsive, so clients offer Force stop
 /// (`thread.interrupt.unresponsive`). Force stop then ends it with its own Stop result.
 #[tokio::test(flavor = "current_thread")]
@@ -12813,7 +12813,7 @@ fn handoff_of<'a>(p: &'a Value, run: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no handoff for {run}: {p}"))
 }
 
-/// A provider switch carries the conversation to the new provider, as T3's `dispatchMessage`
+/// A provider switch carries the conversation to the new provider, as upstream's `dispatchMessage`
 /// does: the first run on Codex gets Claude's history in full (`full_thread_summary`),
 /// injected into its native thread; back on Claude, the run gets what happened since Claude's
 /// thread last took part (`delta_since_target_last_seen`), inline ahead of the user's text.
@@ -13040,7 +13040,7 @@ async fn a_promoted_steer_on_another_provider_restarts_there() {
     );
 }
 
-/// A switch to a provider that cannot take the history is refused with T3's text
+/// A switch to a provider that cannot take the history is refused with upstream's text
 /// (`ensureContextHandoff`), and the thread keeps no run of it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_switch_to_a_provider_without_handoff_is_refused() {
@@ -13219,7 +13219,7 @@ pub(crate) fn citation(text: &str, comment: &str, prefix: &str, suffix: &str) ->
     )
 }
 
-/// Ports T3's "matches the readable text of quotes and their comments" and "finds accented,
+/// Ports upstream's "matches the readable text of quotes and their comments" and "finds accented,
 /// CJK, and apostrophe words of a quote through the index" (`ThreadSearch.test.ts`): search
 /// reads a citation as its text and comment, never its hidden link.
 #[tokio::test(flavor = "current_thread")]
@@ -13306,7 +13306,7 @@ async fn an_older_search_index_is_read_again_on_upgrade() {
 
 /// `t1`: a quote with hidden context and a comment, then plain words; `t2`: a quote with
 /// accented, CJK and Cyrillic words; `t3`: a quote of accented words with hidden context, then
-/// an accented word of its own. Written as T3's tests apply them, without a turn: the
+/// an accented word of its own. Written as upstream's tests apply them, without a turn: the
 /// fake provider would echo the provider's expansion, whose JSON carries the hidden context.
 async fn write_citations(engine: &SqliteEngine) {
     let quote = citation(
@@ -13397,7 +13397,7 @@ async fn assert_citation_search(engine: &SqliteEngine) {
     }
 }
 
-/// T3 "ThreadSearch short words outside ASCII: finds them in any case or accent", plus the
+/// Upstream "ThreadSearch short words outside ASCII: finds them in any case or accent", plus the
 /// ordinary message of audit 9.5: a query without accents finds an accented message, on a
 /// store indexed before folding (after the migration) and for a message sent after it.
 #[tokio::test(flavor = "current_thread")]
@@ -13504,7 +13504,7 @@ async fn search_folds_case_and_accents_before_and_after_the_upgrade() {
     engine.shutdown().await;
 }
 
-/// The index folds as T3's `trigram remove_diacritics 1` and the query is NFC, as
+/// The index folds as upstream's `trigram remove_diacritics 1` and the query is NFC, as
 /// `messageSearchTokens`: Latin accents fold, other scripts' marks and other letters stay apart.
 /// A store folded by the first, wider fold (mark 1) is folded again once, from the messages.
 #[tokio::test(flavor = "current_thread")]
@@ -13563,7 +13563,7 @@ async fn search_folds_latin_accents_only_and_normalizes_the_query() {
 
 /// `messageMatcher` in `paletteSearch.ts`: a word shorter than four characters must start a
 /// word in the message, so "me" does not find "fermé" and "fts" does not find "drafts". A
-/// symbol starts a word only where a letter would (`startsWordAt`): "☀ab" is inside "x☀ab". T3
+/// symbol starts a word only where a letter would (`startsWordAt`): "☀ab" is inside "x☀ab". Upstream
 /// reads an emoji above U+FFFF as two UTF-16 units, so "🚀cd" brings its own boundary.
 #[tokio::test(flavor = "current_thread")]
 async fn search_short_words_must_start_a_word() {
@@ -13981,7 +13981,7 @@ fn fresh_message(thread: &str, command: &str, text: &str, extra: Value) -> Value
     command
 }
 
-/// `freshContext` (T3's `dispatchMessage`): the run starts a new provider conversation in a
+/// `freshContext` (upstream's `dispatchMessage`): the run starts a new provider conversation in a
 /// new session; the old session's row says it stopped; the next message continues the new one.
 #[tokio::test(flavor = "current_thread")]
 async fn a_fresh_message_starts_a_new_provider_conversation() {
@@ -14245,7 +14245,7 @@ impl crate::EngineHost for ReleaseHost {
 }
 
 /// #310's review: a busy session a fresh schedule moved aside still runs in the thread's
-/// folder, so worktree cleanup must count it after the replacement session closes (T3 checks
+/// folder, so worktree cleanup must count it after the replacement session closes (upstream checks
 /// liveness by provider session, `storageCleanup.ts`). When it then exits on its own, cleanup
 /// hears of it.
 #[tokio::test(flavor = "current_thread")]
@@ -14427,7 +14427,7 @@ fn calls(provider: &FakeProvider) -> Vec<String> {
     provider.calls.lock().unwrap().clone()
 }
 
-/// T3's effect outbox runs a thread's effects one at a time: a Stop the provider is still
+/// Upstream's effect outbox runs a thread's effects one at a time: a Stop the provider is still
 /// finishing holds back the next turn start.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stop_finishes_before_the_next_send_starts() {
@@ -14513,7 +14513,7 @@ async fn a_turn_start_resumes_the_thread_only_when_its_load_changes() {
     );
 }
 
-/// T3 marks the provider thread `active` at the turn start and `idle` when the run ends
+/// Upstream marks the provider thread `active` at the turn start and `idle` when the run ends
 /// (`runningProviderThread`, `finalProviderThreadStatus`).
 #[tokio::test(flavor = "current_thread")]
 async fn the_provider_thread_is_active_during_a_turn_and_idle_after() {
@@ -14544,7 +14544,7 @@ async fn the_provider_thread_is_active_during_a_turn_and_idle_after() {
     assert_eq!(p["providerThreads"][0]["lastRunOrdinal"], 2);
 }
 
-/// T3's `writeFinalRunEvents` writes the run's provider thread at every turn end, also when
+/// Upstream's `writeFinalRunEvents` writes the run's provider thread at every turn end, also when
 /// the provider already reported it `idle` during the turn (before, ours wrote it only from
 /// `active`).
 #[tokio::test(flavor = "current_thread")]
@@ -14851,7 +14851,7 @@ async fn a_settle_close_stored_without_its_settlement_still_runs() {
     drop(engine);
 }
 
-/// A thread's effects run in the order their writes committed (T3's outbox claims by row
+/// A thread's effects run in the order their writes committed (upstream's outbox claims by row
 /// order). A write that rolled back leaves no row and holds nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn lane_order_is_commit_order() {
@@ -14911,7 +14911,7 @@ async fn lane_order_is_commit_order() {
     );
 }
 
-// ---- Stop before the provider accepted the turn (T3's "before provider start") ----
+// ---- Stop before the provider accepted the turn (upstream's "before provider start") ----
 
 fn stop(thread: &str, command: &str) -> Value {
     json!({"type": "thread.stop", "commandId": command, "threadId": thread})
@@ -14950,7 +14950,7 @@ fn item_of<'a>(p: &'a Value, id: &str) -> &'a Value {
 }
 
 /// Stop while the provider still starts the turn (Claude's cold start: the provider turn shows
-/// at once, the CLI boots for minutes). The run ends in the Stop's own commit, as T3's
+/// at once, the CLI boots for minutes). The run ends in the Stop's own commit, as upstream's
 /// `dispatchRunInterrupt` "before provider start": the Stop request, its result, then the
 /// attempt, node and run `interrupted`; no capture, the provider thread untouched. The start is
 /// abandoned (the provider is told at once, not after the start), the queue is held, and the
@@ -15056,7 +15056,7 @@ async fn stop_during_a_slow_start_ends_the_run_at_once() {
 }
 
 /// Stop while the start still waits in the thread's lane: the run ends at once and the
-/// provider never gets the start (T3 cancels the `provider-turn.start` before it executes).
+/// provider never gets the start (upstream cancels the `provider-turn.start` before it executes).
 #[tokio::test(flavor = "current_thread")]
 async fn stop_before_the_start_runs_never_starts_the_provider() {
     let db = TempDb::new("stop-lane");
@@ -15085,7 +15085,7 @@ async fn stop_before_the_start_runs_never_starts_the_provider() {
 
 /// The race the other way: the provider accepted the turn right after Stop ended the run (a
 /// provider that cannot abandon its start). The engine interrupts the turn it then reports, as
-/// T3 interrupts a provider turn that starts after Stop.
+/// Upstream interrupts a provider turn that starts after Stop.
 #[tokio::test(flavor = "current_thread")]
 async fn a_turn_accepted_after_stop_is_interrupted() {
     let db = TempDb::new("stop-late-accept");
@@ -15166,7 +15166,7 @@ async fn stop_after_the_start_was_accepted_interrupts_the_provider() {
     assert!(!calls.iter().any(|c| c.starts_with("abandon")), "{calls:?}");
 }
 
-/// Force stop during a slow start: T3 dispatches `run.interrupt` with the Force stop reason,
+/// Force stop during a slow start: upstream dispatches `run.interrupt` with the Force stop reason,
 /// which takes the same branch, then releases the session.
 #[tokio::test(flavor = "current_thread")]
 async fn force_stop_during_a_slow_start_ends_the_run_before_provider_start() {
@@ -15264,7 +15264,7 @@ impl conn_provider_support::agent_scope::SystemHost for ScopeHost {
 }
 
 /// Force stop before the provider accepted the turn (a throttled Claude boot, a hung ACP open)
-/// SIGKILLs the thread's agent scope too, as T3 does first in every case. The scope is
+/// SIGKILLs the thread's agent scope too, as upstream does first in every case. The scope is
 /// installed for the whole test binary; only this test's thread is ever tracked in it.
 #[tokio::test(flavor = "current_thread")]
 async fn force_stop_kills_the_agent_scope_of_a_slow_start() {
@@ -15774,7 +15774,7 @@ async fn mcp_apps_calls_only_the_source_session_and_stores_context_without_a_ses
     );
     assert_eq!(
         captured["output"]["result"], codex["result"],
-        "T3's failed, deferred tool retains its App and isError result"
+        "Upstream's failed, deferred tool retains its App and isError result"
     );
     let claude: Value = serde_json::from_str(
         // The recording keeps the key of its day; a forgery uses today's.
@@ -15807,7 +15807,7 @@ async fn mcp_apps_calls_only_the_source_session_and_stores_context_without_a_ses
     assert_eq!(
         to_json(&turn_item)["output"],
         claude["output"],
-        "same forged SDK result as T3's adapter test"
+        "same forged SDK result as upstream's adapter test"
     );
     let forged = json!({"attachmentId":"forged-html","server":"weather","tool":"show","resourceUri":"ui://weather"});
     for status in ["completed", "failed"] {
@@ -16078,7 +16078,7 @@ async fn a_transcript_is_the_visible_rows_and_stops_at_the_limit() {
     );
 }
 
-/// T3's `buildVisibleTurnItems` for a run fork: before its first message, a fork's transcript is
+/// Upstream's `buildVisibleTurnItems` for a run fork: before its first message, a fork's transcript is
 /// the source's rows through the fork run, then the synthetic marker. A side chat shows only
 /// its own rows.
 #[tokio::test(flavor = "current_thread")]
@@ -16237,7 +16237,7 @@ async fn a_fork_transcript_inherits_the_source_history_through_the_fork_run() {
     assert_eq!(first["kind"], "snapshot", "{first}");
     assert_eq!(first["projection"]["visibleTurnItems"], json!(nested));
 
-    // Deleting the source keeps the fork's inherited history, as in T3. Its side chat goes
+    // Deleting the source keeps the fork's inherited history, as in upstream. Its side chat goes
     // with it.
     dispatch(
         &engine,
@@ -16585,9 +16585,9 @@ async fn stopping_a_parent_preserves_remote_subagent_and_delivers_completion() {
     }
 }
 
-/// `provider.uploadFeedback` (T3's `ws.ts` handler): an unknown thread, a thread before its
-/// first session, a running session whose provider has no upload (T3: only Codex), and a
-/// session that stopped, each with T3's text.
+/// `provider.uploadFeedback` (upstream's `ws.ts` handler): an unknown thread, a thread before its
+/// first session, a running session whose provider has no upload (upstream: only Codex), and a
+/// session that stopped, each with upstream's text.
 #[tokio::test(flavor = "current_thread")]
 async fn upload_feedback_needs_a_running_session_that_supports_it() {
     let db = TempDb::new("upload-feedback");
@@ -16689,7 +16689,7 @@ async fn approvals_and_turn_ends_write_no_attention_rows() {
     assert_eq!(counts, (0, 0));
 }
 
-/// T3's `defer_start` with a workspace and `prepared-run.release`/`fail`: the run waits in
+/// Upstream's `defer_start` with a workspace and `prepared-run.release`/`fail`: the run waits in
 /// `preparing` and reaches the provider only once released; a failed preparation fails it with
 /// `workspace_preparation_failed`, and neither applies twice.
 #[tokio::test(flavor = "current_thread")]
@@ -16741,7 +16741,7 @@ async fn a_prepared_run_starts_only_when_released() {
     }
 }
 
-/// T3's `startNextQueuedRun` after `prepared-run.fail`: the failure is a `validation_error` and
+/// Upstream's `startNextQueuedRun` after `prepared-run.fail`: the failure is a `validation_error` and
 /// the checkout exists, so a message queued while the setup ran starts next.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_preparation_starts_the_queued_run() {
@@ -16778,7 +16778,7 @@ async fn a_failed_preparation_starts_the_queued_run() {
     assert_eq!(p["runs"][1]["status"], "completed");
 }
 
-/// Removing a queued run leaves the active run's approval answerable (T3's
+/// Removing a queued run leaves the active run's approval answerable (upstream's
 /// `queuedRunCancellationEvents` touches only the queued run, its attempt and its node).
 #[tokio::test(flavor = "current_thread")]
 async fn removing_a_queued_run_keeps_the_active_runs_approval() {
@@ -16843,9 +16843,9 @@ async fn removing_a_queued_run_keeps_the_active_runs_approval() {
     assert_eq!(done["runtimeRequests"][0]["status"], "resolved");
 }
 
-/// An async question (`responseCapability: message`), such as one imported from T3 after its
+/// An async question (`responseCapability: message`), such as one imported from upstream after its
 /// provider exited: the answer resolves the card and becomes one user message and one run
-/// (T3's "answers an async question after its provider exits and commits the answer once").
+/// (upstream's "answers an async question after its provider exits and commits the answer once").
 #[tokio::test(flavor = "current_thread")]
 async fn an_async_question_is_answered_with_one_message_and_one_run() {
     let db = TempDb::new("async-question");
@@ -16980,7 +16980,7 @@ async fn rejected_codex_history_recovers_without_orphaning_pending_work() {
 }
 
 /// A provider failure holds the queue, but a buffered provider notification still starts: it
-/// replays output the CLI already produced (T3's "starts a provider wake queued behind a run
+/// replays output the CLI already produced (upstream's "starts a provider wake queued behind a run
 /// that fails").
 #[tokio::test(flavor = "current_thread")]
 async fn a_provider_failure_holds_messages_and_starts_a_buffered_wake() {
@@ -17010,7 +17010,7 @@ async fn a_provider_failure_holds_messages_and_starts_a_buffered_wake() {
     run_to_end(&engine, "t1", "run:t1:1").await;
     run_to_end(&engine, "t1", "run:t1:3").await;
     // The wake completed without a Stop: nobody reviews the server's wake, so it goes next
-    // (T3's `releaseUnattendedHolds`); the user's message stays held.
+    // (upstream's `releaseUnattendedHolds`); the user's message stays held.
     let p = run_to_end(&engine, "t1", "run:t1:4").await;
     assert_eq!(
         run_statuses(&p),
@@ -17024,7 +17024,7 @@ async fn a_provider_failure_holds_messages_and_starts_a_buffered_wake() {
     assert_eq!(p["runs"][1]["queueHeld"], true);
 }
 
-/// A pending async question on t1 (`responseCapability: message`), as T3's
+/// A pending async question on t1 (`responseCapability: message`), as upstream's
 /// `seedPendingQuestion` writes one: its node, request and `user_input_request` item.
 async fn seed_async_question(engine: &SqliteEngine) {
     let now = "2026-01-01T00:00:00.000Z";
@@ -17155,7 +17155,7 @@ fn run_for<'p>(p: &'p Value, message_id: &str) -> &'p Value {
 }
 
 /// Gate finding 1: answering an async question is not a client send, so it leaves a queue
-/// the user's Stop or a failure held as it is (T3's `sentByUserFromClient`), also when the
+/// the user's Stop or a failure held as it is (upstream's `sentByUserFromClient`), also when the
 /// answer is replayed and the store reopened.
 #[tokio::test(flavor = "current_thread")]
 async fn an_async_answer_leaves_a_held_queue_held() {
@@ -17191,7 +17191,7 @@ async fn an_async_answer_leaves_a_held_queue_held() {
 }
 
 /// Gate finding 2: an answer while the active run is still starting queues its own run, as
-/// T3 steers only into a live provider turn; it is not promoted into the start.
+/// Upstream steers only into a live provider turn; it is not promoted into the start.
 #[tokio::test(flavor = "current_thread")]
 async fn an_async_answer_during_a_start_gets_its_own_run() {
     let db = TempDb::new("async-answer-starting");
@@ -17218,7 +17218,7 @@ async fn an_async_answer_during_a_start_gets_its_own_run() {
 
 /// Gate finding 3: a provider result that arrives while an earlier one replays does not take
 /// the user's hold, so both results reach the thread once and the user's message stays held
-/// (T3's `wakeSkipsHold`, runtimeLayer.test.ts "lets a provider wake skip a held queue").
+/// (upstream's `wakeSkipsHold`, runtimeLayer.test.ts "lets a provider wake skip a held queue").
 #[tokio::test(flavor = "current_thread")]
 async fn a_second_buffered_wake_drains_past_a_held_queue() {
     let db = TempDb::new("second-buffered-wake");
@@ -17262,7 +17262,7 @@ async fn a_second_buffered_wake_drains_past_a_held_queue() {
 }
 
 /// Round-2 gate finding 4: a usage limit blocks only its own provider's queued work, in queue
-/// order (T3's `usageLimitHoldsQueue` at automatic start and at `queue.resume`).
+/// order (upstream's `usageLimitHoldsQueue` at automatic start and at `queue.resume`).
 #[tokio::test(flavor = "current_thread")]
 async fn a_usage_limit_blocks_only_its_provider() {
     let on = |instance: &str, id: &str, text: &str| {
@@ -17503,7 +17503,7 @@ async fn a_known_usage_reset_automatically_resumes_the_failed_run_only_once() {
 
 /// Round-2 gate finding 1: after a failed worktree setup the thread has no checkout of its
 /// own, so an async answer and a provider wake wait held instead of starting in the project
-/// root (T3's `worktreeMissingRun` and `worktreeSetupPending`).
+/// root (upstream's `worktreeMissingRun` and `worktreeSetupPending`).
 #[tokio::test(flavor = "current_thread")]
 async fn work_after_a_failed_worktree_setup_waits() {
     let db = TempDb::new("worktree-setup-failed");
@@ -17573,7 +17573,7 @@ async fn an_async_answer_queues_in_order_on_a_session_without_steering() {
 }
 
 /// Round-3 gate finding 1: "Send now" on a queued run keeps the worktree hold: refused, and
-/// the queue stays as it was (T3's `queue.resume` checks on the selected run).
+/// the queue stays as it was (upstream's `queue.resume` checks on the selected run).
 #[tokio::test(flavor = "current_thread")]
 async fn send_now_keeps_the_worktree_hold() {
     let db = TempDb::new("send-now-worktree");
@@ -17605,7 +17605,7 @@ async fn send_now_keeps_the_worktree_hold() {
 }
 
 /// Round-3 gate finding 2: an answer is not steered into a run the user stopped; it is
-/// refused and stays answerable (T3's `stopReachedRun` on a steer).
+/// refused and stays answerable (upstream's `stopReachedRun` on a steer).
 #[tokio::test(flavor = "current_thread")]
 async fn an_async_answer_is_not_steered_into_a_stopped_run() {
     let db = TempDb::new("async-answer-stopped");
@@ -17647,7 +17647,7 @@ async fn an_async_answer_is_not_steered_into_a_stopped_run() {
     assert_eq!(p["runtimeRequests"][0]["status"], "pending");
 }
 
-/// Round-3 gate finding 3, T3's "holds a limited provider's queue through another provider's
+/// Round-3 gate finding 3, upstream's "holds a limited provider's queue through another provider's
 /// turn until the user resumes": the limited queue waits through a Codex turn, and the
 /// user's resume starts it.
 #[tokio::test(flavor = "current_thread")]
@@ -17704,7 +17704,7 @@ async fn a_limited_queue_waits_until_the_user_resumes() {
 }
 
 /// Round-3 gate finding 4: a queued monitor wake follows the thread's current selection, so
-/// the provider it was queued on, now limited, does not block it (T3's
+/// the provider it was queued on, now limited, does not block it (upstream's
 /// `queuedRunModelSelection`).
 #[tokio::test(flavor = "current_thread")]
 async fn a_monitor_wake_follows_the_current_selection() {
@@ -17734,7 +17734,7 @@ async fn a_monitor_wake_follows_the_current_selection() {
 }
 
 /// Round-3 gate finding 5: a provider failure on Claude holds only work that would run on
-/// Claude next; queued Codex work starts (T3's `providerFailed` compares instances).
+/// Claude next; queued Codex work starts (upstream's `providerFailed` compares instances).
 #[tokio::test(flavor = "current_thread")]
 async fn a_provider_failure_holds_only_its_provider() {
     let db = TempDb::new("failure-other-provider");
@@ -17812,7 +17812,7 @@ async fn the_command_feed_moves_past_rows_that_match_nothing() {
 }
 
 /// Pass-4 gate finding 1: a monitor wake queued on model A starts on model B after the user
-/// picks B on the same instance (T3's `startNextQueuedRun` copies the whole selection).
+/// picks B on the same instance (upstream's `startNextQueuedRun` copies the whole selection).
 #[tokio::test(flavor = "current_thread")]
 async fn a_monitor_wake_takes_a_new_model_on_the_same_instance() {
     let db = TempDb::new("monitor-wake-same-instance");
@@ -17841,7 +17841,7 @@ async fn a_monitor_wake_takes_a_new_model_on_the_same_instance() {
 }
 
 /// Pass-4 gate finding 2: a stale pull request wake at the head of the queue is dropped
-/// before a Claude failure decides what to hold, so queued Codex work still starts (T3 drops
+/// before a Claude failure decides what to hold, so queued Codex work still starts (upstream drops
 /// stale wakes, then compares `providerFailed` on the runnable run).
 #[tokio::test(flavor = "current_thread")]
 async fn a_stale_wake_does_not_hold_other_provider_work_after_a_failure() {
@@ -17872,7 +17872,7 @@ async fn a_stale_wake_does_not_hold_other_provider_work_after_a_failure() {
 }
 
 /// Pass-4 gate finding 3: an old `usage_limit` item no longer holds the queue once the latest
-/// session reports another error (T3's `usageLimitHoldsQueue` reads the session's `lastError`).
+/// session reports another error (upstream's `usageLimitHoldsQueue` reads the session's `lastError`).
 #[tokio::test(flavor = "current_thread")]
 async fn a_newer_session_error_lifts_an_old_usage_limit() {
     let db = TempDb::new("usage-limit-session-error");
@@ -17933,7 +17933,7 @@ impl crate::EngineHost for HandoffHost {
     }
 }
 
-/// T3 `ThreadLaunchService`: once the first run is handed off, setup's agent stage is done and
+/// Upstream `ThreadLaunchService`: once the first run is handed off, setup's agent stage is done and
 /// setup can no longer be cancelled, even when the provider then fails before its turn starts.
 #[tokio::test]
 async fn a_worktree_launch_with_a_first_message_ends_setup_when_the_run_is_handed_off() {
@@ -17960,7 +17960,7 @@ async fn a_worktree_launch_with_a_first_message_ends_setup_when_the_run_is_hande
     assert_eq!(*host.committed.lock().unwrap(), vec!["t1".to_owned()]);
 }
 
-/// T3's `ThreadFind` reads the visible timeline: a run fork finds the parent messages it
+/// Upstream's `ThreadFind` reads the visible timeline: a run fork finds the parent messages it
 /// shows, through the fork run only, and every message is searched as its Markdown renders
 /// (`searches inherited parent messages after a fork`, `searches visible rendered messages and
 /// plans in canonical item order`). Both Find RPCs answer the same.
@@ -18117,7 +18117,7 @@ async fn find_searches_the_visible_timeline_as_rendered_on_both_rpcs() {
     assert_eq!(last["match"]["occurrence"], 0);
 }
 
-/// T3's bounded thread snapshot (`buildBoundedThreadStreamSnapshot`), with the flags the GPUI
+/// Upstream's bounded thread snapshot (`buildBoundedThreadStreamSnapshot`), with the flags the GPUI
 /// client sends: the newest 10 user turns and a cursor; `/history` reads the 6 before them.
 #[tokio::test(flavor = "current_thread")]
 async fn a_bounded_snapshot_holds_ten_turns_and_pages_back() {
@@ -18161,7 +18161,7 @@ async fn a_bounded_snapshot_holds_ten_turns_and_pages_back() {
     let view = next(&mut bounded).await;
     let window = users(&view["projection"]["visibleTurnItems"]);
     assert_eq!(window.len(), 10);
-    // T3's cohort: only the window's runs travel, with their attempts and nodes.
+    // Upstream's cohort: only the window's runs travel, with their attempts and nodes.
     for kind in ["runs", "attempts", "nodes"] {
         assert_eq!(
             view["projection"][kind].as_array().unwrap().len(),
@@ -18324,7 +18324,7 @@ async fn a_bounded_snapshot_holds_ten_turns_and_pages_back() {
     );
 }
 
-/// T3's byte budget (`THREAD_HISTORY_PAGE_POLICY.maxEncodedBytes`): on a thread larger than
+/// Upstream's byte budget (`THREAD_HISTORY_PAGE_POLICY.maxEncodedBytes`): on a thread larger than
 /// 1 MiB, the bounded snapshot stays within it and fewer than 10 turns fit.
 #[tokio::test(flavor = "current_thread")]
 async fn a_bounded_snapshot_stays_within_its_byte_budget() {
@@ -18358,7 +18358,7 @@ async fn a_bounded_snapshot_stays_within_its_byte_budget() {
     assert_eq!(view["hasMoreHistory"], true);
 }
 
-/// T3's windowed subagent read: a bounded snapshot sends the live subagents and those of its
+/// Upstream's windowed subagent read: a bounded snapshot sends the live subagents and those of its
 /// runs, not an old one outside the window.
 #[tokio::test(flavor = "current_thread")]
 async fn a_bounded_snapshot_leaves_out_old_subagents() {
@@ -19051,7 +19051,7 @@ async fn question_answers_claim_their_files_and_pass_their_paths() {
         ]
     );
     until_run_ends(&mut thread).await;
-    // A wrapped answer becomes the paths alone, as T3's `appendUserInputAttachmentPaths`
+    // A wrapped answer becomes the paths alone, as upstream's `appendUserInputAttachmentPaths`
     // makes it: every adapter reads a text.
     assert_eq!(
         *provider.answers.lock().unwrap(),
@@ -19143,7 +19143,7 @@ async fn idle_sweep_keeps_a_session_that_started_work_while_another_closed() {
 }
 
 /// Server-created PR watch wakes steer into an active running goal turn instead of queuing
-/// behind it, while non-goal turns still queue (T3 #50303).
+/// behind it, while non-goal turns still queue (upstream #50303).
 #[tokio::test]
 async fn pr_watch_wake_steers_into_active_running_goal_and_queues_without_goal() {
     for (label, with_goal) in [("active-goal", true), ("no-goal", false)] {
@@ -19280,7 +19280,7 @@ async fn pr_watch_wake_steers_into_active_running_goal_and_queues_without_goal()
 }
 
 /// A queued user `freshContext: true` send closes the previous busy session instead of detaching
-/// it, so old background work cannot wake outside the new conversation (T3 #51118).
+/// it, so old background work cannot wake outside the new conversation (upstream #51118).
 #[tokio::test]
 async fn queued_fresh_context_send_closes_old_busy_session() {
     let db = TempDb::new("queued-fresh-closes-busy");
@@ -19612,17 +19612,17 @@ async fn warm_pool_closes_superseded_and_disconnected_inflight_prewarms() {
     );
 
     // Now pause t3's open_session in flight, then disconnect all clients (connected_clients -> 0).
-    let (t3_entered_tx, t3_entered_rx) = tokio::sync::oneshot::channel();
-    let (t3_release_tx, t3_release_rx) = tokio::sync::oneshot::channel();
-    *provider.open_session_gate.lock().unwrap() = Some((t3_entered_tx, t3_release_rx));
+    let (upstream_entered_tx, upstream_entered_rx) = tokio::sync::oneshot::channel();
+    let (upstream_release_tx, upstream_release_rx) = tokio::sync::oneshot::channel();
+    *provider.open_session_gate.lock().unwrap() = Some((upstream_entered_tx, upstream_release_rx));
     inner.maybe_prewarm_thread("t3".to_owned());
-    t3_entered_rx.await.unwrap();
+    upstream_entered_rx.await.unwrap();
 
     inner
         .connected_clients
         .store(0, std::sync::atomic::Ordering::Release);
     inner.on_client_presence_changed(false);
-    let _ = t3_release_tx.send(());
+    let _ = upstream_release_tx.send(());
     inner.wait_for_prewarm("t3").await;
     assert!(
         inner.warm_thread.lock().unwrap().is_none(),

@@ -1,7 +1,7 @@
 //! What a Claude query starts with: the `query()` option object and its environment.
 //!
 //! The SDK (in the helper, `helpers/sdk-host`) turns these into the CLI's argv, environment and
-//! `initialize` request, as it does for the T3 server. This module builds the same option object
+//! `initialize` request, as it does for the upstream server. This module builds the same option object
 //! `makeClaudeQueryOptions` in `ClaudeAdapterV2.ts` builds, and the environment
 //! `mergeClaudeProcessEnvironment`, `makeClaudeEnvironment` (`ClaudeHome.ts`),
 //! `claudeQueryEnvironment` and the query runner's `open` build. The SDK adds its own
@@ -23,7 +23,7 @@ use crate::helper::HelperCommand;
 use crate::launch_args;
 
 /// What `CLAUDE_HOST_SESSION_VARIABLES` in `ClaudeHome.ts` removes: a parent Claude Code
-/// session's ids, messaging socket and token, and effort. Plus `ELECTRON_RUN_AS_NODE` (T3).
+/// session's ids, messaging socket and token, and effort. Plus `ELECTRON_RUN_AS_NODE` (upstream).
 pub const REMOVED_ENV: &[&str] = &[
     "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
@@ -50,10 +50,10 @@ pub struct ClaudeConfig {
     pub binary: PathBuf,
     /// `homePath`: a custom `CLAUDE_CONFIG_DIR`. `None` keeps the inherited one.
     pub home_path: Option<PathBuf>,
-    /// The provider instance's own environment entries, applied after T3's changes. Values
+    /// The provider instance's own environment entries, applied after upstream's changes. Values
     /// may be secrets; its `Debug` prints names only.
     pub instance_env: InstanceEnv,
-    /// `launchArgs`, as stored (T3 does not trim them). Parsed per query
+    /// `launchArgs`, as stored (upstream does not trim them). Parsed per query
     /// (`makeClaudeQueryOptions`); probes and titles do not use them.
     pub launch_args: String,
     pub custom_models: crate::catalog::CustomModels,
@@ -61,17 +61,17 @@ pub struct ClaudeConfig {
     /// `buildRuntimeInstructions({ harness: "Claude Code" })`: the start of
     /// `systemPrompt.append`.
     pub append_system_prompt: Option<String>,
-    /// Added to `additionalDirectories` (T3 adds its attachments directory). Also where
-    /// attachments are read from, as `<dir>/<id><ext>` (T3's attachment store layout).
+    /// Added to `additionalDirectories` (upstream adds its attachments directory). Also where
+    /// attachments are read from, as `<dir>/<id><ext>` (upstream's attachment store layout).
     pub attachments_dir: Option<PathBuf>,
-    /// `settingSources`. `None` (as T3) passes none, so the CLI loads user, project and local
+    /// `settingSources`. `None` (as upstream) passes none, so the CLI loads user, project and local
     /// settings with their hooks and MCP helpers. `Some(vec![])` loads none.
     pub setting_sources: Option<Vec<String>>,
-    /// Ends an idle query after this long; the next turn resumes it. T3's session manager uses
+    /// Ends an idle query after this long; the next turn resumes it. Upstream's session manager uses
     /// 30 minutes. `None` keeps the query until the session closes.
     pub idle_timeout: Option<Duration>,
     /// How long background work (a running subagent, a pending continuation) may keep an idle
-    /// query alive. T3: 4 hours.
+    /// query alive. Upstream: 4 hours.
     pub idle_max_hold: Duration,
     /// Text appended to the system prompt when the session has a `conn` MCP server
     /// (`T3_CODE_ORCHESTRATION_INSTRUCTIONS` and the adapter's own texts in TS;
@@ -82,9 +82,9 @@ pub struct ClaudeConfig {
     pub device_instructions: Option<String>,
     /// The SDK helper. Default: [`HelperCommand::discover`].
     pub helper: HelperCommand,
-    /// Where the status probe runs the CLI (T3: its state folder). `None`: the server's cwd.
+    /// Where the status probe runs the CLI (upstream: its state folder). `None`: the server's cwd.
     pub status_cwd: Option<PathBuf>,
-    /// Runs the status probe. Off, the entry stays T3's pending one: checks that start a
+    /// Runs the status probe. Off, the entry stays upstream's pending one: checks that start a
     /// server set `CONN_CLAUDE_STATUS_PROBE=off`, so they never run this machine's `claude`.
     pub status_probe: bool,
     /// The Hub's model catalog, as the server received it last.
@@ -96,9 +96,9 @@ pub struct ClaudeConfig {
     pub effort_caps: std::sync::Arc<std::sync::Mutex<Vec<crate::status::EffortCap>>>,
 }
 
-/// T3's `DEFAULT_IDLE_TIMEOUT_MS`.
+/// Upstream's `DEFAULT_IDLE_TIMEOUT_MS`.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-/// T3's `DEFAULT_MAX_IDLE_PIN_MS`.
+/// Upstream's `DEFAULT_MAX_IDLE_PIN_MS`.
 pub const DEFAULT_IDLE_MAX_HOLD: Duration = Duration::from_secs(4 * 60 * 60);
 /// The MCP server name whose tools are allowed without asking.
 pub const CONN_MCP_SERVER: &str = "conn";
@@ -140,7 +140,7 @@ impl ClaudeConfig {
     }
 
     /// This configuration with the instance's `providerInstances[id]` entry applied, as the
-    /// T3 server's Claude driver builds its adapter (`ClaudeSettings`, `makeClaudeEnvironment`,
+    /// Upstream server's Claude driver builds its adapter (`ClaudeSettings`, `makeClaudeEnvironment`,
     /// `ClaudeAdapterV2` 13884-13890): `binaryPath` trimmed with `~` expanded (`claude` when
     /// empty), `homePath` expanded and made absolute, the instance environment, `launchArgs`.
     /// `None` is the default instance with no entry: the defaults.
@@ -365,7 +365,7 @@ pub struct QueryPolicy {
     pub downgraded: bool,
 }
 
-/// The runtime policy fields T3 reads (`ProviderAdapterV2RuntimePolicy`).
+/// The runtime policy fields upstream reads (`ProviderAdapterV2RuntimePolicy`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PolicyInput<'a> {
     pub runtime_mode: &'a str,
@@ -527,12 +527,12 @@ pub struct QueryInput {
     pub title: Option<String>,
     /// The session has the `conn` MCP server (its servers go in by `setMcpServers`).
     pub conn_mcp: bool,
-    /// That server offers the device tools: T3's device text follows the MCP text, and
+    /// That server offers the device tools: upstream's device text follows the MCP text, and
     /// subagents get it at their start.
     pub device_tools: bool,
     /// `allowedTools` after the MCP pre-approvals.
     pub allowed_tools: Option<Vec<String>>,
-    /// `promptSuggestions`. T3: off for delegated threads, else the user's setting.
+    /// `promptSuggestions`. Upstream: off for delegated threads, else the user's setting.
     pub prompt_suggestions: bool,
 }
 
@@ -547,10 +547,10 @@ pub fn device_text<'a>(config: &'a ClaudeConfig, input: &QueryInput) -> Option<&
 /// functions (`canUseTool`, `onUserDialog`, `onElicitation`), which the helper adds.
 ///
 /// `launch` is the instance's `launchArgs` as [`crate::launch_args::apply`] read them.
-/// Script entries the SDK runs through node; T3 does not scope them (`CLAUDE_SCRIPT_EXTENSIONS`).
+/// Script entries the SDK runs through node; upstream does not scope them (`CLAUDE_SCRIPT_EXTENSIONS`).
 const SCRIPT_EXTENSIONS: [&str; 5] = [".js", ".mjs", ".tsx", ".ts", ".jsx"];
 
-/// Puts the CLI in its own agent scope, as T3's `ClaudeAdapterV2` does: the SDK runs
+/// Puts the CLI in its own agent scope, as upstream's `ClaudeAdapterV2` does: the SDK runs
 /// `pathToClaudeCodeExecutable` with `executableArgs` before its own, so the scope's launcher
 /// becomes the executable. Returns the scope's unit.
 pub async fn scope_query(
@@ -790,7 +790,7 @@ pub fn query_options(
     Value::Object(options)
 }
 
-/// The CLI's environment (`options.env`), from the host's: T3's changes in order, then
+/// The CLI's environment (`options.env`), from the host's: upstream's changes in order, then
 /// `CONN_THREAD_ID`. `settings_entrypoint` is `env.CLAUDE_CODE_ENTRYPOINT` from Claude's user
 /// or managed settings, which wins over `conn` (`mergeClaudeProcessEnvironment`).
 pub fn query_env(
@@ -844,7 +844,7 @@ pub fn process_environment(
         .collect()
 }
 
-/// The config directory T3 reads Claude's settings from (`resolveClaudeConfigDirPath`).
+/// The config directory upstream reads Claude's settings from (`resolveClaudeConfigDirPath`).
 pub fn config_dir(config: &ClaudeConfig, env: &Map<String, Value>) -> PathBuf {
     if let Some(home) = &config.home_path {
         return home.clone();
@@ -1057,7 +1057,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// T3's `ClaudeAdapterV2`: a native CLI runs behind the scope's launcher through
+    /// Upstream's `ClaudeAdapterV2`: a native CLI runs behind the scope's launcher through
     /// `executableArgs`; a script entry is left to node.
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
@@ -1105,7 +1105,7 @@ mod tests {
             config.home_path,
             Some(PathBuf::from(format!("{home}/claude-low")))
         );
-        // T3 does not trim Claude's launch arguments.
+        // Upstream does not trim Claude's launch arguments.
         assert_eq!(config.launch_args, " --verbose ");
         assert_eq!(config.instance_env.get("SECRET"), Some("s3cret"));
         assert!(!format!("{config:?}").contains("s3cret"));
@@ -1363,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_text_follows_t3() {
+    fn mcp_text_follows_upstream() {
         let mut with_mcp = input(false);
         with_mcp.conn_mcp = true;
         let config = ClaudeConfig {
@@ -1379,7 +1379,7 @@ mod tests {
     }
 
     #[test]
-    fn env_drops_parent_session_and_sets_t3_entrypoint() {
+    fn env_drops_parent_session_and_sets_upstream_entrypoint() {
         let config = ClaudeConfig {
             home_path: Some("/claude-home".into()),
             ..config()
@@ -1395,7 +1395,7 @@ mod tests {
         assert_eq!(env["MCP_CONNECTION_NONBLOCKING"], "0");
         assert_eq!(env[AGENT_THREAD_ENV], "thread-1");
         assert_eq!(env["PATH"], "/bin");
-        // The SDK, not T3, decides about NODE_OPTIONS.
+        // The SDK, not upstream, decides about NODE_OPTIONS.
         assert_eq!(env["NODE_OPTIONS"], "--x");
         assert!(env.get("CLAUDECODE").is_none());
         let fresh = query_env(&config, "thread-1", false, host, Some("custom".into()));

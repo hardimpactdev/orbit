@@ -7,15 +7,15 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=server pill=target tone=amber
   participant C as HTTP<br/>API client
-  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  %% deviation: plain orbit-hub label instead of Rust handler / PHP passthrough — plain Orbit naming
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: Grant node access<br/>PUT /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}
   %%> Request:
   %%> - `PUT /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}` with node names
-  Note over G: Check WireGuard peer & Gateway authority<br/>claim edge lock
+  Note over G: Check WireGuard peer & Hub authority<br/>claim edge lock
   %%> Checks:
-  %%> - requires active WireGuard peer identity and Gateway authority (`403`)
+  %%> - requires active WireGuard peer identity and Hub authority (`403`)
   %%> - serializes concurrent grant/remove calls for the same `(consumer, serving)` edge
   alt allowed
     G->>D: Verify nodes & insert grant<br/>node_access

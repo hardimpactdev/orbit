@@ -1,4 +1,4 @@
-//! Gateway model forwarding. Only this process decrypts the upstream client key.
+//! Hub model forwarding. Only this process decrypts the upstream client key.
 //!
 //! The node's bootstrap snapshot reports `hub_credentials` when the Hub answers Fetch and Verify
 //! for it. A Mac keeps seed placeholders until this fact is true. Eligibility comes from a recorded
@@ -307,7 +307,7 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
             biased;
             _ = &mut cancel => (),
             () = shutting_down => (),
-            // A required responder: without it nodes lose their guards while the Gateway stays up.
+            // A required responder: without it nodes lose their guards while the Hub stays up.
             () = serve => orbit_hub_core::ready::fail(
                 "AI Router guard subscriptions",
                 "the subscription ended",

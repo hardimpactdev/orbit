@@ -288,7 +288,7 @@ class StaticLaneTests(unittest.TestCase):
     def test_static_validators_overlap_before_serial_builds_in_plan_order(self):
         import threading
         first = check.Step("orbit", "fmt", ".", ["cargo", "fmt", "--check"])
-        second = check.Step("gateway-inventory", "callers", ".", ["true"])
+        second = check.Step("hub-inventory", "callers", ".", ["true"])
         builds = [check.Step("orbit", label, ".", ["true"]) for label in ("clippy", "test")]
         finished = []
         ready = threading.Event()
@@ -309,8 +309,8 @@ class StaticLaneTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([s["step"] for s in report["steps"]], ["fmt", "callers", "clippy", "test"])
         for group, label in (("api-contract", "operations against docs/openapi.json"), ("orbit-docs", "flows check"),
-                             ("orbit-swamp", "proof coverage"), ("gateway-inventory", "inventory (no catalogue)"),
-                             ("gateway-inventory", "gate test names"), ("tooling", "actionlint")):
+                             ("orbit-swamp", "proof coverage"), ("hub-inventory", "inventory (no catalogue)"),
+                             ("hub-inventory", "gate test names"), ("tooling", "actionlint")):
             self.assertTrue(check.static_step(check.Step(group, label, ".", ["true"])))
         self.assertFalse(check.static_step(check.Step("orbit-docs", "flows build", ".", ["true"])))
 
@@ -339,7 +339,7 @@ class StaticLaneTests(unittest.TestCase):
             barrier.wait()
             return (124 if step.label == "callers" else 1), []
 
-        steps = [check.Step("gateway-inventory", label, ".", ["true"]) for label in ("callers", "gate test names")]
+        steps = [check.Step("hub-inventory", label, ".", ["true"]) for label in ("callers", "gate test names")]
         status, report = self.execute(steps, run)
         self.assertEqual((status, report["failures"]), (1, {"setup": 1, "check": 1}))
         self.assertEqual([s["failure"] for s in report["steps"]], ["setup", "check"])

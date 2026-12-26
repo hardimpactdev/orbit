@@ -7,10 +7,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use conn_desktop::orbit::gateway::{BoxFuture, GatewayMethod};
+use conn_desktop::orbit::hub::{BoxFuture, HubMethod};
 use conn_desktop::orbit::{
-    GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitProfileClient,
-    OrbitTasksClient, TasksInvalidation,
+    HubError, HubRequest, HubResponse, HubTransport, OrbitProfileClient, OrbitTasksClient,
+    TasksInvalidation,
 };
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ use super::browser_tabs::{
     settle_preview,
 };
 use super::{open_thread_browser, render_frames};
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::app::panel_route::{PreviewHealthProbe, PreviewProbeTransport, ProbeResponse};
 
 const THREAD: &str = "thread-selected";
@@ -112,11 +112,8 @@ impl RouteHub {
     }
 }
 
-impl GatewayTransport for RouteHub {
-    fn send(
-        &self,
-        request: GatewayRequest,
-    ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+impl HubTransport for RouteHub {
+    fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         let mut state = self.state();
         let response = if let Some(id) = request.path.strip_prefix("/tasks/") {
             let id: i64 = id.parse().expect("task id");
@@ -130,13 +127,13 @@ impl GatewayTransport for RouteHub {
                     json!({ "error": { "code": "http.404", "message": "gone" } }),
                 ))
             };
-            GatewayResponse {
+            HubResponse {
                 status,
                 body: body.to_string(),
             }
         } else {
             assert_eq!(request.path, format!("/profiles/{PROFILE}/settings"));
-            if request.method == GatewayMethod::Patch {
+            if request.method == HubMethod::Patch {
                 if let Some(race) = state.race.take() {
                     race(&mut state.section);
                     state.version += 1;
@@ -149,7 +146,7 @@ impl GatewayTransport for RouteHub {
                         "code": "conn.settings_version_conflict", "message": "conflict"
                     }});
                     return Box::pin(async move {
-                        Ok(GatewayResponse {
+                        Ok(HubResponse {
                             status: 409,
                             body: conflict.to_string(),
                         })
@@ -159,7 +156,7 @@ impl GatewayTransport for RouteHub {
                 state.version += 1;
                 state.patches += 1;
             }
-            GatewayResponse {
+            HubResponse {
                 status: 200,
                 body: Self::settings_body(&state),
             }
@@ -269,7 +266,7 @@ impl PreviewProbeTransport for Network {
 
 struct Fixture {
     window: AnyWindowHandle,
-    app: Entity<ConnApp>,
+    app: Entity<ConnMacApp>,
     hub: Arc<RouteHub>,
 }
 

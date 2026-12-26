@@ -6,7 +6,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=oauth tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP<br/>Conn Desktop · iOS (http_only)
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>github_app_oauth · github_oauth_states
   C->>G: Start user-to-server GitHub OAuth<br/>POST /api/v1/github/oauth/start
   Note over G: Check WireGuard caller, bound profile & OAuth config<br/>403 · 409 · no-store

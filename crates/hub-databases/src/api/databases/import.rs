@@ -1,6 +1,6 @@
 //! `database:import`: the caller uploads a PostgreSQL or MySQL dump (`.sql` or gzipped) as the request body; the
-//! Gateway streams it into the server node's in-bucket `<prefix>-in-<node>` ([`crate::objects`]), which only that node
-//! reads (through the Gateway's object relay), computing its SHA-256 and size as it goes, then sends one long
+//! Hub streams it into the server node's in-bucket `<prefix>-in-<node>` ([`crate::objects`]), which only that node
+//! reads (through the Hub's object relay), computing its SHA-256 and size as it goes, then sends one long
 //! `database.import` order. The agent loads the dump on its own order task, keeps the order alive with progress
 //! acknowledgements, and answers the load's result as the receipt. The job holds the server fence, the database and the
 //! object until the receipt arrives or the import's budget is spent; the object is deleted at the end, whatever the
@@ -9,7 +9,7 @@
 //! The Operation's result and error codes follow Orbit's `DatabaseImport::outcome`: success answers
 //! `{"exit_code": 0, "bytes_read", "tables"}`; a refusal or failure is `database.not_empty`,
 //! `database.import_login_failed`, `database.import_file_refused` or `database.import_failed`, its message ending in
-//! the `database_state`. The dump is never held whole in memory or written to the Gateway's disk.
+//! the `database_state`. The dump is never held whole in memory or written to the Hub's disk.
 
 use crate::operations::JobError;
 
@@ -254,7 +254,7 @@ fn store_unavailable(err: String) -> ApiError {
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "database.import_store_unavailable",
-        "the Gateway could not store the dump",
+        "the Hub could not store the dump",
     )
 }
 
@@ -327,7 +327,7 @@ fn outcome(result: &Value) -> JobResult {
 
 #[cfg(test)]
 mod tests {
-    use crate::api::tests::GatewayRequests as _;
+    use crate::api::tests::HubRequests as _;
     use axum::{body::BodyDataStream, http::Method};
     use laravel::Application;
     use tokio::io::AsyncReadExt as _;

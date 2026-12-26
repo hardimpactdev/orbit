@@ -18,7 +18,7 @@ use conn_contract::brief_proposal::ProposalObjective;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::gateway::GatewayError;
+use super::hub::HubError;
 use super::tasks::{TaskSummary, decode_error_envelope, decode_task_created};
 
 /// `task:create`'s title limit, in characters.
@@ -60,7 +60,7 @@ pub struct TaskDraftSubmission {
     /// The full lower-case commit `base_ref` pointed to.
     pub base_commit: Option<String>,
     pub excluded_changes: Option<Vec<String>>,
-    /// A private opaque reference to where the brief came from. Needs Gateway access.
+    /// A private opaque reference to where the brief came from. Needs Hub access.
     pub source_link: Option<String>,
 }
 
@@ -117,7 +117,7 @@ pub enum TaskSubmitError {
     #[error("{message}")]
     RepositoryMismatch { message: String },
     /// `403`: the caller may not submit this draft, with the Hub's code, such as
-    /// `node_access.required` for a source link without Gateway access.
+    /// `node_access.required` for a source link without Hub access.
     #[error("{message}")]
     Forbidden { code: String, message: String },
     /// Any other refusal. `status` is `0` when Conn refused the request before sending it.
@@ -128,7 +128,7 @@ pub enum TaskSubmitError {
         message: String,
     },
     /// No answer: a network failure, a timeout, or a proxy's `502`/`503`/`504` without the
-    /// Gateway's error body. The draft may or may not be saved; retry with the same
+    /// Hub's error body. The draft may or may not be saved; retry with the same
     /// `submission_id`.
     #[error("{message}")]
     Unreachable { message: String },
@@ -275,18 +275,18 @@ pub(crate) fn create_body(
 
 /// A transport failure: no answer is [`TaskSubmitError::Unreachable`]; a request the client
 /// refused to send never left, so it is a local [`TaskSubmitError::Rejected`].
-pub(crate) fn transport_error(error: GatewayError) -> TaskSubmitError {
+pub(crate) fn transport_error(error: HubError) -> TaskSubmitError {
     match error {
-        GatewayError::Timeout | GatewayError::Network(_) => TaskSubmitError::Unreachable {
-            message: format!("The Orbit Gateway did not answer: {error}"),
+        HubError::Timeout | HubError::Network(_) => TaskSubmitError::Unreachable {
+            message: format!("The Orbit Hub did not answer: {error}"),
         },
-        GatewayError::PathNotAllowed
-        | GatewayError::QueryNotAllowed
-        | GatewayError::InvalidRequest(_) => TaskSubmitError::Rejected {
-            status: 0,
-            code: None,
-            message: error.to_string(),
-        },
+        HubError::PathNotAllowed | HubError::QueryNotAllowed | HubError::InvalidRequest(_) => {
+            TaskSubmitError::Rejected {
+                status: 0,
+                code: None,
+                message: error.to_string(),
+            }
+        }
     }
 }
 
@@ -315,18 +315,18 @@ fn field_messages(details: Option<&Value>) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The Gateway's answer to one `task:create`: the saved task on `200` or `201`, or the refusal.
+/// The Hub's answer to one `task:create`: the saved task on `200` or `201`, or the refusal.
 pub(crate) fn decode_answer(status: u16, body: &str) -> Result<TaskSummary, TaskSubmitError> {
     let json = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
     if matches!(status, 200 | 201) {
         return decode_task_created(&json).ok_or_else(|| TaskSubmitError::Rejected {
             status,
             code: None,
-            message: "The Orbit Gateway sent an unexpected task-create response.".to_owned(),
+            message: "The Orbit Hub sent an unexpected task-create response.".to_owned(),
         });
     }
     let Some((code, message)) = decode_error_envelope(&json) else {
-        let message = format!("The Orbit Gateway answered {status}.");
+        let message = format!("The Orbit Hub answered {status}.");
         return Err(if matches!(status, 502..=504) {
             TaskSubmitError::Unreachable { message }
         } else {

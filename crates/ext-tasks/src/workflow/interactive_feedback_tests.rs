@@ -776,7 +776,7 @@ async fn interactive_linux_end_held_for_unsaved_work_keeps_the_copy_and_the_prev
     let group = interactive_idle().await;
     let fake = fake("awake").await;
     let binding = linux_interactive(&fake, &group).await;
-    *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
+    *fake.work_reply.lock().unwrap() = Some(Ok(conn_server_work(
         "dirty",
         &[checkout_row(
             orbit_proto::INSTANCE_WORKSPACE,
@@ -938,7 +938,7 @@ async fn task_objective_upgrade_adopts_an_already_dispatched_repair_once(_app: A
 }
 
 /// Dispatch with the pre-cutover prompt, then restore the child scope and its
-/// parent's stored command before the Gateway restarts.
+/// parent's stored command before the Hub restarts.
 async fn dispatched_legacy_repair(
     fake: &Arc<Fake>,
     checked_commit: Option<&str>,

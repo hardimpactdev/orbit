@@ -1,4 +1,4 @@
-//! Follows Conn's sidecar stream and forwards its observations to the Gateway.
+//! Follows Conn's sidecar stream and forwards its observations to the Hub.
 
 #[cfg(test)]
 mod delivery_tests;
@@ -67,7 +67,7 @@ const MAX_WAITS: usize = 64;
 /// Threads whose answered end event is remembered, at most.
 const ANSWERED: usize = 1024;
 const MAX_SNAPSHOT_EVENTS: usize = 16_384;
-/// The whole of one `task.work` call: the session and Station's read of up to 32 checkouts.
+/// The whole of one `task.work` call: the session and Conn Server's read of up to 32 checkouts.
 const WORK_DEADLINE: Duration = Duration::from_secs(20);
 pub use orbit_proto::conn::MAX_RECEIPT_BYTES;
 
@@ -172,8 +172,8 @@ impl<I> Relay<I> {
         .map_err(str::to_owned)
     }
 
-    /// Forwards one delivery to the owning Factory. Only host deliveries run the
-    /// blocking host Station lookup. Instance sessions never start a container.
+    /// Forwards one delivery to the owning Conn Server. Only host deliveries run the
+    /// blocking host Conn Server lookup. Instance sessions never start a container.
     pub async fn annotation_deliver(
         &self,
         call: AnnotationDeliver,
@@ -202,7 +202,7 @@ impl<I> Relay<I> {
 impl<I: Instances> Relay<I> {
     /// Sends the prompt and returns when Conn accepts it.
     pub async fn task_turn(&self, call: TaskTurn) -> Result<TaskTurnReply, String> {
-        // The Gateway call expires before the NATS reply permission does.
+        // The Hub call expires before the NATS reply permission does.
         tokio::time::timeout(PROMPT_DEADLINE, async {
             let session = self
                 .instances
@@ -235,7 +235,7 @@ impl<I: Instances> Relay<I> {
             .await)
     }
 
-    /// Reads Station's unsaved-work snapshot with a read-only sidecar session, within
+    /// Reads Conn Server's unsaved-work snapshot with a read-only sidecar session, within
     /// [`WORK_DEADLINE`]. It never starts or wakes the Instance: a parked one has no session and
     /// answers an error, which a caller must read as unknown work.
     pub async fn task_work(&self, call: TaskWork) -> Result<Work, String> {
@@ -278,7 +278,7 @@ impl<I: Instances> Relay<I> {
         Ok(self.instances.receipt(call.instance_id, &handoff).await)
     }
 
-    /// Reconcile the Gateway's complete inventory on startup, invalidation and NATS reconnect.
+    /// Reconcile the Hub's complete inventory on startup, invalidation and NATS reconnect.
     pub async fn follow(
         self: Arc<Self>,
         client: async_nats::Client,
@@ -608,7 +608,7 @@ async fn wait_settled(
     }
 }
 
-/// Where a relay stores its observations: the Gateway's JetStream subject.
+/// Where a relay stores its observations: the Hub's JetStream subject.
 trait Outbox: Sync {
     fn publish(&self, observation: &Observation) -> impl Future<Output = ()> + Send;
 }
@@ -2014,9 +2014,9 @@ mod tests {
         assert!(reply.activity.is_none());
     }
 
-    /// A Station whose `GET /api/orbit/work` answers `status` with `body`, checking the
+    /// A Conn Server whose `GET /api/orbit/work` answers `status` with `body`, checking the
     /// observe token.
-    async fn work_station(status: u16, body: serde_json::Value) -> String {
+    async fn work_conn_server(status: u16, body: serde_json::Value) -> String {
         use axum::{Json, Router, http::HeaderMap, http::StatusCode, routing::get};
 
         let router = Router::new().route(
@@ -2060,14 +2060,14 @@ mod tests {
 
     async fn task_work_from(status: u16, body: serde_json::Value) -> Result<Work, String> {
         let relay = Relay::new(
-            Observing(work_station(status, body).await),
+            Observing(work_conn_server(status, body).await),
             "/srv/workspace",
         )
         .unwrap();
         relay.task_work(TaskWork { instance_id: 7 }).await
     }
 
-    /// A clean checkout passes on as Station's clean row.
+    /// A clean checkout passes on as Conn Server's clean row.
     #[tokio::test]
     async fn task_work_passes_on_a_clean_checkout() {
         let work = task_work_from(
@@ -2141,7 +2141,7 @@ mod tests {
         assert_eq!(rows[2].ahead_of_upstream, 2);
     }
 
-    /// Station reports `clean` for a checkout that is not a repository and for an empty list.
+    /// Conn Server reports `clean` for a checkout that is not a repository and for an empty list.
     /// Both reach the caller as they are, so it can see that nothing was read.
     #[tokio::test]
     async fn task_work_keeps_a_non_repository_and_an_empty_list_unread() {
@@ -2202,10 +2202,10 @@ mod tests {
         );
     }
 
-    /// An unreachable Station, an error status, an unreadable or oversized body and a refused
+    /// An unreachable Conn Server, an error status, an unreadable or oversized body and a refused
     /// session are errors, never clean work.
     #[tokio::test]
-    async fn task_work_reports_an_unreachable_or_failing_station_as_an_error() {
+    async fn task_work_reports_an_unreachable_or_failing_conn_server_as_an_error() {
         // Nothing listens on a port that was just freed.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let closed = format!("http://{}", listener.local_addr().unwrap());

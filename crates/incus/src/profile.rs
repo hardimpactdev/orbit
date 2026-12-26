@@ -54,7 +54,7 @@ pub struct EnsureInput {
     /// Devices of the resource.
     #[serde(default)]
     pub devices: BTreeMap<String, BTreeMap<String, String>>,
-    /// Absolute host paths a folder disk may mount. The Gateway sends them.
+    /// Absolute host paths a folder disk may mount. The Hub sends them.
     #[serde(default)]
     pub host_sources: Vec<String>,
     /// Admitted configuration keys to remove from the profile if present.

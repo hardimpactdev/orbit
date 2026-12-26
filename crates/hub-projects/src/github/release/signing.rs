@@ -126,14 +126,14 @@ enum RunnerPolicy<'a> {
 /// Closed set of Orbit products enabled for production automatic Hub macOS signing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SigningProduct {
-    /// Agent Station (`Conn Server.app`, `.zip`).
-    AgentStation,
-    /// Darwin Technician standalone arm64 `orbit-agent` (`.tar.gz`).
-    DarwinTechnician,
+    /// Conn Server (`Conn Server.app`, `.zip`).
+    ConnServer,
+    /// Darwin Agent standalone arm64 `orbit-agent` (`.tar.gz`).
+    DarwinAgent,
     /// Conn Desktop (`Conn.app`, `.zip`).
-    Commander,
+    ConnMac,
     /// Orbit macOS menu-bar app (`Orbit.app`, `.zip`).
-    OrbitApp,
+    OrbitMacApp,
     /// Orbit Remote Control.app with its sealed helper.
     RemoteControl,
 }
@@ -148,7 +148,7 @@ pub struct ProductContract {
     /// by `verify_job`.
     pub verified_artifact_prefix: &'static str,
     /// Prefix of any internal staging artifact (never consumed by Hub; used only to detect
-    /// incomplete signing intent for Station).
+    /// incomplete signing intent for Conn Server).
     pub stage_artifact_prefix: Option<&'static str>,
     /// Exact job name in `.github/workflows/ci.yml` that builds the unsigned payload on a hosted Mac.
     pub build_job: &'static str,
@@ -161,11 +161,11 @@ pub struct ProductContract {
     pub verify_steps: &'static [&'static str],
     /// Exact readiness step for a non-eligible unpinned CEF bootstrap.
     pub unpinned_bootstrap_step: Option<&'static str>,
-    /// Whether `build_job` itself is unique to the new signing workflow (true for Station; false
-    /// for Darwin Technician because `Build orbit-agent for macOS` also ran historically).
+    /// Whether `build_job` itself is unique to the new signing workflow (true for Conn Server; false
+    /// for Darwin Agent because `Build orbit-agent for macOS` also ran historically).
     pub build_job_implies_signing_intent: bool,
-    /// Whether `build_job` runs strictly after `Checks verdict` (true for Station and Commander,
-    /// which build inside `apple-signing-inputs.yml`; false for Darwin Technician, whose
+    /// Whether `build_job` runs strictly after `Checks verdict` (true for Conn Server and Conn,
+    /// which build inside `apple-signing-inputs.yml`; false for Darwin Agent, whose
     /// `Build orbit-agent for macOS` runs in parallel with `Checks verdict` via `needs: [plan]`,
     /// while `attest_job` runs inside `apple-signing-inputs` only after BOTH `Checks verdict` and
     /// `build_job` succeed).
@@ -184,7 +184,7 @@ impl ProductContract {
     }
 }
 
-const AGENT_STATION_CONTRACT: ProductContract = ProductContract {
+const CONN_SERVER_CONTRACT: ProductContract = ProductContract {
     id: "agent-station",
     verified_artifact_prefix: "apple-signing-verified-conn-server-darwin-arm64",
     stage_artifact_prefix: Some("apple-signing-stage-conn-server-darwin-arm64"),
@@ -203,7 +203,7 @@ const AGENT_STATION_CONTRACT: ProductContract = ProductContract {
     max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
 };
 
-const DARWIN_TECHNICIAN_CONTRACT: ProductContract = ProductContract {
+const DARWIN_AGENT_CONTRACT: ProductContract = ProductContract {
     id: "darwin-technician",
     verified_artifact_prefix: "apple-signing-verified-agent-darwin-arm64",
     // `release-orbit-agent-darwin-arm64` also exists on historical commits predating
@@ -226,14 +226,14 @@ const DARWIN_TECHNICIAN_CONTRACT: ProductContract = ProductContract {
 
 /// Step inside `Verify Conn unsigned provenance` that positively authorizes signing ONLY for
 /// verified builds carrying the approved matching signed CEF release tuple (`cef_pin_status == "pinned"`).
-pub const COMMANDER_AUTHORIZE_STEP_NAME: &str = "Authorize pinned Conn signing input";
+pub const CONN_MAC_AUTHORIZE_STEP_NAME: &str = "Authorize pinned Conn signing input";
 
 /// Step inside `Verify Conn unsigned provenance` recorded ONLY for non-eligible
 /// `unpinned-bootstrap` builds (before a fixed CEF prerelease exists), with Authorize/Upload/Confirm
 /// skipped and zero verified Conn artifacts uploaded.
-pub const COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME: &str = "Record unpinned Conn bootstrap readiness";
+pub const CONN_MAC_UNPINNED_BOOTSTRAP_STEP_NAME: &str = "Record unpinned Conn bootstrap readiness";
 
-const COMMANDER_CONTRACT: ProductContract = ProductContract {
+const CONN_MAC_CONTRACT: ProductContract = ProductContract {
     id: "commander",
     verified_artifact_prefix: "apple-signing-verified-conn-darwin-arm64",
     stage_artifact_prefix: Some("apple-signing-stage-conn-darwin-arm64"),
@@ -242,11 +242,11 @@ const COMMANDER_CONTRACT: ProductContract = ProductContract {
     verify_job: "Apple signing inputs / Verify Conn unsigned provenance",
     verify_steps: &[
         "Verify Conn provenance and bundle",
-        COMMANDER_AUTHORIZE_STEP_NAME,
+        CONN_MAC_AUTHORIZE_STEP_NAME,
         "Upload verified Conn signing input",
         "Confirm verified Conn artifact record",
     ],
-    unpinned_bootstrap_step: Some(COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME),
+    unpinned_bootstrap_step: Some(CONN_MAC_UNPINNED_BOOTSTRAP_STEP_NAME),
     build_job_implies_signing_intent: true,
     build_after_checks_verdict: true,
     max_outer_zip_bytes: MAX_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
@@ -254,7 +254,7 @@ const COMMANDER_CONTRACT: ProductContract = ProductContract {
 };
 
 // The names that runs of commits before the workflow renames carry. The live workflow never writes them.
-const LEGACY_AGENT_STATION_CONTRACT: ProductContract = ProductContract {
+const LEGACY_CONN_SERVER_CONTRACT: ProductContract = ProductContract {
     verified_artifact_prefix: "apple-signing-verified-station-darwin-arm64",
     stage_artifact_prefix: Some("apple-signing-stage-station-darwin-arm64"),
     build_job: "Apple signing inputs / Build Station unsigned (macos-arm64)",
@@ -265,10 +265,10 @@ const LEGACY_AGENT_STATION_CONTRACT: ProductContract = ProductContract {
         "Upload verified Station signing input",
         "Confirm verified Station artifact record",
     ],
-    ..AGENT_STATION_CONTRACT
+    ..CONN_SERVER_CONTRACT
 };
 
-const LEGACY_DARWIN_TECHNICIAN_CONTRACT: ProductContract = ProductContract {
+const LEGACY_DARWIN_AGENT_CONTRACT: ProductContract = ProductContract {
     verified_artifact_prefix: "apple-signing-verified-technician-darwin-arm64",
     attest_job: "Apple signing inputs / Attest Darwin Technician provenance",
     verify_job: "Apple signing inputs / Verify Darwin Technician provenance",
@@ -277,10 +277,10 @@ const LEGACY_DARWIN_TECHNICIAN_CONTRACT: ProductContract = ProductContract {
         "Upload verified Darwin Technician signing input",
         "Confirm verified Darwin Technician artifact record",
     ],
-    ..DARWIN_TECHNICIAN_CONTRACT
+    ..DARWIN_AGENT_CONTRACT
 };
 
-const LEGACY_COMMANDER_CONTRACT: ProductContract = ProductContract {
+const LEGACY_CONN_MAC_CONTRACT: ProductContract = ProductContract {
     verified_artifact_prefix: "apple-signing-verified-commander-darwin-arm64",
     stage_artifact_prefix: Some("apple-signing-stage-commander-darwin-arm64"),
     build_job: "Apple signing inputs / Build Commander unsigned (macos-arm64)",
@@ -293,7 +293,7 @@ const LEGACY_COMMANDER_CONTRACT: ProductContract = ProductContract {
         "Confirm verified Commander artifact record",
     ],
     unpinned_bootstrap_step: Some("Record unpinned Commander bootstrap readiness"),
-    ..COMMANDER_CONTRACT
+    ..CONN_MAC_CONTRACT
 };
 
 const ORBIT_APP_CONTRACT: ProductContract = ProductContract {
@@ -338,10 +338,10 @@ impl SigningProduct {
     /// All closed products eligible for production automatic Hub macOS signing, in deterministic
     /// order.
     pub const ALL: [Self; 5] = [
-        Self::AgentStation,
-        Self::DarwinTechnician,
-        Self::Commander,
-        Self::OrbitApp,
+        Self::ConnServer,
+        Self::DarwinAgent,
+        Self::ConnMac,
+        Self::OrbitMacApp,
         Self::RemoteControl,
     ];
 
@@ -349,10 +349,10 @@ impl SigningProduct {
     #[must_use]
     pub const fn contract(self) -> &'static ProductContract {
         match self {
-            Self::AgentStation => &AGENT_STATION_CONTRACT,
-            Self::DarwinTechnician => &DARWIN_TECHNICIAN_CONTRACT,
-            Self::Commander => &COMMANDER_CONTRACT,
-            Self::OrbitApp => &ORBIT_APP_CONTRACT,
+            Self::ConnServer => &CONN_SERVER_CONTRACT,
+            Self::DarwinAgent => &DARWIN_AGENT_CONTRACT,
+            Self::ConnMac => &CONN_MAC_CONTRACT,
+            Self::OrbitMacApp => &ORBIT_APP_CONTRACT,
             Self::RemoteControl => &REMOTE_CONTROL_CONTRACT,
         }
     }
@@ -360,10 +360,10 @@ impl SigningProduct {
     // The complete older generation of names, for the products whose CI names changed.
     const fn legacy_contract(self) -> Option<&'static ProductContract> {
         match self {
-            Self::AgentStation => Some(&LEGACY_AGENT_STATION_CONTRACT),
-            Self::DarwinTechnician => Some(&LEGACY_DARWIN_TECHNICIAN_CONTRACT),
-            Self::Commander => Some(&LEGACY_COMMANDER_CONTRACT),
-            Self::OrbitApp | Self::RemoteControl => None,
+            Self::ConnServer => Some(&LEGACY_CONN_SERVER_CONTRACT),
+            Self::DarwinAgent => Some(&LEGACY_DARWIN_AGENT_CONTRACT),
+            Self::ConnMac => Some(&LEGACY_CONN_MAC_CONTRACT),
+            Self::OrbitMacApp | Self::RemoteControl => None,
         }
     }
 
@@ -632,7 +632,7 @@ static NONE_DISCOVERY: ProductDiscovery = ProductDiscovery::None;
 pub struct SigningInspection {
     pub branch_head: String,
     /// Ordered first-parent commits on the inspected branch, newest first (`[0] == branch_head`).
-    /// Used to prove whether the signing node's running Technician revision equals or descends
+    /// Used to prove whether the signing node's running Orbit Agent revision equals or descends
     /// from a verified commit on protected `main`.
     pub main_commits: Vec<String>,
     pub discoveries: BTreeMap<String, ProductDiscovery>,
@@ -908,7 +908,7 @@ struct WorkflowArtifact {
 }
 
 /// Bounded memoization capacity for immutable completed `(run_id, run_attempt)` runs recording
-/// per-product signing intent `(agent_station, darwin_technician)` so repeated wakes skip
+/// per-product signing intent `(conn_server, darwin_agent)` so repeated wakes skip
 /// unrelated completed commits without extra GitHub API calls while ALWAYS re-reading any
 /// candidate needed for dispatch fresh from GitHub.
 const MAX_RUN_INTENT_CACHE_ENTRIES: usize = 64;
@@ -2093,7 +2093,7 @@ fn verify_contract_in_run(
         Err(err) => return ProductDiscovery::Rejected(err),
     };
 
-    // For pinned Commander builds, refuse if the mutually exclusive unpinned-bootstrap step also
+    // For pinned Conn builds, refuse if the mutually exclusive unpinned-bootstrap step also
     // ran/succeeded in the same verify job.
     if !bootstrap
         && let Some(bootstrap_step) = contract.unpinned_bootstrap_step.as_deref()
@@ -2916,19 +2916,19 @@ mod tests {
         let now = Utc::now();
         for (product, old, new, target) in [
             (
-                SigningProduct::AgentStation,
+                SigningProduct::ConnServer,
                 "Station",
                 "Conn Server",
                 "conn-server-darwin-arm64",
             ),
             (
-                SigningProduct::DarwinTechnician,
+                SigningProduct::DarwinAgent,
                 "Darwin Technician",
                 "Orbit Agent",
                 "agent-darwin-arm64",
             ),
             (
-                SigningProduct::Commander,
+                SigningProduct::ConnMac,
                 "Commander",
                 "Conn",
                 "conn-darwin-arm64",
@@ -3052,13 +3052,13 @@ mod tests {
                 let mixed = [artifacts[0].clone(), artifact(&format!("{prefix}-42-2"))];
                 rejects(&renamed, &mixed);
             }
-            if product == SigningProduct::Commander {
+            if product == SigningProduct::ConnMac {
                 let mut mixed = renamed.clone();
                 mixed[3].steps[1].name = legacy.verify_steps[1].into();
                 rejects(&mixed, &artifacts);
                 let steps = &mut renamed[3].steps;
                 steps.push(WorkflowStep {
-                    name: COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME.into(),
+                    name: CONN_MAC_UNPINNED_BOOTSTRAP_STEP_NAME.into(),
                     status: "completed".into(),
                     conclusion: Some("success".into()),
                 });
@@ -3114,7 +3114,7 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn discovers_verified_station_and_technician_candidates_and_rejects_defects(
+    async fn discovers_verified_conn_server_and_agent_candidates_and_rejects_defects(
         _app: laravel::Application,
     ) {
         let run_id = 5001;
@@ -3136,7 +3136,7 @@ mod tests {
                 run_id,
                 1,
                 COMMIT_A,
-                AGENT_STATION_CONTRACT.build_job,
+                CONN_SERVER_CONTRACT.build_job,
                 "xcode-27",
                 10,
                 30,
@@ -3147,7 +3147,7 @@ mod tests {
                 run_id,
                 1,
                 COMMIT_A,
-                AGENT_STATION_CONTRACT.attest_job,
+                CONN_SERVER_CONTRACT.attest_job,
                 "ubuntu-24.04",
                 30,
                 40,
@@ -3158,18 +3158,18 @@ mod tests {
                 run_id,
                 1,
                 COMMIT_A,
-                AGENT_STATION_CONTRACT.verify_job,
+                CONN_SERVER_CONTRACT.verify_job,
                 "ubuntu-24.04",
                 40,
                 50,
-                AGENT_STATION_CONTRACT.verify_steps,
+                CONN_SERVER_CONTRACT.verify_steps,
             ),
             make_job(
                 21,
                 run_id,
                 1,
                 COMMIT_A,
-                DARWIN_TECHNICIAN_CONTRACT.build_job,
+                DARWIN_AGENT_CONTRACT.build_job,
                 "xcode-27",
                 10,
                 35,
@@ -3180,7 +3180,7 @@ mod tests {
                 run_id,
                 1,
                 COMMIT_A,
-                DARWIN_TECHNICIAN_CONTRACT.attest_job,
+                DARWIN_AGENT_CONTRACT.attest_job,
                 "ubuntu-24.04",
                 35,
                 45,
@@ -3191,11 +3191,11 @@ mod tests {
                 run_id,
                 1,
                 COMMIT_A,
-                DARWIN_TECHNICIAN_CONTRACT.verify_job,
+                DARWIN_AGENT_CONTRACT.verify_job,
                 "ubuntu-24.04",
                 45,
                 55,
-                DARWIN_TECHNICIAN_CONTRACT.verify_steps,
+                DARWIN_AGENT_CONTRACT.verify_steps,
             ),
             make_job(
                 99,
@@ -3235,7 +3235,7 @@ mod tests {
                 901,
                 run_id,
                 COMMIT_A,
-                &AGENT_STATION_CONTRACT.verified_artifact_name(run_id, 1),
+                &CONN_SERVER_CONTRACT.verified_artifact_name(run_id, 1),
                 4096,
                 &sample_digest(0xaa),
                 45,
@@ -3245,7 +3245,7 @@ mod tests {
                 902,
                 run_id,
                 COMMIT_A,
-                &DARWIN_TECHNICIAN_CONTRACT.verified_artifact_name(run_id, 1),
+                &DARWIN_AGENT_CONTRACT.verified_artifact_name(run_id, 1),
                 2048,
                 &sample_digest(0xbb),
                 50,
@@ -3344,26 +3344,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(inspection.branch_head, COMMIT_A);
-        let ProductDiscovery::Candidate(station) =
-            inspection.get_product(SigningProduct::AgentStation).clone()
+        let ProductDiscovery::Candidate(conn_server) =
+            inspection.get_product(SigningProduct::ConnServer).clone()
         else {
             panic!(
-                "expected station candidate: {:?}",
-                inspection.get_product(SigningProduct::AgentStation)
+                "expected Conn Server candidate: {:?}",
+                inspection.get_product(SigningProduct::ConnServer)
             );
         };
-        assert_eq!(station.artifact_id, 901);
+        assert_eq!(conn_server.artifact_id, 901);
         assert_eq!(
-            station.artifact_name,
+            conn_server.artifact_name,
             "apple-signing-verified-conn-server-darwin-arm64-5001-1"
         );
-        let ProductDiscovery::Candidate(tech) = inspection
-            .get_product(SigningProduct::DarwinTechnician)
-            .clone()
+        let ProductDiscovery::Candidate(tech) =
+            inspection.get_product(SigningProduct::DarwinAgent).clone()
         else {
             panic!(
-                "expected technician candidate: {:?}",
-                inspection.get_product(SigningProduct::DarwinTechnician)
+                "expected Orbit Agent candidate: {:?}",
+                inspection.get_product(SigningProduct::DarwinAgent)
             );
         };
         assert_eq!(tech.artifact_id, 902);
@@ -3381,7 +3380,7 @@ mod tests {
         let mut post_verify = parsed_artifacts.clone();
         post_verify[2].updated_at = base_time() + TimeDelta::seconds(51);
         let res = verify_product_in_run(
-            SigningProduct::AgentStation,
+            SigningProduct::ConnServer,
             &parsed_run,
             COMMIT_A,
             true,
@@ -3398,7 +3397,7 @@ mod tests {
         let mut pre_verify = parsed_artifacts.clone();
         pre_verify[2].created_at = base_time() + TimeDelta::seconds(39);
         let res = verify_product_in_run(
-            SigningProduct::AgentStation,
+            SigningProduct::ConnServer,
             &parsed_run,
             COMMIT_A,
             true,
@@ -3415,7 +3414,7 @@ mod tests {
         let mut missing_step_jobs = parsed_jobs.clone();
         missing_step_jobs[3].steps.pop();
         let res = verify_product_in_run(
-            SigningProduct::AgentStation,
+            SigningProduct::ConnServer,
             &parsed_run,
             COMMIT_A,
             true,
@@ -3432,7 +3431,7 @@ mod tests {
         let mut self_hosted_jobs = parsed_jobs.clone();
         self_hosted_jobs[1].labels = vec!["self-hosted".into(), "orbit-mini-vm".into()];
         let res = verify_product_in_run(
-            SigningProduct::AgentStation,
+            SigningProduct::ConnServer,
             &parsed_run,
             COMMIT_A,
             true,
@@ -3449,7 +3448,7 @@ mod tests {
         let mut expired_artifacts = parsed_artifacts.clone();
         expired_artifacts[2].expired = true;
         let res = verify_product_in_run(
-            SigningProduct::AgentStation,
+            SigningProduct::ConnServer,
             &parsed_run,
             COMMIT_A,
             true,
@@ -3532,7 +3531,7 @@ mod tests {
                 run_id,
                 1,
                 COMMIT_A,
-                AGENT_STATION_CONTRACT.build_job,
+                CONN_SERVER_CONTRACT.build_job,
                 "xcode-27",
                 10,
                 30,
@@ -3543,7 +3542,7 @@ mod tests {
                 run_id,
                 1,
                 COMMIT_A,
-                AGENT_STATION_CONTRACT.attest_job,
+                CONN_SERVER_CONTRACT.attest_job,
                 "ubuntu-24.04",
                 30,
                 40,
@@ -3554,11 +3553,11 @@ mod tests {
                 run_id,
                 1,
                 COMMIT_A,
-                AGENT_STATION_CONTRACT.verify_job,
+                CONN_SERVER_CONTRACT.verify_job,
                 "ubuntu-24.04",
                 40,
                 50,
-                AGENT_STATION_CONTRACT.verify_steps,
+                CONN_SERVER_CONTRACT.verify_steps,
             ),
             make_job(
                 99,
@@ -3576,7 +3575,7 @@ mod tests {
             9901,
             run_id,
             COMMIT_A,
-            &AGENT_STATION_CONTRACT.verified_artifact_name(run_id, 1),
+            &CONN_SERVER_CONTRACT.verified_artifact_name(run_id, 1),
             zip_payload.len() as u64,
             &zip_digest,
             45,
@@ -3690,12 +3689,12 @@ mod tests {
         assert!(inspection.is_same_or_descendant_on_main(COMMIT_A, COMMIT_A));
         assert!(!inspection.is_same_or_descendant_on_main(COMMIT_B, COMMIT_A));
         let ProductDiscovery::Candidate(cand) =
-            inspection.get_product(SigningProduct::AgentStation).clone()
+            inspection.get_product(SigningProduct::ConnServer).clone()
         else {
-            panic!("expected verified station candidate");
+            panic!("expected verified Conn Server candidate");
         };
         assert_eq!(
-            inspection.get_product(SigningProduct::DarwinTechnician),
+            inspection.get_product(SigningProduct::DarwinAgent),
             &ProductDiscovery::None
         );
 
@@ -3766,11 +3765,11 @@ mod tests {
             run_id,
             1,
             COMMIT_A,
-            AGENT_STATION_CONTRACT.verify_job,
+            CONN_SERVER_CONTRACT.verify_job,
             "ubuntu-24.04",
             40,
             50,
-            AGENT_STATION_CONTRACT.verify_steps,
+            CONN_SERVER_CONTRACT.verify_steps,
         )];
         let hist_run = make_run(7002, 59, 1, COMMIT_B);
         let hist_jobs = vec![
@@ -3790,7 +3789,7 @@ mod tests {
                 7002,
                 1,
                 COMMIT_B,
-                DARWIN_TECHNICIAN_CONTRACT.build_job,
+                DARWIN_AGENT_CONTRACT.build_job,
                 "xcode-27",
                 10,
                 30,
@@ -3919,15 +3918,15 @@ mod tests {
             )
             .await
             .unwrap();
-        // Attempt 1 succeeded in the list, but authoritative attempt 2 failed -> Station rejected!
+        // Attempt 1 succeeded in the list, but authoritative attempt 2 failed -> Conn Server rejected!
         assert!(matches!(
-            inspection.get_product(SigningProduct::AgentStation),
+            inspection.get_product(SigningProduct::ConnServer),
             ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_run_unsuccessful"
         ));
         // Historical COMMIT_B only had `Build orbit-agent for macOS` + `release-orbit-agent-darwin-arm64`
         // without any signing jobs/verified artifacts -> ignored cleanly as None!
         assert_eq!(
-            inspection.get_product(SigningProduct::DarwinTechnician),
+            inspection.get_product(SigningProduct::DarwinAgent),
             &ProductDiscovery::None
         );
     }
@@ -3936,45 +3935,45 @@ mod tests {
     async fn ignores_skipped_inactive_target_jobs_and_discovers_older_active_product(
         _app: laravel::Application,
     ) {
-        let mut skipped_station_build = make_job(
+        let mut skipped_conn_server_build = make_job(
             21,
             8001,
             1,
             COMMIT_A,
-            AGENT_STATION_CONTRACT.build_job,
+            CONN_SERVER_CONTRACT.build_job,
             "xcode-27",
             10,
             10,
             &[],
         );
-        skipped_station_build["conclusion"] = json!("skipped");
-        let mut skipped_station_attest = make_job(
+        skipped_conn_server_build["conclusion"] = json!("skipped");
+        let mut skipped_conn_server_attest = make_job(
             22,
             8001,
             1,
             COMMIT_A,
-            AGENT_STATION_CONTRACT.attest_job,
+            CONN_SERVER_CONTRACT.attest_job,
             "ubuntu-24.04",
             10,
             10,
             &[],
         );
-        skipped_station_attest["conclusion"] = json!("skipped");
-        let mut skipped_station_verify = make_job(
+        skipped_conn_server_attest["conclusion"] = json!("skipped");
+        let mut skipped_conn_server_verify = make_job(
             23,
             8001,
             1,
             COMMIT_A,
-            AGENT_STATION_CONTRACT.verify_job,
+            CONN_SERVER_CONTRACT.verify_job,
             "ubuntu-24.04",
             10,
             10,
             &[],
         );
-        skipped_station_verify["conclusion"] = json!("skipped");
+        skipped_conn_server_verify["conclusion"] = json!("skipped");
 
-        // Newer COMMIT_A built & verified Darwin Technician, while GitHub emitted completed/skipped
-        // Station signing jobs because Station did not change on COMMIT_A.
+        // Newer COMMIT_A built & verified Darwin Agent, while GitHub emitted completed/skipped
+        // Conn Server signing jobs because Conn Server did not change on COMMIT_A.
         let run_a = make_run(8001, 70, 1, COMMIT_A);
         let jobs_a = vec![
             make_job(
@@ -3993,7 +3992,7 @@ mod tests {
                 8001,
                 1,
                 COMMIT_A,
-                DARWIN_TECHNICIAN_CONTRACT.build_job,
+                DARWIN_AGENT_CONTRACT.build_job,
                 "xcode-27",
                 10,
                 30,
@@ -4004,7 +4003,7 @@ mod tests {
                 8001,
                 1,
                 COMMIT_A,
-                DARWIN_TECHNICIAN_CONTRACT.attest_job,
+                DARWIN_AGENT_CONTRACT.attest_job,
                 "ubuntu-24.04",
                 30,
                 40,
@@ -4015,15 +4014,15 @@ mod tests {
                 8001,
                 1,
                 COMMIT_A,
-                DARWIN_TECHNICIAN_CONTRACT.verify_job,
+                DARWIN_AGENT_CONTRACT.verify_job,
                 "ubuntu-24.04",
                 40,
                 50,
-                DARWIN_TECHNICIAN_CONTRACT.verify_steps,
+                DARWIN_AGENT_CONTRACT.verify_steps,
             ),
-            skipped_station_build,
-            skipped_station_attest,
-            skipped_station_verify,
+            skipped_conn_server_build,
+            skipped_conn_server_attest,
+            skipped_conn_server_verify,
             make_job(
                 19,
                 8001,
@@ -4040,20 +4039,20 @@ mod tests {
             9101,
             8001,
             COMMIT_A,
-            &DARWIN_TECHNICIAN_CONTRACT.verified_artifact_name(8001, 1),
+            &DARWIN_AGENT_CONTRACT.verified_artifact_name(8001, 1),
             2048,
             &sample_digest(0xaa),
             45,
             46,
         )];
 
-        // Older COMMIT_B built & verified Agent Station, with skipped Darwin Technician jobs.
+        // Older COMMIT_B built & verified Conn Server, with skipped Darwin Agent jobs.
         let mut skipped_tech_verify = make_job(
             35,
             8000,
             1,
             COMMIT_B,
-            DARWIN_TECHNICIAN_CONTRACT.verify_job,
+            DARWIN_AGENT_CONTRACT.verify_job,
             "ubuntu-24.04",
             10,
             10,
@@ -4078,7 +4077,7 @@ mod tests {
                 8000,
                 1,
                 COMMIT_B,
-                AGENT_STATION_CONTRACT.build_job,
+                CONN_SERVER_CONTRACT.build_job,
                 "xcode-27",
                 10,
                 30,
@@ -4089,7 +4088,7 @@ mod tests {
                 8000,
                 1,
                 COMMIT_B,
-                AGENT_STATION_CONTRACT.attest_job,
+                CONN_SERVER_CONTRACT.attest_job,
                 "ubuntu-24.04",
                 30,
                 40,
@@ -4100,11 +4099,11 @@ mod tests {
                 8000,
                 1,
                 COMMIT_B,
-                AGENT_STATION_CONTRACT.verify_job,
+                CONN_SERVER_CONTRACT.verify_job,
                 "ubuntu-24.04",
                 40,
                 50,
-                AGENT_STATION_CONTRACT.verify_steps,
+                CONN_SERVER_CONTRACT.verify_steps,
             ),
             skipped_tech_verify,
             make_job(
@@ -4123,7 +4122,7 @@ mod tests {
             9100,
             8000,
             COMMIT_B,
-            &AGENT_STATION_CONTRACT.verified_artifact_name(8000, 1),
+            &CONN_SERVER_CONTRACT.verified_artifact_name(8000, 1),
             4096,
             &sample_digest(0xbb),
             45,
@@ -4268,22 +4267,22 @@ mod tests {
             .await
             .unwrap();
 
-        // Skipped Station jobs on newer COMMIT_A MUST NOT hide active Station on older COMMIT_B!
-        match inspection.get_product(SigningProduct::DarwinTechnician) {
+        // Skipped Conn Server jobs on newer COMMIT_A MUST NOT hide active Conn Server on older COMMIT_B!
+        match inspection.get_product(SigningProduct::DarwinAgent) {
             ProductDiscovery::Candidate(tech) => {
                 assert_eq!(tech.source_commit, COMMIT_A);
                 assert_eq!(tech.run_id, 8001);
                 assert_eq!(tech.artifact_id, 9101);
             }
-            other => panic!("expected Technician candidate from COMMIT_A, got {other:?}"),
+            other => panic!("expected Orbit Agent candidate from COMMIT_A, got {other:?}"),
         }
-        match inspection.get_product(SigningProduct::AgentStation) {
-            ProductDiscovery::Candidate(station) => {
-                assert_eq!(station.source_commit, COMMIT_B);
-                assert_eq!(station.run_id, 8000);
-                assert_eq!(station.artifact_id, 9100);
+        match inspection.get_product(SigningProduct::ConnServer) {
+            ProductDiscovery::Candidate(conn_server) => {
+                assert_eq!(conn_server.source_commit, COMMIT_B);
+                assert_eq!(conn_server.run_id, 8000);
+                assert_eq!(conn_server.artifact_id, 9100);
             }
-            other => panic!("expected Station candidate from older COMMIT_B, got {other:?}"),
+            other => panic!("expected Conn Server candidate from older COMMIT_B, got {other:?}"),
         }
     }
 
@@ -4298,8 +4297,8 @@ mod tests {
         let per_commit_calls = Arc::new(AtomicUsize::new(0));
         let tech_attempt = Arc::new(AtomicU32::new(1));
 
-        // History: COMMIT_C (unrelated docs push, no signing intent) -> COMMIT_A (Technician only)
-        // -> COMMIT_B (Station only).
+        // History: COMMIT_C (unrelated docs push, no signing intent) -> COMMIT_A (Orbit Agent only)
+        // -> COMMIT_B (Conn Server only).
         let run_c = make_run(9003, 83, 1, COMMIT_C);
         let jobs_c = vec![
             make_job(
@@ -4344,7 +4343,7 @@ mod tests {
                     9002,
                     attempt,
                     COMMIT_A,
-                    DARWIN_TECHNICIAN_CONTRACT.build_job,
+                    DARWIN_AGENT_CONTRACT.build_job,
                     "xcode-27",
                     10,
                     30,
@@ -4355,7 +4354,7 @@ mod tests {
                     9002,
                     attempt,
                     COMMIT_A,
-                    DARWIN_TECHNICIAN_CONTRACT.attest_job,
+                    DARWIN_AGENT_CONTRACT.attest_job,
                     "ubuntu-24.04",
                     30,
                     40,
@@ -4366,11 +4365,11 @@ mod tests {
                     9002,
                     attempt,
                     COMMIT_A,
-                    DARWIN_TECHNICIAN_CONTRACT.verify_job,
+                    DARWIN_AGENT_CONTRACT.verify_job,
                     "ubuntu-24.04",
                     40,
                     50,
-                    DARWIN_TECHNICIAN_CONTRACT.verify_steps,
+                    DARWIN_AGENT_CONTRACT.verify_steps,
                 ),
                 make_job(
                     19,
@@ -4404,7 +4403,7 @@ mod tests {
                 9001,
                 1,
                 COMMIT_B,
-                AGENT_STATION_CONTRACT.build_job,
+                CONN_SERVER_CONTRACT.build_job,
                 "xcode-27",
                 10,
                 30,
@@ -4415,7 +4414,7 @@ mod tests {
                 9001,
                 1,
                 COMMIT_B,
-                AGENT_STATION_CONTRACT.attest_job,
+                CONN_SERVER_CONTRACT.attest_job,
                 "ubuntu-24.04",
                 30,
                 40,
@@ -4426,11 +4425,11 @@ mod tests {
                 9001,
                 1,
                 COMMIT_B,
-                AGENT_STATION_CONTRACT.verify_job,
+                CONN_SERVER_CONTRACT.verify_job,
                 "ubuntu-24.04",
                 40,
                 50,
-                AGENT_STATION_CONTRACT.verify_steps,
+                CONN_SERVER_CONTRACT.verify_steps,
             ),
             make_job(
                 39,
@@ -4448,7 +4447,7 @@ mod tests {
             9901,
             9001,
             COMMIT_B,
-            &AGENT_STATION_CONTRACT.verified_artifact_name(9001, 1),
+            &CONN_SERVER_CONTRACT.verified_artifact_name(9001, 1),
             4096,
             &sample_digest(0xdd),
             45,
@@ -4557,7 +4556,7 @@ mod tests {
                         9900 + i64::from(attempt),
                         9002,
                         COMMIT_A,
-                        &DARWIN_TECHNICIAN_CONTRACT.verified_artifact_name(9002, attempt),
+                        &DARWIN_AGENT_CONTRACT.verified_artifact_name(9002, attempt),
                         2048,
                         &sample_digest(0xe0 + attempt as u8),
                         45,
@@ -4646,19 +4645,19 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(first.get_product(SigningProduct::DarwinTechnician), ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_A)
+            matches!(first.get_product(SigningProduct::DarwinAgent), ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_A)
         );
         assert!(
-            matches!(first.get_product(SigningProduct::AgentStation), ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_B)
+            matches!(first.get_product(SigningProduct::ConnServer), ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_B)
         );
         assert!(per_commit_calls.load(Ordering::SeqCst) >= 6);
 
-        // 2. Steady-state wake with settled watermarks on A (Technician) and B (Station):
+        // 2. Steady-state wake with settled watermarks on A (Orbit Agent) and B (Conn Server):
         //    C is memoized as no-intent, A & B stop at settled watermarks -> ZERO per-commit calls!
         per_commit_calls.store(0, Ordering::SeqCst);
         let mut watermarks = SigningSettledWatermarks::default();
         watermarks.insert(
-            SigningProduct::AgentStation.id(),
+            SigningProduct::ConnServer.id(),
             SigningWatermark {
                 source_commit: COMMIT_B.into(),
                 run_id: 9001,
@@ -4666,7 +4665,7 @@ mod tests {
             },
         );
         watermarks.insert(
-            SigningProduct::DarwinTechnician.id(),
+            SigningProduct::DarwinAgent.id(),
             SigningWatermark {
                 source_commit: COMMIT_A.into(),
                 run_id: 9002,
@@ -4678,19 +4677,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            steady.get_product(SigningProduct::AgentStation),
+            steady.get_product(SigningProduct::ConnServer),
             &ProductDiscovery::None
         );
         assert_eq!(
-            steady.get_product(SigningProduct::DarwinTechnician),
+            steady.get_product(SigningProduct::DarwinAgent),
             &ProductDiscovery::None
         );
         assert_eq!(
-            steady.get_product(SigningProduct::Commander),
+            steady.get_product(SigningProduct::ConnMac),
             &ProductDiscovery::None
         );
         assert_eq!(
-            steady.get_product(SigningProduct::OrbitApp),
+            steady.get_product(SigningProduct::OrbitMacApp),
             &ProductDiscovery::None
         );
         assert_eq!(
@@ -4703,24 +4702,24 @@ mod tests {
             "steady-state wake with settled watermarks + memoized no-intent head must make zero per-commit calls"
         );
 
-        // 3. Unsettled Station (watermark None) + settled Technician on A:
-        //    C (no intent) and A (Technician-only, Station=false) are both skipped from cache,
-        //    while Station candidate on B is STILL freshly re-read from GitHub before dispatch!
+        // 3. Unsettled Conn Server (watermark None) + settled Orbit Agent on A:
+        //    C (no intent) and A (Orbit Agent-only, Conn Server=false) are both skipped from cache,
+        //    while Conn Server candidate on B is STILL freshly re-read from GitHub before dispatch!
         per_commit_calls.store(0, Ordering::SeqCst);
         let mut partial_wm = SigningSettledWatermarks::default();
-        if let Some(wm) = watermarks.get(SigningProduct::DarwinTechnician.id()) {
-            partial_wm.insert(SigningProduct::DarwinTechnician.id(), wm.clone());
+        if let Some(wm) = watermarks.get(SigningProduct::DarwinAgent.id()) {
+            partial_wm.insert(SigningProduct::DarwinAgent.id(), wm.clone());
         }
         let partial = source
             .inspect(&contracts, &partial_wm, Utc::now())
             .await
             .unwrap();
         assert_eq!(
-            partial.get_product(SigningProduct::DarwinTechnician),
+            partial.get_product(SigningProduct::DarwinAgent),
             &ProductDiscovery::None
         );
         assert!(
-            matches!(partial.get_product(SigningProduct::AgentStation), ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_B)
+            matches!(partial.get_product(SigningProduct::ConnServer), ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_B)
         );
         assert_eq!(
             per_commit_calls.load(Ordering::SeqCst),
@@ -4736,10 +4735,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            rerun.get_product(SigningProduct::AgentStation),
+            rerun.get_product(SigningProduct::ConnServer),
             &ProductDiscovery::None
         );
-        match rerun.get_product(SigningProduct::DarwinTechnician) {
+        match rerun.get_product(SigningProduct::DarwinAgent) {
             ProductDiscovery::Candidate(cand) => {
                 assert_eq!(cand.source_commit, COMMIT_A);
                 assert_eq!(cand.run_id, 9002);
@@ -4747,7 +4746,7 @@ mod tests {
                 assert_eq!(cand.artifact_id, 9902);
             }
             other => {
-                panic!("expected fresh Technician rerun candidate on attempt 2, got {other:?}")
+                panic!("expected fresh Orbit Agent rerun candidate on attempt 2, got {other:?}")
             }
         }
         assert_eq!(
@@ -4758,7 +4757,7 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn discovers_commander_independently_with_separate_watermark_skipped_jobs_and_rejects_defects(
+    async fn discovers_conn_mac_independently_with_separate_watermark_skipped_jobs_and_rejects_defects(
         _app: laravel::Application,
     ) {
         use std::sync::Arc;
@@ -4766,13 +4765,13 @@ mod tests {
 
         let per_commit_calls = Arc::new(AtomicUsize::new(0));
 
-        // Newer COMMIT_A built Station while GitHub emitted completed/skipped Commander jobs.
+        // Newer COMMIT_A built Conn Server while GitHub emitted completed/skipped Conn jobs.
         let mut skipped_cmd_build = make_job(
             41,
             9501,
             1,
             COMMIT_A,
-            COMMANDER_CONTRACT.build_job,
+            CONN_MAC_CONTRACT.build_job,
             "xcode-27",
             10,
             10,
@@ -4784,7 +4783,7 @@ mod tests {
             9501,
             1,
             COMMIT_A,
-            COMMANDER_CONTRACT.verify_job,
+            CONN_MAC_CONTRACT.verify_job,
             "ubuntu-24.04",
             10,
             10,
@@ -4809,7 +4808,7 @@ mod tests {
                 9501,
                 1,
                 COMMIT_A,
-                AGENT_STATION_CONTRACT.build_job,
+                CONN_SERVER_CONTRACT.build_job,
                 "xcode-27",
                 10,
                 30,
@@ -4820,7 +4819,7 @@ mod tests {
                 9501,
                 1,
                 COMMIT_A,
-                AGENT_STATION_CONTRACT.attest_job,
+                CONN_SERVER_CONTRACT.attest_job,
                 "ubuntu-24.04",
                 30,
                 40,
@@ -4831,11 +4830,11 @@ mod tests {
                 9501,
                 1,
                 COMMIT_A,
-                AGENT_STATION_CONTRACT.verify_job,
+                CONN_SERVER_CONTRACT.verify_job,
                 "ubuntu-24.04",
                 40,
                 50,
-                AGENT_STATION_CONTRACT.verify_steps,
+                CONN_SERVER_CONTRACT.verify_steps,
             ),
             skipped_cmd_build,
             skipped_cmd_verify,
@@ -4855,14 +4854,14 @@ mod tests {
             9951,
             9501,
             COMMIT_A,
-            &AGENT_STATION_CONTRACT.verified_artifact_name(9501, 1),
+            &CONN_SERVER_CONTRACT.verified_artifact_name(9501, 1),
             4096,
             &sample_digest(0xa1),
             45,
             46,
         )];
 
-        // Older COMMIT_B built and verified Commander Desktop (`apple-signing-verified-conn-darwin-arm64-9500-1`).
+        // Older COMMIT_B built and verified Conn Desktop (`apple-signing-verified-conn-darwin-arm64-9500-1`).
         let run_b = make_run(9500, 90, 1, COMMIT_B);
         let jobs_b = vec![
             make_job(
@@ -4881,7 +4880,7 @@ mod tests {
                 9500,
                 1,
                 COMMIT_B,
-                COMMANDER_CONTRACT.build_job,
+                CONN_MAC_CONTRACT.build_job,
                 "xcode-27",
                 10,
                 30,
@@ -4892,7 +4891,7 @@ mod tests {
                 9500,
                 1,
                 COMMIT_B,
-                COMMANDER_CONTRACT.attest_job,
+                CONN_MAC_CONTRACT.attest_job,
                 "ubuntu-24.04",
                 30,
                 40,
@@ -4903,11 +4902,11 @@ mod tests {
                 9500,
                 1,
                 COMMIT_B,
-                COMMANDER_CONTRACT.verify_job,
+                CONN_MAC_CONTRACT.verify_job,
                 "ubuntu-24.04",
                 40,
                 50,
-                COMMANDER_CONTRACT.verify_steps,
+                CONN_MAC_CONTRACT.verify_steps,
             ),
             make_job(
                 39,
@@ -4925,7 +4924,7 @@ mod tests {
             9950,
             9500,
             COMMIT_B,
-            &COMMANDER_CONTRACT.verified_artifact_name(9500, 1),
+            &CONN_MAC_CONTRACT.verified_artifact_name(9500, 1),
             8192,
             &sample_digest(0xc1),
             45,
@@ -5069,21 +5068,21 @@ mod tests {
         let source = builtin_test_source(&settings, &api);
         let contracts = builtin_contracts();
 
-        // 1. Skipped Commander jobs on COMMIT_A MUST NOT hide active Commander on COMMIT_B.
+        // 1. Skipped Conn jobs on COMMIT_A MUST NOT hide active Conn on COMMIT_B.
         let inspection = source
             .inspect(&contracts, &SigningSettledWatermarks::default(), Utc::now())
             .await
             .unwrap();
         assert!(
-            matches!(inspection.get_product(SigningProduct::AgentStation), ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_A && c.artifact_id == 9951)
+            matches!(inspection.get_product(SigningProduct::ConnServer), ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_A && c.artifact_id == 9951)
         );
         assert_eq!(
-            inspection.get_product(SigningProduct::DarwinTechnician),
+            inspection.get_product(SigningProduct::DarwinAgent),
             &ProductDiscovery::None
         );
-        match inspection.get_product(SigningProduct::Commander) {
+        match inspection.get_product(SigningProduct::ConnMac) {
             ProductDiscovery::Candidate(cmd) => {
-                assert_eq!(cmd.product, Some(SigningProduct::Commander));
+                assert_eq!(cmd.product, Some(SigningProduct::ConnMac));
                 assert_eq!(cmd.source_commit, COMMIT_B);
                 assert_eq!(cmd.run_id, 9500);
                 assert_eq!(cmd.run_attempt, 1);
@@ -5093,15 +5092,15 @@ mod tests {
                     "apple-signing-verified-conn-darwin-arm64-9500-1"
                 );
             }
-            other => panic!("expected verified Commander candidate from COMMIT_B, got {other:?}"),
+            other => panic!("expected verified Conn candidate from COMMIT_B, got {other:?}"),
         }
 
-        // 2. Separate Commander watermark stops Commander scanning while Station watermark stops
-        //    Station scanning -> ZERO per-commit calls on steady state!
+        // 2. Separate Conn watermark stops Conn scanning while Conn Server watermark stops
+        //    Conn Server scanning -> ZERO per-commit calls on steady state!
         per_commit_calls.store(0, Ordering::SeqCst);
         let mut watermarks = SigningSettledWatermarks::default();
         watermarks.insert(
-            SigningProduct::AgentStation.id(),
+            SigningProduct::ConnServer.id(),
             SigningWatermark {
                 source_commit: COMMIT_A.into(),
                 run_id: 9501,
@@ -5109,7 +5108,7 @@ mod tests {
             },
         );
         watermarks.insert(
-            SigningProduct::Commander.id(),
+            SigningProduct::ConnMac.id(),
             SigningWatermark {
                 source_commit: COMMIT_B.into(),
                 run_id: 9500,
@@ -5121,19 +5120,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            steady.get_product(SigningProduct::AgentStation),
+            steady.get_product(SigningProduct::ConnServer),
             &ProductDiscovery::None
         );
         assert_eq!(
-            steady.get_product(SigningProduct::DarwinTechnician),
+            steady.get_product(SigningProduct::DarwinAgent),
             &ProductDiscovery::None
         );
         assert_eq!(
-            steady.get_product(SigningProduct::Commander),
+            steady.get_product(SigningProduct::ConnMac),
             &ProductDiscovery::None
         );
         assert_eq!(
-            steady.get_product(SigningProduct::OrbitApp),
+            steady.get_product(SigningProduct::OrbitMacApp),
             &ProductDiscovery::None
         );
         assert_eq!(
@@ -5154,7 +5153,7 @@ mod tests {
         missing_step_jobs[3].steps.pop();
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::Commander,
+                SigningProduct::ConnMac,
                 &run_parsed,
                 COMMIT_B,
                 true,
@@ -5169,7 +5168,7 @@ mod tests {
         self_hosted_jobs[1].labels = vec!["self-hosted".into(), "xcode-27".into()];
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::Commander,
+                SigningProduct::ConnMac,
                 &run_parsed,
                 COMMIT_B,
                 true,
@@ -5184,7 +5183,7 @@ mod tests {
         post_verify_art[0].updated_at = base_jobs[3].completed_at.unwrap() + TimeDelta::seconds(1);
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::Commander,
+                SigningProduct::ConnMac,
                 &run_parsed,
                 COMMIT_B,
                 true,
@@ -5199,7 +5198,7 @@ mod tests {
         expired_art[0].expired = true;
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::Commander,
+                SigningProduct::ConnMac,
                 &run_parsed,
                 COMMIT_B,
                 true,
@@ -5215,10 +5214,10 @@ mod tests {
         let mut pre_activation_jobs = base_jobs.clone();
         pre_activation_jobs[3]
             .steps
-            .retain(|step| step.name != COMMANDER_AUTHORIZE_STEP_NAME);
+            .retain(|step| step.name != CONN_MAC_AUTHORIZE_STEP_NAME);
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::Commander,
+                SigningProduct::ConnMac,
                 &run_parsed,
                 COMMIT_B,
                 true,
@@ -5235,7 +5234,7 @@ mod tests {
         swapped_step_jobs[3].steps.swap(1, 2);
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::Commander,
+                SigningProduct::ConnMac,
                 &run_parsed,
                 COMMIT_B,
                 true,
@@ -5246,17 +5245,17 @@ mod tests {
             ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_verify_step_order_invalid"
         ));
 
-        // 6. Clean `unpinned-bootstrap` Commander build on newer COMMIT_A (with
+        // 6. Clean `unpinned-bootstrap` Conn build on newer COMMIT_A (with
         //    `Record unpinned Conn bootstrap readiness` succeeded, Authorize/Upload/Confirm
-        //    skipped, and zero verified Commander artifacts) must return `ProductDiscovery::None`
-        //    WITHOUT falling back to signing an older pinned Commander build on COMMIT_B!
+        //    skipped, and zero verified Conn artifacts) must return `ProductDiscovery::None`
+        //    WITHOUT falling back to signing an older pinned Conn build on COMMIT_B!
         let unpinned_run_a = make_run(9601, 96, 1, COMMIT_A);
         let unpinned_verify_job = json!({
             "id": 96013,
             "run_id": 9601,
             "run_attempt": 1,
             "head_sha": COMMIT_A,
-            "name": COMMANDER_CONTRACT.verify_job,
+            "name": CONN_MAC_CONTRACT.verify_job,
             "status": "completed",
             "conclusion": "success",
             "started_at": (base_time() + TimeDelta::seconds(41)).to_rfc3339(),
@@ -5264,11 +5263,11 @@ mod tests {
             "runner_group_name": "GitHub Actions",
             "labels": ["ubuntu-24.04"],
             "steps": [
-                {"name": COMMANDER_CONTRACT.verify_steps[0], "status": "completed", "conclusion": "success"},
-                {"name": COMMANDER_AUTHORIZE_STEP_NAME, "status": "completed", "conclusion": "skipped"},
-                {"name": COMMANDER_CONTRACT.verify_steps[2], "status": "completed", "conclusion": "skipped"},
-                {"name": COMMANDER_CONTRACT.verify_steps[3], "status": "completed", "conclusion": "skipped"},
-                {"name": COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME, "status": "completed", "conclusion": "success"}
+                {"name": CONN_MAC_CONTRACT.verify_steps[0], "status": "completed", "conclusion": "success"},
+                {"name": CONN_MAC_AUTHORIZE_STEP_NAME, "status": "completed", "conclusion": "skipped"},
+                {"name": CONN_MAC_CONTRACT.verify_steps[2], "status": "completed", "conclusion": "skipped"},
+                {"name": CONN_MAC_CONTRACT.verify_steps[3], "status": "completed", "conclusion": "skipped"},
+                {"name": CONN_MAC_UNPINNED_BOOTSTRAP_STEP_NAME, "status": "completed", "conclusion": "success"}
             ]
         });
         let unpinned_jobs_a = vec![
@@ -5288,7 +5287,7 @@ mod tests {
                 9601,
                 1,
                 COMMIT_A,
-                COMMANDER_CONTRACT.build_job,
+                CONN_MAC_CONTRACT.build_job,
                 "xcode-27",
                 10,
                 30,
@@ -5299,7 +5298,7 @@ mod tests {
                 9601,
                 1,
                 COMMIT_A,
-                COMMANDER_CONTRACT.attest_job,
+                CONN_MAC_CONTRACT.attest_job,
                 "ubuntu-24.04",
                 30,
                 40,
@@ -5328,7 +5327,7 @@ mod tests {
             9961,
             9601,
             COMMIT_A,
-            &COMMANDER_CONTRACT.verified_artifact_name(9601, 1),
+            &CONN_MAC_CONTRACT.verified_artifact_name(9601, 1),
             4096,
             &sample_digest(0xde),
             45,
@@ -5337,7 +5336,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::Commander,
+                SigningProduct::ConnMac,
                 &unpinned_run_parsed,
                 COMMIT_A,
                 true,
@@ -5482,9 +5481,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            unpinned_inspection.get_product(SigningProduct::Commander),
+            unpinned_inspection.get_product(SigningProduct::ConnMac),
             &ProductDiscovery::None,
-            "clean unpinned-bootstrap Commander build on COMMIT_A must return None without falling back to older COMMIT_B"
+            "clean unpinned-bootstrap Conn build on COMMIT_A must return None without falling back to older COMMIT_B"
         );
     }
 
@@ -5580,18 +5579,18 @@ mod tests {
     }
 
     #[test]
-    fn commander_discovery_accepts_configured_self_hosted_build_runner() {
+    fn conn_mac_discovery_accepts_configured_self_hosted_build_runner() {
         with_test_self_hosted_macos_build_labels(&["macos-runner-b"], || {
-            commander_discovery_accepts_configured_self_hosted_build_runner_inner();
+            conn_mac_discovery_accepts_configured_self_hosted_build_runner_inner();
         });
     }
 
-    fn commander_discovery_accepts_configured_self_hosted_build_runner_inner() {
+    fn conn_mac_discovery_accepts_configured_self_hosted_build_runner_inner() {
         let now = Utc::now();
         let t0 = now - TimeDelta::minutes(10);
         let run_id = 9802;
         let attempt = 1;
-        let contract = SigningProduct::Commander.contract();
+        let contract = SigningProduct::ConnMac.contract();
         let run = WorkflowRun {
             id: run_id,
             run_number: 99,
@@ -5706,10 +5705,10 @@ mod tests {
             }),
         }];
 
-        // End-to-end Commander discovery accepts build-conn on configured `macos-runner-b` in `Default`.
+        // End-to-end Conn discovery accepts build-conn on configured `macos-runner-b` in `Default`.
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::Commander,
+                SigningProduct::ConnMac,
                 &run,
                 COMMIT_A,
                 true,
@@ -5718,7 +5717,7 @@ mod tests {
                 now,
             ),
             ProductDiscovery::Candidate(cand)
-                if cand.product == Some(SigningProduct::Commander)
+                if cand.product == Some(SigningProduct::ConnMac)
                     && cand.producer_job_id == 21
                     && cand.artifact_id == 98002
         ));
@@ -5728,7 +5727,7 @@ mod tests {
         wrong_group_jobs[1].runner_group_name = Some("Custom Group".to_owned());
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::Commander,
+                SigningProduct::ConnMac,
                 &run,
                 COMMIT_A,
                 true,
@@ -5743,7 +5742,7 @@ mod tests {
         multi_label_jobs[1].labels = vec!["self-hosted".into(), "macos-runner-b".into()];
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::Commander,
+                SigningProduct::ConnMac,
                 &run,
                 COMMIT_A,
                 true,
@@ -5760,7 +5759,7 @@ mod tests {
         attest_on_studio_jobs[2].runner_group_name = Some("Default".to_owned());
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::Commander,
+                SigningProduct::ConnMac,
                 &run,
                 COMMIT_A,
                 true,
@@ -5773,13 +5772,13 @@ mod tests {
     }
 
     #[test]
-    fn enforces_per_product_causal_dag_ordering_for_parallel_darwin_technician_build() {
+    fn enforces_per_product_causal_dag_ordering_for_parallel_darwin_agent_build() {
         with_test_self_hosted_macos_build_labels(&["macos-runner-a", "macos-runner-b"], || {
-            enforces_per_product_causal_dag_ordering_for_parallel_darwin_technician_build_inner();
+            enforces_per_product_causal_dag_ordering_for_parallel_darwin_agent_build_inner();
         });
     }
 
-    fn enforces_per_product_causal_dag_ordering_for_parallel_darwin_technician_build_inner() {
+    fn enforces_per_product_causal_dag_ordering_for_parallel_darwin_agent_build_inner() {
         let now = Utc::now();
         let t0 = now - TimeDelta::minutes(10);
         let run_id = 9801;
@@ -5910,11 +5909,11 @@ mod tests {
             (jobs, artifacts)
         };
 
-        // 1a. DarwinTechnician PASSES when `Build orbit-agent for macOS` starts before
+        // 1a. DarwinAgent PASSES when `Build orbit-agent for macOS` starts before
         //     `Checks verdict` completes and finishes BEFORE `Checks verdict` completes,
         //     as long as `attest_job` starts at/after BOTH complete.
         let (jobs, artifacts) = build_fixture(
-            SigningProduct::DarwinTechnician,
+            SigningProduct::DarwinAgent,
             (0, 20),
             (2, 8),
             (20, 30),
@@ -5923,7 +5922,7 @@ mod tests {
         );
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::DarwinTechnician,
+                SigningProduct::DarwinAgent,
                 &run,
                 COMMIT_A,
                 true,
@@ -5931,14 +5930,14 @@ mod tests {
                 &artifacts,
                 now,
             ),
-            ProductDiscovery::Candidate(cand) if cand.product == Some(SigningProduct::DarwinTechnician)
+            ProductDiscovery::Candidate(cand) if cand.product == Some(SigningProduct::DarwinAgent)
         ));
 
-        // 1b. DarwinTechnician PASSES when `Build orbit-agent for macOS` starts before
+        // 1b. DarwinAgent PASSES when `Build orbit-agent for macOS` starts before
         //     `Checks verdict` completes and finishes AFTER `Checks verdict` completes,
         //     as long as `attest_job` starts at/after BOTH complete.
         let (jobs, artifacts) = build_fixture(
-            SigningProduct::DarwinTechnician,
+            SigningProduct::DarwinAgent,
             (0, 10),
             (2, 25),
             (25, 35),
@@ -5947,7 +5946,7 @@ mod tests {
         );
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::DarwinTechnician,
+                SigningProduct::DarwinAgent,
                 &run,
                 COMMIT_A,
                 true,
@@ -5955,13 +5954,13 @@ mod tests {
                 &artifacts,
                 now,
             ),
-            ProductDiscovery::Candidate(cand) if cand.product == Some(SigningProduct::DarwinTechnician)
+            ProductDiscovery::Candidate(cand) if cand.product == Some(SigningProduct::DarwinAgent)
         ));
 
-        // 2. DarwinTechnician REJECTS when `Attest Orbit Agent provenance` starts before
+        // 2. DarwinAgent REJECTS when `Attest Orbit Agent provenance` starts before
         //    `Checks verdict` completes (even though `Build orbit-agent for macOS` already finished).
         let (jobs, artifacts) = build_fixture(
-            SigningProduct::DarwinTechnician,
+            SigningProduct::DarwinAgent,
             (0, 20),
             (2, 8),
             (19, 30),
@@ -5970,7 +5969,7 @@ mod tests {
         );
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::DarwinTechnician,
+                SigningProduct::DarwinAgent,
                 &run,
                 COMMIT_A,
                 true,
@@ -5984,10 +5983,10 @@ mod tests {
                     && err.message.contains(CHECKS_VERDICT_JOB_NAME)
         ));
 
-        // 3. DarwinTechnician REJECTS when `Attest Orbit Agent provenance` starts before
+        // 3. DarwinAgent REJECTS when `Attest Orbit Agent provenance` starts before
         //    `Build orbit-agent for macOS` completes (even though `Checks verdict` already finished).
         let (jobs, artifacts) = build_fixture(
-            SigningProduct::DarwinTechnician,
+            SigningProduct::DarwinAgent,
             (0, 10),
             (2, 25),
             (24, 35),
@@ -5996,7 +5995,7 @@ mod tests {
         );
         assert!(matches!(
             verify_product_in_run(
-                SigningProduct::DarwinTechnician,
+                SigningProduct::DarwinAgent,
                 &run,
                 COMMIT_A,
                 true,
@@ -6007,16 +6006,16 @@ mod tests {
             ProductDiscovery::Rejected(err)
                 if err.code == "macos_signing.ci_job_order_invalid"
                     && err.message.contains("attestation job")
-                    && err.message.contains(DARWIN_TECHNICIAN_CONTRACT.build_job)
+                    && err.message.contains(DARWIN_AGENT_CONTRACT.build_job)
         ));
 
-        // 4. AgentStation, Commander, and OrbitApp STILL REJECT when `build_job` starts before
+        // 4. ConnServer, Conn, and OrbitMacApp STILL REJECT when `build_job` starts before
         //    `Checks verdict` completes (even if `attest_job` starts after both complete),
-        //    and OrbitApp accepts the valid ordered DAG.
+        //    and OrbitMacApp accepts the valid ordered DAG.
         for product in [
-            SigningProduct::AgentStation,
-            SigningProduct::Commander,
-            SigningProduct::OrbitApp,
+            SigningProduct::ConnServer,
+            SigningProduct::ConnMac,
+            SigningProduct::OrbitMacApp,
             SigningProduct::RemoteControl,
         ] {
             let (jobs, artifacts) =
@@ -6032,7 +6031,7 @@ mod tests {
                 "{product:?} must reject build_job starting before Checks verdict completed"
             );
         }
-        for product in [SigningProduct::OrbitApp, SigningProduct::RemoteControl] {
+        for product in [SigningProduct::OrbitMacApp, SigningProduct::RemoteControl] {
             let (jobs, artifacts) =
                 build_fixture(product, (0, 10), (10, 25), (25, 35), (35, 45), (45, 55));
             assert!(matches!(

@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{kitchen_sink_shell, mount_app_with_server};
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::live::RT;
 use crate::sidebar::hover_card_state::OPEN_DELAY;
 
@@ -83,7 +83,7 @@ fn wait_for_thread_subscribe(
 
 /// Runs the app until its connection to the loopback server is up: a prefetch needs a live
 /// connection, as a click does.
-fn wait_until_connected(cx: &mut TestAppContext, app: &Entity<ConnApp>) {
+fn wait_until_connected(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) {
     for _ in 0..250 {
         cx.run_until_parked();
         if cx.read(|cx| app.read(cx).thread_connected_for_test("thread-pinned")) {
@@ -97,7 +97,7 @@ fn wait_until_connected(cx: &mut TestAppContext, app: &Entity<ConnApp>) {
 /// What the app's hover would do after the pointer rested on `thread_id`'s row for `dwell`.
 fn hover_and_wait(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     thread_id: &str,
     dwell: Duration,
 ) {

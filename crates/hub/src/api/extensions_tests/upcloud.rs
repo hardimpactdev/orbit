@@ -16,7 +16,7 @@ const UUID: &str = "0414e0d7-4436-4037-9dd8-6eaf47dce599";
 const TOKEN: &str = "synthetic-sensitive-value";
 
 #[laravel::test(app = crate::app::testing_mcp)]
-async fn gateway_only_switch_credentials_and_redaction(app: Application) {
+async fn hub_only_switch_credentials_and_redaction(app: Application) {
     let s = state(&app).await;
     assert!(
         !tool_names(&s)

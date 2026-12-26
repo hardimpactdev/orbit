@@ -199,10 +199,10 @@ mod tests {
                 .await
                 .expect("fixture rows");
 
-            // `rotate_keys` takes the Gateway's transaction handle. This test runs without a Gateway or its lock map.
+            // `rotate_keys` takes the Hub's transaction handle. This test runs without a Hub or its lock map.
             #[expect(
                 clippy::disallowed_methods,
-                reason = "rotate_keys needs a Transaction handle and this test has no Gateway"
+                reason = "rotate_keys needs a Transaction handle and this test has no Hub"
             )]
             let written = connection
                 .transaction(async |tx| {

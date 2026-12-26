@@ -74,7 +74,7 @@ fn held(shown: &Value) -> bool {
 
 /// A started task with its publication recorded, and the signed webhook ready.
 async fn running(app: &Application) -> (TestState, Value, u64) {
-    let (s, project) = gateway(app).await;
+    let (s, project) = hub(app).await;
     store_app_with_secret(TEST_KEY, Some(SECRET)).await;
     let task = create_unqueued(&s, json!({
         "project_id": project, "title": "Fix", "status": "todo", "brief": READY, "objectives":command(),

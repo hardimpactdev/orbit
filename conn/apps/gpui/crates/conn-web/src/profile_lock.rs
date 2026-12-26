@@ -4,7 +4,7 @@
 //! fails with its process id and can try again once that process quits.
 
 //!
-//! Commander, which never holds a profile itself, uses [`held_by`] to check, read-only, that a
+//! Conn, which never holds a profile itself, uses [`held_by`] to check, read-only, that a
 //! CEF host it is about to reattach to is the process that holds the profile it expects.
 
 #[cfg(any(all(target_os = "macos", feature = "cef"), test))]

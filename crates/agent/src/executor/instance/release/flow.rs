@@ -6,11 +6,11 @@
 //! script once per phase; here one whole action runs them in order and the same journal makes each phase resumable:
 //!
 //! - `operation.json` records what this Operation did (`built`, `cloned`, `switch_started`, `verified`, ...). A phase that
-//!   finished is skipped when the order comes again, after an agent or Gateway restart, and a phase that was cut off runs
+//!   finished is skipped when the order comes again, after an agent or Hub restart, and a phase that was cut off runs
 //!   again from its last saved step.
 //! - A failure runs `release_unused` in the same action, as Orbit's workflow always does: before the public check passed,
 //!   the previous live serves again and the candidate and its seal go; after it, the new live keeps serving.
-//! - A later Operation that finds an earlier one's journal unfinished (its agent died and the Gateway gave up) finishes
+//! - A later Operation that finds an earlier one's journal unfinished (its agent died and the Hub gave up) finishes
 //!   that one's cleanup first, as Orbit's `recover` does, then starts its own.
 
 use orbit_proto::ActionError;
@@ -30,14 +30,14 @@ pub enum Action {
     Rollback,
 }
 
-/// What the Gateway admitted for this Operation.
+/// What the Hub admitted for this Operation.
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub operation: String,
     pub action: Action,
     /// The commit to serve: a new build, or the retained `old` for a rollback.
     pub sha: String,
-    /// The commit the Gateway saw live at admission.
+    /// The commit the Hub saw live at admission.
     pub expected_live: Option<String>,
     /// Deploy steps that build the release in preparation (Orbit's `before_activation`).
     pub steps: Vec<Step>,

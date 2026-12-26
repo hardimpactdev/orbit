@@ -298,7 +298,7 @@ pub(crate) async fn upgrade(tx: &mut laravel::db::Transaction<'_>) -> laravel::R
 #[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
-    reason = "migration tests need the SQLite transaction handle and run without a Gateway lock map"
+    reason = "migration tests need the SQLite transaction handle and run without a Hub lock map"
 )]
 pub(crate) async fn run_upgrade() {
     laravel::db::transaction(async |tx| upgrade(tx).await)

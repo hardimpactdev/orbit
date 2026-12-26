@@ -1,23 +1,23 @@
 //! The bundle `macos.app_install` leaves where a running `Commander.app` was retired.
 //!
-//! A shipped Commander (`com.nckrtl.conn`) learns of an update only by re-reading the `Info.plist`
+//! A shipped Conn (`com.nckrtl.conn`) learns of an update only by re-reading the `Info.plist`
 //! at the path it was launched from, and starts the update by opening that same path. Once
 //! `Conn.app` replaces it at another path, that running process would never offer the update. The
 //! forwarder stands in at the old path and speaks what that process already does:
 //!
 //! - **Detection.** Its `Info.plist` carries the installed release's `OrbitSourceCommit`, so
-//!   Commander shows its update button.
-//! - **Click.** Commander opens the path with `--handover-from <pid>` and waits for a copy that
+//!   Conn shows its update button.
+//! - **Click.** Conn opens the path with `--handover-from <pid>` and waits for a copy that
 //!   takes its window over. The forwarder opens `Conn.app` with `--update-from <pid>`: only then
-//!   does Conn ask that Commander to quit (`commander_transition` in Conn).
-//! - **Pre-warm.** Commander also opens the path by itself, with `--handover-prewarm`. That is no
+//!   does Conn ask that Commander to quit (`app_transition` in Conn).
+//! - **Pre-warm.** Conn also opens the path by itself, with `--handover-prewarm`. That is no
 //!   click: the forwarder exits and nothing happens.
-//! - **Plain open.** Finder, a Dock item, or Commander's own restart once it exited open the path
+//! - **Plain open.** Finder, a Dock item, or Conn's own restart once it exited open the path
 //!   with no handover arguments: the forwarder opens `Conn.app` with none, and Conn shows a
-//!   Commander that still runs instead of replacing it.
+//!   Conn that still runs instead of replacing it.
 //!
-//! It is written only while Commander runs, names itself with its own bundle ID, and is removed by
-//! the next install that finds Commander gone.
+//! It is written only while Conn runs, names itself with its own bundle ID, and is removed by
+//! the next install that finds Conn gone.
 
 use std::fs;
 use std::io;
@@ -27,9 +27,9 @@ use std::path::Path;
 use uuid::Uuid;
 
 /// Bundle ID of the retired app the forwarder stands in for.
-pub(crate) const COMMANDER_BUNDLE_ID: &str = "com.nckrtl.conn";
-/// Process name of a running Commander.
-pub(crate) const COMMANDER_EXECUTABLE: &str = "conn-app";
+pub(crate) const CONN_MAC_BUNDLE_ID: &str = "com.nckrtl.conn";
+/// Process name of a running Conn.
+pub(crate) const CONN_MAC_EXECUTABLE: &str = "conn-app";
 
 const FORWARDER_BUNDLE_ID: &str = "dev.hardimpact.conn.commander-forwarder";
 const EXECUTABLE: &str = "conn-forwarder";
@@ -155,7 +155,7 @@ mod tests {
             "never replaces"
         );
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1, "no staging");
-        // What the shipped Commander requires of the bundle at its path: real folders, a regular
+        // What the shipped Conn requires of the bundle at its path: real folders, a regular
         // plist, and a 40-hex commit other than its own.
         for entry in ["", "Contents", "Contents/Info.plist"] {
             assert!(!fs::symlink_metadata(path.join(entry)).unwrap().is_symlink());
@@ -170,8 +170,8 @@ mod tests {
         assert!(!is_forwarder(&tmp.path().join("Gone.app")));
     }
 
-    /// The script with `open` stubbed: a plain open carries no update intent, Commander's click
-    /// names the Commander to replace, and a pre-warm does nothing.
+    /// The script with `open` stubbed: a plain open carries no update intent, Conn's click
+    /// names the Conn to replace, and a pre-warm does nothing.
     #[test]
     fn the_script_tells_an_update_click_from_a_plain_open() {
         let tmp = tempfile::tempdir().unwrap();

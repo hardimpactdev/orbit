@@ -20,7 +20,7 @@ pub struct ServerFeatures {
     pub scheduled_tasks: Option<crate::services::scheduled::ScheduledTasks>,
     /// Annotations; without it the annotation methods and tools are not served.
     pub annotations: Option<crate::services::annotations::Annotations>,
-    /// Owner deliveries also reach Stations without an Instance or managed checkout.
+    /// Owner deliveries also reach Conn Servers without an Instance or managed checkout.
     pub annotation_delivery: Option<crate::orbit_link::HubAnnotationClient>,
     /// Shared by `secrets.answerRequest` and the agent secret tools.
     pub secrets: Option<crate::services::secrets::SecretRequests>,

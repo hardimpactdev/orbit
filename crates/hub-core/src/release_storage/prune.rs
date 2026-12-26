@@ -12,7 +12,7 @@
 //!   O_NOFOLLOW)` + owner-UID + `0700` hygiene while preserving `operations` and
 //!   `operation_idempotency_keys` per ADR 0229.
 //!
-//! All pruning errors are collected and logged without ever failing or pausing Gateway/Fleet/
+//! All pruning errors are collected and logged without ever failing or pausing Hub/Fleet/
 //! Signing/Polar automation.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -111,14 +111,14 @@ pub(crate) struct ProtectedPins {
     pub scoped_revisions: BTreeMap<String, BTreeSet<String>>,
     /// Protected archive SHA-256 digests referenced by tools/nodes/operations.
     pub archive_sha256s: BTreeSet<String>,
-    /// Protected [`orbit_proto::station::StationIdentity::digest`] values reported by live/known
+    /// Protected [`orbit_proto::conn_server::ConnServerIdentity::digest`] values reported by live/known
     /// nodes (`NodeState.conn_server`).
-    pub station_digests: BTreeSet<String>,
-    /// Host Station release IDs (a pinned release's archive SHA-256) live/known nodes report
+    pub conn_server_digests: BTreeSet<String>,
+    /// Host Conn Server release IDs (a pinned release's archive SHA-256) live/known nodes report
     /// running or reconciling against (`NodeState.conn_server_observation`).
-    pub station_releases: BTreeSet<String>,
+    pub conn_server_releases: BTreeSet<String>,
     /// A possibly running standalone host has no known release to protect.
-    pub station_unresolved: bool,
+    pub conn_server_unresolved: bool,
     /// Open `operations.id` values whose local retained directories must NEVER be removed.
     pub open_operation_ids: BTreeSet<Uuid>,
 }
@@ -249,16 +249,16 @@ pub async fn run_prune_with_config(
         for row in &active_rows {
             if pins.archive_sha256s.contains(&row.archive_sha256)
                 || (key.holds_linux_conn_server()
-                    && (pins.station_releases.contains(&row.archive_sha256)
-                        || pins.station_releases.contains(&row.revision)
-                        || pins.station_releases.iter().any(|id| {
+                    && (pins.conn_server_releases.contains(&row.archive_sha256)
+                        || pins.conn_server_releases.contains(&row.revision)
+                        || pins.conn_server_releases.iter().any(|id| {
                             id.split_once("-station-").is_some_and(|(_, sha)| {
                                 sha.len() >= 12 && row.revision.starts_with(sha)
                             })
                         })
                         || row
-                            .station_identity()
-                            .is_some_and(|id| pins.station_digests.contains(&id.digest()))))
+                            .conn_server_identity()
+                            .is_some_and(|id| pins.conn_server_digests.contains(&id.digest()))))
             {
                 pins.insert_scoped(&key_str, row.revision.clone());
             }
@@ -282,7 +282,7 @@ pub async fn run_prune_with_config(
 
         if let (Some(cfg), Some(client)) = (storage_config, http) {
             if key.holds_linux_conn_server()
-                && (options.node_states.is_none() || pins.station_unresolved)
+                && (options.node_states.is_none() || pins.conn_server_unresolved)
             {
                 tracing::warn!(
                     artifact_key = %key_str,
@@ -435,7 +435,7 @@ async fn prune_s3_artifact(
     }
 
     // Protect pre-existing S3 objects not yet tracked in `release_publications` (e.g., a fresh or
-    // restored Gateway pointing at an existing `orbit-releases` bucket): when SQLite holds fewer
+    // restored Hub pointing at an existing `orbit-releases` bucket): when SQLite holds fewer
     // than `max_releases` active rows, union the top `max_releases` newest S3 revisions (ordered
     // by newest object `last_modified` DESC) into `keep_set`.
     if active_rows.len() < max_releases && !by_revision.is_empty() {
@@ -603,7 +603,7 @@ pub(crate) async fn collect_protected_pins(
     let mut pins = ProtectedPins::default();
     let mut errors = Vec::new();
 
-    // Always pin the compiled-in Chromium CEF runtime revision so active Commander signing never
+    // Always pin the compiled-in Chromium CEF runtime revision so active Conn signing never
     // loses its runtime dependency.
     pins.insert_scoped(
         &ArtifactKey::macos_chromium().as_str(),
@@ -622,15 +622,15 @@ pub(crate) async fn collect_protected_pins(
         }
     }
 
-    // Node-reported Station digests (`NodeState.conn_server`) and the host releases nodes actually run
+    // Node-reported Conn Server digests (`NodeState.conn_server`) and the host releases nodes actually run
     // (`NodeState.conn_server_observation`), traced back to `linux/conn-server` and `linux/station`
     // publications during pruning so no revision active on any known host is ever deleted.
     if let Some(node_states) = options.node_states {
-        pins.station_digests
-            .extend(node_states.reported_station_digests());
-        let (releases, unresolved) = node_states.station_retention();
-        pins.station_releases.extend(releases);
-        pins.station_unresolved = unresolved;
+        pins.conn_server_digests
+            .extend(node_states.reported_conn_server_digests());
+        let (releases, unresolved) = node_states.conn_server_retention();
+        pins.conn_server_releases.extend(releases);
+        pins.conn_server_unresolved = unresolved;
     }
 
     // 1. Open operations (`status IN ('queued', 'running')`).
@@ -700,7 +700,7 @@ pub(crate) async fn collect_protected_pins(
         Err(err) => errors.push(format!("prepare tools prune query: {err}")),
     }
 
-    // 4. Gateway fleet rollout state (`hub_fleet_rollout`).
+    // 4. Hub fleet rollout state (`hub_fleet_rollout`).
     match db::sql(
         "SELECT last_rolled_out_hub_sha, last_rolled_out_agent_sha, latest
          FROM hub_fleet_rollout
@@ -720,7 +720,7 @@ pub(crate) async fn collect_protected_pins(
         Err(err) => errors.push(format!("prepare hub_fleet_rollout prune query: {err}")),
     }
 
-    // 5. Gateway releases (active or most recent verified + its rollback `previous`).
+    // 5. Hub releases (active or most recent verified + its rollback `previous`).
     match db::sql(
         "SELECT sha, previous
          FROM hub_releases

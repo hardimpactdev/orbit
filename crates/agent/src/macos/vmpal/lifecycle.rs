@@ -131,7 +131,7 @@ fi
 /// [`select_conn_label`] chooses from and `$3` is the state folder.
 ///
 /// Every clone of a template starts with the template's state, so two clones would share one environment id and the
-/// Gateway's unique constraint would refuse the second. Unload the model.env watcher first so its
+/// Hub's unique constraint would refuse the second. Unload the model.env watcher first so its
 /// pending kickstart cannot kill the new server. Re-registering the server clears launchd's throttle.
 ///
 /// `$4` = `scrub` seals a template instead: the server stays unloaded, and its state, the Instance files and the
@@ -301,7 +301,7 @@ struct CreateParams {
     /// A missing field and `null` both mean none.
     #[serde(default, deserialize_with = "null_to_default")]
     agent_home_files: Vec<AgentHomeFile>,
-    /// The Instance's Conn Server, as the Gateway sends it for every node: its node port is the host port that
+    /// The Instance's Conn Server, as the Hub sends it for every node: its node port is the host port that
     /// forwards to the guest's Conn Server. Its title is checked but not registered with Conn Server.
     conn: ConnParams,
     /// The guest's Remote Control: the host port that forwards to it and the Hub's public key. Absent for an Instance
@@ -310,7 +310,7 @@ struct CreateParams {
     remote_control: Option<orbit_proto::remote_control::CreateParam>,
 }
 
-/// Reads `null` as the type's default, as the Gateway sends it for an empty list.
+/// Reads `null` as the type's default, as the Hub sends it for an empty list.
 fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -320,7 +320,7 @@ where
 }
 
 /// The `conn` fields macOS reads. The Instance facts are those Linux renders into `/etc/orbit/instance`; an older
-/// Gateway's order leaves them out.
+/// Hub's order leaves them out.
 #[derive(Debug, Deserialize)]
 struct ConnParams {
     port: u16,
@@ -534,7 +534,7 @@ pub(crate) fn create(
     checked(host, &clone).map_err(|e| rollback(failed("clone", e)))?;
     phases["clone"] = done(started.elapsed());
     let started = Instant::now();
-    // A task VM's display matches the Commander screen view's default size, so the streamed desktop needs no scaling.
+    // A task VM's display matches the Conn screen view's default size, so the streamed desktop needs no scaling.
     let configure = VmpalCommand::Configure {
         name: name.clone(),
         host_port,
@@ -1085,7 +1085,7 @@ pub(super) fn wake(
         Ok(address)
     });
     let address = ready.map_err(|error| {
-        // Gateway still accounts this instance as asleep. Release the slot even on partial publication.
+        // Hub still accounts this instance as asleep. Release the slot even on partial publication.
         routes.close(instance);
         if let Err(stop_error) = stop_vm(host, &name) {
             tracing::warn!(instance, %stop_error, "could not stop VM after failed wake");
@@ -1212,7 +1212,7 @@ impl TaskSweep<'_> {
     }
 }
 
-/// Keep discovery, the fresh Gateway read and all removals under the same lifecycle guard.
+/// Keep discovery, the fresh Hub read and all removals under the same lifecycle guard.
 /// Rechecks can disqualify an original candidate, never introduce one.
 pub(super) fn reconcile_orphans(
     sweep: &TaskSweep<'_>,
@@ -2443,7 +2443,7 @@ mod tests {
         assert!(host.runs.borrow().is_empty());
     }
 
-    /// An order whose `conn` names the Instance's facts, as the Gateway sends them to every node.
+    /// An order whose `conn` names the Instance's facts, as the Hub sends them to every node.
     fn facts_order(conn: Value) -> Value {
         let mut params = order(json!({}));
         let facts = json!({
@@ -2638,7 +2638,7 @@ mod tests {
         ] {
             let mut params = facts_order(conn.clone());
             if conn.as_object().unwrap().len() > 1 {
-                // An older Gateway sends no identity field at all.
+                // An older Hub sends no identity field at all.
                 params = order(json!({}));
             }
             let (home, host, out) = run_in_home(&params);

@@ -1,4 +1,4 @@
-//! `task:request-changes` on disposable fixtures over the Gateway's HTTP API and MCP, with a fake node whose Conn
+//! `task:request-changes` on disposable fixtures over the Hub's HTTP API and MCP, with a fake node whose Conn
 //! deduplicates turns by their client request ID and checks every candidate. Every approval publishes, so a request acts
 //! only on the head its open pull request carries:
 //! - an approval not yet published, or one whose pull request carries another head or whose republication failed, is
@@ -214,8 +214,8 @@ async fn copy(project: i64, task: i64) -> u64 {
     u64::try_from(instance.id).unwrap()
 }
 
-/// A test Gateway with Tasks, one Project and its node.
-async fn gateway(app: &Application) -> (TestState, i64) {
+/// A test Hub with Tasks, one Project and its node.
+async fn hub(app: &Application) -> (TestState, i64) {
     let (s, project) = ready(app).await;
     node(&s, NODE, "linux", true).await;
     (s, project)
@@ -369,14 +369,14 @@ async fn publication_failed(s: &TestState, task: &Value) -> Value {
 }
 
 /// Every approval publishes, so none is held for a correction: until the task's pull request carries it, the approval is
-/// neither offered nor accepted. Once published, a subtask, an unknown task, a caller without Gateway access, a copy that
+/// neither offered nor accepted. Once published, a subtask, an unknown task, a caller without Hub access, a copy that
 /// is gone and an interactive task still edited are refused with no side effects.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unpublished_approval_is_refused_and_ineligible_requests_change_nothing() {
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = create_unqueued(&s, json!({
  "project_id":project,"title":"Fix","brief":READY,"status":"todo","objectives":command(),
         })).await["id"].clone();
@@ -496,7 +496,7 @@ async fn a_published_approval_is_offered_while_asleep_and_refused_while_ineligib
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = create_unqueued(&s, json!({
             "project_id": project, "title": "Fix", "status": "todo", "brief": READY, "objectives":command(),
         })).await["id"].clone();

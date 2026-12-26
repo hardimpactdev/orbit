@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 
 use conn_client::{ConnectionStatus, ServerConfig};
 use conn_desktop::orbit::{
-    GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitFleet, OrbitFleetClient,
-    gateway::BoxFuture,
+    HubError, HubRequest, HubResponse, HubTransport, OrbitFleet, OrbitFleetClient, hub::BoxFuture,
 };
 use conn_state::RightPanelTab;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
@@ -74,11 +73,8 @@ impl Drop for Server {
 
 struct Hub;
 
-impl GatewayTransport for Hub {
-    fn send(
-        &self,
-        request: GatewayRequest,
-    ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+impl HubTransport for Hub {
+    fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         let data = match request.path.as_str() {
             "/nodes" => json!([
                 {"name":"studio","platform":"macos","host":"studio","online":true,
@@ -96,7 +92,7 @@ impl GatewayTransport for Hub {
                 "conn":{"environment_id":"factory","url":"http://127.0.0.1:9"}}]),
             "/instances/42/remote-control/token" | "/nodes/mini/remote-control/token" => {
                 return Box::pin(async {
-                    Ok(GatewayResponse {
+                    Ok(HubResponse {
                         status: 403,
                         body: String::new(),
                     })
@@ -105,7 +101,7 @@ impl GatewayTransport for Hub {
             _ => panic!("unexpected Hub request"),
         };
         Box::pin(async move {
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data":data}).to_string(),
             })

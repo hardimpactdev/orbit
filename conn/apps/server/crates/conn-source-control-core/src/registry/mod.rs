@@ -2,7 +2,7 @@
 //! request's URL in both directions, a repository's canonical key, and the predicates that say
 //! whether a change request belongs to a project.
 //!
-//! T3: `packages/source-control-core/src/shared/definition.ts` (`makeSourceControlDefinitionRegistry`
+//! Upstream: `packages/source-control-core/src/shared/definition.ts` (`makeSourceControlDefinitionRegistry`
 //! and its helpers), with only `packages/source-control-github/src/shared/definition.ts`.
 //! URLs use the WHATWG parser (`url`), as `new URL` reads them. What only clients use (icons, autolinks, media, checkout commands, settings
 //! forms) is not here.

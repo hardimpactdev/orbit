@@ -8,15 +8,15 @@ sequenceDiagram
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as Target node<br/>/opt/orbit/tools · /opt/orbit-agent
   C->>GW: tool:install · tool:update<br/>POST /api/v1/tools · POST /api/v1/tools/{tool}/update
   %%> Request:
   %%> - `manager` is `release` or `agent`
   %%> - `release` runs on Linux nodes; `agent` runs on Linux (systemd) and macOS (launchd) nodes (`422 tool.manager_unsupported`)
-  %%> - an agent pin from `hub:agent-asset:pin` names its build: Linux by default (GitHub `builds-main` checksum), `platform=darwin-arm64` for macOS (verified retained signed Darwin Technician archive only, returning `409 hub.agent_asset_not_ready` when missing, in progress, not retained, or corrupt, with no unsigned fallback)
-  %%> - exact `desired_version` and `release` (`url`, `sha256`, `source`, optional `unit` for `release` only); on macOS `agent` requires a 40-char commit SHA, `source: "orbit-agent"`, no `unit`, and the Gateway's verified retained signed `darwin-arm64` pin URL and archive SHA-256
+  %%> - an agent pin from `hub:agent-asset:pin` names its build: Linux by default (GitHub `builds-main` checksum), `platform=darwin-arm64` for macOS (verified retained signed Darwin Agent archive only, returning `409 hub.agent_asset_not_ready` when missing, in progress, not retained, or corrupt, with no unsigned fallback)
+  %%> - exact `desired_version` and `release` (`url`, `sha256`, `source`, optional `unit` for `release` only); on macOS `agent` requires a 40-char commit SHA, `source: "orbit-agent"`, no `unit`, and the Hub's verified retained signed `darwin-arm64` pin URL and archive SHA-256
   Note over GW: Validate pin and hold node<br/>Tool: installing or updating
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`) and node (`404 not_found`)
@@ -65,7 +65,7 @@ sequenceDiagram
       N-->>GW: Presence put on $KV.orbit_presence.{node}<br/>install.id · outcome · runtime_version
       %%> What it does:
       %%> - on macOS, `hub:agent-asset:download` serves the retained signed archive only to the bound managed macOS peer whose stored `orbit-agent` pin matches `(commit, sha256)` (`403 hub.agent_asset_forbidden`, `409 hub.agent_asset_not_ready`, `503 hub.agent_assets_disabled`)
-      %%> - the Gateway waits up to 120 s for the matching `install.id` outcome and on macOS confirms the reported `binary_sha256` matches the verified signed executable digest distinct from the tarball digest (`tool.agent_runtime_drift` on mismatch)
+      %%> - the Hub waits up to 120 s for the matching `install.id` outcome and on macOS confirms the reported `binary_sha256` matches the verified signed executable digest distinct from the tarball digest (`tool.agent_runtime_drift` on mismatch)
     end
     Note over GW: Record outcome<br/>installed · restored intent · failed
     loop until terminal

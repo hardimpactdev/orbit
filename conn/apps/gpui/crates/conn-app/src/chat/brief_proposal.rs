@@ -13,7 +13,7 @@
 //! - The confirmed `base_ref` and full `base_commit` always show as proposed. An edit never
 //!   changes them, so a branch that moves later never replaces the confirmed base.
 //! - A read-only chat (a task agent's page) shows the proposal without Edit.
-//! - Save draft and Save and start belong to [`crate::app::ConnApp`]: it owns the Orbit client,
+//! - Save draft and Save and start belong to [`crate::app::ConnMacApp`]: it owns the Orbit client,
 //!   the in-memory submission store and the account guard, and pushes each step back with
 //!   [`ChatView::set_brief_submissions`]. The card only draws that state and emits
 //!   [`super::ChatEvent::SubmitBrief`], [`super::ChatEvent::DiscardBriefSubmission`],
@@ -156,7 +156,7 @@ pub(crate) enum BriefSubmitStatus {
     Refused(TaskSubmitError),
 }
 
-/// What [`crate::app::ConnApp`] tells the card about one proposal's submission.
+/// What [`crate::app::ConnMacApp`] tells the card about one proposal's submission.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BriefSubmissionView {
     pub(crate) saved: Option<SavedBriefTask>,
@@ -419,7 +419,7 @@ pub(crate) struct BriefCardModel {
     pub(crate) editing: bool,
     /// The chat is read-only: no Edit.
     pub(crate) read_only: bool,
-    /// The submission [`crate::app::ConnApp`] pushed for this proposal.
+    /// The submission [`crate::app::ConnMacApp`] pushed for this proposal.
     pub(crate) submission: BriefSubmissionView,
     /// The editor is read-only (see [`BriefSubmissionView::locks_editor`]).
     pub(crate) locked: bool,
@@ -680,7 +680,7 @@ impl ChatView {
             .is_some_and(BriefSubmissionView::locks_editor)
     }
 
-    /// Takes every proposal submission [`crate::app::ConnApp`] holds for the active account,
+    /// Takes every proposal submission [`crate::app::ConnMacApp`] holds for the active account,
     /// by thread and item. A card whose submission locks it closes its editor.
     pub(crate) fn set_brief_submissions(
         &mut self,

@@ -66,7 +66,7 @@ CORE_YAML_BINS = ("crates/core-yaml/src/bin/nightly/", "crates/core-yaml/src/bin
 # nothing.
 NODE_FILES = "node/"
 # Packaging inputs for the macOS `Orbit Agent.app` bundle built by `release-agent-darwin`.
-# Changing either must rebuild Darwin Technician (and triggers `orbit-agent` release selection).
+# Changing either must rebuild Darwin Agent (and triggers `orbit-agent` release selection).
 DARWIN_AGENT_PACKAGING = frozenset({
     "scripts/package-orbit-agent-app.sh",
     "apps/macos/Resources/Orbit.icns",
@@ -297,9 +297,9 @@ def closure(seeds, graph):
 def rust_shards(packages, doctests, nightly):
     """Partition affected Orbit Rust tests into 1-7 balanced hosted shards.
 
-    - `gateway-1`..`gateway-4`: `orbit-hub` alone is >53% of test CPU-s, split 4-way by
-      nextest hash partition while sharing one `ci-dev-gateway` cache (only `gateway-1` saves).
-    - `agent`: agent/node/firewall/power/incus crates, compiles no gateway.
+    - `hub-1`..`hub-4`: `orbit-hub` alone is >53% of test CPU-s, split 4-way by
+      nextest hash partition while sharing one `ci-dev-hub` cache (only `hub-1` saves).
+    - `agent`: agent/node/firewall/power/incus crates, compiles no Hub.
     - `ext`: extension crates (`orbit-ext-tasks`, etc.), compiles no `orbit-hub-core` tests.
     - `crates`: every remaining workspace crate plus `core_yaml_nightly`.
     """
@@ -310,12 +310,12 @@ def rust_shards(packages, doctests, nightly):
         gw_docs = "orbit-hub" if "orbit-hub" in doc_set else ""
         for idx in range(1, 5):
             shards.append({
-                "id": f"gateway-{idx}",
+                "id": f"hub-{idx}",
                 "packages": "orbit-hub",
                 "doctests": gw_docs if idx == 1 else "",
                 "partition": f"hash:{idx}/4",
                 "nightly": False,
-                "cache_key": "gateway",
+                "cache_key": "hub",
                 "save_cache": idx == 1,
             })
     agent_pkgs = [p for p in packages if p in AGENT_SHARD_PACKAGES]
@@ -359,7 +359,7 @@ def rust_shards(packages, doctests, nightly):
 
 
 def nats_shards(packages):
-    """Partition affected live NATS packages into 1-3 balanced shards (`core`, `agent-bin`, `gateway-bin`)."""
+    """Partition affected live NATS packages into 1-3 balanced shards (`core`, `agent-bin`, `hub-bin`)."""
     nats_pkgs = [p for p in packages if p in NATS_PACKAGES]
     core_pkgs = [p for p in nats_pkgs if p in NATS_CORE_PACKAGES]
     bin_pkgs = [p for p in nats_pkgs if p not in NATS_CORE_PACKAGES]
@@ -369,7 +369,7 @@ def nats_shards(packages):
     if "orbit-agent" in bin_pkgs:
         shards.append({"id": "agent-bin", "packages": "orbit-agent"})
     if "orbit-hub" in bin_pkgs:
-        shards.append({"id": "gateway-bin", "packages": "orbit-hub"})
+        shards.append({"id": "hub-bin", "packages": "orbit-hub"})
     other_bins = [p for p in bin_pkgs if p not in ("orbit-agent", "orbit-hub")]
     if other_bins:
         shards.append({"id": "bins", "packages": " ".join(other_bins)})
@@ -396,7 +396,7 @@ class Plan:
             "macos_agent": RELEASE_PACKAGES["orbit-agent"] in self.packages,
             "doctests": " ".join(self.doctests),
             "releases": json.dumps(self.releases, separators=(",", ":")),
-            "gateway_changed": "orbit-hub" in self.releases,
+            "hub_changed": "orbit-hub" in self.releases,
             "agent_changed": "orbit-agent" in self.releases,
             "dns_changed": "orbit-dns" in self.releases,
             "docs": self.docs,
@@ -414,16 +414,16 @@ def plan(current, base, changed, full=False, *, releases_only=False):
     changed = {p for p in changed if not p.startswith(CORE_YAML_BINS)}
     # The contracts workspace's prose (README, each crate's PROVENANCE.md) is read by no build or
     # test. orbit-hub-shared-operations is a root member, so without this its provenance would test
-    # and release the Gateway. Swamp still sees every contracts/ path (below).
+    # and release the Hub. Swamp still sees every contracts/ path (below).
     prose = {p for p in changed if any(surfaces.match(p, glob) for glob in surfaces.CONTRACTS_INERT)}
     swamp_paths, changed = changed, changed - prose
     if "docs/openapi.json" in changed:
-        # The Gateway embeds and serves docs/openapi.json, and build.rs reads it to generate the
+        # The Hub embeds and serves docs/openapi.json, and build.rs reads it to generate the
         # inputs checked by mcp_tests.rs. The fixtures in contracts/ reach Orbit only through
         # test includes (above); the checker scripts and the contracts workspace not at all.
-        gateway = RELEASE_PACKAGES["orbit-hub"]
-        sources.add(gateway)
-        release.add(gateway)
+        hub = RELEASE_PACKAGES["orbit-hub"]
+        sources.add(hub)
+        release.add(hub)
     if changed & DARWIN_AGENT_PACKAGING:
         release.add(RELEASE_PACKAGES["orbit-agent"])
     if changed & CONFIG:
@@ -480,7 +480,7 @@ def plan(current, base, changed, full=False, *, releases_only=False):
         tests.add(PROOF)
     else:
         tests.discard(PROOF)
-    # The TypeScript bridge contract reaches neither the Gateway nor Swamp: its own check runs it.
+    # The TypeScript bridge contract reaches neither the Hub nor Swamp: its own check runs it.
     swamp = all_tests or "docs/openapi.json" in changed or any(
         p.startswith(("swamp/", *surfaces.SWAMP_FIXTURES)) or (p.startswith("contracts/") and not p.startswith(surfaces.TYPESCRIPT))
         for p in swamp_paths)

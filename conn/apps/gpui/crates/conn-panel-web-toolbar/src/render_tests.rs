@@ -437,7 +437,7 @@ fn payload_value() -> Value {
     Value::Object(payload())
 }
 
-// ─── php-data-bridge v0.3.1 fixtures, with the Orbit Gateway unavailable ─────
+// ─── php-data-bridge v0.3.1 fixtures, with the Orbit Hub unavailable ─────
 
 mod bridge {
     use super::*;
@@ -514,7 +514,7 @@ mod bridge {
 
     /// A page load as the browser panel reports it: load start, the document's headers, then
     /// DOMContentLoaded with the inline data or without. The Orbit entry makes no request of its
-    /// own: with the Gateway fake armed, any eager lookup would panic here.
+    /// own: with the Hub fake armed, any eager lookup would panic here.
     fn load_page(
         cx: &mut TestAppContext,
         bar: &Entity<WebToolbar>,
@@ -532,10 +532,10 @@ mod bridge {
         });
     }
 
-    /// The bar as mounted, with a Gateway client that panics on any use.
+    /// The bar as mounted, with a Hub client that panics on any use.
     fn mount_without_hub(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<WebToolbar>) {
         let (window, bar) = mount(cx);
-        cx.update(|cx| bar.update(cx, |bar, _| bar.orbit.panic_on_gateway_for_test()));
+        cx.update(|cx| bar.update(cx, |bar, _| bar.orbit.panic_on_hub_for_test()));
         (window, bar)
     }
 
@@ -784,8 +784,8 @@ mod bridge {
     }
 
     #[gpui_kit::test]
-    #[should_panic(expected = "reached the Orbit Gateway")]
-    fn the_gateway_fake_panics_when_anything_reaches_it(cx: &mut TestAppContext) {
+    #[should_panic(expected = "reached the Orbit Hub")]
+    fn the_hub_fake_panics_when_anything_reaches_it(cx: &mut TestAppContext) {
         // The fake is live: only the user's explicit request reaches it.
         let (_window, bar) = mount_without_hub(cx);
         let html = load(fixture!("laravel-html"));

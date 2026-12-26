@@ -36,7 +36,7 @@ SOURCES = {
     "crates/ext-probe/src/lib.rs": 'api.get("probe:ping", "/probe/ping", ping);\n',
 }
 DATA = {
-    "schema": "orbit-gateway-inventory-data/1",
+    "schema": "orbit-hub-inventory-data/1",
     "open_admission": {"hub-health": "probe"},
     "non_api": {"hub-health": "probe"},
     "test_probes": {"probe": "test only"},
@@ -57,7 +57,7 @@ def route(op_id, method, path, **extra):
     return base
 
 
-CATALOGUE = {"schema": "orbit-gateway-routes/1", "routes": [
+CATALOGUE = {"schema": "orbit-hub-routes/1", "routes": [
     route("hub-health", "GET", "/health", tool=False, admission="open"),
     route("node-list", "GET", "/api/v1/nodes", access="collection"),
     route("node-destroy", "DELETE", "/api/v1/nodes/{node}",
@@ -130,7 +130,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual(ops["hub-health"]["class"], "non-api")
         self.assertEqual(ops["conn-me"]["producer"], {"crate": "ext-conn", "source": "crates/ext-conn/src/lib.rs:2",
                                                       "kind": "extension", "extension": "conn"})
-        self.assertEqual(ops["conn-me"]["contract"]["owner"], "orbit:gateway-operations")
+        self.assertEqual(ops["conn-me"]["contract"]["owner"], "orbit:hub-shared-operations")
         self.assertEqual(ops["conn-me"]["contract"]["consumers"], ["conn-hub-api:contract"])
         self.assertEqual(ops["conn-me"]["evidence"]["fixtures"], ["contracts/conn-me.json"])
         self.assertEqual(ops["node-destroy"]["producer"]["source"], "crates/hub-nodes/src/api/nodes.rs:3")
@@ -155,7 +155,7 @@ class Inventory(unittest.TestCase):
         ops = {o["id"]: o for o in inventory["operations"]}
         self.assertEqual(ops["instance-resolve"]["contract"]["owner"], "orbit:hub-operations")
         self.assertEqual(ops["instance-resolve"]["producer"]["source"], "crates/hub-instances/src/api/instances.rs:2")
-        self.assertEqual(ops["conn-me"]["contract"]["owner"], "orbit:gateway-operations")
+        self.assertEqual(ops["conn-me"]["contract"]["owner"], "orbit:hub-shared-operations")
         self.assertEqual(inventory["counts"]["defined_in_rust"], 2)
         t.operations_txt = t.operations_txt.replace("unsupported pad-00 # no caller\n", "contract instance-resolve\n")
         t.history = [h for h in t.history if h != "pad-00"] + ["instance-resolve"]
@@ -282,7 +282,7 @@ class Inventory(unittest.TestCase):
         "    assert {o['id'] for o in document['operations']} >= {'conn-me'}\n"
         "    assert any(h['id'] == 'old-gap' and h['gap'] for h in document['historical'])\n"
         "    return [\n"
-        "        call(id='conn-me', path='/api/v1/conn/me', source='conn/x.rs:1', kind='gateway-request',\n"
+        "        call(id='conn-me', path='/api/v1/conn/me', source='conn/x.rs:1', kind='hub-request',\n"
         "             status='supported', fixture='contracts/conn-me.json'),\n"
         "        call(id='conn-me', path='/api/v1/conn/me', source='conn/gateway.rs:9', kind='allowlist',\n"
         "             status='supported', client='conn-orbit allowlist'),\n"
@@ -293,7 +293,7 @@ class Inventory(unittest.TestCase):
         "        call(id='old-gap', path='/api/v1/old-gap', source='conn/caller.rs:2', kind='literal',\n"
         "             status='retirement-candidate', client='conn-server',\n"
         "             retirement={'owner': 'conn-server', 'caller': 'conn/caller.rs'}),\n"
-        "        call(id=None, path='/api/v1/conn/panels', source='conn/panels.rs:4', kind='gateway-request',\n"
+        "        call(id=None, path='/api/v1/conn/panels', source='conn/panels.rs:4', kind='hub-request',\n"
         "             status='test-only', retirement={'owner': 'Conn', 'reason': 'only its own tests call it'}),\n"
         "        call(id=None, path='/api/v1/conn/me/beacon', method='PUT', source='conn/ios/B.swift:5',\n"
         "             kind='relative', status='deferred', client='iPhone',\n"
@@ -314,7 +314,7 @@ class Inventory(unittest.TestCase):
         shipped, arm = ops["conn-me"]["callers"]
         self.assertEqual((shipped["use"], shipped["product"], shipped["status"], shipped["scope"], shipped["fixture"],
                           shipped["kind"], shipped["contract_owner"], shipped["source"]),
-                         ("shipped", "conn", "supported", "hub", "contracts/conn-me.json", "gateway-request", "Orbit",
+                         ("shipped", "conn", "supported", "hub", "contracts/conn-me.json", "hub-request", "Orbit",
                           "conn/x.rs:1"))
         self.assertEqual(arm["use"], "declared")
         # conn-me: a shipped Conn call; node-list: only an allowlist arm; node-destroy: Orbit's agent, local scope.
@@ -351,7 +351,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual((k["no_in_tree_client_ids"], k["no_in_tree_client_mcp"]), (2, 1))
         lines = inv.summary_lines(inventory)
         self.assertIn("   callers (not measured: a static source scan; no live telemetry): 2 served ids called from "
-                      "shipped code: Conn 1, Orbit's own clients 1 (1 on a nested fleet's local Gateway); declared only "
+                      "shipped code: Conn 1, Orbit's own clients 1 (1 on a nested fleet's local Hub); declared only "
                       "(a generated client or an allowlist arm, no call site) 1; test-only 0; conn-orbit allowlist arms 2",
                       lines)
         self.assertIn("   test-only GET /api/v1/conn/panels (no id): conn-orbit at conn/panels.rs:4; owner Conn", lines)
@@ -365,13 +365,13 @@ class Inventory(unittest.TestCase):
             "    call = dict(method='GET', client='conn-orbit', source='conn/x.rs:1', problems=[])\n"
             "    return [dict(call, id='old-unused', path='/api/v1/old-unused'),\n"
             "            dict(call, id='nope', path='/api/v1/nope'),\n"
-            "            dict(call, id=None, path='/api/v1/new', problems=['undocumented Gateway call'])]\n")
+            "            dict(call, id=None, path='/api/v1/new', problems=['undocumented Hub call'])]\n")
         inventory, problems = self.tree.build()
         self.assertEqual(problems, [
             "caller conn-orbit GET /api/v1/old-unused at conn/x.rs:1: calls unsupported old-unused, "
             "which operations.txt does not mark GAP",
             "caller conn-orbit GET /api/v1/nope at conn/x.rs:1: calls nope, which the inventory does not know",
-            "caller conn-orbit GET /api/v1/new at conn/x.rs:1: undocumented Gateway call",
+            "caller conn-orbit GET /api/v1/new at conn/x.rs:1: undocumented Hub call",
         ])
         # A failing call is not counted as a use, and a module without `inventory()` has no classified non-calls.
         self.assertEqual(inventory["unserved_calls"], [])
@@ -449,12 +449,12 @@ class RealTree(unittest.TestCase):
         inventory, problems = self.inventory, self.problems
         self.assertEqual([p for p in problems if not p.startswith("caller")], [])
         c = inventory["counts"]
-        # Live totals move with every new Gateway operation; hold them to structure, not to numbers.
+        # Live totals move with every new Hub operation; hold them to structure, not to numbers.
         for key in ("documented", "paths", "extension", "defined_in_rust"):
             self.assertGreater(c[key], 0, key)
         # Both contract crates define operations in Rust; Conn's contracts name only the shared crate's.
         owners = {o["contract"]["owner"] for o in inventory["operations"]}
-        self.assertLessEqual({"orbit:gateway-operations", "orbit:hub-operations"}, owners)
+        self.assertLessEqual({"orbit:hub-shared-operations", "orbit:hub-operations"}, owners)
         shared = set(inv.shared_definitions(inv.ROOT).values())
         for o in inventory["operations"]:
             if o["contract"]["owner"] == "orbit:hub-operations":
@@ -465,9 +465,9 @@ class RealTree(unittest.TestCase):
         # Every documented operation is exercised by a Swamp proof.
         self.assertEqual(c["swamp_exercised"], c["documented"])
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
-        # 2D-7 removed Station's thread title upload, the last caller of an unserved id.
+        # 2D-7 removed Conn Server's thread title upload, the last caller of an unserved id.
         self.assertEqual(gaps, [])
-        # 2B-7 retired Station's pairing calls: still historical ids, no longer GAPs.
+        # 2B-7 retired Conn Server's pairing calls: still historical ids, no longer GAPs.
         historical = {h["id"] for h in inventory["historical"]}
         for retired in ("conn-pairing-create", "conn-pairing-show"):
             self.assertIn(retired, historical)
@@ -521,9 +521,9 @@ class RealTree(unittest.TestCase):
         self.assertTrue(all(ops[i]["use"]["in_tree"] == "shipped" for i in armed))
         self.assertEqual(sorted(i for i, o in ops.items() if o["use"]["in_tree"] == "declared"),
                          ["conn-environment-unregister", "operation-cancel"])
-        # 8B-1a: annotation:resolve-target has no in-tree client until Commander (8D) and Annotator (8F) call it.
+        # 8B-1a: annotation:resolve-target has no in-tree client until Conn (8D) and Annotator (8F) call it.
         self.assertEqual(ops["annotation-resolve-target"]["use"]["in_tree"], "none")
-        # 8B-2a, 8D-1a Pt2b: the canonical Hub annotation routes. 8D-1a Pt2c-i: Station's orbit_link is their first
+        # 8B-2a, 8D-1a Pt2b: the canonical Hub annotation routes. 8D-1a Pt2c-i: Conn Server's orbit_link is their first
         # in-tree client, for the Orbit-managed checkout's annotations. 8D-1b Pt2: the Mac's Move to… (conn-orbit)
         # calls annotation-reassign too, on its own allowlist arm.
         for served in ("annotation-create", "annotation-list", "annotation-claim", "annotation-reassign",
@@ -685,7 +685,7 @@ class AiRouterModels(unittest.TestCase):
 class CredentialGuard(unittest.TestCase):
     """Enforces Conn's `/api/send` credential-endpoint guard against `docs/openapi.json` on Linux.
 
-    Runs in the static Gateway inventory step whenever `docs/openapi.json`, `crates/*/src/**`,
+    Runs in the static Hub inventory step whenever `docs/openapi.json`, `crates/*/src/**`,
     or `conn/**/*.rs` changes, so an OpenAPI change that adds a credential-shaped response fails
     on the introducing PR without fanning out to macOS GPUI builds.
     """

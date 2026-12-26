@@ -3,13 +3,13 @@
 //!
 //! An attempt is one kept conversation of one of the task's agents (`task_agent_conversations`): a first round, a
 //! correction round or a conflict round. Each attempt shows its stored export, the message content and tool activity
-//! Station captured, and every child thread captured under it, with one availability state each:
+//! Conn Server captured, and every child thread captured under it, with one availability state each:
 //!
 //! - `archived` once `task:archive` deleted the task's history (`tasks.archived_at`), whatever is stored;
 //! - `unavailable` when no export was stored for the attempt;
 //! - otherwise the stored capture status, `complete` or `incomplete`, with its `reason` and `omitted` description.
 //!
-//! The read needs the Gateway access of the other task reads that show the Hub's state, since it shows conversation
+//! The read needs the Hub access of the other task reads that show the Hub's state, since it shows conversation
 //! content. It is strictly passive and scoped to the requested task: a top-level task shows the attempts of its own
 //! agents, its subtasks' included, and a subtask only those of its own agents, as its `task:show` evidence does. Every
 //! row is reached through the task's own `task_agents`, so an attempt of a sibling task or another task group is never
@@ -77,15 +77,15 @@ impl Args {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Authorized(());
 
-/// Conversation content needs the Gateway access the lifecycle commands and the Hub's task state need.
+/// Conversation content needs the Hub access the lifecycle commands and the Hub's task state need.
 pub(crate) async fn authorize(host: &dyn Host, caller: &Caller) -> HostResult<Authorized> {
-    if host.gateway_access(caller).await? {
+    if host.hub_access(caller).await? {
         Ok(Authorized(()))
     } else {
         Err(Refusal::new(
             403,
             "node_access.required",
-            "Reading a task's conversation history needs Gateway access.",
+            "Reading a task's conversation history needs Hub access.",
         ))
     }
 }
@@ -201,7 +201,7 @@ fn history(shown: Shown<'_>) -> Value {
     }
 }
 
-/// Station hands over JSON; text that is not JSON is shown as the text it is.
+/// Conn Server hands over JSON; text that is not JSON is shown as the text it is.
 fn stored_json(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
 }

@@ -15,7 +15,7 @@
 //!
 //! A production Instance (`"flavor": "production"`) changes its live release container, under the release lock. With no
 //! release serving yet, the node changes nothing (`"status": "deferred"`): every release build applies the same access
-//! and `.env` from the Gateway's plan ([`converge`]), as Orbit's stored keys are the source for the next release.
+//! and `.env` from the Hub's plan ([`converge`]), as Orbit's stored keys are the source for the next release.
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
@@ -550,7 +550,7 @@ mod tests {
         );
     }
 
-    /// The lines a create's attachments wrote are found again by the Gateway's fingerprint of `KEY=value`, so the
+    /// The lines a create's attachments wrote are found again by the Hub's fingerprint of `KEY=value`, so the
     /// seed's withdraw removes exactly them.
     #[test]
     fn attachments_remove_the_lines_they_wrote() {

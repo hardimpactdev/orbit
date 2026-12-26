@@ -10,8 +10,8 @@ sequenceDiagram
   %% lane S icon=server pill=target tone=purple
   %% deviation: HTTP-only caller lane replaces CLI / MCP lane — Orbit has no CLI, and a session-bearing answer is never an MCP tool
   participant C as HTTP<br/>calling node
-  %% deviation: plain orbit-gateway and Conn Server naming instead of Laravel API and T3 server — plain Orbit naming
-  participant GW as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub and Conn Server naming instead of Laravel API and upstream server — plain Orbit naming
+  participant GW as Hub<br/>orbit-hub
   %% deviation: NATS JetStream whole-action orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace Swamp runs, vault copies, mktemp private directories, and curl on serve — whole-action JetStream orders (ADR 0271)
   participant B as NATS JetStream<br/>orders · receipts
   participant A as Node agent<br/>orbit-agent
@@ -35,17 +35,17 @@ sequenceDiagram
     %%> Returns:
     %%> - `environment_id`, `url`, `token_type: Bearer`, `access_token`, `expires_at: null`: the session lasts until it is revoked
     %%> Next:
-    %%> - the caller connects to `url` with the token as its bearer; the Gateway is not in that path
-  else host Node's Conn Server: issue through its node's Technician
+    %%> - the caller connects to `url` with the token as its bearer; the Hub is not in that path
+  else host Node's Conn Server: issue through its node's Orbit Agent
     Note over GW: Record the issue<br/>serving:consumer lock · subject · label
     %%> What it does:
-    %%> - holds the `(serving, consumer)` lock; the serving node's Technician must be online, else `409 conn.environment_unavailable` before anything is recorded or sent
+    %%> - holds the `(serving, consumer)` lock; the serving node's Orbit Agent must be online, else `409 conn.environment_unavailable` before anything is recorded or sent
     %%> - an `issuing` row an earlier read left (its order got no receipt) is issued again under its subject
     %%> - any other open row is marked for revocation, and a new row is recorded under a fresh subject `orbit-held-<32 hex>` and label `<consumer> via Orbit <suffix>`
     %%> - revokes the consumer's earlier failed sessions on that server first
     GW->>S: Check the admin session can revoke<br/>GET /api/auth/clients
     %%> Refuses:
-    %%> - `409 conn.admin_session_expired` when the server refuses the Gateway's admin session (`401` or `403`): a session the Gateway could not revoke is never issued
+    %%> - `409 conn.admin_session_expired` when the server refuses the Hub's admin session (`401` or `403`): a session the Hub could not revoke is never issued
     %%> - `409 conn.environment_unavailable` when the server cannot be reached
     GW->>B: Publish sealed order conn.host_session_issue<br/>orbit.agent.{node}.orders
     %%> Inputs:
@@ -70,7 +70,7 @@ sequenceDiagram
       GW-->>C: 200 OK · Cache-Control: no-store<br/>environment_id · url · token_type · access_token
       %%> When access ended meanwhile:
       %%> - the new session is revoked on the server and the caller gets `403 node_access.required`
-    else the Technician refuses or fails
+    else the Orbit Agent refuses or fails
       A--xB: Failure receipt<br/>conn.* error_code
       B--xGW: Deliver failure
       GW--xC: 409 or 502 refusal
@@ -97,7 +97,7 @@ sequenceDiagram
     Note over GW: Revoke earlier subjects, make seal key<br/>key lives only in this task
     %%> What it does:
     %%> - waits for the Instance lock, then revokes this consumer's earlier failed subjects on the Instance's server
-    %%> - a Gateway restart loses the key and fails the hold
+    %%> - a Hub restart loses the key and fails the hold
     GW->>B: Publish sealed order conn.session_issue<br/>orbit.agent.{node}.orders
     %%> Inputs:
     %%> - `instance_id`, `subject`, `label: "<consumer> via Orbit"`, `seal_to`; the order is sealed to the node's key

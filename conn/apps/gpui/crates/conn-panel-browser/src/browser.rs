@@ -1447,7 +1447,7 @@ impl BrowserPanel {
         self.fill_vault_fields(item_id, vec![field], false, cx);
     }
 
-    /// Fills `fields` of the page from one Vault login, one field at a time like T3: Vault reads
+    /// Fills `fields` of the page from one Vault login, one field at a time like upstream: Vault reads
     /// each value and the panel inserts it, and a field that cannot fill stops the rest.
     /// `inline` says the picker under a field asked, so a failure shows there.
     fn fill_vault_fields(
@@ -1760,7 +1760,7 @@ impl BrowserPanel {
     }
 
     /// An upload picker the user answers, or a download's save picker. The host shows no
-    /// window: Commander's own panels do, and an unanswered one is cancelled.
+    /// window: Conn's own panels do, and an unanswered one is cancelled.
     fn show_page_picker(&mut self, picker: PickerRequest, cx: &mut Context<'_, Self>) {
         let page = picker.page;
         let id = picker.id;
@@ -1940,7 +1940,7 @@ impl BrowserPanel {
     }
 
     /// A plain key while the picker may be up. Returns `true` when the picker took it and the
-    /// page must not see it. Escape closes the picker and still reaches the page, as in T3.
+    /// page must not see it. Escape closes the picker and still reaches the page, as in upstream.
     fn handle_inline_key(&mut self, key: &str, cx: &mut Context<'_, Self>) -> bool {
         match self.inline_logins.handle_key(key) {
             KeyOutcome::Pass => false,
@@ -2906,7 +2906,7 @@ impl BrowserPanel {
             return;
         }
         // The picker under a sign-in field takes the arrow keys and Enter on a highlighted row.
-        // Escape closes it and still reaches the page, as in T3.
+        // Escape closes it and still reaches the page, as in upstream.
         let modifiers = event.keystroke.modifiers;
         if !modifiers.platform
             && !modifiers.control
@@ -4391,7 +4391,7 @@ mod host_tests {
         assert_eq!(
             request.policy.downloads,
             conn_web_proto::DownloadPolicy::AskController,
-            "downloads ask Commander's save panel"
+            "downloads ask Conn's save panel"
         );
         assert!(request.policy.network.is_none(), "an ordinary tab");
     }

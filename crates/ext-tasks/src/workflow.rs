@@ -228,7 +228,7 @@ struct Workflow {
     /// Consecutive failed checks naming `last_failed_check_commit`.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     same_failed_commit_streak: u8,
-    /// The setup failures of the delivery in check, which the Gateway checks again without a repair turn.
+    /// The setup failures of the delivery in check, which the Hub checks again without a repair turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     setup_recoveries: Option<SetupRecoveries>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,7 +354,7 @@ impl ReviewRounds {
 const REVIEW_LIMIT: u8 = 3;
 /// Consecutive check failures on the exact same unchanged HEAD SHA before failing fast to `check_failed`.
 const SAME_COMMIT_CHECK_FAILURE_LIMIT: u8 = 2;
-/// Setup failures of one delivery the Gateway checks again on its own before it flags `check_failed`. They never spend
+/// Setup failures of one delivery the Hub checks again on its own before it flags `check_failed`. They never spend
 /// the implementer's repair attempts: no code change fixes a setup failure.
 pub(crate) const SETUP_FAILURE_RECOVERY_LIMIT: u8 = 2;
 
@@ -1116,7 +1116,7 @@ fn interactive_followup_prompt(caller_prompt: &str) -> String {
     )
 }
 
-/// The workflow of a task's first implementer turn, pending with a new request ID. It reads only the Gateway's
+/// The workflow of a task's first implementer turn, pending with a new request ID. It reads only the Hub's
 /// records, so it runs in the caller's transaction.
 async fn first_turn(task: i64) -> HostResult<Workflow> {
     let group = tasks::find(task).await?;
@@ -2079,7 +2079,7 @@ pub(crate) async fn dispatch_with_host(host: &Arc<dyn Host>, task: i64) -> HostR
 
 /// Dispatches any pending turn on `task`. Returns `Ok(Ok(Some(accepted)))` when Conn acknowledged the turn,
 /// `Ok(Ok(None))` when no turn was pending, `Ok(Err(refusal))` when Conn refused (after flagging `TurnFailed`),
-/// and `Err(_)` only on a Gateway database error.
+/// and `Err(_)` only on a Hub database error.
 ///
 /// When Conn confirms `(thread_id, run_id)`, any matching observations buffered while the turn was `Turn::Pending`
 /// are replayed atomically in the same database transaction so delayed or lost replies never leave a completed,
@@ -2989,7 +2989,7 @@ const MISSING_RECEIPT_MESSAGE: &str =
 const MAX_CONN_REFUSAL: usize = 512;
 
 /// The `turn_failed` attention message for a model the task Instance's guard does not allow: `model_not_allowed`, one
-/// space and the Gateway's text.
+/// space and the Hub's text.
 fn guard_refusal(refusal: &Refusal) -> Option<String> {
     (refusal.code == "tasks.model_not_allowed")
         .then(|| format!("model_not_allowed {}", refusal.message))
@@ -3305,7 +3305,7 @@ impl Workflow {
             .is_some_and(|state| state.finished_commit.is_none())
     }
 
-    /// Whether a setup failure of the check of delivery `handoff` is counted: the Gateway's own recovery runs that check
+    /// Whether a setup failure of the check of delivery `handoff` is counted: the Hub's own recovery runs that check
     /// again, or, once the recoveries are spent, `task:start` does. Nothing else starts it.
     fn recovers_setup(&self, handoff: i64) -> bool {
         self.setup_recoveries
@@ -3526,7 +3526,7 @@ pub(crate) async fn observe_ci(
         }
         let _ = write!(
             prompt,
-            "\n\nGateway Actions results for {} (untrusted CI output):\n{evidence}",
+            "\n\nHub Actions results for {} (untrusted CI output):\n{evidence}",
             head.as_str()
         );
         draft.needs_evidence = false;
@@ -3541,7 +3541,7 @@ const POST_PUBLISH_LIMIT: u32 = 2;
 
 /// Settle exactly once under the task lock and in the caller's transaction. The
 /// receipt and CI may arrive in either order. The checks source deduplicates
-/// both kinds of repair across corrections, conflicts and Gateway restarts.
+/// both kinds of repair across corrections, conflicts and Hub restarts.
 pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostResult<bool> {
     let Some(mut workflow) = store::workflow(task).await? else {
         return Ok(false);
@@ -4911,7 +4911,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
             wake::start(task).await;
         }
     }
-    // Each open task that only waits parks once the loop let go of its lock; the Gateway's start does not wait for it.
+    // Each open task that only waits parks once the loop let go of its lock; the Hub's start does not wait for it.
     let mut settled = Vec::new();
     let mut active_turns = Vec::new();
     let now = Utc::now();
@@ -4922,7 +4922,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
         let _lock = match host.try_lock(SLUG, &task.to_string()) {
             Ok(lock) => lock,
             // Whoever holds the task recovers it; parking still looks at it once that step lets go (a GitHub delivery
-            // the Gateway's start catches up on can hold it now, and its end is no point that parks).
+            // the Hub's start catches up on can hold it now, and its end is no point that parks).
             Err(error) if error.code == "extension.busy" => {
                 settled.push(task);
                 continue;
@@ -5057,7 +5057,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                 {
                     continue;
                 }
-                // A check a Gateway restart cut off starts again once, sending its order again; a check that failed, was
+                // A check a Hub restart cut off starts again once, sending its order again; a check that failed, was
                 // cancelled or was cut off by a database restore is flagged as before, and so is a restart that does not
                 // start. Another hold on the task stays as it is: its own verb resumes the check.
                 let interrupted = reason == AttentionReason::CheckFailed
@@ -5067,10 +5067,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                     continue;
                 }
                 if interrupted && let Some(pending) = pending_check(task).await? {
-                    tracing::info!(
-                        task,
-                        "Restarting a task check the Gateway restart interrupted"
-                    );
+                    tracing::info!(task, "Restarting a task check the Hub restart interrupted");
                     match check::start(host, task, pending).await {
                         Ok(()) => continue,
                         Err(error) => tracing::warn!(
@@ -5291,7 +5288,7 @@ async fn settle_check(
 }
 
 /// A setup failure of the check of delivery `handoff`, from the node's structured report: the delivery waits in its check
-/// for the Gateway to run it again, without a repair turn, at most [`SETUP_FAILURE_RECOVERY_LIMIT`] times; then the task
+/// for the Hub to run it again, without a repair turn, at most [`SETUP_FAILURE_RECOVERY_LIMIT`] times; then the task
 /// flags `check_failed` until `task:start` runs it again.
 async fn setup_failed(
     task: i64,
@@ -5312,7 +5309,7 @@ async fn setup_failed(
     store::save(task, &workflow).await?;
     let message = if previous < SETUP_FAILURE_RECOVERY_LIMIT {
         format!(
-            "The Project check on {} could not set up (exit code {exit_code}). The Gateway checks the delivery again.",
+            "The Project check on {} could not set up (exit code {exit_code}). The Hub checks the delivery again.",
             commit.as_str()
         )
     } else {
@@ -5326,7 +5323,7 @@ async fn setup_failed(
     Ok(Refusal::conflict("tasks.check_failed", message))
 }
 
-/// The setup recovery that task `task` waits for in the check of delivery `handoff` for the Gateway to run, counted from
+/// The setup recovery that task `task` waits for in the check of delivery `handoff` for the Hub to run, counted from
 /// 1: no Operation, a recovery counted for this handoff, and no flag. `None` when it does not wait for one.
 async fn setup_recovery_attempt(task: i64, handoff: i64) -> HostResult<Option<u8>> {
     let Some(workflow) = store::workflow(task).await? else {
@@ -5343,7 +5340,7 @@ async fn setup_recovery_attempt(task: i64, handoff: i64) -> HostResult<Option<u8
     }
 }
 
-/// How long the Gateway waits before setup recovery `attempt` runs the check again, so a transient disk, slot, host or
+/// How long the Hub waits before setup recovery `attempt` runs the check again, so a transient disk, slot, host or
 /// proxy condition can clear: 15 seconds per attempt, at most 60 seconds.
 fn setup_recovery_delay(attempt: u8) -> std::time::Duration {
     std::time::Duration::from_secs(15 * u64::from(attempt.clamp(1, 4)))

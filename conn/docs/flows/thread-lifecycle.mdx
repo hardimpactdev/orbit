@@ -12,7 +12,7 @@ Every thread in Conn follows one event-sourced execution path regardless of whet
 - **Idempotent command writes:** `thread.create` and `thread.turn.start` are separate durable commands keyed by client `commandId`. Reconnecting clients can safely retry without duplicating threads or turns.
 - **Ack-driven stream backpressure:** Clients must send `FromClient::Ack { request_id }` after consuming each `FromServer::Chunk` on `orchestration.subscribeShell` and `orchestration.subscribeThread` so slow clients never cause unbounded server buffers.
 - **Steer vs. queue locking:** Mid-turn steering uses separate admission and execution locks so server shutdown closes admission, drains asynchronously, and joins commit callbacks cleanly before exiting.
-- **No thread content leaves the host on a turn:** Station no longer uploads thread titles to Orbit Gateway (removed in plan 227, phase 2D-7). Orbit learns that a thread needs the user from the Station event stream (`GET /api/orbit/events`). The legacy `thread_push_outbox` table stays in `engine.sqlite` unchanged, and nothing writes or sends its rows.
+- **No thread content leaves the host on a turn:** Conn Server no longer uploads thread titles to Orbit Hub (removed in plan 227, phase 2D-7). Orbit learns that a thread needs the user from the Conn Server event stream (`GET /api/orbit/events`). The legacy `thread_push_outbox` table stays in `engine.sqlite` unchanged, and nothing writes or sends its rows.
 
 ## Related documentation
 

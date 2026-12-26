@@ -10,7 +10,7 @@ protocol and event mapping.
 | ---------- | ----------------------------------------------------------------------------------- |
 | `protocol` | JSON-RPC frames; params stay `serde_json::Value`                                    |
 | `launch`   | argv, environment, `initialize`, `thread/start`, `turn/start` params, attachments   |
-| `context`  | T3's `additionalContext` (`buildCodexAdditionalContext`); texts in `instructions`   |
+| `context`  | upstream's `additionalContext` (`buildCodexAdditionalContext`); texts in `instructions`   |
 | `network_gate` | The Orbit MCP network wait before the first spawn (`codexMcpNetworkGate.ts`)    |
 | `mapper`   | Pure state machine: frames → `ProviderEvent`s and replies; replay-tested            |
 | `client`   | The app-server process shared by the instance's sessions; request ids, routing      |
@@ -47,9 +47,9 @@ dies, open turns end as failed, and the next call starts a new process and resum
   `CLAUDE_CONFIG_DIR`, `GROK_HOME`; a sensitive value is the real one; `Debug` prints names
   only); `launchArgs` trimmed. The server builds one per instance and a new one when the
   entry changes (`conn-server/src/instances.rs`); a session already open keeps its
-  app-server. Every instance is listed, as T3 lists it (see "Status probe"); a disabled one
-  has T3's disabled entry and starts nothing. `displayName`, `accentColor` and
-  `customModels` go on the entry. Not read: `shadowHomePath` and `setupMode` (T3's managed
+  app-server. Every instance is listed, as upstream lists it (see "Status probe"); a disabled one
+  has upstream's disabled entry and starts nothing. `displayName`, `accentColor` and
+  `customModels` go on the entry. Not read: `shadowHomePath` and `setupMode` (upstream's managed
   home).
 - **Executable:** `CodexConfig.binary`, default `codex` on `PATH`, `~` expanded.
 - **argv:** `app-server -c thread_unload_delay_secs=0`, then `CONN_CODEX_LAUNCH_ARGS` (the
@@ -93,7 +93,7 @@ thread resume after a restart, rollback (`CodexThreadRevert.ts`), fork (native, 
 `codexThreadRuntimeParams`), requests Codex resolved itself
 (`serverRequest/resolved`), MCP form elicitations as approvals with the app name and
 persistence choices (`CodexMcpElicitation.ts`, in `conn-provider-support/src/elicitation.rs`). The engine resumes a
-thread when its load changes (`thread_load_model_selection` drops the effort, as T3's
+thread when its load changes (`thread_load_model_selection` drops the effort, as upstream's
 `normalizeCodexThreadLoadModelSelection`).
 
 **Subagents** (`src/mapper/subagents.rs`), as `CodexAdapterV2` maps them: a `spawnAgent`
@@ -104,7 +104,7 @@ later turns show what the parent sent; its final answer is the subagent's result
 running command or tool is the parent row's progress line; `wait`, `sendInput` and
 `resumeAgent` calls and `subAgentActivity` ends update the task. An approval a child raises
 shows on the root turn under the top-level subagent's node. A child with no reported model
-gets T3's read: `thread/read` without turns, else `thread/resume` without turns (5 s). Stop
+gets upstream's read: `thread/read` without turns, else `thread/resume` without turns (5 s). Stop
 sends `turn/interrupt` to the root turn, then to each running child turn of its lineage,
 waits for all, and ends any lineage turn Codex left open as interrupted; a child turn that
 starts under a stopped turn gets `turn/interrupt`. Bounds: 64 subagents per session (the
@@ -123,7 +123,7 @@ SIGKILL after 1 s). The model is the requested one when the catalog lists it, el
 its family, else the catalog's first (then the effort is `low` and no service tier goes).
 The environment is the server's, the instance's, and `CODEX_HOME`; no originator. The schema
 and output files sit in `<tmp>/conn-codex-{schema,output}-<pid>-XXXXXX/<12 hex>`, removed
-after. Errors carry T3's texts ("Codex CLI request timed out.", "Codex CLI command failed:
+after. Errors carry upstream's texts ("Codex CLI request timed out.", "Codex CLI command failed:
 …", "Codex returned invalid structured output.").
 
 **Retries and usage limits.** A retry notification creates or updates one timeline row.
@@ -132,7 +132,7 @@ and interrupts its native turn. A root turn rejected for `serverOverloaded` can 
 up to five times on the existing native thread with empty input. Usage-limit failures carry
 the reset time from the account snapshot or Codex's dated message when available.
 
-**Goals** (`/goal`, `src/mapper/goals.rs`) are built as T3's `runGoalCommand`, including the
+**Goals** (`/goal`, `src/mapper/goals.rs`) are built as upstream's `runGoalCommand`, including the
 run held across Codex's own goal turns and the pause after the 5 s grace. The engine never
 steers a `/goal` into a running turn, sent or promoted from the queue, and stops the run a goal
 replaces (`goal_stops_run` in `conn-engine`). Two differences: an answer to `thread/goal/set`
@@ -162,15 +162,15 @@ An async question in an agent message becomes a user-input request.
 ## Not implemented
 
 - **Subagent stop** (`stopTask`) is not built.
-- **Text generation:** T3's managed runtime (`resolveRuntime`) and the fallback to another
-  provider when Codex is unusable (in the server's title code). T3's fallback to another model
+- **Text generation:** upstream's managed runtime (`resolveRuntime`) and the fallback to another
+  provider when Codex is unusable (in the server's title code). Upstream's fallback to another model
   is left out on purpose: the chosen model runs as it is named, and without one the
   instance's default does.
 - **Thread operations:** snapshots, archive and feedback upload.
-- **T3 context details:** App context entries go in `additionalContext` as `untrusted`.
+- **upstream context details:** App context entries go in `additionalContext` as `untrusted`.
   Snapshot window context of image attachments is not added.
 - **Tool rows:** MCP presentation (titles, icons, surfaces).
-- **Elicitations:** URL elicitations and forms an approval cannot fill are declined, as in T3.
+- **Elicitations:** URL elicitations and forms an approval cannot fill are declined, as in upstream.
   `item/tool/call` and auth-refresh requests get an error reply.
 - **Image generation** and prompt suggestions.
 
@@ -186,11 +186,11 @@ An async question in an agent message becomes a user-input request.
 | 1 | `initialize` `{clientInfo: {name, title: "Conn", version}, capabilities: {experimentalApi: true}}`, then `initialized` | the whole probe: 20 s (`CONN_CODEX_PROBE_TIMEOUT_MS` only lengthens it) | "Codex app-server provider probe failed: <error>.", then `codex --version` (4 s) for the version |
 | 2 | `account/read` `{}` | | as 1. No account and `requiresOpenaiAuth`: `error`, unauthenticated, "Codex CLI is not authenticated. Run `codex login` …" (with `CODEX_HOME` named when a home is set); nothing more is asked |
 | 3, together | `skills/list` `{cwds: [<folder>]}`; `model/list` `{}` then `{cursor}` per page (a ChatGPT account: again once `models_cache.json` has a `fetched_at` after the spawn, polled every 100 ms for up to 3 s); `config/read` `{includeLayers: false}` (3 s) | 250 ms before the probe's limit | skills or models fail: as 1. Models late: `warning`, "Codex did not return its model catalog in time." Config fails: no config |
-| 4 | `account/rateLimits/read` `null`, only when the config routes to OpenAI itself and the account is not an API key | as 3 | `usageLimits` unavailable, `probeFailed`, with T3's text |
+| 4 | `account/rateLimits/read` `null`, only when the config routes to OpenAI itself and the account is not an API key | as 3 | `usageLimits` unavailable, `probeFailed`, with upstream's text |
 | end | stdin closed, SIGTERM to the group, SIGKILL after 2 s; the probe waits for it | | |
 
 A probe that passes the 20 s gets "Timed out while checking Codex app-server provider
-status." The entry: T3's pending one before the first probe ("Codex provider status has not
+status." The entry: upstream's pending one before the first probe ("Codex provider status has not
 been checked in this session yet."), then `ready` (or `error` signed out), the version from
 the `userAgent`, the account as `auth` (type, plan label, email, workspace; never a token),
 the router's origin as `auth.endpoint` when the config routes elsewhere, the models with
@@ -211,20 +211,20 @@ start and, for a ChatGPT account, up to 3 s for its catalog refresh, for one sho
 The tests in `src/status.rs` cover model selection, CLI versions and applying the Hub's catalog.
 
 Not ported, on purpose: the version advisory (a registry lookup), the managed setup mode and
-shadow homes, and the watch on `auth.json` that probes again after `codex login` outside T3
-(the next probe shows it). Known difference: T3's client checks every answer against Codex's
+shadow homes, and the watch on `auth.json` that probes again after `codex login` outside upstream
+(the next probe shows it). Known difference: upstream's client checks every answer against Codex's
 schema and fails the probe on one that does not fit ("protocol operation
 'decode-response-payload' failed"); ours reads the fields it needs and tolerates the rest.
-Also: our stderr tail for the exit message keeps 4 KiB, T3's 8 KiB (the excerpt is the last
+Also: our stderr tail for the exit message keeps 4 KiB, upstream's 8 KiB (the excerpt is the last
 error line, so only a stderr with more than 4 KiB after that line differs).
 
 ## A Stop that abandons a start, and a turn that still starts (deliberate difference)
 
 Nick decided on 2026-11-15: when a Stop abandons a start whose `turn/start` was already
-written, and Codex started the turn anyway, that turn is stopped. The T3 server leaves it
-running unobserved (see `docs/status.md`, "Faults found in the T3 server").
+written, and Codex started the turn anyway, that turn is stopped. The upstream server leaves it
+running unobserved (see `docs/status.md`, "Faults found in the upstream server").
 
-- Before `turn/start` is written: as T3, the start stops at the request it waits on and sends
+- Before `turn/start` is written: as upstream, the start stops at the request it waits on and sends
   nothing more.
 - After: the answer goes to a watcher (bounded by `CodexConfig::abandoned_start_timeout`, the
   request's 60 s). When the answer or a `turn/started` names the turn, Codex gets
@@ -239,7 +239,7 @@ running unobserved (see `docs/status.md`, "Faults found in the T3 server").
 - A `turn/started` that came before the Stop gave the run its turn: the start counts as
   accepted, and the engine stops it as a turn accepted after Stop.
 
-What Codex receives that T3 does not send: one `turn/interrupt {threadId, turnId}` for such a
+What Codex receives that upstream does not send: one `turn/interrupt {threadId, turnId}` for such a
 turn. Tests (`src/live_tests.rs`, a fake app-server, no CLI):
 `an_abandoned_start_before_turn_start_sends_nothing_more`,
 `a_late_answer_to_an_abandoned_start_interrupts_its_turn`,
@@ -270,7 +270,7 @@ ordinary `turn/start`.
   UTF-16 units>` and the last 1,000 units of its output; the notice names the command, its
   outcome and exit code, with the command as `detail`). `thread/closed` ends a settled turn's
   commands as interrupted, with no wake. A root turn's command rows carry `completionWake:
-  "always"`, as T3's; the replay compares it now.
+  "always"`, as upstream's; the replay compares it now.
 - **A background command the agent waits on** (`conn_background_wait`, 2026-12-16): Codex
   has no background roster, so `Session::await_background_tasks` marks the running commands
   of the thread's root turns, while their turn runs or after it completed. An id names a
@@ -314,7 +314,7 @@ includes recorded events with `completionWake`, the provider tests
 - `turn.terminal` has no `failureItemOrdinal` or `retryStartedAt`: the trait has no field.
 - Capabilities switch off what is listed above.
 - A turn after a `model/rerouted` keeps the rerouted model until Codex reports another, and a
-  root turn Codex reports no model for names the one it asked for. T3 leaves both without a
+  root turn Codex reports no model for names the one it asked for. Upstream leaves both without a
   model, so their tokens have no price (`PROTOCOL.md`, "Notifications → `ProviderEvent`"). The second turn of
   `testdata/ts/codex_model_reroute.json` is changed by hand for this.
 
@@ -332,8 +332,8 @@ cargo test --locked --offline -p conn-server --test mcp_shared_codex_runtime
 
 ## Stop that Codex never confirms
 
-As T3 since b5b470542a: when Codex does not end the turn within 10 s of `turn/interrupt`
-(`CodexConfig::stop_confirm_timeout`, T3's `CODEX_STOP_CONFIRM_TIMEOUT_MS`), the turn stays
+As upstream since b5b470542a: when Codex does not end the turn within 10 s of `turn/interrupt`
+(`CodexConfig::stop_confirm_timeout`, upstream's `CODEX_STOP_CONFIRM_TIMEOUT_MS`), the turn stays
 open and marked interrupting, and `interrupt_turn` returns
 `ProviderError::InterruptTimeout`. A later `turn/completed` ends it as usual; closing the
 session (Force stop) ends it as interrupted. The engine marks the Stop unresponsive and clients
@@ -345,13 +345,13 @@ The crate reads the few fields it uses by name and tolerates new ones. Unknown m
 items are skipped and logged once each. `TESTED_CLI_VERSION` (0.174.0) names the release
 whose printed schema was checked and that a live turn was recorded against
 (`live_0174_reasoning`: reasoning, a command, reasoning, the answer; every frame maps). The
-T3 server manages 0.166.0 at the pinned commit (`CodexInstallation.ts`), and the TS
+Upstream server manages 0.166.0 at the pinned commit (`CodexInstallation.ts`), and the TS
 recordings come from 0.156.1 (25 of 28), 0.157.0 (`command_output_streaming`),
 0.124.0-alpha.3 (`thread_fork_native_prior_turn`) and 0.120.0 (`delegated_task_status`); a
 newer minor version logs a warning at start-up. When the CLI changes a field the mapper
 reads, the replay tests do not notice; the live tests do.
 
-0.174.0 turns `concurrent_reasoning_summaries` on by default (openai/codex#62903). T3 and
+0.174.0 turns `concurrent_reasoning_summaries` on by default (openai/codex#62903). Upstream and
 Conn already set it per thread (`CODEX_THREAD_CONFIG`), so nothing changes: each summary part
 comes whole after its `item/reasoning/summaryPartAdded`, and the mapper keys every part by
 turn, item and `summaryIndex`, one reasoning item each.

@@ -1,6 +1,6 @@
 //! One mutating change of an Instance at a time. The agent runs several orders at once, and Instance lifecycle (power and
 //! development or production transfer included), Process, Schedule, attachment access (ACL, `/etc/hosts`, CA trust), and `.env` / release
-//! environment actions rewrite shared per-Instance state; so they run one after the other on the same Instance. The Gateway already holds the second
+//! environment actions rewrite shared per-Instance state; so they run one after the other on the same Instance. The Hub already holds the second
 //! request until the first Operation ends; this lock is the agent's own defence.
 
 use std::collections::HashMap;

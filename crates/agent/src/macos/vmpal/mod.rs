@@ -3,7 +3,7 @@
 //! `vmpal exec` and `vmpal cp`.
 //!
 //! A task Instance on a Mac is a VMPal clone of a validated `vm_template`, named `orbit-task-<instance_id>`, in
-//! VMPal's `shared` (NAT) network mode with the guest's Conn Server forwarded to the Gateway's `conn.port` on loopback,
+//! VMPal's `shared` (NAT) network mode with the guest's Conn Server forwarded to the Hub's `conn.port` on loopback,
 //! and published on `conn.listen` at that port by the agent's private route ([`route`]). VMPal
 //! addresses every VM by name: `clone <template> --name <clone>` and `delete <clone> --force --permanently`. The guest
 //! holds no WireGuard, enrollment or GitHub credentials.
@@ -171,7 +171,7 @@ pub(crate) fn create(
     Ok(receipt)
 }
 
-/// The blocking worker shares a single budget across discovery, the Gateway read and deletion.
+/// The blocking worker shares a single budget across discovery, the Hub read and deletion.
 pub(super) struct TaskSweep<'a> {
     pub host: &'a dyn Host,
     pub cancel: &'a tokio_util::sync::CancellationToken,

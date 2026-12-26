@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 
 use conn_desktop::orbit::{OrbitTasksClient, TaskDetail};
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::preview_host::{DesiredTab, EnvConnection, UiRequest, is_panel_tab, panel_tab_id};
 
 /// Opening an Orbit task's live preview in a Browser tab. Each request reads the task again from
@@ -21,7 +21,7 @@ use crate::preview_host::{DesiredTab, EnvConnection, UiRequest, is_panel_tab, pa
 pub(super) struct TaskPreviews {
     /// Bumped per request. Only the newest request opens anything.
     generation: u64,
-    /// The Gateway client tests give the app in place of the live one.
+    /// The Hub client tests give the app in place of the live one.
     #[cfg(test)]
     client: Option<OrbitTasksClient>,
     /// What the last request came to: the address it opened, or the refusal shown.
@@ -45,10 +45,10 @@ impl TaskPreviews {
     }
 }
 
-/// What a quit did with the preview tabs ([`ConnApp::leave_preview_tabs_on_quit`]).
+/// What a quit did with the preview tabs ([`ConnMacApp::leave_preview_tabs_on_quit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PreviewQuit {
-    /// Let go of, records kept for the next Commander.
+    /// Let go of, records kept for the next Conn.
     Detached,
     /// Records closed.
     Closed,
@@ -56,9 +56,9 @@ pub(crate) enum PreviewQuit {
     HandedOver,
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Reads task `task_id` from Hub on [`crate::live::RT`], for a preview about to open. The
-    /// read always goes to the Gateway: nothing cached answers it.
+    /// read always goes to the Hub: nothing cached answers it.
     pub(super) fn read_task_for_preview(
         &self,
         task_id: i64,
@@ -79,13 +79,12 @@ impl ConnApp {
             return Ok(client.clone());
         }
         if conn_ui::in_test() {
-            return Err("The Orbit Gateway is not available in tests.".to_owned());
+            return Err("The Orbit Hub is not available in tests.".to_owned());
         }
-        OrbitTasksClient::live()
-            .map_err(|error| format!("The Orbit Gateway is unreachable: {error}"))
+        OrbitTasksClient::live().map_err(|error| format!("The Orbit Hub is unreachable: {error}"))
     }
 
-    /// Reads tasks through `client` instead of the live Gateway.
+    /// Reads tasks through `client` instead of the live Hub.
     #[cfg(test)]
     pub(crate) fn set_task_preview_client_for_test(&mut self, client: OrbitTasksClient) {
         self.task_previews.client = Some(client);
@@ -168,7 +167,7 @@ impl ConnApp {
 
     /// Leaves the preview tabs as the quit leaves the browser host. A detaching quit (a completed
     /// handover, an update restart, or a cancelled or refused new copy of a handover) only lets
-    /// go of them, so the next Commander registers each again under its record: it never closes
+    /// go of them, so the next Conn registers each again under its record: it never closes
     /// one. An explicit quit closes their records, unless they were already handed over.
     pub(crate) fn leave_preview_tabs_on_quit(
         &mut self,

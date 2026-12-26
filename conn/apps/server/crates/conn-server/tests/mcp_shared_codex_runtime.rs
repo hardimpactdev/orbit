@@ -1,5 +1,5 @@
 //! A worktree handoff on Codex's shared `app-server`: the process outlives the caller's
-//! session, so its MCP credential stays valid and the continuation reuses it, as T3's
+//! session, so its MCP credential stays valid and the continuation reuses it, as upstream's
 //! `ProviderSessionManager` keeps and reuses a credential across a shared-session handoff.
 //! The real Codex provider runs against a scripted app-server; no CLI or model runs.
 //!
@@ -406,7 +406,7 @@ async fn a_handoff_on_a_shared_codex_process_keeps_and_reuses_the_credential() {
     assert_eq!(status["branch"], "feature/shared");
     assert!(agent(&second).is_some(), "the other thread keeps its own");
 
-    // Deleting the thread closes its session; the shared process still runs, yet T3 revokes
+    // Deleting the thread closes its session; the shared process still runs, yet upstream revokes
     // a deleted thread's credentials (`revokeMcpCredential`).
     engine
         .dispatch(

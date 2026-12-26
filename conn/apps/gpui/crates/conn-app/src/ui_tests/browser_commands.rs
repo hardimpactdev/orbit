@@ -3,7 +3,7 @@
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 use serde_json::json;
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 
 use super::{mount_two_thread_app, open_thread_browser, render_frames};
 
@@ -11,7 +11,7 @@ use super::{mount_two_thread_app, open_thread_browser, render_frames};
 fn automation(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     cmd: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let weak = app.downgrade();
@@ -29,7 +29,7 @@ fn automation(
 
 fn preview_requests(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     id: conn_state::BrowserTabId,
 ) -> Option<usize> {
     cx.update(|cx| {

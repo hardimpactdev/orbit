@@ -4723,7 +4723,7 @@ mod tests {
         );
     }
 
-    /// Open-thread detail and its open-only `ThreadRecord` fallback retain Station goals across
+    /// Open-thread detail and its open-only `ThreadRecord` fallback retain Conn Server goals across
     /// between-turn updates, cached reopens, delayed/superseded opens, reconnects, missed updates,
     /// cold snapshot restores, and history seeks, while cleared goals stay cleared and superseded
     /// streams cannot resurrect stale goals.

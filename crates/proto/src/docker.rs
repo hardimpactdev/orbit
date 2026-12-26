@@ -1,5 +1,5 @@
-//! The Docker names, references and mount paths Orbit accepts. The Gateway checks a docker Process with these at
-//! admission and `orbit-docker` checks each request with them on the node, so a spec the Gateway takes is one the agent
+//! The Docker names, references and mount paths Orbit accepts. The Hub checks a docker Process with these at
+//! admission and `orbit-docker` checks each request with them on the node, so a spec the Hub takes is one the agent
 //! takes too.
 
 use std::collections::BTreeMap;

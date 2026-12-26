@@ -18,9 +18,9 @@
 //! - Serializes concurrent in-flight requests sharing the same `(caller, key)` so a racing retry
 //!   replays the first admission instead of failing with a target conflict.
 //! - Stores the key in the transaction that records the Operation (`idb::admitting`). A key that
-//!   cannot be stored admits no Operation, and a Gateway that stops after the admission still has
+//!   cannot be stored admits no Operation, and a Hub that stops after the admission still has
 //!   the key, so a retry never starts a second Operation.
-//! - Keyed Operations are never pruned, so stored keys never expire and survive Gateway restarts.
+//! - Keyed Operations are never pruned, so stored keys never expire and survive Hub restarts.
 
 use std::collections::BTreeMap;
 
@@ -293,11 +293,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/metrics/credentials/reset",
         "metrics.credentials_reset",
     ),
-    endpoint("POST", "/api/v1/hub/releases", crate::gateway_release::KIND),
+    endpoint("POST", "/api/v1/hub/releases", crate::hub_release::KIND),
     endpoint(
         "POST",
         "/api/v1/hub/releases/{}/rollback",
-        crate::gateway_release::KIND,
+        crate::hub_release::KIND,
     ),
     // Nodes & roles & converge & Caddy & firewall
     endpoint("POST", "/api/v1/nodes", "node.add"),
@@ -722,7 +722,7 @@ fn stream_fingerprint(
 }
 
 /// Holds `(caller, key)` while one request with it is admitted: a concurrent request with the same key waits on the lock
-/// map until the first is recorded, then replays or refuses it. `None` in a tool run of the Gateway, which has no state
+/// map until the first is recorded, then replays or refuses it. `None` in a tool run of the Hub, which has no state
 /// and serves no request.
 async fn acquire_key(caller: &str, key: &str) -> Option<Claim> {
     let state = laravel::container::resolve::<AppState>().await.ok()?;
@@ -905,12 +905,12 @@ pub async fn handle(request: Request, next: Next) -> laravel::http::Response {
     match idb::find(&caller, scope, &key).await {
         Ok(Some(existing)) => {
             if matches_record(&existing, &fingerprint, secret_verifier.as_deref()) {
-                let replay = if scope == crate::gateway_release::KIND {
+                let replay = if scope == crate::hub_release::KIND {
                     let request_id = http
                         .extensions()
                         .get::<super::audit::RequestId>()
                         .expect("audit middleware assigned the request ID");
-                    super::gateway_releases::replay(existing.operation_id, request_id).await
+                    super::hub_releases::replay(existing.operation_id, request_id).await
                 } else {
                     replay_operation(existing.operation_id).await
                 };

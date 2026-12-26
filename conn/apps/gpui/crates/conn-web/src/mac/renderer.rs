@@ -12,7 +12,7 @@
 //!
 //! [`RendererApp`] is the `App` every CEF helper process runs (`helper.rs`). Its render process
 //! handler does nothing for a browser unless that browser was created with the host's
-//! `extra_info` ([`EXTRA_ARM_PATH`]); Commander's in-process views carry none and are untouched.
+//! `extra_info` ([`EXTRA_ARM_PATH`]); Conn's in-process views carry none and are untouched.
 //!
 //! It also serves DevTools companions (`crate::host_page::EXTRA_DEVTOOLS_FRONTEND`): in such a
 //! browser's main frame, and only while that frame is the bundled frontend, it installs the

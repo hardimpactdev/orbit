@@ -379,7 +379,7 @@ pub fn is_valid_addon_id(id: &str) -> bool {
 }
 
 /// True for the one bridge switch, `api.send`. Older names (`conn.rpc.*`, `conn.events.*`,
-/// `conn.host.actions`, `mcp.*`) and retired ones such as `orbit.gateway` are accepted in a
+/// `conn.host.actions`, `mcp.*`) and retired ones such as `orbit.hub` are accepted in a
 /// registration and ignored: they grant nothing by themselves.
 pub(crate) fn is_recognized_capability(capability: &str) -> bool {
     capability == super::web_bridge::CAPABILITY_API_SEND

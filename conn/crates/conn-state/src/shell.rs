@@ -111,7 +111,7 @@ pub struct SettledCursor {
 pub struct OlderSettledCut {
     pub before: String,
     pub before_ms: i64,
-    /// Older settled threads left out, by the Conn project id Station keeps them under.
+    /// Older settled threads left out, by the Conn project id Conn Server keeps them under.
     pub counts: HashMap<String, i64>,
 }
 
@@ -143,9 +143,9 @@ pub fn sidebar_project_key<'a>(
 pub enum OrbitFiling<'a> {
     /// The Hub's project-sync snapshot covers the thread's environment and files it here.
     Hub(&'a HubProject),
-    /// The Hub says nothing about the thread's environment; Station's `orbitProject` metadata
+    /// The Hub says nothing about the thread's environment; Conn Server's `orbitProject` metadata
     /// files it here.
-    Station(&'a conn_contract::OrbitProjectRef),
+    ConnServer(&'a conn_contract::OrbitProjectRef),
     /// Not filed: the Hub covers the environment and holds no filing, or nobody filed it.
     None,
 }
@@ -156,7 +156,7 @@ impl<'a> OrbitFiling<'a> {
     pub fn id(&self) -> Option<i64> {
         match self {
             Self::Hub(project) => Some(project.id),
-            Self::Station(project) => Some(project.id),
+            Self::ConnServer(project) => Some(project.id),
             Self::None => None,
         }
     }
@@ -166,7 +166,7 @@ impl<'a> OrbitFiling<'a> {
     pub fn slug(&self) -> Option<&'a str> {
         match self {
             Self::Hub(project) => Some(&project.slug),
-            Self::Station(project) => Some(&project.slug),
+            Self::ConnServer(project) => Some(&project.slug),
             Self::None => None,
         }
     }
@@ -176,7 +176,7 @@ impl<'a> OrbitFiling<'a> {
     pub fn label(&self) -> Option<&'a str> {
         match self {
             Self::Hub(project) => Some(project.label()),
-            Self::Station(project) => Some(&project.slug),
+            Self::ConnServer(project) => Some(&project.slug),
             Self::None => None,
         }
     }
@@ -525,7 +525,7 @@ impl OlderPageRequest {
         if let Some(id) = &self.before.thread_id {
             value["before"]["threadId"] = serde_json::json!(id);
         }
-        // A scope with an Orbit Project filing pages every project: the Hub, not Station, says
+        // A scope with an Orbit Project filing pages every project: the Hub, not Conn Server, says
         // which threads are filed, so the client matches the rows itself.
         if let Some(keys) = &self.project_ids
             && keys.iter().all(|key| orbit_filing_id(key).is_none())
@@ -877,7 +877,7 @@ impl ShellState {
             .chain(&other.older.threads)
         {
             if is_older_settled(thread, cut.before_ms) {
-                // Keyed as Station counts them: by Conn project, whatever the filing.
+                // Keyed as Conn Server counts them: by Conn project, whatever the filing.
                 *foreign
                     .held_by_project
                     .entry(thread.project_id.clone())
@@ -1578,7 +1578,7 @@ impl ShellState {
     }
 
     /// Whether a scope that holds an Orbit Project filing may still find rows in older pages.
-    /// Station counts older threads by Conn project only, so a filing scope cannot count what it
+    /// Conn Server counts older threads by Conn project only, so a filing scope cannot count what it
     /// has not read: until every environment's pages are read, the shelf offers more.
     #[must_use]
     pub fn older_filing_pages_remain(&self, scope: Option<&HashSet<String>>) -> bool {
@@ -1636,8 +1636,8 @@ impl ShellState {
     }
 
     /// The Orbit Project `thread` is filed under. The Hub decides wherever its snapshot covers
-    /// the thread's environment, so an unfile there never brings back Station's older
-    /// `orbitProject`; Station's metadata counts only where the Hub says nothing.
+    /// the thread's environment, so an unfile there never brings back Conn Server's older
+    /// `orbitProject`; Conn Server's metadata counts only where the Hub says nothing.
     #[must_use]
     pub fn orbit_filing<'a>(&'a self, thread: &'a ThreadShell) -> OrbitFiling<'a> {
         match self.hub_filing(thread) {
@@ -1651,7 +1651,7 @@ impl ShellState {
                 .orbit_project
                 .as_ref()
                 .and_then(Option::as_ref)
-                .map_or(OrbitFiling::None, OrbitFiling::Station),
+                .map_or(OrbitFiling::None, OrbitFiling::ConnServer),
         }
     }
 
@@ -1662,7 +1662,7 @@ impl ShellState {
     }
 
     fn reset_older(&mut self, cut: Option<&OlderSettledSnapshot>) {
-        // `filedCounts` from an older Station is ignored: filings are the Hub's.
+        // `filedCounts` from an older Conn Server is ignored: filings are the Hub's.
         self.older.cut = cut.map(|cut| OlderSettledCut {
             before: cut.before.clone(),
             before_ms: parse_iso8601_epoch_ms(&cut.before).unwrap_or(i64::MIN),
@@ -2320,15 +2320,15 @@ mod tests {
         ))
     }
 
-    fn filed_by_station(id: &str, project: i64) -> Value {
+    fn filed_by_conn_server(id: &str, project: i64) -> Value {
         thread_json(id, "p", |t| {
-            t["orbitProject"] = json!({"id": project, "slug": "station-slug"});
+            t["orbitProject"] = json!({"id": project, "slug": "conn-server-slug"});
         })
     }
 
     #[test]
     fn a_project_with_only_omitted_filings_has_an_older_page() {
-        // An older Station still sends `filedCounts`; the counts stay Station's, per Conn project.
+        // An older Conn Server still sends `filedCounts`; the counts stay Conn Server's, per Conn project.
         let mut older = cut();
         older["filedCounts"] =
             json!([{"projectId":"p","orbitProject":{"id":85,"slug":"mini"},"count":2}]);
@@ -2379,15 +2379,18 @@ mod tests {
     }
 
     #[test]
-    fn hub_filings_file_reassign_and_unfile_without_resurrecting_station_metadata() {
-        let threads = vec![filed_by_station("t1", 40), filed_by_station("t2", 41)];
+    fn hub_filings_file_reassign_and_unfile_without_resurrecting_conn_server_metadata() {
+        let threads = vec![
+            filed_by_conn_server("t1", 40),
+            filed_by_conn_server("t2", 41),
+        ];
         let mut state = snapshot(threads, None);
         let key = |state: &ShellState, id: &str| {
             state
                 .project_key(state.thread(id).expect("held"))
                 .into_owned()
         };
-        // No snapshot yet: Station's metadata is all there is.
+        // No snapshot yet: Conn Server's metadata is all there is.
         assert_eq!(key(&state, "t1"), "orbit-project:40");
         assert_eq!(
             state.hub_filing(state.thread("t1").expect("t1")),
@@ -2404,7 +2407,7 @@ mod tests {
         assert_eq!(
             key(&state, "t2"),
             "p",
-            "covered and unfiled: Station's 41 stays gone"
+            "covered and unfiled: Conn Server's 41 stays gone"
         );
 
         state.set_hub_filings(Some(hub(&[("env-a", "t1", 86)])));
@@ -2427,11 +2430,11 @@ mod tests {
     }
 
     #[test]
-    fn hub_filings_from_the_cache_block_station_overrides_until_a_live_read_replaces_them() {
+    fn hub_filings_from_the_cache_block_conn_server_overrides_until_a_live_read_replaces_them() {
         let threads = vec![
-            filed_by_station("t1", 40),
-            filed_by_station("t2", 41),
-            filed_by_station("t3", 85),
+            filed_by_conn_server("t1", 40),
+            filed_by_conn_server("t2", 41),
+            filed_by_conn_server("t3", 85),
         ];
         let mut state = snapshot(threads, None);
         state.set_hub_environment_ids(vec!["env-a".to_owned()]);
@@ -2458,19 +2461,23 @@ mod tests {
         assert_eq!(
             key(&state, "t1"),
             "orbit-project:85",
-            "cache beats Station's 40"
+            "cache beats Conn Server's 40"
         );
-        assert_eq!(key(&state, "t2"), "p", "cached Unfiled blocks Station's 41");
+        assert_eq!(
+            key(&state, "t2"),
+            "p",
+            "cached Unfiled blocks Conn Server's 41"
+        );
         assert_eq!(
             key(&state, "t3"),
             "p",
-            "Station naming a Hub Project files nothing"
+            "Conn Server naming a Hub Project files nothing"
         );
         let t1 = state.thread("t1").expect("t1");
         assert_eq!(
             state.orbit_filing(t1).slug(),
             Some("mini"),
-            "the Hub's slug, not Station's"
+            "the Hub's slug, not Conn Server's"
         );
 
         // The live read reassigns t1 and drops Project 85: the cache's view goes whole.
@@ -2483,7 +2490,7 @@ mod tests {
         assert_eq!(key(&state, "t1"), "orbit-project:86");
         assert_eq!(key(&state, "t3"), "p");
 
-        // Sign-out or an account switch drops the index: only then does Station speak again.
+        // Sign-out or an account switch drops the index: only then does Conn Server speak again.
         state.set_hub_filings(None);
         assert_eq!(key(&state, "t1"), "orbit-project:40");
     }

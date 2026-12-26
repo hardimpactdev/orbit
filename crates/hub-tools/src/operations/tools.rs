@@ -8,7 +8,7 @@
 //!
 //! Jobs read the current Tool or repository and keep the node lock through result recording.
 //! Repository logins come from the encrypted column and are sealed for the node.
-//! A Gateway restart fails these short Operations, which callers may retry.
+//! A Hub restart fails these short Operations, which callers may retry.
 
 use crate::operations::JobError;
 
@@ -223,7 +223,7 @@ pub async fn apply_deferred_update(update: &DeferredUpdate) -> Result<Tool, JobE
 /// inside the transaction; when earlier work holds the node (`Status::Queued`), leaves the Tool's
 /// stored pin and status untouched until exclusive ownership is acquired, and when
 /// `persist_deferred` is true persists the non-secret [`DeferredUpdate`] in `operations.params` so
-/// a queued manual agent update resumes in its original FIFO place across a Gateway restart.
+/// a queued manual agent update resumes in its original FIFO place across a Hub restart.
 pub async fn record_update(
     tool: &Tool,
     desired: Option<&str>,
@@ -295,8 +295,8 @@ fn is_lower_hex(value: &str, len: usize) -> bool {
 }
 
 /// Validates a macOS `agent` (`orbit-agent`) Tool pin: requires a 40-char commit SHA,
-/// `source = "orbit-agent"`, no `unit`, configured Gateway `AssetOrigin` with the exact
-/// `darwin-arm64` download URL for that commit, and a confirmed retained signed Darwin Technician
+/// `source = "orbit-agent"`, no `unit`, configured Hub `AssetOrigin` with the exact
+/// `darwin-arm64` download URL for that commit, and a confirmed retained signed Darwin Agent
 /// match via `Hooks::verify_darwin_agent_pin`.
 pub(crate) async fn verify_darwin_pin(
     state: &AppState,
@@ -312,7 +312,7 @@ pub(crate) async fn verify_darwin_pin(
     };
     let (Some(version), Some(release)) = (desired_version, release) else {
         return Err(invalid(
-            "the macOS agent Tool needs a 40-character desired_version and a signed Gateway release pin",
+            "the macOS agent Tool needs a 40-character desired_version and a signed Hub release pin",
         ));
     };
     if !is_lower_hex(version, 40) {
@@ -337,7 +337,7 @@ pub(crate) async fn verify_darwin_pin(
         crate::api::ApiError::new(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "hub.agent_assets_disabled",
-            "The Gateway has no HTTPS release origin.",
+            "The Hub has no HTTPS release origin.",
         )
     })?;
     let release = &origin.current_pin(release);
@@ -346,7 +346,7 @@ pub(crate) async fn verify_darwin_pin(
         .url;
     if release.url != expected_url {
         return Err(invalid(
-            "macOS agent release.url must be the Gateway darwin-arm64 agent-asset download pin for desired_version",
+            "macOS agent release.url must be the Hub darwin-arm64 agent-asset download pin for desired_version",
         ));
     }
     let Some(verify) = state.hooks.verify_darwin_agent_pin else {

@@ -1,4 +1,4 @@
-//! The guest's state-only connection to the host Technician. Viewer traffic stays on TCP.
+//! The guest's state-only connection to the host Orbit Agent. Viewer traffic stays on TCP.
 
 use std::{io, net::Ipv4Addr, sync::Arc, time::Duration};
 
@@ -99,7 +99,7 @@ async fn maintain<S: AsyncRead + AsyncWrite>(
             Ok(Err(error)) => crate::log!("remote-control: VM link connect: {error}"),
             Err(_) => crate::log!("remote-control: VM link connect timed out"),
         }
-        // A forwarder can accept and immediately close when the Technician is down.
+        // A forwarder can accept and immediately close when the Orbit Agent is down.
         if confirmed {
             failures = 0;
         }

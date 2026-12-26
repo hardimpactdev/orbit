@@ -10,7 +10,7 @@ pub mod browser;
 mod browser_context_menu;
 pub mod browser_inline_logins;
 pub mod browser_passkeys;
-pub mod commander_helpers;
+pub mod conn_mac_helpers;
 pub mod declarative_browser;
 pub mod devtools_window;
 pub mod handover_observer;

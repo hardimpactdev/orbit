@@ -1,5 +1,5 @@
 //! Streamable HTTP, protocol 2025-06-18, single endpoint, as Effect's `McpServer.layerHttp`
-//! serves it for T3. Search results with matches send a list-changed notification and result
+//! serves it for upstream. Search results with matches send a list-changed notification and result
 //! over SSE; other replies use JSON. `GET` (the server-to-client SSE stream) is 405, as in TS.
 //! Statuses and error bodies follow a live TS server (`README.md`, "Transport").
 
@@ -314,7 +314,7 @@ async fn call(
                 .get_mut("screenshot")
                 .and_then(Value::as_object_mut)
                 .and_then(|s| {
-                    // T3 states the PNG type whatever the host sent (a desktop may omit it).
+                    // Upstream states the PNG type whatever the host sent (a desktop may omit it).
                     s.insert("mimeType".into(), json!("image/png"));
                     s.remove("data")
                 })
@@ -329,7 +329,7 @@ async fn call(
                 content.push(json!({"type":"text","text":format!("Snapshot text was bounded. Omitted: {}.",omitted.join("; "))}));
                 value["omitted"] = json!(omitted);
             }
-            // An empty image is withheld: a desktop filled a secret into the page (T3's notice).
+            // An empty image is withheld: a desktop filled a secret into the page (upstream's notice).
             if data.as_str() == Some("") {
                 content.push(json!({"type":"text","text":SCREENSHOT_WITHHELD_NOTICE}));
             } else if include_image {
@@ -433,7 +433,7 @@ impl<'a> ResultCapture<'a> {
         let Caller::Thread(thread) = caller else {
             return None;
         };
-        // `html_render` keeps its page by its own path and hash (T3's `HtmlRender`).
+        // `html_render` keeps its page by its own path and hash (upstream's `HtmlRender`).
         if tool == "html_render" {
             return None;
         }
@@ -466,5 +466,5 @@ impl<'a> ResultCapture<'a> {
     }
 }
 
-/// T3's `SCREENSHOT_WITHHELD_NOTICE` (`McpHttpServer.ts`).
+/// Upstream's `SCREENSHOT_WITHHELD_NOTICE` (`McpHttpServer.ts`).
 const SCREENSHOT_WITHHELD_NOTICE: &str = "No screenshot: a password or code was filled into this page, so it is not shown as an image. The text above is redacted. Navigate to another page to see screenshots again.";

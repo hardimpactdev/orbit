@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::{ApiKey, BwRunner, Collection, Error, Vaultwarden};
 
-/// Opens a scoped Vaultwarden session. The Gateway uses the pinned CLI in production.
+/// Opens a scoped Vaultwarden session. The Hub uses the pinned CLI in production.
 pub trait BwAdapter: Send + Sync + 'static {
     /// Calls `work` once with a fresh session and cleans up before returning.
     ///

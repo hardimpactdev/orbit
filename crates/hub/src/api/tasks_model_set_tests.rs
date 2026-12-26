@@ -1,4 +1,4 @@
-//! `task:model-set` (`PUT /api/v1/tasks/{task}/models/{role}`) on disposable fixtures over the Gateway's HTTP API, with a
+//! `task:model-set` (`PUT /api/v1/tasks/{task}/models/{role}`) on disposable fixtures over the Hub's HTTP API, with a
 //! fake node whose Conn deduplicates turns by their client request ID and records every `task:turn` request it receives:
 //! - a task's choice reaches the next relay request of its role, verbatim, including a custom instance ID, a tiered
 //!   model ID, an omitted effort and a restart, where the built-in profile used to be sent;
@@ -7,10 +7,10 @@
 //!   earlier turns and the launch selection stay as they were;
 //! - `expected_revision` refuses a stale edit and never overwrites a newer selection; a duplicate body is a no-op;
 //! - a turn row is frozen once written: an unacknowledged request (lost reply or transport error) replays its recorded
-//!   selection even after the choice changed, and only a request the Station positively refused is re-resolved, on
+//!   selection even after the choice changed, and only a request the Conn Server positively refused is re-resolved, on
 //!   the same request ID, to `pending` and then `accepted`;
 //! - two tasks that reuse one request UUID keep their own rows, selections and acceptance;
-//! - a Station's model or effort refusal stays a visible `turn_failed` with no fallback;
+//! - a Conn Server's model or effort refusal stays a visible `turn_failed` with no fallback;
 //! - refusals change nothing, and `task:start` with `allowed_models` must cover the effective models;
 //! - the model guard: an edit never writes it; an unknown-origin or requested allowlist refuses a model outside it; an
 //!   inherited Project change reaches a default-origin guard only at the next dispatch, as allowlist ∪ {frozen model};
@@ -190,7 +190,7 @@ fn app(conn: Arc<FakeConn>) -> Application {
     app_on(conn, None)
 }
 
-/// The same Gateway on a live NATS server (and so its real JetStream guard store) when `nats` is given.
+/// The same Hub on a live NATS server (and so its real JetStream guard store) when `nats` is given.
 fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application {
     crate::app::testing_builder(move |state| {
         if let Some(nats) = &nats {
@@ -403,7 +403,7 @@ async fn guarded(task: &Value, instance: u64, origin: Option<&str>) {
 
 type Kv = async_nats::jetstream::kv::Store;
 
-/// The Gateway's live JetStream guard store.
+/// The Hub's live JetStream guard store.
 async fn guard_store(s: &TestState) -> Kv {
     orbit_ai_forwarder::GuardStore::open(s.nats.clone(), &s.subject_prefix)
         .await
@@ -492,8 +492,8 @@ async fn copy(project: i64, task: i64) -> u64 {
     u64::try_from(instance.id).unwrap()
 }
 
-/// A test Gateway with Tasks, one Project and its node.
-async fn gateway(app: &Application) -> (TestState, i64) {
+/// A test Hub with Tasks, one Project and its node.
+async fn hub(app: &Application) -> (TestState, i64) {
     let (s, project) = ready(app).await;
     node(&s, NODE, "linux", true).await;
     (s, project)
@@ -558,7 +558,7 @@ async fn a_task_choice_reaches_the_next_relay_request_of_its_role_and_survives_a
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         // In backlog, so the restart's sweep of todo tasks does not start it.
         let (status, reply) = create(
             &s,
@@ -638,7 +638,7 @@ async fn a_task_choice_beats_the_project_default_which_beats_the_built_in_defaul
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
 
         let plain = todo(&s, project, "Plain").await;
         started(&app, &s, project, &plain).await;
@@ -672,7 +672,7 @@ async fn a_change_after_turn_one_configures_the_thread_and_never_rewrites_histor
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         let instance = started(&app, &s, project, &task).await;
         let first = conn.last();
@@ -783,7 +783,7 @@ async fn a_stale_edit_never_overwrites_a_newer_selection() {
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         let a = set(
             &s,
@@ -878,7 +878,7 @@ async fn a_refused_configure_is_sent_again_with_the_new_selection_never_as_exist
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         let instance = started(&app, &s, project, &task).await;
         let thread = conn.thread(&conn.last());
@@ -923,7 +923,7 @@ async fn a_refused_configure_is_sent_again_with_the_new_selection_never_as_exist
                 .await
                 .as_deref(),
             Some("codex-work/gpt-x/high/refused"),
-            "the Station positively refused it"
+            "the Conn Server positively refused it"
         );
 
         // The user chooses again and retries: the thread is configured again, with the new selection.
@@ -980,14 +980,14 @@ async fn a_refused_configure_is_sent_again_with_the_new_selection_never_as_exist
     .await;
 }
 
-/// A reply lost after Conn took the turn is resent with its request ID: Conn answers it once, the Gateway adds no turn
+/// A reply lost after Conn took the turn is resent with its request ID: Conn answers it once, the Hub adds no turn
 /// row for the replay, and the one row ends accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replayed_relay_request_adds_no_turn_row() {
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         set(
             &s,
@@ -1042,15 +1042,15 @@ async fn a_replayed_relay_request_adds_no_turn_row() {
     .await;
 }
 
-/// A Station's model or effort refusal stays a visible `turn_failed` with its own text: nothing is substituted, each
+/// A Conn Server's model or effort refusal stays a visible `turn_failed` with its own text: nothing is substituted, each
 /// retry sends the selection chosen at that moment, and the launch selection follows the choice while no conversation
 /// exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_station_refusal_stays_visible_with_no_fallback_and_a_new_choice_is_used() {
+async fn a_conn_server_refusal_stays_visible_with_no_fallback_and_a_new_choice_is_used() {
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         copy(project, task.as_i64().unwrap()).await;
         let x1 = sel("codex-work", "gpt-x", Some("high"));
@@ -1164,7 +1164,7 @@ async fn task_family_refused_launch_replay_can_be_corrected_on_the_same_request(
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = todo(&s, project, "Retry launch").await;
         set(
             &s,
@@ -1228,7 +1228,7 @@ async fn refusals_change_nothing() {
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         let valid = body("codex-work", "gpt-x", Some("high"), 0);
 
@@ -1356,7 +1356,7 @@ async fn start_allowed_models_must_include_the_models_set_for_the_task() {
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         copy(project, task.as_i64().unwrap()).await;
         set(
@@ -1401,7 +1401,7 @@ async fn start_allowed_models_must_include_the_models_set_for_the_task() {
     .await;
 }
 
-/// How a relay request ends without Conn's answer reaching the Gateway.
+/// How a relay request ends without Conn's answer reaching the Hub.
 #[derive(Clone, Copy, Debug)]
 enum Unacknowledged {
     /// Conn took the turn and the reply was lost.
@@ -1416,7 +1416,7 @@ async fn unacknowledged_request_replays_its_recorded_selection(how: Unacknowledg
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         let a = sel("codex-work", "gpt-x", Some("high"));
         let b = sel("codex-alt", "gpt-5.5", Some("low"));
@@ -1530,7 +1530,7 @@ async fn two_tasks_reusing_one_request_id_keep_their_own_rows_selections_and_acc
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let a_choice = sel("codex-work", "gpt-x", Some("high"));
         let b_choice = sel("codex-alt", "gpt-5.5", Some("low"));
 
@@ -1634,7 +1634,7 @@ async fn a_task_edit_never_writes_the_model_guard_at_edit_time() {
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         let instance = started(&app, &s, project, &task).await;
         // The running task's Instance carries a default-origin guard (a dispatch would need the live store).
@@ -1661,7 +1661,7 @@ async fn an_unknown_origin_guard_that_cannot_be_read_refuses_the_edit_and_saves_
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         let instance = started(&app, &s, project, &task).await;
         guarded(&task, instance, None).await;
@@ -1682,15 +1682,15 @@ async fn an_unknown_origin_guard_that_cannot_be_read_refuses_the_edit_and_saves_
     .await;
 }
 
-/// Boots the live NATS server and the Gateway on it, with the guard store ready.
+/// Boots the live NATS server and the Hub on it, with the guard store ready.
 async fn live(conn: &Arc<FakeConn>) -> (crate::nats_auth::tests::Live, Application) {
     let live = crate::nats_auth::tests::Live::start(&[]).await;
-    let app = app_on(Arc::clone(conn), Some(live.gateway.clone()));
+    let app = app_on(Arc::clone(conn), Some(live.hub.clone()));
     (live, app)
 }
 
-async fn live_gateway(app: &Application) -> (TestState, i64) {
-    let (s, project) = gateway(app).await;
+async fn live_hub(app: &Application) -> (TestState, i64) {
+    let (s, project) = hub(app).await;
     s.bus.setup().await.unwrap();
     (s, project)
 }
@@ -1722,7 +1722,7 @@ async fn live_nats_a_requested_allowlist_refuses_a_model_outside_it_and_an_edit_
     let conn = Arc::new(FakeConn::default());
     let (_live, app) = live(&conn).await;
     app.scope(async || {
-        let (s, project) = live_gateway(&app).await;
+        let (s, project) = live_hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         let instance = copy(project, task.as_i64().unwrap()).await;
         let models = ["claude-opus-5-5", "gpt-5.5"];
@@ -1806,7 +1806,7 @@ async fn live_nats_an_unknown_origin_guard_refuses_a_model_outside_its_live_allo
     let conn = Arc::new(FakeConn::default());
     let (_live, app) = live(&conn).await;
     app.scope(async || {
-        let (s, project) = live_gateway(&app).await;
+        let (s, project) = live_hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         let instance = copy(project, task.as_i64().unwrap()).await;
         let kv = guard_store(&s).await;
@@ -1871,7 +1871,7 @@ async fn live_nats_an_unknown_origin_guard_whose_entry_is_missing_refuses_the_ed
     let conn = Arc::new(FakeConn::default());
     let (_live, app) = live(&conn).await;
     app.scope(async || {
-        let (s, project) = live_gateway(&app).await;
+        let (s, project) = live_hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         let instance = copy(project, task.as_i64().unwrap()).await;
         // The guard store is reachable; it simply holds no entry for this Instance.
@@ -1907,7 +1907,7 @@ async fn live_nats_a_project_change_reaches_a_default_guard_only_at_the_next_dis
     let conn = Arc::new(FakeConn::default());
     let (_live, app) = live(&conn).await;
     app.scope(async || {
-        let (s, project) = live_gateway(&app).await;
+        let (s, project) = live_hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         let instance = copy(project, task.as_i64().unwrap()).await;
         let kv = guard_store(&s).await;
@@ -2008,7 +2008,7 @@ async fn a_guard_without_the_frozen_model_fails_the_turn_visibly(origin: Origin)
     let conn = Arc::new(FakeConn::default());
     let (_live, app) = live(&conn).await;
     app.scope(async || {
-        let (s, project) = live_gateway(&app).await;
+        let (s, project) = live_hub(&app).await;
         let task = todo(&s, project, "Fix").await;
         let instance = copy(project, task.as_i64().unwrap()).await;
         let kv = guard_store(&s).await;
@@ -2208,7 +2208,7 @@ async fn hub_task_models_project_null_restores_inheritance() {
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let path = "/api/v1/projects/shop";
         let hub = json!({"provider_instance_id":"codex","model":"gpt-6.3-astra","effort":"high"});
         let (status, reply) = call(
@@ -2259,7 +2259,7 @@ async fn task_family_settings_validate_keys_without_freezing_a_release() {
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = todo(&s, project, "Family validation").await;
         for (provider, model) in [
             ("codex", "unknown"),
@@ -2330,7 +2330,7 @@ async fn task_family_live_nats_guard_matches_implementer_reviewer_and_promotion(
     let conn = Arc::new(FakeConn::default());
     let (_live, app) = live(&conn).await;
     app.scope(async || {
-        let (s, project) = live_gateway(&app).await;
+        let (s, project) = live_hub(&app).await;
         let catalog = async_nats::jetstream::new(s.nats.clone())
             .create_key_value(async_nats::jetstream::kv::Config {
                 bucket: "orbit_ai_router_snapshot".into(),
@@ -2429,7 +2429,7 @@ async fn objective_check_operation_and_evidence_agree_after_reload() {
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = gateway(&app).await;
+        let (s, project) = hub(&app).await;
         let task = super::create_unqueued(&s, json!({
             "project_id":project,"title":"Fix API","brief":READY,"status":"todo",
             "objectives":[{"id":"api","position":1,"title":"Fixed","verify_command":"test -f fixed","directory":"app"}]

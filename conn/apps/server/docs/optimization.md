@@ -318,7 +318,7 @@ candidate counts. Identical tokens in separate modules can call different code.
 
 The largest verified method pair is the 49-line CLI argument tokenizer in
 conn-provider-claude/src/launch_args.rs and conn-provider-codex/src/launch.rs.
-Both T3 adapters use the same tokenizeCliArgs from @t3tools/shared. Both Rust
+Both upstream adapters use the same tokenizeCliArgs from @t3tools/shared. Both Rust
 crates already use conn-provider-support. Moving the tokenizer there would
 remove one complete copy while preserving quoting, escaping and empty arguments.
 The two Rust tokenizers returned identical tokens for 7,405 generated inputs.
@@ -486,7 +486,7 @@ by six. The other 16 crates retained their baseline line counts.
 
 ### Parity audit observations
 
-The Codex comparison with the checked-in T3 server found 47 frame and result
+The Codex comparison with the checked-in upstream server found 47 frame and result
 differences in six rollback scenarios. The other 41 scenarios had zero open
 differences. The untouched baseline reproduced all 47 in the same order by
 scenario, frame or result, and field. The three named rollback cases had 6,
@@ -505,13 +505,13 @@ The baseline and candidate status probes produced identical differences.
 In the Claude disabled, missing-cli, version-fails and version-hangs cases,
 the only changed JSON field was the third model's additional `fastMode`
 option in Rust. In the Codex models-hang case, Rust's stub recorded SIGTERM
-and T3's recorded no signal. The selector change preserves both behaviors.
+and upstream's recorded no signal. The selector change preserves both behaviors.
 
 The selector workspace passed 2,314 tests with 19 ignored across 54 targets,
 both in CI and locally. The successful local serial run used a fresh PID
 namespace with a child reaper. Earlier shared-host runs hit timeouts and
 a GitHub fixture failure. The Orbit flow passed after its release replay
-binary was built, and the Claude T3 recorded-session check passed.
+binary was built, and the Claude upstream recorded-session check passed.
 The full BeautifulRust lint configuration completed with warnings elsewhere
 in the workspace and none on the changed Git selector lines. The standard
 workspace Clippy run with warnings denied passed. The direct Claude adapter

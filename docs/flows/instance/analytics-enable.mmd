@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway · analytics
+  participant GW as Hub<br/>orbit-hub · analytics
   participant A as Node agent<br/>orbit-agent
   participant N as Source node<br/>ingress or Instance node · web proxy
   C->>GW: instance:analytics:enable<br/>POST /api/v1/instances/{instance}/analytics

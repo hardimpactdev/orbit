@@ -2,7 +2,7 @@
 //! Actions Scale Set proof.
 //!
 //! Enforces:
-//! - WireGuard peer identity with Gateway authority (via Gateway admission middleware)
+//! - WireGuard peer identity with Hub authority (via Hub admission middleware)
 //! - Explicit approved target scope:
 //!   - Existing #189 public organization proof (`hardimpactdev`, installation `164772419`,
 //!     `hardimpactdev/orbit`, repository ID `1486801149`), OR
@@ -12,7 +12,7 @@
 //!     explicit numeric `job_id`, no silent defaults)
 //! - Strict synthetic job correlation tuple validation (no secrets accepted in API inputs)
 //! - Exclusive Max-1 concurrency lock (`ResourceKind::CiScaleSet`)
-//! - `Idempotency-Key` replay via the Gateway idempotency table
+//! - `Idempotency-Key` replay via the Hub idempotency table
 //! - No raw JWT, admin token, org/repo token, or JIT config ever returned or persisted.
 
 use std::time::Duration;
@@ -66,7 +66,7 @@ const MIN_WAIT_TIMEOUT_SECONDS: u64 = 1;
 const MAX_WAIT_TIMEOUT_SECONDS: u64 = 300;
 const DEFAULT_WAIT_TIMEOUT_SECONDS: u64 = 120;
 
-/// Registers the bounded Scale Set proof and opt-in native macOS routes behind WireGuard Gateway
+/// Registers the bounded Scale Set proof and opt-in native macOS routes behind WireGuard Hub
 /// admission.
 pub fn routes(route: &mut super::Api<'_>) {
     route.post("ci:scaleset:proof", "/ci/scaleset/proof", start_proof);
@@ -151,7 +151,7 @@ async fn start_proof(state: Inject<AppState>, body: Bytes) -> ApiResult<Response
     let Some(app) = db::github::app().await? else {
         return Err(ApiError::conflict(
             "github.app_missing",
-            "Configure the Gateway's GitHub App before running a Scale Set proof.",
+            "Configure the Hub's GitHub App before running a Scale Set proof.",
         ));
     };
     if validated.approved_job.scope == ScaleSetScope::PrivateRepository
@@ -166,7 +166,7 @@ async fn start_proof(state: Inject<AppState>, body: Bytes) -> ApiResult<Response
         ));
     }
 
-    // Atomic Max-1 claim across the Hub and the target Technician, held until Operation + teardown
+    // Atomic Max-1 claim across the Hub and the target Orbit Agent, held until Operation + teardown
     // settle and SQLite stores the outcome.
     let claim = state
         .locks
@@ -282,7 +282,7 @@ async fn start_proof_cleanup(state: Inject<AppState>, body: Bytes) -> ApiResult<
     let Some(app) = db::github::app().await? else {
         return Err(ApiError::conflict(
             "github.app_missing",
-            "Configure the Gateway's GitHub App before running Scale Set proof cleanup.",
+            "Configure the Hub's GitHub App before running Scale Set proof cleanup.",
         ));
     };
     if app.identity.app_id != PRIVATE_PROOF_APP_ID {
@@ -444,7 +444,7 @@ async fn start_macos_native(
     let Some(app) = db::github::app().await? else {
         return Err(ApiError::conflict(
             "github.app_missing",
-            "Configure the Gateway's GitHub App before running a native macOS Scale Set assignment.",
+            "Configure the Hub's GitHub App before running a native macOS Scale Set assignment.",
         ));
     };
     if app.identity.app_id != MACOS_NATIVE_APPROVED_APP_ID {
@@ -480,7 +480,7 @@ async fn start_macos_native(
     });
 
     // Verified quarantine recovery pre-admission: short-circuits with zero NATS/GitHub calls when
-    // no quarantined records exist; clears quarantine ONLY when both Technician and Hub cleanup
+    // no quarantined records exist; clears quarantine ONLY when both Orbit Agent and Hub cleanup
     // positively verify.
     reconcile_quarantined_macos_state(
         &state,
@@ -758,7 +758,7 @@ fn validate_macos_native_request(
     if !state.macos_scaleset_policy.is_enabled() {
         return Err(ApiError::conflict(
             "ci.macos_native_disabled",
-            "Native macOS CI Scale Set execution is disabled on the Gateway.",
+            "Native macOS CI Scale Set execution is disabled on the Hub.",
         ));
     }
     let Some(entry) = state

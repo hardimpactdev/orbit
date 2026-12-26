@@ -6,7 +6,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=policy tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP<br/>calling node · Instance caller
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>annotations · tombstones · requests
   C->>G: Accept, list, claim, complete, release, edit, reassign or remove<br/>/api/v1/annotations[/{annotation}[/claim · /complete · /release · /reassign]]
   %%> Requests:
@@ -22,7 +22,7 @@ sequenceDiagram
   opt an Instance caller (planned)
     Note over C,G: Through the host's Orbit-services door<br/>bridge address :8319 · node proof · X-Orbit-Instance
     %%> What it does:
-    %%> - Annotator or Factory inside an Instance sends the Instance credential as `Authorization: Bearer` to the host's door; the host forwards only the annotation routes, as the host node, with node proof and `X-Orbit-Instance: <id>`
+    %%> - Annotator or Conn Server inside an Instance sends the Instance credential as `Authorization: Bearer` to the host's door; the host forwards only the annotation routes, as the host node, with node proof and `X-Orbit-Instance: <id>`
     %%> - Linux development Instances keep `ORBIT_SERVICES_URL` and their Hub-issued `ORBIT_MODEL_KEY` even with model forwarding disabled. The Hub still issues and verifies credentials. The proxy uses the Hub origin in the egress snapshot when the model guard snapshot is absent. Only the internet listener applies the public IP filter.
     %%> - Hub narrows the caller to that one Instance: its own environment and the Projects it reaches; `X-Orbit-Instance` without valid node proof is refused
     %%> - the owner and `capture.environment_id` are optional; with no owner, the owner is the Instance's root task thread, and with no active task the answer is `409 annotations.owner_required`
@@ -33,7 +33,7 @@ sequenceDiagram
   %%> - a registered WireGuard peer with a grant to at least one node (`403 peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)
   %%> - a strictly typed body or query; an unknown field or a raw `target_project_id` is refused, and no refusal repeats what was sent (`422 validation.failed`)
   %%> - each named environment (the owner's, a capture's other environment, a reassignment's new one) is registered by an Instance or a host Node, else `404 not_found` whoever asks
-  %%> - the caller is each environment's serving node or holds a direct grant to it, else `403 node_access.required`; Gateway authority alone does not reach it
+  %%> - the caller is each environment's serving node or holds a direct grant to it, else `403 node_access.required`; Hub authority alone does not reach it
   %%> - a write never names an archived Task (`task:archive` records the parent and every subtask in `archived_annotation_tasks`, without asking the Tasks extension): an intake whose `task_id` is one, a claim, release, completion or comment edit of an annotation bound to one, and a reassignment into or out of one answer `409 annotations.task_archived`
   alt POST: accept a capture
     G->>D: Resolve the target again<br/>resolve-target rules · Project and Instance access
@@ -99,7 +99,7 @@ sequenceDiagram
     G->>D: Finish or give back the claim in one statement<br/>owner · in_progress → done or todo · revision + 1
     %%> Requirements:
     %%> - the owner thread holds the annotation (another thread's is `404 not_found`, as a missing one) and the caller reaches its Project (`403 node_access.required`)
-    %%> - `claimant_thread_id`, when sent, must hold the claim; left out, the owner ends whichever claim the annotation holds, as a Station client frees a stuck claim
+    %%> - `claimant_thread_id`, when sent, must hold the claim; left out, the owner ends whichever claim the annotation holds, as a Conn Server client frees a stuck claim
     %%> - a release with `question: true` needs a non-blank `summary`, the question (`422 validation.failed`)
     %%> What it does:
     %%> - complete: `done`, the claim ends, `completed_at` is set and `question` clears; a non-blank `summary`, trimmed, replaces the summary, else it is kept

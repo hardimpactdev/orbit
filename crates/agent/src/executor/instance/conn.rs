@@ -3,7 +3,7 @@
 //!
 //! - `instance.create`'s `conn` phase ([`start`]): ensures the host runtime holds an active Conn Server. A new
 //!   Instance requires the verified pinned release under `<runtime_root>/conn-server/<sha256>` and fails with a
-//!   named error without one; an Instance whose server already ran keeps the active install when the Gateway has
+//!   named error without one; an Instance whose server already ran keeps the active install when the Hub has
 //!   no active release, and fails closed with the same named error on a node with none. Writes `conn-server.service`
 //!   run by `agent` on the container's loopback port 3773 with a state folder of the Instance's
 //!   own, starts/restarts the service against the host's canonical pinned binary, removes legacy
@@ -39,7 +39,7 @@ use orbit_agent::conn_guest::{
 use orbit_agent::conn_relay::{Access, Session};
 use orbit_command::BoundedCommand;
 use orbit_incus::{DeviceRequest, FileKind, FileOwner, FilePath, Local, LocalCommand};
-use orbit_proto::station::{InstanceStation, InstanceStationState};
+use orbit_proto::conn_server::{InstanceConnServer, InstanceConnServerState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -60,13 +60,19 @@ pub(crate) const SOCKET_UNIT: &str = "conn-server.socket";
 pub(super) const SOCKET_UNIT_PATH: &str = "/etc/systemd/system/conn-server.socket";
 pub(super) const SOCKET_WANTS_PATH: &str =
     "/etc/systemd/system/sockets.target.wants/conn-server.socket";
-/// What a T3 server from before Conn Server left in a container. Nothing Orbit runs uses it.
-const T3_UNIT: &str = "t3.service";
-pub(super) const T3_UNIT_PATH: &str = "/etc/systemd/system/t3.service";
-pub(super) const T3_WANTS_PATH: &str = "/etc/systemd/system/multi-user.target.wants/t3.service";
-pub(super) const T3_STATE: &str = "/home/agent/.t3";
-pub(super) const T3_CONFIG: &str = "/home/agent/.config/t3";
-const T3_LEFTOVERS: [&str; 4] = [T3_UNIT_PATH, T3_WANTS_PATH, T3_STATE, T3_CONFIG];
+/// What an upstream server from before Conn Server left in a container. Nothing Orbit runs uses it.
+const UPSTREAM_UNIT: &str = "t3.service";
+pub(super) const UPSTREAM_UNIT_PATH: &str = "/etc/systemd/system/t3.service";
+pub(super) const UPSTREAM_WANTS_PATH: &str =
+    "/etc/systemd/system/multi-user.target.wants/t3.service";
+pub(super) const UPSTREAM_STATE: &str = "/home/agent/.t3";
+pub(super) const UPSTREAM_CONFIG: &str = "/home/agent/.config/t3";
+const UPSTREAM_LEFTOVERS: [&str; 4] = [
+    UPSTREAM_UNIT_PATH,
+    UPSTREAM_WANTS_PATH,
+    UPSTREAM_STATE,
+    UPSTREAM_CONFIG,
+];
 const SOCKETS_WANTS_DIR: &str = "/etc/systemd/system/sockets.target.wants";
 /// Marker printed in `conn-server serve --help` by Conn Server binaries that support systemd
 /// `LISTEN_FDS` socket activation.
@@ -132,18 +138,18 @@ pub(super) fn check_environment() -> [(&'static str, String); 4] {
     ]
 }
 
-/// What the Gateway sends for the Instance's server.
+/// What the Hub sends for the Instance's server.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Conn {
     /// The node's private address the proxy listens on.
     pub listen: Ipv4Addr,
-    /// The node port the Gateway reserved for the Instance.
+    /// The node port the Hub reserved for the Instance.
     pub port: u16,
     /// The server's label, `<instance>.<project slug>`.
     pub label: String,
     /// The title of the workspace's project.
     pub title: String,
-    /// The Orbit Project's id, for `/etc/orbit/instance`. An older Gateway order leaves out every identity field.
+    /// The Orbit Project's id, for `/etc/orbit/instance`. An older Hub order leaves out every identity field.
     #[serde(default)]
     pub project_id: Option<u64>,
     /// The Instance's id.
@@ -170,7 +176,7 @@ pub(crate) const ORBIT_INSTANCE_PATH: &str = "/etc/orbit/instance";
 pub(crate) use orbit_agent::conn_guest::orbit_instance::with_orbit_url;
 
 impl Conn {
-    /// The container's `/etc/orbit/instance`, or `None` for an order without the Instance's ids (an older Gateway). The
+    /// The container's `/etc/orbit/instance`, or `None` for an order without the Instance's ids (an older Hub). The
     /// ids are positive decimals without leading zeros; an optional fact Conn Server would refuse is left out.
     pub fn orbit_instance_file(&self) -> Option<String> {
         OrbitInstance {
@@ -1236,9 +1242,9 @@ for path do
 done
 "#;
 
-/// Stops, disables and removes the T3 unit and deletes the T3 leftovers, only while the active `$unit` serves the
-/// Instance's own state folder `$state`. Prints `removed` when it did. A T3 server that does not stop keeps its files.
-const REMOVE_T3_SCRIPT: &str = r#"
+/// Stops, disables and removes the upstream unit and deletes the upstream leftovers, only while the active `$unit` serves the
+/// Instance's own state folder `$state`. Prints `removed` when it did. An upstream server that does not stop keeps its files.
+const REMOVE_UPSTREAM_SCRIPT: &str = r#"
 set -eu
 unit=$1 state=$2 t3=$3 proc=$4
 shift 4
@@ -1258,31 +1264,31 @@ systemctl daemon-reload
 echo removed
 "#;
 
-/// Removes what a T3 server left in a running container whose Conn Server is up to date, once no turn runs. Best
+/// Removes what an upstream server left in a running container whose Conn Server is up to date, once no turn runs. Best
 /// effort: a busy or unprobed container keeps the leftovers until a later converge.
-fn cleanup_t3(s: &roles::Settings, project: &str, name: &str, id: u64, running_exe: &str) {
-    let removed = cleanup_t3_with(
+fn cleanup_upstream(s: &roles::Settings, project: &str, name: &str, id: u64, running_exe: &str) {
+    let removed = cleanup_upstream_with(
         id,
         "/proc",
-        &T3_LEFTOVERS,
+        &UPSTREAM_LEFTOVERS,
         |secs, argv| exec(project, name, secs, argv),
         || probe_active_turns(s, project, name, id, Some(running_exe)),
     );
     match removed {
         Ok(true) => tracing::info!(
             instance = id,
-            "removed the T3 unit and state of an idle container"
+            "removed the upstream unit and state of an idle container"
         ),
         Ok(false) => {}
         Err(error) => {
-            tracing::warn!(instance = id, %error, "could not remove a container's T3 leftovers; continuing");
+            tracing::warn!(instance = id, %error, "could not remove a container's upstream leftovers; continuing");
         }
     }
 }
 
-/// [`cleanup_t3`] over `leftovers`, with the container's commands and active-turn probe. The probe runs only when
+/// [`cleanup_upstream`] over `leftovers`, with the container's commands and active-turn probe. The probe runs only when
 /// there is something to remove. Answers whether it removed anything.
-fn cleanup_t3_with(
+fn cleanup_upstream_with(
     id: u64,
     proc: &str,
     leftovers: &[&str],
@@ -1301,11 +1307,11 @@ fn cleanup_t3_with(
     let mut remove = vec![
         "sh",
         "-c",
-        REMOVE_T3_SCRIPT,
+        REMOVE_UPSTREAM_SCRIPT,
         "sh",
         UNIT,
         &state,
-        T3_UNIT,
+        UPSTREAM_UNIT,
         proc,
     ];
     remove.extend(leftovers);
@@ -1413,35 +1419,35 @@ pub(crate) enum DeferReason {
 }
 
 impl ConnServerReconcileOutcome {
-    /// What the Technician reports for the Instance: `None` when there is nothing to compare
+    /// What the Orbit Agent reports for the Instance: `None` when there is nothing to compare
     /// (no host Conn Server, or the Conn Server is not running).
-    pub(crate) fn observation(&self) -> Option<InstanceStation> {
+    pub(crate) fn observation(&self) -> Option<InstanceConnServer> {
         let (state, target) = match self {
             Self::NoHostConnServer | Self::NotRunning => return None,
             Self::UpToDate { target } | Self::Restarted { target } => {
-                (InstanceStationState::Current, target)
+                (InstanceConnServerState::Current, target)
             }
             Self::Deferred {
                 target,
                 reason: DeferReason::Busy,
-            } => (InstanceStationState::DeferredBusy, target),
+            } => (InstanceConnServerState::DeferredBusy, target),
             Self::Deferred {
                 target,
                 reason: DeferReason::ProbeFailed,
-            } => (InstanceStationState::DeferredProbeFailed, target),
+            } => (InstanceConnServerState::DeferredProbeFailed, target),
         };
-        Some(InstanceStation {
+        Some(InstanceConnServer {
             state,
             target: Some(target.clone()),
         })
     }
 }
 
-/// What the Technician reports for an Instance whose Conn Server reconciliation failed. The error itself
+/// What the Orbit Agent reports for an Instance whose Conn Server reconciliation failed. The error itself
 /// stays in the log: it may name paths or units, and the report carries states only.
-pub(crate) fn failed_conn_server_observation() -> InstanceStation {
-    InstanceStation {
-        state: InstanceStationState::Failed,
+pub(crate) fn failed_conn_server_observation() -> InstanceConnServer {
+    InstanceConnServer {
+        state: InstanceConnServerState::Failed,
         target: None,
     }
 }
@@ -1485,7 +1491,7 @@ pub(crate) fn container_run(project: &str, name: &str) -> Option<String> {
 ///    defers restart if busy or probe fails; only when confirmed idle (`active_turns == 0`),
 ///    converges `conn-server.socket` if needed and restarts seamlessly (`systemctl restart` once
 ///    socket-activated), verifies health, and removes legacy `/opt/conn-server` if present.
-/// 4. On an up-to-date, idle Conn Server, removes what a T3 server left behind ([`cleanup_t3`]).
+/// 4. On an up-to-date, idle Conn Server, removes what an upstream server left behind ([`cleanup_upstream`]).
 pub(super) fn reconcile_running_conn_server(
     s: &roles::Settings,
     project: &str,
@@ -1532,7 +1538,7 @@ pub(super) fn reconcile_running_conn_server(
         ReconcileDecision::NotRunning => Ok(ConnServerReconcileOutcome::NotRunning),
         ReconcileDecision::UpToDate => {
             cleanup_legacy_guest_install(&client, project, name, &runtime_root);
-            cleanup_t3(s, project, name, id, &expected_exe);
+            cleanup_upstream(s, project, name, id, &expected_exe);
             Ok(ConnServerReconcileOutcome::UpToDate { target: active_id })
         }
         ReconcileDecision::RestartNow => {
@@ -1609,7 +1615,7 @@ pub(super) fn reconcile_running_conn_server(
                 return Err("conn.provider_path_pending".into());
             }
             cleanup_legacy_guest_install(&client, project, name, &runtime_root);
-            cleanup_t3(s, project, name, id, &expected_exe);
+            cleanup_upstream(s, project, name, id, &expected_exe);
             tracing::info!(
                 instance = id,
                 conn_server = %active_id,
@@ -2356,7 +2362,7 @@ mod tests {
         }
     }
 
-    /// The `conn` order the Gateway sends for Instance `instance_id` named `name` on `node`.
+    /// The `conn` order the Hub sends for Instance `instance_id` named `name` on `node`.
     fn order(instance_id: u64, name: &str, node: &str, url: Option<&str>) -> Conn {
         serde_json::from_value(json!({
             "listen": "10.44.0.10", "port": 4801, "label": format!("{name}.shop"),
@@ -2717,8 +2723,8 @@ mod tests {
         }
     }
 
-    fn verified(sha256: &str) -> orbit_proto::station::StationIdentity {
-        orbit_proto::station::StationIdentity {
+    fn verified(sha256: &str) -> orbit_proto::conn_server::ConnServerIdentity {
+        orbit_proto::conn_server::ConnServerIdentity {
             commit: "a".repeat(40),
             sha256: sha256.to_owned(),
             bytes: 4096,
@@ -2792,7 +2798,7 @@ mod tests {
 
         // Through the `conn` phase's entry point too: nothing installs and the error stays named.
         let s = roles::tests::settings("orbit-no-conn-server-release");
-        assert!(s.station.is_none());
+        assert!(s.conn_server.is_none());
         let err =
             roles::runtime::ensure_host_conn_server(&s, ConnServerUse::NewInstance).unwrap_err();
         assert!(
@@ -2811,7 +2817,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_instance_restart_succeeds_without_gateway_conn_server_release() {
+    fn existing_instance_restart_succeeds_without_hub_conn_server_release() {
         use roles::runtime::ConnServerUse;
         use roles::runtime::conn_server::resolve_host_conn_server;
 
@@ -2838,7 +2844,7 @@ mod tests {
             "{err}"
         );
 
-        // The Gateway has no active release (no `conn-server.json`): whatever complete install is active keeps the
+        // The Hub has no active release (no `conn-server.json`): whatever complete install is active keeps the
         // Instance running, whether a legacy semver, an earlier commit-keyed or a digest-keyed one.
         for id in [
             LEGACY_SEMVER_CONN_SERVER.to_owned(),
@@ -3280,11 +3286,11 @@ mod tests {
                 .get(&id)
                 .map(|o| o.state)
         };
-        assert_eq!(state(1), Some(InstanceStationState::DeferredBusy));
-        assert_eq!(state(2), Some(InstanceStationState::DeferredProbeFailed));
-        assert_eq!(state(3), Some(InstanceStationState::Current));
-        assert_eq!(state(4), Some(InstanceStationState::Current));
-        assert_eq!(state(5), Some(InstanceStationState::Failed));
+        assert_eq!(state(1), Some(InstanceConnServerState::DeferredBusy));
+        assert_eq!(state(2), Some(InstanceConnServerState::DeferredProbeFailed));
+        assert_eq!(state(3), Some(InstanceConnServerState::Current));
+        assert_eq!(state(4), Some(InstanceConnServerState::Current));
+        assert_eq!(state(5), Some(InstanceConnServerState::Failed));
         assert_eq!(state(6), None);
         assert_eq!(
             conn_servers.observations(|_, _| Ok(Some("run-1".to_owned())))[&1]
@@ -3313,7 +3319,7 @@ mod tests {
                 target: target.clone(),
             }),
         );
-        assert_eq!(state(1), Some(InstanceStationState::Current));
+        assert_eq!(state(1), Some(InstanceConnServerState::Current));
         assert_eq!(
             conn_servers.snapshot(),
             [("p".to_owned(), "instance-2".to_owned())]
@@ -3343,7 +3349,7 @@ mod tests {
         assert_eq!(step, DeferredSweepStep::KeepDeferred);
         assert_eq!(
             conn_servers.observations(|_, _| Ok(Some("run-1".to_owned())))[&7].state,
-            InstanceStationState::DeferredBusy
+            InstanceConnServerState::DeferredBusy
         );
 
         // A failed idle restart is reported failed and retried on the next sweep.
@@ -3357,7 +3363,7 @@ mod tests {
         assert_eq!(step, DeferredSweepStep::KeepDeferred);
         assert_eq!(
             conn_servers.observations(|_, _| Ok(Some("run-1".to_owned())))[&7].state,
-            InstanceStationState::Failed
+            InstanceConnServerState::Failed
         );
 
         let step = deferred_sweep_step(
@@ -3372,7 +3378,7 @@ mod tests {
         assert_eq!(step, DeferredSweepStep::Restarted);
         assert_eq!(
             conn_servers.observations(|_, _| Ok(Some("run-1".to_owned())))[&7].state,
-            InstanceStationState::Current
+            InstanceConnServerState::Current
         );
 
         // The host Conn Server vanished: nothing to compare, so nothing to report or sweep.
@@ -3392,68 +3398,69 @@ mod tests {
     }
 
     #[test]
-    fn t3_leftovers_go_only_from_an_idle_container_running_its_own_conn_server() {
+    fn upstream_leftovers_go_only_from_an_idle_container_running_its_own_conn_server() {
         use std::os::unix::fs::PermissionsExt as _;
-        // `base` is the folder the running Conn Server serves; `t3` the state `t3.service` is in after a stop.
-        let case = |stale: bool, turns: Result<TurnActivity, String>, base: &str, t3: &str| {
-            let dir = tempfile::tempdir().unwrap();
-            let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
-            let paths = [at("t3.service"), at("wants"), at(".t3"), at("config-t3")];
-            let kept = at(".conn");
-            std::fs::create_dir(&kept).unwrap();
-            if stale {
-                std::fs::write(&paths[0], "[Service]\n").unwrap();
-                std::os::unix::fs::symlink("/nonexistent/t3.service", &paths[1]).unwrap();
-                std::fs::create_dir_all(format!("{}/userdata", paths[2])).unwrap();
-                // A link goes; what it points to stays.
-                std::os::unix::fs::symlink(&kept, &paths[3]).unwrap();
-            }
-            std::fs::create_dir_all(at("proc/42")).unwrap();
-            let cmdline = format!("conn-server\0serve\0--base-dir\0{base}\0--no-browser\0");
-            std::fs::write(at("proc/42/cmdline"), cmdline).unwrap();
-            std::fs::create_dir(at("bin")).unwrap();
-            let log = at("log");
-            let stub = format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$*\" in\n\
+        // `base` is the folder the running Conn Server serves; `upstream` the state `t3.service` is in after a stop.
+        let case =
+            |stale: bool, turns: Result<TurnActivity, String>, base: &str, upstream: &str| {
+                let dir = tempfile::tempdir().unwrap();
+                let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+                let paths = [at("t3.service"), at("wants"), at(".t3"), at("config-t3")];
+                let kept = at(".conn");
+                std::fs::create_dir(&kept).unwrap();
+                if stale {
+                    std::fs::write(&paths[0], "[Service]\n").unwrap();
+                    std::os::unix::fs::symlink("/nonexistent/t3.service", &paths[1]).unwrap();
+                    std::fs::create_dir_all(format!("{}/userdata", paths[2])).unwrap();
+                    // A link goes; what it points to stays.
+                    std::os::unix::fs::symlink(&kept, &paths[3]).unwrap();
+                }
+                std::fs::create_dir_all(at("proc/42")).unwrap();
+                let cmdline = format!("conn-server\0serve\0--base-dir\0{base}\0--no-browser\0");
+                std::fs::write(at("proc/42/cmdline"), cmdline).unwrap();
+                std::fs::create_dir(at("bin")).unwrap();
+                let log = at("log");
+                let stub = format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$*\" in\n\
                  *MainPID*) printf 'ActiveState=active\\nMainPID=42\\n' ;;\n\
-                 show*) echo {t3} ;;\n\
+                 show*) echo {upstream} ;;\n\
                  stop*) exit 5 ;;\n\
                  esac\n"
-            );
-            std::fs::write(at("bin/systemctl"), stub).unwrap();
-            let mode = std::fs::Permissions::from_mode(0o755);
-            std::fs::set_permissions(at("bin/systemctl"), mode).unwrap();
-            let run = |_: u64, argv: &[&str]| {
-                let out = std::process::Command::new(argv[0])
-                    .args(&argv[1..])
-                    .env("PATH", format!("{}:/usr/bin:/bin", at("bin")))
-                    .output()
-                    .unwrap();
-                if out.status.success() {
-                    Ok(String::from_utf8(out.stdout).unwrap())
-                } else {
-                    Err(String::from_utf8(out.stderr).unwrap())
-                }
+                );
+                std::fs::write(at("bin/systemctl"), stub).unwrap();
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(at("bin/systemctl"), mode).unwrap();
+                let run = |_: u64, argv: &[&str]| {
+                    let out = std::process::Command::new(argv[0])
+                        .args(&argv[1..])
+                        .env("PATH", format!("{}:/usr/bin:/bin", at("bin")))
+                        .output()
+                        .unwrap();
+                    if out.status.success() {
+                        Ok(String::from_utf8(out.stdout).unwrap())
+                    } else {
+                        Err(String::from_utf8(out.stderr).unwrap())
+                    }
+                };
+                let probed = std::cell::Cell::new(false);
+                let result = cleanup_upstream_with(
+                    7,
+                    &at("proc"),
+                    &paths.each_ref().map(String::as_str),
+                    run,
+                    || {
+                        probed.set(true);
+                        turns
+                    },
+                );
+                let left = paths
+                    .iter()
+                    .filter(|p| std::fs::symlink_metadata(p).is_ok())
+                    .count();
+                assert!(std::path::Path::new(&kept).is_dir());
+                let calls = std::fs::read_to_string(&log).unwrap_or_default();
+                (result, left, probed.get(), calls)
             };
-            let probed = std::cell::Cell::new(false);
-            let result = cleanup_t3_with(
-                7,
-                &at("proc"),
-                &paths.each_ref().map(String::as_str),
-                run,
-                || {
-                    probed.set(true);
-                    turns
-                },
-            );
-            let left = paths
-                .iter()
-                .filter(|p| std::fs::symlink_metadata(p).is_ok())
-                .count();
-            assert!(std::path::Path::new(&kept).is_dir());
-            let calls = std::fs::read_to_string(&log).unwrap_or_default();
-            (result, left, probed.get(), calls)
-        };
         let own = "/home/agent/.conn/instance-7";
         let idle = || Ok(TurnActivity::Idle);
 
@@ -3474,7 +3481,7 @@ mod tests {
             ]
         );
 
-        // Busy, unprobed, serving another folder, or a T3 server that keeps running: nothing goes.
+        // Busy, unprobed, serving another folder, or an upstream server that keeps running: nothing goes.
         let (result, left, _, calls) = case(true, Ok(TurnActivity::Active(1)), own, "inactive");
         assert_eq!((result, left, calls.as_str()), (Ok(false), 4, ""));
         let (result, left, _, _) = case(true, Err("probe".into()), own, "inactive");
@@ -3802,7 +3809,7 @@ mod tests {
             )
         }
 
-        fn observation(&self) -> Option<InstanceStation> {
+        fn observation(&self) -> Option<InstanceConnServer> {
             self.conn_servers
                 .observations(|_, _| Ok(Some("run-1".into())))
                 .remove(&1)
@@ -3827,8 +3834,8 @@ mod tests {
         assert!(wake.conn_servers.is_empty());
         assert_eq!(
             wake.observation(),
-            Some(InstanceStation {
-                state: InstanceStationState::Current,
+            Some(InstanceConnServer {
+                state: InstanceConnServerState::Current,
                 target: Some("active".into()),
             })
         );
@@ -3855,17 +3862,17 @@ mod tests {
         assert!(wake.conn_servers.is_empty());
         assert_eq!(
             wake.observation().unwrap().state,
-            InstanceStationState::Current
+            InstanceConnServerState::Current
         );
     }
 
     #[test]
     fn wake_conn_server_reconcile_defers_busy_and_failed_turn_probes() {
         for (reason, state) in [
-            (DeferReason::Busy, InstanceStationState::DeferredBusy),
+            (DeferReason::Busy, InstanceConnServerState::DeferredBusy),
             (
                 DeferReason::ProbeFailed,
-                InstanceStationState::DeferredProbeFailed,
+                InstanceConnServerState::DeferredProbeFailed,
             ),
         ] {
             let wake = ConnServerWake::default();

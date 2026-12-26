@@ -10,7 +10,7 @@
 //! `wireguard` and `wireguard-tools` stay protected although Orbit no longer installs them (the agent drives the kernel's
 //! WireGuard over netlink): hosts set up by older agents still carry them, and a Tool must not change them there.
 //!
-//! A package in both is role-owned. The observer reports the set in the node state, so the Gateway refuses at admission; the
+//! A package in both is role-owned. The observer reports the set in the node state, so the Hub refuses at admission; the
 //! Tool actions refuse it again on the node.
 
 use std::collections::BTreeMap;

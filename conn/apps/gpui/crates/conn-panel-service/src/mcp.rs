@@ -1,5 +1,5 @@
 //! One session's MCP host for `POST /mcp` (the rules of `conn-panel-browser`'s `web_bridge.rs`,
-//! hosted by the service so MCP servers outlive Commander).
+//! hosted by the service so MCP servers outlive Conn).
 //!
 //! - **Grant.** A host exists while the session holds the bridge switch (`api.send`) and a
 //!   saved-servers file is known ([`crate::overrides::mcp_store_path`]). Its sessions are its own;

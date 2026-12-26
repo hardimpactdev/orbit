@@ -351,7 +351,7 @@ struct CacheEnvelopeIn {
     list: FfiPhoneTasks,
 }
 
-/// `list` as a cache blob for `scope`, an opaque key for the Gateway and bound profile the list
+/// `list` as a cache blob for `scope`, an opaque key for the Hub and bound profile the list
 /// was read for. The blob holds only the list: no credentials.
 #[uniffi::export]
 pub fn encode_phone_tasks_cache(list: FfiPhoneTasks, scope: String) -> Vec<u8> {
@@ -464,9 +464,9 @@ pub fn phone_tasks_error_text(reason: FfiOrbitErrorReason) -> FfiPhoneNotice {
         | FfiOrbitErrorReason::InvalidResponse
         | FfiOrbitErrorReason::VersionConflict
         | FfiOrbitErrorReason::Unsupported
-        | FfiOrbitErrorReason::Gateway => (
+        | FfiOrbitErrorReason::Hub => (
             "Tasks are unavailable",
-            "The Orbit Gateway did not answer. Pull to try again.",
+            "The Orbit Hub did not answer. Pull to try again.",
         ),
     };
     FfiPhoneNotice {
@@ -1124,8 +1124,8 @@ mod tests {
 
     #[test]
     fn refresh_after_load_more_rereads_done_down_to_the_oldest_row() {
-        use crate::orbit::tests::MockGateway;
-        use conn_orbit::gateway::GatewayResponse;
+        use crate::orbit::tests::MockHub;
+        use conn_orbit::hub::HubResponse;
         use serde_json::json;
         use std::sync::Mutex;
 
@@ -1133,7 +1133,7 @@ mod tests {
         // (2 to 5), so a stale nil cursor would leave it unreachable.
         let cursors = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&cursors);
-        let mock = MockGateway::new(move |req| {
+        let mock = MockHub::new(move |req| {
             assert_eq!(req.path, "/tasks");
             let row = |id: i64| json!({"id":id,"title":"t","status":"completed","project":{"id":1,"slug":"demo","name":"Demo"},"created_at":"2020-01-01T00:00:00Z"});
             let (rows, next) = match req.query["lane"].as_str() {
@@ -1149,7 +1149,7 @@ mod tests {
                 }
                 other => panic!("unexpected lane {other}"),
             };
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data":rows,"meta":{"next_cursor":next}}).to_string(),
             })
@@ -1182,28 +1182,23 @@ mod tests {
 
     #[test]
     fn orbit_binding_names_the_hub_and_profile_of_one_me_read() {
-        use conn_orbit::gateway::{
-            BoxFuture, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
-        };
+        use conn_orbit::hub::{BoxFuture, HubError, HubRequest, HubResponse, HubTransport};
         use serde_json::json;
 
-        /// Two Hubs behind one Gateway origin tell apart by their Fleet CA.
+        /// Two Hubs behind one Hub origin tell apart by their Fleet CA.
         struct Hub {
             fleet_ca: &'static str,
             profile: Option<i64>,
         }
-        impl GatewayTransport for Hub {
-            fn send(
-                &self,
-                req: GatewayRequest,
-            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        impl HubTransport for Hub {
+            fn send(&self, req: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
                 assert_eq!(req.path, "/me");
                 let profile = self.profile.map(|id| {
                     json!({"id": id, "name": "p", "settings_version": 1, "updated_at": "2026-12-01T00:00:00Z"})
                 });
                 let body = json!({"data": {"id": 3, "name": "iphone", "wireguard_ip": "10.44.0.9", "profile": profile}});
                 Box::pin(async move {
-                    Ok(GatewayResponse {
+                    Ok(HubResponse {
                         status: 200,
                         body: body.to_string(),
                     })
@@ -1241,18 +1236,18 @@ mod tests {
 
     #[test]
     fn more_done_reads_the_next_summary_page() {
-        use crate::orbit::tests::MockGateway;
-        use conn_orbit::gateway::GatewayResponse;
+        use crate::orbit::tests::MockHub;
+        use conn_orbit::hub::HubResponse;
         use serde_json::json;
 
-        let mock = MockGateway::new(|req| {
+        let mock = MockHub::new(|req| {
             assert_eq!(req.path, "/tasks");
             assert_eq!(req.query["view"], "summary");
             assert_eq!(req.query["lane"], "done");
             assert_eq!(req.query["limit"], "50");
             assert_eq!(req.query["cursor"], "page-2");
             let row = json!({"id":7,"title":"old","status":"completed","project":{"id":1,"slug":"demo","name":"Demo"},"created_at":"2020-01-01T00:00:00Z"});
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data":[row],"meta":{"next_cursor":"page-3","lane_counts":{"backlog":0,"todo":0,"in_progress":0,"done":51}}}).to_string(),
             })
@@ -1341,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn ignores_legacy_detail_metrics_and_propagates_gateway_errors() {
+    fn ignores_legacy_detail_metrics_and_propagates_hub_errors() {
         let orbit =
             OrbitCore::with_transport(Arc::new(FixtureTransport::new(FixtureScenario::Default)))
                 .expect("OrbitCore");
@@ -1369,24 +1364,19 @@ mod tests {
 
     #[test]
     fn phone_follows_open_cursors_and_reads_done_once_without_details() {
-        use crate::orbit::tests::MockGateway;
-        use conn_orbit::gateway::{
-            BoxFuture, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
-        };
+        use crate::orbit::tests::MockHub;
+        use conn_orbit::hub::{BoxFuture, HubError, HubRequest, HubResponse, HubTransport};
         use serde_json::json;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         // Make both first pages yield before answering. A sequential reader would resume
         // with only one request started, without needing a wall-clock timeout.
-        struct BoardGateway {
-            mock: Arc<MockGateway>,
+        struct BoardHub {
+            mock: Arc<MockHub>,
             first_pages: AtomicUsize,
         }
-        impl GatewayTransport for BoardGateway {
-            fn send(
-                &self,
-                req: GatewayRequest,
-            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        impl HubTransport for BoardHub {
+            fn send(&self, req: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
                 Box::pin(async move {
                     if !req.query.contains_key("cursor") {
                         self.first_pages.fetch_add(1, Ordering::Relaxed);
@@ -1398,7 +1388,7 @@ mod tests {
             }
         }
 
-        let mock = MockGateway::new(move |req| {
+        let mock = MockHub::new(move |req| {
             assert_eq!(req.path, "/tasks");
             assert_eq!(req.query["view"], "summary");
             let (id, status, next) = match (
@@ -1415,16 +1405,16 @@ mod tests {
             if id != 2 {
                 row["started_at"] = json!("9999-01-01T00:00:00Z");
             }
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data":[row],"meta":{"next_cursor":next}}).to_string(),
             })
         });
-        let gateway = BoardGateway {
+        let hub = BoardHub {
             mock,
             first_pages: AtomicUsize::new(0),
         };
-        let orbit = OrbitCore::with_transport(Arc::new(gateway)).expect("OrbitCore");
+        let orbit = OrbitCore::with_transport(Arc::new(hub)).expect("OrbitCore");
         let list = futures::executor::block_on(orbit.phone_tasks()).expect("phone tasks");
         assert_eq!(
             list.tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
@@ -1441,10 +1431,10 @@ mod tests {
     #[test]
     fn exposes_authoritative_hub_2e_facts_across_phone_list_rows_and_detail() {
         use crate::orbit::{
-            FfiHubTaskState, FfiTaskAction, FfiTaskPower, FfiTaskReadinessIssue, FfiTaskSetup,
-            FfiTaskStartWaiting, FfiTaskStation, FfiTaskTodoReadiness, tests::MockGateway,
+            FfiHubTaskState, FfiTaskAction, FfiTaskConnServer, FfiTaskPower, FfiTaskReadinessIssue,
+            FfiTaskSetup, FfiTaskStartWaiting, FfiTaskTodoReadiness, tests::MockHub,
         };
-        use conn_orbit::gateway::{GatewayMethod, GatewayResponse};
+        use conn_orbit::hub::{HubMethod, HubResponse};
         use serde_json::{Value, json};
         use std::sync::Mutex;
 
@@ -1560,7 +1550,7 @@ mod tests {
         .collect();
         let inv_payload = json!({ "data": instances, "meta": { "next_cursor": null } });
 
-        let mock = MockGateway::new(move |req| {
+        let mock = MockHub::new(move |req| {
             calls.lock().unwrap().push(req.clone());
             let body = match req.path.as_str() {
                 "/tasks" if req.query["lane"] == "done" => json!({"data":[]}).to_string(),
@@ -1572,7 +1562,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("unexpected path {path}"))
                     .to_string(),
             };
-            Ok(GatewayResponse { status: 200, body })
+            Ok(HubResponse { status: 200, body })
         });
 
         let orbit = OrbitCore::with_transport(mock).expect("OrbitCore");
@@ -1587,7 +1577,7 @@ mod tests {
             seen.lock()
                 .unwrap()
                 .iter()
-                .all(|req| req.root && req.method == GatewayMethod::Get)
+                .all(|req| req.root && req.method == HubMethod::Get)
         );
 
         // Same-input list/detail parity for 101, 102, 105.
@@ -1595,7 +1585,7 @@ mod tests {
         assert_eq!(phone.tasks[1], detail_102.summary);
         assert_eq!(phone.tasks[4], detail_105.summary);
 
-        // 101: Reviewing, unknown Station -> Unreachable (not Ready), keeps [Start, Cancel].
+        // 101: Reviewing, unknown Conn Server -> Unreachable (not Ready), keeps [Start, Cancel].
         assert_eq!(detail_101.summary.status, FfiTaskStatus::Reviewing);
         assert_eq!(detail_101.summary.status_text, "In review");
         assert_eq!(
@@ -1607,7 +1597,7 @@ mod tests {
             Some(FfiHubTaskState {
                 power: FfiTaskPower::Awake,
                 setup: FfiTaskSetup::Ready,
-                station: FfiTaskStation::Unknown,
+                conn_server: FfiTaskConnServer::Unknown,
                 available_actions: vec![FfiTaskAction::Start, FfiTaskAction::Cancel],
                 review_approval_id: None,
             })
@@ -1626,7 +1616,7 @@ mod tests {
             Some(FfiHubTaskState {
                 power: FfiTaskPower::Asleep,
                 setup: FfiTaskSetup::Ready,
-                station: FfiTaskStation::Unavailable,
+                conn_server: FfiTaskConnServer::Unavailable,
                 available_actions: vec![FfiTaskAction::Complete, FfiTaskAction::Cancel],
                 review_approval_id: None,
             })

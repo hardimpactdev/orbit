@@ -23,7 +23,7 @@ test(
       const { ok, call, run, refuse, quiet, project } = instances(w, observations);
       protect(keys.secret_access_key);
       await outside(w, []);
-      // A Gateway reads its trusted authorities when it starts.
+      // A Hub reads its trusted authorities when it starts.
       facts.push({ hub: await restartHub(w) });
       // ---- documents ----
       const slug = "proof-documents";
@@ -47,7 +47,7 @@ test(
         refuse(
           [
             [409, "project_documents.storage_not_configured", "POST", root, { kind: "file", name: "notes.md", content_text: "# Notes", media_type: "text/markdown" }],
-            // Base64 takes this body over 2 MiB, which is still a body the Gateway reads.
+            // Base64 takes this body over 2 MiB, which is still a body the Hub reads.
             [409, "project_documents.storage_not_configured", "POST", root, { kind: "file", name: "large.bin", content_base64: large }],
             [422, "validation.failed", "PUT", config, { ...settings, endpoint: "http://not-https.example.test" }],
             [422, "validation.failed", "PUT", config, { ...settings, bucket: "BAD_BUCKET_NAME" }],
@@ -157,7 +157,7 @@ test(
         const content = `${root}/${notes.id}/content`;
         const { storage_key: key } = records(w, `SELECT storage_key FROM project_document_versions WHERE entry_id = ${notes.id} ORDER BY number DESC LIMIT 1`)[0];
         const object = `${dir}/documents/${key}`;
-        // Other bytes of the same length: the Gateway checks what it reads against the digest it kept.
+        // Other bytes of the same length: the Hub checks what it reads against the digest it kept.
         script(w, "gateway", `cp ${object} /run/proof-object; tr 'a-z' 'b-za' </run/proof-object >${object}`);
         expect(call("GET", content)).toMatchObject({ code: "project_documents.body_unavailable" });
         script(w, "gateway", `cp /run/proof-object ${object}`);
@@ -330,7 +330,7 @@ test(
         await teardown({ force: true });
         expect(status().configured).toBe(false);
         clean();
-        // Not one command the Gateway ran put a secret where it does not belong: the CLI refuses that.
+        // Not one command the Hub ran put a secret where it does not belong: the CLI refuses that.
         const log = exec(w, "gateway", ["bash", "-c", "journalctl -u orbit-hub -o cat --no-pager"]);
         for (const value of [...Object.values(secrets), keys.secret_access_key]) expect(log).not.toContain(value);
       });

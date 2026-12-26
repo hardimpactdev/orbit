@@ -65,7 +65,7 @@ impl Settings {
     ) -> Result<Inspection> {
         Source::open(self, api)
             .await?
-            .inspect(Binary::Gateway, Some(deployed), failed)
+            .inspect(Binary::Hub, Some(deployed), failed)
             .await
     }
 
@@ -101,13 +101,13 @@ impl Settings {
             .green)
     }
 
-    /// The newest first-parent commit on main with a verified check result and a Linux Station build.
-    pub async fn latest_green_station(&self, api: &str) -> Result<Option<String>> {
-        self.newer_green_station(api, None).await
+    /// The newest first-parent commit on main with a verified check result and a Linux Conn Server build.
+    pub async fn latest_green_conn_server(&self, api: &str) -> Result<Option<String>> {
+        self.newer_green_conn_server(api, None).await
     }
 
-    /// Finds the newest green Linux Station build that advances the last active commit.
-    pub async fn newer_green_station(
+    /// Finds the newest green Linux Conn Server build that advances the last active commit.
+    pub async fn newer_green_conn_server(
         &self,
         api: &str,
         previous: Option<&str>,
@@ -115,7 +115,7 @@ impl Settings {
         Ok(Source::open(self, api)
             .await?
             .inspect(
-                Binary::Station(Platform::LinuxX86_64),
+                Binary::ConnServer(Platform::LinuxX86_64),
                 previous,
                 &HashSet::new(),
             )
@@ -129,7 +129,7 @@ impl Settings {
             return Ok(true);
         }
         Ok(source
-            .inspect(Binary::Gateway, Some(target), &HashSet::new())
+            .inspect(Binary::Hub, Some(target), &HashSet::new())
             .await?
             .green
             .is_some())
@@ -437,20 +437,20 @@ mod tests {
         use laravel::http::client;
         use serde_json::json;
 
-        // Both builds span asset pages. Only the Gateway has another (excluded) build at HEAD.
+        // Both builds span asset pages. Only the Hub has another (excluded) build at HEAD.
         let agent = format!("orbit-agent-{GREEN}-linux-x86_64.tar.gz");
-        let gateway = format!("orbit-gateway-{GREEN}-linux-x86_64");
+        let app_state = format!("orbit-gateway-{GREEN}-linux-x86_64");
         let excluded = format!("orbit-gateway-{HEAD}-linux-x86_64");
         let page1_names: Vec<_> = (0..96)
             .map(|i| format!("other-{i}"))
             .chain([
                 agent.clone(),
-                gateway.clone(),
+                app_state.clone(),
                 format!("{excluded}.sha256"),
                 excluded,
             ])
             .collect();
-        let page2_names = vec![format!("{agent}.sha256"), format!("{gateway}.sha256")];
+        let page2_names = vec![format!("{agent}.sha256"), format!("{app_state}.sha256")];
         let to_assets = |page: usize, names: Vec<String>| {
             json!(
                 names
@@ -495,7 +495,7 @@ mod tests {
         };
         for (binary, failed) in [
             (Binary::Agent(Platform::LinuxX86_64), HashSet::new()),
-            (Binary::Gateway, HashSet::from([HEAD.into()])),
+            (Binary::Hub, HashSet::from([HEAD.into()])),
         ] {
             let result = source
                 .inspect(binary, Some(DEPLOYED), &failed)
@@ -509,25 +509,25 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn selective_station_build_discovers_green_linux_station_on_main() {
+    async fn selective_conn_server_build_discovers_green_linux_conn_server_on_main() {
         use laravel::http::client;
         use serde_json::json;
 
-        // HEAD has a broken zero-byte station tarball; FAILED has a valid pair but failed check;
-        // GREEN has a complete valid Linux Station pair spanning pages 1 & 2.
-        let head_station = format!("orbit-station-{HEAD}-linux-x86_64.tar.gz");
-        let failed_station = format!("orbit-station-{FAILED}-linux-x86_64.tar.gz");
-        let green_station = format!("orbit-station-{GREEN}-linux-x86_64.tar.gz");
+        // HEAD has a broken zero-byte Conn Server tarball; FAILED has a valid pair but failed check;
+        // GREEN has a complete valid Linux Conn Server pair spanning pages 1 & 2.
+        let head_conn_server = format!("orbit-station-{HEAD}-linux-x86_64.tar.gz");
+        let failed_conn_server = format!("orbit-station-{FAILED}-linux-x86_64.tar.gz");
+        let green_conn_server = format!("orbit-station-{GREEN}-linux-x86_64.tar.gz");
         let mut page1_entries: Vec<(String, u64)> =
             (0..95).map(|i| (format!("other-{i}"), 1)).collect();
         page1_entries.extend([
-            (head_station.clone(), 0),
-            (format!("{head_station}.sha256"), 100),
-            (failed_station.clone(), 1024),
-            (format!("{failed_station}.sha256"), 100),
-            (green_station.clone(), 2048),
+            (head_conn_server.clone(), 0),
+            (format!("{head_conn_server}.sha256"), 100),
+            (failed_conn_server.clone(), 1024),
+            (format!("{failed_conn_server}.sha256"), 100),
+            (green_conn_server.clone(), 2048),
         ]);
-        let page2_entries = vec![(format!("{green_station}.sha256"), 100)];
+        let page2_entries = vec![(format!("{green_conn_server}.sha256"), 100)];
         let to_assets = |page: usize, entries: Vec<(String, u64)>| {
             json!(
                 entries
@@ -607,7 +607,7 @@ mod tests {
         // Without previous commit: skips HEAD (0-byte asset) and FAILED (red check), picks GREEN.
         let latest = source
             .inspect(
-                Binary::Station(Platform::LinuxX86_64),
+                Binary::ConnServer(Platform::LinuxX86_64),
                 None,
                 &HashSet::new(),
             )
@@ -619,7 +619,7 @@ mod tests {
         // With previous = DEPLOYED: verifies GREEN descends from DEPLOYED.
         let newer = source
             .inspect(
-                Binary::Station(Platform::LinuxX86_64),
+                Binary::ConnServer(Platform::LinuxX86_64),
                 Some(DEPLOYED),
                 &HashSet::new(),
             )
@@ -630,7 +630,7 @@ mod tests {
         // With previous = GREEN: stops at GREEN and returns None (already up to date).
         let up_to_date = source
             .inspect(
-                Binary::Station(Platform::LinuxX86_64),
+                Binary::ConnServer(Platform::LinuxX86_64),
                 Some(GREEN),
                 &HashSet::new(),
             )
@@ -702,11 +702,11 @@ mod tests {
             let found = source.inspect(binary, None, &HashSet::new()).await.unwrap();
             assert_eq!(found.green.as_deref(), Some(green), "{binary:?}");
         }
-        let gateway = source
-            .inspect(Binary::Gateway, None, &HashSet::new())
+        let app_state = source
+            .inspect(Binary::Hub, None, &HashSet::new())
             .await
             .unwrap();
-        assert_eq!(gateway.green, None);
+        assert_eq!(app_state.green, None);
     }
 
     fn release_listing(names: Vec<String>) -> serde_json::Value {
@@ -733,10 +733,10 @@ mod tests {
     }
 
     const BINARIES: [Binary; 4] = [
-        Binary::Gateway,
+        Binary::Hub,
         Binary::Dns,
         Binary::Agent(Platform::LinuxX86_64),
-        Binary::Station(Platform::LinuxX86_64),
+        Binary::ConnServer(Platform::LinuxX86_64),
     ];
 
     #[laravel::test(app = crate::app::testing)]

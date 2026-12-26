@@ -10,8 +10,8 @@ sequenceDiagram
   %% lane P icon=server pill=target tone=purple
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane; --force and --offline are the `force` and `offline` body fields — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway and whole-action JetStream order/receipt replace per-primitive planner steps — whole-action JetStream orders (ADR 0271)
-  participant GW as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub and whole-action JetStream order/receipt replace per-primitive planner steps — whole-action JetStream orders (ADR 0271)
+  participant GW as Hub<br/>orbit-hub
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
   participant P as Fleet nodes<br/>hub · DNS

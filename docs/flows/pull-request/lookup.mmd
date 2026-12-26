@@ -7,11 +7,11 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   %% lane GH icon=cloud pill=external tone=green
   participant C as HTTP<br/>Conn Desktop · iOS · API client
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>projects · pull_requests
   participant GH as GitHub<br/>GraphQL API
   C->>G: Resolve PR by repository and number<br/>GET /api/v1/pull-requests/lookup?repository={owner/name}&number={n}
-  Note over G: Check WireGuard peer, Gateway access & query<br/>403 · 422
+  Note over G: Check WireGuard peer, Hub access & query<br/>403 · 422
   G->>D: Match Orbit Project by repository_identity & check projection
   alt Project not tracked by Orbit Hub
     G--xC: 404 not_found

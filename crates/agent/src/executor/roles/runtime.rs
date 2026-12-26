@@ -21,7 +21,7 @@
 //!   PHP minor, `bin`, `composer`, `phpactor`, `node/node-v<node>-linux-x64`, `vite-plus/vp` and `vite-plus-home`; and
 //!   `current -> <view>`, so a unit or script that still names `/opt/<prefix>-runtime/current/...` keeps working.
 //!
-//! The node serves the minors the Gateway sends ([`orbit_proto::runtimes::NodeRuntimes`]): the default PHP minor and
+//! The node serves the minors the Hub sends ([`orbit_proto::runtimes::NodeRuntimes`]): the default PHP minor and
 //! each minor an Instance selects. Every container, development and production, mounts the folder read-only at the
 //! same path ([`super::instances::profile`]); a container's `PATH` names its own minors (`php/<minor>/bin`,
 //! `bun/<minor>/bin`). A minor link moves to a new patch when Core YAML pins one; [`prune`] removes what nothing runs
@@ -169,7 +169,7 @@ pub(crate) fn agent_cli_step_changed(s: &Settings, changed_steps: &[&str]) -> bo
 pub(crate) fn conn_server_step_changed(s: &Settings, changed_steps: &[&str]) -> bool {
     let root = root(s);
     changed_steps.iter().any(|step| {
-        step.starts_with("fetch station ")
+        step.starts_with("fetch Conn Server ")
             || step.starts_with("runtime conn-server ")
             || step.starts_with(&format!("link {root}/conn-server/current -> "))
     })
@@ -335,7 +335,7 @@ impl Layout {
     /// its active Conn Server ([`prune_runtime_tree`]).
     pub fn of_dev(
         runtimes: &NodeRuntimes,
-        conn_server: Option<&orbit_proto::station::StationIdentity>,
+        conn_server: Option<&orbit_proto::conn_server::ConnServerIdentity>,
     ) -> Self {
         let mut layout = Self::of(runtimes);
         layout.nats_server = Some(ServerBinary::pinned().version);
@@ -399,7 +399,7 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
     let root = root(s);
     let runtimes = s.runtimes();
     let layout = match flavor {
-        Flavor::Development => Layout::of_dev(&runtimes, s.station.as_ref()),
+        Flavor::Development => Layout::of_dev(&runtimes, s.conn_server.as_ref()),
         Flavor::Production => Layout::of(&runtimes),
     }
     .with_providers(s.provider_clis.as_ref());
@@ -594,17 +594,17 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
         // Keyed by the verified archive digest: two builds that share a version never share a folder. Without a
         // verified Hub release nothing is planned: an existing Instance keeps its active install, and a new Instance
         // fails with `conn.conn_server_release_missing` ([`conn_server::require_verified_conn_server`]).
-        if let Some(identity) = &s.station {
+        if let Some(identity) = &s.conn_server {
             let archive = format!("{cache_dir}/{}", identity.sha256);
-            steps.push(Step::FetchStation {
+            steps.push(Step::FetchConnServer {
                 root: root.clone(),
                 id: identity.sha256.clone(),
                 sha256: identity.sha256.clone(),
                 bytes: identity.bytes,
-                url: s.station_url.clone(),
+                url: s.conn_server_url.clone(),
                 dest: archive.clone(),
             });
-            steps.push(Step::RuntimeStation {
+            steps.push(Step::RuntimeConnServer {
                 root: root.clone(),
                 id: identity.sha256.clone(),
                 archive,
@@ -1250,7 +1250,7 @@ fn last_usable_conn_servers(root: &Path, desired: Option<&str>) -> BTreeSet<Stri
 pub(crate) fn disposable_parts<'a>(
     root: &'a Path,
     cache: &Path,
-    conn_servers: &'a [Option<&orbit_proto::station::StationIdentity>],
+    conn_servers: &'a [Option<&orbit_proto::conn_server::ConnServerIdentity>],
 ) -> impl Iterator<Item = std::path::PathBuf> + 'a {
     use std::os::unix::fs::MetadataExt as _;
     let entries = fs::symlink_metadata(cache)
@@ -1266,7 +1266,7 @@ pub(crate) fn disposable_parts<'a>(
         let temporary = name
             .strip_prefix(".download-")
             .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok_and(|uuid| uuid.to_string() == id));
-        if !(temporary || orbit_proto::station::is_valid_sha256(name))
+        if !(temporary || orbit_proto::conn_server::is_valid_sha256(name))
             || !entry.file_type().ok()?.is_file()
             || (conn_servers.iter().flatten().any(|pin| pin.sha256 == name)
                 && !conn_server_installed(root, name))
@@ -1282,7 +1282,7 @@ pub(crate) fn disposable_parts<'a>(
 pub(crate) fn reclaim_parts(
     root: &Path,
     cache: &Path,
-    conn_servers: &[Option<&orbit_proto::station::StationIdentity>],
+    conn_servers: &[Option<&orbit_proto::conn_server::ConnServerIdentity>],
 ) {
     for path in disposable_parts(root, cache, conn_servers) {
         match fs::remove_file(&path) {
@@ -1365,7 +1365,7 @@ pub(crate) fn prune_after_reconcile(s: &Settings) {
         }
     };
     let effective = s.effective();
-    let keep = Layout::of_dev(&effective.runtimes(), effective.station.as_ref())
+    let keep = Layout::of_dev(&effective.runtimes(), effective.conn_server.as_ref())
         .with_providers(effective.provider_clis.as_ref());
     if let Err(error) = prune(Path::new(&root(&effective)), &keep) {
         tracing::warn!(%error, "post-reconcile runtime prune failed");

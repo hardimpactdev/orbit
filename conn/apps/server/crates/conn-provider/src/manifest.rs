@@ -458,7 +458,7 @@ fn classify(entry: &mut Value, catalog: &OrbitModelCatalog) {
     }
 }
 
-/// Tells the config streams that a provider entry changed (T3's `ProviderRegistry.streamChanges`).
+/// Tells the config streams that a provider entry changed (upstream's `ProviderRegistry.streamChanges`).
 /// The server listens; a provider notifies when its entry changes outside a probe the server
 /// awaits, such as a sign-in that ended while a session started. Cheap to clone.
 #[derive(Clone, Debug)]

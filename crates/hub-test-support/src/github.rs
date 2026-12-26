@@ -1,4 +1,4 @@
-//! GitHub App fixtures shared by Gateway resource tests.
+//! GitHub App fixtures shared by Hub resource tests.
 use chrono::Utc;
 use orbit_hub_core::db;
 
@@ -21,6 +21,6 @@ pub async fn store_app_with_secret(key: &str, secret: Option<&str>) {
     assert!(
         db::github::insert_app(&identity, key, secret, None, Utc::now())
             .await
-            .expect("valid Gateway test fixture")
+            .expect("valid Hub test fixture")
     );
 }

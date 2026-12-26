@@ -1,4 +1,4 @@
-//! The Git checks before a managed worktree is removed, as T3's storage cleanup makes them
+//! The Git checks before a managed worktree is removed, as upstream's storage cleanup makes them
 //! (`apps/server/src/storageCleanup.ts`). Each check answers with the reason to keep the
 //! worktree, or `None`. A check that cannot finish keeps the worktree too.
 
@@ -19,7 +19,7 @@ use crate::{
 pub enum KeepWhen {
     /// Tracked edits, untracked files and ignored files other than `node_modules`.
     AnyLocalFiles,
-    /// Tracked edits and untracked files. T3's default.
+    /// Tracked edits and untracked files. Upstream's default.
     #[default]
     UncommittedChanges,
     /// Tracked edits only; untracked and ignored files are deleted with the worktree.
@@ -27,7 +27,7 @@ pub enum KeepWhen {
 }
 
 impl KeepWhen {
-    /// The setting's text; an unknown value is T3's default.
+    /// The setting's text; an unknown value is upstream's default.
     pub fn from_setting(value: Option<&str>) -> Self {
         match value {
             Some("any-local-files") => Self::AnyLocalFiles,
@@ -37,7 +37,7 @@ impl KeepWhen {
     }
 }
 
-/// T3 reads at most this much of `status` and `ls-files`; more is too much to inspect.
+/// Upstream reads at most this much of `status` and `ls-files`; more is too much to inspect.
 const INSPECT_LIMIT: usize = 64 * 1024;
 const FLAGGED_LIMIT: usize = 10_000;
 const SUBMODULE_LIMIT: usize = 10_000;
@@ -885,7 +885,7 @@ pub async fn is_locked(cwd: &Path) -> VcsResult<bool> {
 
 /// The checkout's own HEAD log names a commit that no ref and no other reflog keeps, such as
 /// one made on a detached HEAD. `git worktree remove` deletes that log. `repository` is the
-/// main checkout (see [`owning_repository`]). Checkpoint refs do not count: T3 prunes them.
+/// main checkout (see [`owning_repository`]). Checkpoint refs do not count: upstream prunes them.
 pub async fn head_log_holds_lost_commits(cwd: &Path, repository: &Path) -> VcsResult<bool> {
     let log = git(
         "StorageCleanup.headLog",

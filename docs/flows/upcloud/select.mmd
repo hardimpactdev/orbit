@@ -2,8 +2,8 @@ sequenceDiagram
   %% command: upcloud:firewall:select
   autonumber
   participant C as HTTP / MCP
-  participant G as Gateway
-  participant D as Gateway records
+  participant G as Hub
+  participant D as Hub records
   participant U as UpCloud
   alt First selection or change of transport
     C->>G: Select with preview ID and explicit adoption for existing rules, enabled firewall or outbound drop

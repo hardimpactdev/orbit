@@ -527,11 +527,11 @@ fn two_reader_processes_stream_retina_frames_across_resize_with_no_torn_frames()
 fn the_host_rejects_a_process_with_another_identifier() {
     let root = tempfile::tempdir().expect("tempdir");
     let dir = socket_dir(&root);
-    // The host expects Commander; the child is this test binary.
+    // The host expects Conn; the child is this test binary.
     let server = IpcServer::bind(
         &dir,
         PeerRequirement::AdHocIdentifier {
-            identifier: ipc::COMMANDER_SIGNING_ID.to_owned(),
+            identifier: ipc::CONN_MAC_SIGNING_ID.to_owned(),
         },
     )
     .expect("bind");
@@ -541,7 +541,7 @@ fn the_host_rejects_a_process_with_another_identifier() {
         .expect_err("imposter refused");
     match err {
         IpcError::PeerRejected(PeerRejection::IdentifierMismatch { expected, actual }) => {
-            assert_eq!(expected, ipc::COMMANDER_SIGNING_ID, "expected identifier");
+            assert_eq!(expected, ipc::CONN_MAC_SIGNING_ID, "expected identifier");
             assert_eq!(
                 actual,
                 Some(own_identifier()),

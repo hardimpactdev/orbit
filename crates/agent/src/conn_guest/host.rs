@@ -1,7 +1,7 @@
 //! The host Node's own Conn Server, reached through its CLI.
 //!
 //! A Node may run one Conn Server for its user: a systemd unit on Linux, a launchd job on macOS. Orbit never installed
-//! it, so the Technician finds it from what the host itself runs. The service's descriptor (the unit file or the job's
+//! it, so the Orbit Agent finds it from what the host itself runs. The service's descriptor (the unit file or the job's
 //! plist) names the binary, the account it runs as and how it names its state folder. The folder's `environment-id`
 //! file says which Conn environment it serves, and every order names that environment: a Conn Server serving another one
 //! is never touched.
@@ -29,7 +29,7 @@ pub type ConnServerCli<'a> =
 
 /// The systemd unit a Linux host Conn Server runs as.
 pub const SYSTEMD_UNIT: &str = "conn-server.service";
-/// The launchd job labels a macOS host Conn Server runs as: Conn Server, Conn Server under its earlier label, then a T3
+/// The launchd job labels a macOS host Conn Server runs as: Conn Server, Conn Server under its earlier label, then an upstream
 /// server, whose CLI takes the same `auth session` commands.
 pub const LAUNCHD_LABELS: [&str; 3] = [
     "dev.hardimpact.conn.server",
@@ -38,7 +38,7 @@ pub const LAUNCHD_LABELS: [&str; 3] = [
 ];
 /// The file in a Conn Server's state folder that names its environment.
 pub const ENVIRONMENT_ID_FILE: &str = "environment-id";
-/// The prefix of the subject the Gateway issues a held session under; 32 lowercase hex digits follow.
+/// The prefix of the subject the Hub issues a held session under; 32 lowercase hex digits follow.
 pub const ORBIT_HELD_PREFIX: &str = "orbit-held-";
 /// How long one CLI call may take.
 const CLI_LIMIT: Duration = Duration::from_secs(30);
@@ -47,7 +47,7 @@ const CLI_OUTPUT_LIMIT: usize = 1024 * 1024;
 /// The `PATH` the CLI runs with.
 const CLI_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
-/// A subject the Conn Server counts as held by the Orbit Gateway: `orbit-held-` and 32 lowercase hex digits, as
+/// A subject the Conn Server counts as held by the Orbit Hub: `orbit-held-` and 32 lowercase hex digits, as
 /// `conn-server`'s `auth::is_hub_held_subject` reads it.
 #[must_use]
 pub fn orbit_held_subject(subject: &str) -> bool {
@@ -59,7 +59,7 @@ pub fn orbit_held_subject(subject: &str) -> bool {
     })
 }
 
-/// An environment id as the Gateway and the Conn Server name it.
+/// An environment id as the Hub and the Conn Server name it.
 #[must_use]
 pub fn environment_id(id: &str) -> bool {
     id.len() <= 128 && text(id)
@@ -379,7 +379,7 @@ fn assignment(word: &str) -> Option<(String, String)> {
 
 /// The state folders the service may run on, in the order they are tried: `--state-dir`, else `<--base-dir>/userdata`
 /// (also `--home-dir`), else `$CONN_HOME/userdata`, else the older `$T3CODE_HOME/userdata`. A service that names none
-/// runs on `$HOME/.conn/userdata`, or on `$HOME/.t3/userdata` while its Conn Server still has the T3 defaults. `~`
+/// runs on `$HOME/.conn/userdata`, or on `$HOME/.t3/userdata` while its Conn Server still has the upstream defaults. `~`
 /// expands to the home; a relative folder is refused, as the service's working folder is not known.
 fn state_dirs(
     args: &[String],

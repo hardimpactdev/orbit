@@ -150,7 +150,7 @@ async fn complete(s: &TestState, agent: &Agent, id: &str, started: &Value) -> Va
     expected["data"]["progress"] = json!([]);
     assert_eq!(show, expected, "running operation:show");
 
-    // Observe the Gateway's commit notifications to keep the test independent of wall-clock polling.
+    // Observe the Hub's commit notifications to keep the test independent of wall-clock polling.
     let mut changes = s.locks.releases(Some(Duration::from_secs(10)));
     agent.hold(false);
     s.bus.release_held();
@@ -254,8 +254,8 @@ fn openapi_describes_the_held_session_contract() {
     }
 }
 
-/// Each operation the Gateway registers from `orbit-hub-shared-operations` is the one `docs/openapi.json` publishes: the
-/// same `operationId`, method and path, the same statuses, and each fixed header. The Gateway registers it under that
+/// Each operation the Hub registers from `orbit-hub-shared-operations` is the one `docs/openapi.json` publishes: the
+/// same `operationId`, method and path, the same statuses, and each fixed header. The Hub registers it under that
 /// method and path, and offers it as an MCP tool exactly when the definition allows one.
 #[laravel::test(app = crate::app::testing)]
 async fn defined_operations_are_the_published_ones(_app: laravel::Application) {
@@ -494,7 +494,7 @@ fn conn_client_flow() {
         assert_eq!(
             refused,
             json!({"error": {
-                "code": "github_token.unconfigured", "message": "no GitHub App is recorded on the Gateway",
+                "code": "github_token.unconfigured", "message": "no GitHub App is recorded on the Hub",
             }})
         );
 
@@ -703,7 +703,7 @@ fn contract_answer(
             .expect("seal the held token");
             Ok(json!({"session_id": "00000000-0000-4000-8000-000000000002", "sealed": sealed}))
         }
-        // The host Node's Technician issues through its installed Conn Server's CLI.
+        // The host Node's Orbit Agent issues through its installed Conn Server's CLI.
         action::CONN_HOST_SESSION_ISSUE => {
             let mut h = host.lock().unwrap();
             if let Some(code) = h.refuse_issue {
@@ -725,14 +725,14 @@ fn contract_answer(
     }
 }
 
-/// What the scripted host Conn Server answers, and what its node's Technician issues. Every value is synthetic.
+/// What the scripted host Conn Server answers, and what its node's Orbit Agent issues. Every value is synthetic.
 #[derive(Default)]
 struct HostScript {
-    /// The status of `GET /api/auth/clients`, which the Gateway's admin session must pass before an issue; 0 is 200.
+    /// The status of `GET /api/auth/clients`, which the Hub's admin session must pass before an issue; 0 is 200.
     clients: u16,
     /// The status of `POST /api/auth/clients/revoke`; 0 is 200.
     revoke: u16,
-    /// Set: the node's Technician refuses to issue with this code.
+    /// Set: the node's Orbit Agent refuses to issue with this code.
     refuse_issue: Option<&'static str>,
     /// Subjects of the sessions it holds, listed by `GET /api/auth/clients`.
     subjects: Vec<String>,
@@ -905,7 +905,7 @@ fn assert_contract(case: &str, status: StatusCode, actual: &Value, expected: &Va
 }
 
 /// The answers Conn's clients branch on, from the real handlers of both kinds of Conn Server (an Instance's, which
-/// issues in a `conn.session_hold` Operation, and a host Node's, whose Technician issues during the request), match
+/// issues in a `conn.session_hold` Operation, and a host Node's, whose Orbit Agent issues during the request), match
 /// `contracts/conn-session.json`, and each documented status and code is in `docs/openapi.json`.
 #[test]
 fn held_session_answers_match_the_shared_contract_fixture() {
@@ -1000,7 +1000,7 @@ fn held_session_answers_match_the_shared_contract_fixture() {
         assert_contract("instance failed", status, &failed, &contract["failed"]);
         REFUSE_ISSUE.store(false, std::sync::atomic::Ordering::SeqCst);
 
-        // Host Node Conn Server on `dev`: issued by dev's Technician during the request.
+        // Host Node Conn Server on `dev`: issued by dev's Orbit Agent during the request.
         let url = scripted_host(&host).await;
         let host_session = "/api/v1/conn/environments/env-host/session";
         let register = async |url: &str| {

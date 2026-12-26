@@ -1,6 +1,6 @@
 //! The persistent CEF host daemon.
 //!
-//! Commander (`conn-app`) and other clients attach to pages that live here, in a process of their
+//! Conn (`conn-app`) and other clients attach to pages that live here, in a process of their
 //! own, over `conn-web`'s authenticated socket and shared-memory frame rings, speaking
 //! `conn-web-proto`. Pages outlive their clients: a client that detaches or disconnects leaves
 //! its pages running for the next one to attach.
@@ -18,7 +18,7 @@
 //! - [`bounds`]: page-made payloads bounded to one IPC message before they are sent.
 //!
 //! This crate holds no `unsafe`: the socket, descriptor passing and shared memory live in
-//! `conn-web`'s `ipc` module. It depends on no GPUI, Commander, web-panel bridge, MCP or Nodes
+//! `conn-web`'s `ipc` module. It depends on no GPUI, Conn, web-panel bridge, MCP or Nodes
 //! crate (`tests/dependency_allow_list.rs`).
 
 #![forbid(unsafe_code)]

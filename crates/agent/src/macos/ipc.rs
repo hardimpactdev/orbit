@@ -502,7 +502,7 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, Ip
                 }));
             }
             if let Some(handle) = state.nats_clone()
-                && let Err(err) = state.sync.sync_policy_from_gateway(&handle).await
+                && let Err(err) = state.sync.sync_policy_from_hub(&handle).await
             {
                 tracing::debug!(%err, "policy refresh skipped; using cached policy");
             }

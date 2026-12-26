@@ -10,7 +10,7 @@ Sets the GitHub check run name (`merge_check`) whose passing result lets a commi
 ```sh
 curl -X PUT -H "Content-Type: application/json" \
   -d '{"merge_check": "CI / test"}' \
-  https://gateway.example/api/v1/instances/14/auto-deploy/policy
+  https://hub.example/api/v1/instances/14/auto-deploy/policy
 ```
 
 ## Request
@@ -33,7 +33,7 @@ Unknown fields are rejected with `422`.
 <div className="flow-at" data-chart="instance/auto-deploy-policy-update"></div>
 
 <Accordion title="Changes from Orbit">
-- Accepts only `merge_check` in the request body instead of Swamp tick state fields (`history_version`, `route_operation_id`, `result`, `commit`, `head`, `pause`); the Gateway maintains evaluation state directly.
+- Accepts only `merge_check` in the request body instead of Swamp tick state fields (`history_version`, `route_operation_id`, `result`, `commit`, `head`, `pause`); the Hub maintains evaluation state directly.
 - Validates that the Project uses the GitHub App on a `github.com/` repository when `merge_check` is non-null (`409 instance.auto_deploy_gate_unreadable`).
 </Accordion>
 

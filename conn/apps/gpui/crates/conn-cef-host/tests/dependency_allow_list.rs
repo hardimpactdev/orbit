@@ -1,8 +1,8 @@
-//! The host's production dependency graph stays small and Commander-free.
+//! The host's production dependency graph stays small and Conn-free.
 //!
 //! Walks the dependency graph from `conn-cef-host` through normal (non-dev) dependencies on every
 //! target, and fails when any package on the way is
-//! GPUI, a Commander or web-panel crate, MCP or Nodes, or when a workspace-local crate other than
+//! GPUI, a Conn or web-panel crate, MCP or Nodes, or when a workspace-local crate other than
 //! the allowed three appears.
 //!
 //! The walk needs no downloaded crates: workspace members expand through `cargo metadata
@@ -210,7 +210,7 @@ fn production_closure(root: &str) -> BTreeMap<String, bool> {
 }
 
 #[test]
-fn the_host_links_no_gpui_commander_bridge_mcp_or_nodes_crate() {
+fn the_host_links_no_gpui_conn_mac_bridge_mcp_or_nodes_crate() {
     let closure = production_closure("conn-cef-host");
     assert!(
         closure.contains_key("conn-web"),
@@ -247,8 +247,8 @@ fn the_host_links_only_allowed_workspace_crates() {
 
 #[test]
 fn the_walk_catches_denied_crates_where_they_are() {
-    // Guards the walk itself: Commander's own graph does contain GPUI, conn-client and MCP.
-    let commander = production_closure("conn-app");
+    // Guards the walk itself: Conn's own graph does contain GPUI, conn-client and MCP.
+    let conn_mac = production_closure("conn-app");
     for expected in [
         "gpui-kit",
         "conn-client",
@@ -256,7 +256,7 @@ fn the_walk_catches_denied_crates_where_they_are() {
         "conn-mcp-client",
     ] {
         assert!(
-            commander.contains_key(expected),
+            conn_mac.contains_key(expected),
             "the walk misses {expected} in conn-app's graph"
         );
         assert!(

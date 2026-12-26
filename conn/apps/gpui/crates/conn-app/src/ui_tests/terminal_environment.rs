@@ -591,7 +591,7 @@ fn a_remote_thread_waits_for_its_connection_instead_of_opening_on_this_mac(
 fn mount_with_orbit_sync(
     cx: &mut TestAppContext,
     session: crate::session_state::SessionState,
-) -> (gpui_kit::AnyWindowHandle, Entity<crate::app::ConnApp>) {
+) -> (gpui_kit::AnyWindowHandle, Entity<crate::app::ConnMacApp>) {
     crate::live::ORBIT_SYNC_AT_LAUNCH_FOR_TEST.set(true);
     let mounted = cx.update(|cx| {
         gpui_kit::init(cx);
@@ -609,7 +609,7 @@ fn mount_with_orbit_sync(
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
-                crate::app::ConnApp::new_with_session_state_for_test(
+                crate::app::ConnMacApp::new_with_session_state_for_test(
                     theme.id, tokens, session, None, None, window, cx,
                 )
             })

@@ -6,21 +6,21 @@
 #
 # Evidence. Hub's own record of each relay request is the `task_agent_turns` table (and the `turns` of
 # GET /tasks/{task}/agents): the exact instance, model and effort the request was frozen with, and its `state`:
-# `pending` (sent, outcome unknown), `accepted` (the Station took it) or `refused` (the Station refused it). A request
+# `pending` (sent, outcome unknown), `accepted` (the Conn Server took it) or `refused` (the Conn Server refused it). A request
 # keeps one row. A replay of a pending or accepted request reuses its frozen selection; only a refused row is resolved
 # again, to the selection that is effective when the SAME request_id and prompt are sent again. The provider's own view
 # is the scripted provider's `GET /__stub/models` (swamp/proof/task/scripted_model.py): the model and effort each
-# scripted call reached it with, after the Station translated the neutral effort for the driver. Both are read by exact
+# scripted call reached it with, after the Conn Server translated the neutral effort for the driver. Both are read by exact
 # value. No real provider or credential is used.
 #
-# The unavailable-choice cases rely on the Station (Conn Server) refusing, not on Hub: Hub does not see advertised
+# The unavailable-choice cases rely on the Conn Server (Conn Server) refusing, not on Hub: Hub does not see advertised
 # models, so the refusal reaches the task as `turn_failed` with `model_refused <text>` or `effort_refused <text>`
 # (docs/api/task/start.mdx), never a fallback. The scripted provider must then see no new call.
 #
-# The candidate Conn Server. The Station that a task copy runs is the approved `conn-server-linux-x86_64` entry of the
-# Gateway's promoted release manifest, which the proof node's agent records in its `conn-server.json`. A Station that does
-# not apply the neutral `effort` cannot pass a live turn with an effort: the Technician refuses the thread with
-# `effort_refused ... Update the Conn Server.` (the case `an-old-station-is-refused-visibly...` proves that refusal on
+# The candidate Conn Server. The Conn Server that a task copy runs is the approved `conn-server-linux-x86_64` entry of the
+# Hub's promoted release manifest, which the proof node's agent records in its `conn-server.json`. A Conn Server that does
+# not apply the neutral `effort` cannot pass a live turn with an effort: the Orbit Agent refuses the thread with
+# `effort_refused ... Update the Conn Server.` (the case `an-old-conn-server-is-refused-visibly...` proves that refusal on
 # such a release). Every other live case runs on a candidate Conn Server built from the clone's own checkout and mounted
 # over the approved release on the proof node by the `candidate_conn_server` step
 # (swamp/proof/runner/step_ops/candidate_conn_server.py). The promotion, the node's release cache and the agent's install
@@ -33,7 +33,7 @@
 # The step reads the tarball at conn/apps/server/target/release-tarball (or ORBIT_PROOF_CONN_SERVER_TARBALL), checks its
 # .sha256 sidecar and refuses the approved archive.
 #
-# Not run on a fan-out clone, and `pending` below, each with its reason: a Station descriptor that is not `effort` or
+# Not run on a fan-out clone, and `pending` below, each with its reason: a Conn Server descriptor that is not `effort` or
 # `reasoningEffort` (an ACP provider), and a task whose Instance guard predates the policy record.
 command: task:model-set
 chart: task/model-set
@@ -57,7 +57,7 @@ batches:
 
 fixtures:
   # The candidate Conn Server on the proof node, before any Instance exists. `codex-work` is a custom provider instance
-  # whose driver is codex, written into each Station's settings the first time it starts.
+  # whose driver is codex, written into each Conn Server's settings the first time it starts.
   candidate-conn-server:
     steps:
       - candidate_conn_server: {as: conn_server}
@@ -240,7 +240,7 @@ cases:
               path: "tasks/${task.id}/models/implementer"
               body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: high, expected_revision: 3}
               expect: {status: 200, json: [{path: data.effort, equals: high}, {path: data.revision, equals: 4}]}
-          # An omitted effort clears it: the Station uses the model's own default and no effort option is sent.
+          # An omitted effort clears it: the Conn Server uses the model's own default and no effort option is sent.
           - api:
               method: PUT
               path: "tasks/${task.id}/models/implementer"
@@ -423,14 +423,14 @@ cases:
               query: "SELECT COUNT(*) AS n FROM task_role_models WHERE task_id = ${ending.id}"
               expect: [{path: rows.0.n, equals: 0}]
 
-  - id: model-set-refuses-callers-without-gateway-access
+  - id: model-set-refuses-callers-without-hub-access
     batch: no-grant
     exclusive: true
     covers:
-      - "PUT /api/v1/tasks/{task}/models/{role} from app-prod without Gateway access refuses 403 node_access.required"
-      - "MCP task-model-set from app-prod without Gateway access refuses 403 node_access.required"
+      - "PUT /api/v1/tasks/{task}/models/{role} from app-prod without Hub access refuses 403 node_access.required"
+      - "MCP task-model-set from app-prod without Hub access refuses 403 node_access.required"
       - "the refusals start no Operation and save no selection for the task"
-    summary: Verify task:model-set refuses a caller without Gateway access over HTTP and MCP, with no Operation and nothing saved.
+    summary: Verify task:model-set refuses a caller without Hub access over HTTP and MCP, with no Operation and nothing saved.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
@@ -644,15 +644,15 @@ cases:
     timeout: 5400
     covers:
       - "the first turn of a task whose Project sets an implementer default (claude-sonnet-5-5, low) is frozen with that default: Hub's task_agent_turns row (state accepted) and the scripted provider's request both show claudeAgent, claude-sonnet-5-5 and effort low, and the agent's launch selection is the same"
-      - "PUT /tasks/{task}/models/implementer after turn one changes only the NEXT turn: the second turn reaches the provider as claude-opus-5-5 with effort high (the Station's translation of the neutral effort), while the first turn's record, its created_at and the agent's launch selection are unchanged"
+      - "PUT /tasks/{task}/models/implementer after turn one changes only the NEXT turn: the second turn reaches the provider as claude-opus-5-5 with effort high (the Conn Server's translation of the neutral effort), while the first turn's record, its created_at and the agent's launch selection are unchanged"
       - "the task's own selection beats a Project default changed afterwards: the third turn still reaches the provider as claude-opus-5-5 with effort high"
-      - "an omitted effort sends no effort option: the fourth turn reaches the provider as claude-sonnet-5-5 with no effort, and the choice made before a Gateway restart still decides it after the restart"
+      - "an omitted effort sends no effort option: the fourth turn reaches the provider as claude-sonnet-5-5 with no effort, and the choice made before a Hub restart still decides it after the restart"
       - "a repeated submission after the restart answers 200 with the same record and revision"
       - "the reviewer's own selection (claude-sonnet-5-5, medium) set after the implementer's turns reaches the reviewer's request at Finish, while the implementer's recorded turns stay as they were"
       - "against the built-in profile this fails: the first turn would reach the provider as claude-opus-5-5 with effort medium"
     summary: >-
       Run an interactive web task through four implementer turns and a review while the implementer selection changes,
-      the Project default changes and the Gateway restarts, and compare Hub's per-turn records with what the scripted
+      the Project default changes and the Hub restarts, and compare Hub's per-turn records with what the scripted
       provider received each time.
     setup:
       - use: candidate-conn-server
@@ -827,7 +827,7 @@ cases:
               cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
               contains:
                 - '{"calls": [{"effort": "low", "model": "claude-sonnet-5-5", "rule": "edit"}, {"effort": "high", "model": "claude-opus-5-5", "rule": "edit"}, {"effort": "high", "model": "claude-opus-5-5", "rule": "edit"}]}'
-      # Turn 4: an omitted effort, chosen before a Gateway restart, decides the turn after it.
+      # Turn 4: an omitted effort, chosen before a Hub restart, decides the turn after it.
       - act:
           - api:
               method: PUT
@@ -977,8 +977,8 @@ cases:
     exclusive: true
     timeout: 5400
     covers:
-      - "a task selection the Station does not offer (an unknown provider instance and model, with no effort) is refused visibly: the task keeps running and needs attention turn_failed with a message that begins model_refused, and the scripted provider receives no new call (no fallback, no substitute): a model is validated even when no effort is sent"
-      - "a model the Station offers with an effort it does not advertise is refused visibly the same way with effort_refused, again with no new provider call"
+      - "a task selection the Conn Server does not offer (an unknown provider instance and model, with no effort) is refused visibly: the task keeps running and needs attention turn_failed with a message that begins model_refused, and the scripted provider receives no new call (no fallback, no substitute): a model is validated even when no effort is sent"
+      - "a model the Conn Server offers with an effort it does not advertise is refused visibly the same way with effort_refused, again with no new provider call"
       - "the refused request keeps one turn row (state refused) that holds the selection it was sent with; the accepted turn's row and the agent's launch selection are unchanged"
       - "the interactive retry after a refusal sends the SAME request_id and the original prompt: the refused row is resolved again to the corrected selection, goes back through pending to accepted, and no second row appears for it"
       - "a replay of the accepted request_id after yet another change answers deduplicated, sends no provider call and keeps the accepted row's frozen selection"
@@ -1022,7 +1022,7 @@ cases:
               cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
               contains:
                 - '{"calls": [{"effort": "medium", "model": "claude-opus-5-5", "rule": "edit"}]}'
-      # An unavailable model, sent without an effort: Hub saves it (it cannot see what the Station offers), the Station
+      # An unavailable model, sent without an effort: Hub saves it (it cannot see what the Conn Server offers), the Conn Server
       # refuses it. The request is refused, so its row says so.
       - act:
           - api:
@@ -1094,7 +1094,7 @@ cases:
                 - {path: rows.0.provider, equals: claudeAgent}
                 - {path: rows.0.model, equals: claude-opus-5-5}
                 - {path: rows.0.effort, equals: medium}
-      # An unavailable effort for a model the Station offers. The retry keeps the request_id and the prompt, so the
+      # An unavailable effort for a model the Conn Server offers. The retry keeps the request_id and the prompt, so the
       # refused row is resolved again to this selection and is refused again: still one row for the request.
       - act:
           - api:
@@ -1139,7 +1139,7 @@ cases:
                 - {path: rows.1.model, equals: claude-sonnet-5-5}
                 - {path: rows.1.effort, equals: proof-absent-effort}
                 - {path: rows.1.state, equals: refused}
-      # The corrected choice and the same request: the refused row is resolved again and the Station accepts it. The
+      # The corrected choice and the same request: the refused row is resolved again and the Conn Server accepts it. The
       # thread is still on its last accepted selection (opus), so the change is sent again with the prompt.
       - act:
           - api:
@@ -1226,8 +1226,8 @@ cases:
     exclusive: true
     timeout: 5400
     covers:
-      - "an idle thread whose first turn was accepted on the launch choice (claudeAgent, claude-opus-5-5, effort medium) is changed to a choice the Station refuses (an unavailable effort): Hub sends a Configure, the Station refuses it with effort_refused before any send, the request keeps one turn row (state refused) and the scripted provider receives no call"
-      - "after that refused Configure Hub records the thread's selection as unknown (task_agents.configure_unsettled = 1): the Station kept the launch choice, but Hub cannot tell whether a refused Configure was saved"
+      - "an idle thread whose first turn was accepted on the launch choice (claudeAgent, claude-opus-5-5, effort medium) is changed to a choice the Conn Server refuses (an unavailable effort): Hub sends a Configure, the Conn Server refuses it with effort_refused before any send, the request keeps one turn row (state refused) and the scripted provider receives no call"
+      - "after that refused Configure Hub records the thread's selection as unknown (task_agents.configure_unsettled = 1): the Conn Server kept the launch choice, but Hub cannot tell whether a refused Configure was saved"
       - "switching back to the launch choice (equal to the last accepted one) and resending the SAME request_id and prompt is still treated as a change while the selection is unknown: the row goes to accepted on claude-opus-5-5 with effort medium, the scripted provider's one new call uses that model and effort, and the accepted turn settles the selection again (configure_unsettled = 0)"
       - "the task keeps one agent and one turn row per request: no duplicate provider call and no second row for the corrected request"
       - "a replay of the accepted request_id answers deduplicated, makes no provider call and leaves the selection settled"
@@ -1261,7 +1261,7 @@ cases:
               cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
               contains:
                 - '{"calls": [{"effort": "medium", "model": "claude-opus-5-5", "rule": "edit"}]}'
-      # A choice the Station refuses: Hub sends a Configure with it, and the Station refuses that Configure before any
+      # A choice the Conn Server refuses: Hub sends a Configure with it, and the Conn Server refuses that Configure before any
       # send, keeping the launch choice. Hub cannot see that, so it marks the thread's selection unknown.
       - act:
           - api:
@@ -1438,7 +1438,7 @@ cases:
                 - {path: rows.0.provider, equals: proof-absent-instance}
                 - {path: rows.0.model, equals: proof-unavailable-model}
                 - {path: rows.0.state, equals: refused}
-      # Corrected to an effort the Station does not advertise: the same request is refused again, still one row.
+      # Corrected to an effort the Conn Server does not advertise: the same request is refused again, still one row.
       - act:
           - api:
               method: PUT
@@ -1533,8 +1533,8 @@ cases:
     exclusive: true
     timeout: 5400
     covers:
-      - "a task selection naming a custom instance ID whose driver is codex (codex-work, defined in the candidate Conn Server's settings) is frozen as that exact instance ID, model and effort in Hub's turn record, and the Station accepts it (state accepted)"
-      - "the scripted provider's Responses request shows the model and reasoning.effort the Station translated from the neutral effort, keyed on the instance's driver rather than its ID"
+      - "a task selection naming a custom instance ID whose driver is codex (codex-work, defined in the candidate Conn Server's settings) is frozen as that exact instance ID, model and effort in Hub's turn record, and the Conn Server accepts it (state accepted)"
+      - "the scripted provider's Responses request shows the model and reasoning.effort the Conn Server translated from the neutral effort, keyed on the instance's driver rather than its ID"
     summary: >-
       Set a custom codex-driver instance ID with effort high for the implementer, run a turn, and compare Hub's record
       with the model and reasoning effort the scripted provider received. The scripted provider records the Responses
@@ -1576,7 +1576,7 @@ cases:
                 - {path: rows.0.model, equals: gpt-5.5}
                 - {path: rows.0.effort, equals: high}
                 - {path: rows.0.state, equals: accepted}
-          # The Responses request leaves the codex app-server a moment after the Station accepts the turn.
+          # The Responses request leaves the codex app-server a moment after the Conn Server accepts the turn.
           - node_sh:
               on: gateway
               timeout: 150
@@ -1591,15 +1591,15 @@ cases:
               contains:
                 - '"effort": "high", "model": "gpt-5.5", "rule": "responses"'
 
-  - id: an-old-station-is-refused-visibly-and-nothing-is-substituted
+  - id: an-old-conn-server-is-refused-visibly-and-nothing-is-substituted
     batch: web-task-model-set
     exclusive: true
     timeout: 3600
     covers:
-      - "on the pinned Station (conn-server-v0.7.3, which a task copy installs and which does not apply the neutral effort) the built-in implementer selection (claudeAgent, claude-opus-5-5, effort medium) is refused visibly: the task keeps running and needs attention turn_failed with a message that begins effort_refused and ends Update the Conn Server."
+      - "on the pinned Conn Server (conn-server-v0.7.3, which a task copy installs and which does not apply the neutral effort) the built-in implementer selection (claudeAgent, claude-opus-5-5, effort medium) is refused visibly: the task keeps running and needs attention turn_failed with a message that begins effort_refused and ends Update the Conn Server."
       - "nothing is substituted: the scripted provider receives no call, and Hub's turn row is refused, not accepted"
     summary: >-
-      Start a task on the pinned Station, with no candidate build, and see the effort refusal that names the update, with
+      Start a task on the pinned Conn Server, with no candidate build, and see the effort refusal that names the update, with
       no model call and no substitute.
     setup:
       - use: scripted-web-task
@@ -1830,7 +1830,7 @@ cases:
     batch: web-task-model-set
     exclusive: true
     timeout: 5400
-    pending: "not run: needs a provider instance whose advertised reasoning select is `thought_level` (Antigravity or Grok, the ACP drivers) and an ACP agent on the task copy that answers its session. The Station offers those drivers only with the vendor's CLI (`agy`, `grok`) installed and enabled, and no synthetic ACP agent exists in the proof: scripted_model.py speaks Anthropic Messages and records Codex Responses requests only. The Station's translation by the exact advertised descriptor (`effort`, `reasoningEffort`, `thought_level`) and its refusal of an effort that has no descriptor are held by conn-mcp's task_selection tests."
+    pending: "not run: needs a provider instance whose advertised reasoning select is `thought_level` (Antigravity or Grok, the ACP drivers) and an ACP agent on the task copy that answers its session. The Conn Server offers those drivers only with the vendor's CLI (`agy`, `grok`) installed and enabled, and no synthetic ACP agent exists in the proof: scripted_model.py speaks Anthropic Messages and records Codex Responses requests only. The Conn Server's translation by the exact advertised descriptor (`effort`, `reasoningEffort`, `thought_level`) and its refusal of an effort that has no descriptor are held by conn-mcp's task_selection tests."
     covers:
       - "a task selection on an instance whose advertised effort descriptor is thought_level is translated to that exact descriptor and a tiered model ID is kept verbatim; the provider sees the effort under thought_level"
       - "a model that advertises no effort descriptor refuses an effort (effort_refused) and takes none when no effort is sent"
@@ -1877,7 +1877,7 @@ cases:
     batch: web-task-model-set
     exclusive: true
     timeout: 3600
-    pending: "not run: a guard of unknown origin (task_instances.applied_policy NULL) exists only on a task started before the policy was recorded. A fan-out clone has none, and no proof step writes Gateway rows (sqlite_facts only reads), so the proof cannot age a task into that state. Until one can, the fail-closed rules (422 tasks.model_not_allowed from task:model-set, and a turn_failed `model_not_allowed` at dispatch, never a widened allowlist) are held by ext-tasks' unit tests."
+    pending: "not run: a guard of unknown origin (task_instances.applied_policy NULL) exists only on a task started before the policy was recorded. A fan-out clone has none, and no proof step writes Hub rows (sqlite_facts only reads), so the proof cannot age a task into that state. Until one can, the fail-closed rules (422 tasks.model_not_allowed from task:model-set, and a turn_failed `model_not_allowed` at dispatch, never a widened allowlist) are held by ext-tasks' unit tests."
     covers:
       - "task:model-set on a task whose Instance guard has an unknown origin refuses a model outside the live allowlist with 422 tasks.model_not_allowed and widens nothing"
       - "a turn whose frozen model is outside that guard fails visibly (turn_failed, model_not_allowed) with no provider call and no fallback"

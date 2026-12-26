@@ -1,4 +1,4 @@
-//! Local servers for previews, as T3's `PortDiscovery` (`apps/server/src/preview/
+//! Local servers for previews, as upstream's `PortDiscovery` (`apps/server/src/preview/
 //! PortScanner.ts`) finds and stops them: the loopback listeners a thread's terminal or agent
 //! started, plus the configured preview URLs that answer as web pages. A client subscribes
 //! (`subscribeDiscoveredLocalServers`); while one does and a client is in the foreground, the
@@ -7,7 +7,7 @@
 //! CLI or a shell.
 //!
 //! Listeners: `/proc/net/tcp{,6}` and a bounded fd walk on Linux, else `lsof`. Owners: a
-//! terminal's process tree while it runs a command (T3 registers it from its subprocess poll;
+//! terminal's process tree while it runs a command (upstream registers it from its subprocess poll;
 //! here it is read from the process table at the scan), or `CONN_THREAD_ID` in the
 //! listener's launch environment (`/proc/<pid>/environ`, or `ps -E` on macOS). Only owned
 //! listeners are listed without a request; configured URLs get one GET without redirects.
@@ -307,7 +307,7 @@ impl LocalServers {
                 }
                 parse::project(&scanner.scan_snapshot(&configured).await, &configured)
             };
-            // T3 runs the first scan in the stream's scope: a client that leaves stops it, and
+            // Upstream runs the first scan in the stream's scope: a client that leaves stops it, and
             // its slot and retention come back at once.
             let initial = tokio::select! {
                 () = out.closed() => None,
@@ -352,7 +352,7 @@ impl LocalServers {
         Ok(rx)
     }
 
-    /// Counts one more retainer and starts the poller; `true` when nobody retained before (T3
+    /// Counts one more retainer and starts the poller; `true` when nobody retained before (upstream
     /// then runs one poll at once). Synchronous, so a cancelled caller always knows to release.
     fn retain_now(&self) -> bool {
         let was_idle = self.0.retained.fetch_add(1, Ordering::SeqCst) == 0;
@@ -483,7 +483,7 @@ impl LocalServers {
     }
 
     /// Whether `thread_id` owns a listening local server started by an agent (not a terminal),
-    /// matching `PortDiscovery.hasAgentServerForThreads` (T3 #50037). The idle session reaper
+    /// matching `PortDiscovery.hasAgentServerForThreads` (upstream #50037). The idle session reaper
     /// asks it with no subscriber, so it shares the scan's caches and their pruning.
     pub async fn has_agent_server_for_thread(&self, thread_id: &str) -> bool {
         if thread_id.is_empty() || !self.0.discovery || cfg!(windows) {
@@ -859,7 +859,7 @@ async fn process_table() -> Option<BTreeMap<i64, Row>> {
     }
 }
 
-/// A shell and every process below it (T3's terminal `processIds`), when it runs a command.
+/// A shell and every process below it (upstream's terminal `processIds`), when it runs a command.
 fn descendants(table: &BTreeMap<i64, Row>, root: i64) -> Vec<i64> {
     let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
     for row in table.values() {
@@ -1101,7 +1101,7 @@ pub fn terminal_shells(terminals: Option<conn_terminal::TerminalManager>) -> Ter
                 t.list()
                     .into_iter()
                     // Every running shell: a background job (`server &`) is no foreground
-                    // job, but T3 still owns it through the shell's process tree.
+                    // job, but upstream still owns it through the shell's process tree.
                     .filter(|s| matches!(s.status, conn_contract::TerminalSessionStatus::Running))
                     .filter_map(|s| Some((s.thread_id, s.terminal_id, s.pid?)))
                     .collect()

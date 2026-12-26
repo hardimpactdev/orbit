@@ -1,9 +1,9 @@
-//! Which Hub a verified Gateway connection reached.
+//! Which Hub a verified Hub connection reached.
 //!
-//! Every Orbit Gateway holds its own Fleet Root CA (`gateway-core` `pki`). It generates one when it
-//! first needs it, or an operator imports one. The Gateway's TLS certificate chains up to that root:
+//! Every Orbit Hub holds its own Fleet Root CA (`gateway-core` `pki`). It generates one when it
+//! first needs it, or an operator imports one. The Hub's TLS certificate chains up to that root:
 //! a node intermediate it issued, or a leaf it issued directly. Orbit sets the Authority Key
-//! Identifier on both. So the key identifier at the top of the chain a Gateway presents names its
+//! Identifier on both. So the key identifier at the top of the chain a Hub presents names its
 //! Fleet Root CA. It stays the same across leaf and intermediate renewals and changes when the Hub
 //! is replaced by one with another root.
 //!
@@ -18,7 +18,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
-use crate::gateway::{DEFAULT_ORBIT_HUB_URL, LEGACY_ORBIT_HUB_URL};
+use crate::hub::{DEFAULT_ORBIT_HUB_URL, LEGACY_ORBIT_HUB_URL};
 
 /// The Fleet Root CA's key identifier for a presented chain (`end_entity` first, then the
 /// intermediates in the order the server sent them), as lowercase hex.

@@ -1,12 +1,12 @@
-//! Official signed Commander bundle detection, Developer ID signature verification, the nested
+//! Official signed Conn bundle detection, Developer ID signature verification, the nested
 //! CEF host check and the per-channel CEF paths.
 //!
-//! Official release builds of Commander (`Conn.app`) download a separate,
+//! Official release builds of Conn (`Conn.app`) download a separate,
 //! CEF-versioned signed runtime ZIP from GitHub Releases once per pinned CEF
 //! version and architecture, extract it safely into a user-private cache with
 //! a separate `Conn Web.bundle`, verify all nested Developer ID signatures and
 //! redistribution notices before load, and reuse that verified cache across
-//! Commander upgrades and offline launches without ad-hoc mutation, fallback,
+//! Conn upgrades and offline launches without ad-hoc mutation, fallback,
 //! or environment variable overrides. That download, extraction and cache live in
 //! `official::cache` and need the `cef` feature; detection, signature checks, the nested
 //! `Conn CEF Host.app` check and [`AppChannel`] paths do not.
@@ -39,7 +39,7 @@ pub(crate) const TRUSTED_TEAM_ID: &str = "9SVJ4SYB9B";
 const DEVELOPER_ID_CA_OID: &str = "1.2.840.113635.100.6.2.6";
 const DEVELOPER_ID_APPLICATION_OID: &str = "1.2.840.113635.100.6.1.13";
 
-/// Official Commander production bundle identifier.
+/// Official Conn production bundle identifier.
 pub(crate) const OFFICIAL_BUNDLE_ID: &str = "dev.hardimpact.conn";
 
 /// Bundle identifier of the nested `Conn CEF Host.app`.
@@ -48,14 +48,14 @@ pub const OFFICIAL_CEF_HOST_BUNDLE_ID: &str = "dev.hardimpact.conn.cef-host";
 pub const OFFICIAL_HOST_SIGNING_ID: &str = "dev.hardimpact.conn.cef-host";
 /// Main executable of the nested host, in `Conn CEF Host.app/Contents/MacOS/`.
 pub const OFFICIAL_HOST_BIN_NAME: &str = "conn-cef-host";
-/// Directory name of the nested host bundle inside Commander's `Contents/Helpers/`.
+/// Directory name of the nested host bundle inside Conn's `Contents/Helpers/`.
 pub const OFFICIAL_CEF_HOST_APP_NAME: &str = "Conn CEF Host.app";
-/// Commander's directory for nested helper apps, relative to `Conn.app/Contents/`.
+/// Conn's directory for nested helper apps, relative to `Conn.app/Contents/`.
 const HELPERS_DIR_NAME: &str = "Helpers";
 
-/// Directory under the release CEF root where Commander stages the host it launches.
+/// Directory under the release CEF root where Conn stages the host it launches.
 pub(crate) const STAGED_HOST_DIR_RELEASE: &str = "host-staged";
-/// Directory under the development CEF root where Commander stages the host it launches.
+/// Directory under the development CEF root where Conn stages the host it launches.
 pub(crate) const STAGED_HOST_DIR_DEV: &str = "host-staged-dev";
 
 /// Environment variable overriding the development CEF root (`archive::CEF_DIR_ENV`).
@@ -139,12 +139,12 @@ pub(crate) enum RuntimeMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OfficialBundle {
     /// `Conn.app` itself (`dev.hardimpact.conn`).
-    Commander,
+    ConnMac,
     /// `Conn.app/Contents/Helpers/Conn CEF Host.app` (`dev.hardimpact.conn.cef-host`).
     CefHost,
 }
 
-/// Validated metadata for an official signed Commander bundle or its nested CEF host.
+/// Validated metadata for an official signed Conn bundle or its nested CEF host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OfficialRuntimeConfig {
     pub(crate) bundle: OfficialBundle,
@@ -346,9 +346,9 @@ pub(crate) fn resolve_current_runtime_mode() -> Result<RuntimeMode, WebError> {
 /// nested `Conn.app/Contents/Helpers/Conn CEF Host.app` (`dev.hardimpact.conn.cef-host`),
 /// each with a non-empty `OrbitSourceCommit` and valid `OrbitCef*` pins. Any other bundle that
 /// carries an official marker fails closed. This only reads the nested host's own `Info.plist`;
-/// Commander checks that it matches its own with [`verify_official_cef_host`].
+/// Conn checks that it matches its own with [`verify_official_cef_host`].
 ///
-/// A third place is allowed for the host: the staged copy Commander launches,
+/// A third place is allowed for the host: the staged copy Conn launches,
 /// `<official CEF root>/host-staged/Conn CEF Host.app` ([`AppChannel::staged_host_dir`]),
 /// and no other path.
 pub(crate) fn resolve_runtime_mode_for_exe(
@@ -440,13 +440,13 @@ pub(crate) fn resolve_runtime_mode_for_exe_in(
 
     // The bundle's place decides which identifier it must declare: the host only at
     // `<outer>.app/Contents/Helpers/Conn CEF Host.app` or at the one staged path,
-    // Commander anywhere else.
+    // Conn anywhere else.
     let bundle = if is_nested_cef_host_bundle(&app_bundle_dir)
         || is_staged_cef_host_bundle(&app_bundle_dir, staged_root)
     {
         OfficialBundle::CefHost
     } else {
-        OfficialBundle::Commander
+        OfficialBundle::ConnMac
     };
     official_config_from_plist(dict, bundle, app_bundle_dir, macos_dir, bounds)
         .map(RuntimeMode::Official)
@@ -463,7 +463,7 @@ fn official_config_from_plist(
 ) -> Result<OfficialRuntimeConfig, WebError> {
     let expected_bundle_id = match bundle {
         OfficialBundle::CefHost => OFFICIAL_CEF_HOST_BUNDLE_ID,
-        OfficialBundle::Commander => OFFICIAL_BUNDLE_ID,
+        OfficialBundle::ConnMac => OFFICIAL_BUNDLE_ID,
     };
     let bundle_id = dict
         .get(PLIST_KEY_BUNDLE_ID)
@@ -711,7 +711,7 @@ pub(crate) fn official_cef_root() -> Result<PathBuf, WebError> {
 // Per-channel CEF paths
 // ---------------------------------------------------------------------------
 
-/// Which Commander build the CEF paths belong to, so release and development builds never share a
+/// Which Conn build the CEF paths belong to, so release and development builds never share a
 /// CEF profile or host socket.
 ///
 /// These are path helpers only; `conn-cef-host` still takes its profile through `--profile-dir`.
@@ -737,7 +737,7 @@ impl AppChannel {
         }
     }
 
-    /// The channel of the Commander executable at `exe`: [`AppChannel::Release`] for an official
+    /// The channel of the Conn executable at `exe`: [`AppChannel::Release`] for an official
     /// bundle (its markers and pins verified), [`AppChannel::Dev`] for a development build (an
     /// unbundled binary, a `.dev` bundle, or a marker-free `dev.hardimpact.conn` bundle).
     ///
@@ -839,7 +839,7 @@ impl AppChannel {
         }
     }
 
-    /// Where Commander stages the `Conn CEF Host.app` it launches, reading the process
+    /// Where Conn stages the `Conn CEF Host.app` it launches, reading the process
     /// environment.
     ///
     /// # Errors
@@ -849,7 +849,7 @@ impl AppChannel {
         self.staged_host_dir_with(|name| std::env::var_os(name))
     }
 
-    /// Where Commander stages the host it launches, reading environment variables through `env`:
+    /// Where Conn stages the host it launches, reading environment variables through `env`:
     /// `<release CEF root>/host-staged` for Release (no override reaches it), and
     /// `<dev CEF root>/host-staged-dev` for Dev (`CONN_GPUI_CEF_DIR` and `HOME` apply).
     ///
@@ -1416,23 +1416,23 @@ fn check_signed_executable_file(exe_path: &Path) -> Result<(), WebError> {
 // `Contents/MacOS/conn-panel-service`
 // ---------------------------------------------------------------------------
 
-/// The persistent web-panel service, in Commander's own `Contents/MacOS/`.
+/// The persistent web-panel service, in Conn's own `Contents/MacOS/`.
 pub const OFFICIAL_PANEL_SERVICE_BIN_NAME: &str = "conn-panel-service";
 /// Code-signing identifier of `Contents/MacOS/conn-panel-service` (zero entitlements).
 pub const OFFICIAL_PANEL_SERVICE_SIGNING_ID: &str = crate::ipc::PANEL_SERVICE_SIGNING_ID;
 
-/// What Commander's own `Contents/MacOS` may hold: `conn` (required) and these.
+/// What Conn's own `Contents/MacOS` may hold: `conn` (required) and these.
 /// `conn-panel-service` is optional, so an older bundle without it stays valid (rollback).
-const COMMANDER_MACOS_OPTIONAL_ENTRIES: &[&str] = &[
+const CONN_MAC_MACOS_OPTIONAL_ENTRIES: &[&str] = &[
     "conn-browser-panel",
     "conn-database-helper",
     OFFICIAL_PANEL_SERVICE_BIN_NAME,
 ];
 
-/// The panel service an official Commander bundle carries.
+/// The panel service an official Conn bundle carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OfficialPanelService {
-    /// A development Commander: it starts a development service of its own choosing.
+    /// A development Conn: it starts a development service of its own choosing.
     Dev,
     /// An official bundle from before the service (valid for rollback): it has none to start.
     Absent,
@@ -1445,9 +1445,9 @@ pub enum OfficialPanelService {
     },
 }
 
-/// Verifies the panel service of the official Commander bundle that `commander_exe` runs from.
+/// Verifies the panel service of the official Conn bundle that `conn_mac_exe` runs from.
 ///
-/// Commander's `Contents/MacOS` must hold `conn` and nothing beyond `conn-browser-panel`,
+/// Conn's `Contents/MacOS` must hold `conn` and nothing beyond `conn-browser-panel`,
 /// `conn-database-helper` and `conn-panel-service`. When `conn-panel-service` is there it must
 /// be a regular, non-symlinked file with one link, that group and others can't write, signed by
 /// Developer ID team `9SVJ4SYB9B` as `dev.hardimpact.conn.panel-service`, with hardened runtime and
@@ -1458,10 +1458,10 @@ pub enum OfficialPanelService {
 /// Returns [`WebError::Integrity`] when any check fails, with no fallback.
 #[cfg(target_os = "macos")]
 pub fn verify_official_panel_service(
-    commander_exe: &Path,
+    conn_mac_exe: &Path,
 ) -> Result<OfficialPanelService, WebError> {
     verify_official_panel_service_for_exe(
-        commander_exe,
+        conn_mac_exe,
         COMPILED_OFFICIAL_RELEASE,
         ZipBounds::PRODUCTION,
         &MacCodesignVerifier,
@@ -1470,23 +1470,23 @@ pub fn verify_official_panel_service(
 
 /// [`verify_official_panel_service`] with the build marker, bounds and verifier injected.
 pub(crate) fn verify_official_panel_service_for_exe(
-    commander_exe: &Path,
+    conn_mac_exe: &Path,
     compiled_official: bool,
     bounds: ZipBounds,
     verifier: &dyn SignatureVerifier,
 ) -> Result<OfficialPanelService, WebError> {
-    let commander = match resolve_runtime_mode_for_exe(commander_exe, compiled_official, bounds)? {
+    let conn_mac = match resolve_runtime_mode_for_exe(conn_mac_exe, compiled_official, bounds)? {
         RuntimeMode::Dev => return Ok(OfficialPanelService::Dev),
-        RuntimeMode::Official(commander) => commander,
+        RuntimeMode::Official(conn_mac) => conn_mac,
     };
-    if commander.bundle != OfficialBundle::Commander {
+    if conn_mac.bundle != OfficialBundle::ConnMac {
         return Err(WebError::Integrity(format!(
-            "{} is not an official Commander bundle, so it has no panel service",
-            commander.app_bundle_dir.display()
+            "{} is not an official Conn bundle, so it has no panel service",
+            conn_mac.app_bundle_dir.display()
         )));
     }
-    let macos_dir = commander.app_bundle_dir.join("Contents").join("MacOS");
-    if !check_commander_macos_entries(&macos_dir)? {
+    let macos_dir = conn_mac.app_bundle_dir.join("Contents").join("MacOS");
+    if !check_conn_mac_macos_entries(&macos_dir)? {
         return Ok(OfficialPanelService::Absent);
     }
     let exe = macos_dir.join(OFFICIAL_PANEL_SERVICE_BIN_NAME);
@@ -1504,9 +1504,9 @@ pub(crate) fn verify_official_panel_service_for_exe(
     })
 }
 
-/// Checks Commander's `Contents/MacOS` entries against its allowlist; returns whether
+/// Checks Conn's `Contents/MacOS` entries against its allowlist; returns whether
 /// `conn-panel-service` is among them.
-fn check_commander_macos_entries(macos_dir: &Path) -> Result<bool, WebError> {
+fn check_conn_mac_macos_entries(macos_dir: &Path) -> Result<bool, WebError> {
     let mut has_app = false;
     let mut has_service = false;
     for entry in fs::read_dir(macos_dir)? {
@@ -1516,7 +1516,7 @@ fn check_commander_macos_entries(macos_dir: &Path) -> Result<bool, WebError> {
             has_app = true;
         } else if name == OFFICIAL_PANEL_SERVICE_BIN_NAME {
             has_service = true;
-        } else if !COMMANDER_MACOS_OPTIONAL_ENTRIES.contains(&name) {
+        } else if !CONN_MAC_MACOS_OPTIONAL_ENTRIES.contains(&name) {
             return Err(WebError::Integrity(format!(
                 "unexpected entry {name:?} in {}",
                 macos_dir.display()
@@ -1547,24 +1547,24 @@ pub struct OfficialCefHost {
     pub helper_exe: PathBuf,
     /// `.../Contents/MacOS/conn-cef-renderer`.
     pub renderer_exe: PathBuf,
-    /// `OrbitSourceCommit` shared by Commander and the host.
+    /// `OrbitSourceCommit` shared by Conn and the host.
     pub source_commit: String,
     /// SHA-256 code directory hash of the host bundle's signature.
     pub host_cdhash: String,
-    /// `OrbitCefArchiveSha256` shared by Commander and the host: the digest both put in `HELLO`.
+    /// `OrbitCefArchiveSha256` shared by Conn and the host: the digest both put in `HELLO`.
     pub archive_sha256: String,
 }
 
-/// Verifies the nested CEF host of the official Commander bundle that `commander_exe` runs from.
+/// Verifies the nested CEF host of the official Conn bundle that `conn_mac_exe` runs from.
 ///
-/// Returns `Ok(None)` when `commander_exe` runs in development mode (no official markers), where
-/// Commander uses an unbundled development `conn-cef-host`. For an official Commander it checks:
+/// Returns `Ok(None)` when `conn_mac_exe` runs in development mode (no official markers), where
+/// Conn uses an unbundled development `conn-cef-host`. For an official Conn it checks:
 ///
 /// - `Contents/Helpers/Conn CEF Host.app`, its `Contents` and `Contents/MacOS` are real
 ///   directories that group and others can't write, and `Contents/MacOS` holds exactly
 ///   `conn-cef-host`, `conn-cef-helper` and `conn-cef-renderer`;
 /// - the host's `Info.plist` declares `dev.hardimpact.conn.cef-host`, and its `OrbitSourceCommit` and
-///   `OrbitCef*` values equal Commander's;
+///   `OrbitCef*` values equal Conn's;
 /// - each binary is a regular, non-symlinked, non-hardlinked file that group and others can't
 ///   write, signed by Developer ID team `9SVJ4SYB9B` with its designated requirement, hardened
 ///   runtime and a secure timestamp: `conn-cef-host` (the bundle) and `conn-cef-helper` with no
@@ -1574,9 +1574,9 @@ pub struct OfficialCefHost {
 ///
 /// Returns [`WebError::Integrity`] when any check fails, with no fallback.
 #[cfg(target_os = "macos")]
-pub fn verify_official_cef_host(commander_exe: &Path) -> Result<Option<OfficialCefHost>, WebError> {
+pub fn verify_official_cef_host(conn_mac_exe: &Path) -> Result<Option<OfficialCefHost>, WebError> {
     verify_official_cef_host_for_exe(
-        commander_exe,
+        conn_mac_exe,
         COMPILED_OFFICIAL_RELEASE,
         ZipBounds::PRODUCTION,
         &MacCodesignVerifier,
@@ -1585,32 +1585,32 @@ pub fn verify_official_cef_host(commander_exe: &Path) -> Result<Option<OfficialC
 
 /// [`verify_official_cef_host`] with the build marker, bounds and signature verifier injected.
 pub(crate) fn verify_official_cef_host_for_exe(
-    commander_exe: &Path,
+    conn_mac_exe: &Path,
     compiled_official: bool,
     bounds: ZipBounds,
     verifier: &dyn SignatureVerifier,
 ) -> Result<Option<OfficialCefHost>, WebError> {
-    match resolve_runtime_mode_for_exe(commander_exe, compiled_official, bounds)? {
+    match resolve_runtime_mode_for_exe(conn_mac_exe, compiled_official, bounds)? {
         RuntimeMode::Dev => Ok(None),
-        RuntimeMode::Official(commander) => {
-            verify_nested_cef_host(&commander, bounds, verifier).map(Some)
+        RuntimeMode::Official(conn_mac) => {
+            verify_nested_cef_host(&conn_mac, bounds, verifier).map(Some)
         }
     }
 }
 
-/// Verifies the nested CEF host of the official Commander bundle described by `commander`.
+/// Verifies the nested CEF host of the official Conn bundle described by `conn_mac`.
 pub(crate) fn verify_nested_cef_host(
-    commander: &OfficialRuntimeConfig,
+    conn_mac: &OfficialRuntimeConfig,
     bounds: ZipBounds,
     verifier: &dyn SignatureVerifier,
 ) -> Result<OfficialCefHost, WebError> {
-    if commander.bundle != OfficialBundle::Commander {
+    if conn_mac.bundle != OfficialBundle::ConnMac {
         return Err(WebError::Integrity(format!(
-            "{} is not an official Commander bundle, so it has no nested CEF host",
-            commander.app_bundle_dir.display()
+            "{} is not an official Conn bundle, so it has no nested CEF host",
+            conn_mac.app_bundle_dir.display()
         )));
     }
-    let helpers_dir = commander
+    let helpers_dir = conn_mac
         .app_bundle_dir
         .join("Contents")
         .join(HELPERS_DIR_NAME);
@@ -1623,38 +1623,38 @@ pub(crate) fn verify_nested_cef_host(
     // The host's own runtime mode re-reads its `Info.plist` (bundle identifier, non-empty
     // `OrbitSourceCommit`, `OrbitCef*` pins), forced official so nothing falls back to Dev.
     require_host_runtime_mode(&host_exe, &app_bundle_dir, bounds, None)?;
-    verify_cef_host_bundle_contents(&app_bundle_dir, commander, bounds, verifier)
+    verify_cef_host_bundle_contents(&app_bundle_dir, conn_mac, bounds, verifier)
 }
 
-/// What a staged copy of the host must match: the Commander it belongs to and the host it was
+/// What a staged copy of the host must match: the Conn it belongs to and the host it was
 /// copied from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CefHostPins {
-    /// The verified official Commander.
-    pub(crate) commander: OfficialRuntimeConfig,
-    /// The code directory hash of Commander's verified nested host.
+    /// The verified official Conn.
+    pub(crate) conn_mac: OfficialRuntimeConfig,
+    /// The code directory hash of Conn's verified nested host.
     pub(crate) host_cdhash: String,
     /// The `OrbitCefArchiveSha256` both bundles pin.
     pub(crate) archive_sha256: String,
 }
 
-/// Verifies the nested host of the official Commander at `commander_exe` and returns it with
-/// the pins its staged copies must match (`None` for a development Commander).
+/// Verifies the nested host of the official Conn at `conn_mac_exe` and returns it with
+/// the pins its staged copies must match (`None` for a development Conn).
 #[cfg(target_os = "macos")]
 pub(crate) fn verify_official_cef_host_pins(
-    commander_exe: &Path,
+    conn_mac_exe: &Path,
 ) -> Result<Option<(OfficialCefHost, CefHostPins)>, WebError> {
     match resolve_runtime_mode_for_exe(
-        commander_exe,
+        conn_mac_exe,
         COMPILED_OFFICIAL_RELEASE,
         ZipBounds::PRODUCTION,
     )? {
         RuntimeMode::Dev => Ok(None),
-        RuntimeMode::Official(commander) => {
+        RuntimeMode::Official(conn_mac) => {
             let host =
-                verify_nested_cef_host(&commander, ZipBounds::PRODUCTION, &MacCodesignVerifier)?;
+                verify_nested_cef_host(&conn_mac, ZipBounds::PRODUCTION, &MacCodesignVerifier)?;
             let pins = CefHostPins {
-                commander,
+                conn_mac,
                 host_cdhash: host.host_cdhash.clone(),
                 archive_sha256: host.archive_sha256.clone(),
             };
@@ -1690,12 +1690,12 @@ fn require_host_runtime_mode(
 /// Verifies what a `Conn CEF Host.app` holds, wherever it is (a candidate being staged under
 /// `.stage-*` too; its path is never trusted from this check): real directories group and others
 /// can't write, exactly the three executables, a single-link `Info.plist` declaring
-/// `dev.hardimpact.conn.cef-host` with Commander's `OrbitSourceCommit` and `OrbitCef*` values, and
+/// `dev.hardimpact.conn.cef-host` with Conn's `OrbitSourceCommit` and `OrbitCef*` values, and
 /// independent signature and entitlement checks of `conn-cef-host` (the bundle),
 /// `conn-cef-helper` and `conn-cef-renderer`.
 fn verify_cef_host_bundle_contents(
     app_bundle_dir: &Path,
-    commander: &OfficialRuntimeConfig,
+    conn_mac: &OfficialRuntimeConfig,
     bounds: ZipBounds,
     verifier: &dyn SignatureVerifier,
 ) -> Result<OfficialCefHost, WebError> {
@@ -1728,31 +1728,31 @@ fn verify_cef_host_bundle_contents(
         (
             PLIST_KEY_SOURCE_COMMIT,
             &host.source_commit,
-            &commander.source_commit,
+            &conn_mac.source_commit,
         ),
         (
             PLIST_KEY_CEF_VERSION,
             &host.cef_version,
-            &commander.cef_version,
+            &conn_mac.cef_version,
         ),
         (
             PLIST_KEY_CEF_ARCHIVE_SHA256,
             &host.archive_sha256,
-            &commander.archive_sha256,
+            &conn_mac.archive_sha256,
         ),
-        ("release URL", &host.release_url, &commander.release_url),
-        ("package root", &host.package_root, &commander.package_root),
+        ("release URL", &host.release_url, &conn_mac.release_url),
+        ("package root", &host.package_root, &conn_mac.package_root),
     ];
     for (key, nested, outer) in pins {
         if nested != outer {
             return Err(WebError::Integrity(format!(
-                "CEF host {key} {nested:?} does not match Commander's {outer:?}"
+                "CEF host {key} {nested:?} does not match Conn's {outer:?}"
             )));
         }
     }
-    if host.archive_bytes != commander.archive_bytes || host.platform != commander.platform {
+    if host.archive_bytes != conn_mac.archive_bytes || host.platform != conn_mac.platform {
         return Err(WebError::Integrity(format!(
-            "CEF host {PLIST_KEY_CEF_ARCHIVE_BYTES} or platform does not match Commander's"
+            "CEF host {PLIST_KEY_CEF_ARCHIVE_BYTES} or platform does not match Conn's"
         )));
     }
 
@@ -1787,7 +1787,7 @@ fn verify_cef_host_bundle_contents(
 fn require_pinned_host(host: &OfficialCefHost, pins: &CefHostPins) -> Result<(), WebError> {
     if host.host_cdhash != pins.host_cdhash {
         return Err(WebError::Integrity(format!(
-            "CEF host {} has code directory hash {} instead of Commander's {}",
+            "CEF host {} has code directory hash {} instead of Conn's {}",
             host.app_bundle_dir.display(),
             host.host_cdhash,
             pins.host_cdhash
@@ -1811,7 +1811,7 @@ pub(crate) fn verify_cef_host_candidate(
     bounds: ZipBounds,
     verifier: &dyn SignatureVerifier,
 ) -> Result<OfficialCefHost, WebError> {
-    let host = verify_cef_host_bundle_contents(app_bundle_dir, &pins.commander, bounds, verifier)?;
+    let host = verify_cef_host_bundle_contents(app_bundle_dir, &pins.conn_mac, bounds, verifier)?;
     require_pinned_host(&host, pins)?;
     Ok(host)
 }
@@ -2627,7 +2627,7 @@ Internal requirements count=1 size=180
     const HOST_SHA: &str = "abababababababababababababababababababababababababababababababab";
     const HOST_BYTES: u64 = 150_000_000;
 
-    fn commander_plist() -> String {
+    fn conn_mac_plist() -> String {
         official_info_plist(OFFICIAL_BUNDLE_ID, CEF_VERSION, HOST_SHA, HOST_BYTES)
     }
 
@@ -2641,17 +2641,17 @@ Internal requirements count=1 size=180
     }
 
     /// Writes `<root>/Conn.app` in the nested layout and returns `conn`'s path.
-    pub(crate) fn write_nested_commander(
+    pub(crate) fn write_nested_conn_mac(
         root: &Path,
         host_info_plist: &str,
     ) -> Result<PathBuf, WebError> {
-        let commander_exe =
-            write_app_bundle(root, "Conn.app", "conn", Some(&commander_plist()), false);
+        let conn_mac_exe =
+            write_app_bundle(root, "Conn.app", "conn", Some(&conn_mac_plist()), false);
         let helpers = root.join("Conn.app/Contents/Helpers");
         fs::create_dir_all(&helpers)?;
         set_unix_mode(&helpers, 0o755)?;
         write_host_bundle(&helpers.join(OFFICIAL_CEF_HOST_APP_NAME), host_info_plist)?;
-        Ok(commander_exe)
+        Ok(conn_mac_exe)
     }
 
     /// Writes a `Conn CEF Host.app` at `host_app`: its three executables and `Info.plist`.
@@ -2678,19 +2678,19 @@ Internal requirements count=1 size=180
         Ok(())
     }
 
-    /// The pins of the verified nested host of the official Commander at `commander_exe`.
+    /// The pins of the verified nested host of the official Conn at `conn_mac_exe`.
     pub(crate) fn release_pins(
-        commander_exe: &Path,
+        conn_mac_exe: &Path,
         verifier: &dyn SignatureVerifier,
     ) -> Result<CefHostPins, WebError> {
-        let RuntimeMode::Official(commander) =
-            resolve_runtime_mode_for_exe_in(commander_exe, false, ZipBounds::PRODUCTION, None)?
+        let RuntimeMode::Official(conn_mac) =
+            resolve_runtime_mode_for_exe_in(conn_mac_exe, false, ZipBounds::PRODUCTION, None)?
         else {
-            return Err(WebError::Integrity("not an official Commander".into()));
+            return Err(WebError::Integrity("not an official Conn".into()));
         };
-        let host = verify_nested_cef_host(&commander, ZipBounds::PRODUCTION, verifier)?;
+        let host = verify_nested_cef_host(&conn_mac, ZipBounds::PRODUCTION, verifier)?;
         Ok(CefHostPins {
-            commander,
+            conn_mac,
             host_cdhash: host.host_cdhash,
             archive_sha256: host.archive_sha256,
         })
@@ -2703,10 +2703,10 @@ Internal requirements count=1 size=180
     }
 
     fn verify_with(
-        commander_exe: &Path,
+        conn_mac_exe: &Path,
         verifier: &dyn SignatureVerifier,
     ) -> Result<Option<OfficialCefHost>, WebError> {
-        verify_official_cef_host_for_exe(commander_exe, false, ZipBounds::PRODUCTION, verifier)
+        verify_official_cef_host_for_exe(conn_mac_exe, false, ZipBounds::PRODUCTION, verifier)
     }
 
     fn write_panel_service(root: &Path) -> Result<PathBuf, WebError> {
@@ -2719,10 +2719,10 @@ Internal requirements count=1 size=180
     }
 
     fn verify_service(
-        commander_exe: &Path,
+        conn_mac_exe: &Path,
         verifier: &dyn SignatureVerifier,
     ) -> Result<OfficialPanelService, WebError> {
-        verify_official_panel_service_for_exe(commander_exe, false, ZipBounds::PRODUCTION, verifier)
+        verify_official_panel_service_for_exe(conn_mac_exe, false, ZipBounds::PRODUCTION, verifier)
     }
 
     #[test]
@@ -2730,15 +2730,15 @@ Internal requirements count=1 size=180
     fn the_panel_service_verifies_with_zero_entitlements_and_legacy_bundles_stay_valid()
     -> Result<(), WebError> {
         let tmp = tempfile::tempdir()?;
-        let commander_exe = write_nested_commander(tmp.path(), &host_plist())?;
+        let conn_mac_exe = write_nested_conn_mac(tmp.path(), &host_plist())?;
         // A bundle from before the service is valid: there is just no service to start.
         assert_eq!(
-            verify_service(&commander_exe, &FakeCodesign::signed_as_built())?,
+            verify_service(&conn_mac_exe, &FakeCodesign::signed_as_built())?,
             OfficialPanelService::Absent
         );
         let exe = write_panel_service(tmp.path())?;
         let fake = FakeCodesign::signed_as_built();
-        match verify_service(&commander_exe, &fake)? {
+        match verify_service(&conn_mac_exe, &fake)? {
             OfficialPanelService::Verified { exe: verified, .. } => assert_eq!(verified, exe),
             other => panic!("not verified: {other:?}"),
         }
@@ -2750,7 +2750,7 @@ Internal requirements count=1 size=180
             "signed under its own identifier"
         );
         let mock = MockVerifier::accepting();
-        verify_service(&commander_exe, &mock)?;
+        verify_service(&conn_mac_exe, &mock)?;
         assert_eq!(
             mock.calls.borrow().as_slice(),
             [(
@@ -2761,7 +2761,7 @@ Internal requirements count=1 size=180
             )],
             "zero entitlements"
         );
-        // A development Commander verifies nothing.
+        // A development Conn verifies nothing.
         let dev = tempfile::tempdir()?;
         let dev_exe = dev.path().join("conn");
         fs::write(&dev_exe, b"exe")?;
@@ -2802,12 +2802,12 @@ Internal requirements count=1 size=180
         ];
         for (what, tamper) in cases {
             let tmp = tempfile::tempdir()?;
-            let commander_exe = write_nested_commander(tmp.path(), &host_plist())?;
+            let conn_mac_exe = write_nested_conn_mac(tmp.path(), &host_plist())?;
             let exe = write_panel_service(tmp.path())?;
             tamper(&exe, tmp.path())?;
             assert!(
                 matches!(
-                    verify_service(&commander_exe, &MockVerifier::accepting()),
+                    verify_service(&conn_mac_exe, &MockVerifier::accepting()),
                     Err(WebError::Integrity(_))
                 ),
                 "{what} must be refused"
@@ -2815,14 +2815,14 @@ Internal requirements count=1 size=180
         }
 
         let tmp = tempfile::tempdir()?;
-        let commander_exe = write_nested_commander(tmp.path(), &host_plist())?;
+        let conn_mac_exe = write_nested_conn_mac(tmp.path(), &host_plist())?;
         write_panel_service(tmp.path())?;
         let mut entitled = FakeCodesign::signed_as_built();
         entitled
             .entitlements
             .insert(OFFICIAL_PANEL_SERVICE_SIGNING_ID, ALLOW_JIT_XML);
         assert!(
-            verify_service(&commander_exe, &entitled).is_err(),
+            verify_service(&conn_mac_exe, &entitled).is_err(),
             "any entitlement is refused"
         );
         let foreign = FakeCodesign {
@@ -2830,7 +2830,7 @@ Internal requirements count=1 size=180
             ..FakeCodesign::signed_as_built()
         };
         assert!(
-            verify_service(&commander_exe, &foreign).is_err(),
+            verify_service(&conn_mac_exe, &foreign).is_err(),
             "another team"
         );
         let failing = MockVerifier {
@@ -2838,7 +2838,7 @@ Internal requirements count=1 size=180
             ..MockVerifier::accepting()
         };
         assert!(
-            verify_service(&commander_exe, &failing).is_err(),
+            verify_service(&conn_mac_exe, &failing).is_err(),
             "a broken signature"
         );
         Ok(())
@@ -2848,7 +2848,7 @@ Internal requirements count=1 size=180
     #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
     fn nested_cef_host_resolves_and_verifies() -> Result<(), WebError> {
         let tmp = tempfile::tempdir()?;
-        let commander_exe = write_nested_commander(tmp.path(), &host_plist())?;
+        let conn_mac_exe = write_nested_conn_mac(tmp.path(), &host_plist())?;
         let macos = host_macos(tmp.path());
 
         // The host and its helpers resolve Official mode from the nested bundle.
@@ -2886,23 +2886,23 @@ Internal requirements count=1 size=180
                 "{helper} inside the nested host must resolve Official mode"
             );
         }
-        let RuntimeMode::Official(commander) =
-            resolve_runtime_mode_for_exe(&commander_exe, false, ZipBounds::PRODUCTION)?
+        let RuntimeMode::Official(conn_mac) =
+            resolve_runtime_mode_for_exe(&conn_mac_exe, false, ZipBounds::PRODUCTION)?
         else {
-            panic!("nested-layout Commander must resolve Official mode");
+            panic!("nested-layout Conn must resolve Official mode");
         };
         assert_eq!(
-            commander.bundle,
-            OfficialBundle::Commander,
+            conn_mac.bundle,
+            OfficialBundle::ConnMac,
             "outer bundle kind"
         );
         assert_eq!(
-            commander.source_commit, TEST_SOURCE_COMMIT,
-            "Commander source commit"
+            conn_mac.source_commit, TEST_SOURCE_COMMIT,
+            "Conn source commit"
         );
 
         let verifier = FakeCodesign::signed_as_built();
-        let verified = verify_with(&commander_exe, &verifier)?.expect("official Commander");
+        let verified = verify_with(&conn_mac_exe, &verifier)?.expect("official Conn");
         assert_eq!(
             verified,
             OfficialCefHost {
@@ -2932,7 +2932,7 @@ Internal requirements count=1 size=180
 
         // The injected policy is the same one `verify_staged_helper_binary` applies.
         let mock = MockVerifier::accepting();
-        verify_with(&commander_exe, &mock)?;
+        verify_with(&conn_mac_exe, &mock)?;
         assert_eq!(
             mock.calls
                 .borrow()
@@ -2962,18 +2962,18 @@ Internal requirements count=1 size=180
             "entitlement policies for the three nested binaries"
         );
 
-        // A development Commander has no official host to verify.
+        // A development Conn has no official host to verify.
         let dev_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>dev.hardimpact.conn</string>
 </dict></plist>"#;
         let dev_exe = write_app_bundle(tmp.path(), "Local.app", "conn", Some(dev_plist), false);
-        assert_eq!(verify_with(&dev_exe, &verifier)?, None, "dev Commander");
+        assert_eq!(verify_with(&dev_exe, &verifier)?, None, "dev Conn");
         let unbundled = tmp.path().join("conn");
         assert_eq!(
             verify_with(&unbundled, &verifier)?,
             None,
-            "unbundled dev Commander"
+            "unbundled dev Conn"
         );
         // An unbundled dev host stays in Dev mode.
         assert_eq!(
@@ -2985,7 +2985,7 @@ Internal requirements count=1 size=180
             RuntimeMode::Dev,
             "unbundled dev conn-cef-host"
         );
-        // Only Commander has a nested host.
+        // Only Conn has a nested host.
         assert!(
             verify_nested_cef_host(&host, ZipBounds::PRODUCTION, &verifier).is_err(),
             "the nested host itself has no nested host"
@@ -3054,7 +3054,7 @@ Internal requirements count=1 size=180
                 official_info_plist(OFFICIAL_CEF_HOST_BUNDLE_ID, CEF_VERSION, HOST_SHA, 1),
             ),
             (
-                "source commit differs from Commander",
+                "source commit differs from Conn",
                 info_plist_with(
                     OFFICIAL_CEF_HOST_BUNDLE_ID,
                     Some("fedcba9876543210fedcba9876543210fedcba98"),
@@ -3064,7 +3064,7 @@ Internal requirements count=1 size=180
                 ),
             ),
             (
-                "archive digest differs from Commander",
+                "archive digest differs from Conn",
                 official_info_plist(
                     OFFICIAL_CEF_HOST_BUNDLE_ID,
                     CEF_VERSION,
@@ -3073,7 +3073,7 @@ Internal requirements count=1 size=180
                 ),
             ),
             (
-                "archive size differs from Commander",
+                "archive size differs from Conn",
                 official_info_plist(
                     OFFICIAL_CEF_HOST_BUNDLE_ID,
                     CEF_VERSION,
@@ -3086,9 +3086,9 @@ Internal requirements count=1 size=180
         let verifier = FakeCodesign::signed_as_built();
         for (label, plist) in cases {
             let tmp = tempfile::tempdir()?;
-            let commander_exe = write_nested_commander(tmp.path(), &plist)?;
+            let conn_mac_exe = write_nested_conn_mac(tmp.path(), &plist)?;
             assert!(
-                verify_with(&commander_exe, &verifier).is_err(),
+                verify_with(&conn_mac_exe, &verifier).is_err(),
                 "{label} must fail closed"
             );
             assert!(
@@ -3117,7 +3117,7 @@ Internal requirements count=1 size=180
         }
         // A nested host still fails closed without official markers once compiled official.
         let tmp = tempfile::tempdir()?;
-        write_nested_commander(tmp.path(), "<plist version=\"1.0\"><dict/></plist>")?;
+        write_nested_conn_mac(tmp.path(), "<plist version=\"1.0\"><dict/></plist>")?;
         assert!(
             resolve_runtime_mode_for_exe(
                 &host_macos(tmp.path()).join(OFFICIAL_HOST_BIN_NAME),
@@ -3172,10 +3172,10 @@ Internal requirements count=1 size=180
             ("host signature rejected", &host_unsigned),
         ];
         let tmp = tempfile::tempdir()?;
-        let commander_exe = write_nested_commander(tmp.path(), &host_plist())?;
+        let conn_mac_exe = write_nested_conn_mac(tmp.path(), &host_plist())?;
         for (label, verifier) in verifiers {
             assert!(
-                verify_with(&commander_exe, verifier).is_err(),
+                verify_with(&conn_mac_exe, verifier).is_err(),
                 "{label} must fail closed"
             );
         }
@@ -3222,18 +3222,18 @@ Internal requirements count=1 size=180
         ];
         for (label, tamper) in tampers {
             let tmp = tempfile::tempdir()?;
-            let commander_exe = write_nested_commander(tmp.path(), &host_plist())?;
-            verify_with(&commander_exe, &ok)?;
+            let conn_mac_exe = write_nested_conn_mac(tmp.path(), &host_plist())?;
+            verify_with(&conn_mac_exe, &ok)?;
             tamper(&host_macos(tmp.path()))?;
             assert!(
-                verify_with(&commander_exe, &ok).is_err(),
+                verify_with(&conn_mac_exe, &ok).is_err(),
                 "{label} must fail closed"
             );
         }
 
         // A symlinked host bundle is refused.
         let tmp = tempfile::tempdir()?;
-        let commander_exe = write_nested_commander(tmp.path(), &host_plist())?;
+        let conn_mac_exe = write_nested_conn_mac(tmp.path(), &host_plist())?;
         let host_app = tmp
             .path()
             .join("Conn.app/Contents/Helpers")
@@ -3242,7 +3242,7 @@ Internal requirements count=1 size=180
         fs::rename(&host_app, &moved)?;
         symlink(&moved, &host_app)?;
         assert!(
-            verify_with(&commander_exe, &ok).is_err(),
+            verify_with(&conn_mac_exe, &ok).is_err(),
             "symlinked host bundle must fail closed"
         );
         Ok(())
@@ -3636,9 +3636,9 @@ Internal requirements count=1 size=180
     #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
     fn staged_host_candidates_and_final_paths_verify_separately() -> Result<(), WebError> {
         let tmp = tempfile::tempdir()?;
-        let commander_exe = write_nested_commander(tmp.path(), &host_plist())?;
+        let conn_mac_exe = write_nested_conn_mac(tmp.path(), &host_plist())?;
         let verifier = MockVerifier::accepting();
-        let pins = release_pins(&commander_exe, &verifier)?;
+        let pins = release_pins(&conn_mac_exe, &verifier)?;
         let stage = private_stage_dir(tmp.path())?;
 
         // A candidate verifies wherever it is, but that does not make its path a host path.

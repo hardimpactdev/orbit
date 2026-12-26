@@ -1,7 +1,7 @@
 // Run live proofs side by side, each lane on a disposable world of its own.
 import { mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { resolveStation } from "./lib/apps";
+import { resolveConnServer } from "./lib/apps";
 import { checkHost, enabled as golden } from "./lib/golden";
 import { bin, sha, verifiedBuild } from "./lib/candidates";
 import { buildConnServer } from "./lib/conn-server";
@@ -554,11 +554,11 @@ if (import.meta.main) {
   };
   if (plan.some((lane) => spec(lane).machines))
     env.WORLD_MACHINE_FINGERPRINT ||= ensureImage("proof-machine", "--vm");
-  // One pin for every lane, even if a newer Station is published meanwhile. Golden
+  // One pin for every lane, even if a newer Conn Server is published meanwhile. Golden
   // worlds bring their own.
   if (!golden && plan.some(hosts)) {
-    const { commit, sha256 } = resolveStation();
-    Object.assign(env, { WORLD_STATION_COMMIT: commit, WORLD_STATION_SHA256: sha256 });
+    const { commit, sha256 } = resolveConnServer();
+    Object.assign(env, { WORLD_CONN_SERVER_COMMIT: commit, WORLD_CONN_SERVER_SHA256: sha256 });
   }
 
   const state = (name: string) => `${out}/${name}-world.json`;

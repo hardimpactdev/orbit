@@ -166,7 +166,7 @@ make_ws() {
   printf '/target\n' >"$ws/contracts/.gitignore"
   echo 'pub fn f() {}' >"$ws/crates/app/src/lib.rs"
   echo notes >"$ws/notes.txt"
-  for d in target/gateway-negative target/conn-hub-api target/conn-root target/release target/debug/deps \
+  for d in target/hub-negative target/conn-hub-api target/conn-root target/release target/debug/deps \
            target/debug/incremental conn/apps/server/target/release conn/apps/server/target/debug/incremental \
            conn/apps/server/target/debug/deps contracts/target/debug/incremental; do
     mkdir -p "$ws/$d"
@@ -188,8 +188,8 @@ out=$(run_reclaim build); rc=$?
 check "reclaim still refuses when the floor stays unmet" "$rc" 11
 check "reclaim keeps the refusal message" "$(grep -c 'refusing build' <<<"$out")" 1
 check "reclaim names what it pruned" \
-  "$(grep -c 'pruned disposable build caches in .*target/gateway-negative, target/conn-hub-api, target/conn-root, target/release' <<<"$out")" 1
-for d in target/gateway-negative target/conn-hub-api target/conn-root target/release target/debug/incremental \
+  "$(grep -c 'pruned disposable build caches in .*target/hub-negative, target/conn-hub-api, target/conn-root, target/release' <<<"$out")" 1
+for d in target/hub-negative target/conn-hub-api target/conn-root target/release target/debug/incremental \
          conn/apps/server/target/release conn/apps/server/target/debug/incremental contracts/target/debug/incremental; do
   check "reclaim pruned $d" "$(exists "$d")" gone
 done
@@ -219,8 +219,8 @@ for args in "test -p bench" "test --bench bench" "+nightly test bench" "test --p
 done
 
 make_ws
-run_reclaim "CARGO_TARGET_DIR=$ws/target/gateway-negative" build >/dev/null
-check "reclaim keeps CARGO_TARGET_DIR" "$(exists target/gateway-negative/artifact)" kept
+run_reclaim "CARGO_TARGET_DIR=$ws/target/hub-negative" build >/dev/null
+check "reclaim keeps CARGO_TARGET_DIR" "$(exists target/hub-negative/artifact)" kept
 check "reclaim prunes beside CARGO_TARGET_DIR" "$(exists target/conn-root)" gone
 make_ws
 run_reclaim build --target-dir "$ws/target/conn-root" >/dev/null
@@ -234,7 +234,7 @@ check "reclaim prunes other workspaces beside --target-dir=" "$(exists conn/apps
 make_ws
 out=$(run_reclaim MIG_CARGO_WORKSPACE_PRUNE=0 build); rc=$?
 check "MIG_CARGO_WORKSPACE_PRUNE=0 still refuses" "$rc" 11
-check "MIG_CARGO_WORKSPACE_PRUNE=0 prunes nothing" "$(exists target/gateway-negative)$(exists target/debug/incremental)" keptkept
+check "MIG_CARGO_WORKSPACE_PRUNE=0 prunes nothing" "$(exists target/hub-negative)$(exists target/debug/incremental)" keptkept
 check "MIG_CARGO_WORKSPACE_PRUNE=0 prints no prune line" "$(grep -c 'pruned disposable' <<<"$out")" 0
 
 # Safety: the working folder, a live process's folder, symlinks and tracked files are never pruned.
@@ -247,15 +247,15 @@ sleeper=$!
 run_reclaim build >/dev/null
 kill "$sleeper" 2>/dev/null; wait "$sleeper" 2>/dev/null
 check "reclaim keeps a folder a live process uses" "$(exists target/conn-root/artifact)" kept
-check "reclaim prunes beside a live folder" "$(exists target/gateway-negative)" gone
+check "reclaim prunes beside a live folder" "$(exists target/hub-negative)" gone
 make_ws
 mkdir -p "$tmp/outside-$ws_n"
 echo keep >"$tmp/outside-$ws_n/artifact"
-rm -rf "$ws/target/gateway-negative"
-ln -s "$tmp/outside-$ws_n" "$ws/target/gateway-negative"
+rm -rf "$ws/target/hub-negative"
+ln -s "$tmp/outside-$ws_n" "$ws/target/hub-negative"
 git -C "$ws" add -f target/release/artifact
 run_reclaim build >/dev/null
-check "reclaim keeps a symlinked cache" "$(exists target/gateway-negative)" kept
+check "reclaim keeps a symlinked cache" "$(exists target/hub-negative)" kept
 check "reclaim never follows a symlink" "$( [ -f "$tmp/outside-$ws_n/artifact" ] && echo kept || echo gone )" kept
 check "reclaim keeps a folder with a tracked file" "$(exists target/release/artifact)" kept
 check "reclaim prunes the next candidate" "$(exists target/conn-root)" gone
@@ -263,7 +263,7 @@ make_ws
 git -C "$ws" rm -q --cached .gitignore
 printf '' >"$ws/.gitignore"
 run_reclaim build >/dev/null
-check "reclaim keeps a folder git does not ignore" "$(exists target/gateway-negative)" kept
+check "reclaim keeps a folder git does not ignore" "$(exists target/hub-negative)" kept
 
 # A build in the checkout holds its lock shared while cargo runs: pruning skips the checkout instead of racing it.
 ws_lock_of() { printf '%s/slots/workspace-%s.lock' "$tmp" "$(printf '%s' "$(cd "$1" && pwd -P)" | sha256sum | cut -c1-64)"; }
@@ -277,10 +277,10 @@ out=$(run_reclaim build); rc=$?
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
 check "reclaim under a held checkout lock still refuses" "$rc" 11
 check "reclaim under a held checkout lock prunes nothing" \
-  "$(exists target/gateway-negative)$(exists target/release)$(exists target/debug/incremental)" keptkeptkept
+  "$(exists target/hub-negative)$(exists target/release)$(exists target/debug/incremental)" keptkeptkept
 check "reclaim names the busy checkout" "$(grep -c 'another build in .* is running; not pruning' <<<"$out")" 1
 run_reclaim build >/dev/null
-check "reclaim prunes once the checkout lock is free" "$(exists target/gateway-negative)" gone
+check "reclaim prunes once the checkout lock is free" "$(exists target/hub-negative)" gone
 check "the checkout lock stays outside the checkout" "$(git -C "$ws" status --porcelain --ignored | grep -c lock)" 0
 
 # The build holds that lock shared while cargo runs, and cargo does not inherit it (a daemon it starts must not keep
@@ -302,6 +302,6 @@ check "the checkout lock is free after the build" "$(flock -n -x "$ws_lock" true
 # At or above the floor, nothing is pruned.
 make_ws
 run_reclaim MIG_CARGO_MIN_DISK_GB=1 --version >/dev/null 2>&1
-check "reclaim does nothing above the floor" "$(exists target/gateway-negative)$(exists target/debug/incremental)" keptkept
+check "reclaim does nothing above the floor" "$(exists target/hub-negative)$(exists target/debug/incremental)" keptkept
 
 exit "$fail"

@@ -18,13 +18,13 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["process", "io-util", "sync", "time", "rt", "macros", "net"] }
-# HTTPS to a host's API, as the T3 server's drivers call it. hyper and hyper-util are already
+# HTTPS to a host's API, as the upstream server's drivers call it. hyper and hyper-util are already
 # linked through axum; the client side adds about 100 KB (README, "Dependencies").
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
 # The one TLS stack: rustls on ring, TLS 1.2 and 1.3, with Mozilla's roots (webpki-roots), the
-# same set Node bundles and the T3 server trusts. No C TLS library (deny.toml bans openssl-sys).
+# same set Node bundles and the upstream server trusts. No C TLS library (deny.toml bans openssl-sys).
 rustls.workspace = true
 tokio-rustls.workspace = true
 # The WHATWG URL parser, as `new URL` reads a host's URLs (detect.rs, hosts/, and the

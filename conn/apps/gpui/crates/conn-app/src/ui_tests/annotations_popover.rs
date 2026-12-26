@@ -82,7 +82,7 @@ fn mount_browser(
     cx: &mut TestAppContext,
     records: Vec<AnnotationRecord>,
     project_ready: bool,
-) -> (AnyWindowHandle, Entity<ConnApp>, Page) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>, Page) {
     let (window, app) = mount_two_thread_app(cx);
     let (_, page) = open_thread_browser(cx, window, &app, "thread-selected");
     cx.update(|cx| {
@@ -106,7 +106,7 @@ fn state<R>(
     })
 }
 
-fn mount_queue(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
+fn mount_queue(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (_, app, _) = mount_browser(cx, queue(), true);
     let window = cx.update(|cx| super::annotation_queue::queue_window(&app, cx));
     render_frames(cx, window);

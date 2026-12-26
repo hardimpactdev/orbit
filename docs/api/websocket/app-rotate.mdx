@@ -5,9 +5,9 @@ openapi: "/openapi.json POST /api/v1/websocket-apps/{websocket_app}/rotate"
 description: "Issues a new public key and signing secret for the app."
 ---
 
-Issues a new public key and signing secret for the app. The app ID stays the same and the credential generation increases. An online node must hold the `websocket` role. The `gateway` app is reserved.
+Issues a new public key and signing secret for the app. The app ID stays the same and the credential generation increases. An online node must hold the `websocket` role. The `hub` app is reserved.
 
-The Gateway publishes the updated app before rolling out its credentials. Orbit updates each attached Instance's stored `REVERB_*` environment. Awake Instances get the new values in `.env` and running units reload. Asleep, inactive, or offline development Instances report `skipped` in `result.instance_rollout`. Their stored values are available for the next environment sync.
+The Hub publishes the updated app before rolling out its credentials. Orbit updates each attached Instance's stored `REVERB_*` environment. Awake Instances get the new values in `.env` and running units reload. Asleep, inactive, or offline development Instances report `skipped` in `result.instance_rollout`. Their stored values are available for the next environment sync.
 
 Use the new public key for new client connections. Reverb reloads the credentials without stopping the container.
 

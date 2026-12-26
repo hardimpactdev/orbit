@@ -6,8 +6,8 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: Resolve a domain to its Instance<br/>GET /api/v1/instances/resolve?domain=HOST
   %%> Request:
   %%> - `GET /api/v1/instances/resolve` with the required query parameter `domain`, the exact host name a browser shows (for example `ludix.test`)
@@ -17,7 +17,7 @@ sequenceDiagram
   %%> Guards:
   %%> - requires WireGuard peer identity, an allowed browser origin and node access, the same as every Instance read (`403`); these refusals do not depend on `domain`
   %%> - `domain` must be present once and be a host name of at least two labels (letters, digits and `-`), with no scheme, port, path or wildcard, at most 253 characters, the rule `route:create` uses (`422 validation.failed`)
-  %%> - the Gateway trims and lowercases `domain`, as `route:create` does, and matches only that exact name
+  %%> - the Hub trims and lowercases `domain`, as `route:create` does, and matches only that exact name
   alt valid domain
     G->>D: Read the Route and its Instance<br/>routes · instances
     %%> What it does:
@@ -26,7 +26,7 @@ sequenceDiagram
     %%> - the Instance must be `active`; `creating`, `failed` and `destroying` Instances serve nothing
     %%> - the Instance's Project must serve web pages; an Instance of a package Project serves no host name
     %%> - only the Route decides: the name the Instance's Route binds resolves even when it differs from the Instance's `domain` field, for example after `route:update` renamed the Route
-    %%> - checks the caller's access to that Instance now, with the rule `instance:show` uses (grants to its node and to its worker node when it has one, or Gateway authority)
+    %%> - checks the caller's access to that Instance now, with the rule `instance:show` uses (grants to its node and to its worker node when it has one, or Hub authority)
     %%> Not included:
     %%> - no suffix, wildcard, parent-domain or Instance-name guess; `instances.domain` alone never matches
     %%> - no wake, node contact, Operation, JetStream order or RPC, and no cache: each read uses the records as they are now

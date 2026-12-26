@@ -8,8 +8,8 @@ description: "Read or follow an Instance's Laravel log, with its secrets redacte
 Reads the newest lines of an Instance's Laravel log (`storage/logs/laravel.log`, or the newest `laravel-*.log`) in its application folder. A development Instance's log is read in its container; a production Instance's log is read in its live release, where `storage` lies on the Instance's shared volume, so the log keeps its lines across releases. With `follow=true` the response stays open and streams every new line until you close it.
 
 ```sh
-curl "https://gateway.example/api/v1/instances/12/logs?lines=50"
-curl -N "https://gateway.example/api/v1/instances/12/logs?follow=true"
+curl "https://hub.example/api/v1/instances/12/logs?lines=50"
+curl -N "https://hub.example/api/v1/instances/12/logs?follow=true"
 ```
 
 ## Query parameters
@@ -21,7 +21,7 @@ curl -N "https://gateway.example/api/v1/instances/12/logs?follow=true"
 
 ## Behavior
 
-The node reads at most the last 256 KiB of the log and cuts each line at 8 KiB. The Gateway replaces every stored `.env` value of 8 bytes or more with `[REDACTED]`, except common Laravel settings such as `APP_ENV`, then applies the shared secret patterns (credentials in URLs, bearer and `Authorization` values, secret-named keys, PEM blocks). It starts no Operation.
+The node reads at most the last 256 KiB of the log and cuts each line at 8 KiB. The Hub replaces every stored `.env` value of 8 bytes or more with `[REDACTED]`, except common Laravel settings such as `APP_ENV`, then applies the shared secret patterns (credentials in URLs, bearer and `Authorization` values, secret-named keys, PEM blocks). It starts no Operation.
 
 Without `follow`, the answer is `{"data": {"id", "name", "lines", "logs"}}`, with the lines joined by newlines.
 
@@ -34,7 +34,7 @@ With `follow=true` the response is `application/x-ndjson`: one JSON frame per li
 {"event":"log.ended","data":{"stream":"5f0c…","reason":"source_unavailable"}}
 ```
 
-The first frames carry the newest lines; `first_done: true` marks their end. `dropped` and `skipped` count lines the node left out to keep up. The stream ends when you close the response, or with a `log.ended` frame when the log goes away (`source_unavailable`) or the Gateway stops renewing it (`list_unavailable`). [`process:logs`](/api/process/logs) follows a Process's journal the same way.
+The first frames carry the newest lines; `first_done: true` marks their end. `dropped` and `skipped` count lines the node left out to keep up. The stream ends when you close the response, or with a `log.ended` frame when the log goes away (`source_unavailable`) or the Hub stops renewing it (`list_unavailable`). [`process:logs`](/api/process/logs) follows a Process's journal the same way.
 
 ## Flow
 
@@ -43,7 +43,7 @@ The first frames carry the newest lines; `first_done: true` marks their end. `dr
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`.
 - Bounded snapshot reads (`follow=false`) go over NATS JetStream (`instance.logs` order and journaled receipt), redact stored `.env` values and shared secret patterns, and return `id`, `name`, `lines`, and `logs` without a request ID.
-- Replaced Reverb WebSocket channels and the three viewer-lease endpoints with one streaming HTTP response (`application/x-ndjson`) backed by NATS JetStream `log.streams_apply` orders and `orbit.logs.{node}.{stream}` frames; the open HTTP response is the lease, renewed by the Gateway every 15 s. Signed orders are being built.
+- Replaced Reverb WebSocket channels and the three viewer-lease endpoints with one streaming HTTP response (`application/x-ndjson`) backed by NATS JetStream `log.streams_apply` orders and `orbit.logs.{node}.{stream}` frames; the open HTTP response is the lease, renewed by the Hub every 15 s. Signed orders are being built.
 </Accordion>
 
 ## Error codes

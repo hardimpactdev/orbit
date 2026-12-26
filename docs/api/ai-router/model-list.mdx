@@ -5,10 +5,10 @@ openapi: "/openapi.json GET /api/v1/ai-router/models"
 description: "Inspect model IDs, family selections, released versions and operator pins in the latest AI Router snapshot."
 ---
 
-Use `GET /api/v1/ai-router/models` to see which release each family selects. Run the request from an [authenticated WireGuard peer with Gateway access](/api/overview#authentication).
+Use `GET /api/v1/ai-router/models` to see which release each family selects. Run the request from an [authenticated WireGuard peer with Hub access](/api/overview#authentication).
 
 ```bash
-curl -sS "$GATEWAY/api/v1/ai-router/models"
+curl -sS "$HUB/api/v1/ai-router/models"
 ```
 
 ## Read the catalog
@@ -73,6 +73,6 @@ With AI Router enabled, [MCP](/api/mcp/tools) also exposes `ai-router-model-list
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `409` | `extension.disabled`, `ai_router.disabled` | The extension is off or AI Router has no setup. |
 | `503` | `ai_router.snapshot_unavailable` | AI Router could not read the snapshot. |

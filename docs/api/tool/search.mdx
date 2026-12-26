@@ -8,7 +8,7 @@ description: "Find a package and choose a Tool Manager for a node."
 Search for a public package before [installing a Tool](/api/tool/install). Use public search terms only. The Hub sends the text to active public registries and keeps the node name and inventory local.
 
 ```sh
-curl "https://gateway.example/api/v1/tools/search?node=mac-1&q=ripgrep&limit=10"
+curl "https://hub.example/api/v1/tools/search?node=mac-1&q=ripgrep&limit=10"
 ```
 
 Supply a node and 1 to 128 characters of search text. Optionally select one searchable `manager` or set `limit` to 1 through 100 groups (default 20).

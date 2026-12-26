@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane I icon=server pill=core tone=amber
   %% lane GH icon=cloud pill=external tone=teal
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>task records
   participant I as Instance family<br/>instance.destroy
   participant GH as GitHub<br/>pull request
@@ -18,17 +18,17 @@ sequenceDiagram
   %%> - MCP: task-complete with task and optional force.
   Note over G: Authenticate and check the task<br/>switch · top-level · task lock · status
   %%> Checks:
-  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
+  %%> - WireGuard peer identity and Hub access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
   %%> - Another Operation holding the task lock returns 409 extension.busy.
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`)
   %%> - Accept waiting_for_review, completed, or active work with a recorded merge. Other states return 409 tasks.not_completable, including an unmerged correction still running or reviewing.
   %%> - a `waiting_for_review` task's pull request merged: `merged_at` is recorded, or GitHub reports the merge when it is not (`409 tasks.not_merged`); a task with no published pull request is refused the same way
   %%> - `force: true` never skips this check: it skips only the unsaved-work read below
   opt waiting_for_review with no recorded merge
-    G->>GH: Read the task's pull request<br/>Gateway's GitHub App
+    G->>GH: Read the task's pull request<br/>Hub's GitHub App
     GH-->>G: state · merged · merged_at
     %%> Checks:
-    %%> - the merged webhook may never have arrived (the Gateway was down, or the delivery failed), so `task:complete` asks GitHub before it refuses
+    %%> - the merged webhook may never have arrived (the Hub was down, or the delivery failed), so `task:complete` asks GitHub before it refuses
     %%> - only GitHub's own `merged` answer is a merge: a closed pull request is never taken for a merged one
     %%> - still open, or closed without merging (`409 tasks.not_merged`): an open pull request still needs its Instance for CI, review and conflict fixups, and a task whose pull request closed without merging ends with `task:cancel`
     %%> - merged into another branch than the Project's default (`409 tasks.not_merged`): the work is not on the default branch, as for the merged webhook
@@ -52,17 +52,17 @@ sequenceDiagram
       %%> - no export, push or pull request step runs: an approval that differs from the recorded publication, a record older than the merged head, and a `publish_failed` flag are all left behind, and the flag is cleared with the end
       G->>D: Invalidate the start attempt and cancel any running check<br/>find the Instance by recorded ID or reserved name
       %%> What it does:
-      %%> - finds a copy created just before a Gateway restart by its reserved name, even when its ID was never recorded
+      %%> - finds a copy created just before a Hub restart by its reserved name, even when its ID was never recorded
       opt the Instance exists
         alt merged and parked with no running wake, except a Mac with Project teardown steps
           G->>D: Finish without a task wake, slot claim or work read<br/>use the history saved at park
           %%> What it does:
           %%> - clear any queued completion and its wake request and release its slot. A running wake keeps the end until it resumes
         else force is not set
-          G->>I: Read its unsaved work<br/>task.work · Station GET /api/orbit/work · awake Instance only
+          G->>I: Read its unsaved work<br/>task.work · Conn Server GET /api/orbit/work · awake Instance only
           %%> What it does:
-          %%> - the Technician reads Station's snapshot with a read-only session within 20 s; it never wakes the Instance
-          %%> - Station's own `state` is not taken as proof: a checkout that is not a repository (`work: null`) and an empty list both read `clean` there, so the Gateway checks that the task checkout is reported and clean, and that no other checkout holds work
+          %%> - the Orbit Agent reads Conn Server's snapshot with a read-only session within 20 s; it never wakes the Instance
+          %%> - Conn Server's own `state` is not taken as proof: a checkout that is not a repository (`work: null`) and an empty list both read `clean` there, so the Hub checks that the task checkout is reported and clean, and that no other checkout holds work
           alt work is safe
             %%> - Commits reported as unpushed are safe only if confined to the current branch at the recorded published HEAD with no additional local work.
             I-->>G: Clean<br/>nothing unsaved
@@ -73,7 +73,7 @@ sequenceDiagram
             %%> What it does:
             %%> - the Operation ends and lets go of the task lock; the wake runs as its own Operation, and its end takes the task lock again and runs `task:complete` once more as `tasks.complete`, which reads the awake Instance
             %%> - After the wake, Orbit retries a failed work read for up to 30 seconds in the resumed step. The first answer decides the check, including any unsaved or unknown work.
-            %%> - a wake that fails or does not end within 60 s keeps the Instance as unknown work and flags `needs_attention` `unsaved_work`; no retry, Gateway start or later merge wakes it again for the same verb
+            %%> - a wake that fails or does not end within 60 s keeps the Instance as unknown work and flags `needs_attention` `unsaved_work`; no retry, Hub start or later merge wakes it again for the same verb
             %%> - reading the task never wakes it
           else unsaved, unknown or unreadable work
             G->>D: Keep the Instance and flag it<br/>needs_attention unsaved_work · what was found

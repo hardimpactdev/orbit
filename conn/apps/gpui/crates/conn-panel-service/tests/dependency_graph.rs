@@ -50,7 +50,7 @@ fn neither_crate_links_gpui_or_cef() {
             );
             assert!(
                 !name.starts_with("conn-app") && !name.starts_with("conn-panel-browser"),
-                "{package} links Commander code: {line}"
+                "{package} links Conn code: {line}"
             );
         }
     }

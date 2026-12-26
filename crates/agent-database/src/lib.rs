@@ -74,7 +74,7 @@ fn valid_name_max(name: &str, max: usize) -> bool {
     (1..=max).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// A server slug as the Gateway admits it: lowercase letters or digits, words joined by single hyphens, at most 63
+/// A server slug as the Hub admits it: lowercase letters or digits, words joined by single hyphens, at most 63
 /// bytes. It names a Docker volume.
 fn valid_slug(slug: &str) -> bool {
     (1..=63).contains(&slug.len())
@@ -162,14 +162,14 @@ fn salt() -> Result<[u8; 16], String> {
 
 /// Params `{driver: "pgsql"|"mysql"|"redis", slug, tag, port, address, password, ...}`: `slug`
 /// names the server's container and data volume, `address` is the node's private IPv4 address,
-/// `password` is the admin password the Gateway keeps encrypted. Runs the server as Orbit's
+/// `password` is the admin password the Hub keeps encrypted. Runs the server as Orbit's
 /// `database_server.create` does ([`database::run_server`] / [`valkey::server_create`]): published
 /// on `address`, the Instance bridge when present, and the optional LAN address when the firewall
 /// scopes it to its subnet. Answers the addresses and reported server version, never the password.
 ///
 /// A server that runs and answers is recorded active on the node ([`database::update_active`]). A first create that
-/// fails is not, so the database role never starts its container. The Gateway rebinds an active server with this
-/// action too; when that fails the server stays active on the node, as it does in the Gateway's record, so it stays
+/// fails is not, so the database role never starts its container. The Hub rebinds an active server with this
+/// action too; when that fails the server stays active on the node, as it does in the Hub's record, so it stays
 /// watched and reachable.
 pub fn server_create(
     settings: &Settings<'_>,
@@ -951,7 +951,7 @@ mod tests {
 
         record_create(path, "main", true).unwrap();
 
-        // The Gateway rebinds `main`, and the create fails.
+        // The Hub rebinds `main`, and the create fails.
         record_create(path, "main", false).unwrap();
         assert_eq!(
             database::read_active(path).unwrap(),
@@ -1129,7 +1129,7 @@ mod tests {
                 .is_err()
         );
 
-        // A create that stopped after the login was made (the Gateway recorded no user) succeeds on retry.
+        // A create that stopped after the login was made (the Hub recorded no user) succeeds on retry.
         let retry_verifier = scram("retry-pw", &salt().unwrap());
         t.admin_exec(
             "shop",

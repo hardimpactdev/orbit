@@ -28,7 +28,7 @@ const CONTEXT_LEFT: &str = "diff-code.0.0.0.left";
 
 fn source() -> PullRequestDiffSource {
     PullRequestDiffSource {
-        environment_id: "env-station".to_owned(),
+        environment_id: "env-conn-server".to_owned(),
         project_id: "project-conn".to_owned(),
         host: "github.com".to_owned(),
         expected_account_id: None,
@@ -45,7 +45,7 @@ fn source() -> PullRequestDiffSource {
 
 fn candidate(thread: &str) -> DefinitionCandidate {
     DefinitionCandidate {
-        environment_id: "env-station".to_owned(),
+        environment_id: "env-conn-server".to_owned(),
         thread_id: thread.to_owned(),
         repository: Some(identity("github.com/nckrtl/conn", None)),
     }
@@ -62,32 +62,32 @@ fn loader() -> PullRequestContentsLoader {
     })
 }
 
-/// A Station double: records each lookup and answers with `reply`, as `conn-client` hands it
+/// A Conn Server double: records each lookup and answers with `reply`, as `conn-client` hands it
 /// over (an unverified answer is already an empty list there).
 #[derive(Default)]
-struct Station {
+struct ConnServer {
     requests: RefCell<Vec<(DefinitionRequest, bool)>>,
     reply: RefCell<Vec<DefinitionTarget>>,
 }
 
-impl Station {
+impl ConnServer {
     fn verified() -> Rc<Self> {
-        let station = Rc::new(Self::default());
-        station.reply.borrow_mut().push(DefinitionTarget {
+        let conn_server = Rc::new(Self::default());
+        conn_server.reply.borrow_mut().push(DefinitionTarget {
             path: "app/Models/User.php".to_owned(),
             lines: SourceLines {
                 start_line: 9,
                 end_line: 40,
             },
         });
-        station
+        conn_server
     }
 
     fn lookup(self: &Rc<Self>) -> PullRequestDefinitionLookup {
-        let station = Rc::clone(self);
+        let conn_server = Rc::clone(self);
         PullRequestDefinitionLookup::new(move |request, hover| {
-            station.requests.borrow_mut().push((request, hover));
-            let reply = station.reply.borrow().clone();
+            conn_server.requests.borrow_mut().push((request, hover));
+            let reply = conn_server.reply.borrow().clone();
             Box::pin(async move { Ok(reply) })
         })
     }
@@ -195,11 +195,11 @@ impl Fixture {
 }
 
 fn definitions(
-    station: &Rc<Station>,
+    conn_server: &Rc<ConnServer>,
     candidates: Vec<DefinitionCandidate>,
 ) -> PullRequestDefinitions {
     PullRequestDefinitions {
-        lookup: station.lookup(),
+        lookup: conn_server.lookup(),
         candidates,
     }
 }
@@ -216,15 +216,15 @@ fn user_location() -> SourceLocation {
 
 #[gpui_kit::test]
 fn cmd_hover_then_click_navigates_at_the_head_revision(cx: &mut TestAppContext) {
-    let station = Station::verified();
+    let conn_server = ConnServer::verified();
     let f = open(
         cx,
         source(),
-        Some(definitions(&station, vec![candidate("thread-1")])),
+        Some(definitions(&conn_server, vec![candidate("thread-1")])),
     );
 
     f.cmd_hover(cx, ADDED);
-    let requests = station.requests();
+    let requests = conn_server.requests();
     assert_eq!(requests.len(), 1, "one hover lookup");
     let (request, hover) = &requests[0];
     assert!(*hover, "Cmd-hover asks with mode=hover");
@@ -244,7 +244,7 @@ fn cmd_hover_then_click_navigates_at_the_head_revision(cx: &mut TestAppContext) 
 
     // The resolved hover answers the click without asking again.
     f.cmd_click(cx, ADDED);
-    assert_eq!(station.requests().len(), 1);
+    assert_eq!(conn_server.requests().len(), 1);
     assert_eq!(
         f.events(),
         vec![DiffPanelEvent::Definition {
@@ -256,15 +256,15 @@ fn cmd_hover_then_click_navigates_at_the_head_revision(cx: &mut TestAppContext) 
 
 #[gpui_kit::test]
 fn a_cmd_click_without_a_hover_asks_for_the_first_definition(cx: &mut TestAppContext) {
-    let station = Station::verified();
+    let conn_server = ConnServer::verified();
     let f = open(
         cx,
         source(),
-        Some(definitions(&station, vec![candidate("thread-1")])),
+        Some(definitions(&conn_server, vec![candidate("thread-1")])),
     );
     // A context row in the unified view reads the head at its new line.
     f.cmd_click(cx, CONTEXT);
-    let requests = station.requests();
+    let requests = conn_server.requests();
     let (request, hover) = requests.last().expect("a lookup");
     assert!(!*hover, "Cmd-click asks with mode=first");
     assert_eq!(request.query.line, 1);
@@ -278,16 +278,16 @@ fn a_cmd_click_without_a_hover_asks_for_the_first_definition(cx: &mut TestAppCon
 
 #[gpui_kit::test]
 fn the_split_left_side_reads_the_base_revision(cx: &mut TestAppContext) {
-    let station = Station::verified();
+    let conn_server = ConnServer::verified();
     let f = open(
         cx,
         source(),
-        Some(definitions(&station, vec![candidate("thread-1")])),
+        Some(definitions(&conn_server, vec![candidate("thread-1")])),
     );
     f.panel.update(cx, |panel, cx| panel.toggle_view_mode(cx));
     f.render(cx);
     f.cmd_hover(cx, CONTEXT_LEFT);
-    let requests = station.requests();
+    let requests = conn_server.requests();
     let (request, _) = requests.last().expect("a lookup");
     assert_eq!(request.query.line, 1);
     assert_eq!(request.expected_head_sha.as_deref(), Some(BASE));
@@ -296,15 +296,15 @@ fn the_split_left_side_reads_the_base_revision(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn an_unverified_answer_suppresses_hover_and_click(cx: &mut TestAppContext) {
-    // An older Station, or a checkout at another commit: conn-client hands over no target.
-    let station = Rc::new(Station::default());
+    // An older Conn Server, or a checkout at another commit: conn-client hands over no target.
+    let conn_server = Rc::new(ConnServer::default());
     let f = open(
         cx,
         source(),
-        Some(definitions(&station, vec![candidate("thread-1")])),
+        Some(definitions(&conn_server, vec![candidate("thread-1")])),
     );
     f.cmd_hover(cx, ADDED);
-    assert_eq!(station.requests().len(), 1);
+    assert_eq!(conn_server.requests().len(), 1);
     assert_eq!(
         f.hover_state(cx),
         Some((
@@ -313,7 +313,7 @@ fn an_unverified_answer_suppresses_hover_and_click(cx: &mut TestAppContext) {
         ))
     );
     f.cmd_click(cx, ADDED);
-    assert_eq!(station.requests().len(), 2, "the click asks once more");
+    assert_eq!(conn_server.requests().len(), 2, "the click asks once more");
     assert!(f.events().is_empty(), "nothing navigates");
 }
 
@@ -327,11 +327,11 @@ fn no_or_ambiguous_threads_never_look_up(cx: &mut TestAppContext) {
             ..candidate("thread-1")
         }],
     ] {
-        let station = Station::verified();
-        let f = open(cx, source(), Some(definitions(&station, candidates)));
+        let conn_server = ConnServer::verified();
+        let f = open(cx, source(), Some(definitions(&conn_server, candidates)));
         f.cmd_hover(cx, ADDED);
         f.cmd_click(cx, ADDED);
-        assert!(station.requests().is_empty(), "no thread is chosen");
+        assert!(conn_server.requests().is_empty(), "no thread is chosen");
         assert!(f.hover_state(cx).is_none());
         assert!(f.events().is_empty());
     }
@@ -339,11 +339,11 @@ fn no_or_ambiguous_threads_never_look_up(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn removed_rows_plain_pointers_and_non_php_files_never_look_up(cx: &mut TestAppContext) {
-    let station = Station::verified();
+    let conn_server = ConnServer::verified();
     let f = open(
         cx,
         source(),
-        Some(definitions(&station, vec![candidate("thread-1")])),
+        Some(definitions(&conn_server, vec![candidate("thread-1")])),
     );
     f.cmd_hover(cx, REMOVED);
     f.cmd_click(cx, REMOVED);
@@ -357,26 +357,26 @@ fn removed_rows_plain_pointers_and_non_php_files_never_look_up(cx: &mut TestAppC
     .expect("plain pointer");
     cx.executor().advance_clock(Duration::from_millis(120));
     cx.run_until_parked();
-    assert!(station.requests().is_empty());
+    assert!(conn_server.requests().is_empty());
     assert!(f.events().is_empty());
 
     let mut rust = source();
     rust.old_path = "src/lib.rs".to_owned();
     rust.new_path = "src/lib.rs".to_owned();
-    let station = Station::verified();
+    let conn_server = ConnServer::verified();
     let f = open(
         cx,
         rust,
-        Some(definitions(&station, vec![candidate("thread-1")])),
+        Some(definitions(&conn_server, vec![candidate("thread-1")])),
     );
     f.cmd_click(cx, ADDED);
-    assert!(station.requests().is_empty());
+    assert!(conn_server.requests().is_empty());
     assert!(f.events().is_empty());
 }
 
 #[gpui_kit::test]
 fn binary_files_and_panels_without_definitions_draw_no_code_targets(cx: &mut TestAppContext) {
-    let station = Station::verified();
+    let conn_server = ConnServer::verified();
     let f = open(cx, source(), None);
     assert!(!f.has_cell(cx, ADDED), "plain rows without definitions");
 
@@ -385,19 +385,19 @@ fn binary_files_and_panels_without_definitions_draw_no_code_targets(cx: &mut Tes
     let f = open(
         cx,
         binary,
-        Some(definitions(&station, vec![candidate("thread-1")])),
+        Some(definitions(&conn_server, vec![candidate("thread-1")])),
     );
     assert!(!f.has_cell(cx, ADDED));
-    assert!(station.requests().is_empty());
+    assert!(conn_server.requests().is_empty());
 }
 
 #[gpui_kit::test]
 fn closing_or_reopening_the_file_drops_its_definitions(cx: &mut TestAppContext) {
-    let station = Station::verified();
+    let conn_server = ConnServer::verified();
     let f = open(
         cx,
         source(),
-        Some(definitions(&station, vec![candidate("thread-1")])),
+        Some(definitions(&conn_server, vec![candidate("thread-1")])),
     );
     assert!(f.has_cell(cx, ADDED));
     f.panel.update(cx, |panel, cx| {
@@ -412,10 +412,16 @@ fn closing_or_reopening_the_file_drops_its_definitions(cx: &mut TestAppContext) 
         "the shell sets them again for a new file"
     );
     f.panel.update(cx, |panel, cx| {
-        panel.set_pull_request_definitions(Some(definitions(&station, vec![candidate("t")])), cx);
+        panel.set_pull_request_definitions(
+            Some(definitions(&conn_server, vec![candidate("t")])),
+            cx,
+        );
         panel.close_pull_request_diff(cx);
         // Nothing to resolve in without a pull request file.
-        panel.set_pull_request_definitions(Some(definitions(&station, vec![candidate("t")])), cx);
+        panel.set_pull_request_definitions(
+            Some(definitions(&conn_server, vec![candidate("t")])),
+            cx,
+        );
     });
     assert!(
         f.panel

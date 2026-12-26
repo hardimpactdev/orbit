@@ -9,10 +9,10 @@ sequenceDiagram
   %% lane A icon=server pill=executes tone=amber
   %% lane I icon=workflow pill=runner tone=teal
   participant C as HTTP<br/>API client
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant GH as GitHub Actions<br/>Scale Set API
-  participant A as Technician<br/>orbit-agent
+  participant A as Orbit Agent<br/>orbit-agent
   participant I as Incus<br/>orbit-ci profile
   C->>G: Start bounded single-job Scale Set proof<br/>POST /api/v1/ci/scaleset/proof
   %%> Request:
@@ -22,7 +22,7 @@ sequenceDiagram
   %%> - rejects unknown fields and accepts no secrets, tokens, keys, or JIT config
   Note over G: Admit WireGuard peer, validate dual-scope pins, node & App, claim Max-1 slot<br/>403 · 404 · 409 · 422
   %%> Checks:
-  %%> - requires WireGuard peer identity with Gateway authority (`403 node_access.required`)
+  %%> - requires WireGuard peer identity with Hub authority (`403 node_access.required`)
   %%> - public organization scope enforces approved organization (`hardimpactdev`), installation (`164772419`), repository (`hardimpactdev/orbit`), repository ID (`1486801149`), unique `orbit-ci-*` name, workflow path, ref, 40-hex head SHA, run ID, attempt, job name, optional positive `job_id`, image fingerprint, limits, and timeout bounds (`422 validation.failed`)
   %%> - private repository scope allows zero silent defaults and requires exact pins: node `sabre`, organization `hardimpactdev`, installation `164772419`, repository `hardimpactdev/orbit-ci-sabre-proof-20261215`, positive pinned `repository_id` (`1498393018`), `scale_set_name` (`orbit-ci-sabre-6ca419be`), `workflow_path` (`.github/workflows/orbit-sabre-proof.yml`), `git_ref` (`refs/heads/main`), `head_sha` (`7f53dbc7aafed29125647916abdd3726c6df9efc`), `job_name` (`sabre-proof-6ca419be`), `run_attempt` (`1`), and positive numeric `job_id` (`422 validation.failed` on any omission or pin drift)
   %%> - verifies target node exists (`404 not_found`) and is an online Linux `app-dev` node with an active seal key (`409 ci.node_unavailable`)
@@ -70,12 +70,12 @@ sequenceDiagram
       %%> Sealed dispatch:
       %%> - when `JobAvailable` requires acquisition (`runnerRequestId > 0` only; never calls `acquirejobs` for zero), persists `AcquiringJob` (`runner_request_id`) and acquires via session `messageQueueAccessToken` (refreshing on `401`); direct `JobAssigned` skips acquisition and leaves nullable `ci_scaleset_proofs.runner_request_id` `NULL`
       %%> - deletes the processed queue message only after verification (and acquisition when required), persists `runner_name` and `container_name` (`GeneratingJit`), and verifies returned `runner.runnerScaleSetId`
-      %%> - wraps one-use `encodedJITConfig` in a libsodium-sealed `ci.scaleset_run` order bound to the selected Technician's X25519 key, persists `runner_id` and deterministic `order_id` (`DispatchingOrder`), and zeroizes transient JSON copies before awaiting completion
+      %%> - wraps one-use `encodedJITConfig` in a libsodium-sealed `ci.scaleset_run` order bound to the selected Orbit Agent's X25519 key, persists `runner_id` and deterministic `order_id` (`DispatchingOrder`), and zeroizes transient JSON copies before awaiting completion
       %%> - never writes secrets to SQLite, NATS plaintext, logs, diagnostics, or receipts
       G->>A: Send sealed ci.scaleset_run order (at-most-once journal)
       A->>I: Verify orbit-ci ACL & profile (refuse unowned/shared/drifted without mutation), verify image fingerprint & refuse existing name
       %%> Isolation & durability:
-      %%> - checks durable Technician state dir first (refuses if quarantined; startup reconciles only exact owned durable records and never sweeps foreign containers)
+      %%> - checks durable Orbit Agent state dir first (refuses if quarantined; startup reconciles only exact owned durable records and never sweeps foreign containers)
       %%> - if the `orbit-ci` ACL or profile already exists, inspects ownership marker, full allowed config/rules/devices, and `used_by` read-only and refuses without mutation on any drift or foreign usage
       %%> - egress-only ACL to bridge proxy port 3128, port/IPv4/MAC filtering, default reject both ways; `security.privileged=false`, `security.nesting=false`, isolated ID map, zero host mounts, CPU/memory/process/disk bounds
       A->>I: Persist durable intent, create & start container stamped with run identity & fingerprint, install root-owned bootstrap
@@ -87,7 +87,7 @@ sequenceDiagram
       A->>I: Verify run identity markers & fingerprint, force-stop, delete container & confirm absent
       A-->>G: Secret-free receipt (RunResult on success, or primary failure + explicit assignment-bound CleanupEvidence only when non-creation or read-back absence is verified)
       %%> Safe reconciliation boundaries (no blanket override):
-      %%> - Technician emits `CleanupEvidence` bound to `(run_id, container_name, runner_name, image_alias, image_fingerprint)` ONLY when it refused before `instance_create` on a clear store OR completed identity-checked deletion with read-back absence and removed durable intent
+      %%> - Orbit Agent emits `CleanupEvidence` bound to `(run_id, container_name, runner_name, image_alias, image_fingerprint)` ONLY when it refused before `instance_create` on a clear store OR completed identity-checked deletion with read-back absence and removed durable intent
       %%> - Hub NEVER infers container absence from error codes or classes alone; lost/uncertain replies, missing/mismatched evidence, identity mismatch, or incomplete teardown keep the proof quarantined with no blanket unlock override
       G->>GH: Wait bounded for full-batch JobCompleted ("succeeded") & private REST completion
       %%> Authoritative completion:
@@ -105,9 +105,9 @@ sequenceDiagram
     %%> - for pinned private repository scope only (`runner_group_id == 1`), `GET /_apis/runtime/runnerscalesets/{id}` HTTP `204 No Content` alone is NEVER proof of absence: Hub requires BOTH independent strict `200 OK` `ListRunnerScaleSets` (`runnerGroupId=1`, covering the whole repository scope) and strict `200 OK` `GetRunnerScaleSet` (`runnerGroupId=1` + exact `name`) to agree that neither persisted `scale_set_id` (including moved/renamed) nor `scale_set_name` (including same-name replacement) exists, rejecting missing/contradictory counts, malformed empty lists, invalid/duplicate entries, or any pagination/truncation header or field; public organization scope keeps fail-closed `204` behavior
     %%> - unconditionally verifies owned ephemeral runner absence (including after job success) via `/distributedtask/pools/0/agents`: looks up by `runner_id` (or persisted `runner_name` if interrupted during JIT generation), verifies exact `id`, `name`, and `runnerScaleSetId` before removing, and confirms read-back absence
     %%> - deletes owned Scale Set (never deleting on name alone or HTTP `204`) and confirms post-delete read-back absence using the same strict verification
-    G->>D: Mark Cleaned ONLY when Hub teardown & explicit assignment-bound Technician cleanup both verify (else Quarantine); preserve primary outcome
+    G->>D: Mark Cleaned ONLY when Hub teardown & explicit assignment-bound Orbit Agent cleanup both verify (else Quarantine); preserve primary outcome
     %%> Quarantine & Hub restart recovery:
-    %%> - incomplete Hub/Technician teardown, missing/mismatched `CleanupEvidence`, lost replies, or ownership ambiguity persist `Quarantined` and block new single-proof admission across restarts (`409 ci.scaleset_quarantined`, no blanket override) while preserving any primary execution/cancellation failure
-    %%> - on Gateway startup, `resume_interrupted_proof` reconciles any `ci.scaleset_proof` left `running` without replaying the proof, minting JIT config, or resending `ci.scaleset_run`: validates durable target pins, re-verifies live private visibility even before GitHub side effects, authenticates with scope-appropriate admin auth (repo-only for private), runs ownership-verified Hub teardown on exact persisted IDs, and marks `Cleaned` (`scaleset.interrupted_recovered`) only when both Hub and Technician sides verify clean (else `scaleset.quarantined`)
+    %%> - incomplete Hub/Orbit Agent teardown, missing/mismatched `CleanupEvidence`, lost replies, or ownership ambiguity persist `Quarantined` and block new single-proof admission across restarts (`409 ci.scaleset_quarantined`, no blanket override) while preserving any primary execution/cancellation failure
+    %%> - on Hub startup, `resume_interrupted_proof` reconciles any `ci.scaleset_proof` left `running` without replaying the proof, minting JIT config, or resending `ci.scaleset_run`: validates durable target pins, re-verifies live private visibility even before GitHub side effects, authenticates with scope-appropriate admin auth (repo-only for private), runs ownership-verified Hub teardown on exact persisted IDs, and marks `Cleaned` (`scaleset.interrupted_recovered`) only when both Hub and Orbit Agent sides verify clean (else `scaleset.quarantined`)
     %%> - a terminal failed, quarantined private Sabre pre-JIT proof (`hub_cleanup_verified=0`, `agent_cleanup_verified=1`, no JIT/order intent) can be reconciled via `POST /api/v1/ci/scaleset/proof/cleanup` (`ci/scaleset-proof-cleanup`) without altering the original failed Operation
   end

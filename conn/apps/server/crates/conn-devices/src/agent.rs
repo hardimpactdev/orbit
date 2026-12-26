@@ -138,7 +138,7 @@ pub(crate) fn prune_launchers(state_dir: &Path, live: &[String]) {
     }
 }
 
-/// How long a launcher's `close` may take (`release`, 15 s in T3).
+/// How long a launcher's `close` may take (`release`, 15 s in upstream).
 pub(crate) const RELEASE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Ends the agent-device session behind a launcher (`release`); best effort, within `timeout`.
@@ -243,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn quick_start_matches_t3() {
+    fn quick_start_matches_upstream() {
         let data = testdata();
         let cases = data["quickStarts"].as_array().cloned().unwrap_or_default();
         assert!(!cases.is_empty(), "cases");
@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn session_names_match_t3() {
+    fn session_names_match_upstream() {
         let data = testdata();
         for case in data["sessions"].as_array().cloned().unwrap_or_default() {
             let s = |k: &str| case[k].as_str().unwrap_or_default().to_owned();

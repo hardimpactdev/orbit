@@ -66,13 +66,13 @@ After any change to a CLI pin in `core.yaml`, also run the [managed CLI check](r
 
 - Start with the affected native replay. Keep existing fixtures, supported versions and capability assertions. Never weaken a check or accept a regression because a candidate fails.
 - Run isolated proofs on a dedicated Linux feature Instance. Verify source, platform and publisher integrity for control and candidate before you run either. If verification or isolation is unavailable, report the gap and stop at source review or replay for that item.
-- Use one Station build, identical synthetic loopback services, fresh disposable state, HOME, project and thread, dummy credentials and no external egress. Select the enabled `providerInstances[id]` entry and target it explicitly. Run a real turn, not only a handshake. Trace it to the child PID, resolved executable or module path, version and digest. Reject mismatches. Stop only processes you started and remove only your own files.
+- Use one Conn Server build, identical synthetic loopback services, fresh disposable state, HOME, project and thread, dummy credentials and no external egress. Select the enabled `providerInstances[id]` entry and target it explicitly. Run a real turn, not only a handshake. Trace it to the child PID, resolved executable or module path, version and digest. Reject mismatches. Stop only processes you started and remove only your own files.
 - **Label evidence precisely:** source review, native replay, stub conformance, isolated synthetic package proof, isolated stand-in router check, isolated managed CLI check, and unproven live behavior (credentials, real APIs, model quality). A handshake alone does not prove turn completion.
 - **Separate setup gaps from findings.** Exit `2`, missing fixtures, missing prerequisites and retired upstream adapters are setup or coverage gaps. A red comparison on a real launch, route or protocol change is a finding.
 
 ### Diagnose
 
-Find the first differing frame or state transition. When needed, probe the same official CLI, SDK or router directly, outside Station, on the same synthetic input. Repeat a failure once from clean state with a matched control. Rule out fixture drift, routing, auth, quota and outages before you call it a regression. A passing control and a failing candidate point to the candidate or to Conn's driver. A shared failure points to an existing defect or harness drift.
+Find the first differing frame or state transition. When needed, probe the same official CLI, SDK or router directly, outside Conn Server, on the same synthetic input. Repeat a failure once from clean state with a matched control. Rule out fixture drift, routing, auth, quota and outages before you call it a regression. A passing control and a failing candidate point to the candidate or to Conn's driver. A shared failure points to an existing defect or harness drift.
 
 ## Repair
 
@@ -113,7 +113,7 @@ An update that cannot be made to work stays on its old version. The other update
 One pull request for the whole list. Its body says:
 
 1. **Updates:** a table with each item, old and new version (or model ID), dist-tag or channel, and both digests where two families exist.
-2. **Checks:** per item, the exact commands, exit codes and evidence label. Name the Station build, the control and candidate identities and the platform.
+2. **Checks:** per item, the exact commands, exit codes and evidence label. Name the Conn Server build, the control and candidate identities and the platform.
 3. **Repairs:** each defect, its cause, the fix and its regression test.
 4. **Left out:** each item kept on its old version, and why.
 5. **AI Router:** the Claude Code version the router reports, and for each new Claude model its documented minimum.
@@ -141,13 +141,13 @@ Proofs exercise Conn's own drivers. Each driver talks to the official CLI or SDK
 The [streaming architecture](../../../conn/docs/concepts/streaming-and-vnext-architecture.mdx) and [providers concept](../../../conn/docs/concepts/providers.mdx) give the detail. Check a finding against these parts before you blame a vendor:
 
 - `conn-engine` keeps live previews in memory (`LivePreviewHub`) and each thread in a RAM `ThreadActor`. Settled turns go to `turns-v3.sqlite`. Outputs over 8 KiB go to content-addressed cold packs in `<state-dir>/packs/`. `engine.sqlite` stays the durable store for WS v2 clients.
-- The wire is binary WS v3 and certificate-pinned QUIC with three prioritized streams. Orbit's Incus guests reach Station over TCP only and set `CONN_QUIC=0`.
+- The wire is binary WS v3 and certificate-pinned QUIC with three prioritized streams. Orbit's Incus guests reach Conn Server over TCP only and set `CONN_QUIC=0`.
 - The presence-driven `WarmPool` (`CONN_WARM_POOL`) keeps standby CLIs only while a client is connected.
 - A restart keeps the socket through systemd activation (`LISTEN_FDS=1`) and closes WebSockets with `1012 Service Restart`.
 
-### Station binaries
+### Conn Server binaries
 
 Prove the binary that actually runs. Trace its PID to `/proc/<pid>/exe` and check its SHA-256.
 
 - **Standalone host:** `/opt/conn-server/current/conn-server`, a link into that host's own `/opt/conn-server/releases/<build>`. Tagged `conn-server-v*` releases serve hosts outside Orbit.
-- **Orbit Instances:** the revision-addressed shared runtime `/opt/orbit-runtime/conn-server/current/conn-server`, mounted read-only into each guest. The Gateway delivers a `StationPin` (commit, SHA-256 and a presigned URL) for a `builds-main` build kept in UpCloud S3 release storage. The agent publishes it at `/opt/orbit-runtime/conn-server/<commit>` and moves `current`.
+- **Orbit Instances:** the revision-addressed shared runtime `/opt/orbit-runtime/conn-server/current/conn-server`, mounted read-only into each guest. The Hub delivers a `ConnServerPin` (commit, SHA-256 and a presigned URL) for a `builds-main` build kept in UpCloud S3 release storage. The agent publishes it at `/opt/orbit-runtime/conn-server/<commit>` and moves `current`.

@@ -1,7 +1,7 @@
 //! `orbit-hub hub-restore`: recreates the Hub's SQLite database on a new host from one encrypted
 //! Hub backup in private S3.
 //!
-//! It runs before `Config::from_env`, so it needs no database, no running Gateway and no NATS, and
+//! It runs before `Config::from_env`, so it needs no database, no running Hub and no NATS, and
 //! never reaches Operation recovery. Every secret comes from the environment: the backup key
 //! ([`hub_backup::KEY_ENV`]) and the read-only recovery credentials ([`ENDPOINT_ENV`] and the
 //! variables beside it). None is accepted as an argument and none is printed.
@@ -59,7 +59,7 @@ ORBIT_HUB_BACKUP_S3_BUCKET, ORBIT_HUB_BACKUP_S3_REGION, ORBIT_HUB_BACKUP_S3_ACCE
 ORBIT_HUB_BACKUP_S3_SECRET_ACCESS_KEY from the environment, never from arguments.
 
   --generation       latest, previous or a backup ID; there is no fallback between them
-  --database         the new Gateway's ORBIT_DB; it, its -wal and its -shm must not exist,
+  --database         the new Hub's ORBIT_DB; it, its -wal and its -shm must not exist,
                      nor gateway.db beside hub.db (or the reverse)
   --serving-node     the new serving host's node name (with --serving-address)
   --serving-address  the new serving host's WireGuard address (with --serving-node)
@@ -189,7 +189,7 @@ fn valid_node(node: &str) -> anyhow::Result<String> {
     Ok(node.to_owned())
 }
 
-/// Canonicalizes an address as the Gateway stores `nodes.wireguard_ip`: a unicast host address,
+/// Canonicalizes an address as the Hub stores `nodes.wireguard_ip`: a unicast host address,
 /// inside `network` when one is configured.
 fn valid_address(raw: &str, network: Option<WireGuardNetwork>) -> anyhow::Result<String> {
     let address = if let Some(network) = network {
@@ -222,7 +222,7 @@ fn wireguard_network() -> anyhow::Result<Option<WireGuardNetwork>> {
     }
 }
 
-/// The serving identity this host's Gateway environment already names, when it names one. Used
+/// The serving identity this host's Hub environment already names, when it names one. Used
 /// only to refuse a restore that would not match it, never to pick an identity.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct HostIdentity(pub(crate) Option<ServingIdentity>);
@@ -354,7 +354,7 @@ impl Target {
     }
 
     /// Refuses when the database, its `-wal` or its `-shm` exists, even as a dangling link, or when
-    /// the directory holds the Hub's database under its other name: the Gateway would refuse to start.
+    /// the directory holds the Hub's database under its other name: the Hub would refuse to start.
     fn refuse_existing(&self) -> anyhow::Result<()> {
         for path in self.sidecars() {
             match fs::symlink_metadata(&path) {
@@ -575,7 +575,7 @@ async fn rewrite_serving(
 }
 
 /// Folds any write-ahead log into the staged file and leaves it in rollback-journal mode, so the
-/// single renamed file is the whole database. The Gateway switches it to WAL when it opens it.
+/// single renamed file is the whole database. The Hub switches it to WAL when it opens it.
 fn settle(staged: &Path) -> anyhow::Result<()> {
     let conn = Connection::open(staged).context("open the staged database")?;
     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))

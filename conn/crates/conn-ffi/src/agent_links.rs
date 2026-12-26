@@ -13,9 +13,9 @@
 //!   resolves links whose task is known, so nothing is sent to Hub and no environment-to-task
 //!   lookup is made.
 //! - [`FfiAgentLinkError`] mirrors [`AgentLinkError`]: never a revocation, never a reason to wake,
-//!   read a cached environment or contact a Station.
+//!   read a cached environment or contact a Conn Server.
 //!
-//! The resolver sends passive `GET` reads only, on the core's Gateway transport.
+//! The resolver sends passive `GET` reads only, on the core's Hub transport.
 
 use conn_orbit::tasks::{AgentRole, ConversationRef};
 use conn_orbit::{
@@ -81,10 +81,10 @@ impl From<AgentRole> for FfiAgentLinkRole {
 /// Where a task-agent link stands. Mirrors [`AgentLinkDisposition`], plus the bare-link case.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiAgentLinkDisposition {
-    /// Open the conversation on its Station: Hub confirmed it awake, ready and usable just now.
+    /// Open the conversation on its Conn Server: Hub confirmed it awake, ready and usable just now.
     Live { link: FfiLiveAgentLink },
     /// Open the history Hub kept in the hosted Tasks history. Never wake the Instance or contact
-    /// its Station for it.
+    /// its Conn Server for it.
     History { history: FfiAgentLinkHistory },
     /// Hub refused this caller. Clear what the link showed.
     Revoked { revocation: FfiAgentLinkRevocation },
@@ -92,14 +92,14 @@ pub enum FfiAgentLinkDisposition {
     NotTaskAgent,
 }
 
-/// A conversation Hub confirmed reachable on the task's own usable Station.
+/// A conversation Hub confirmed reachable on the task's own usable Conn Server.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiLiveAgentLink {
     pub task_id: i64,
     /// `None` for a child thread Hub knows only by its attempt.
     pub agent_id: Option<i64>,
     pub role: Option<FfiAgentLinkRole>,
-    /// The task's Station, which is also the conversation's environment.
+    /// The task's Conn Server, which is also the conversation's environment.
     pub environment_id: String,
     pub thread_id: String,
 }
@@ -116,7 +116,7 @@ impl From<LiveAgentLink> for FfiLiveAgentLink {
     }
 }
 
-/// Why the link opens history and not the Station. Mirrors [`AgentLinkHistoryReason`].
+/// Why the link opens history and not the Conn Server. Mirrors [`AgentLinkHistoryReason`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum FfiAgentLinkHistoryReason {
     /// The task never started, so it has no Instance.
@@ -125,9 +125,9 @@ pub enum FfiAgentLinkHistoryReason {
     Asleep,
     /// The Instance was removed, or the task is done without one.
     Gone,
-    /// Hub did not confirm the Instance awake, set up and serving a usable Station.
+    /// Hub did not confirm the Instance awake, set up and serving a usable Conn Server.
     NotReady,
-    /// The conversation lives on an environment the task's Station no longer is.
+    /// The conversation lives on an environment the task's Conn Server no longer is.
     StaleEnvironment,
     /// The agent has no conversation Hub can link.
     NoConversation,
@@ -359,7 +359,7 @@ impl From<AgentLinkDisposition> for FfiAgentLinkDisposition {
 }
 
 /// A link that could not be resolved. Mirrors [`AgentLinkErrorKind`]; none of these mean the link
-/// is revoked, and none allow a wake, a cached environment or a Station call in its place.
+/// is revoked, and none allow a wake, a cached environment or a Conn Server call in its place.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum FfiAgentLinkError {
     /// No answer, a timeout, or a 5xx or other unexpected status. Retryable.
@@ -425,7 +425,7 @@ fn shared_target(target: FfiAgentLinkTarget) -> Result<Option<AgentLinkTarget>, 
 
 #[uniffi::export]
 impl OrbitCore {
-    /// Asks Hub where a task-agent link stands, before any linked store, Station connection or
+    /// Asks Hub where a task-agent link stands, before any linked store, Conn Server connection or
     /// wake. Sends passive `GET` reads only, and none for a bare link
     /// ([`FfiAgentLinkDisposition::NotTaskAgent`]). Dropping the call aborts its reads, so a newer
     /// link can supersede an older one.
@@ -457,19 +457,19 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use conn_orbit::gateway::{GatewayError, GatewayMethod, GatewayRequest, GatewayResponse};
+    use conn_orbit::hub::{HubError, HubMethod, HubRequest, HubResponse};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::orbit::tests::MockGateway;
+    use crate::orbit::tests::MockHub;
 
     const ENV: &str = "env-81";
     const THREAD: &str = "thread-impl";
 
-    /// A Hub answering by path that records every request, to prove no wake or Station call.
+    /// A Hub answering by path that records every request, to prove no wake or Conn Server call.
     struct Hub {
         orbit: Arc<OrbitCore>,
-        seen: Arc<Mutex<Vec<GatewayRequest>>>,
+        seen: Arc<Mutex<Vec<HubRequest>>>,
     }
 
     impl Hub {
@@ -485,17 +485,17 @@ mod tests {
         ) -> Self {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let log = Arc::clone(&seen);
-            let gateway = MockGateway::new(move |request: GatewayRequest| {
+            let hub = MockHub::new(move |request: HubRequest| {
                 let answer = if down {
-                    Err(GatewayError::Network("ECONNREFUSED".to_owned()))
+                    Err(HubError::Network("ECONNREFUSED".to_owned()))
                 } else if request.path.ends_with("/history") && !pages.is_empty() {
                     let cursor = request.query.get("cursor").cloned().unwrap_or_default();
                     Ok(pages.get(&cursor).map_or(
-                        GatewayResponse {
+                        HubResponse {
                             status: 500,
                             body: "{}".to_owned(),
                         },
-                        |page| GatewayResponse {
+                        |page| HubResponse {
                             status: 200,
                             body: page.to_string(),
                         },
@@ -505,7 +505,7 @@ mod tests {
                         500,
                         json!({"error": {"code": "unrouted", "message": "No route."}}),
                     ));
-                    Ok(GatewayResponse {
+                    Ok(HubResponse {
                         status,
                         body: body.to_string(),
                     })
@@ -514,7 +514,7 @@ mod tests {
                 answer
             });
             Self {
-                orbit: OrbitCore::with_transport(gateway).expect("OrbitCore"),
+                orbit: OrbitCore::with_transport(hub).expect("OrbitCore"),
                 seen,
             }
         }
@@ -526,27 +526,27 @@ mod tests {
             futures::executor::block_on(self.orbit.resolve_agent_link(target))
         }
 
-        fn seen(&self) -> Vec<GatewayRequest> {
+        fn seen(&self) -> Vec<HubRequest> {
             self.seen.lock().expect("seen").clone()
         }
 
-        /// Only passive Hub reads: no wake, no Station session, no environment call, no write.
+        /// Only passive Hub reads: no wake, no Conn Server session, no environment call, no write.
         fn assert_passive(&self) {
             for request in self.seen() {
-                assert_eq!(request.method, GatewayMethod::Get, "{request:?}");
+                assert_eq!(request.method, HubMethod::Get, "{request:?}");
                 assert!(request.root, "{request:?}");
                 assert!(!request.path.contains("/wake"), "{request:?}");
                 assert!(!request.path.contains("/session"), "{request:?}");
                 assert!(!request.path.starts_with("/environments"), "{request:?}");
                 assert!(
-                    conn_orbit::gateway::checked_url(&request).is_ok(),
+                    conn_orbit::hub::checked_url(&request).is_ok(),
                     "not allowlisted: {request:?}"
                 );
             }
         }
     }
 
-    fn task(power: &str, setup: &str, station: &str) -> Value {
+    fn task(power: &str, setup: &str, conn_server: &str) -> Value {
         json!({ "data": {
             "id": 42,
             "project": { "id": 7, "slug": "shop", "name": "shop" },
@@ -555,7 +555,7 @@ mod tests {
             "brief": "",
             "status": "running",
             "subtasks": [],
-            "hub": { "power": power, "setup": setup, "conn_server": station, "available_actions": [] }
+            "hub": { "power": power, "setup": setup, "conn_server": conn_server, "available_actions": [] }
         }})
     }
 
@@ -633,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_links_live_opens_the_confirmed_station_conversation() {
+    fn agent_links_live_opens_the_confirmed_conn_server_conversation() {
         let hub = Hub::new(
             routes(
                 task("awake", "ready", "usable"),
@@ -731,7 +731,7 @@ mod tests {
             hub.assert_passive();
         }
 
-        // An agent with no linkable conversation on a Station Hub did not confirm usable.
+        // An agent with no linkable conversation on a Conn Server Hub did not confirm usable.
         let hub = Hub::new(
             routes(
                 task("awake", "ready", "unknown"),
@@ -752,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_links_revoked_never_reaches_the_station() {
+    fn agent_links_revoked_never_reaches_the_conn_server() {
         for (status, code, reason) in [
             (
                 401,

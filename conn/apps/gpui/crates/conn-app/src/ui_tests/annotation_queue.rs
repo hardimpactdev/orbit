@@ -18,7 +18,7 @@ use super::{
     kitchen_sink_shell, kitchen_sink_thread, mount_app, open_thread_browser, render_frames,
     settle_timeline,
 };
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::chat::ChatView;
 use crate::panels::annotations::{AnnotationAction, CreateReply};
 
@@ -603,7 +603,7 @@ fn dispatches(log: &[Seen]) -> Vec<Value> {
 
 struct Mounted {
     window: AnyWindowHandle,
-    app: Entity<ConnApp>,
+    app: Entity<ConnMacApp>,
     chat: Entity<ChatView>,
 }
 
@@ -1000,7 +1000,7 @@ fn open_draft_browser(cx: &mut TestAppContext, mounted: &Mounted) -> conn_state:
 }
 
 /// A new-thread draft's pins are saved in its project with its `sourceDraftId`, and its launch
-/// names the same `sourceDraftId` so Station moves them onto the new thread. The launch queues
+/// names the same `sourceDraftId` so Conn Server moves them onto the new thread. The launch queues
 /// nothing: no `annotations.enqueue`. A draft cannot claim, as it has no thread yet.
 #[gpui_kit::test]
 fn draft_pins_are_saved_and_its_launch_queues_nothing(cx: &mut TestAppContext) {
@@ -1060,7 +1060,7 @@ fn draft_pins_are_saved_and_its_launch_queues_nothing(cx: &mut TestAppContext) {
     assert_eq!(
         source_draft.as_deref(),
         Some(draft.as_str()),
-        "the launch names the same `sourceDraftId` as the draft's pins, so Station moves them \
+        "the launch names the same `sourceDraftId` as the draft's pins, so Conn Server moves them \
          onto the new thread"
     );
     log.extend(quiet(cx, &seen));
@@ -1133,7 +1133,7 @@ impl gpui_kit::Render for QueueFixture {
     }
 }
 
-pub(crate) fn queue_window(app: &Entity<ConnApp>, cx: &mut gpui_kit::App) -> AnyWindowHandle {
+pub(crate) fn queue_window(app: &Entity<ConnMacApp>, cx: &mut gpui_kit::App) -> AnyWindowHandle {
     let app = app.read(cx);
     let tab = app
         .right_panel_tabs()
@@ -2047,7 +2047,7 @@ fn annotation_queue_a_panel_without_a_thread_opens_no_task_preview(cx: &mut Test
 /// The Orbit Project every managed environment in these tests serves.
 const ORBIT_PROJECT: i64 = 78;
 /// The id the primary server reports for itself (its Orbit target id differs).
-const PRIMARY_SERVER_ID: &str = "station-main";
+const PRIMARY_SERVER_ID: &str = "conn-server-main";
 /// The kitchen sink project's folder: the folder the primary server serves.
 const PRIMARY_ROOT: &str = "/tmp/conn-gpui-parity";
 
@@ -2091,13 +2091,13 @@ fn linked_project_shell(root: &str, threads: &[(&str, &str)]) -> conn_state::She
     shell
 }
 
-/// One `annotation:reassign` the fake Gateway saw: its path and body.
+/// One `annotation:reassign` the fake Hub saw: its path and body.
 type SeenMove = (String, Value);
 
-/// The Orbit Gateway Move to… talks to in these tests: it records each request and answers
+/// The Orbit Hub Move to… talks to in these tests: it records each request and answers
 /// with `answer`.
 struct FakeHub {
-    answer: std::sync::Mutex<Result<(u16, Value), conn_desktop::orbit::GatewayError>>,
+    answer: std::sync::Mutex<Result<(u16, Value), conn_desktop::orbit::HubError>>,
     seen: std::sync::Mutex<Vec<SeenMove>>,
 }
 
@@ -2109,7 +2109,7 @@ impl FakeHub {
         })
     }
 
-    fn answer(&self, answer: Result<(u16, Value), conn_desktop::orbit::GatewayError>) {
+    fn answer(&self, answer: Result<(u16, Value), conn_desktop::orbit::HubError>) {
         *self.answer.lock().expect("answer lock") = answer;
     }
 
@@ -2118,13 +2118,13 @@ impl FakeHub {
     }
 }
 
-impl conn_desktop::orbit::GatewayTransport for FakeHub {
+impl conn_desktop::orbit::HubTransport for FakeHub {
     fn send(
         &self,
-        request: conn_desktop::orbit::GatewayRequest,
-    ) -> conn_desktop::orbit::gateway::BoxFuture<
+        request: conn_desktop::orbit::HubRequest,
+    ) -> conn_desktop::orbit::hub::BoxFuture<
         '_,
-        Result<conn_desktop::orbit::GatewayResponse, conn_desktop::orbit::GatewayError>,
+        Result<conn_desktop::orbit::HubResponse, conn_desktop::orbit::HubError>,
     > {
         assert!(request.root, "annotation:reassign goes below /api/v1");
         let body = request
@@ -2144,7 +2144,7 @@ impl conn_desktop::orbit::GatewayTransport for FakeHub {
                     "owner": body.get("to").cloned().unwrap_or(Value::Null)
                 }});
             }
-            conn_desktop::orbit::GatewayResponse {
+            conn_desktop::orbit::HubResponse {
                 status,
                 body: reply.to_string(),
             }
@@ -2161,7 +2161,7 @@ fn hub_pin(id: &str, thread: &str) -> AnnotationRecord {
     }
 }
 
-/// The primary server (`station-main`) serves Orbit Project 78 at the kitchen sink's folder,
+/// The primary server (`conn-server-main`) serves Orbit Project 78 at the kitchen sink's folder,
 /// with `thread-selected` open in a Browser tab. Linked environments:
 ///
 /// - `mini` (`desc-mini`) serves Project 78 too: `thread-mini` and `thread-mini-worker`;
@@ -2288,7 +2288,7 @@ fn move_entries(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String>
     .expect("mounted window")
 }
 
-/// Pumps until `done` holds, the Gateway call running on the shared runtime.
+/// Pumps until `done` holds, the Hub call running on the shared runtime.
 fn pump_until(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) -> bool {
     for _ in 0..200 {
         cx.run_until_parked();
@@ -2441,7 +2441,7 @@ fn annotation_queue_a_failed_move_keeps_the_pin_and_shows_why(cx: &mut TestAppCo
             "no access to that environment",
         ),
         (
-            Err(conn_desktop::orbit::GatewayError::Timeout),
+            Err(conn_desktop::orbit::HubError::Timeout),
             "Orbit did not answer",
         ),
     ] {

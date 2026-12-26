@@ -602,7 +602,7 @@ fn an_unlisted_parent_on_the_primary_stays_selected_until_its_stream_refuses_it(
     assert_eq!(open_thread(cx, &app).as_deref(), Some("thread-selected"));
 }
 
-/// A Node the Gateway lists, registered.
+/// A Node the Hub lists, registered.
 pub(super) fn node_target(server_id: &str) -> conn_desktop::orbit::OrbitServerTarget {
     use conn_desktop::orbit::OrbitTargetKind;
     conn_desktop::orbit::OrbitServerTarget {
@@ -615,7 +615,7 @@ pub(super) fn node_target(server_id: &str) -> conn_desktop::orbit::OrbitServerTa
     }
 }
 
-/// An Orbit Instance nobody linked, awake, as the Gateway lists it.
+/// An Orbit Instance nobody linked, awake, as the Hub lists it.
 pub(super) fn unlinked_instance(server_id: &str) -> conn_desktop::orbit::OrbitServerTarget {
     use conn_desktop::orbit::{OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus};
     OrbitServerTarget {
@@ -649,7 +649,7 @@ fn silent_config() -> conn_client::ServerConfig {
 
 /// Mounts the kitchen sink with `thread-selected` open and one unlinked Instance in the fleet,
 /// then opens its subagent `thread-child` from the parent.
-fn click_unlinked_subagent(cx: &mut TestAppContext) -> gpui_kit::Entity<crate::app::ConnApp> {
+fn click_unlinked_subagent(cx: &mut TestAppContext) -> gpui_kit::Entity<crate::app::ConnMacApp> {
     let (_window, app) = mount_app(cx);
     // The linked connection runs on the client's own thread.
     cx.executor().allow_parking();
@@ -669,7 +669,7 @@ fn click_unlinked_subagent(cx: &mut TestAppContext) -> gpui_kit::Entity<crate::a
 
 fn chat_notice(
     cx: &mut TestAppContext,
-    app: &gpui_kit::Entity<crate::app::ConnApp>,
+    app: &gpui_kit::Entity<crate::app::ConnMacApp>,
 ) -> Option<String> {
     cx.read(|cx| {
         app.read(cx)
@@ -682,7 +682,7 @@ fn chat_notice(
 
 fn chat_error(
     cx: &mut TestAppContext,
-    app: &gpui_kit::Entity<crate::app::ConnApp>,
+    app: &gpui_kit::Entity<crate::app::ConnMacApp>,
 ) -> Option<String> {
     cx.read(|cx| app.read(cx).chat_for_test().read(cx).error_for_test())
 }
@@ -918,7 +918,7 @@ fn remote_work(parent: &str, environment: &str, thread: &str) -> conn_cache::Rem
 }
 
 /// Mounts the kitchen sink with two unlinked Instances in the fleet and nothing open.
-fn mount_with_instances(cx: &mut TestAppContext) -> gpui_kit::Entity<crate::app::ConnApp> {
+fn mount_with_instances(cx: &mut TestAppContext) -> gpui_kit::Entity<crate::app::ConnMacApp> {
     let (_window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -1129,10 +1129,9 @@ fn device_panel_follows_hub_updates_and_connects_directly_to_remote_control(
     use std::time::{Duration, Instant};
 
     use crate::live::RT;
-    use conn_desktop::orbit::gateway::BoxFuture;
+    use conn_desktop::orbit::hub::BoxFuture;
     use conn_desktop::orbit::{
-        GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitFleetClient,
-        orbit_realtime_event,
+        HubError, HubRequest, HubResponse, HubTransport, OrbitFleetClient, orbit_realtime_event,
     };
     use conn_state::RightPanelTab;
     use futures::SinkExt as _;
@@ -1150,11 +1149,8 @@ fn device_panel_follows_hub_updates_and_connects_directly_to_remote_control(
         tokens: AtomicUsize,
     }
 
-    impl GatewayTransport for Hub {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for Hub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             let data = match request.path.as_str() {
                 "/nodes" => {
                     json!([{"name":"studio","platform":"macos","host":"studio","wireguard_ip":"10.44.0.18","online":true}])
@@ -1169,12 +1165,12 @@ fn device_panel_follows_hub_updates_and_connects_directly_to_remote_control(
                 "/instances/581/remote-control/token" => {
                     assert_eq!(
                         request,
-                        GatewayRequest::post("/instances/581/remote-control/token").at_root()
+                        HubRequest::post("/instances/581/remote-control/token").at_root()
                     );
                     let number = self.tokens.fetch_add(1, Ordering::SeqCst) + 1;
                     if number == 4 {
                         return Box::pin(async {
-                            Ok(GatewayResponse {
+                            Ok(HubResponse {
                                 status: 403,
                                 body: json!({"error":{"code":"node_access.required","message":"revoked"}}).to_string(),
                             })
@@ -1182,10 +1178,10 @@ fn device_panel_follows_hub_updates_and_connects_directly_to_remote_control(
                     }
                     json!({"url":self.url, "token":format!("grant-{number}"), "expires_at":2_000_000_000})
                 }
-                path => panic!("unexpected discovery or Factory request {path}"),
+                path => panic!("unexpected discovery or Conn Server request {path}"),
             };
             Box::pin(async move {
-                Ok(GatewayResponse {
+                Ok(HubResponse {
                     status: 200,
                     body: json!({"data":data}).to_string(),
                 })
@@ -1313,17 +1309,17 @@ fn device_panel_follows_hub_updates_and_connects_directly_to_remote_control(
 //
 // These run the real app on a fresh `threads.sqlite3` in an isolated config directory (never
 // demo mode, which keeps no database), against loopback Conn Servers that speak the real
-// WebSocket protocol, with Orbit held sessions read through a scripted Gateway. The page is
+// WebSocket protocol, with Orbit held sessions read through a scripted Hub. The page is
 // opened and closed with the exact JSON the Tasks panel posts to `/conn/host-action`.
 
 mod task_agent_empty_cache {
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
-    use conn_desktop::orbit::gateway::{BoxFuture, GatewayMethod};
+    use conn_desktop::orbit::hub::{BoxFuture, HubMethod};
     use conn_desktop::orbit::{
-        GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitServerTarget,
-        OrbitTargetKind, OrbitTargetStatus,
+        HubError, HubRequest, HubResponse, HubTransport, OrbitServerTarget, OrbitTargetKind,
+        OrbitTargetStatus,
     };
     use conn_panel_browser::web_host_bridge::{HostPanelAction, validate_host_action};
     use conn_state::TimelineEntry;
@@ -1331,12 +1327,12 @@ mod task_agent_empty_cache {
     use gpui_kit::{App, Entity, TestAppContext};
     use serde_json::{Value, json};
 
-    use crate::app::ConnApp;
+    use crate::app::ConnMacApp;
     use crate::app::late_connect_cache_tests::{
-        GatedFakeServer, GatewayGuard, Seen, assistant_messages, flush_and_shutdown, orbit_fetch,
+        GatedFakeServer, HubGuard, Seen, assistant_messages, flush_and_shutdown, orbit_fetch,
         orbit_node_target, shell_snapshot_json, single_message_snapshot_json, thread_shell_json,
     };
-    use crate::orbit_sync::held_session_gateway;
+    use crate::orbit_sync::held_session_hub;
     use crate::ui_tests::mount_app_with_device_db;
 
     /// The thread id both machines use: the primary's decoy and the task copy's agent.
@@ -1354,7 +1350,7 @@ mod task_agent_empty_cache {
             !crate::live::demo_mode_enabled(),
             "demo mode keeps no device database; these tests need the real one"
         );
-        let db = ConnApp::device_db_in_config_dir_for_test(config_dir.path())
+        let db = ConnMacApp::device_db_in_config_dir_for_test(config_dir.path())
             .unwrap_or_else(|| panic!("a non-demo launch keeps a device database"));
         assert_eq!(db, config_dir.path().join("threads.sqlite3"));
         assert!(
@@ -1418,18 +1414,15 @@ mod task_agent_empty_cache {
         })
     }
 
-    /// A Gateway that refuses every held-session read of `environment` with `403
+    /// A Hub that refuses every held-session read of `environment` with `403
     /// node_access.required`, recording each request.
-    struct DenyingGateway {
+    struct DenyingHub {
         environment: String,
-        seen: Mutex<Vec<(GatewayMethod, String)>>,
+        seen: Mutex<Vec<(HubMethod, String)>>,
     }
 
-    impl GatewayTransport for DenyingGateway {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for DenyingHub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             self.seen
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1441,7 +1434,7 @@ mod task_agent_empty_cache {
                 }
             });
             Box::pin(async move {
-                Ok(GatewayResponse {
+                Ok(HubResponse {
                     status: 403,
                     body: body.to_string(),
                 })
@@ -1453,7 +1446,7 @@ mod task_agent_empty_cache {
 
     impl Drop for DenyingGuard {
         fn drop(&mut self) {
-            held_session_gateway::clear(&self.0);
+            held_session_hub::clear(&self.0);
         }
     }
 
@@ -1461,11 +1454,11 @@ mod task_agent_empty_cache {
     /// (`seen[i]` for `servers[i]`).
     fn pump(
         cx: &mut TestAppContext,
-        app: &Entity<ConnApp>,
+        app: &Entity<ConnMacApp>,
         what: &str,
         servers: &[&GatedFakeServer],
         seen: &mut [Vec<Seen>],
-        mut done: impl FnMut(&ConnApp, &App, &[Vec<Seen>]) -> bool,
+        mut done: impl FnMut(&ConnMacApp, &App, &[Vec<Seen>]) -> bool,
     ) {
         for _ in 0..1000 {
             cx.executor().advance_clock(Duration::from_millis(20));
@@ -1483,7 +1476,7 @@ mod task_agent_empty_cache {
 
     /// Posts `body` as the Tasks panel does (`dispatchHostAction` → `POST /conn/host-action`):
     /// decoded and checked by the bridge, then handled by the right panel.
-    fn post_host_action(cx: &mut TestAppContext, app: &Entity<ConnApp>, body: Value) {
+    fn post_host_action(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, body: Value) {
         let action: HostPanelAction = serde_json::from_value(body)
             .unwrap_or_else(|e| panic!("the bridge decodes the panel's host action: {e}"));
         let capabilities = ["api.send", "conn.host.actions"]
@@ -1567,7 +1560,7 @@ mod task_agent_empty_cache {
         primary: &GatedFakeServer,
         task_target: OrbitServerTarget,
         primary_seen: &mut Vec<Seen>,
-    ) -> (gpui_kit::AnyWindowHandle, Entity<ConnApp>) {
+    ) -> (gpui_kit::AnyWindowHandle, Entity<ConnMacApp>) {
         let (window, app) = mount_app_with_device_db(cx, None, Some(db.to_owned()));
         let primary_key = primary.url.to_string();
         cx.update(|cx| {
@@ -1630,8 +1623,8 @@ mod task_agent_empty_cache {
 
         let primary = server("proj-2b3-primary", DECOY_ITEM, DECOY_TEXT);
         let task = server("proj-2b3-task", AGENT_ITEM, AGENT_TEXT);
-        let _primary_gw = GatewayGuard::install(PRIMARY_ENV, &primary.url);
-        let _task_gw = GatewayGuard::install(TASK_ENV, &task.url);
+        let _primary_gw = HubGuard::install(PRIMARY_ENV, &primary.url);
+        let _task_gw = HubGuard::install(TASK_ENV, &task.url);
         let primary_key = primary.url.to_string();
         // `seen[0]`: the primary's requests, `seen[1]`: the task copy's.
         let mut seen = [Vec::new(), Vec::new()];
@@ -1808,7 +1801,7 @@ mod task_agent_empty_cache {
         flush_and_shutdown(cx, &app, &[TASK_ENV]);
     }
 
-    /// The Gateway refuses this device the task's copy: the page ends with that error, shows no
+    /// The Hub refuses this device the task's copy: the page ends with that error, shows no
     /// row (not the primary's same-id thread either), has no composer, asks no other machine for
     /// the thread, sends nothing that writes and stops asking for the copy.
     #[gpui_kit::test]
@@ -1821,12 +1814,12 @@ mod task_agent_empty_cache {
         let primary = server("proj-2b3-primary", DECOY_ITEM, DECOY_TEXT);
         // The copy's server: the app must never reach it.
         let task = server("proj-2b3-task", AGENT_ITEM, AGENT_TEXT);
-        let _primary_gw = GatewayGuard::install(PRIMARY_ENV, &primary.url);
-        let denying = Arc::new(DenyingGateway {
+        let _primary_gw = HubGuard::install(PRIMARY_ENV, &primary.url);
+        let denying = Arc::new(DenyingHub {
             environment: TASK_ENV.to_owned(),
             seen: Mutex::new(Vec::new()),
         });
-        held_session_gateway::install(TASK_ENV, Arc::clone(&denying) as Arc<dyn GatewayTransport>);
+        held_session_hub::install(TASK_ENV, Arc::clone(&denying) as Arc<dyn HubTransport>);
         let _denying_guard = DenyingGuard(TASK_ENV.to_owned());
         let mut seen = [Vec::new(), Vec::new()];
         let servers = [&primary, &task];
@@ -1909,19 +1902,19 @@ mod task_agent_empty_cache {
             );
             error
         });
-        // Only the refused session read went to the Gateway: no wake, no other route.
-        let gateway_seen = denying
+        // Only the refused session read went to the Hub: no wake, no other route.
+        let hub_seen = denying
             .seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        assert!(!gateway_seen.is_empty(), "the session was read");
+        assert!(!hub_seen.is_empty(), "the session was read");
         assert!(
-            gateway_seen
+            hub_seen
                 .iter()
-                .all(|(method, path)| *method == GatewayMethod::Get
+                .all(|(method, path)| *method == HubMethod::Get
                     && path == &format!("/environments/{TASK_ENV}/session")),
-            "{gateway_seen:?}"
+            "{hub_seen:?}"
         );
         assert!(
             seen[1].is_empty(),
@@ -2158,20 +2151,20 @@ fn orbit_filing_hub_resolves_each_environments_threads_and_survives_a_reconnect(
 // --- 4D-2: Hub-first task-agent links ----------------------------------------------------------
 //
 // An agent row that names its task asks Hub (`conn_orbit::agent_links`) before the page reads a
-// cached thread, wakes an Instance or contacts a Station. The Gateway is scripted per task; the
+// cached thread, wakes an Instance or contacts a Conn Server. The Hub is scripted per task; the
 // resolver runs inside the GPUI task in test builds, so no `conn-client` Tokio thread is involved.
 
-/// A scripted Orbit Gateway for one task's link reads, recording every request.
+/// A scripted Orbit Hub for one task's link reads, recording every request.
 pub(super) mod agent_link_hub {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
 
-    use conn_desktop::orbit::gateway::{BoxFuture, GatewayMethod};
-    use conn_desktop::orbit::{GatewayError, GatewayRequest, GatewayResponse, GatewayTransport};
+    use conn_desktop::orbit::hub::{BoxFuture, HubMethod};
+    use conn_desktop::orbit::{HubError, HubRequest, HubResponse, HubTransport};
     use serde_json::{Value, json};
 
-    use crate::orbit_sync::agent_link_gateway;
+    use crate::orbit_sync::agent_link_hub;
 
     /// The agent the scripted task records.
     pub(crate) const AGENT_ID: i64 = 5;
@@ -2179,12 +2172,12 @@ pub(super) mod agent_link_hub {
     #[derive(Default)]
     pub(crate) struct ScriptedHub {
         routes: Mutex<HashMap<String, (u16, Value)>>,
-        /// Every read fails as if the Gateway did not answer.
+        /// Every read fails as if the Hub did not answer.
         down: bool,
         /// Every read waits forever; [`Self::dropped`] counts the reads dropped unanswered.
         hang: bool,
         dropped: Arc<AtomicUsize>,
-        seen: Mutex<Vec<(GatewayMethod, String)>>,
+        seen: Mutex<Vec<(HubMethod, String)>>,
     }
 
     impl ScriptedHub {
@@ -2196,13 +2189,13 @@ pub(super) mod agent_link_hub {
             self
         }
 
-        /// Task `task_id` whose Hub block says `power`/`setup`/`station`, bound to Instance 81 on
+        /// Task `task_id` whose Hub block says `power`/`setup`/`conn_server`, bound to Instance 81 on
         /// `environment`, with agent [`AGENT_ID`] on `thread` and one kept attempt of it.
         pub(crate) fn task(
             task_id: i64,
             environment: &str,
             thread: &str,
-            (power, setup, station): (&str, &str, &str),
+            (power, setup, conn_server): (&str, &str, &str),
             instance: Option<(&str, &str)>,
             history: (&str, bool),
         ) -> Self {
@@ -2233,7 +2226,7 @@ pub(super) mod agent_link_hub {
                         "status": if instance.is_some() { "running" } else { "completed" },
                         "subtasks": [],
                         "hub": {
-                            "power": power, "setup": setup, "conn_server": station,
+                            "power": power, "setup": setup, "conn_server": conn_server,
                             "available_actions": []
                         }
                     }}),
@@ -2346,7 +2339,7 @@ pub(super) mod agent_link_hub {
             ))
         }
 
-        /// The Gateway does not answer.
+        /// The Hub does not answer.
         pub(crate) fn down() -> Arc<Self> {
             Arc::new(Self {
                 down: true,
@@ -2354,7 +2347,7 @@ pub(super) mod agent_link_hub {
             })
         }
 
-        /// The Gateway never answers; a dropped read is counted.
+        /// The Hub never answers; a dropped read is counted.
         pub(crate) fn hanging() -> Arc<Self> {
             Arc::new(Self {
                 hang: true,
@@ -2362,7 +2355,7 @@ pub(super) mod agent_link_hub {
             })
         }
 
-        pub(crate) fn seen(&self) -> Vec<(GatewayMethod, String)> {
+        pub(crate) fn seen(&self) -> Vec<(HubMethod, String)> {
             self.seen
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -2373,10 +2366,10 @@ pub(super) mod agent_link_hub {
             self.dropped.load(Ordering::SeqCst)
         }
 
-        /// Every request was a passive read: no wake, no Station session, no write.
+        /// Every request was a passive read: no wake, no Conn Server session, no write.
         pub(crate) fn assert_passive(&self) {
             for (method, path) in self.seen() {
-                assert_eq!(method, GatewayMethod::Get, "{path}");
+                assert_eq!(method, HubMethod::Get, "{path}");
                 assert!(!path.contains("/wake"), "{path}");
                 assert!(!path.contains("/session"), "{path}");
                 assert!(!path.starts_with("/environments"), "{path}");
@@ -2393,11 +2386,8 @@ pub(super) mod agent_link_hub {
         }
     }
 
-    impl GatewayTransport for ScriptedHub {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for ScriptedHub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             self.seen
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -2407,11 +2397,11 @@ pub(super) mod agent_link_hub {
                 return Box::pin(async move {
                     let _guard = guard;
                     std::future::pending::<()>().await;
-                    Err(GatewayError::Network("unreachable".to_owned()))
+                    Err(HubError::Network("unreachable".to_owned()))
                 });
             }
             let answer = if self.down {
-                Err(GatewayError::Network("ECONNREFUSED".to_owned()))
+                Err(HubError::Network("ECONNREFUSED".to_owned()))
             } else {
                 let (status, body) = self
                     .routes
@@ -2423,7 +2413,7 @@ pub(super) mod agent_link_hub {
                         500,
                         json!({ "error": { "code": "unrouted", "message": "No route." } }),
                     ));
-                Ok(GatewayResponse {
+                Ok(HubResponse {
                     status,
                     body: body.to_string(),
                 })
@@ -2437,14 +2427,14 @@ pub(super) mod agent_link_hub {
 
     impl Installed {
         pub(crate) fn new(task_id: i64, hub: &Arc<ScriptedHub>) -> Self {
-            agent_link_gateway::install(task_id, Arc::clone(hub) as Arc<dyn GatewayTransport>);
+            agent_link_hub::install(task_id, Arc::clone(hub) as Arc<dyn HubTransport>);
             Self(task_id)
         }
     }
 
     impl Drop for Installed {
         fn drop(&mut self) {
-            agent_link_gateway::clear(self.0);
+            agent_link_hub::clear(self.0);
         }
     }
 }
@@ -2456,7 +2446,7 @@ mod task_agent_hub_first {
 
     use super::agent_link_hub::{Installed, ScriptedHub};
     use super::{kitchen_sink_shell, linked_mini_shell, mount_app, unlinked_instance};
-    use crate::app::ConnApp;
+    use crate::app::ConnMacApp;
 
     const THREAD: &str = "thread-mini";
 
@@ -2479,7 +2469,7 @@ mod task_agent_hub_first {
         cx: &mut TestAppContext,
         environment: &str,
         power: Option<PowerState>,
-    ) -> (gpui_kit::AnyWindowHandle, Entity<ConnApp>) {
+    ) -> (gpui_kit::AnyWindowHandle, Entity<ConnMacApp>) {
         let (window, app) = mount_app(cx);
         cx.update(|cx| {
             app.update(cx, |app, cx| {
@@ -2512,7 +2502,7 @@ mod task_agent_hub_first {
     fn open(
         cx: &mut TestAppContext,
         window: gpui_kit::AnyWindowHandle,
-        app: &Entity<ConnApp>,
+        app: &Entity<ConnMacApp>,
         environment: &str,
         task_id: Option<i64>,
     ) {
@@ -2525,7 +2515,7 @@ mod task_agent_hub_first {
         cx.run_until_parked();
     }
 
-    fn page(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> crate::app::TaskAgentSnapshot {
+    fn page(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> crate::app::TaskAgentSnapshot {
         cx.read(|cx| {
             app.read(cx)
                 .task_agent_snapshot(cx)
@@ -2535,7 +2525,7 @@ mod task_agent_hub_first {
 
     /// Nothing was woken, held, paired or connected for `environment`, and the page shows no
     /// row of its thread.
-    fn assert_untouched(cx: &mut TestAppContext, app: &Entity<ConnApp>, environment: &str) {
+    fn assert_untouched(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, environment: &str) {
         cx.read(|cx| {
             let app = app.read(cx);
             assert_eq!(app.waking_instance_for_test(), None, "no Instance is woken");
@@ -2544,7 +2534,7 @@ mod task_agent_hub_first {
                 !app.planned_pairings_for_test()
                     .iter()
                     .any(|id| id == environment),
-                "no Station session is asked for"
+                "no Conn Server session is asked for"
             );
             assert!(!app.pairing_for_test(environment));
             assert!(!app.linked_connected_for_test(environment));
@@ -2571,7 +2561,7 @@ mod task_agent_hub_first {
     fn open_from_panel(
         cx: &mut TestAppContext,
         window: gpui_kit::AnyWindowHandle,
-        app: &Entity<ConnApp>,
+        app: &Entity<ConnMacApp>,
         environment: &str,
         task_id: i64,
     ) {
@@ -2651,7 +2641,7 @@ mod task_agent_hub_first {
     }
 
     #[gpui_kit::test]
-    fn task_agent_hub_sleeping_opens_history_with_zero_wake_and_zero_station(
+    fn task_agent_hub_sleeping_opens_history_with_zero_wake_and_zero_conn_server(
         cx: &mut TestAppContext,
     ) {
         const ENV: &str = "env-4d2-asleep";
@@ -2696,7 +2686,7 @@ mod task_agent_hub_first {
     }
 
     #[gpui_kit::test]
-    fn task_agent_hub_deleted_opens_archived_history_without_contacting_the_station(
+    fn task_agent_hub_deleted_opens_archived_history_without_contacting_the_conn_server(
         cx: &mut TestAppContext,
     ) {
         const ENV: &str = "env-4d2-deleted";
@@ -2815,10 +2805,10 @@ mod task_agent_hub_first {
     }
 
     /// Hub reports the agent asking, awaiting approval or failed: the read-only page closes and
-    /// the thread opens in the editable Commander chat on the task's machine, which is held and
+    /// the thread opens in the editable Conn chat on the task's machine, which is held and
     /// paired without a wake. Only passive Hub reads ran.
     #[gpui_kit::test]
-    fn task_agent_hub_live_active_agent_opens_editable_commander_chat(cx: &mut TestAppContext) {
+    fn task_agent_hub_live_active_agent_opens_editable_conn_mac_chat(cx: &mut TestAppContext) {
         for (index, state) in ["asking_for_input", "awaiting_approval", "failed"]
             .into_iter()
             .enumerate()
@@ -2847,7 +2837,7 @@ mod task_agent_hub_first {
                 );
                 assert!(
                     !app.chat_for_test().read(cx).is_read_only(),
-                    "{state}: the Commander chat is editable"
+                    "{state}: the Conn chat is editable"
                 );
                 assert!(
                     app.linked_demand_for_test().contains(&environment),
@@ -2978,7 +2968,7 @@ mod task_agent_hub_first {
     }
 
     /// An active agent on a machine Orbit's cached fleet lists asleep (Hub just said live) never
-    /// wakes it through the Commander chat: it stays on the read-only page, which re-reads the
+    /// wakes it through the Conn chat: it stays on the read-only page, which re-reads the
     /// fleet passively.
     #[gpui_kit::test]
     fn task_agent_hub_live_active_agent_on_a_cached_asleep_machine_never_wakes_it(

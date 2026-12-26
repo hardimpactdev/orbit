@@ -20,7 +20,7 @@
 //! ([`EntityInputHandler`]), so dead keys (`Option+E`, then `E`), input methods and the
 //! emoji picker send the finished text, as `insertText` delivers it. Named keys and shortcuts
 //! go as keys with the full modifier set. While the viewport has focus and a usable input
-//! epoch, a keystroke interceptor routes shortcuts to the VM before Commander bindings run.
+//! epoch, a keystroke interceptor routes shortcuts to the VM before Conn bindings run.
 //! `Cmd+V` sends the host text and waits for `clipboard_ack` before the keystroke. After
 //! `Cmd+C` goes up, the viewer gives the guest time to copy, then requests its clipboard.
 //! Blur, window deactivation, hide, VM switch and disconnect cancel pending clipboard work
@@ -445,7 +445,7 @@ impl DevicePanel {
         self.vm.owner.as_ref()
     }
 
-    /// Routes shortcuts to the VM before Commander bindings run while the viewport has focus.
+    /// Routes shortcuts to the VM before Conn bindings run while the viewport has focus.
     fn vm_intercept_keys(&mut self, cx: &mut Context<'_, Self>) {
         let panel = cx.weak_entity();
         let focus = self.vm.focus.clone();
@@ -887,7 +887,7 @@ impl DevicePanel {
     /// activation change, and announces the result.
     pub(super) fn vm_track_focus(&mut self, window: &Window) {
         let focused = self.vm.focus.is_focused(window) && window.is_window_active();
-        // A grant made in System Settings shows once Commander is active again.
+        // A grant made in System Settings shows once Conn is active again.
         if window.is_window_active() {
             self.vm_refresh_permission();
         }

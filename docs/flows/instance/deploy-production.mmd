@@ -4,8 +4,8 @@ sequenceDiagram
   %% kind: instance.deploy
   %% deviation: HTTP/MCP replaces CLI
   %% deviation: NATS JetStream orders (instance.capacity_read, whole-action instance.deploy with flavor=production, instance.release_read) and journaled receipts replace Swamp workflows over ssh
-  %% deviation: Gateway computes RAM and pool headroom with capacity reservations across parallel deploys; preparation freezes into swap between deploys (stopping when swap is absent or full)
-  %% deviation: pre-verification failures switch back and run release_unused; unconditional post-deploy release_read updates Gateway records
+  %% deviation: Hub computes RAM and pool headroom with capacity reservations across parallel deploys; preparation freezes into swap between deploys (stopping when swap is absent or full)
+  %% deviation: pre-verification failures switch back and run release_unused; unconditional post-deploy release_read updates Hub records
   %% not built yet: guest-loopback SQL listeners
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -14,15 +14,15 @@ sequenceDiagram
   %% lane N icon=workflow pill=bus tone=green
   %% lane A icon=server pill=executes tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant N as NATS JetStream<br/>orders · receipts · progress
   participant A as app-prod agent<br/>orbit-agent · Incus
   C->>G: Deploy a production Instance<br/>POST /api/v1/instances/{instance}/deploy
   %%> Request:
   %%> - `POST /api/v1/instances/{instance}/deploy`, optional `Idempotency-Key` header, and optional full lowercase hex `commit` (40 or 64 chars)
   %%> - first deploy defaults to the clone's recorded commit; later deploys resolve the deployment branch's head when `commit` is omitted
-  %%> - also started automatically by the Gateway's per-minute auto-deploy policy when enabled on the Instance
+  %%> - also started automatically by the Hub's per-minute auto-deploy policy when enabled on the Instance
   Note over G: Authenticate, hold Instance, check commit<br/>WireGuard peer · active · busy
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `commit` if given (`422 validation.failed`, unknown fields refused)
@@ -117,10 +117,10 @@ sequenceDiagram
     A--)N: Progress per phase<br/>orbit.agent.{node}.progress
     N--)G: Record Operation progress
     N-->>G: Deliver receipt
-    %% outcome: unconfirmed | G | failed | deployment.selection_unconfirmed | The Gateway could not confirm the selected release.
+    %% outcome: unconfirmed | G | failed | deployment.selection_unconfirmed | The Hub could not confirm the selected release.
     G->>N: Read live and old back (always)<br/>instance.release_read · orbit.agent.{node}.orders
     %%> What it does:
-    %%> - runs after every deploy, success and failure alike, so the Gateway records what truly serves on the node
+    %%> - runs after every deploy, success and failure alike, so the Hub records what truly serves on the node
     N->>A: Verify inventory, live link, upstream, and artifact
     A-->>N: Publish receipt<br/>live · old · address · artifact
     N-->>G: Deliver receipt
@@ -133,7 +133,7 @@ sequenceDiagram
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    %% outcome: unknown-peer | G | 403 | peer.identity_unknown | The Gateway cannot identify the peer.
+    %% outcome: unknown-peer | G | 403 | peer.identity_unknown | The Hub cannot identify the peer.
     %% outcome: forbidden-origin | G | 403 | peer.origin_forbidden | The browser origin is forbidden.
     %% outcome: missing-access | G | 403 | node_access.required | The peer lacks Node access.
     %% outcome: missing-instance | G | 404 | not_found | The Instance does not exist.

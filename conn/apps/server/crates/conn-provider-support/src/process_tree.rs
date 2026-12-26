@@ -1,14 +1,14 @@
-//! T3's `terminatePosixOwnedProcessTree` (`packages/provider-acp/src/server/AcpSessionRuntime.ts`)
+//! Upstream's `terminatePosixOwnedProcessTree` (`packages/provider-acp/src/server/AcpSessionRuntime.ts`)
 //! on Linux, where an ACP agent's runtime owns its descendants' process groups
 //! (`ownDescendantProcessGroups`): the agent's process tree is read from `/proc`, its
 //! descendants get SIGTERM deepest first (four passes, 10 ms apart, so children forked during
 //! the stop are caught), then the root, then after `grace` every one of them SIGKILL (four
 //! passes). A process counts as the same one only while its start time matches, and nothing in
-//! this server's own process group is signalled. T3 also skips its own session: it starts agents
+//! this server's own process group is signalled. Upstream also skips its own session: it starts agents
 //! `detached`, so each leads a session of its own. Here an agent leads a process group but stays
 //! in the server's session (`setsid` would need `unsafe` code), so only the group is skipped.
 //!
-//! Not ported: T3's delegated cgroup lease (`makeLinuxCgroupController`), which it prefers
+//! Not ported: upstream's delegated cgroup lease (`makeLinuxCgroupController`), which it prefers
 //! where the host delegates a writable cgroup v2 subtree.
 
 use std::collections::HashMap;
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use rustix::process::Signal;
 
-/// T3's `discoveryPasses` default (clamped to 2..=8 there).
+/// Upstream's `discoveryPasses` default (clamped to 2..=8 there).
 const PASSES: usize = 4;
 const PASS_GAP: Duration = Duration::from_millis(10);
 
@@ -136,14 +136,14 @@ impl Ledger {
                 .ok()
                 .and_then(rustix::process::Pid::from_raw)
             {
-                // A read-to-kill race stays, as in T3 (Node has no pidfd_send_signal either).
+                // A read-to-kill race stays, as in upstream (Node has no pidfd_send_signal either).
                 let _ = rustix::process::kill_process(pid, signal);
             }
         }
     }
 }
 
-/// Ends `root_pid` and its descendants as T3's runtime does on Linux. Returns once the last
+/// Ends `root_pid` and its descendants as upstream's runtime does on Linux. Returns once the last
 /// SIGKILL pass is sent; the caller reaps the root.
 pub async fn terminate_tree(root_pid: u32, grace: Duration) {
     let started = tokio::task::spawn_blocking(move || {

@@ -1,12 +1,12 @@
 //! The desktop tab relay: a Conn desktop hosts one of its own browser tabs for agents on this
 //! server (`preview.desktopRegister`, `preview.desktopRequests`, `preview.desktopRespond`).
 //!
-//! It follows the desktop part of the T3 server's `PreviewAutomationBroker`: a desktop
+//! It follows the desktop part of the upstream server's `PreviewAutomationBroker`: a desktop
 //! registers one tab, takes its request stream, and answers each request.
 //!
-//! # Deliberate divergence from T3: the desktop is the default browser
+//! # Deliberate divergence from upstream: the desktop is the default browser
 //!
-//! In T3 an agent's browser is the server's own (remote, headless) one until the user says
+//! In upstream an agent's browser is the server's own (remote, headless) one until the user says
 //! "take control": an agent call goes to a desktop tab only when it names that tab, or when its
 //! last call there made the tab its current one. Conn reverses the default, because users found
 //! the remote browser surprising. When a desktop hosts a tab for the agent's thread, a call
@@ -31,7 +31,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-/// Registered desktop tabs, across all desktops. T3 has no bound. A registration over it evicts
+/// Registered desktop tabs, across all desktops. Upstream has no bound. A registration over it evicts
 /// the least recently used idle Browser tab host ([`State::evictable`]); with none, it is refused.
 /// A desktop keeps tabs of many threads registered, so the bound sits well above one desktop's
 /// usual count: a host costs a few hundred bytes until it queues requests.
@@ -48,7 +48,7 @@ const MAX_PENDING: usize = 256;
 const MAX_ASSIGNMENTS: usize = 256;
 /// Requests queued for one desktop that its stream has not taken yet.
 const QUEUE: usize = 64;
-/// A registration without its request stream is released after this (as in T3).
+/// A registration without its request stream is released after this (as in upstream).
 const REGISTRATION_GRACE: Duration = Duration::from_secs(30);
 /// The relay failure tag of a fill refused because the host may not receive saved secrets.
 pub const SECRETS_WITHHELD: &str = "PreviewAutomationSecretsWithheldError";
@@ -83,7 +83,7 @@ pub enum SecretAccess {
 const HOST_RESPONSE_GRACE_MS: u64 = 1_000;
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 
-/// The desktop tab's failure as T3's MCP layer reports it: the error's tag and message.
+/// The desktop tab's failure as upstream's MCP layer reports it: the error's tag and message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayFailure {
     pub tag: &'static str,
@@ -108,7 +108,7 @@ pub struct RelayCall<'a> {
     pub desktop_default: bool,
 }
 
-/// A desktop's answer and the tab the request targeted (T3's `onTargetTab`).
+/// A desktop's answer and the tab the request targeted (upstream's `onTargetTab`).
 #[derive(Clone, Debug)]
 pub struct Relayed {
     pub value: Value,
@@ -208,7 +208,7 @@ impl State {
 pub(crate) struct Relay(Arc<Mutex<State>>);
 
 /// The request stream of one registration. Dropping it releases the registration, as the
-/// end of T3's `preview.desktopRequests` stream does.
+/// end of upstream's `preview.desktopRequests` stream does.
 #[derive(Debug)]
 pub struct DesktopFeed {
     pub receiver: mpsc::Receiver<Value>,
@@ -286,7 +286,7 @@ fn agent_key(environment_id: &str, agent: &str, thread: &str) -> String {
 }
 
 impl Relay {
-    /// T3's `registerDesktop`, after the binding checks. Returns the connection id or the
+    /// Upstream's `registerDesktop`, after the binding checks. Returns the connection id or the
     /// `DesktopTabRelayError` reason. `secrets` is what the registering session may read;
     /// `panel` marks a web panel's tab.
     #[expect(
@@ -360,7 +360,7 @@ impl Relay {
         Ok(connection_id)
     }
 
-    /// T3's `desktopRequests`: one stream per registration, from the session that made it.
+    /// Upstream's `desktopRequests`: one stream per registration, from the session that made it.
     pub(crate) fn requests(
         &self,
         session_id: &str,
@@ -382,7 +382,7 @@ impl Relay {
         })
     }
 
-    /// T3's `respondDesktop`: an answer from a retired connection is dropped.
+    /// Upstream's `respondDesktop`: an answer from a retired connection is dropped.
     pub(crate) fn respond(&self, session_id: &str, response: &Value) {
         let text = |key: &str| response.get(key).and_then(Value::as_str).unwrap_or("");
         let (connection_id, request_id) = (text("connectionId"), text("requestId"));
@@ -409,7 +409,7 @@ impl Relay {
         let _ = pending.reply.send(outcome);
     }
 
-    /// T3's `desktopTabs`: the registered tabs of one thread.
+    /// Upstream's `desktopTabs`: the registered tabs of one thread.
     pub(crate) fn tabs(&self, environment_id: &str, thread: &str) -> Vec<DesktopTab> {
         lock(&self.0)
             .hosts
@@ -514,9 +514,9 @@ impl Relay {
                 })
             });
             // An explicit tab that no desktop hosts is the server's own: never send it to the
-            // current desktop tab (T3 does, and the desktop then refuses it).
+            // current desktop tab (upstream does, and the desktop then refuses it).
             //
-            // Without a named tab, T3 goes to a desktop tab only when the agent's last call made
+            // Without a named tab, upstream goes to a desktop tab only when the agent's last call made
             // it current. Here the desktop is the default: the thread's newest registered tab
             // serves an agent that has no current one (never for `open`, which the caller turns
             // into a navigation first). A web panel's tab is never a default: it serves only
@@ -837,7 +837,7 @@ impl Context {
         }
         Self::failure("PreviewAutomationTimeoutError", message)
     }
-    /// T3's `classifyResponseError` with each error's message.
+    /// Upstream's `classifyResponseError` with each error's message.
     fn classify(&self, error: Option<&Value>) -> RelayFailure {
         let op = &self.operation;
         let client = &self.client_id;

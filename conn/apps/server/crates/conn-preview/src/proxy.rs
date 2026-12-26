@@ -252,7 +252,7 @@ mod tests {
         assert_eq!(reply, [5, 2, 0, 1, 0, 0, 0, 0, 0, 0]);
     }
     #[test]
-    fn blocks_t3_private_ranges_and_translated_private_addresses() {
+    fn blocks_upstream_private_ranges_and_translated_private_addresses() {
         for ip in [
             "0.1.2.3",
             "10.0.0.1",

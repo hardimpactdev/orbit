@@ -10,7 +10,7 @@ Makes a production Instance of the candidate's Project on an `app-prod` node. Th
 ```sh
 curl -X POST -H "Content-Type: application/json" \
   -d '{"node":"web-1","name":"production","domain":"shop.example.com"}' \
-  https://gateway.example/api/v1/instances/12/clone
+  https://hub.example/api/v1/instances/12/clone
 ```
 
 ## Behavior
@@ -24,7 +24,7 @@ curl -X POST -H "Content-Type: application/json" \
 | --- | --- | --- |
 | `node` | Yes | An active `app-prod` node. |
 | `name` | Yes | The new Instance's name: 1 to 63 lowercase letters, digits or inner hyphens, not `default`. |
-| `domain` | Yes | The Route's DNS domain of at least two labels with no wildcards, normalized to lowercase (at most 253 characters). A domain under the Gateway's suffix (such as `.orbit`) is private, any other is public; TLS follows the [Route](/concepts/routes) rules. Reserved platform hostnames are refused (`409 route.domain_conflict`). |
+| `domain` | Yes | The Route's DNS domain of at least two labels with no wildcards, normalized to lowercase (at most 253 characters). A domain under the Hub's suffix (such as `.orbit`) is private, any other is public; TLS follows the [Route](/concepts/routes) rules. Reserved platform hostnames are refused (`409 route.domain_conflict`). |
 
 - **`.env`**: The production Instance gets `APP_NAME`, `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` from the domain and, for a Laravel app, its own new `APP_KEY`. The values are stored encrypted and never show in the API.
 - **Execution**:
@@ -33,7 +33,7 @@ curl -X POST -H "Content-Type: application/json" \
   3. If the candidate is asleep, wakes it through the power path (`instance.wake` with `web: false`, writing its `instance.env` as [`instance:wake`](/api/instance/wake) does), and updates its `power` to `awake`. Then sends a sealed `instance.source_read` order (order ID `<operation>.instance.source-read.0`) on NATS JetStream (`orbit.agent.{candidate_node}.orders`) to read the candidate's workspace: its branch, its `HEAD` commit, and whether the working tree is clean. Uncommitted changes, a detached `HEAD`, or an empty repository fail the clone.
   4. Sends a sealed `instance.create` (`flavor: "production"`, order ID `<operation>.instance.create.0`) on NATS JetStream (`orbit.agent.{node}.orders`) to the `app-prod` node. `orbit-agent` creates the empty custom filesystem volume `instance-<id>-shared` and the Instance's folder `/var/lib/orbit/production/<id>/`.
   5. Publishes the Route via `route.caddy_converge` (order ID `<operation>.route.caddy-converge.0`) and marks the Route and Instance `active` with no release yet. Until the first release, the Route answers HTTP `503` with `Orbit Route unavailable`.
-  6. If the Gateway stops during `instance.clone`, the Operation ends `failed` with `operation.interrupted` and the Instance is `failed`; run it again.
+  6. If the Hub stops during `instance.clone`, the Operation ends `failed` with `operation.interrupted` and the Instance is `failed`; run it again.
 - **Retry**: A failed clone leaves the Instance `failed` and withdraws its Route (marking it `failed` while keeping the domain reserved); destroy the Instance and clone again.
 - **Being built**: Copying a SQLite database during clone, copying Project schedules to production Instances, and standalone [`process:*`](/concepts/processes) operations on production Instances are being built.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`. The result reports `instance_id`, `candidate_instance_id`, `branch`, `commit`, `volume`, `route`, `phases` (`candidate`, `volume`, `route`), and `seconds`.

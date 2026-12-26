@@ -11,7 +11,7 @@
 //!
 //! Because every live [`BrowserPanel`] surface is owned by this host and keyed by `surface_id`,
 //! restarting or rebuilding `conn-browser-panel` hot-swaps the native toolbar in place without
-//! restarting `ConnApp` or losing open web pages, while preserving full feature parity with
+//! restarting `ConnMacApp` or losing open web pages, while preserving full feature parity with
 //! [`BrowserPanel`] (Annotations, Vault logins & passkeys, Laravel toolbar, context menus,
 //! history/new-tab page, `preview_host`, and macOS Annotator hit-testing).
 
@@ -79,7 +79,7 @@ const TOOLBAR_BUTTON_SIZE_PX: f32 = 24.0;
 const NAV_ICON_SIZE_PX: f32 = 14.0;
 const UI_TEXT_PX: f32 = 13.0;
 
-/// Events emitted by [`DeclarativeBrowserPanel`] so `RightPanel` and `ConnApp` keep the tab strip,
+/// Events emitted by [`DeclarativeBrowserPanel`] so `RightPanel` and `ConnMacApp` keep the tab strip,
 /// saved thread layout, annotations queue, Laravel SQL handoff, and `preview_host` in sync.
 #[derive(Clone, Debug)]
 pub enum DeclarativeBrowserEvent {

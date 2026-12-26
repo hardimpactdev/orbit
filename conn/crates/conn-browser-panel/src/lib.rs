@@ -1,6 +1,6 @@
 //! Standalone GPUI-free declarative browser panel program speaking `conn-panel-proto` over stdio.
 //!
-//! Designed to compile in ~1 second with zero GPUI or `conn-app` dependencies so `ConnApp` can
+//! Designed to compile in ~1 second with zero GPUI or `conn-app` dependencies so `ConnMacApp` can
 //! hot-reload the native browser toolbar live without restarting the host or dropping live CEF
 //! browser surfaces.
 #![forbid(unsafe_code)]
@@ -184,7 +184,7 @@ impl BrowserPanelApp {
         }
     }
 
-    /// Processes one inbound message from `ConnApp` and returns outbound messages to emit.
+    /// Processes one inbound message from `ConnMacApp` and returns outbound messages to emit.
     pub fn handle(&mut self, msg: PanelInbound) -> Vec<PanelOutbound> {
         match msg {
             PanelInbound::Init { owner_key, .. }

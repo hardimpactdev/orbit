@@ -1,7 +1,7 @@
 # Orbit Swamp proofs
 
 Declarative proof cases live in `swamp/proof/<family>/<command>.cases.yaml` and run through `swamp/proof/runner/runner.py`
-inside a disposable fan-out clone (`dev/fanout/fanout-proof.sh`), never against a live production Orbit Gateway.
+inside a disposable fan-out clone (`dev/fanout/fanout-proof.sh`), never against a live production Orbit Hub.
 
 Every current Orbit operation — core and extensions (`ai-router`, `analytics`, `conn`, `documents`, `metrics`,
 `tasks`, `vault`) — must be declared and exercised in `swamp/proof/`. Never remove proofs for active operations; only
@@ -26,7 +26,7 @@ python3 swamp/proof/runner/runner.py plan --file swamp/proof/hub/status.cases.ya
 ## Running proofs on a fan-out clone
 
 Run the fleet with the base's serving node configuration. The runner sends API and MCP requests from the inner `gateway`
-guest, including Operation polls. The Gateway registers that guest at `10.232.2.11` on startup, and the serving node has
+guest, including Operation polls. The Hub registers that guest at `10.232.2.11` on startup, and the serving node has
 access across the fleet. Use `as: app-dev` or `as: app-prod` to exercise another guest's address and grants. The base
 records those addresses when it enrolls the app nodes.
 
@@ -43,20 +43,20 @@ dev/fanout/fanout-proof.sh --host beast <clone> proof-node-agent-remove -- \
   python3 swamp/proof/runner/runner.py job node:agent:remove
 ```
 
-`swamp/proof/node/add.cases.yaml` (`adopt-serving-host-in-place`) and `swamp/proof/node/agent-remove.cases.yaml` (`node:agent:remove`) exercise adopting Technician onto the inner `gateway` guest in place (with `harden_ssh` defaulting to `false` and WireGuard unmanaged) and returning it to agentless (removing the agent unit, env/nkey/state, and the `inet orbit_firewall` table).
+`swamp/proof/node/add.cases.yaml` (`adopt-serving-host-in-place`) and `swamp/proof/node/agent-remove.cases.yaml` (`node:agent:remove`) exercise adopting Orbit Agent onto the inner `gateway` guest in place (with `harden_ssh` defaulting to `false` and WireGuard unmanaged) and returning it to agentless (removing the agent unit, env/nkey/state, and the `inet orbit_firewall` table).
 
 The guests share one LAN and register their LAN addresses as `wireguard_ip`, so none has a private interface. A case
 that needs one, such as a `mail-dev` holder that serves another node, starts its setup with
 `private_network: {nodes: [app-dev, app-prod]}`. It gives both an `orbit` interface with the address each registered, on
 a network of their own, and removes it at cleanup. Their firewalls and the agent's bind rules stay as they are.
 
-A case that creates an Instance needs a verified Station release on its node: promote one in the inner Gateway first.
+A case that creates an Instance needs a verified Conn Server release on its node: promote one in the inner Hub first.
 
 Run read-only cases against a standing fixture clone without resetting or mutating it:
 
 ```sh
-python3 swamp/proof/runner/runner.py family gateway --clone <fixture-clone> --read-only
-python3 swamp/proof/runner/runner.py slice --families gateway,operation,node,database,websocket,route,process,instance --clone <fixture-clone> --read-only
+python3 swamp/proof/runner/runner.py family hub --clone <fixture-clone> --read-only
+python3 swamp/proof/runner/runner.py slice --families hub,operation,node,database,websocket,route,process,instance --clone <fixture-clone> --read-only
 ```
 
 A read-only API step uses GET, HEAD, or OPTIONS and expects `request: none`. Run write methods and MCP proofs on a disposable clone. A failed assertion in `act` stops the case before it sends another request.
@@ -83,7 +83,7 @@ dev/fanout/fanout-proof.sh --host <clone-host> <clone> proof-slice4 -- \
   python3 swamp/proof/runner/runner.py slice --families mcp,conn,env,github,node,instance,project
 ```
 
-Run the slice with the current Gateway and agent release binaries. Use a clean fan-out clone with `base` snapshots for
+Run the slice with the current Hub and agent release binaries. Use a clean fan-out clone with `base` snapshots for
 the inner guests and their attached storage volumes. Each batch restores both sets of snapshots.
 
 For the realtime cases, enable a NATS WebSocket listener inside the clone and point `ORBIT_REALTIME_URL` at it. Both
@@ -103,7 +103,7 @@ fan-out clones.
 `slice5.txt` lists the sharded proof suites assigned across Beast, Sabre, and Shark. Use `--plan` to see the assignment.
 
 Create a fresh disposable proof clone (`orbit-s5-proof-*`) on each host. Install the same
-Gateway and agent revision across the three clones and take `base` snapshots of the inner guests and both attached
+Hub and agent revision across the three clones and take `base` snapshots of the inner guests and both attached
 Instance pools. The runner requires a clone marker, the local Incus remote, and the isolated guest addresses, and checks
 Ubuntu 26.04 on the outer clone and managed app guests.
 

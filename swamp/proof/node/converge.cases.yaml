@@ -579,7 +579,7 @@ cases:
     covers: [converge, conn-server, t3-leftovers]
     timeout: 1200
     summary: >-
-      A converge removes the T3 unit and state an idle running Instance still holds and keeps
+      A converge removes the upstream unit and state an idle running Instance still holds and keeps
       its Conn Server running on its own state folder. The node's legacy station.json moves to
       conn-server.json with the same identity.
     setup:
@@ -707,10 +707,10 @@ cases:
             test ! -e /etc/systemd/system/conn-server.service.d
             test "$(systemctl show -p LoadState --value conn-server.service)" = not-found
             test -s /var/lib/orbit/agent/conn-server.json
-            home=/var/lib/station-proof
-            useradd --system --user-group --shell /bin/bash --create-home --home-dir "$home" station-proof
+            home=/var/lib/conn-server-proof
+            useradd --system --user-group --shell /bin/bash --create-home --home-dir "$home" conn-server-proof
             cd "$home"
-            install -d -o station-proof -g station-proof state
+            install -d -o conn-server-proof -g conn-server-proof state
             echo 00000000-0000-4000-8000-000000000001 > state/environment-id
             touch busy reject
             readlink /opt/orbit-runtime/conn-server/current > instance-link
@@ -753,15 +753,15 @@ cases:
             PY
             cat > /etc/systemd/system/conn-server.service <<'UNIT'
             [Service]
-            User=station-proof
-            WorkingDirectory=/var/lib/station-proof
+            User=conn-server-proof
+            WorkingDirectory=/var/lib/conn-server-proof
             Environment=PATH=/usr/bin:/bin SHELL=/bin/bash
             ExecStartPre=/bin/sh -c 'test ! -f reject || test "$(readlink /opt/conn-server/current)" = 0.7.7-station-4ca9442a0171'
-            ExecStart=/opt/conn-server/current/conn-server serve --host 127.0.0.2 --state-dir /var/lib/station-proof/state --no-browser
+            ExecStart=/opt/conn-server/current/conn-server serve --host 127.0.0.2 --state-dir /var/lib/conn-server-proof/state --no-browser
             UNIT
             systemctl daemon-reload
             mkdir empty
-            systemd-run --unit=station-proof-occupied --uid=station-proof --collect \
+            systemd-run --unit=conn-server-proof-occupied --uid=conn-server-proof --collect \
               /usr/bin/python3 -m http.server 3773 --bind 127.0.0.2 --directory "$home/empty"
             curl --noproxy '*' -fsS --retry 5 --retry-connrefused http://127.0.0.2:3773/ >/dev/null
             systemctl start conn-server
@@ -798,7 +798,7 @@ cases:
           on: app-dev
           cmd: |
             set -eu
-            cd /var/lib/station-proof
+            cd /var/lib/conn-server-proof
             test "$(systemctl show -p MainPID --value conn-server)" = "$(cat old-pid)"
             tr '\0' '\n' < "/proc/$(cat old-pid)/environ" | grep -qx 'PATH=/usr/bin:/bin'
             test "$(readlink /opt/conn-server/current)" = 0.7.7-station-4ca9442a0171
@@ -817,7 +817,7 @@ cases:
           on: app-dev
           cmd: |
             set -eu
-            cd /var/lib/station-proof
+            cd /var/lib/conn-server-proof
             test "$(readlink /opt/conn-server/current)" = 0.7.7-station-4ca9442a0171
             pid=$(systemctl show -p MainPID --value conn-server)
             test "$pid" != "$(cat old-pid)"
@@ -839,7 +839,7 @@ cases:
           on: app-dev
           cmd: |
             set -eu
-            test "$(readlink /opt/conn-server/current)" = "$(cat /var/lib/station-proof/instance-link)"
+            test "$(readlink /opt/conn-server/current)" = "$(cat /var/lib/conn-server-proof/instance-link)"
             systemctl show -p MainPID --value conn-server
           save_stdout: adopted_pid
       - api:
@@ -858,22 +858,22 @@ cases:
             set -eu
             test "$(systemctl show -p MainPID --value conn-server)" = "${adopted_pid}"
             test "$(readlink /proc/${adopted_pid}/exe)" = "$(realpath /opt/conn-server/current/conn-server)"
-            test "$(readlink /opt/orbit-runtime/conn-server/current)" = "$(cat /var/lib/station-proof/instance-link)"
-            sha256sum --status -c /var/lib/station-proof/config.sha256
+            test "$(readlink /opt/orbit-runtime/conn-server/current)" = "$(cat /var/lib/conn-server-proof/instance-link)"
+            sha256sum --status -c /var/lib/conn-server-proof/config.sha256
             tr '\0' '\n' < /proc/${adopted_pid}/environ | grep -qx 'PATH=/opt/orbit-runtime/bin:/usr/bin:/bin'
             curl --noproxy '*' -fsS http://127.0.0.2:3774/health >/dev/null
       - node_sh:
           on: app-dev
           cmd: |
             set -eu
-            test "$(systemctl show -p User --value conn-server)" = station-proof
+            test "$(systemctl show -p User --value conn-server)" = conn-server-proof
             registration=/var/lib/orbit/agent/host-conn-registration.json
             if test -e "$registration"; then
               python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["environment_id"] != open(sys.argv[2]).read().strip()' \
-                "$registration" /var/lib/station-proof/state/environment-id
+                "$registration" /var/lib/conn-server-proof/state/environment-id
             fi
-            systemctl stop conn-server station-proof-occupied
+            systemctl stop conn-server conn-server-proof-occupied
             rm /etc/systemd/system/conn-server.service
             rm -rf /opt/conn-server /etc/systemd/system/conn-server.service.d
             systemctl daemon-reload
-            userdel -r station-proof
+            userdel -r conn-server-proof

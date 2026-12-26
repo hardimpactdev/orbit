@@ -1,6 +1,6 @@
-# Gateway bridge contract (TypeScript)
+# Hub bridge contract (TypeScript)
 
-Typed calls from a Conn web panel to the Orbit Gateway through Conn's Desktop panel bridge, for
+Typed calls from a Conn web panel to the Orbit Hub through Conn's Desktop panel bridge, for
 Mission Control and external consumers. The types come from the published `docs/openapi.json`;
 no wire shape is written by hand.
 

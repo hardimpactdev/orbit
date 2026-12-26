@@ -42,7 +42,7 @@ pub(crate) const KIND: &str = "tasks.wake";
 
 /// Per-application wake coordination state: pending background admission count, per-node slot
 /// locks, and in-flight wake instance reservations. Scoped per `Application` so parallel tests
-/// never share wake counters or reservations across isolated Gateway instances.
+/// never share wake counters or reservations across isolated Hub instances.
 pub(crate) struct WakeState {
     pending: tokio::sync::watch::Sender<u64>,
     /// Detached hook work ([`detach`]) that has not ended yet.
@@ -379,7 +379,7 @@ async fn claim_linux_slot(
 async fn run(task: i64, pending: Pending) -> HostResult<()> {
     let host: Arc<dyn Host> = laravel::resolve::<dyn Host>()
         .await
-        .map_err(|_| Refusal::new(500, "internal", "The Gateway Host is unavailable."))?
+        .map_err(|_| Refusal::new(500, "internal", "The Hub Host is unavailable."))?
         .into();
     let key = format!("wake:{task}");
     let (lock, _pending) = if let Ok(lock) = host.try_lock(SLUG, &key) {
@@ -518,7 +518,7 @@ async fn begin(
 }
 
 /// Task `task`'s `tasks.wake` Operation while it runs. A recorded Operation that ended, or that a
-/// Gateway restart cut off, is none.
+/// Hub restart cut off, is none.
 pub(crate) async fn running(host: &dyn Host, task: i64) -> HostResult<Option<Uuid>> {
     let Some(id) = store::wake_operation(task)
         .await?
@@ -1027,7 +1027,7 @@ fn unbound(
     })
 }
 
-/// Whether a read offers `wake`: a sleeping task instance that no Operation holds. The caller's Gateway access is
+/// Whether a read offers `wake`: a sleeping task instance that no Operation holds. The caller's Hub access is
 /// checked before.
 pub(crate) fn offered(observed: &Observed) -> bool {
     observed.state == TaskInstanceState::Asleep
@@ -1125,16 +1125,16 @@ fn unavailable() -> Refusal {
     )
 }
 
-/// The write needs the Gateway access of the other task lifecycle commands, which reaches every node and with it the
+/// The write needs the Hub access of the other task lifecycle commands, which reaches every node and with it the
 /// node access `instance:wake` needs. Checked again under the task lock.
 async fn authorize(host: &dyn Host, caller: &Caller) -> HostResult<()> {
-    if host.gateway_access(caller).await? {
+    if host.hub_access(caller).await? {
         Ok(())
     } else {
         Err(Refusal::new(
             403,
             "node_access.required",
-            "Waking a task needs Gateway access and node access to its task instance's node.",
+            "Waking a task needs Hub access and node access to its task instance's node.",
         ))
     }
 }

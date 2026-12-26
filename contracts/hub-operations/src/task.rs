@@ -104,7 +104,7 @@ pub enum TaskConnServer {
     Usable,
 }
 
-/// What a top-level task's task instance is doing, from the Gateway's records only. A read never wakes it.
+/// What a top-level task's task instance is doing, from the Hub's records only. A read never wakes it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
@@ -117,7 +117,7 @@ pub enum TaskInstanceState {
     Asleep,
     /// A task wake is requested or its `tasks.wake` Operation runs, whether a step or `task:wake` asked for it.
     Waking,
-    /// Active and awake. It can still be waiting for setup or Station.
+    /// Active and awake. It can still be waiting for setup or Conn Server.
     Awake,
     /// Creating the task instance failed.
     Failed,
@@ -125,7 +125,7 @@ pub enum TaskInstanceState {
     Removing,
     /// The task's binding names an Instance that no longer exists.
     Missing,
-    /// Unreadable or mismatched records, an ended task, or a caller without Gateway access.
+    /// Unreadable or mismatched records, an ended task, or a caller without Hub access.
     #[default]
     Unknown,
 }
@@ -150,7 +150,7 @@ pub enum TaskAction {
 }
 
 /// One published revision of a top-level task, on `GET /api/v1/tasks/{task}` only: the first publication, a
-/// correction round or a conflict round that put a new commit on the task's pull request. Read from the Gateway's
+/// correction round or a conflict round that put a new commit on the task's pull request. Read from the Hub's
 /// records only, so it never asks GitHub and never wakes the task instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -178,7 +178,7 @@ pub struct DeliveryStages {
     /// `not_applicable` when none was recorded.
     pub review: DeliveryStage,
     /// The commit's checks: a red GitHub check recorded on the current head is `failed`; otherwise the latest check
-    /// the Gateway ran on the delivered commit (`passed`, `failed`, or `pending` while unverified).
+    /// the Hub ran on the delivered commit (`passed`, `failed`, or `pending` while unverified).
     pub checks: DeliveryStage,
     /// The interactive task's live private preview, `active` with its `url`; otherwise `not_applicable`.
     pub preview: DeliveryStage,

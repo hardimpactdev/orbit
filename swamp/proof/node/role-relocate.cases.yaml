@@ -129,7 +129,7 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: hub-gateway-relocation-refused
+  - id: hub-relocation-refused
     batch: enrolled-nodes
     covers: [refused, validation, gateway, hub, mcp]
     summary: >-

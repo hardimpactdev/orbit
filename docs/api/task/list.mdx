@@ -5,10 +5,10 @@ openapi: "/openapi.json GET /api/v1/tasks"
 description: "List tasks and subtasks."
 ---
 
-List tasks registered on the Gateway with optional Project and status filters.
+List tasks registered on the Hub with optional Project and status filters.
 
 ```bash
-curl -s "$GATEWAY/api/v1/tasks"
+curl -s "$HUB/api/v1/tasks"
 ```
 
 Rows with [objectives](/concepts/tasks#ordered-objectives) include the checklist in position order with each `checked` flag. Use [task:show](/api/task/show) for evidence by commit.
@@ -29,7 +29,7 @@ The full list, `view=summary` and [`task:show`](/api/task/show) return the same 
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Hub facts**: Each top-level task carries the same `hub` object as [`task:show`](/api/task/show), including `hub.instance_state` (`unassigned`, `creating`, `asleep`, `waking`, `awake`, `failed`, `removing`, `missing` or `unknown`), `hub.instance_id` (the task instance that state describes, or `null`) and the actions the caller may take now, such as `wake` for a sleeping task instance. See [Task instance state](/api/task/show#task-instance-state).
 - **Passive read**: Listing tasks never wakes a task instance, never acquires a Conn session, and never starts, resumes or advances a task.
@@ -39,6 +39,6 @@ The full list, `view=summary` and [`task:show`](/api/task/show) return the same 
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `422` | `validation.failed` | Invalid query filters. |

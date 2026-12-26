@@ -16,7 +16,7 @@ use crate::http::{error, internal_reason, trace_id};
 
 use super::app_state;
 
-/// Full-thread exports at once, as T3's `transcriptExportPermits`: each holds a whole
+/// Full-thread exports at once, as upstream's `transcriptExportPermits`: each holds a whole
 /// projection in memory.
 static TRANSCRIPT_EXPORTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 

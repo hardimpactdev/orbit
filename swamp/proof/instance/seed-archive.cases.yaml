@@ -1,4 +1,4 @@
-# Stream an Incus container backup archive into the Gateway's private seed-archive bucket
+# Stream an Incus container backup archive into the Hub's private seed-archive bucket
 # via POST /api/v1/seed-archives, rejecting empty or unrecognized payloads before storage.
 command: seed:archive:create
 chart: instance/seed-archive

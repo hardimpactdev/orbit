@@ -2,7 +2,7 @@
 //! (`action::CI_SCALESET_RUN`).
 //!
 //! The Hub seals [`RunRequest`] (or [`RunAssignment`]) inside an [`crate::Order`] bound to the
-//! selected Technician's X25519 seal key. [`JitConfig`] and [`ProtectedJitConfig`] never appear
+//! selected Orbit Agent's X25519 seal key. [`JitConfig`] and [`ProtectedJitConfig`] never appear
 //! in `Debug` output, logs, errors, receipts, argv, or Incus container configuration.
 
 use std::fmt;
@@ -61,9 +61,9 @@ pub const MAX_JIT_CONFIG_BYTES: usize = 64 * 1024;
 /// Bounded runner stdout/stderr tail retained in receipts (16 KiB).
 pub const MAX_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
 
-/// Error code emitted when a Technician receives a [`RunAssignment`] targeting another platform
-/// (for example, `macos_native` delivered to a Linux Incus Technician or `linux_incus` delivered
-/// to a native macOS Technician).
+/// Error code emitted when an Orbit Agent receives a [`RunAssignment`] targeting another platform
+/// (for example, `macos_native` delivered to a Linux Incus Orbit Agent or `linux_incus` delivered
+/// to a native macOS Orbit Agent).
 pub const TARGET_MISMATCH_CODE: &str = "ci.scaleset_target_mismatch";
 
 /// Bounded resource limits for disposable CI runner containers.
@@ -92,7 +92,7 @@ pub const MIN_CLEANUP_TIMEOUT_SECONDS: u64 = 10;
 pub const MAX_CLEANUP_TIMEOUT_SECONDS: u64 = 120;
 pub const DEFAULT_CLEANUP_TIMEOUT_SECONDS: u64 = 60;
 
-/// Margin added to the Gateway's order deadline above Technician execution + cleanup budgets.
+/// Margin added to the Hub's order deadline above Orbit Agent execution + cleanup budgets.
 pub const ORDER_TIMEOUT_MARGIN_SECONDS: u64 = 60;
 
 /// A one-use GitHub Actions encoded JIT runner configuration.
@@ -193,7 +193,7 @@ impl JobTimeouts {
         }
     }
 
-    /// Total Gateway order budget in seconds (`run + cleanup + ORDER_TIMEOUT_MARGIN_SECONDS`).
+    /// Total Hub order budget in seconds (`run + cleanup + ORDER_TIMEOUT_MARGIN_SECONDS`).
     #[must_use]
     pub const fn order_timeout_seconds(&self) -> u64 {
         self.run
@@ -251,7 +251,7 @@ impl TimeoutBounds {
 
 /// Common borrowed platform-neutral projection of a [`crate::action::CI_SCALESET_RUN`] assignment.
 ///
-/// Consumed by both Linux Incus and native macOS Technicians without duplicating wire types or
+/// Consumed by both Linux Incus and native macOS Orbit Agents without duplicating wire types or
 /// inventing Incus metadata for macOS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommonAssignment<'a> {
@@ -294,7 +294,7 @@ impl CommonAssignment<'_> {
     }
 }
 
-/// Target Technician execution environment for [`crate::action::CI_SCALESET_RUN`].
+/// Target Orbit Agent execution environment for [`crate::action::CI_SCALESET_RUN`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunTarget {
@@ -527,7 +527,7 @@ impl RunRequest {
         Ok(())
     }
 
-    /// Total Gateway order budget in seconds for this request.
+    /// Total Hub order budget in seconds for this request.
     #[must_use]
     pub fn order_timeout_seconds(&self) -> u64 {
         self.common().timeouts.order_timeout_seconds()
@@ -582,7 +582,7 @@ impl MacosRunRequest {
         self.common().validate(bounds)
     }
 
-    /// Total Gateway order budget in seconds for this request.
+    /// Total Hub order budget in seconds for this request.
     #[must_use]
     pub fn order_timeout_seconds(&self) -> u64 {
         self.common().timeouts.order_timeout_seconds()
@@ -642,7 +642,7 @@ impl<'de> Deserialize<'de> for MacosRunRequest {
 }
 
 /// Shared wire assignment for [`crate::action::CI_SCALESET_RUN`] across Linux Incus and native
-/// macOS Technicians.
+/// macOS Orbit Agents.
 ///
 /// - [`RunAssignment::LinuxIncus`] preserves the exact existing flat [`RunRequest`] wire format on
 ///   serialization and accepts both flat Linux payloads (no `target` field) and explicit
@@ -658,7 +658,7 @@ pub enum RunAssignment {
 }
 
 impl RunAssignment {
-    /// Target Technician environment for this assignment.
+    /// Target Orbit Agent environment for this assignment.
     #[must_use]
     pub const fn target(&self) -> RunTarget {
         match self {
@@ -700,7 +700,7 @@ impl RunAssignment {
         }
     }
 
-    /// Total Gateway order budget in seconds for this assignment.
+    /// Total Hub order budget in seconds for this assignment.
     #[must_use]
     pub fn order_timeout_seconds(&self) -> u64 {
         self.common().timeouts.order_timeout_seconds()
@@ -875,7 +875,7 @@ impl<'de> Deserialize<'de> for RunAssignment {
 }
 
 /// Common borrowed platform-neutral execution result fields shared across Linux Incus and native
-/// macOS Technicians.
+/// macOS Orbit Agents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommonRunResult<'a> {
     pub target: RunTarget,
@@ -895,7 +895,7 @@ impl CommonRunResult<'_> {
 }
 
 /// Common borrowed platform-neutral cleanup attestation fields shared across Linux Incus and
-/// native macOS Technicians.
+/// native macOS Orbit Agents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommonCleanupEvidence<'a> {
     pub target: RunTarget,
@@ -917,7 +917,7 @@ impl CommonCleanupEvidence<'_> {
     }
 }
 
-/// Secret-free receipt payload returned by the Linux Incus Technician for
+/// Secret-free receipt payload returned by the Linux Incus Orbit Agent for
 /// [`crate::action::CI_SCALESET_RUN`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -955,7 +955,7 @@ impl RunResult {
     }
 }
 
-/// Secret-free receipt payload returned by a native macOS Technician for
+/// Secret-free receipt payload returned by a native macOS Orbit Agent for
 /// [`crate::action::CI_SCALESET_RUN`].
 ///
 /// Carries explicit `"target": "macos_native"` and never invents Linux Incus metadata.
@@ -1047,7 +1047,7 @@ impl<'de> Deserialize<'de> for MacosRunResult {
 }
 
 /// Shared execution receipt payload for [`crate::action::CI_SCALESET_RUN`] across Linux Incus and
-/// native macOS Technicians.
+/// native macOS Orbit Agents.
 ///
 /// - [`RunOutcome::LinuxIncus`] serializes with the exact existing flat [`RunResult`] wire format
 ///   (no `target` field) and accepts both flat Linux JSON and explicit `"target": "linux_incus"`.
@@ -1060,7 +1060,7 @@ pub enum RunOutcome {
 }
 
 impl RunOutcome {
-    /// Target Technician environment that produced this receipt.
+    /// Target Orbit Agent environment that produced this receipt.
     #[must_use]
     pub const fn target(&self) -> RunTarget {
         match self {
@@ -1250,7 +1250,7 @@ impl<'de> Deserialize<'de> for RunOutcome {
     }
 }
 
-/// How the Technician established verified absence of disposable CI runner resources (a Linux
+/// How the Orbit Agent established verified absence of disposable CI runner resources (a Linux
 /// Incus container, or native macOS slot processes/pipes/directories) on a failed or cancelled
 /// [`crate::action::CI_SCALESET_RUN`] order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1260,16 +1260,16 @@ pub enum CleanupDisposition {
     /// created.
     NotCreated,
     /// Verified teardown confirmed the disposable container (Linux) or process group, pipes, and
-    /// job directory (macOS) absent and cleared durable Technician intent state.
+    /// job directory (macOS) absent and cleared durable Orbit Agent intent state.
     RemovedAndAbsent,
 }
 
-/// Explicit, strictly non-secret Linux Incus Technician attestation that no disposable CI
+/// Explicit, strictly non-secret Linux Incus Orbit Agent attestation that no disposable CI
 /// container for a specific assignment remains on the node, carried in `ActionResult.output` on a
 /// failed or cancelled `ci.scaleset_run` receipt.
 ///
 /// The Hub NEVER infers container absence from an error code or error class alone; it clears
-/// Technician quarantine only when a received receipt carries a valid [`CleanupEvidence`] whose
+/// Orbit Agent quarantine only when a received receipt carries a valid [`CleanupEvidence`] whose
 /// assignment fields match the dispatched order verbatim and `cleanup_verified == true`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1322,7 +1322,7 @@ impl CleanupEvidence {
     }
 }
 
-/// Explicit, strictly non-secret native macOS Technician attestation that no slot resources
+/// Explicit, strictly non-secret native macOS Orbit Agent attestation that no slot resources
 /// (process group, open pipes, or job directory) for a specific assignment remain on the host.
 ///
 /// Carries explicit `"target": "macos_native"` and never invents Linux Incus metadata.
@@ -1409,7 +1409,7 @@ impl<'de> Deserialize<'de> for MacosCleanupEvidence {
 }
 
 /// Shared failed/cancelled cleanup attestation carried in `ActionResult.output` across Linux Incus
-/// and native macOS Technicians.
+/// and native macOS Orbit Agents.
 ///
 /// - [`CleanupAttestation::LinuxIncus`] serializes with the exact existing flat
 ///   [`CleanupEvidence`] wire format (no `target` field) and accepts both flat Linux JSON and
@@ -1423,7 +1423,7 @@ pub enum CleanupAttestation {
 }
 
 impl CleanupAttestation {
-    /// Target Technician environment that produced this cleanup attestation.
+    /// Target Orbit Agent environment that produced this cleanup attestation.
     #[must_use]
     pub const fn target(&self) -> RunTarget {
         match self {

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::api::tests::{assert_operations_hold_none_of, finished, state};
-use crate::gateway_release::VERSION;
+use crate::hub_release::VERSION;
 use chrono::Utc;
 use orbit_proto::{ActionResult, rpc};
 use uuid::Uuid;
@@ -10,7 +10,7 @@ use uuid::Uuid;
 const TEMPLATE_ID: &str = "92a3737a-98ba-4d38-b967-a167e863c568";
 const PATH: &str = "/api/v1/nodes/nick/converge";
 
-fn technician() -> Arc<Agent> {
+fn agent() -> Arc<Agent> {
     let running = AtomicBool::new(true);
     let stuck = AtomicBool::new(false);
     Agent::new_with_receipt(move |_, kind, params| {
@@ -92,7 +92,7 @@ fn technician() -> Arc<Agent> {
 fn template_app() -> Application {
     crate::app::testing_with(|state| {
         state.bus =
-            Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(technician()));
+            Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent()));
     })
 }
 
@@ -762,7 +762,7 @@ fn provider_template_restart_keeps_the_place_and_sends_the_set_approved_now() {
     ] {
         let (_dir, path) = crate::app::test_database();
         let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-        let agent = technician();
+        let agent = agent();
         let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
         let (id, earlier, later) = laravel::testing::__run(first.scope(async || {
             let (s, project) = setup(&first).await;
@@ -897,7 +897,7 @@ fn restart_recovers(before_the_approved_set: bool) {
     use laravel::crypt::{Cipher, Encrypter};
     let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = technician();
+    let agent = agent();
     let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     let id = laravel::testing::__run(first.scope(async || {
         let (s, _) = setup(&first).await;
@@ -954,7 +954,7 @@ fn provider_template_that_is_not_verified_holds_back_the_model_release() {
     let (models, released) = tests::unreleased_model("gpt-9-sol");
     let app = crate::app::testing_builder(|state| {
         state.bus =
-            Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(technician()));
+            Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent()));
     })
     .with_services(move |services| {
         services.instance(models);

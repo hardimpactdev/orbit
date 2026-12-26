@@ -8,7 +8,7 @@ use super::message::message_dispatch;
 use super::stop::interrupt_request;
 use super::{Outcome, is_null, live_thread, reject};
 
-/// `thread.pull-request.link` and `unlink`: T3's decider (`pull_requests.rs`). T3 emits
+/// `thread.pull-request.link` and `unlink`: upstream's decider (`pull_requests.rs`). Upstream emits
 /// `thread.pull-request-synced` with the thread also when nothing changed.
 pub(super) fn thread_pull_request_link(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
@@ -35,8 +35,8 @@ fn issue_key(link: &Value) -> (String, String, String, String) {
     )
 }
 
-/// `thread.issue.link` and `thread.issue.unlink`: T3's decider over the thread's `issues`;
-/// `thread.issue-synced` with the thread either way, as T3 emits it.
+/// `thread.issue.link` and `thread.issue.unlink`: upstream's decider over the thread's `issues`;
+/// `thread.issue-synced` with the thread either way, as upstream emits it.
 pub(super) fn thread_issue_link(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
     let mut thread = live_thread(tx, &thread_id)?;
@@ -85,7 +85,7 @@ pub(super) fn thread_pull_request_unlink(tx: &mut Tx<'_>, command: Value) -> Out
 }
 
 /// `thread.pull-request-link.sync`, from the server's link sweep: the snapshot and stack a host
-/// read gave. T3 emits `thread.pull-request-link-updated` (one link); this store keeps whole
+/// read gave. Upstream emits `thread.pull-request-link-updated` (one link); this store keeps whole
 /// threads, so it emits `thread.pull-request-synced`. Nothing when no link has the key.
 pub(super) fn thread_pull_request_link_sync(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
@@ -106,7 +106,7 @@ pub(super) fn thread_pull_request_link_sync(tx: &mut Tx<'_>, command: Value) -> 
 }
 
 /// `thread.pull-request.sync`, from the server's branch lookup: the branch's pull request. The
-/// guards are T3's: the thread must still have the branch, worktree, project and pull requests
+/// guards are upstream's: the thread must still have the branch, worktree, project and pull requests
 /// the lookup saw, and a replacement of the older single link must see no newer event.
 pub(super) fn thread_pull_request_sync(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
@@ -181,7 +181,7 @@ fn is_settled_or_archived(thread: &Value) -> bool {
 }
 
 /// `thread.pull-request.watch`: starts or stops a watch (`PullRequestWatchService`, the client).
-/// The checks are T3's `dispatchThreadMutation` guards; the change is T3's decider.
+/// The checks are upstream's `dispatchThreadMutation` guards; the change is upstream's decider.
 pub(super) fn thread_pull_request_watch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
     let thread = live_thread(tx, &thread_id)?;
@@ -322,7 +322,7 @@ pub(crate) fn pull_request_watch_sync(tx: &mut Tx<'_>, command: Value) -> Outcom
     }
     let cid = command["commandId"].as_str().map(str::to_owned);
     if changed {
-        // T3 sends `thread.pull-request-link-updated` per link; this store keeps whole threads.
+        // Upstream sends `thread.pull-request-link-updated` per link; this store keeps whole threads.
         tx.append(
             Draft::new(&thread_id, "thread.pull-request-synced", thread)
                 .command(cid.as_deref())

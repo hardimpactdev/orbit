@@ -17,7 +17,7 @@ use conn_client::Connection;
 use conn_state::{ThreadState, ThreadStreamItem};
 use gpui_kit::Context;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::chat::{ThreadOutline, TocEntry};
 
 /// One environment's read of its stored remote subagents at work.
@@ -109,7 +109,7 @@ pub(super) struct Threads {
         conn_contract::OrchestrationV2ThreadProjection,
         Option<i64>,
     )>,
-    /// Pre-reduced state for `launched` so `ConnApp::thread()` never flashes an empty
+    /// Pre-reduced state for `launched` so `ConnMacApp::thread()` never flashes an empty
     /// loading screen while `finish_open` reads the local SQLite cache asynchronously.
     launched_state: Option<ThreadState>,
 }
@@ -209,7 +209,7 @@ async fn open_engine(path: PathBuf, env: String, connection: Connection) -> Opti
         .ok()
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// The environment a thread's state is kept under: its linked environment, else the
     /// primary server.
     pub(super) fn thread_env(&self, thread: &str) -> Option<&str> {
@@ -1496,14 +1496,14 @@ mod tests {
     pub(super) const OTHER: &str = "thread-failed";
 
     /// An app whose primary environment keeps its threads in `db`, on a server that never answers.
-    fn app_on(cx: &mut TestAppContext, db: &std::path::Path) -> Entity<ConnApp> {
+    fn app_on(cx: &mut TestAppContext, db: &std::path::Path) -> Entity<ConnMacApp> {
         let app = launch_on(cx, db);
         cx.update(|cx| app.update(cx, |app, cx| app.set_shell(kitchen_sink_shell(), cx)));
         app
     }
 
     /// [`app_on`] before the server sent any shell item.
-    pub(super) fn launch_on(cx: &mut TestAppContext, db: &std::path::Path) -> Entity<ConnApp> {
+    pub(super) fn launch_on(cx: &mut TestAppContext, db: &std::path::Path) -> Entity<ConnMacApp> {
         let (_, app) = mount_app(cx);
         let config = ServerConfig {
             http_base_url: url::Url::parse(ENV).expect("server URL"),
@@ -1526,7 +1526,7 @@ mod tests {
         app
     }
 
-    pub(super) fn entry_ids(app: &ConnApp, id: &str) -> Vec<String> {
+    pub(super) fn entry_ids(app: &ConnMacApp, id: &str) -> Vec<String> {
         app.thread(id)
             .map(|t| t.entries.iter().map(|e| e.id().to_owned()).collect())
             .unwrap_or_default()

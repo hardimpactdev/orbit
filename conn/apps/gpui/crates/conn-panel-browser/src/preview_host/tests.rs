@@ -531,7 +531,7 @@ mod unit_tests {
     /// A panel whose bridge grants a capability refuses agent scripts, and no panel navigates off its
     /// origin. Both answer at once, without making the panel's page.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_gateway_panel_refuses_scripts_and_off_origin_navigation() {
+    async fn a_hub_panel_refuses_scripts_and_off_origin_navigation() {
         let mut fx = Fixture::new();
         fx.host.sync(
             vec![fx.env(true)],
@@ -1164,7 +1164,7 @@ mod unit_tests {
         eventually("the registration", || fx.server.registrations().len() == 1).await;
         let handle = fx.host.handles().get_or_create(1);
 
-        // A blank page reports nothing, as T3's `buildReportInput` does.
+        // A blank page reports nothing, as upstream's `buildReportInput` does.
         fx.host.report_status();
         assert!(fx.server.reports.lock().unwrap().is_empty());
 
@@ -1294,7 +1294,7 @@ mod unit_tests {
         assert!(matches!(request, UiRequest::Materialize(7)));
     }
 
-    /// T3's `open` with `reuseExistingTab: false` on a Browser tab asks the window for a new Browser
+    /// Upstream's `open` with `reuseExistingTab: false` on a Browser tab asks the window for a new Browser
     /// tab in that thread and answers with the new tab's record, never the asking tab's.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_open_without_reuse_answers_with_a_new_browser_tabs_record() {

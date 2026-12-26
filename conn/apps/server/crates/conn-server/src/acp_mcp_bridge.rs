@@ -1,5 +1,5 @@
 //! `conn-server acp-mcp-bridge`: the stdio MCP server an ACP agent starts for the `conn`
-//! tools, relaying each JSON-RPC line to this server's `/mcp` over HTTP, as the T3 server's
+//! tools, relaying each JSON-RPC line to this server's `/mcp` over HTTP, as the upstream server's
 //! `runAcpMcpStdioBridge` (`apps/server/src/mcp/AcpMcpStdioBridge.ts`) does.
 //!
 //! - The endpoint comes from `CONN_ACP_MCP_ENDPOINT`. The `Authorization` value comes from
@@ -10,7 +10,7 @@
 //! - Each reply body (JSON, or the `data:` lines of an SSE body) is written to stdout as it
 //!   came, an array as one line per entry. The `mcp-session-id` and the negotiated
 //!   `mcp-protocol-version` follow on later requests.
-//! - A failed request answers its id with T3's error texts; a line that is not JSON gets
+//! - A failed request answers its id with upstream's error texts; a line that is not JSON gets
 //!   `-32700 Parse error`.
 //!
 //! One thread; the process lives as long as the agent keeps its stdin open.
@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 
-/// One agent line may be this long (T3 has no cap; a line past it is answered as a parse
+/// One agent line may be this long (upstream has no cap; a line past it is answered as a parse
 /// error).
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// A reply body may be this long.
@@ -364,7 +364,7 @@ impl Bridge {
     }
 
     /// POSTs one JSON-RPC line: uses the persistent multiplexed UDS when available, otherwise
-    /// falls back transparently to HTTP/1.1 (`fetch` with T3's headers).
+    /// falls back transparently to HTTP/1.1 (`fetch` with upstream's headers).
     async fn post(&self, line: &str) -> Result<HttpReply, String> {
         let (session_id, protocol_version, uds_path) = {
             let session = self.session.lock().map_err(|_| "poisoned")?;
@@ -408,7 +408,7 @@ impl Bridge {
         self.post_http(session_id, protocol_version, line).await
     }
 
-    /// HTTP/1.1 fallback transport (`fetch` with T3's headers).
+    /// HTTP/1.1 fallback transport (`fetch` with upstream's headers).
     async fn post_http(
         &self,
         session_id: Option<String>,

@@ -615,7 +615,7 @@ pub async fn refresh_member(
 ///    current sources, and of every private name on its WireGuard address at port 443.
 /// 3. Every Route owner admits only the Router's current addresses, and the change ends.
 ///
-/// A failure leaves the change listed for the same request or a Gateway restart to retry.
+/// A failure leaves the change listed for the same request or a Hub restart to retry.
 pub async fn refresh_router_lan(state: &AppState, id: i64, router_name: &str) -> JobResult {
     cancel::settling(async {
         let Some(pending) = clusters::router_lan_change(id)
@@ -652,7 +652,7 @@ pub async fn refresh_router_lan(state: &AppState, id: i64, router_name: &str) ->
     .await
 }
 
-/// Finishes every Router LAN change a Gateway restart interrupted, holding each Cluster as the `node:update` did. A
+/// Finishes every Router LAN change a Hub restart interrupted, holding each Cluster as the `node:update` did. A
 /// change whose Cluster no longer has that active Router ends: a full Router apply, a deactivation or a mode change
 /// already set the owners' sources. A failure stays listed for the same `node:update` to retry.
 pub async fn resume_router_lan_changes(state: AppState) {
@@ -1338,7 +1338,7 @@ async fn record_routing(
     .map_err(db_error)
 }
 
-/// Sends `probes` to `node` and requires its Technician to report the direct-client capability. An older Technician
+/// Sends `probes` to `node` and requires its Orbit Agent to report the direct-client capability. An older Orbit Agent
 /// omits it: it is refused by capability, never by version.
 async fn probe_capable(state: &AppState, node: &str, probes: &[Probe]) -> Result<(), JobError> {
     let batches: Vec<&[Probe]> = if probes.is_empty() {
@@ -1371,7 +1371,7 @@ fn require_capability(node: &str, reply: &Value) -> Result<(), JobError> {
         Err(JobError::coded(
             "cluster.direct_capability_missing",
             format_args!(
-                "Node {node}'s Technician cannot enforce a direct-client policy. Update it before selecting direct mode."
+                "Node {node}'s Orbit Agent cannot enforce a direct-client policy. Update it before selecting direct mode."
             ),
         ))
     }

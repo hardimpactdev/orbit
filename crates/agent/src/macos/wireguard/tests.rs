@@ -275,7 +275,7 @@ async fn exchange_with_hooks(hooks: EngineHooks, level: tracing::Level) -> Strin
 fn connects_and_disconnects_with_apple_tools_only() {
     let dir = tempfile::tempdir().unwrap();
     let sys = Arc::new(MockSysNet {
-        gateway_v4: Some("192.168.1.1".into()),
+        hub_v4: Some("192.168.1.1".into()),
         ..MockSysNet::default()
     });
     let (wg, _ends) = mock_manager(dir.path(), Arc::clone(&sys));
@@ -510,10 +510,10 @@ fn never_stores_or_runs_an_unsafe_config() {
 }
 
 #[test]
-fn full_tunnel_ipv6_uses_scoped_gateway_and_skips_connected_prefix() {
+fn full_tunnel_ipv6_uses_scoped_hub_and_skips_connected_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let sys = Arc::new(MockSysNet {
-        gateway_v6: Some("fe80::1%en0".into()),
+        hub_v6: Some("fe80::1%en0".into()),
         ..MockSysNet::default()
     });
     let (wg, _ends) = mock_manager(dir.path(), Arc::clone(&sys));

@@ -141,7 +141,7 @@ impl TaskRunner for EngineRunner {
                 "createdBy": request.created_by,
                 "creationSource": request.creation_source,
             });
-            // A saved strategy can outlive its base (T3's `worktreeFallbackBase`).
+            // A saved strategy can outlive its base (upstream's `worktreeFallbackBase`).
             match self
                 .engine
                 .launch_thread_with(input, MissingBase::FallBack)
@@ -346,7 +346,7 @@ mod tests {
     /// `a run that ends $status after its message was accepted records it`, at the level of
     /// what the follower decides.
     #[test]
-    fn judges_finished_runs_as_t3_records_them() {
+    fn judges_finished_runs_as_upstream_records_them() {
         let projection = |status: &str| {
             json!({
                 "runs": [

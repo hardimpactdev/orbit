@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{io, net::Ipv4Addr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// The Technician owns this socket in a root-only writable directory.
+/// The Orbit Agent owns this socket in a root-only writable directory.
 pub const SOCKET: &str = "/var/run/orbit-remote-control.sock";
 
 /// The console user's node.json.
@@ -113,7 +113,7 @@ pub enum StatusFrame {
     Legacy(NodeRemoteControlStatus),
 }
 
-/// The Technician replays outstanding refusals before authorizing a connection.
+/// The Orbit Agent replays outstanding refusals before authorizing a connection.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {

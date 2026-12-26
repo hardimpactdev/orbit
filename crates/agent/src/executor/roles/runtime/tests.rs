@@ -2812,7 +2812,7 @@ fn conn_server_prune_preserves_last_usable_installation() {
     assert!(!conn_servers.join("1".repeat(40)).exists());
 
     // A pinned build whose install has not happened yet (its download failed) never costs the usable ones either.
-    let identity = orbit_proto::station::StationIdentity {
+    let identity = orbit_proto::conn_server::ConnServerIdentity {
         commit: "b".repeat(40),
         sha256: pinned.clone(),
         bytes: 4096,

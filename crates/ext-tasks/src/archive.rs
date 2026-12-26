@@ -1,17 +1,17 @@
 //! `task:archive` and the temporary conversation history it deletes (ADR 0279, `task/archive`).
 //!
-//! Station owns each agent's live conversation. The Gateway may hold one temporary, redacted export of each
+//! Conn Server owns each agent's live conversation. The Hub may hold one temporary, redacted export of each
 //! conversation it recorded for a task (`task_conversation_exports`) and of each child thread captured under it
 //! (`task_conversation_child_exports`), so an ended task stays debuggable after its task instance is gone. Archiving an
 //! ended task records `archived_at` and deletes all of that history in one transaction, and keeps everything else: the
 //! task record, agent and conversation metadata, usage and costs, line diffs, receipts, findings, checks, the pull
 //! request and the retained revision.
 //!
-//! In the same transaction the Gateway purges the raw capture context of every annotation bound to the task or one of
+//! In the same transaction the Hub purges the raw capture context of every annotation bound to the task or one of
 //! its subtasks (`Host::purge_archived_annotations`): it records them as archived, empties each payload to `{}` and
 //! queues each screenshot's file, keeping comments, summaries, status and identity. The files are unlinked only after
-//! the commit (`Host::drain_annotation_purge`); a leftover is retried at the next drain and at Gateway startup. From
-//! then on the Gateway refuses annotation writes that name the task or a subtask with `annotations.task_archived`.
+//! the commit (`Host::drain_annotation_purge`); a leftover is retried at the next drain and at Hub startup. From
+//! then on the Hub refuses annotation writes that name the task or a subtask with `annotations.task_archived`.
 //!
 //! The database refuses every export write once a task is archived (the `*_archived_*` triggers), inside the write's
 //! own transaction, so an export racing the archive either lands first and is purged with the rest, or is refused.
@@ -55,7 +55,7 @@ pub(crate) mod history {
         }
     }
 
-    /// One redacted export: its message content and its tool activity, as Station redacted them, and how complete
+    /// One redacted export: its message content and its tool activity, as Conn Server redacted them, and how complete
     /// the capture is.
     #[derive(Debug, Clone, Copy)]
     pub(crate) struct Export<'a> {
@@ -188,7 +188,7 @@ pub(crate) enum Archived {
 
 /// Checks the task and archives it in the caller's transaction: records `archived_at`, deletes the temporary
 /// history of every conversation of every agent the task ran, which covers its subtasks, every attempt and every
-/// captured child thread, and has the Gateway purge the raw capture context and screenshots of every annotation bound
+/// captured child thread, and has the Hub purge the raw capture context and screenshots of every annotation bound
 /// to the task or one of its subtasks. A failure rolls the whole transaction back. The screenshot files go only once
 /// the caller's transaction commits: drain them with [`Host::drain_annotation_purge`].
 pub(crate) async fn archive_in_transaction(
@@ -204,7 +204,7 @@ pub(crate) async fn archive_in_transaction(
         ));
     }
     if task.archived_at.is_some() {
-        // The annotation purge repeats without change; it also covers a task archived before the Gateway purged.
+        // The annotation purge repeats without change; it also covers a task archived before the Hub purged.
         purge_annotations(host, id).await?;
         return Ok(Archived::Already);
     }
@@ -241,7 +241,7 @@ pub(crate) async fn archive_in_transaction(
     Ok(Archived::Now)
 }
 
-/// Has the Gateway end the annotation capture context of task `id` and each of its subtasks, in the caller's
+/// Has the Hub end the annotation capture context of task `id` and each of its subtasks, in the caller's
 /// transaction.
 async fn purge_annotations(host: &dyn Host, id: i64) -> HostResult<()> {
     let mut task_ids = vec![id];
@@ -262,7 +262,7 @@ async fn purge_annotations(host: &dyn Host, id: i64) -> HostResult<()> {
 /// `task:archive`: under the task lock and in one transaction, archives an ended task, deletes its temporary
 /// conversation history and purges the raw capture context of its and its subtasks' annotations. Repeating it changes
 /// nothing and publishes nothing. One `task.updated`, naming the task only, follows the commit, and then the purged
-/// screenshot files are unlinked: a file that cannot be unlinked stays queued in the Gateway, which retries it at the
+/// screenshot files are unlinked: a file that cannot be unlinked stays queued in the Hub, which retries it at the
 /// next drain and at startup, so its failure is only logged.
 pub(crate) async fn archive(host: &dyn Host, id: i64) -> HostResult<()> {
     let _lock = host.try_lock(SLUG, &id.to_string())?;

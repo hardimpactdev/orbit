@@ -16,15 +16,15 @@ pub struct Config {
     pub trusted_proxies: access::TrustedProxies,
     /// The DNS names a request's `Host` may carry (`ORBIT_HUB_HOSTS` adds to the built-in ones).
     pub hub_hosts: access::HubHosts,
-    /// Gateway and transport ports parsed from the configured addresses.
-    pub firewall_ports: firewall::GatewayPorts,
+    /// Hub and transport ports parsed from the configured addresses.
+    pub firewall_ports: firewall::HubPorts,
     pub serving: Option<Serving>,
     pub node_add_timeout_secs: i64,
     pub domain_suffix: String,
     /// `ORBIT_CONN_PORTS`, `first-last`: the node ports the Instances' Conn Servers are published on.
     pub conn_ports: (u16, u16),
     pub bootstrap: bootstrap::Settings,
-    /// `ORBIT_NATS_SEED`: the Gateway's NATS keys come from it.
+    /// `ORBIT_NATS_SEED`: the Hub's NATS keys come from it.
     pub nats_seed: String,
     /// `ORBIT_REALTIME_URL`: the NATS URL API clients subscribe to record events on, such as
     /// `wss://gateway.orbit:4223`. None when unset.
@@ -38,7 +38,7 @@ pub struct Config {
     pub macos_scaleset_policy: scaleset_macos::MacosNativePolicy,
 }
 
-/// The name and WireGuard address configured for the host that serves the Gateway.
+/// The name and WireGuard address configured for the host that serves the Hub.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Serving {
     pub node: String,
@@ -80,14 +80,14 @@ impl Serving {
     }
 }
 
-/// `ORBIT_NATS_SEED`, required: the Gateway's NATS user and the auth callout's issuer.
+/// `ORBIT_NATS_SEED`, required: the Hub's NATS user and the auth callout's issuer.
 pub(crate) fn nats_seed() -> anyhow::Result<String> {
     let seed = std::env::var("ORBIT_NATS_SEED").context("ORBIT_NATS_SEED is required")?;
     nats_auth::Keys::from_seed(&seed)?;
     Ok(seed)
 }
 
-/// `first-last`, two ports from 1024 up with `first <= last` (Orbit's T3 ports are 3800-3999).
+/// `first-last`, two ports from 1024 up with `first <= last` (Orbit's upstream ports are 3800-3999).
 fn conn_ports(value: &str) -> anyhow::Result<(u16, u16)> {
     let parsed = value
         .split_once('-')
@@ -135,13 +135,13 @@ pub fn refuse_competing_database(db_path: &std::path::Path) -> anyhow::Result<()
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
-    let [gateway, hub] = DATABASE_NAMES.map(|name| folder.join(name));
+    let [former, hub] = DATABASE_NAMES.map(|name| folder.join(name));
     anyhow::ensure!(
         !db_path.is_symlink() || db_path.try_exists()?,
         "refusing {}: it links to a file that does not exist. Point it at the Hub's database",
         db_path.display()
     );
-    for path in [&gateway, &hub] {
+    for path in [&former, &hub] {
         if path.file_name() == db_path.file_name() {
             continue;
         }
@@ -152,14 +152,14 @@ pub fn refuse_competing_database(db_path: &std::path::Path) -> anyhow::Result<()
         }
     }
     let one_file = matches!(
-        (gateway.canonicalize(), hub.canonicalize()),
-        (Ok(gateway), Ok(hub)) if gateway == hub
+        (former.canonicalize(), hub.canonicalize()),
+        (Ok(former), Ok(hub)) if former == hub
     );
     anyhow::ensure!(
         one_file,
         "refusing {}: {} and {} compete as the Hub's database. Keep the one that holds the Hub's data and move the other away",
         db_path.display(),
-        gateway.display(),
+        former.display(),
         hub.display()
     );
     Ok(())
@@ -195,7 +195,7 @@ impl Config {
             Err(std::env::VarError::NotPresent) => firewall::DEFAULT_WIREGUARD_PORT,
             Err(_) => anyhow::bail!("ORBIT_WIREGUARD_PORT must be a port from 1 to 65535"),
         };
-        let firewall_ports = firewall::GatewayPorts::for_broker(
+        let firewall_ports = firewall::HubPorts::for_broker(
             &listen,
             &broker,
             realtime_url.as_deref(),
@@ -318,8 +318,8 @@ fn accepts_connections(url: &str) -> bool {
         })
 }
 
-/// The NATS broker every Hub subsystem uses: the Gateway's own connection, Linux Technician bootstrap, node
-/// enrollment and the transport firewall ports. It is resolved once, before the Gateway connects, from the stored
+/// The NATS broker every Hub subsystem uses: the Hub's own connection, Linux Orbit Agent bootstrap, node
+/// enrollment and the transport firewall ports. It is resolved once, before the Hub connects, from the stored
 /// record when there is one and from the environment otherwise. It holds addresses only; `ORBIT_REALTIME_URL` stays
 /// apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,7 +340,7 @@ impl EffectiveBroker {
     /// A pending `nats` relocation handoff ([`db::broker::read_stored_handoff`]) names the broker the Hub moves to while
     /// the stored record still names the old one. Exactly one of the two serves at any time: the destination starts only
     /// after the old broker is fenced and has sent its store, and the fenced broker never starts again once it has. So
-    /// the Gateway dials the old broker while it accepts connections, and the destination once it does not.
+    /// the Hub dials the old broker while it accepts connections, and the destination once it does not.
     pub fn resolve(
         db_path: &std::path::Path,
         env_hub_url: Option<String>,
@@ -404,7 +404,7 @@ impl EffectiveBroker {
         self.owner
     }
 
-    /// The URL the Gateway dials.
+    /// The URL the Hub dials.
     pub fn hub_url(&self) -> &str {
         &self.hub_url
     }
@@ -435,7 +435,7 @@ pub struct AppState {
         Arc<tokio::sync::Mutex<std::collections::HashMap<u64, chrono::DateTime<chrono::Utc>>>>,
     /// The orders and receipts streams.
     pub bus: Arc<bus::Bus>,
-    /// The NATS broker this Gateway resolved at startup; agents are told its agent URL.
+    /// The NATS broker this Hub resolved at startup; agents are told its agent URL.
     pub broker: Arc<EffectiveBroker>,
     /// The NATS subject prefix shared with every agent.
     pub subject_prefix: Arc<str>,
@@ -443,7 +443,7 @@ pub struct AppState {
     pub name_prefix: Arc<str>,
     /// The serving host acts with control-plane authority.
     pub serving_node: Option<Arc<str>>,
-    /// The private Gateway HTTP listener for authenticated node routes.
+    /// The private Hub HTTP listener for authenticated node routes.
     pub node_http_address: Option<std::net::SocketAddr>,
     #[cfg(any(test, feature = "test-fixtures"))]
     pub test_private_route_destination: std::sync::OnceLock<std::net::SocketAddr>,
@@ -469,7 +469,7 @@ pub struct AppState {
     pub operation_runs: Arc<operations::cancel::Runs>,
     /// node:add's SSH step.
     pub bootstrap: Arc<dyn bootstrap::Bootstrap>,
-    /// The Gateway's NATS user and the auth callout's issuer.
+    /// The Hub's NATS user and the auth callout's issuer.
     pub nats_keys: Arc<nats_auth::Keys>,
     /// Each node's live presence (from NATS connection advisories) and admitted agent facts (from `NodeState.agent`).
     pub presence: presence::Presence,
@@ -491,12 +491,12 @@ pub struct AppState {
     /// Committed record events on their way to clients.
     pub events: realtime::Outbox,
     /// Configured ports used by the deny guard and managed list.
-    pub firewall_ports: firewall::GatewayPorts,
+    pub firewall_ports: firewall::HubPorts,
     /// Explicit opt-in policy and private repository allowlist for `ci:scaleset:macos-native`.
     pub macos_scaleset_policy: scaleset_macos::MacosNativePolicy,
     /// Reactive wakeup channel bumped whenever a native macOS host slot is cleaned or quarantined.
     pub macos_scaleset_slot_wake: Arc<tokio::sync::watch::Sender<u64>>,
-    /// Admission signals this Gateway spawned that its enabled extensions have not handled yet.
+    /// Admission signals this Hub spawned that its enabled extensions have not handled yet.
     pub admission_signals: crate::extensions::AdmissionSignals,
     /// Hub annotation screenshots, under `<data_dir>/annotation-assets/` beside the database.
     pub screenshots: crate::objects::screenshots::Store,
@@ -513,20 +513,20 @@ pub struct AppState {
 pub type OrbitIosDeliveryWake = Arc<dyn Fn(AppState, Option<i64>) + Send + Sync>;
 
 impl AppState {
-    /// Whether `node` is the Gateway's serving host (`ORBIT_SERVING_NODE`).
+    /// Whether `node` is the Hub's serving host (`ORBIT_SERVING_NODE`).
     #[must_use]
     pub fn is_serving_node(&self, node: &str) -> bool {
         self.serving_node.as_deref() == Some(node)
     }
 
-    /// Wakes background macOS app delivery reconciliation when wired by the Gateway binary.
+    /// Wakes background macOS app delivery reconciliation when wired by the Hub binary.
     pub fn wake_orbit_app_delivery(&self, force: bool) {
         if let Some(wake) = &self.orbit_app_delivery_wake {
             wake(self.clone(), force);
         }
     }
 
-    /// Wakes background iOS/iPadOS app delivery reconciliation when wired by the Gateway binary.
+    /// Wakes background iOS/iPadOS app delivery reconciliation when wired by the Hub binary.
     pub fn wake_orbit_ios_delivery(&self, force_tool_id: Option<i64>) {
         if let Some(wake) = &self.orbit_ios_delivery_wake {
             wake(self.clone(), force_tool_id);
@@ -661,7 +661,7 @@ impl AppState {
             domain_suffix: "orbit".into(),
             conn_ports: (3800, 3999),
             node_states: converge::NodeStates::with_transport_ports(
-                firewall::GatewayPorts::default().transport(),
+                firewall::HubPorts::default().transport(),
             ),
             locks: locks::Locks::default(),
             operation_runs: Arc::default(),
@@ -680,11 +680,11 @@ impl AppState {
             task_git_remote: None,
             release_alert_webhook: None,
             events: realtime::Outbox::default(),
-            firewall_ports: firewall::GatewayPorts::default(),
+            firewall_ports: firewall::HubPorts::default(),
             macos_scaleset_policy: scaleset_macos::MacosNativePolicy::disabled(),
             macos_scaleset_slot_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
             admission_signals: Default::default(),
-            // Each test Gateway gets its own directory, so tests never see each other's files.
+            // Each test Hub gets its own directory, so tests never see each other's files.
             screenshots: crate::objects::screenshots::Store::new(std::env::temp_dir().join(
                 format!(
                     "orbit-test-annotation-assets-{}",
@@ -719,7 +719,7 @@ pub struct Hooks {
     pub restore_github_webhook_route: Option<RestoreGitHubWebhookRoute>,
     pub destroy_github_webhook_routes: Option<DestroyGitHubWebhookRoutes>,
     pub catchup_github_webhooks: Option<fn(AppState)>,
-    pub wake_station_rollout: Option<fn(AppState) -> BoxFuture<'static, ()>>,
+    pub wake_conn_server_rollout: Option<fn(AppState) -> BoxFuture<'static, ()>>,
     pub wake_fleet_rollout: Option<fn() -> BoxFuture<'static, ()>>,
     pub github_webhook: Option<NotifyGitHubWebhook>,
     pub github_webhook_changed: Option<fn() -> BoxFuture<'static, ()>>,
@@ -728,7 +728,7 @@ pub struct Hooks {
     /// newly reported its settings applied, or finished a blocking Node Operation.
     pub retry_replicas: Option<fn(AppState, String)>,
     /// Starts again enabled replica refreshes that missed a deployment or failed with a readiness error
-    /// after a blocking Gateway release settles (never bypassing the non-startup readiness allowlist).
+    /// after a blocking Hub release settles (never bypassing the non-startup readiness allowlist).
     pub retry_deferred_replicas: Option<fn(AppState)>,
     /// Called once after a changed Hub or Project allow list commits.
     pub egress_changed: Option<fn(db::egress::Scope) -> BoxFuture<'static, ()>>,
@@ -887,7 +887,7 @@ mod hub_rename_tests {
     use std::env::VarError;
 
     #[test]
-    fn a_hub_setting_wins_over_its_gateway_name() {
+    fn a_hub_setting_wins_over_its_hub_name() {
         let read = |set: &[(&str, &str)]| {
             hub_var_from("ORBIT_HUB_RELEASE_KEEP", |name| {
                 set.iter()
@@ -896,11 +896,11 @@ mod hub_rename_tests {
                     .ok_or(VarError::NotPresent)
             })
         };
-        let gateway = ("ORBIT_GATEWAY_RELEASE_KEEP", "4");
+        let former = ("ORBIT_GATEWAY_RELEASE_KEEP", "4");
         let hub = ("ORBIT_HUB_RELEASE_KEEP", "5");
         assert_eq!(read(&[]), Err(VarError::NotPresent));
-        assert_eq!(read(&[gateway]).as_deref(), Ok("4"));
-        assert_eq!(read(&[gateway, hub]).as_deref(), Ok("5"));
+        assert_eq!(read(&[former]).as_deref(), Ok("4"));
+        assert_eq!(read(&[former, hub]).as_deref(), Ok("5"));
         let unreadable = hub_var_from("ORBIT_HUB_HOSTS", |name| match name {
             "ORBIT_HUB_HOSTS" => Err(VarError::NotUnicode("x".into())),
             _ => Ok("gw.example.com".into()),
@@ -1046,7 +1046,7 @@ mod broker_tests {
         assert_eq!(broker.hub_url(), "nats://127.0.0.1:4322");
         assert_eq!(broker.agent_url(), "nats://10.8.0.1:4323");
 
-        let ports = firewall::GatewayPorts::for_broker("127.0.0.1:8080", &broker, None, 51820)
+        let ports = firewall::HubPorts::for_broker("127.0.0.1:8080", &broker, None, 51820)
             .unwrap()
             .transport();
         assert_eq!(ports.nats.get(), 4322);

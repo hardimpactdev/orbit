@@ -95,7 +95,7 @@ fn mount_local(
     cx: &mut TestAppContext,
     timeline: ThreadState,
     roster: bool,
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -327,7 +327,7 @@ fn render_details_wakeups_screenshots() {
                 cx,
                 |window, cx| {
                     let tokens = tokens.clone();
-                    cx.new(|cx| ConnApp::new(theme.id, tokens, None, window, cx))
+                    cx.new(|cx| ConnMacApp::new(theme.id, tokens, None, window, cx))
                 },
             )
             .expect("a window")

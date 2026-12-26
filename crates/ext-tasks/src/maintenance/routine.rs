@@ -200,7 +200,7 @@ pub(super) async fn finish(host: &dyn Host, project: i64) -> HostResult<()> {
     })).await
 }
 
-// The task status can commit just before a Gateway shutdown or while Tasks is off.
+// The task status can commit just before a Hub shutdown or while Tasks is off.
 pub(super) async fn reconcile() -> HostResult<()> {
     let host = laravel::resolve::<dyn Host>()
         .await

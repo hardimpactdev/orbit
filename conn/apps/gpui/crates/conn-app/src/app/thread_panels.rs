@@ -14,7 +14,7 @@ use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui_kit::{Context, Task};
 
-use super::ConnApp;
+use super::ConnMacApp;
 
 /// How long after the last change the panels are written (a page navigating, a seam drag).
 pub(super) const THREAD_PANEL_SAVE_DELAY: Duration = Duration::from_millis(500);
@@ -62,7 +62,7 @@ impl PanelSaves {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Reads the saved panels, and the primary's last environment id, which keys its panels
     /// until the server confirms it. A file of another format is set aside once as `.bak`, and
     /// the panels start empty.

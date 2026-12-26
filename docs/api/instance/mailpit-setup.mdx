@@ -8,7 +8,7 @@ description: "Set up or repair Mailpit mail capture for a development Instance."
 Connect a development Instance to the fleet's Mailpit, or repair the connection. The fleet runs one Mailpit, on the node with the [`mail-dev`](/concepts/nodes-and-roles#roles) role. Read the mail at `https://mailpit.<suffix>` (default `https://mailpit.orbit`) from a device on the fleet's WireGuard network.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/instances/12/mailpit/setup"
+curl -s -X POST "$HUB/api/v1/instances/12/mailpit/setup"
 ```
 
 ## Behavior

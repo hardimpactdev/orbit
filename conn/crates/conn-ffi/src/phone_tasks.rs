@@ -4,7 +4,7 @@
 //! This module only submits. It mirrors [`conn_orbit::TaskDraftSubmission`] and
 //! [`conn_orbit::TaskSubmitError`] one for one and calls
 //! [`conn_orbit::OrbitTasksClient::save_task_draft`] and
-//! [`conn_orbit::OrbitTasksClient::save_and_start_task`] on the core's Gateway transport. The
+//! [`conn_orbit::OrbitTasksClient::save_and_start_task`] on the core's Hub transport. The
 //! saved task comes back as an [`FfiTaskSummary`]; the board and its rows stay where they are.
 //!
 //! Save and start is one request with `start: true` and a non-nil `submission_id`, never a create
@@ -50,7 +50,7 @@ pub struct FfiTaskDraftSubmission {
     /// The full lower-case commit `base_ref` pointed to.
     pub base_commit: Option<String>,
     pub excluded_changes: Option<Vec<String>>,
-    /// A private opaque reference to where the brief came from. Needs Gateway access.
+    /// A private opaque reference to where the brief came from. Needs Hub access.
     pub source_link: Option<String>,
 }
 
@@ -77,7 +77,7 @@ pub enum FfiTaskSubmitError {
     #[error("{message}")]
     RepositoryMismatch { message: String },
     /// `403` with the Hub's code, such as `node_access.required` for a source link without
-    /// Gateway access.
+    /// Hub access.
     #[error("{message}")]
     Forbidden { code: String, message: String },
     /// Any other refusal. `status` is `0` when Conn refused the request before sending it.
@@ -218,11 +218,11 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
-    use conn_orbit::gateway::{GatewayError, GatewayMethod, GatewayRequest, GatewayResponse};
+    use conn_orbit::hub::{HubError, HubMethod, HubRequest, HubResponse};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::orbit::tests::MockGateway;
+    use crate::orbit::tests::MockHub;
     use crate::orbit::{FfiTaskLane, FfiTaskStatus};
 
     const SUBMISSION: &str = "0b6f6c4e-3f1a-4a5e-9d63-2f4b1c0d9e7a";
@@ -231,26 +231,26 @@ mod tests {
     /// A Hub answering each request with the next scripted reply and recording the request.
     struct Hub {
         orbit: Arc<OrbitCore>,
-        seen: Arc<Mutex<Vec<GatewayRequest>>>,
+        seen: Arc<Mutex<Vec<HubRequest>>>,
     }
 
     impl Hub {
-        fn new(replies: Vec<Result<(u16, Value), GatewayError>>) -> Self {
+        fn new(replies: Vec<Result<(u16, Value), HubError>>) -> Self {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let log = Arc::clone(&seen);
             let mut replies = VecDeque::from(replies);
-            let gateway = MockGateway::new(move |request: GatewayRequest| {
+            let hub = MockHub::new(move |request: HubRequest| {
                 log.lock().expect("log").push(request);
                 replies
                     .pop_front()
                     .expect("a scripted reply")
-                    .map(|(status, body)| GatewayResponse {
+                    .map(|(status, body)| HubResponse {
                         status,
                         body: body.to_string(),
                     })
             });
             Self {
-                orbit: OrbitCore::with_transport(gateway).expect("OrbitCore"),
+                orbit: OrbitCore::with_transport(hub).expect("OrbitCore"),
                 seen,
             }
         }
@@ -275,7 +275,7 @@ mod tests {
                 .expect("log")
                 .iter()
                 .map(|request| {
-                    assert_eq!(request.method, GatewayMethod::Post);
+                    assert_eq!(request.method, HubMethod::Post);
                     assert_eq!(request.path, "/tasks");
                     assert!(request.root, "task:create is a root call");
                     serde_json::from_str(request.body.as_deref().expect("a body")).expect("JSON")
@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn an_unreachable_save_is_retried_with_the_same_submission_id_and_replays() {
         let hub = Hub::new(vec![
-            Err(GatewayError::Timeout),
+            Err(HubError::Timeout),
             Ok((200, saved(None))),
             Ok((200, saved(Some(REQUESTED)))),
         ]);
@@ -478,7 +478,7 @@ mod tests {
             Ok(refusal(
                 403,
                 "node_access.required",
-                "A source link needs Gateway access.",
+                "A source link needs Hub access.",
                 Value::Null,
             )),
             Ok(refusal(
@@ -520,7 +520,7 @@ mod tests {
             hub.save(draft()).expect_err("forbidden"),
             FfiTaskSubmitError::Forbidden {
                 code: "node_access.required".to_owned(),
-                message: "A source link needs Gateway access.".to_owned(),
+                message: "A source link needs Hub access.".to_owned(),
             }
         );
         assert_eq!(

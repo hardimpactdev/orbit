@@ -1,4 +1,4 @@
-//! Rust types for the Conn client contract. Hand-owned since upstream T3 Code `05e3674636`:
+//! Rust types for the Conn client contract. Hand-owned since upstream `05e3674636`:
 //! `src/generated.rs` was generated from Conn's `packages/contracts` until the generator was
 //! removed. A contract change is an edit there with the existing macros, plus a `methods.json`
 //! row and a sample in `tests/fixtures/sampled.jsonl`.
@@ -54,7 +54,7 @@ pub struct MethodInfo {
     pub tag: String,
     /// True when the success schema is an `RpcSchema.Stream`.
     pub stream: bool,
-    /// `official` (upstream T3) or `fork` (Conn-only).
+    /// `official` (upstream) or `fork` (Conn-only).
     pub origin: String,
 }
 

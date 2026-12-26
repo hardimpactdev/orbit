@@ -1,25 +1,25 @@
 //! `provider.auth.*`: the one in-app sign-in this server serves.
 //!
-//! In T3 only two providers carry a sign-in controller: managed Codex (ChatGPT through T3's
+//! In upstream only two providers carry a sign-in controller: managed Codex (ChatGPT through upstream's
 //! token broker) and Antigravity (`AntigravityAuth.ts`). Claude, Codex outside `managed` and
-//! Grok have none, so every call for them answers T3's `ProviderSetupError` from
+//! Grok have none, so every call for them answers upstream's `ProviderSetupError` from
 //! `ProviderAuthService.getController`, here too.
 //!
 //! Providers sign in through Orbit's AI router and this server holds no provider sign-in
-//! (Nick, 2026-11-20). So of T3's two controllers only Antigravity's credential check is
+//! (Nick, 2026-11-20). So of upstream's two controllers only Antigravity's credential check is
 //! served: with `authMethod` `gemini-api-key` or `agent-platform`, Connect starts `agy` with
 //! the credentials the settings already hold, and the session proves them and lists the
 //! models ([`conn_provider::Provider::credential_check`]). Left out, by that decision:
 //! managed Codex, and Antigravity's Google sign-in (`oauth-personal`, `oauth-business`:
 //! the authorization link, the redirect forward of `complete`, and `logout`, which signs the
-//! CLI out of Google). Those instances answer as T3's instances without a controller, and
+//! CLI out of Google). Those instances answer as upstream's instances without a controller, and
 //! their entries say `setup.canAuthenticate: false`.
 //!
-//! A flow belongs to the provider instance that started it, as T3's controller does. A
+//! A flow belongs to the provider instance that started it, as upstream's controller does. A
 //! settings change that replaces or removes the instance retires its flow: the check stops,
-//! and the instance's subscriptions end (T3 closes the old controller and its streams).
+//! and the instance's subscriptions end (upstream closes the old controller and its streams).
 //!
-//! One difference by design: T3 stops the instance's running sessions before a check.
+//! One difference by design: upstream stops the instance's running sessions before a check.
 //! A credential check changes no credential (they come from the settings, and a settings change
 //! rebuilds the instance), so running threads keep going here.
 
@@ -62,7 +62,7 @@ const NOT_RESPONDING: &str =
     "Antigravity did not respond. Its runtime may not run on this machine.";
 const NO_RESPONSE: &str = "Antigravity has not reached Google after 30 seconds. Check this machine's network connection. Broken IPv6 is a common cause.";
 const UNREACHABLE: &str = "Antigravity could not reach Google. Check this machine's network connection, then start sign-in again.";
-/// Ours: T3 has no sign-out for credentials it does not hold either.
+/// Ours: upstream has no sign-out for credentials it does not hold either.
 const SIGN_OUT_IN_SETTINGS: &str =
     "Remove the credentials in this provider's settings to sign out.";
 
@@ -74,16 +74,16 @@ const EVENT_CAPACITY: usize = 16;
 #[serde(rename_all = "camelCase")]
 struct RemoveMethodInput {
     instance_id: String,
-    /// Required, as in T3; no controller reads it.
+    /// Required, as in upstream; no controller reads it.
     #[serde(rename = "methodId")]
     _method_id: String,
 }
 
-/// The flows, one per instance: its last state stays visible, as in T3.
+/// The flows, one per instance: its last state stays visible, as in upstream.
 #[derive(Clone)]
 pub struct AuthFlows {
     flows: Arc<Mutex<HashMap<String, Flow>>>,
-    /// Every state change, in order (T3's `SubscriptionRef.changes`).
+    /// Every state change, in order (upstream's `SubscriptionRef.changes`).
     events: broadcast::Sender<Arc<Published>>,
 }
 
@@ -102,7 +102,7 @@ impl std::fmt::Debug for AuthFlows {
     }
 }
 
-/// T3's `AuthSnapshot`: the state and the session that owns it (`None`: nobody's).
+/// Upstream's `AuthSnapshot`: the state and the session that owns it (`None`: nobody's).
 #[derive(Clone)]
 struct Snapshot {
     owner: Option<String>,
@@ -126,7 +126,7 @@ struct Flow {
     abort: Arc<watch::Sender<bool>>,
     /// The running check; `cancel` waits for it.
     task: Option<tokio::task::JoinHandle<()>>,
-    /// T3's `operation: "cancel"`: a cancel waits for the check to stop.
+    /// Upstream's `operation: "cancel"`: a cancel waits for the check to stop.
     stopping: bool,
 }
 
@@ -364,7 +364,7 @@ impl AuthFlows {
         Ok(state)
     }
 
-    /// `runSignIn`: the check, T3's hints while it starts, its timeout, and its result.
+    /// `runSignIn`: the check, upstream's hints while it starts, its timeout, and its result.
     async fn run(self, check: Check) {
         let Check {
             providers,
@@ -484,7 +484,7 @@ impl AuthFlows {
                 self.publish(&instance_id, flow);
             }
             // The check has stopped and cleaned up: a cancel of this flow is over, even when
-            // the client that sent it went away (T3's uninterruptible `stopFlow`).
+            // the client that sent it went away (upstream's uninterruptible `stopFlow`).
             if let Some(flow) = flows
                 .get_mut(&instance_id)
                 .filter(|f| f.state["flowId"] == flow_id.as_str())
@@ -496,7 +496,7 @@ impl AuthFlows {
     }
 
     /// `cancel` (`stopFlow`): shows the flow cancelled, then waits until the check has stopped
-    /// its process and removed its files. A start meanwhile is refused, as in T3. The worker,
+    /// its process and removed its files. A start meanwhile is refused, as in upstream. The worker,
     /// not this call, ends that state, so a client that leaves mid-cancel changes nothing.
     async fn cancel(
         &self,
@@ -540,7 +540,7 @@ impl AuthFlows {
         Err(setup_error(instance_id, "complete", NO_LINK_YET))
     }
 
-    /// `subscribe`: the state now, then each change, as `owner` sees it, with T3's
+    /// `subscribe`: the state now, then each change, as `owner` sees it, with upstream's
     /// `credentialOwner` and no interaction (a credential check asks nothing). The stream ends
     /// when `provider` stops being the instance's provider.
     fn subscribe(
@@ -630,7 +630,7 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
             async move { result }
         },
     );
-    // T3's Antigravity controller has no `respond` and no `removeMethod`.
+    // Upstream's Antigravity controller has no `respond` and no `removeMethod`.
     let d = deps.clone();
     table.unary(
         "provider.auth.respond",
@@ -661,7 +661,7 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
             async move { result.map(|()| Value::Null) }
         },
     );
-    // T3's sign-out signs the CLI out of Google, the sign-in this server does not serve. A
+    // Upstream's sign-out signs the CLI out of Google, the sign-in this server does not serve. A
     // credential instance's entry says `auth.canLogout: false`, so no client offers it.
     let d = deps.clone();
     table.unary(
@@ -698,7 +698,7 @@ mod tests {
     use crate::table::Handler;
     use tokio::sync::{Notify, Semaphore};
 
-    /// A credential check that reports T3's steps, each after one permit of `gate`: the
+    /// A credential check that reports upstream's steps, each after one permit of `gate`: the
     /// agent's `initialize`, then its session, then the result. On abort it waits for a
     /// permit of `cleanup` (its process and files going) before it returns.
     struct Script {
@@ -895,7 +895,7 @@ mod tests {
         table
     }
 
-    /// T3's `AntigravityAuth` without a browser: Connect checks the configured credentials;
+    /// Upstream's `AntigravityAuth` without a browser: Connect checks the configured credentials;
     /// one flow at a time, owned by the client that started it; another client sees it busy;
     /// every step reaches the stream in order (`starting`, `verifying`, the result); the
     /// result stays visible.
@@ -982,7 +982,7 @@ mod tests {
             ])
         );
 
-        // What T3's Antigravity controller lacks, and the sign-out that is not served.
+        // What upstream's Antigravity controller lacks, and the sign-out that is not served.
         let respond = json!({"instanceId": "agy", "flowId": "f", "interactionId": "i",
             "response": {"type": "browser", "action": "accept"}});
         assert_eq!(
@@ -1009,7 +1009,7 @@ mod tests {
         );
     }
 
-    /// T3's delayed hints while a check starts (`publishStartingHint`), and its timeout texts
+    /// Upstream's delayed hints while a check starts (`publishStartingHint`), and its timeout texts
     /// (`runSignIn`): before `initialize` the agent "did not respond", after it the agent
     /// "could not reach Google". The check stops before the flow shows the failure.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1111,7 +1111,7 @@ mod tests {
     }
 
     /// A key that replaces a working one starts clean: the old instance's flow and its
-    /// subscriptions end with it, as T3 closes the old controller.
+    /// subscriptions end with it, as upstream closes the old controller.
     #[tokio::test(flavor = "current_thread")]
     async fn a_replaced_key_does_not_keep_the_old_result() {
         let good = Arc::new(Script::default());
@@ -1196,7 +1196,7 @@ mod tests {
     }
 
     /// The client that sent a cancel goes away while the check cleans up: the cancel still
-    /// ends, and the instance takes a new start (T3 runs `stopFlow` uninterruptibly).
+    /// ends, and the instance takes a new start (upstream runs `stopFlow` uninterruptibly).
     #[tokio::test(flavor = "current_thread")]
     async fn a_cancel_whose_client_leaves_still_ends() {
         let script = Arc::new(Script::default());
@@ -1258,7 +1258,7 @@ mod tests {
     }
 
     /// A subscriber that falls behind gets the state now and then only newer changes: it never
-    /// sees an older flow after a newer one (T3's `SubscriptionRef.changes` is ordered).
+    /// sees an older flow after a newer one (upstream's `SubscriptionRef.changes` is ordered).
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_lagging_stream_never_goes_back() {
         let script = Arc::new(Script::default());

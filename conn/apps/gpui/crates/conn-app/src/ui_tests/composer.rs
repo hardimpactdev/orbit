@@ -1943,7 +1943,7 @@ fn compact_against_a_refusing_server(
     draft: &str,
 ) -> (
     gpui_kit::AnyWindowHandle,
-    gpui_kit::Entity<crate::app::ConnApp>,
+    gpui_kit::Entity<crate::app::ConnMacApp>,
     std::sync::Arc<tokio::sync::Notify>,
 ) {
     use super::annotation_queue::{DispatchReply, Seen, spawn_mock_server};
@@ -2019,7 +2019,7 @@ fn compact_against_a_refusing_server(
 }
 
 /// Lets the app take the server's answer until no send waits for one.
-fn settle_sends(cx: &mut TestAppContext, app: &gpui_kit::Entity<crate::app::ConnApp>) {
+fn settle_sends(cx: &mut TestAppContext, app: &gpui_kit::Entity<crate::app::ConnMacApp>) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         cx.run_until_parked();

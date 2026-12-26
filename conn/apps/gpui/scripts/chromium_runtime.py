@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Standalone unsigned Commander Chromium (CEF) runtime packaging & verification contract.
+"""Standalone unsigned Conn Chromium (CEF) runtime packaging & verification contract.
 
 Packages and verifies the pinned upstream Chromium Embedded Framework (`macosarm64`) ONCE per
-upstream CEF version + architecture, completely decoupled from `conn-app`, Commander releases,
-Commander commits, and product helpers (which live separately in Commander).
+upstream CEF version + architecture, completely decoupled from `conn-app`, Conn releases,
+Conn commits, and product helpers (which live separately in Conn).
 
 Scope & security invariants:
 - Single stable input: the exact pinned upstream CEF `macosarm64_minimal.tar.bz2`, derived and
@@ -17,7 +17,7 @@ Scope & security invariants:
 - Zero product helpers, zero `conn-app` binary, zero per-Conn-version or per-Conn-commit
   metadata, zero entitlements on any of the 4 signed targets, and macOS Library Validation
   kept enabled under Apple Developer ID Application team `9SVJ4SYB9B`.
-- Commander release signing remains disabled (`commander_app_signing_enabled: false`) until
+- Conn release signing remains disabled (`commander_app_signing_enabled: false`) until
   packaged same-team macOS guest proof passes. No signing, no execution of downloaded binaries,
   and no public distribution happen here.
 
@@ -53,7 +53,7 @@ SIGNING_HOST = "mini"
 TRUSTED_TEAM_ID = "9SVJ4SYB9B"
 DEVELOPER_ID_CA_OID = "1.2.840.113635.100.6.2.6"
 DEVELOPER_ID_APPLICATION_OID = "1.2.840.113635.100.6.1.13"
-COMMANDER_APP_SIGNING_ENABLED = False
+CONN_MAC_APP_SIGNING_ENABLED = False
 PRODUCTION_ROLLOUT_GATE = "pending_packaged_same_team_guest_proof"
 CEF_PLATFORM_ARM64 = "macosarm64"
 
@@ -1430,7 +1430,7 @@ def build_contract(
         "schema_version": SCHEMA_VERSION,
         "target": "conn-cef-runtime-darwin-arm64",
         "cache_key": f"{pin.cef_version}-{pin.platform}",
-        "decoupled_from_commander_app": True,
+        "decoupled_from_conn_mac_app": True,
         "signing_policy": {
             "approved_repository": APPROVED_REPOSITORY,
             "signing_host": SIGNING_HOST,
@@ -1442,7 +1442,7 @@ def build_contract(
             "secure_timestamp": True,
             "library_validation_intact": True,
             "entitlements": [],
-            "commander_app_signing_enabled": COMMANDER_APP_SIGNING_ENABLED,
+            "commander_app_signing_enabled": CONN_MAC_APP_SIGNING_ENABLED,
             "production_rollout_gate": PRODUCTION_ROLLOUT_GATE,
             "delivery_mode": "separate_cef_runtime_once_per_cef_version_and_arch",
         },
@@ -1475,7 +1475,7 @@ def build_contract(
         "wire_inputs": {
             "strategy": "single_pinned_upstream_cef_archive_only",
             "depends_on_conn_app": False,
-            "depends_on_commander_commit": False,
+            "depends_on_conn_mac_commit": False,
             "inputs": [
                 {
                     "name": "cef_upstream",
@@ -1575,9 +1575,9 @@ def build_contract(
                 "Verify macOS Developer ID signatures (SecStaticCode / codesign) on all 3 Libraries/*.dylib "
                 "and Chromium Embedded Framework.framework against strict team 9SVJ4SYB9B designated requirements "
                 "with hardened runtime, secure timestamp, zero entitlements, and Library Validation intact.",
-                "Atomically swap verified .partial into <CEF_DIR>/<CEF_VERSION>/; Commander's own stable "
+                "Atomically swap verified .partial into <CEF_DIR>/<CEF_VERSION>/; Conn's own stable "
                 "helpers load the verified framework from this shared CEF version cache without re-downloading "
-                "across Commander releases.",
+                "across Conn releases.",
             ],
         },
     }

@@ -3,7 +3,7 @@
 //!
 //! This server creates no peer link. It signs in to no peer, answers no link card and
 //! forgets no link. Orbit grants the access (below). An old `peer-links.json` from an earlier
-//! version or a T3 import is neither read nor changed, nor is the secret-store entry it names.
+//! version or an upstream import is neither read nor changed, nor is the secret-store entry it names.
 //! A forwarded tool call opens one MCP session per peer and address and reuses it (at most
 //! [`MAX_SESSIONS`]).
 //!
@@ -12,9 +12,9 @@
 //! (`Policy::none()`) so only the origin checked here may receive a token.
 //!
 //! Orbit authorizes every outbound call ([`OrbitAccess`]). Each call, a delegate, a forwarded
-//! tool and a remote task's follower alike, asks the Gateway for this Node's held session on
+//! tool and a remote task's follower alike, asks the Hub for this Node's held session on
 //! the target (`GET /environments/{id}/session`), checks that the address answers as that
-//! environment, and sends that bearer only. Callers that overlap one Gateway read share its
+//! environment, and sends that bearer only. Callers that overlap one Hub read share its
 //! result, a failure included; once the read ends, the next call reads again. Nothing is
 //! kept: a completed read never authorizes a later call. A call refused with 401 reads Orbit
 //! once more and tries once more. Without Orbit, or when Orbit refuses, nothing goes to the
@@ -45,7 +45,7 @@ use crate::{
     services::http_client::{self, HttpError, HttpRequest, HttpResponse, Method},
 };
 
-/// The only MCP protocol version a T3 Code `/mcp` registers.
+/// The only MCP protocol version an upstream Code `/mcp` registers.
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const SENDER_TITLE_MAX_CHARS: usize = 200;
 /// Environments Orbit lists at once.
@@ -58,7 +58,7 @@ const MAX_SESSIONS: usize = 64;
 const LIST_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// A forwarded tool call may wait as long as an agent's own call (`TOOL_TIMEOUT_SECS`).
 const CALL_TIMEOUT: Duration = Duration::from_secs(conn_mcp::TOOL_TIMEOUT_SECS);
-/// How long a listing waits on the Orbit Gateway.
+/// How long a listing waits on the Orbit Hub.
 const ORBIT_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
 const STOPPED_ANSWERING: &str = "The linked environment stopped answering.";
@@ -121,20 +121,20 @@ pub struct PeerLinks {
     /// opened it: a session is used only with that bearer.
     sessions: Mutex<HashMap<String, (Secret, String)>>,
     probes: Arc<tokio::sync::Semaphore>,
-    /// The Orbit Gateway, on a server Orbit may serve; `None` stands alone.
+    /// The Orbit Hub, on a server Orbit may serve; `None` stands alone.
     orbit: Option<OrbitAccess>,
     /// Orbit serves this server: configured from the start, or registered since.
     orbit_on: AtomicBool,
-    /// The Gateway read in flight per environment: every caller that comes while it runs gets
+    /// The Hub read in flight per environment: every caller that comes while it runs gets
     /// its result, a failure included. The slot goes when the read ends or its caller goes, so
     /// a caller after that reads again.
     fetching: Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<ReadEnd>>>>,
 }
 
-/// One Gateway read's end, shared with every caller that waited on it.
+/// One Hub read's end, shared with every caller that waited on it.
 type Fetched = Result<Held, PeerLinkError>;
 
-/// What a shared Gateway read hands its waiters.
+/// What a shared Hub read hands its waiters.
 #[derive(Clone, Debug)]
 struct ReadEnd {
     fetched: Fetched,
@@ -143,7 +143,7 @@ struct ReadEnd {
     timed_out: bool,
 }
 
-/// Clears an environment's in-flight slot when its Gateway read ends or is dropped, so callers
+/// Clears an environment's in-flight slot when its Hub read ends or is dropped, so callers
 /// waiting on a read whose caller went away start one of their own.
 struct FetchSlot<'a> {
     links: &'a PeerLinks,
@@ -305,9 +305,9 @@ impl PeerLinks {
         })
     }
 
-    /// The Gateway when Orbit serves this server. A server not yet seen as registered checks
+    /// The Hub when Orbit serves this server. A server not yet seen as registered checks
     /// its auth store once more (off the runtime thread): registration lands after start.
-    async fn orbit_gateway(&self) -> Option<&crate::orbit_link::Gateway> {
+    async fn orbit_hub(&self) -> Option<&crate::orbit_link::Hub> {
         let orbit = self.orbit.as_ref()?;
         if !self.orbit_on.load(Ordering::Relaxed) {
             let auth = self.environment.auth.clone();
@@ -321,7 +321,7 @@ impl PeerLinks {
             }
             self.orbit_on.store(true, Ordering::Relaxed);
         }
-        Some(&orbit.gateway)
+        Some(&orbit.hub)
     }
 
     fn own_id(&self) -> &str {
@@ -329,7 +329,7 @@ impl PeerLinks {
     }
 
     /// The environment answering at `origin` (`probe`). Any failure but a rejected
-    /// certificate is tried once more after a second, as T3 retries: a dropped request or a
+    /// certificate is tried once more after a second, as upstream retries: a dropped request or a
     /// brief 503 must not list a live peer as down. The timeout bounds both tries.
     async fn probe(&self, origin: &str) -> Result<Value, PeerLinkError> {
         // Bounded: a link's addresses, and every link a listing probes, share the permits.
@@ -447,28 +447,28 @@ impl PeerLinks {
     /// The environments Orbit lists for this Node, without this one; none when Orbit does not
     /// serve this server or does not answer in time.
     async fn orbit_environments(&self) -> Vec<OrbitEnvironment> {
-        let Some(gateway) = self.orbit_gateway().await else {
+        let Some(hub) = self.orbit_hub().await else {
             return Vec::new();
         };
-        match tokio::time::timeout(ORBIT_LIST_TIMEOUT, gateway.environments()).await {
+        match tokio::time::timeout(ORBIT_LIST_TIMEOUT, hub.environments()).await {
             Ok(Ok(environments)) => environments
                 .into_iter()
                 .filter(|e| e.environment_id != self.own_id())
                 .take(MAX_LINKS)
                 .collect(),
             Ok(Err(error)) => {
-                // A fixed category: the Gateway's own code is text from outside.
+                // A fixed category: the Hub's own code is text from outside.
                 let why = match error.code.as_str() {
-                    "gateway.unreachable" => "the Gateway did not answer",
-                    "gateway.response_invalid" => "the Gateway's answer could not be read",
-                    _ => "the Gateway refused",
+                    "gateway.unreachable" => "the Hub did not answer",
+                    "gateway.response_invalid" => "the Hub's answer could not be read",
+                    _ => "the Hub refused",
                 };
                 eprintln!("conn-server: Orbit environments not listed: {why}");
                 Vec::new()
             }
             Err(_) => {
                 eprintln!(
-                    "conn-server: Orbit environments not listed: the Gateway did not answer within {} seconds",
+                    "conn-server: Orbit environments not listed: the Hub did not answer within {} seconds",
                     ORBIT_LIST_TIMEOUT.as_secs()
                 );
                 Vec::new()
@@ -520,7 +520,7 @@ impl PeerLinks {
     }
 
     /// Test reset: drops the MCP sessions open to `environment_id`, and frees its in-flight
-    /// Gateway read slot, so the next call reads Orbit afresh.
+    /// Hub read slot, so the next call reads Orbit afresh.
     #[cfg(test)]
     fn forget_orbit(&self, environment_id: &str) {
         crate::lock(&self.fetching).remove(environment_id);
@@ -550,7 +550,7 @@ impl PeerLinks {
     }
 
     /// This Node's held session on `environment_id`, read from Orbit now. Callers for one
-    /// environment that overlap a Gateway read share it and its result, a failure included.
+    /// environment that overlap a Hub read share it and its result, a failure included.
     /// A caller after the read ended reads again: no result outlives its read. `stale` is a
     /// token the environment refused: Orbit handing it out again refuses the call.
     ///
@@ -584,7 +584,7 @@ impl PeerLinks {
         environment_id: &str,
         limit: Option<Duration>,
     ) -> Result<Held, PeerLinkError> {
-        let Some(gateway) = self.orbit_gateway().await else {
+        let Some(hub) = self.orbit_hub().await else {
             return Err(PeerLinkError::new(
                 "unknown_link",
                 format!(
@@ -626,7 +626,7 @@ impl PeerLinks {
                         environment_id,
                         read,
                     };
-                    let end = self.fetch_held(gateway, environment_id, deadline).await;
+                    let end = self.fetch_held(hub, environment_id, deadline).await;
                     drop(_slot);
                     let fetched = end.fetched.clone();
                     sender.send_replace(Some(end));
@@ -660,11 +660,11 @@ impl PeerLinks {
         }
     }
 
-    /// One Gateway read of the held session on `environment_id`, checked against the address's
+    /// One Hub read of the held session on `environment_id`, checked against the address's
     /// descriptor, all by `deadline`. Nothing is kept.
     async fn fetch_held(
         &self,
-        gateway: &crate::orbit_link::Gateway,
+        hub: &crate::orbit_link::Hub,
         environment_id: &str,
         deadline: tokio::time::Instant,
     ) -> ReadEnd {
@@ -673,7 +673,7 @@ impl PeerLinks {
             fetched: Err(crate::orbit_link::session_failure(&error, environment_id)),
         };
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let session = match gateway.held_session(environment_id, Some(left)).await {
+        let session = match hub.held_session(environment_id, Some(left)).await {
             Ok(session) => session,
             Err(error) => return failed(error),
         };
@@ -1000,11 +1000,11 @@ impl PeerLinks {
         if environment_id == self.own_id() {
             return Ok(None);
         }
-        let Some(gateway) = self.orbit_gateway().await else {
+        let Some(hub) = self.orbit_hub().await else {
             return Ok(None);
         };
         let Ok(Ok(environments)) =
-            tokio::time::timeout(ORBIT_LIST_TIMEOUT, gateway.environments()).await
+            tokio::time::timeout(ORBIT_LIST_TIMEOUT, hub.environments()).await
         else {
             return Ok(None);
         };
@@ -1019,7 +1019,7 @@ impl PeerLinks {
     }
 }
 
-/// Why one descriptor request did not answer as a T3 environment.
+/// Why one descriptor request did not answer as an upstream environment.
 enum Probed {
     Http(HttpError),
     NotConn,
@@ -1474,7 +1474,7 @@ mod tests {
         (format!("http://{addr}"), probes)
     }
 
-    /// One 503 from a live peer is retried, as T3 retries any failure but a rejected
+    /// One 503 from a live peer is retried, as upstream retries any failure but a rejected
     /// certificate (`PeerLinks.test.ts`: "one dropped descriptor request does not list a live
     /// peer as unreachable").
     #[tokio::test(flavor = "current_thread")]
@@ -1490,7 +1490,7 @@ mod tests {
         assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
-    /// A descriptor without a required field is not a T3 environment, before any sign-in
+    /// A descriptor without a required field is not an upstream environment, before any sign-in
     /// (`ExecutionEnvironmentDescriptor`: `platform` and `serverVersion` are required).
     #[tokio::test(flavor = "current_thread")]
     async fn a_descriptor_missing_required_fields_is_refused() {
@@ -1627,15 +1627,15 @@ mod tests {
 
     // ---- Orbit-backed peers ----
 
-    use crate::orbit_link::{Gateway, OrbitAccess, Transport};
+    use crate::orbit_link::{Hub, OrbitAccess, Transport};
 
     const PEER: &str = "environment:peer";
 
-    /// Every Gateway path asked, in order.
+    /// Every Hub path asked, in order.
     type Asked = Arc<std::sync::Mutex<Vec<String>>>;
 
-    /// A Gateway that answers each path with `answer` after `delay`, recording the path.
-    fn fake_gateway(
+    /// A Hub that answers each path with `answer` after `delay`, recording the path.
+    fn fake_hub(
         asked: Asked,
         delay: Duration,
         answer: impl Fn(&str) -> Result<(u16, String), String> + Send + Sync + 'static,
@@ -1653,10 +1653,10 @@ mod tests {
         })
     }
 
-    /// A Gateway that lists nothing and holds a session `token` on `environment:peer` at `url`.
+    /// A Hub that lists nothing and holds a session `token` on `environment:peer` at `url`.
     fn held_at(url: &str) -> OrbitAccess {
         let url = url.to_owned();
-        OrbitAccess::with_transport(fake_gateway(Arc::default(), Duration::ZERO, move |path| {
+        OrbitAccess::with_transport(fake_hub(Arc::default(), Duration::ZERO, move |path| {
             if is_listing(path) {
                 return Ok(listing(path, vec![], vec![]));
             }
@@ -1674,7 +1674,7 @@ mod tests {
     const HOLD_ID: &str = "0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
     const HOLD_PATH: &str = "/api/v1/operations/0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
 
-    /// The `conn.session_hold` Operation as the deployed Gateway sends it (every field, a UUID
+    /// The `conn.session_hold` Operation as the deployed Hub sends it (every field, a UUID
     /// id, `error_code`), `status` at `poll_after_seconds: 1` while it runs.
     fn hold_operation_json(status: &str, error_code: Option<&str>) -> String {
         let running = matches!(status, "queued" | "running");
@@ -1796,7 +1796,7 @@ mod tests {
     }
 
     /// Leaves an older version's record of a peer link to `PEER` on disk, with its token in
-    /// the secret store, as a T3 import or a manual link left them.
+    /// the secret store, as an upstream import or a manual link left them.
     async fn store_link(peers: &Arc<PeerLinks>, url: String, expires_at_ms: u64) {
         let now = now_ms();
         let file = json!({"version": 1, "links": [{
@@ -1835,7 +1835,7 @@ mod tests {
         let own = Arc::new(std::sync::Mutex::new(String::new()));
         let own_id = own.clone();
         let listed_url = url.clone();
-        let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
+        let transport = fake_hub(asked.clone(), Duration::ZERO, move |path| {
             assert!(is_listing(path), "{path}");
             let asleep = json!({"id": 9, "name": "Asleep", "status": "active",
                 "power": "asleep", "project": "conn",
@@ -1898,12 +1898,12 @@ mod tests {
     /// stored link stays as it was.
     #[tokio::test(flavor = "current_thread")]
     async fn environment_listing_shows_only_what_orbit_lists() {
-        for gateway_fails in [false, true] {
+        for hub_fails in [false, true] {
             let (url, probes) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
             let asked: Asked = Arc::default();
-            let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
+            let transport = fake_hub(asked.clone(), Duration::ZERO, move |path| {
                 if is_listing(path) {
-                    return if gateway_fails {
+                    return if hub_fails {
                         Err("connection refused".into())
                     } else {
                         Ok(listing(path, vec![], vec![]))
@@ -1934,7 +1934,7 @@ mod tests {
             let asked = asked.lock().unwrap().clone();
             assert!(asked.contains(&"/api/v1/nodes?limit=200".to_owned()));
             assert!(asked.iter().all(|p| is_listing(p)), "{asked:?}");
-            if !gateway_fails {
+            if !hub_fails {
                 assert_eq!(asked.len(), 2, "{asked:?}");
             }
             assert_eq!(stored(&peers), before);
@@ -1943,7 +1943,7 @@ mod tests {
 
     /// An old `peer-links.json` is ignored: a listing shows none of it, even when its address
     /// answers, and leaves the file and the secret it names as they were. With no file, a
-    /// listing creates none, and a Gateway that does not answer lists nothing.
+    /// listing creates none, and a Hub that does not answer lists nothing.
     #[tokio::test(flavor = "current_thread")]
     async fn an_old_peer_links_file_is_ignored() {
         let (url, _) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
@@ -1962,7 +1962,7 @@ mod tests {
         assert!(empty.list().await.unwrap().is_empty());
         assert!(!legacy_file(&empty).exists(), "a listing created the file");
 
-        let transport = fake_gateway(Arc::default(), Duration::ZERO, |_| {
+        let transport = fake_hub(Arc::default(), Duration::ZERO, |_| {
             Err("connection refused".into())
         });
         let down = links_with_orbit("orbit-down", Some(OrbitAccess::with_transport(transport)));
@@ -1981,7 +1981,7 @@ mod tests {
             let asked: Asked = Arc::default();
             let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let listed = url.clone();
-            let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
+            let transport = fake_hub(asked.clone(), Duration::ZERO, move |path| {
                 if path == HOLD_PATH {
                     return Ok((200, hold_operation_json("succeeded", None)));
                 }
@@ -2047,7 +2047,7 @@ mod tests {
             }),
         )
         .await;
-        let transport = fake_gateway(Arc::default(), Duration::ZERO, move |_| {
+        let transport = fake_hub(Arc::default(), Duration::ZERO, move |_| {
             Ok((200, held_json(&url, "held-1")))
         });
         let peers = links_with_orbit("orbit-wrong", Some(OrbitAccess::with_transport(transport)));
@@ -2072,7 +2072,7 @@ mod tests {
             let url = orbit_peer(accepting(&["token", "held-1"]), sent.clone()).await;
             let asked: Asked = Arc::default();
             let held_url = url.clone();
-            let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
+            let transport = fake_hub(asked.clone(), Duration::ZERO, move |path| {
                 if is_listing(path) {
                     return Ok(listing(path, vec![], vec![]));
                 }
@@ -2142,7 +2142,7 @@ mod tests {
             let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
             let url = orbit_peer(accepted, sent.clone()).await;
             let asked: Asked = Arc::default();
-            let transport = counting_gateway(
+            let transport = counting_hub(
                 asked.clone(),
                 |_| Duration::ZERO,
                 move |_, n| {
@@ -2259,7 +2259,7 @@ mod tests {
         for (case, answer, delay, code) in cases {
             let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
             let url = orbit_peer(accepting(&["token"]), sent.clone()).await;
-            let transport = fake_gateway(Arc::default(), delay, move |path| {
+            let transport = fake_hub(Arc::default(), delay, move |path| {
                 if is_listing(path) {
                     return Ok(listing(path, vec![], vec![]));
                 }
@@ -2320,7 +2320,7 @@ mod tests {
         let url = orbit_peer(accepted.clone(), sent.clone()).await;
         let asked: Asked = Arc::default();
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let transport = fake_gateway(asked.clone(), Duration::ZERO, move |_| {
+        let transport = fake_hub(asked.clone(), Duration::ZERO, move |_| {
             let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             Ok((200, held_json(&url, &format!("held-{n}"))))
         });
@@ -2344,7 +2344,7 @@ mod tests {
         let url = orbit_peer(accepting(&["held-1", "held-2"]), Arc::default()).await;
         let asked: Asked = Arc::default();
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
+        let transport = fake_hub(asked.clone(), Duration::ZERO, move |path| {
             if is_listing(path) {
                 return Ok(listing(path, vec![], vec![]));
             }
@@ -2372,12 +2372,12 @@ mod tests {
         assert_eq!(session_reads(&asked), 3);
     }
 
-    /// Callers for one environment with no session in memory share one Gateway read.
+    /// Callers for one environment with no session in memory share one Hub read.
     #[tokio::test(flavor = "current_thread")]
-    async fn concurrent_calls_share_one_gateway_read() {
+    async fn concurrent_calls_share_one_hub_read() {
         let (url, _) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
         let asked: Asked = Arc::default();
-        let transport = fake_gateway(asked.clone(), Duration::from_millis(200), move |_| {
+        let transport = fake_hub(asked.clone(), Duration::from_millis(200), move |_| {
             Ok((200, held_json(&url, "held-1")))
         });
         let peers = links_with_orbit("orbit-once", Some(OrbitAccess::with_transport(transport)));
@@ -2464,7 +2464,7 @@ mod tests {
         );
     }
 
-    /// Orbit's refusals reach the agent as codes and our own words: never the Gateway's body
+    /// Orbit's refusals reach the agent as codes and our own words: never the Hub's body
     /// and never a bearer.
     #[tokio::test(flavor = "current_thread")]
     async fn orbit_refusals_are_named_without_leaking() {
@@ -2497,7 +2497,7 @@ mod tests {
                 "conn.environment_not_instance",
                 409,
                 "orchestration_error",
-                "Update the Orbit Gateway",
+                "Update the Orbit Hub",
             ),
             (
                 "resource.not_found",
@@ -2514,7 +2514,7 @@ mod tests {
             ),
         ];
         for (code, status, expected, words) in cases {
-            let transport = fake_gateway(Arc::default(), Duration::ZERO, move |_| {
+            let transport = fake_hub(Arc::default(), Duration::ZERO, move |_| {
                 Ok((
                     status,
                     json!({"status": status, "error": {"code": code,
@@ -2572,30 +2572,30 @@ mod tests {
     }
 
     /// Orbit serves a server configured for it from the start; one not yet configured counts
-    /// once Orbit has registered it, which the Gateway lookup checks on demand.
+    /// once Orbit has registered it, which the Hub lookup checks on demand.
     #[tokio::test(flavor = "current_thread")]
     async fn orbit_counts_once_it_has_registered_this_server() {
-        let unused = || fake_gateway(Arc::default(), Duration::ZERO, |_| Err("unused".into()));
+        let unused = || fake_hub(Arc::default(), Duration::ZERO, |_| Err("unused".into()));
         assert!(
             links_with_orbit("on-none", None)
-                .orbit_gateway()
+                .orbit_hub()
                 .await
                 .is_none()
         );
         assert!(
             links_with_orbit("on-orbit", Some(OrbitAccess::with_transport(unused())))
-                .orbit_gateway()
+                .orbit_hub()
                 .await
                 .is_some()
         );
         for (name, label) in [
-            ("on-later", crate::auth::ORBIT_GATEWAY_REGISTRATION_LABEL),
+            ("on-later", crate::auth::FORMER_HUB_REGISTRATION_LABEL),
             ("on-hub", crate::auth::ORBIT_HUB_REGISTRATION_LABEL),
         ] {
             let later = links_with_orbit(
                 name,
                 Some(OrbitAccess {
-                    gateway: Gateway::new(unused()),
+                    hub: Hub::new(unused()),
                     configured: false,
                 }),
             );
@@ -2612,15 +2612,15 @@ mod tests {
                     .unwrap()
             };
             issue("Phone");
-            assert!(later.orbit_gateway().await.is_none());
+            assert!(later.orbit_hub().await.is_none());
             issue(label);
-            assert!(later.orbit_gateway().await.is_some(), "{label}");
+            assert!(later.orbit_hub().await.is_some(), "{label}");
         }
     }
 
     /// A transport that answers each path with `answer(path, n)`, `n` counting the reads of
     /// that path from 0, after `delay(n)`.
-    fn counting_gateway(
+    fn counting_hub(
         asked: Asked,
         delay: impl Fn(usize) -> Duration + Send + Sync + 'static,
         answer: impl Fn(&str, usize) -> Result<(u16, String), String> + Send + Sync + 'static,
@@ -2669,7 +2669,7 @@ mod tests {
         )
         .await;
         let held_url = url.clone();
-        let transport = fake_gateway(Arc::default(), Duration::ZERO, move |_| {
+        let transport = fake_hub(Arc::default(), Duration::ZERO, move |_| {
             Ok((200, held_json(&held_url, "held-1")))
         });
         let peers = links_with_orbit("orbit-moved", Some(OrbitAccess::with_transport(transport)));
@@ -2689,12 +2689,12 @@ mod tests {
         );
     }
 
-    /// Callers that come while a Gateway read runs share its failure too, at once; a call
+    /// Callers that come while a Hub read runs share its failure too, at once; a call
     /// after it reads again.
     #[tokio::test(flavor = "current_thread")]
-    async fn concurrent_failures_share_one_gateway_read() {
+    async fn concurrent_failures_share_one_hub_read() {
         let asked: Asked = Arc::default();
-        let transport = fake_gateway(asked.clone(), Duration::from_millis(300), |_| {
+        let transport = fake_hub(asked.clone(), Duration::from_millis(300), |_| {
             Ok((
                 403,
                 json!({"error": {"code": "node_access.required",
@@ -2731,7 +2731,7 @@ mod tests {
     async fn a_dropped_read_frees_its_waiters() {
         let (url, _) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
         let asked: Asked = Arc::default();
-        let transport = counting_gateway(
+        let transport = counting_hub(
             asked.clone(),
             |n| {
                 if n == 0 {
@@ -2775,7 +2775,7 @@ mod tests {
             let url = orbit_peer(accepting(&["token", "held-1"]), sent.clone()).await;
             let (held_url, listed_url) = (url.clone(), url.clone());
             let asked: Asked = Arc::default();
-            let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
+            let transport = fake_hub(asked.clone(), Duration::ZERO, move |path| {
                 if is_listing(path) {
                     let rows = if listed {
                         vec![orbit_row(PEER, "Peer", &listed_url)]
@@ -2822,7 +2822,7 @@ mod tests {
             }),
         )
         .await;
-        let transport = fake_gateway(Arc::default(), Duration::ZERO, move |_| {
+        let transport = fake_hub(Arc::default(), Duration::ZERO, move |_| {
             Ok((200, held_json(&url, "sekrit-bearer")))
         });
         let peers = links_with_orbit("echo", Some(OrbitAccess::with_transport(transport)));
@@ -2855,13 +2855,13 @@ mod tests {
     }
 
     /// A token that has ended is never put on the wire: not by a call, not when a waiter gets
-    /// it late from a shared Gateway read.
+    /// it late from a shared Hub read.
     #[tokio::test(flavor = "current_thread")]
     async fn an_ended_token_is_never_sent() {
         let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let url = orbit_peer(accepting(&["held-1"]), sent.clone()).await;
         let asked: Asked = Arc::default();
-        let transport = fake_gateway(asked.clone(), Duration::ZERO, |_| Err("unused".into()));
+        let transport = fake_hub(asked.clone(), Duration::ZERO, |_| Err("unused".into()));
         let peers = links_with_orbit("orbit-ended", Some(OrbitAccess::with_transport(transport)));
         let ended = Held {
             url: url.clone(),
@@ -2891,7 +2891,7 @@ mod tests {
     /// `/mcp`'s preflight never reads a stored link: Orbit's listing answers, at full access.
     #[tokio::test(flavor = "current_thread")]
     async fn preflight_skips_a_link_without_its_token() {
-        let transport = fake_gateway(Arc::default(), Duration::ZERO, |path| {
+        let transport = fake_hub(Arc::default(), Duration::ZERO, |path| {
             assert!(is_listing(path), "{path}");
             Ok(listing(
                 path,
@@ -2921,7 +2921,7 @@ mod tests {
     async fn a_failed_listing_shows_no_session_a_call_used() {
         let (url, probes) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
         let held_url = url.clone();
-        let transport = fake_gateway(Arc::default(), Duration::ZERO, move |path| {
+        let transport = fake_hub(Arc::default(), Duration::ZERO, move |path| {
             if is_listing(path) {
                 return Err("down".into());
             }
@@ -2948,7 +2948,7 @@ mod tests {
         other["environmentId"] = json!("environment:other");
         other["label"] = json!("leaks sekrit-held");
         let (url, _) = fake_peer(vec![(200, other.to_string())], "{}").await;
-        let transport = fake_gateway(Arc::default(), Duration::ZERO, move |_| {
+        let transport = fake_hub(Arc::default(), Duration::ZERO, move |_| {
             Ok((200, held_json(&url, "sekrit-held")))
         });
         let peers = links_with_orbit(
@@ -2972,7 +2972,7 @@ mod tests {
             Arc::new(|_| json!({"jsonrpc": "2.0", "id": 1, "result": {"oops": "sekrit-bearer"}})),
         )
         .await;
-        let transport = fake_gateway(Arc::default(), Duration::ZERO, move |_| {
+        let transport = fake_hub(Arc::default(), Duration::ZERO, move |_| {
             Ok((200, held_json(&url, "sekrit-bearer")))
         });
         let peers = links_with_orbit("echo-broken", Some(OrbitAccess::with_transport(transport)));
@@ -2988,7 +2988,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn preflight_knows_nothing_of_a_tokenless_link_orbit_misses() {
         for rows in [None, Some(Vec::<Value>::new())] {
-            let transport = fake_gateway(Arc::default(), Duration::ZERO, move |path| {
+            let transport = fake_hub(Arc::default(), Duration::ZERO, move |path| {
                 assert!(is_listing(path), "{path}");
                 match &rows {
                     None => Err("down".into()),
@@ -3161,7 +3161,7 @@ mod tests {
                 }))
                 .await;
                 let asked: Asked = Arc::default();
-                let transport = fake_gateway(asked.clone(), Duration::ZERO, move |_| {
+                let transport = fake_hub(asked.clone(), Duration::ZERO, move |_| {
                     Ok((200, held_json(&url, "held-secret-token")))
                 });
                 let peers = links_with_orbit(
@@ -3277,7 +3277,7 @@ mod tests {
             }))
             .await;
             let asked: Asked = Arc::default();
-            let transport = counting_gateway(
+            let transport = counting_hub(
                 asked.clone(),
                 |_| Duration::ZERO,
                 move |_, n| Ok((200, held_json(&url, &format!("held-{}", n + 1)))),

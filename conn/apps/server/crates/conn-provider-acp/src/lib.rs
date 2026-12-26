@@ -1,7 +1,7 @@
 //! The ACP provider for Conn Server: agents that speak the Agent Client Protocol on stdio
 //! (Grok and Antigravity; Kiro, fx and the ACP registry would follow the same runtime).
 //!
-//! - [`protocol`], [`ordered`]: JSON-RPC frames, written with T3's key order.
+//! - [`protocol`], [`ordered`]: JSON-RPC frames, written with upstream's key order.
 //! - [`connection`]: request ids and replies on one agent's stdio.
 //! - [`mapper`], [`tools`], [`diff`]: agent frames → `ProviderEvent`s (pure, replay-tested).
 //! - [`session`]: the `Session`: process, handshake, prompts, Stop, close.
@@ -84,16 +84,16 @@ const END_INPUT_WAIT: Duration = Duration::from_millis(200);
 /// `processGroupTerminationGrace`: SIGTERM to SIGKILL on Stop.
 const TERMINATE_GRACE: Duration = Duration::from_secs(1);
 
-/// Ends an agent as T3 ends one it owns in a detached process group. Every signal goes through
+/// Ends an agent as upstream ends one it owns in a detached process group. Every signal goes through
 /// the process supervisor while the agent is unreaped: once it is reaped, its PID and the group
 /// named after it may belong to another process, and nothing is sent. After `Exited` no signal
 /// is tried at all.
 async fn stop_process(mut process: Process, kind: session::StopKind) {
-    // The scope's close: the end of input first (T3's ACP writer completes and ends stdin).
+    // The scope's close: the end of input first (upstream's ACP writer completes and ends stdin).
     if kind == session::StopKind::Kill {
         process.end_input(END_INPUT_WAIT).await;
     }
-    // On Linux T3's runtime owns the agent's descendants (`ownDescendantProcessGroups`): it
+    // On Linux upstream's runtime owns the agent's descendants (`ownDescendantProcessGroups`): it
     // ends the process tree from `/proc`, descendants first, not the agent's group. The scope's
     // close is `terminatePosixProcessTree(0)`: SIGTERM down the tree and SIGKILL at once.
     #[cfg(target_os = "linux")]
@@ -203,7 +203,7 @@ async fn initialize_probe_in(
     let params = session::initialize_params(flavor, "conn-provider-probe", "0.0.0", false);
     let result = tokio::time::timeout(timeout, connection.call("initialize", params)).await;
     // The connection holds the writer: dropped, it lets the stop end the agent's input first,
-    // as T3's writer stream completes before the scope closes.
+    // as upstream's writer stream completes before the scope closes.
     drop(connection);
     (spawned.stop)(session::StopKind::Kill).await;
     drain.abort();
@@ -239,7 +239,7 @@ pub struct AcpConfig {
     #[cfg(feature = "fixture-replay")]
     pub deferred_finalize_gate: Option<DeferredFinalizeGate>,
     /// The executable an agent starts for the stdio MCP bridge (`<it> acp-mcp-bridge`);
-    /// `None`: this process's own executable (T3's `resolveSelfInvocation`).
+    /// `None`: this process's own executable (upstream's `resolveSelfInvocation`).
     pub self_command: Option<String>,
     /// Where `conn-files` saves attachments: paths in the prompt and image blocks.
     pub attachments_dir: Option<PathBuf>,
@@ -294,7 +294,7 @@ impl std::fmt::Debug for AcpProvider {
 
 impl AcpProvider {
     /// An enabled provider for the given binary and environment (examples and tests). Until
-    /// the first [`Provider::refresh_status`] its entry is T3's initial snapshot.
+    /// the first [`Provider::refresh_status`] its entry is upstream's initial snapshot.
     pub fn new(
         instance_id: ProviderInstanceId,
         flavor: &'static Flavor,
@@ -351,7 +351,7 @@ impl AcpProvider {
     async fn probe(&self, settings: GrokSettings, defer: bool) -> bool {
         let _one = self.probing.lock().await;
         {
-            // New settings take effect at once; until the probe ends the entry is T3's
+            // New settings take effect at once; until the probe ends the entry is upstream's
             // initial snapshot for them.
             let mut status = lock(&self.status);
             if status.settings != settings {
@@ -363,7 +363,7 @@ impl AcpProvider {
                 status.settings = settings.clone();
             }
         }
-        // The login shell's PATH reaches the probe as T3's `process.env` does.
+        // The login shell's PATH reaches the probe as upstream's `process.env` does.
         let base = conn_support::login_env::child_env();
         let context = grok_status::ProbeContext {
             base_env: &base,
@@ -391,7 +391,7 @@ impl AcpProvider {
 
 #[doc(hidden)]
 pub mod status_testing {
-    //! For `examples/grok_probe`: T3's `checkGrokProviderStatus` inputs as ours.
+    //! For `examples/grok_probe`: upstream's `checkGrokProviderStatus` inputs as ours.
     use std::path::Path;
 
     pub use crate::grok_status::GrokSettings;
@@ -429,7 +429,7 @@ fn launch_runtime_mode(input: &OpenSessionInput) -> String {
     }
 }
 
-/// Starts the agent in its own agent scope (T3's `AcpSessionRuntime`, `name: "acp"`), whose
+/// Starts the agent in its own agent scope (upstream's `AcpSessionRuntime`, `name: "acp"`), whose
 /// OOM kill fails `thread`'s turn as out of memory. Blocking: the session runs it on a
 /// blocking thread.
 fn process_spawner(launch: Launch, cwd: String, thread: Option<String>) -> session::Spawner {
@@ -563,7 +563,7 @@ impl Provider for AcpProvider {
     ) -> BoxFuture<'_, ProviderResult<OpenedSession>> {
         Box::pin(async move {
             if !lock(&self.status).settings.enabled {
-                // T3 refuses a turn on a disabled instance before any adapter call.
+                // Upstream refuses a turn on a disabled instance before any adapter call.
                 return Err(ProviderError::Failed {
                     operation: "open_session",
                     detail: "This provider is disabled.".into(),
@@ -665,8 +665,8 @@ pub mod testing {
     use serde_json::Value;
 
     fn field<T: serde::de::DeserializeOwned>(v: &Value) -> T {
-        // Test inputs come from T3's own calls; a mismatch is a broken capture.
-        from_json(v.clone()).expect("a T3 call input field")
+        // Test inputs come from upstream's own calls; a mismatch is a broken capture.
+        from_json(v.clone()).expect("an upstream call input field")
     }
 
     /// The TS `startTurn` input as the trait's `TurnInput`.

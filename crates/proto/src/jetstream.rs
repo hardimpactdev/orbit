@@ -1,4 +1,4 @@
-//! The lifecycle of one JetStream pull delivery, shared by the Gateway and the agents.
+//! The lifecycle of one JetStream pull delivery, shared by the Hub and the agents.
 //!
 //! A consumer redelivers a message whose acknowledgement wait passes without an answer. Work that can outlast the wait
 //! runs inside [`with_progress_ack`], which tells JetStream the work goes on. When the work ends, [`settle`] answers
@@ -18,7 +18,7 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 
 /// How long a pulled order may go without an acknowledgement or a progress acknowledgement before JetStream sends it
-/// again. The Gateway makes each node's consumer with it, and the agent paces its progress acknowledgements by it.
+/// again. The Hub makes each node's consumer with it, and the agent paces its progress acknowledgements by it.
 pub const ACK_WAIT: Duration = Duration::from_secs(30);
 /// The longest gap between two progress acknowledgements.
 pub const PROGRESS_MAX: Duration = Duration::from_secs(10);
@@ -445,7 +445,7 @@ where
             PullStep::Transient(error) => {
                 drop(permit);
                 let delay = backoff.next_delay();
-                // A consumer the Gateway has not made yet fails every pull alike: warn once.
+                // A consumer the Hub has not made yet fails every pull alike: warn once.
                 let error = error.to_string();
                 if failing.as_ref() == Some(&error) {
                     tracing::debug!(%error, ?delay, "JetStream pull still fails; retrying");

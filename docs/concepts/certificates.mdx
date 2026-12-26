@@ -3,7 +3,7 @@ title: "Private certificates"
 description: "How Orbit signs the HTTPS certificates of private Routes with one Fleet Root CA and a certificate authority per node, and how Instances, browsers and devices trust them."
 ---
 
-Every private Route (a domain under the Gateway's private suffix, default `.orbit`) and Reverb's listener for Instances (`reverb.orbit:8443`) serve HTTPS with a certificate that chains to one **Fleet Root CA**. Trust that one root on a device, and every private site on every node opens without a warning. Inside an Instance, `curl https://<private route>` works without `-k`, because each Instance image already trusts the root.
+Every private Route (a domain under the Hub's private suffix, default `.orbit`) and Reverb's listener for Instances (`reverb.orbit:8443`) serve HTTPS with a certificate that chains to one **Fleet Root CA**. Trust that one root on a device, and every private site on every node opens without a warning. Inside an Instance, `curl https://<private route>` works without `-k`, because each Instance image already trusts the root.
 
 ## How the chain is built
 
@@ -11,7 +11,7 @@ The chain has three levels:
 
 | Certificate | Held by | Key | Validity |
 | --- | --- | --- | --- |
-| **Fleet Root CA** | The Gateway, one per fleet | Encrypted with `APP_KEY` in the Gateway's database; never sent to a node | 10 years when the Gateway generates it; an imported root keeps its own |
+| **Fleet Root CA** | The Hub, one per fleet | Encrypted with `APP_KEY` in the Hub's database; never sent to a node | 10 years when the Hub generates it; an imported root keeps its own |
 | **Node CA** (intermediate) | Each node that serves sites (`app-dev`, `app-prod`, `ingress` or `websocket`) | Sent sealed to that node only | 365 days, never past the root's end |
 | **Site certificate** | The node's web proxy, per private domain | Made on the node | Short-lived; the web proxy renews it with the node CA |
 
@@ -19,7 +19,7 @@ Each node CA is an ECDSA P-256 certificate authority with path length 0, so it c
 
 ## Delivery to nodes
 
-The Gateway issues a node's CA the first time the node takes a serving role, and sends the root certificate, the node CA certificate and its private key with [`node:role:add`](/api/node/role-add) and [`node:converge`](/api/node/converge). Like every order, the params are sealed to the node's own key, so the CA key is never plain text on the message bus and never appears in an Operation's record.
+The Hub issues a node's CA the first time the node takes a serving role, and sends the root certificate, the node CA certificate and its private key with [`node:role:add`](/api/node/role-add) and [`node:converge`](/api/node/converge). Like every order, the params are sealed to the node's own key, so the CA key is never plain text on the message bus and never appears in an Operation's record.
 
 The agent keeps them in a file only root reads, writes them into the web proxy's own storage (the key readable by the web proxy's user only) and configures the web proxy's certificate authority with the root and the node CA. Each node reports a digest of the certificates it holds; a converge sends a node the current certificates when its digest differs.
 
@@ -27,17 +27,17 @@ A node without a serving role gets no node CA. When such a node next receives ro
 
 ## Renewal and rotation
 
-The Gateway renews each node CA on its own when fewer than 90 days of it are left. It keeps the nearest such deadline across all nodes and wakes when it passes, so no converge is needed. At that point it issues a new node CA under the same root and sends it to the node in one sealed `pki.renew` order. The node writes the new CA into its web proxy's storage and has the web proxy read it again; nothing else on the node changes. The Gateway stores the new CA only after the node took it.
+The Hub renews each node CA on its own when fewer than 90 days of it are left. It keeps the nearest such deadline across all nodes and wakes when it passes, so no converge is needed. At that point it issues a new node CA under the same root and sends it to the node in one sealed `pki.renew` order. The node writes the new CA into its web proxy's storage and has the web proxy read it again; nothing else on the node changes. The Hub stores the new CA only after the node took it.
 
 - A node that is offline when its CA falls due gets the new one as soon as it is back online.
 - A renewal that fails on an online node is tried again an hour later.
-- A deadline that passed while the Gateway was stopped renews when the Gateway starts.
+- A deadline that passed while the Hub was stopped renews when the Hub starts.
 
 A [`node:converge`](/api/node/converge) also issues a new node CA when any of these hold:
 
 - fewer than 90 days of the current one are left;
 - the Fleet Root CA changed;
-- the Gateway's private suffix changed.
+- the Hub's private suffix changed.
 
 A new root or private suffix also changes the node's Instance images and site names, so only a converge moves a node to them. The automatic renewal skips such a node and logs that it needs a converge.
 
@@ -51,7 +51,7 @@ Tools that read the system trust store (`curl`, PHP, Composer, Git) accept priva
 
 ## Generate or import the root
 
-The Gateway makes a root the first time a node needs one. To choose the root yourself, run `orbit-hub fleet-ca` on the Gateway host with the Gateway's environment (`ORBIT_DB` and `APP_KEY`), before nodes are added or with `--replace`:
+The Hub makes a root the first time a node needs one. To choose the root yourself, run `orbit-hub fleet-ca` on the Hub host with the Hub's environment (`ORBIT_DB` and `APP_KEY`), before nodes are added or with `--replace`:
 
 ```sh
 # A new ECDSA P-256 root, valid for 10 years

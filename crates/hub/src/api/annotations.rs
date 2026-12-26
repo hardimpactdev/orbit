@@ -1,4 +1,4 @@
-//! Canonical Hub annotations, held by the Gateway so every device and thread sees one numbered list per Project.
+//! Canonical Hub annotations, held by the Hub so every device and thread sees one numbered list per Project.
 //!
 //! - `POST /annotations` (`annotation:create`): accepts one capture for an owner thread. Its destination is never
 //!   the client's choice: the request's `target` is resolved again with the `annotation:resolve-target` rules
@@ -25,7 +25,7 @@
 //!   ([`orbit_hub_core::objects::screenshots`]), outside the buffered JSON and idempotency path. The same bytes
 //!   again (the same SHA-256) replay the stored screenshot; other bytes are a conflict, never a replacement.
 //! - `GET /annotations/{annotation}/screenshot` (`annotation:screenshot:download`): the screenshot's bytes, so a
-//!   consuming Station can keep a local copy. Every other answer carries its metadata only, never bytes.
+//!   consuming Conn Server can keep a local copy. Every other answer carries its metadata only, never bytes.
 //!
 //! Every request names its owner thread, `(environment_id, thread_id)`, and needs the direct access edge to the
 //! environment's serving node ([`access::thread_filing_access`]); the capture's environment and a reassignment's new

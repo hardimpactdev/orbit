@@ -2270,7 +2270,7 @@ fn sha256_of(body: &str) -> String {
 }
 
 #[test]
-fn a_manifest_pin_of_this_hosts_technician_with_its_executable_digest_is_built_in() {
+fn a_manifest_pin_of_this_hosts_agent_with_its_executable_digest_is_built_in() {
     let b = Box_::new();
     let fake = Fake::default();
     let (bytes, sha) = tarball("v2 binary");

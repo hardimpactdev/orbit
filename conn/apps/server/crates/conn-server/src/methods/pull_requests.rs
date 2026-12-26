@@ -74,7 +74,7 @@ pub(crate) fn start_watches(deps: &Deps) {
 }
 
 /// The merge rule of worktree cleanup reads a branch's pull request fresh from GitHub, as
-/// T3's cleanup calls `branchPullRequest` with `refresh`.
+/// Upstream's cleanup calls `branchPullRequest` with `refresh`.
 pub(crate) fn merge_lookup(deps: &Deps) -> Option<Arc<dyn crate::worktree_cleanup::MergeLookup>> {
     let panel = deps.pull_requests.panel(deps)?;
     Some(Arc::new(PanelMerges(panel)))
@@ -383,7 +383,7 @@ mod tests {
         )
     }
 
-    /// Pass 11.1: the guide's detail read records the head it saw, as T3 routes it through the
+    /// Pass 11.1: the guide's detail read records the head it saw, as upstream routes it through the
     /// PR detail service, so the next HTTP diff never serves an older head than the guide showed.
     #[tokio::test]
     async fn the_guides_detail_read_moves_the_http_diff_on() {

@@ -126,7 +126,7 @@ pub struct SettingsConnectionInfo {
     pub status: Option<ConnectionStatus>,
 }
 
-/// Events emitted by [`SettingsModal`] for `ConnApp` to handle.
+/// Events emitted by [`SettingsModal`] for `ConnMacApp` to handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsEvent {
     ApplyTheme(String),
@@ -1485,8 +1485,7 @@ impl SettingsModal {
             OrbitSyncStatus::Idle => (
                 "Ready".to_owned(),
                 muted,
-                "Syncs workspaces, themes, and desktop preferences through Orbit Gateway."
-                    .to_owned(),
+                "Syncs workspaces, themes, and desktop preferences through Orbit Hub.".to_owned(),
             ),
             OrbitSyncStatus::Syncing => (
                 "Syncing…".to_owned(),
@@ -1516,7 +1515,7 @@ impl SettingsModal {
                 format!("Signed in as {wireguard_ip}. Pick or create a profile below."),
             ),
             OrbitSyncStatus::Offline(reason) => {
-                ("Gateway unreachable".to_owned(), muted, reason.clone())
+                ("Hub unreachable".to_owned(), muted, reason.clone())
             }
         };
 
@@ -1652,7 +1651,7 @@ impl SettingsModal {
             .child("Create");
         orbit_rows.push(settings_row(
             "New profile",
-            Some("Creates a profile on Orbit Gateway and binds this Node to it."),
+            Some("Creates a profile on Orbit Hub and binds this Node to it."),
             div()
                 .flex()
                 .flex_row()

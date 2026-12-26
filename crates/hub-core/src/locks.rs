@@ -1,4 +1,4 @@
-//! The Gateway's one in-process lock map. Every resource an admission or a running job holds is a [`Key`]: a
+//! The Hub's one in-process lock map. Every resource an admission or a running job holds is a [`Key`]: a
 //! [`ResourceKind`] and the resource's name.
 //!
 //! A key has holders of two sorts:
@@ -8,7 +8,7 @@
 //!   waits, while any holder holds one of its keys.
 //! - An Operation hold: a resource such as the Instance or database connection a running Operation works on. Recording the
 //!   Operation registers it ([`crate::operations::record`]); a rollback of that transaction drops it; the Operation's
-//!   end releases it ([`crate::db::finish_operation`]); after a Gateway restart, resume registers it again from the
+//!   end releases it ([`crate::db::finish_operation`]); after a Hub restart, resume registers it again from the
 //!   stored input. Admission asks whether a holder of certain kinds holds a key ([`Locks::held_by`]).
 //!
 //! A waiter waits on the map itself: every release wakes every waiter, which checks again ([`Locks::claim`],
@@ -45,7 +45,7 @@ pub enum ResourceKind {
     /// A Route a running Operation publishes, changes or withdraws (`409 operation.target_busy`).
     Route,
     /// A node's Route sends: one converge at a time computes its sites and sends them, so the node applies them in the
-    /// order the Gateway computed them. Held only while one send runs; a sender waits for it, never refused.
+    /// order the Hub computed them. Held only while one send runs; a sender waits for it, never refused.
     RouteSend,
     /// A full VPN snapshot and its delivery to the hub.
     VpnSend,

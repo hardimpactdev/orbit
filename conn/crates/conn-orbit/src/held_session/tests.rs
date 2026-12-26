@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::client::OrbitErrorReason;
 use crate::fleet::OrbitFleetClient;
-use crate::gateway::{BoxFuture, GatewayResponse, checked_url};
+use crate::hub::{BoxFuture, HubResponse, checked_url};
 
 const ENV: &str = "env-default";
 const OP: &str = "00000000-0000-4000-8000-000000000001";
@@ -60,7 +60,7 @@ fn held(token: &str) -> Reply {
     )
 }
 
-/// An Operation in the Gateway's shape (`crates/gateway/src/api/conn.rs`, `instance_session`).
+/// An Operation in the Hub's shape (`crates/hub/src/api/conn.rs`, `instance_session`).
 fn operation(id: &str, status: &str, result: Value, error_code: Value) -> Value {
     json!({"data": {
         "id": id, "node": "dev", "kind": "conn.session_hold",
@@ -84,7 +84,7 @@ enum Reply {
     },
     /// Never answers; counts its drop.
     Hang,
-    Fail(GatewayError),
+    Fail(HubError),
 }
 
 #[derive(Debug, Clone)]
@@ -130,17 +130,10 @@ impl Drop for DropCount {
     }
 }
 
-impl GatewayTransport for Script {
-    fn send(
-        &self,
-        request: GatewayRequest,
-    ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+impl HubTransport for Script {
+    fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         assert!(checked_url(&request).is_ok(), "allowlisted: {request:?}");
-        assert_eq!(
-            request.method,
-            crate::gateway::GatewayMethod::Get,
-            "reads only"
-        );
+        assert_eq!(request.method, crate::hub::HubMethod::Get, "reads only");
         assert!(request.body.is_none() && request.idempotency_key.is_none());
         self.seen.lock().expect("seen").push(Seen {
             path: request.path.clone(),
@@ -165,7 +158,7 @@ impl GatewayTransport for Script {
                     latency,
                 } => {
                     tokio::time::sleep(latency).await;
-                    Ok(GatewayResponse { status, body })
+                    Ok(HubResponse { status, body })
                 }
                 Reply::Hang => std::future::pending().await,
                 Reply::Fail(error) => Err(error),
@@ -175,7 +168,7 @@ impl GatewayTransport for Script {
 }
 
 fn client(script: &Arc<Script>) -> OrbitFleetClient {
-    OrbitFleetClient::new(Arc::clone(script) as Arc<dyn GatewayTransport>)
+    OrbitFleetClient::new(Arc::clone(script) as Arc<dyn HubTransport>)
 }
 
 async fn read(
@@ -299,14 +292,14 @@ async fn pending_forever_ends_at_one_60_s_deadline() {
     assert_eq!(script.left(), 0, "no read after the last useful one");
     let profile = ProfileError::from(error);
     assert!(
-        matches!(&profile, ProfileError::Gateway { code, status: 504, .. } if code == "conn.session_timeout"),
+        matches!(&profile, ProfileError::Hub { code, status: 504, .. } if code == "conn.session_timeout"),
         "{profile:?}"
     );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_202_never_resets_the_deadline() {
-    // A Gateway that starts a new hold Operation after each success: paced, and cut at 60 s.
+    // A Hub that starts a new hold Operation after each success: paced, and cut at 60 s.
     let mut replies = vec![];
     for n in 0..20u32 {
         let id = format!("00000000-0000-4000-8000-{n:012x}");
@@ -380,7 +373,7 @@ async fn a_hanging_request_is_cut_at_the_callers_shorter_limit() {
         )
     );
     // The transport's own timeout counts the same.
-    let script = Script::new([(SESSION.to_owned(), Reply::Fail(GatewayError::Timeout))]);
+    let script = Script::new([(SESSION.to_owned(), Reply::Fail(HubError::Timeout))]);
     assert_eq!(
         hold_error(read(&script, req()).await),
         (HoldError::TimedOut { operation_id: None }, None)
@@ -437,7 +430,7 @@ async fn failed_and_cancelled_operations_are_distinct_ends() {
     assert_eq!(error.code(), "conn.session_hold_cancelled");
     assert!(matches!(
         ProfileError::from(error),
-        ProfileError::Gateway { status: 202, .. }
+        ProfileError::Hub { status: 202, .. }
     ));
 }
 
@@ -456,7 +449,7 @@ async fn cancellation_ends_the_read_and_drops_the_request() {
     assert_eq!(script.seen().len(), 1, "nothing sent after the cancel");
     assert_eq!(
         ProfileError::from(HeldSessionError::Cancelled).reason(),
-        OrbitErrorReason::Gateway
+        OrbitErrorReason::Hub
     );
 
     // Cancelled while a request is out: the request's future is dropped.
@@ -551,9 +544,9 @@ async fn refusals_keep_their_status_and_code_and_are_not_retried() {
         assert_eq!(script.seen().len(), 1, "not retried");
         ProfileError::from(error)
     };
-    let gateway = |error: ProfileError| match error {
-        ProfileError::Gateway { code, status, .. } => (code, status),
-        other => panic!("expected a Gateway error: {other:?}"),
+    let hub = |error: ProfileError| match error {
+        ProfileError::Hub { code, status, .. } => (code, status),
+        other => panic!("expected a Hub error: {other:?}"),
     };
     // Revoked access: 403.
     let denied = one(answer(
@@ -562,23 +555,23 @@ async fn refusals_keep_their_status_and_code_and_are_not_retried() {
     ))
     .await;
     assert_eq!(denied.reason(), OrbitErrorReason::AccessRequired);
-    assert_eq!(gateway(denied), ("node_access.required".to_owned(), 403));
+    assert_eq!(hub(denied), ("node_access.required".to_owned(), 403));
     // Another 409 is not retried.
     for name in ["environment_unavailable", "admin_session_expired"] {
         let code = contract[name]["answer"]["error"]["code"]
             .as_str()
             .expect("code")
             .to_owned();
-        assert_eq!(gateway(one(case(&contract, name)).await), (code, 409));
+        assert_eq!(hub(one(case(&contract, name)).await), (code, 409));
     }
     assert_eq!(
-        gateway(one(case(&contract, "session_failed")).await),
+        hub(one(case(&contract, "session_failed")).await),
         ("conn.session_failed".to_owned(), 502)
     );
     let missing = one(answer(404, &error_answer("not_found", "gone"))).await;
     assert_eq!(missing.reason(), OrbitErrorReason::NotFound);
     assert_eq!(
-        gateway(one(answer(500, &error_answer("server.error", "boom"))).await),
+        hub(one(answer(500, &error_answer("server.error", "boom"))).await),
         ("conn.session_unexpected_status".to_owned(), 500)
     );
     // A 403 on the Operation read.
@@ -688,7 +681,7 @@ async fn the_allowlist_and_environment_rules_hold_before_any_request() {
             .expect_err(id);
         assert_eq!(
             error,
-            HeldSessionError::Transport(GatewayError::PathNotAllowed),
+            HeldSessionError::Transport(HubError::PathNotAllowed),
             "{id:?}"
         );
         assert!(script.seen().is_empty(), "nothing sent for {id:?}");
@@ -699,7 +692,7 @@ async fn the_allowlist_and_environment_rules_hold_before_any_request() {
     }
     let script = Script::new([(
         SESSION.to_owned(),
-        Reply::Fail(GatewayError::Network("connection refused".to_owned())),
+        Reply::Fail(HubError::Network("connection refused".to_owned())),
     )]);
     let error = read(&script, req()).await.expect_err("network");
     assert_eq!(
@@ -756,7 +749,7 @@ async fn resolve_connects_only_with_the_hub_confirmed_session() {
         .await
         .expect_err("mismatch");
     assert!(
-        matches!(&error, ProfileError::Gateway { code, status: 202, .. } if code == "conn.session_mismatch"),
+        matches!(&error, ProfileError::Hub { code, status: 202, .. } if code == "conn.session_mismatch"),
         "{error:?}"
     );
     // The held session the Hub confirms is the plan; nothing else is read.

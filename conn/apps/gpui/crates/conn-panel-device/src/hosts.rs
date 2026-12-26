@@ -98,7 +98,7 @@ fn simlock_from_server_item(
         kind: lit::Simlock,
         id: item.id.clone(),
         label: item.label.clone(),
-        gateway_url: item.gateway_url.clone(),
+        hub_url: item.hub_url.clone(),
         agent_token: item.agent_token.clone(),
         max_leases: item.max_leases,
         max_lease_minutes: item.max_lease_minutes,
@@ -378,7 +378,7 @@ pub(super) struct SimlockHostForm {
     pub(super) saved_token: Option<SettingsSecretValue>,
     pub(super) token_cleared: bool,
     pub(super) label: Entity<InputState>,
-    pub(super) gateway_url: Entity<InputState>,
+    pub(super) hub_url: Entity<InputState>,
     pub(super) agent_token: Entity<InputState>,
     pub(super) max_leases: Entity<InputState>,
     pub(super) max_lease_minutes: Entity<InputState>,
@@ -412,11 +412,11 @@ impl SimlockHostForm {
             );
             s
         });
-        let gateway_url = cx.new(|cx| {
+        let hub_url = cx.new(|cx| {
             let mut s =
                 InputState::new(window, cx).placeholder("https://gateway.example.ts.net:4700");
             if let Some(h) = host {
-                s.set_value(h.gateway_url.clone(), window, cx);
+                s.set_value(h.hub_url.clone(), window, cx);
             }
             s
         });
@@ -453,7 +453,7 @@ impl SimlockHostForm {
         let subscriptions = subscribe_notify(
             [
                 &label,
-                &gateway_url,
+                &hub_url,
                 &agent_token,
                 &max_leases,
                 &max_lease_minutes,
@@ -466,7 +466,7 @@ impl SimlockHostForm {
             saved_token: host.and_then(|h| h.agent_token.clone()),
             token_cleared: !has_saved,
             label,
-            gateway_url,
+            hub_url,
             agent_token,
             max_leases,
             max_lease_minutes,
@@ -496,7 +496,7 @@ impl SimlockHostForm {
         build_simlock_host_config(
             self.id.clone(),
             self.label.read(cx).value().as_ref(),
-            self.gateway_url.read(cx).value().as_ref(),
+            self.hub_url.read(cx).value().as_ref(),
             self.resolved_token(cx),
             self.max_leases.read(cx).value().as_ref(),
             self.max_lease_minutes.read(cx).value().as_ref(),
@@ -1035,7 +1035,7 @@ fn render_hosts_overview(panel: &DevicePanel, cx: &mut Context<'_, DevicePanel>)
         let live = hosts.iter().find(|h| h.id == host.id);
         let status = state.host_statuses.get(&host.id);
         let origin = host
-            .gateway_url
+            .hub_url
             .trim_start_matches("https://")
             .trim_start_matches("http://");
         let desc = format!(
@@ -1778,9 +1778,9 @@ fn render_simlock_form(
             compact_input(&form.label, false, tokens, busy),
         ))
         .child(form_field(
-            "Gateway URL",
+            "Hub URL",
             tokens,
-            compact_input(&form.gateway_url, true, tokens, busy),
+            compact_input(&form.hub_url, true, tokens, busy),
         ))
         .child(form_field(
             "Agent token",
@@ -1882,7 +1882,7 @@ fn render_simlock_form(
         );
 
     if let Err(problem) = &validation
-        && !form.gateway_url.read(cx).value().trim().is_empty()
+        && !form.hub_url.read(cx).value().trim().is_empty()
     {
         form_col = form_col.child(
             div()

@@ -487,7 +487,7 @@ async fn interrupt_closes_the_query_and_the_next_turn_resumes_after_the_exit() {
         .unwrap();
     let turn_id = running_turn_id(&mut events).await;
 
-    // The next turn is sent while the Stop runs, as T3's outbox queues it behind the Stop.
+    // The next turn is sent while the Stop runs, as upstream's outbox queues it behind the Stop.
     let (interrupted, started) = tokio::join!(
         session.interrupt_turn(InterruptInput {
             provider_thread: thread.clone(),
@@ -564,7 +564,7 @@ async fn interrupt_times_out_when_the_cli_does_not_exit() {
     assert_eq!(seen.last().unwrap()["status"], "interrupted");
 }
 
-/// T3 emits the provider turn right after `query()`. A cold SDK host holds `resolveSettings`
+/// Upstream emits the provider turn right after `query()`. A cold SDK host holds `resolveSettings`
 /// (here 1.5 s); the turn must show as running before that, and the host must still get the
 /// same commands in the same order: `resolveSettings`, then `open`, then the prompt.
 #[tokio::test(flavor = "current_thread")]
@@ -691,7 +691,7 @@ async fn a_steer_during_a_cold_start_waits_for_the_query() {
 }
 
 /// Stop during the CLI's boot (the session has MCP servers, so the start waits for
-/// `initializationResult`, as T3's `openQuery`): the engine abandons the start, and the query
+/// `initializationResult`, as upstream's `openQuery`): the engine abandons the start, and the query
 /// is aborted (the host ends the prompt stream, SIGKILLs the CLI, waits, disposes) instead of
 /// closed. The early turn ends `interrupted`, no prompt is sent, and the next start opens a new
 /// query. Before: the start held `turn_control` until the boot ended (up to 5 minutes).
@@ -1326,7 +1326,7 @@ async fn mcp_apps_require_each_streamed_capability_and_skip_subagent_sources() {
     }
 }
 
-/// MCP app notes reach Claude's prompt as quoted app data, as T3's `withClaudeAppContext`
+/// MCP app notes reach Claude's prompt as quoted app data, as upstream's `withClaudeAppContext`
 /// sends them: again after an interrupted turn, not again once a completed turn took them in,
 /// and again after compaction.
 #[tokio::test(flavor = "current_thread")]
@@ -1414,7 +1414,7 @@ async fn mcp_app_notes_reach_the_claude_prompt_until_a_turn_takes_them_in() {
     assert!(last_input().to_string().contains("PROJ-42"));
     let turn_id = running_turn_id(&mut events).await;
 
-    // A steer sends what the running turn has not offered, once (T3's steer path).
+    // A steer sends what the running turn has not offered, once (upstream's steer path).
     let steer = |text: &str, note: &str| conn_provider::SteerInput {
         thread_id: "thread-live".into(),
         run_id: "run-4".into(),
@@ -1469,7 +1469,7 @@ async fn mcp_app_notes_reach_the_claude_prompt_until_a_turn_takes_them_in() {
     );
 
     // Pass-4 gate finding 5: the app removed note 1. A steer that carries note 2 replaces the
-    // turn's offer with the app's notes, so note 1 coming back is sent again (T3's
+    // turn's offer with the app's notes, so note 1 coming back is sent again (upstream's
     // `commitOffer`).
     let mut only_two = steer("drop one", "unused");
     only_two.app_context = vec![conn_provider::AppContextEntry {
@@ -2282,7 +2282,7 @@ async fn an_unanswered_request_and_an_unrecovered_retry_end_their_turn() {
     }
 }
 
-/// T3's "keeps a turn whose API retries keep arriving past the retry budget" (#48013).
+/// Upstream's "keeps a turn whose API retries keep arriving past the retry budget" (#48013).
 #[tokio::test(flavor = "current_thread")]
 async fn a_turn_whose_retries_keep_arriving_outlives_the_retry_budget() {
     let dir = Scratch::new("retry-repeatedly");
@@ -2333,7 +2333,7 @@ async fn opens(log: &Path, count: usize) -> Vec<String> {
     panic!("the host did not open {count} queries");
 }
 
-/// A turn whose CLI was told the native thread has no turns yet (T3's attached-turn harness).
+/// A turn whose CLI was told the native thread has no turns yet (upstream's attached-turn harness).
 fn fresh_turn(
     n: u32,
     thread: &conn_contract::ProviderThread,
@@ -2352,7 +2352,7 @@ fn dropped(seen: &[serde_json::Value]) -> Option<bool> {
         .and_then(|e| e["providerTurn"]["promptDropped"].as_bool())
 }
 
-/// T3's "marks an attached turn promptDropped and opens fresh when a new Claude process exits
+/// Upstream's "marks an attached turn promptDropped and opens fresh when a new Claude process exits
 /// before init" (#48908).
 #[tokio::test(flavor = "current_thread")]
 async fn a_fresh_cli_that_exits_before_init_drops_its_prompt_and_the_retry_opens_fresh() {
@@ -2388,7 +2388,7 @@ async fn a_fresh_cli_that_exits_before_init_drops_its_prompt_and_the_retry_opens
     helper.stop_if_idle().await;
 }
 
-/// T3's "opens a fresh session after a pre-init error result even while the old stream stays
+/// Upstream's "opens a fresh session after a pre-init error result even while the old stream stays
 /// open" (#48908).
 #[tokio::test(flavor = "current_thread")]
 async fn a_pre_init_error_result_closes_the_query_and_the_retry_opens_fresh() {
@@ -2418,7 +2418,7 @@ async fn a_pre_init_error_result_closes_the_query_and_the_retry_opens_fresh() {
     helper.stop_if_idle().await;
 }
 
-/// T3's "resumes in a fresh session after Claude Code reports its conversation gone" (#37610),
+/// Upstream's "resumes in a fresh session after Claude Code reports its conversation gone" (#37610),
 /// "fails the resume of a conversation Claude Code reported gone in a later provider session"
 /// (#50227) and "does not wake a background continuation from Claude's conversation-not-found
 /// result" (#48683).
@@ -2801,7 +2801,7 @@ async fn drain(
     seen
 }
 
-/// A conversation-not-found result fails the turn with T3's `ClaudeConversationNotFoundError`
+/// A conversation-not-found result fails the turn with upstream's `ClaudeConversationNotFoundError`
 /// text and marks the session missing at once: a retry before the CLI's exit gets the
 /// recoverable `session/resume` error and never prompts the dying CLI.
 #[tokio::test(flavor = "current_thread")]
@@ -2924,7 +2924,7 @@ async fn a_conversation_missing_during_the_mcp_boot_is_recoverable_and_remembere
 }
 
 /// A start whose session Claude Code already reported gone returns the recoverable
-/// `session/resume` error without a turn: T3 emits no turn update before the query opens, and
+/// `session/resume` error without a turn: upstream emits no turn update before the query opens, and
 /// a terminal failure would fail the run the engine is about to recover.
 #[tokio::test(flavor = "current_thread")]
 async fn a_start_on_a_missing_session_emits_no_turn() {
@@ -2970,7 +2970,7 @@ fn home_config(home: &Path) -> ClaudeConfig {
     }
 }
 
-/// T3's `resumeThread` marks a native thread opened only when its transcript holds a
+/// Upstream's `resumeThread` marks a native thread opened only when its transcript holds a
 /// conversation: a session that exited before `init` on its first turn is not resumed after a
 /// reload.
 #[tokio::test(flavor = "current_thread")]
@@ -3038,7 +3038,7 @@ async fn resume_thread_marks_only_a_saved_conversation_resumable() {
 }
 
 /// A fresh query that never took its prompt marks its turn `promptDropped`, so the engine
-/// does not count it as a native turn (T3 #48908): a start that could not open the query,
+/// does not count it as a native turn (upstream #48908): a start that could not open the query,
 /// and an SDK that refused the prompt before `init`.
 #[tokio::test(flavor = "current_thread")]
 async fn startup_failures_drop_the_prompt() {

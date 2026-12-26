@@ -9,8 +9,8 @@ sequenceDiagram
   %% lane N icon=server pill=target tone=amber
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway label and single Rust admission instead of PHP/Rust split — plain Orbit naming
-  participant GW as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub label and single Rust admission instead of PHP/Rust split — plain Orbit naming
+  participant GW as Hub<br/>orbit-hub
   %% deviation: NATS JetStream whole-action orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace per-primitive planner steps — whole-action JetStream orders (ADR 0271)
   participant B as NATS JetStream<br/>orders · receipts
   participant N as Instance node<br/>orbit-agent

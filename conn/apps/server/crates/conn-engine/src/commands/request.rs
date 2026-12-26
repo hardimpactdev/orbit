@@ -36,7 +36,7 @@ pub(super) fn runtime_request_respond(tx: &mut Tx<'_>, command: Value) -> Outcom
     );
     let node = request["nodeId"].as_str().map(str::to_owned);
     // A question the provider can no longer take live (an imported or async one) is answered
-    // with a user message that starts a turn (T3's `responseCapability.type: message`).
+    // with a user message that starts a turn (upstream's `responseCapability.type: message`).
     let is_message = request["responseCapability"]["type"] == "message";
     let message_reply = match is_message {
         true if !declined => {
@@ -112,7 +112,7 @@ fn request_item(
         .min_by_key(|item| item["ordinal"].as_u64().unwrap_or(u64::MAX)))
 }
 
-/// A non-blank string, or a non-empty list of non-blank strings (T3's
+/// A non-blank string, or a non-empty list of non-blank strings (upstream's
 /// `isMessageQuestionAnswer`). A `{answers: [...]}` object counts as its list.
 fn message_answer(answer: &Value) -> Option<String> {
     let answer = answer.get("answers").unwrap_or(answer);
@@ -131,7 +131,7 @@ fn message_answer(answer: &Value) -> Option<String> {
 }
 
 /// The user's reply to an async question: each answered question and its answer, in the
-/// question's order (`runtime-request.respond` in T3's `Orchestrator`). A skipped optional
+/// question's order (`runtime-request.respond` in upstream's `Orchestrator`). A skipped optional
 /// question is left out; a skipped required one, or an extra blank answer, is refused.
 fn async_reply(
     item: &Value,
@@ -249,7 +249,7 @@ fn session_steering(
 /// starts a turn, with a stable id so a second answer cannot add another.
 fn async_answer(tx: &mut Tx<'_>, c: &RuntimeRequestRespond, text: String) -> Outcome {
     // It steers only into a provider turn that runs; a run still starting gets the answer
-    // as its own later run (T3's `getRunningTurnContext` admission). A session that cannot
+    // as its own later run (upstream's `getRunningTurnContext` admission). A session that cannot
     // steer declines it at delivery, and the answer then queues.
     let running = match active_run(tx, &c.thread_id)? {
         Some(run) if run["status"] == "running" => tx
@@ -265,7 +265,7 @@ fn async_answer(tx: &mut Tx<'_>, c: &RuntimeRequestRespond, text: String) -> Out
         _ => None,
     };
     // A steer accepted after Stop never reaches the agent: refused, so the answer can be sent
-    // again (T3's `stopReachedRun`).
+    // again (upstream's `stopReachedRun`).
     if let Some(run) = &running {
         let id = run["id"].as_str().unwrap_or_default();
         if interrupt_request(tx, &c.thread_id, id)?.is_some() {
@@ -295,7 +295,7 @@ fn async_answer(tx: &mut Tx<'_>, c: &RuntimeRequestRespond, text: String) -> Out
     )
 }
 
-/// The instance T3 names on a response's events: the live session's when the request is
+/// The instance upstream names on a response's events: the live session's when the request is
 /// answered through one, else none (`dispatchRuntimeRequestRespond`).
 fn respond_instance(tx: &Tx<'_>, thread_id: &str, request: &Value) -> StoreResult<Option<String>> {
     let capability = &request["responseCapability"];
@@ -310,7 +310,7 @@ fn respond_instance(tx: &Tx<'_>, thread_id: &str, request: &Value) -> StoreResul
         .and_then(|row| row["providerInstanceId"].as_str().map(str::to_owned)))
 }
 
-/// The answered request's node and its turn item end (`runtime-request.respond` in T3's
+/// The answered request's node and its turn item end (`runtime-request.respond` in upstream's
 /// `Orchestrator`): `cancelled` for a declined or cancelled request, else `completed`; a
 /// question's item carries the answer (`questionAnswer`).
 fn settle_request_rows(
@@ -342,7 +342,7 @@ fn settle_request_rows(
         if item["type"] == "user_input_request"
             && let Some(answers) = &c.answers
         {
-            // T3 keeps each question's answer list (`{answers: [...]}` → `[...]`).
+            // Upstream keeps each question's answer list (`{answers: [...]}` → `[...]`).
             let answers: serde_json::Map<String, Value> = answers
                 .as_object()
                 .into_iter()

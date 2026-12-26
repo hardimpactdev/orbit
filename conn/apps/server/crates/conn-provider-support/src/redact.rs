@@ -1,6 +1,6 @@
 //! Failure text a provider may show the user, with secrets removed and the length capped:
 //! `redactProviderFailureText` and `boundedText` in `packages/provider-core/src/server/
-//! failure.ts`, which the T3 server applies to every `ProviderFailure` message and code.
+//! failure.ts`, which the upstream server applies to every `ProviderFailure` message and code.
 //!
 //! In order, as TS does:
 //! 1. control characters other than tab and line breaks become spaces
@@ -13,7 +13,7 @@
 //!
 //! Credential words: `access_token` (or `-`, or none), `api_key` (likewise), `authorization`,
 //! `credential`, `password`, `secret`, `token`, matched at the end of a key, any case.
-//! Hand-written: the T3 patterns use look-behind, which the `regex` crate lacks, and no
+//! Hand-written: the upstream patterns use look-behind, which the `regex` crate lacks, and no
 //! regex engine is in the build.
 
 /// `MAX_PROVIDER_FAILURE_MESSAGE_LENGTH`, in UTF-16 code units as JavaScript counts.

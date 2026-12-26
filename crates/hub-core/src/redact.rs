@@ -1,7 +1,7 @@
 //! Redacts log text: first each stored environment value of the record, then the shared secret
-//! patterns. Every log answer the Gateway gives goes through [`log_text`].
+//! patterns. Every log answer the Hub gives goes through [`log_text`].
 //!
-//! Ported from Orbit's PHP Gateway, `App\Domain\Logs\LogRedactor` (`valuesFor`, `redact`,
+//! Ported from Orbit's PHP Hub, `App\Domain\Logs\LogRedactor` (`valuesFor`, `redact`,
 //! `replaceCovered`); the old Rust has no counterpart.
 
 use serde_json::{Map, Value};
@@ -59,7 +59,7 @@ pub fn values<'a>(environments: impl IntoIterator<Item = &'a Map<String, Value>>
     values
 }
 
-/// What every log answer goes through before it leaves the Gateway, as Orbit's `LogRedactor` does: the stored values,
+/// What every log answer goes through before it leaves the Hub, as Orbit's `LogRedactor` does: the stored values,
 /// then the shared secret patterns for command output ([`orbit_redact::redact_credentials`]: URL credentials, bearer
 /// and Authorization values, secret-named keys such as `APP_KEY`, PEM blocks, 64-digit hex credentials, terminal
 /// escapes). The node does not redact a one-shot read.

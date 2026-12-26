@@ -2,7 +2,7 @@
 # with their temporary conversation history and its availability, read from stored records only and scoped to the
 # requested task.
 #
-# A clean proof fleet records no agent conversation and Station stores no export yet (`4C-6`), so a proof task has no
+# A clean proof fleet records no agent conversation and Conn Server stores no export yet (`4C-6`), so a proof task has no
 # attempts: this spec proves the operation's contract, its argument checks, its MCP parity, its passivity and that an
 # archived task answers `archived_at`. The availability states and the scoping are proved by the ext-tasks tests in
 # crates/ext-tasks/src/evidence/history/tests.rs: every attempt of a task group, its subtasks' included, pages oldest
@@ -11,7 +11,7 @@
 # (`task_history_read_of_an_archived_task_shows_no_content`), a subtask keeps to its own agents
 # (`task_history_read_of_a_subtask_keeps_to_its_own_agents`), an attempt of a sibling task, another subtask or the
 # group's reviewer seen from a subtask answers 404 (`task_history_authorization_never_reads_another_task_s_attempts`)
-# and a caller without Gateway access is refused (`task_history_authorization_needs_gateway_access`). The Gateway test
+# and a caller without Hub access is refused (`task_history_authorization_needs_hub_access`). The Hub test
 # `task_show_evidence_of_an_ended_task_has_attempt_history_over_http_and_mcp` in
 # crates/hub/src/api/tasks_extension_tests.rs proves HTTP and MCP parity with recorded exports.
 command: task:history

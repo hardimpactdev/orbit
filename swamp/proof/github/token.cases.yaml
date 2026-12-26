@@ -13,7 +13,7 @@ cases:
   - id: unconfigured-app-refused-cleanly
     batch: fresh-fleet
     covers: [refused, unconfigured]
-    summary: On a clean Gateway with no GitHub App key configured, GET /api/v1/github/token?project=… returns 503 cleanly with no Operation.
+    summary: On a clean Hub with no GitHub App key configured, GET /api/v1/github/token?project=… returns 503 cleanly with no Operation.
     setup:
       - project_fixture: {as: proj}
     act:
@@ -34,7 +34,7 @@ cases:
   - id: access-required
     batch: fresh-fleet
     covers: [auth, refused]
-    summary: GET /api/v1/github/token from app-prod without a Gateway grant returns 403 node_access.required and exposes no token.
+    summary: GET /api/v1/github/token from app-prod without a Hub grant returns 403 node_access.required and exposes no token.
     act:
       - api:
           method: GET

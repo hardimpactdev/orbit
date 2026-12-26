@@ -8,10 +8,10 @@ sequenceDiagram
   %% lane GH icon=cloud pill=external tone=green
   %% lane A icon=server pill=executes tone=amber
   participant C as HTTP<br/>API client
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant GH as GitHub Actions<br/>Scale Set API
-  participant A as Technician<br/>orbit-agent (nick)
+  participant A as Orbit Agent<br/>orbit-agent (nick)
   C->>G: Start private native macOS Scale Set assignment<br/>POST /api/v1/ci/scaleset/macos-native
   %%> Request:
   %%> - `POST /api/v1/ci/scaleset/macos-native` with optional `Idempotency-Key`
@@ -19,12 +19,12 @@ sequenceDiagram
   %%> - rejects unknown fields, Linux Incus metadata (`image_alias`, `image_fingerprint`, `limits`, `container_name`), secrets, public repositories (`hardimpactdev/orbit`), forks, and the Sabre Linux fixture (`hardimpactdev/orbit-ci-sabre-proof-20261215`)
   Note over G: Admit WireGuard peer, enforce opt-in allowlist (1 label per job), node nick, App 5011494 & host-wide cap 2<br/>403 · 404 · 409 · 422
   %%> Checks:
-  %%> - requires WireGuard peer identity with Gateway authority (`403 node_access.required`)
+  %%> - requires WireGuard peer identity with Hub authority (`403 node_access.required`)
   %%> - validates explicit `opt_in == true`, node `nick`, unique `orbit-ci-nick-*` label, non-forbidden private repository, immutable workflow/ref/SHA/job tuple, and timeout bounds (`422 validation.failed`)
-  %%> - requires Gateway opt-in (`ORBIT_CI_MACOS_NATIVE_ENABLED=true` and `ORBIT_CI_MACOS_NATIVE_ALLOWLIST`; fails closed with `409 ci.macos_native_disabled` when disabled); allowlist permits multiple entries on the same private repository only when each entry has its own unique `orbit-ci-nick-*` label pinned to a single `job_name` (`422 validation.failed` on any drift); all writers to allowlisted private repositories must be mutually trusted because both slots on `nick` share `ci-runner` (UID 503)
+  %%> - requires Hub opt-in (`ORBIT_CI_MACOS_NATIVE_ENABLED=true` and `ORBIT_CI_MACOS_NATIVE_ALLOWLIST`; fails closed with `409 ci.macos_native_disabled` when disabled); allowlist permits multiple entries on the same private repository only when each entry has its own unique `orbit-ci-nick-*` label pinned to a single `job_name` (`422 validation.failed` on any drift); all writers to allowlisted private repositories must be mutually trusted because both slots on `nick` share `ci-runner` (UID 503)
   %%> - verifies node `nick` exists (`404 not_found`) and is an online enrolled macOS agent node with an active seal key (`409 ci.node_unavailable`; zero VM or Incus role dependency)
   %%> - verifies a GitHub App is configured (`409 github.app_missing`) matching pinned App ID `5011494` (`409 scaleset.not_authorized`)
-  %%> - before refusing admission for quarantine, runs the verified quarantine recovery path (reusing restart reconciliation) for quarantined slots or the target label; only clears quarantine when both Technician and Hub cleanup are positively verified
+  %%> - before refusing admission for quarantine, runs the verified quarantine recovery path (reusing restart reconciliation) for quarantined slots or the target label; only clears quarantine when both Orbit Agent and Hub cleanup are positively verified
   %%> - atomically checks durable `ci_scaleset_macos_sets` and `ci_scaleset_macos_assignments` gates (`409 ci.scaleset_quarantined` if both host slots or the target label/set remain quarantined, `409 ci.scaleset_busy` if another live assignment already owns that `scale_set_name`, `409 ci.scaleset_duplicate_job` if the same job is already active) and either claims a free host slot (`0` or `1`) or records `waiting_slot` so a third assignment waits FIFO across `nick` for a verified available slot
   alt admission refused
     G--xC: Refusal reply<br/>403 · 404 · 409 · 422
@@ -70,8 +70,8 @@ sequenceDiagram
       A-->>G: Secret-free macos_native receipt or proven CancelOrderReply::Fenced pre-start
       %%> Independent cancellation & verified cleanup:
       %%> - cancelling one Operation sends `CancelOrder` for its `order_id` only; sibling concurrent assignments continue unaffected
-      %%> - proven `CancelOrderReply::Fenced` pre-start means no worker was created on `nick` and the agent journal fences future delivery, so Hub marks Technician cleanup verified without quarantining the slot; order timeouts (`operation.timed_out`) or RPC errors are NEVER misreported as fenced
-      %%> - Hub NEVER infers cleanup from error codes alone; failed or cancelled receipts clear Technician quarantine ONLY when `CleanupAttestation::MacosNative` carries `cleanup_verified == true` matching `(run_id, runner_name)` verbatim
+      %%> - proven `CancelOrderReply::Fenced` pre-start means no worker was created on `nick` and the agent journal fences future delivery, so Hub marks Orbit Agent cleanup verified without quarantining the slot; order timeouts (`operation.timed_out`) or RPC errors are NEVER misreported as fenced
+      %%> - Hub NEVER infers cleanup from error codes alone; failed or cancelled receipts clear Orbit Agent quarantine ONLY when `CleanupAttestation::MacosNative` carries `cleanup_verified == true` matching `(run_id, runner_name)` verbatim
       %%> - lost/timed-out replies, missing/mismatched evidence, or `cleanup_verified == false` quarantine that host slot across restarts without blocking healthy slots unless both slots are quarantined
       G->>GH: Wait bounded for authoritative JobStarted/JobCompleted ("succeeded") & REST job completion
       %%> Authoritative completion:
@@ -83,13 +83,13 @@ sequenceDiagram
     Note over G: Bounded settling teardown on all paths (phase TearingDown)
     G->>GH: Verify owned runner absent (never delete busy runner), delete session & Scale Set and verify absent
     %%> Ownership-verified teardown & slot release:
-    %%> - verifies owned ephemeral runner ownership (`id`, `name`, `runnerScaleSetId`), refuses to delete a busy/online runner when Technician cleanup is unverified, removes idle owned runner, and confirms read-back absence
+    %%> - verifies owned ephemeral runner ownership (`id`, `name`, `runnerScaleSetId`), refuses to delete a busy/online runner when Orbit Agent cleanup is unverified, removes idle owned runner, and confirms read-back absence
     %%> - checks durable DB reference count failing closed on DB error so no sibling's Scale Set is ever torn down; verifies Scale Set ownership (`id`, `name`, `runner_group_id`), deletes session, deletes Scale Set, confirms read-back absence, and marks set `Cleaned` failing closed on DB error
-    G->>D: Mark Cleaned ONLY when Hub & Technician cleanup both verify (else Quarantine slot); wake waiting assignments
+    G->>D: Mark Cleaned ONLY when Hub & Orbit Agent cleanup both verify (else Quarantine slot); wake waiting assignments
     %%> Quarantine, Hub restart reconciliation & verified quarantine recovery:
     %%> - every DB read/write fails closed (never defaulting counts to 0 or swallowing persistence errors)
     %%> - on verified clean, marks assignment `Cleaned`, releases its `host_slot`, and notifies FIFO waiting assignments immediately
-    %%> - on any unverified Hub or Technician cleanup or lost reply, marks assignment `Quarantined` so its `host_slot` stays blocked across restarts while preserving any primary execution/cancellation error
-    %%> - after restart or late helper exit, the Technician records verified cleanup against the exact order, run, runner and local slot before releasing it. An idle `CancelOrder` retries absence checks for that order even when both Hub slots are blocked. Only matching durable evidence may supplement a failed or interrupted journal answer with `removed_and_absent`. The job stays failed. Missing or conflicting proof keeps the Hub quarantine.
-    %%> - on Gateway startup (`resume_interrupted_macos_assignment` for interrupted Operations and startup quarantine reconciliation for previously quarantined records) and pre-admission when quarantine blocks a slot or label, Hub runs one unified reconciliation engine without replaying runs, minting JIT config, or resending `ci.scaleset_run`: queries existing agent cancel/journal evidence (`CancelOrder` -> `Fenced` clears pre-start, `Finished` recalls the authoritative journaled receipt via an expired empty-params probe and verifies `cleanup_verified == true`, `Signaled` waits boundedly for a verified receipt, `Recovering` or RPC failure stays quarantined), never deletes a busy/online GitHub runner, verifies owned GitHub runner and Scale Set absence, and clears quarantine ONLY when both Hub and Technician cleanup positively verify
+    %%> - on any unverified Hub or Orbit Agent cleanup or lost reply, marks assignment `Quarantined` so its `host_slot` stays blocked across restarts while preserving any primary execution/cancellation error
+    %%> - after restart or late helper exit, the Orbit Agent records verified cleanup against the exact order, run, runner and local slot before releasing it. An idle `CancelOrder` retries absence checks for that order even when both Hub slots are blocked. Only matching durable evidence may supplement a failed or interrupted journal answer with `removed_and_absent`. The job stays failed. Missing or conflicting proof keeps the Hub quarantine.
+    %%> - on Hub startup (`resume_interrupted_macos_assignment` for interrupted Operations and startup quarantine reconciliation for previously quarantined records) and pre-admission when quarantine blocks a slot or label, Hub runs one unified reconciliation engine without replaying runs, minting JIT config, or resending `ci.scaleset_run`: queries existing agent cancel/journal evidence (`CancelOrder` -> `Fenced` clears pre-start, `Finished` recalls the authoritative journaled receipt via an expired empty-params probe and verifies `cleanup_verified == true`, `Signaled` waits boundedly for a verified receipt, `Recovering` or RPC failure stays quarantined), never deletes a busy/online GitHub runner, verifies owned GitHub runner and Scale Set absence, and clears quarantine ONLY when both Hub and Orbit Agent cleanup positively verify
   end

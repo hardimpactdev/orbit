@@ -21,7 +21,7 @@ const FORMER_PATH: &str = "/api/v1/gateway/agent-assets/";
 // Agent installations run last in tool.converge, which allows up to 30 minutes.
 const TTL_SECS: i64 = 35 * 60;
 
-/// Confirmed signed Darwin Technician pin metadata bound to a retained Hub signing artifact.
+/// Confirmed signed Darwin Agent pin metadata bound to a retained Hub signing artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedDarwinPin {
     pub commit: String,
@@ -32,7 +32,7 @@ pub struct VerifiedDarwinPin {
 }
 
 impl VerifiedDarwinPin {
-    /// Whether this Darwin Technician pin delivers a signed `Orbit Agent.app` `.zip` bundle
+    /// Whether this Darwin Agent pin delivers a signed `Orbit Agent.app` `.zip` bundle
     /// rather than a legacy standalone `.tar.gz` binary.
     #[must_use]
     pub fn is_app_bundle(&self) -> bool {
@@ -306,7 +306,7 @@ impl AssetOrigin {
     }
 }
 
-/// The commit a Gateway agent-asset download URL names.
+/// The commit a Hub agent-asset download URL names.
 fn download_commit(url: &Url) -> Option<&str> {
     let path = url.path();
     let sha = path
@@ -316,12 +316,12 @@ fn download_commit(url: &Url) -> Option<&str> {
     hex(sha, 40).then_some(sha)
 }
 
-/// Whether `url` is an agent-asset download pin of the Gateway's own configured origin.
+/// Whether `url` is an agent-asset download pin of the Hub's own configured origin.
 pub fn is_own_pin_url(url: &str) -> bool {
     own_pin_target(url).is_some()
 }
 
-/// Returns `(commit, platform)` when `url` is an agent-asset download pin of the Gateway's own
+/// Returns `(commit, platform)` when `url` is an agent-asset download pin of the Hub's own
 /// configured origin.
 pub fn own_pin_target(url: &str) -> Option<(String, Platform)> {
     AssetOrigin::configured().and_then(|origin| origin.pin_target(url))

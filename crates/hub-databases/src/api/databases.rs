@@ -5,7 +5,7 @@
 //! StoreDatabaseConnectionRequest, StoreDatabaseUserRequest, CreateServerDatabaseAction,
 //! MysqlNames, ValkeyAcl and DatabaseUserPrivileges, across
 //! PostgreSQL 18 (`pgsql`), MySQL 8.4 (`mysql`) and Valkey 8.1 (`redis`). As in Orbit, the
-//! Gateway generates each server's admin password and keeps it encrypted; servers publish on the
+//! Hub generates each server's admin password and keeps it encrypted; servers publish on the
 //! node's private address and on the Instance bridge. Reads, writes and imports live in `sql` and
 //! `import`.
 
@@ -283,7 +283,7 @@ pub fn reserved_for(driver: &str, name: &str) -> bool {
     }
 }
 
-/// Databases PostgreSQL keeps for itself (Orbit's Rust Gateway `database/create.rs`
+/// Databases PostgreSQL keeps for itself (Orbit's Rust Hub `database/create.rs`
 /// `system_database`).
 #[cfg(test)]
 pub fn system_database(name: &str) -> bool {
@@ -733,7 +733,7 @@ async fn server_params_on(
 /// It holds the server's `database_server:{id}` fence while it runs, as every server Operation does, so it never
 /// writes the server (a Valkey ACL included) while another Operation changes it. A server another Operation holds is
 /// skipped (`"skipped": "operation.target_busy"`): its record keeps the old bridge, so the next converge binds it.
-/// The send is the job's step `rebind-<id>`, so a job resumed after a Gateway restart sends the same order again.
+/// The send is the job's step `rebind-<id>`, so a job resumed after a Hub restart sends the same order again.
 pub async fn rebind_server(state: &AppState, server: &ddb::Server) -> JobResult {
     let skipped = |why: &str| Ok(json!({"slug": server.slug, "skipped": why}));
     let Ok(_fence) = state.locks.try_claim([crate::locks::Key::new(
@@ -2338,7 +2338,7 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         assert_eq!(res["data"]["kind"], "database_server.create");
         assert_eq!(res["data"]["input"]["address"], "10.0.0.7");
-        // The Gateway keeps the admin password encrypted; no Operation holds it.
+        // The Hub keeps the admin password encrypted; no Operation holds it.
         let id = ddb::get_server("pg").await.unwrap().unwrap().id;
         let password = ddb::root_password(id, "unused").await.unwrap();
         assert_eq!(password.len(), 2 * ADMIN_PASSWORD_BYTES);
@@ -3087,7 +3087,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(res["error"]["code"], "database.driver_unsupported");
 
-        // Confirming password authentication needs neither a Gateway Operation nor an agent order.
+        // Confirming password authentication needs neither a Hub Operation nor an agent order.
         let operations_before = crate::api::tests::operation_count().await;
         let (status, res) = call(
             &s,

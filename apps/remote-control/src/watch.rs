@@ -4,7 +4,7 @@
 //! one of the files, or the folder itself, or asks for a rescan, wakes one reload. A reload reads
 //! every file again off the runtime thread and publishes the snapshot when it changed. Writing a
 //! temporary file and renaming it over the old one (atomic replacement) is one such event, so
-//! Technician's writes take effect at once, without a restart.
+//! Orbit Agent's writes take effect at once, without a restart.
 //!
 //! The folders are created (0700) before they are watched, since a watch needs its folder.
 

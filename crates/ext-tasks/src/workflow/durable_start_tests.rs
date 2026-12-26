@@ -79,7 +79,7 @@ async fn queued_task_edit_restart_after_binding_resends_the_edited_first_turn(_a
     assert_eq!(edited["brief_review"]["state"], "pending");
     tasks_store::reserve_queued(id).await.unwrap();
 
-    // The copy is ready and bound; the Gateway stops before it hands the first turn to Conn.
+    // The copy is ready and bound; the Hub stops before it hands the first turn to Conn.
     crate::lifecycle::bind_claimed(id, INSTANCE, "{}")
         .await
         .unwrap();
@@ -91,7 +91,7 @@ async fn queued_task_edit_restart_after_binding_resends_the_edited_first_turn(_a
     assert!(prompt.contains("Corrected checkout"));
     assert!(!fake.calls().contains(&"task_turn"));
 
-    // The Gateway's start reconciles: the saved turn goes out once, under its saved request ID.
+    // The Hub's start reconciles: the saved turn goes out once, under its saved request ID.
     reconcile(&host).await.unwrap();
     crate::lifecycle::flag_stranded(&*host).await.unwrap();
     assert_eq!(*fake.request_ids.lock().unwrap(), [request_id]);
@@ -862,7 +862,7 @@ async fn fencing_a_stale_failure_after_a_restart_takeover_ends_flags_and_retries
     let gate = Arc::new(tokio::sync::Notify::new());
     let resumed = attempt_mid_clone(&fake, &gate).await;
 
-    // A restarted Gateway's resume takes the start over while the old attempt still waits on core.
+    // A restarted Hub's resume takes the start over while the old attempt still waits on core.
     let owner = crate::lifecycle::claim_for_test(id).await;
     gate.notify_one();
     tokio::time::timeout(Duration::from_secs(5), resumed)

@@ -1,7 +1,7 @@
 //! Installation tokens for one repository and the permissions one use needs: `github:token`'s read token, the token a
 //! node fetches a Project's source with, and the on-demand write token a dev Instance uses for Git and gh.
 //!
-//! Ported from the Rust Gateway's `github_app.rs` (`repository_token`, `read_token_permissions`), generalized from
+//! Ported from the Rust Hub's `github_app.rs` (`repository_token`, `read_token_permissions`), generalized from
 //! read-only grants to the write grants a workspace needs.
 
 use std::{
@@ -167,7 +167,7 @@ pub async fn repository_token(
     Ok(mint(api, repository, &jwt, id, wanted(access, &installation)).await?)
 }
 
-/// Reuse or mint a repository-scoped token for an on-demand Gateway caller.
+/// Reuse or mint a repository-scoped token for an on-demand Hub caller.
 ///
 /// GitHub must confirm the current installation before a cached token can be returned.
 ///

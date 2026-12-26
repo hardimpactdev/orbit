@@ -1,11 +1,11 @@
 //! The Hub-first task-agent link resolver, shared by Conn Desktop and Conn for iPhone.
 //!
 //! A task-agent link names a task and an agent or conversation of it. Before a client opens a
-//! Station session, wakes an Instance, or reads a cached environment, it asks Hub where that
+//! Conn Server session, wakes an Instance, or reads a cached environment, it asks Hub where that
 //! link stands, and Hub alone answers:
 //!
 //! - [`AgentLinkDisposition::Live`]: a fresh `GET /tasks/{task}` confirmed the task's Instance is
-//!   awake, set up and serves a usable Station ([`HubTaskState::is_station_ready`]). That Station is
+//!   awake, set up and serves a usable Conn Server ([`HubTaskState::is_conn_server_ready`]). That Conn Server is
 //!   also the environment the link's conversation lives on, and Hub records the conversation as
 //!   one of this task's agents.
 //! - [`AgentLinkDisposition::History`]: the Instance is asleep, gone, not ready, or the link names
@@ -14,13 +14,13 @@
 //!   `archived` state.
 //! - [`AgentLinkDisposition::Revoked`]: Hub refused the caller with 401 or 403.
 //!
-//! Anything else is an [`AgentLinkError`]: the Gateway did not answer, answered off-contract, or
+//! Anything else is an [`AgentLinkError`]: the Hub did not answer, answered off-contract, or
 //! does not know the task or conversation. An error never stands for revocation, and never falls
-//! back to a wake, a cached environment or the Station.
+//! back to a wake, a cached environment or the Conn Server.
 //!
 //! The resolver is passive. It sends only the `GET` reads above and the inventory read
 //! `GET /instances` that confirms the task's environment ([`OrbitTasksClient::get_task`] makes
-//! the same one). It never calls `POST /instances/{id}/wake` and never requests a Station
+//! the same one). It never calls `POST /instances/{id}/wake` and never requests a Conn Server
 //! session. Error messages name only Hub's error message or the status, never a request header
 //! or token.
 
@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::client::OrbitTasksClient;
-use crate::gateway::{GatewayRequest, GatewayTransport};
+use crate::hub::{HubRequest, HubTransport};
 use crate::tasks::{
     AgentRole, AgentState, ConversationRef, HubTaskState, TaskDetail, TaskEnvironment,
     decode_error_envelope, try_decode_task_detail,
@@ -100,15 +100,15 @@ impl AgentLinkTarget {
 /// Where a task-agent link stands, by Hub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentLinkDisposition {
-    /// Open the conversation on its Station: Hub confirmed it awake, ready and usable just now.
+    /// Open the conversation on its Conn Server: Hub confirmed it awake, ready and usable just now.
     Live(LiveAgentLink),
-    /// Open the history Hub kept. Never wake the Instance or contact its Station for it.
+    /// Open the history Hub kept. Never wake the Instance or contact its Conn Server for it.
     History(AgentLinkHistory),
     /// Hub refused this caller. Clear what the link showed.
     Revoked(AgentLinkRevocation),
 }
 
-/// A conversation Hub confirmed reachable on the task's own usable Station.
+/// A conversation Hub confirmed reachable on the task's own usable Conn Server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveAgentLink {
     pub task_id: i64,
@@ -116,7 +116,7 @@ pub struct LiveAgentLink {
     /// attempt.
     pub agent_id: Option<i64>,
     pub role: Option<AgentRole>,
-    /// The task's Station, which is also the conversation's environment.
+    /// The task's Conn Server, which is also the conversation's environment.
     pub environment_id: String,
     pub thread_id: String,
     /// Hub's state of the agent on this read, when the thread is that agent's current
@@ -133,7 +133,7 @@ impl LiveAgentLink {
     }
 }
 
-/// Why the link opens history and not the Station.
+/// Why the link opens history and not the Conn Server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgentLinkHistoryReason {
     /// The task never started, so it has no Instance.
@@ -142,9 +142,9 @@ pub enum AgentLinkHistoryReason {
     Asleep,
     /// The Instance was removed, or the task is done without one.
     Gone,
-    /// Hub did not confirm the Instance awake, set up and serving a usable Station.
+    /// Hub did not confirm the Instance awake, set up and serving a usable Conn Server.
     NotReady,
-    /// The conversation lives on an environment the task's Station no longer is.
+    /// The conversation lives on an environment the task's Conn Server no longer is.
     StaleEnvironment,
     /// The agent has no conversation Hub can link.
     NoConversation,
@@ -580,7 +580,7 @@ impl std::fmt::Debug for AgentLinkResolver {
 
 impl AgentLinkResolver {
     #[must_use]
-    pub fn new(transport: Arc<dyn GatewayTransport>) -> Self {
+    pub fn new(transport: Arc<dyn HubTransport>) -> Self {
         Self {
             tasks: OrbitTasksClient::new(transport),
         }
@@ -593,7 +593,7 @@ impl AgentLinkResolver {
     }
 
     /// Asks Hub where `target` stands. Sends only passive `GET` reads: it never wakes an Instance
-    /// and never contacts a Station.
+    /// and never contacts a Conn Server.
     pub async fn resolve(&self, target: &AgentLinkTarget) -> AgentLinkResult {
         let task_id = target.task_id;
         if target.agent_id.is_none() && target.conversation.is_none() && target.attempt_id.is_none()
@@ -623,7 +623,7 @@ impl AgentLinkResolver {
         let task_id = target.task_id;
         let mut detail: TaskDetail = self
             .get(
-                GatewayRequest::get(format!("/tasks/{task_id}")).at_root(),
+                HubRequest::get(format!("/tasks/{task_id}")).at_root(),
                 try_decode_task_detail,
             )
             .await?;
@@ -639,7 +639,7 @@ impl AgentLinkResolver {
 
         let ready_env = match (&detail.summary.hub, detail.summary.environment()) {
             (Some(hub), TaskEnvironment::Ready { environment_id })
-                if HubTaskState::is_station_ready(hub) =>
+                if HubTaskState::is_conn_server_ready(hub) =>
             {
                 Some(environment_id)
             }
@@ -877,7 +877,7 @@ impl AgentLinkResolver {
         };
         let decode = |json: &Value| decode_history_page(json, task_id, saved);
         if let Some(attempt_id) = target.attempt_id {
-            let request = GatewayRequest::get(path)
+            let request = HubRequest::get(path)
                 .at_root()
                 .with_query("attempt", attempt_id.to_string());
             let page = match self.get(request, decode).await {
@@ -898,7 +898,7 @@ impl AgentLinkResolver {
         // With no conversation named, the latest attempt of the agent wins.
         let mut latest: Option<(bool, Kept)> = None;
         for _ in 0..MAX_HISTORY_PAGES {
-            let mut request = GatewayRequest::get(path.clone())
+            let mut request = HubRequest::get(path.clone())
                 .at_root()
                 .with_query("limit", HISTORY_PAGE_LIMIT);
             if let Some(cursor) = &cursor {
@@ -931,12 +931,12 @@ impl AgentLinkResolver {
     /// One passive read, classified: 401 and 403 are Hub's refusal, everything else an error.
     async fn get<T>(
         &self,
-        request: GatewayRequest,
+        request: HubRequest,
         decode: impl FnOnce(&Value) -> Result<T, String>,
     ) -> Result<T, Failure> {
         debug_assert_eq!(
             request.method,
-            crate::gateway::GatewayMethod::Get,
+            crate::hub::HubMethod::Get,
             "the resolver sends passive reads only"
         );
         let path = request.path.clone();
@@ -948,7 +948,7 @@ impl AgentLinkResolver {
             .map_err(|cause| {
                 AgentLinkError::new(
                     AgentLinkErrorKind::Transport,
-                    format!("The Orbit Gateway did not answer: {cause}"),
+                    format!("The Orbit Hub did not answer: {cause}"),
                 )
             })?;
         let json = serde_json::from_str::<Value>(&response.body).unwrap_or(Value::Null);
@@ -956,7 +956,7 @@ impl AgentLinkResolver {
             let envelope = decode_error_envelope(&json);
             let code = envelope.as_ref().map(|(code, _)| code.as_str());
             let message = envelope.as_ref().map_or_else(
-                || format!("The Orbit Gateway answered {}.", response.status),
+                || format!("The Orbit Hub answered {}.", response.status),
                 |(_, message)| message.clone(),
             );
             let revoked = |reason| Err(Failure::Revoked(reason, message.clone()));
@@ -979,7 +979,7 @@ impl AgentLinkResolver {
         decode(&json).map_err(|detail| {
             AgentLinkError::new(
                 AgentLinkErrorKind::InvalidResponse,
-                format!("The Orbit Gateway sent an unexpected {path} response ({detail})."),
+                format!("The Orbit Hub sent an unexpected {path} response ({detail})."),
             )
             .into()
         })
@@ -998,7 +998,7 @@ fn not_part_of(task_id: i64) -> AgentLinkError {
 fn inventory_failure(error: crate::profile::ProfileError) -> Failure {
     use crate::profile::ProfileError;
     match error {
-        ProfileError::Gateway {
+        ProfileError::Hub {
             status,
             code,
             message,
@@ -1022,7 +1022,7 @@ fn inventory_failure(error: crate::profile::ProfileError) -> Failure {
         }
         ProfileError::Unreachable(cause) => AgentLinkError::new(
             AgentLinkErrorKind::Transport,
-            format!("The Orbit Gateway did not answer: {cause}"),
+            format!("The Orbit Hub did not answer: {cause}"),
         )
         .into(),
         other => AgentLinkError::new(AgentLinkErrorKind::InvalidResponse, other.to_string()).into(),
@@ -1033,12 +1033,12 @@ fn inventory_failure(error: crate::profile::ProfileError) -> Failure {
 fn lookup_failed(task_id: i64, why: &str) -> AgentLinkError {
     AgentLinkError::new(
         AgentLinkErrorKind::InvalidResponse,
-        format!("The history of task {task_id} could not be searched: the Orbit Gateway {why}."),
+        format!("The history of task {task_id} could not be searched: the Orbit Hub {why}."),
     )
 }
 
-pub(crate) fn agents_request(task_id: i64) -> GatewayRequest {
-    GatewayRequest::get(format!("/tasks/{task_id}/agents")).at_root()
+pub(crate) fn agents_request(task_id: i64) -> HubRequest {
+    HubRequest::get(format!("/tasks/{task_id}/agents")).at_root()
 }
 
 /// Keep usable agents when another row is malformed. Only an empty array means no agents.
@@ -1065,19 +1065,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::gateway::{BoxFuture, GatewayError, GatewayMethod, GatewayResponse};
+    use crate::hub::{BoxFuture, HubError, HubMethod, HubResponse};
 
     const ENV: &str = "env-81";
     const THREAD: &str = "thread-impl";
 
-    /// Answers by path; records every request so tests can prove no wake or Station call.
+    /// Answers by path; records every request so tests can prove no wake or Conn Server call.
     #[derive(Default)]
     struct Hub {
         routes: HashMap<String, (u16, Value)>,
         /// `task:history` pages by their `cursor` (`""` for the first), when set.
         pages: HashMap<String, Value>,
         down: bool,
-        seen: Mutex<Vec<GatewayRequest>>,
+        seen: Mutex<Vec<HubRequest>>,
     }
 
     impl Hub {
@@ -1086,41 +1086,38 @@ mod tests {
             self
         }
 
-        fn seen(&self) -> Vec<GatewayRequest> {
+        fn seen(&self) -> Vec<HubRequest> {
             self.seen.lock().map(|s| s.clone()).unwrap_or_default()
         }
 
-        /// No request woke an Instance, opened a Station session or wrote anything.
+        /// No request woke an Instance, opened a Conn Server session or wrote anything.
         fn assert_passive(&self) {
             for request in self.seen() {
-                assert_eq!(request.method, GatewayMethod::Get, "{request:?}");
+                assert_eq!(request.method, HubMethod::Get, "{request:?}");
                 assert!(request.root, "{request:?}");
                 assert!(!request.path.contains("/wake"), "{request:?}");
                 assert!(!request.path.contains("/session"), "{request:?}");
                 assert!(!request.path.starts_with("/environments"), "{request:?}");
                 assert!(
-                    crate::gateway::checked_url(&request).is_ok(),
+                    crate::hub::checked_url(&request).is_ok(),
                     "not allowlisted: {request:?}"
                 );
             }
         }
     }
 
-    impl GatewayTransport for Hub {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for Hub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             let answer = if self.down {
-                Err(GatewayError::Network("ECONNREFUSED".to_owned()))
+                Err(HubError::Network("ECONNREFUSED".to_owned()))
             } else if request.path.ends_with("/history") && !self.pages.is_empty() {
                 let cursor = request.query.get("cursor").cloned().unwrap_or_default();
                 Ok(self.pages.get(&cursor).map_or(
-                    GatewayResponse {
+                    HubResponse {
                         status: 500,
                         body: "{}".to_owned(),
                     },
-                    |page| GatewayResponse {
+                    |page| HubResponse {
                         status: 200,
                         body: page.to_string(),
                     },
@@ -1130,7 +1127,7 @@ mod tests {
                     500,
                     json!({"error": {"code": "unrouted", "message": "No route."}}),
                 ));
-                Ok(GatewayResponse {
+                Ok(HubResponse {
                     status,
                     body: body.to_string(),
                 })
@@ -1142,7 +1139,7 @@ mod tests {
         }
     }
 
-    fn task(power: &str, setup: &str, station: &str) -> Value {
+    fn task(power: &str, setup: &str, conn_server: &str) -> Value {
         json!({ "data": {
             "id": 42,
             "project": { "id": 7, "slug": "shop", "name": "shop" },
@@ -1151,7 +1148,7 @@ mod tests {
             "brief": "",
             "status": "running",
             "subtasks": [],
-            "hub": { "power": power, "setup": setup, "conn_server": station, "available_actions": [] }
+            "hub": { "power": power, "setup": setup, "conn_server": conn_server, "available_actions": [] }
         }})
     }
 
@@ -1223,7 +1220,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_links_live_requires_fresh_awake_ready_station() {
+    async fn agent_links_live_requires_fresh_awake_ready_conn_server() {
         let live = Arc::new(hub(
             task("awake", "ready", "usable"),
             instances("active", "awake", ENV),
@@ -1245,7 +1242,7 @@ mod tests {
                 }))
             );
         }
-        // A child thread Hub captured under an attempt is live on the same Station.
+        // A child thread Hub captured under an attempt is live on the same Conn Server.
         let child = resolve(&live, AgentLinkTarget::conversation(42, ENV, "child-1")).await;
         assert!(
             matches!(&child, Ok(AgentLinkDisposition::Live(link)) if link.thread_id == "child-1" && link.agent_id == Some(5) && link.state.is_none()),
@@ -1255,20 +1252,20 @@ mod tests {
         assert!(live.seen().iter().any(|r| r.path == "/tasks/42"));
 
         // Every Hub fact must be confirmed: awake, ready and usable. Inventory alone never counts.
-        for (power, setup, station) in [
+        for (power, setup, conn_server) in [
             ("awake", "ready", "unknown"),
             ("awake", "ready", "unavailable"),
             ("awake", "not_ready", "usable"),
             ("unknown", "ready", "usable"),
         ] {
             let hub = Arc::new(hub(
-                task(power, setup, station),
+                task(power, setup, conn_server),
                 instances("active", "awake", ENV),
             ));
             let got = resolve(&hub, AgentLinkTarget::agent(42, 5)).await;
             assert!(
                 matches!(&got, Ok(AgentLinkDisposition::History(h)) if h.reason == AgentLinkHistoryReason::NotReady),
-                "{power}/{setup}/{station}: {got:?}"
+                "{power}/{setup}/{conn_server}: {got:?}"
             );
             hub.assert_passive();
         }
@@ -1364,7 +1361,7 @@ mod tests {
         );
         asleep.assert_passive();
 
-        // Nor does it on a Station Hub did not confirm usable.
+        // Nor does it on a Conn Server Hub did not confirm usable.
         let not_ready = Arc::new(
             hub(
                 task("awake", "ready", "unavailable"),
@@ -1646,7 +1643,7 @@ mod tests {
             matches!(&got, Ok(AgentLinkDisposition::History(h)) if h.reason == AgentLinkHistoryReason::StaleEnvironment),
             "{got:?}"
         );
-        // A thread Hub does not record for the task never opens live, even on the right Station.
+        // A thread Hub does not record for the task never opens live, even on the right Conn Server.
         let got = resolve(
             &hub,
             AgentLinkTarget::conversation(42, ENV, "guessed-thread"),
@@ -1836,7 +1833,7 @@ mod tests {
         assert_eq!(transcript.unreadable, 2, "a tool row and a mismatched role");
         assert_eq!(transcript.issue, None);
         assert_no_secret(&got);
-        // Both pages were read, and nothing else: no wake, no Station, no session.
+        // Both pages were read, and nothing else: no wake, no Conn Server, no session.
         let cursors: Vec<_> = hub
             .seen()
             .iter()

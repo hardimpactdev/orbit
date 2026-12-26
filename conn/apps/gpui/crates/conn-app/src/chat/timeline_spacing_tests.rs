@@ -30,7 +30,7 @@ use super::timeline_spacing::{
     BLOCK_GAP_PX, BODY_INK_TOP_PX, DIVIDER_GAP_PX, GROUPED_USER_GAP_PX, ROW_GAP_PX, USER_GAP_PX,
     WORK_ROW_INK_BOTTOM_PX, WORK_ROW_INK_TOP_PX,
 };
-use crate::app::{ConnApp, register_keybindings};
+use crate::app::{ConnMacApp, register_keybindings};
 
 const WIDTH_PX: f32 = 1100.0;
 const HEIGHT_PX: f32 = 1100.0;
@@ -370,7 +370,7 @@ fn rule(first: &str, second: &str) -> (f32, &'static str) {
 
 struct Window {
     handle: AnyWindowHandle,
-    app: Entity<ConnApp>,
+    app: Entity<ConnMacApp>,
 }
 
 fn open(ctx: &mut HeadlessAppContext, theme_id: &str) -> Window {
@@ -394,7 +394,7 @@ fn open(ctx: &mut HeadlessAppContext, theme_id: &str) -> Window {
             cx,
             {
                 let tokens = tokens.clone();
-                move |window, cx| cx.new(|cx| ConnApp::new(theme.id, tokens, None, window, cx))
+                move |window, cx| cx.new(|cx| ConnMacApp::new(theme.id, tokens, None, window, cx))
             },
         )
         .expect("a window")

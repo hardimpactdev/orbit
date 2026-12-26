@@ -11,7 +11,7 @@ use gpui_kit::{
     WindowOptions, px, size,
 };
 
-use super::{ConnApp, HandoverUiState};
+use super::{ConnMacApp, HandoverUiState};
 use crate::handover::{self, AgentCallGuard, Go, TestHandover};
 use crate::session_state::SessionState;
 use crate::theme::apply_kit_theme;
@@ -19,7 +19,7 @@ use crate::theme::apply_kit_theme;
 fn mount(
     cx: &mut TestAppContext,
     session_path: Option<PathBuf>,
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         let theme = crate::live::default_theme();
@@ -33,7 +33,7 @@ fn mount(
         };
         let Ok(opened) = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
-                ConnApp::new_with_session_state_for_test(
+                ConnMacApp::new_with_session_state_for_test(
                     theme.id,
                     tokens,
                     SessionState::default(),
@@ -61,7 +61,7 @@ fn silent_config() -> conn_client::ServerConfig {
 fn take_over(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     go: Option<Go>,
 ) {
     cx.update_window(window, |_, window, cx| {
@@ -71,11 +71,11 @@ fn take_over(
 }
 
 /// The old process exited.
-fn outgoing_gone(cx: &mut TestAppContext, app: &Entity<ConnApp>) {
+fn outgoing_gone(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) {
     cx.update(|cx| app.update(cx, |app, cx| app.start_exclusive(cx)));
 }
 
-fn change_layout(cx: &mut TestAppContext, app: &Entity<ConnApp>) {
+fn change_layout(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) {
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.layout.sidebar_open = !app.layout.sidebar_open;
@@ -221,14 +221,14 @@ fn a_normal_launch_serves_agent_panels_on_connect(cx: &mut TestAppContext) {
     assert_eq!(handover::panel_subscriptions(), 2);
 }
 
-fn click(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>) {
+fn click(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnMacApp>) {
     cx.update_window(window, |_, window, cx| {
         app.update(cx, |app, cx| app.click_update(window, cx));
     })
     .expect("window");
 }
 
-fn ui_state(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> (HandoverUiState, usize) {
+fn ui_state(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> (HandoverUiState, usize) {
     cx.read(|cx| {
         let app = app.read(cx);
         (app.handover.state, app.handover.starts)
@@ -746,7 +746,7 @@ mod prewarm {
         }
     }
 
-    fn set_update(cx: &mut TestAppContext, app: &Entity<ConnApp>, commit: Option<&str>) {
+    fn set_update(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, commit: Option<&str>) {
         cx.update(|cx| {
             app.update(cx, |app, cx| {
                 app.set_available_update_for_test(commit.map(update), cx)
@@ -757,7 +757,7 @@ mod prewarm {
     fn reconcile(
         cx: &mut TestAppContext,
         window: AnyWindowHandle,
-        app: &Entity<ConnApp>,
+        app: &Entity<ConnMacApp>,
         eligible: bool,
         now: Instant,
     ) {
@@ -770,7 +770,7 @@ mod prewarm {
     }
 
     /// The warm guest's commit and channel.
-    fn warm(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<(String, PathBuf)> {
+    fn warm(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Option<(String, PathBuf)> {
         cx.read(|cx| {
             app.read(cx)
                 .handover
@@ -780,11 +780,11 @@ mod prewarm {
         })
     }
 
-    fn retired(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Vec<RetireReason> {
+    fn retired(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Vec<RetireReason> {
         cx.read(|cx| app.read(cx).handover.retired.clone())
     }
 
-    fn launches(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> usize {
+    fn launches(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> usize {
         cx.read(|cx| app.read(cx).handover.prewarm_launches)
     }
 
@@ -1020,7 +1020,7 @@ mod prewarm {
     /// process's identity (which verifies).
     fn live_warm(
         cx: &mut TestAppContext,
-        app: &Entity<ConnApp>,
+        app: &Entity<ConnMacApp>,
         temp: &Path,
         nonce: &str,
         commit: &str,
@@ -1038,7 +1038,7 @@ mod prewarm {
         (dir, lock)
     }
 
-    fn consumed(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> usize {
+    fn consumed(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> usize {
         cx.read(|cx| app.read(cx).handover.prewarm_consumed)
     }
 
@@ -1199,7 +1199,7 @@ mod prewarm {
     /// What the composer holds: started threads' drafts and new-thread drafts, by id.
     fn composer_drafts(
         cx: &mut TestAppContext,
-        app: &Entity<ConnApp>,
+        app: &Entity<ConnMacApp>,
     ) -> (Vec<String>, Vec<String>) {
         cx.read(|cx| {
             let chat = app.read(cx).chat.read(cx);
@@ -1293,7 +1293,7 @@ mod prewarm {
         cx: &mut TestAppContext,
         temp: &Path,
         installed: &str,
-    ) -> (Entity<ConnApp>, PathBuf, PathBuf, SessionState) {
+    ) -> (Entity<ConnMacApp>, PathBuf, PathBuf, SessionState) {
         let session_path = temp.join("session_state.json");
         let on_disk = SessionState {
             sidebar_open: Some(false),

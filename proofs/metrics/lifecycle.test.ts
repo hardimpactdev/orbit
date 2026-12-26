@@ -72,7 +72,7 @@ test(
         project("proof-metrics");
         const instance = await awake((await create("proof-metrics")).id);
         await run("POST", "/routes", { domain: "proof-metrics.test", instance_id: instance.id }, { kind: "route.create", node, seconds: 60 });
-        // The Nodes keep their firewall. Only the Gateway's own probes come from another host.
+        // The Nodes keep their firewall. Only the Hub's own probes come from another host.
         for (const [on, port] of [[node, "9100"], [other, "9100"], [other, "19103"]] as const)
           await run("POST", `/nodes/${on}/firewall-rules`, { action: "allow", protocol: "tcp", port, source: w.ips.gateway }, { kind: "firewall.allow", node: on, seconds: 60 });
         return instance;
@@ -179,7 +179,7 @@ test(
         await run("POST", "/metrics/credentials/reset", undefined, { kind: "metrics.credentials_reset", seconds: 60 });
         const next = login();
         expect([next === password, user(next), user(password)]).toEqual([false, "200", "401"]);
-        // Grafana lets in who may use the Gateway, and nobody else, not even its own Node.
+        // Grafana lets in who may use the Hub, and nobody else, not even its own Node.
         expect([page("/"), page("/", [], node)]).toEqual(["200", "403"]);
         // Only the Node that hosts Grafana may say for whom it asks.
         const asks = (as: Guest, headers: string[] = []) => request(w, "/metrics/grafana/authorize", "GET", undefined, { as, headers }).status;

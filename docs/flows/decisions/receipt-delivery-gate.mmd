@@ -10,7 +10,7 @@ sequenceDiagram
   %% deviation: removed CLI lane, Swamp worker steps, and permanent task-copy no-merge refusal — ADR 0278 receipt-gated delivery
   participant TI as Task instance<br/>.git/orbit/receipts
   participant Agent as Node agent<br/>orbit-agent
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-gateway
   participant GH as GitHub<br/>App token · merge queue
   %% deviation: JSON receipts in .git/orbit/receipts/ read by orbit-agent at turn_finished and relayed over NATS replace agent HTTP callbacks (task-instance:handoff, task-instance:pull-request) — ADR 0278 container trust boundary
   Note over TI: Implementer ends turn<br/>writes delivery receipt
@@ -21,7 +21,7 @@ sequenceDiagram
   Agent->>TI: Read delivery receipt<br/>on turn_finished
   %%> What it does:
   %%> - reads the implementer's receipt file from the task instance when the Conn Server emits `turn_finished`
-  %%> - attaches the receipt payload to the NATS observation; the task instance holds no Gateway credential
+  %%> - attaches the receipt payload to the NATS observation; the task instance holds no Hub credential
   Agent->>GW: Relay observation + receipt<br/>over NATS
   Note over GW: Validate & store receipt<br/>task_handoffs
   %%> What it does:
@@ -29,7 +29,7 @@ sequenceDiagram
   %%> - missing or invalid receipt triggers one nudge in the same thread; a second miss marks the task `needs_attention`
   GW->>Agent: Order tasks.check<br/>NATS JetStream
   %%> What it does:
-  %%> - starts the Gateway-internal `tasks.check` Operation on the candidate commit; Orbit never trusts an agent's self-reported check alone
+  %%> - starts the Hub-internal `tasks.check` Operation on the candidate commit; Orbit never trusts an agent's self-reported check alone
   Agent-->>GW: Check receipt<br/>passed or failed
   alt check fails
     Note over GW: Return to implementer<br/>or flag needs_attention
@@ -52,7 +52,7 @@ sequenceDiagram
     else approved on exact candidate commit
       GW->>GH: Publish branch & open PR<br/>tasks.sync · tasks.publish · tasks.pr_ready
       %%> What it does:
-      %%> - runs Gateway-internal `tasks.sync`, `tasks.publish`, and `tasks.pr_ready` by publish mode using a short-lived GitHub App token
+      %%> - runs Hub-internal `tasks.sync`, `tasks.publish`, and `tasks.pr_ready` by publish mode using a short-lived GitHub App token
       %%> - pushes the task branch and opens or updates a ready-for-review PR with the title and body from the review receipt
       GH-->>GW: Open PR · CI status
       %% deviation: task_handoffs approved review receipt on exact head SHA, green CI, per-Project auto_merge, and Orbit GitHub App task-PR authorship check replace GitHub approval reviews and project:pr-merge — ADR 0278
@@ -64,7 +64,7 @@ sequenceDiagram
         %%> - CI is green on that exact head commit; no GitHub approval review is posted or required
         GW->>GH: Enqueue in merge queue<br/>tasks.pr_merge · expectedHeadOid
         %%> What it does:
-        %%> - runs Gateway-internal `tasks.pr_merge` (or `tasks.dependency_merge` for ordered task-group PRs) to enqueue the PR on the exact head commit
+        %%> - runs Hub-internal `tasks.pr_merge` (or `tasks.dependency_merge` for ordered task-group PRs) to enqueue the PR on the exact head commit
         GH-->>GW: Merge confirmed<br/>merge SHA recorded
       end
     end

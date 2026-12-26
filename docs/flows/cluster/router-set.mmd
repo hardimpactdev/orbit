@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane M icon=server pill=members tone=amber
   %% lane V icon=server pill=dns tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant R as Candidate Router<br/>orbit-agent · Caddy
   participant M as Members and old Router<br/>orbit-agent · Caddy
   participant V as VPN hub<br/>private DNS
@@ -18,7 +18,7 @@ sequenceDiagram
   %%> - MCP: `tools/call cluster-router-set`
   Note over GW: Authenticate and check candidate<br/>member · managed Linux · WireGuard IPv4 · online
   %%> Requirements:
-  %%> - WireGuard peer identity and Gateway access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409` on mismatch)
+  %%> - WireGuard peer identity and Hub access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409` on mismatch)
   %%> - Cluster and node exist (`404 not_found`)
   %%> - the node is a managed Linux member of the Cluster with a WireGuard IPv4 address (`409 cluster.router_node_invalid`) and is online (`409 node.unreachable`)
   %%> - the Cluster is not in `direct` mode (`409 cluster.direct_mode_active`); leave it with `cluster:mode:set` and an explicit Router

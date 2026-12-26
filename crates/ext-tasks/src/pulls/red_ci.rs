@@ -25,7 +25,7 @@ use crate::{
 /// The internal Operation that sends a recorded fix-up round's turn, waking the task instance first when it sleeps.
 pub(super) const DISPATCH: &str = "tasks.feedback_dispatch";
 
-/// Gateway-owned repository allowlist for GitHub feedback, keyed by stable account ID.
+/// Hub-owned repository allowlist for GitHub feedback, keyed by stable account ID.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TrustedReviewers(BTreeMap<String, Option<BTreeSet<u64>>>);
 
@@ -994,7 +994,7 @@ mod tests {
     fn a_cancelled_or_timed_out_concrete_job_under_red_aggregates_is_ci_infrastructure() {
         for conclusion in INFRA_CONCLUSIONS {
             let runs = [
-                actions("Gateway API contract and decode-check", conclusion),
+                actions("Hub API contract and decode-check", conclusion),
                 actions("lint", "success"),
                 actions("Conn checks", "failure"),
                 actions("Checks verdict", "failure"),

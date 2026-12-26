@@ -1,7 +1,7 @@
 # Swamp proof cases for Slice 4 `env` family: `env:sync` and `instance.sync_environment`.
 # Ported from hardimpactdev/orbit
 # and archived Orbit contract specs,
-# adapted to Gateway -> NATS -> agent on dev Instance containers (no host checkouts or PHP release refresh in slice 4).
+# adapted to Hub -> NATS -> agent on dev Instance containers (no host checkouts or PHP release refresh in slice 4).
 command: env:sync
 chart: env/sync
 target: app-dev

@@ -1,6 +1,6 @@
 [package]
 name = "orbit-hub-operations"
-description = "The Hub's own Orbit Gateway HTTP operations and Node observation wire types, defined once on orbit-hub-shared-operations' primitives."
+description = "The Hub's own Orbit Hub HTTP operations and Node observation wire types, defined once on orbit-hub-shared-operations' primitives."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"

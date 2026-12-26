@@ -19,8 +19,8 @@ jobs:
     timeout-minutes: 90
     outputs:
       digest: ${{ steps.pack.outputs.digest }}
-      station_commit: ${{ steps.station.outputs.commit }}
-      station_sha256: ${{ steps.station.outputs.sha256 }}
+      conn_server_commit: ${{ steps.conn_server.outputs.commit }}
+      conn_server_sha256: ${{ steps.conn_server.outputs.sha256 }}
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -38,7 +38,7 @@ jobs:
           bun-version: 1.4.3
       - run: bun test ./proofs/offline/
       - name: Resolve latest Linux Conn Server from builds-main
-        id: station
+        id: conn_server
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -158,8 +158,8 @@ jobs:
         topology: [control, app, transfer-dev, transfer-prod]
     env:
       WORLD_IMAGE_FINGERPRINT: ${{ needs.image.outputs.fingerprint }}
-      WORLD_STATION_COMMIT: ${{ needs.build.outputs.station_commit }}
-      WORLD_STATION_SHA256: ${{ needs.build.outputs.station_sha256 }}
+      WORLD_CONN_SERVER_COMMIT: ${{ needs.build.outputs.conn_server_commit }}
+      WORLD_CONN_SERVER_SHA256: ${{ needs.build.outputs.conn_server_sha256 }}
     steps:
       - *checkout
       - *bun

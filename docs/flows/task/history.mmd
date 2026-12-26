@@ -1,22 +1,22 @@
 sequenceDiagram
   %% command: task:history
-  %% scope: a passive read of one task's attempts and their temporary conversation history; Station's teardown capture that stores the exports is not shown
+  %% scope: a passive read of one task's attempts and their temporary conversation history; Conn Server's teardown capture that stores the exports is not shown
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools · Hub
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>task records · temporary history
   C->>G: task:history<br/>GET /api/v1/tasks/{task}/history
   %%> Request:
   %%> - `GET /api/v1/tasks/{task}/history` with optional `attempt`, `limit` (1 to 20, default 5) and `cursor` (the previous page's `meta.next_cursor`)
   %%> - MCP: `tools/call` `task-history` with `{ "task": <id> }` and the same optional arguments
-  Note over G: Authenticate and check the arguments<br/>switch · task ID · arguments · Gateway access
+  Note over G: Authenticate and check the arguments<br/>switch · task ID · arguments · Hub access
   %%> Checks:
-  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`)
+  %%> - WireGuard peer identity and Hub access (`403`), the `tasks` switch (`409 extension.disabled`)
   %%> - a valid task ID, `attempt`, `limit` and `cursor`, and no other argument (`422 validation_failed`)
-  %%> - the caller's Gateway access again inside the extension, because the answer holds conversation content (`403 node_access.required`)
+  %%> - the caller's Hub access again inside the extension, because the answer holds conversation content (`403 node_access.required`)
   alt refused
     G--xC: Error reply<br/>403 · 409 · 422
   else admitted
@@ -26,7 +26,7 @@ sequenceDiagram
     %%> - every row is reached through the task's own agents, so an attempt of a sibling task or another task group is never read
     %%> - one page of attempts, oldest first, each with its stored export and the child threads captured under it
     %%> Not included:
-    %%> - no node contact, no Station session, no wake, no metrics pull, no Operation and no event: the read changes nothing
+    %%> - no node contact, no Conn Server session, no wake, no metrics pull, no Operation and no event: the read changes nothing
     alt the task does not exist, or attempt names no attempt of the task
       D-->>G: No rows
       G--xC: Error reply<br/>404 not_found

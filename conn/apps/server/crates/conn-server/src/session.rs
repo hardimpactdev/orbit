@@ -1,4 +1,4 @@
-//! One `/ws` connection: Effect RPC over WebSocket, as `RpcServer.make` runs it with T3's
+//! One `/ws` connection: Effect RPC over WebSocket, as `RpcServer.make` runs it with upstream's
 //! socket protocol (`apps/server/src/ws.ts`).
 //!
 //! One loop owns the socket and the table of in-flight calls. Each call runs in its own task
@@ -159,7 +159,7 @@ pub const KEEPALIVE_IDLE: Duration = Duration::from_secs(10 * 60);
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 pub const KEEPALIVE_PROBES: u32 = 5;
 
-/// Turns on TCP keepalive for an accepted socket. The T3 server has no server-side liveness,
+/// Turns on TCP keepalive for an accepted socket. The upstream server has no server-side liveness,
 /// so a peer gone without a FIN holds its session until a write fails; with no writes,
 /// forever. Here every session holds subscriptions and tasks, so the kernel must reap it.
 /// Failure only loses the probes, so it is ignored.
@@ -483,7 +483,7 @@ pub(crate) fn next_connection_id() -> u64 {
 /// Runs one connection until the client leaves or ends with `Eof`. Every call gets
 /// `options.context` with this connection's id.
 ///
-/// Silence never closes it, as with the T3 server: the client pings and decides when the
+/// Silence never closes it, as with the upstream server: the client pings and decides when the
 /// server is gone (`RpcClient` `makePinger`), the server only answers. A laptop that wakes from
 /// sleep sends its queued ping into a socket that is still open. A peer that is gone ends the
 /// session through the transport, and [`keep_alive`] bounds how long the kernel takes to see
@@ -730,7 +730,7 @@ async fn stream(
                 Some(Ok(value)) => value,
             },
         };
-        // A byte-windowed chunk holds at most `MAX_PENDING_BYTES` of events, by T3's charge,
+        // A byte-windowed chunk holds at most `MAX_PENDING_BYTES` of events, by upstream's charge,
         // unless one event alone is larger (`takeBatch` in `OutputProtocol.ts`).
         let mut bytes = ack_window::queued_size(&first);
         let mut values = vec![first];
@@ -756,7 +756,7 @@ async fn stream(
             }
         }
         if acks.is_some() {
-            // T3 charges a byte-windowed chunk by its events (`chunkSize`), not its encoding.
+            // Upstream charges a byte-windowed chunk by its events (`chunkSize`), not its encoding.
             let size = (window == Window::Bytes).then(|| ack_window::chunk_size(&values));
             let text = encode_server_frame(&FromServer::Chunk {
                 request_id: id.clone(),

@@ -7,7 +7,7 @@
 //!   Instances is revoked there (`conn.session_revoke`), which closes its sockets at once.
 //!
 //! A host Node's Conn Server issues its held sessions during `conn:environment:session` itself, through the serving
-//! node's Technician (`conn.host_session_issue`, [`issue_host_held_session`]); the Gateway revokes them over that
+//! node's Orbit Agent (`conn.host_session_issue`, [`issue_host_held_session`]); the Hub revokes them over that
 //! server's HTTP API with its registration's admin session.
 //!
 //! The access removal calls [`access_removed`] in its transaction (the sessions turn `revoking` and lose their token) and
@@ -48,7 +48,7 @@ const HOST_BODY_LIMIT: usize = 1024 * 1024;
 const REGISTRATION_LABELS: [&str; 2] = ["Orbit Hub", "Orbit Gateway"];
 /// Names the label of a deployment that registers under its own, else `ORBIT_GATEWAY_LABEL` does.
 const HUB_LABEL_VAR: &str = "ORBIT_HUB_LABEL";
-/// The subject Conn Server gives a session its CLI issues without `--subject`, as a Technician issues the Hub's
+/// The subject Conn Server gives a session its CLI issues without `--subject`, as an Orbit Agent issues the Hub's
 /// (`SUBJECT_CLI_SESSION` in Conn Server's `auth.rs`).
 const SUBJECT_CLI_SESSION: &str = "cli-issued-session";
 
@@ -81,7 +81,7 @@ fn host_url(base: &str, path: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct VerifiedHostRegistration {
     pub admin_session_expires_at: Option<String>,
-    pub prior_gateway_session_ids: Vec<String>,
+    pub prior_hub_session_ids: Vec<String>,
 }
 
 /// Verifies that `url` serves `expected_environment_id` and that `admin_session` is an active admin bearer
@@ -203,7 +203,7 @@ pub async fn verify_host_registration(
             )
         })?;
     let configured = crate::state::hub_var(HUB_LABEL_VAR).ok();
-    let prior_gateway_session_ids = clients
+    let prior_hub_session_ids = clients
         .iter()
         .filter(|entry| is_prior_registration(entry, configured.as_deref()))
         .filter_map(|entry| entry["sessionId"].as_str().map(str::to_owned))
@@ -211,7 +211,7 @@ pub async fn verify_host_registration(
 
     Ok(VerifiedHostRegistration {
         admin_session_expires_at,
-        prior_gateway_session_ids,
+        prior_hub_session_ids,
     })
 }
 
@@ -226,7 +226,7 @@ fn is_prior_registration(entry: &Value, configured: Option<&str>) -> bool {
 }
 
 /// Revokes earlier registration sessions on a host Conn Server after a fresh registration succeeds.
-pub async fn revoke_prior_gateway_sessions(url: &str, admin_session: &str, session_ids: &[String]) {
+pub async fn revoke_prior_hub_sessions(url: &str, admin_session: &str, session_ids: &[String]) {
     if session_ids.is_empty() {
         return;
     }
@@ -235,12 +235,12 @@ pub async fn revoke_prior_gateway_sessions(url: &str, admin_session: &str, sessi
     };
     for session_id in session_ids {
         if let Err(err) = revoke_host_session_id(&client, url, admin_session, session_id).await {
-            tracing::warn!(url, session_id, %err, "conn: revoking earlier Orbit Gateway session failed");
+            tracing::warn!(url, session_id, %err, "conn: revoking earlier Orbit Hub session failed");
         }
     }
 }
 
-/// Logs out the Gateway's own admin session on a host Conn Server. Best-effort, and only after every held session is
+/// Logs out the Hub's own admin session on a host Conn Server. Best-effort, and only after every held session is
 /// revoked: the admin session is what revokes them.
 pub async fn logout_host_admin_session(url: &str, admin_session: &str) {
     let Ok(client) = host_http_client() else {
@@ -253,9 +253,9 @@ pub async fn logout_host_admin_session(url: &str, admin_session: &str) {
         .await;
 }
 
-/// Codes the serving node's Technician answers when the registered host Conn Server is not one it can issue on: none
+/// Codes the serving node's Orbit Agent answers when the registered host Conn Server is not one it can issue on: none
 /// installed or usable, another environment, or more than one. Each refuses as `conn.environment_unavailable`.
-const HOST_STATION_UNUSABLE: [&str; 4] = [
+const HOST_CONN_SERVER_UNUSABLE: [&str; 4] = [
     "conn.host_station_missing",
     "conn.host_station_unavailable",
     "conn.host_station_ambiguous",
@@ -282,16 +282,16 @@ impl HostIssueFailure {
     }
 }
 
-/// Issues the host Node held session `row` through the serving node's Technician (`conn.host_session_issue`): its
+/// Issues the host Node held session `row` through the serving node's Orbit Agent (`conn.host_session_issue`): its
 /// installed Conn Server's CLI issues an `until-revoked` session under the row's subject, its token sealed to a key that
 /// lives only in this call. Never mints over the Conn Server's HTTP API.
 ///
-/// First checks that the Gateway's admin session can still list (and so revoke) sessions on that server: a session the
-/// Gateway could not revoke is never issued. Answers the session's id and token.
+/// First checks that the Hub's admin session can still list (and so revoke) sessions on that server: a session the
+/// Hub could not revoke is never issued. Answers the session's id and token.
 ///
 /// # Errors
 /// A [`HostIssueFailure`]: `conn.admin_session_expired` when the server refuses the admin session,
-/// `conn.environment_unavailable` when the server or its node's Technician cannot be reached or the node has no usable
+/// `conn.environment_unavailable` when the server or its node's Orbit Agent cannot be reached or the node has no usable
 /// Conn Server for the environment, and `conn.session_failed` for any other failure to issue.
 pub async fn issue_host_held_session(
     state: &AppState,
@@ -308,7 +308,7 @@ pub async fn issue_host_held_session(
     if !state.presence.is_online(&env.node) {
         return Err(HostIssueFailure::settled(
             "conn.environment_unavailable",
-            format_args!("the Technician on {} is offline", env.node),
+            format_args!("the Orbit Agent on {} is offline", env.node),
         ));
     }
     let key = SealKey::generate();
@@ -332,7 +332,7 @@ pub async fn issue_host_held_session(
         error: JobError::coded(
             "conn.environment_unavailable",
             format_args!(
-                "no answer from the Technician on {}: {}",
+                "no answer from the Orbit Agent on {}: {}",
                 env.node,
                 e.message()
             ),
@@ -340,12 +340,12 @@ pub async fn issue_host_held_session(
         settled: false,
     })?;
     let out = receipt.into_result().map_err(|e| {
-        let code = if HOST_STATION_UNUSABLE.contains(&e.code()) {
+        let code = if HOST_CONN_SERVER_UNUSABLE.contains(&e.code()) {
             "conn.environment_unavailable"
         } else {
             "conn.session_failed"
         };
-        // The Technician's text already names its own code.
+        // The Orbit Agent's text already names its own code.
         HostIssueFailure {
             error: JobError::from_parts(e.message().to_owned(), Some(code.to_owned()), None),
             settled: true,
@@ -357,7 +357,7 @@ pub async fn issue_host_held_session(
     })
 }
 
-/// Checks that the Gateway's admin session on `env`'s server can list its sessions, as every revocation needs.
+/// Checks that the Hub's admin session on `env`'s server can list its sessions, as every revocation needs.
 async fn check_host_revocation(env: &cdb::NodeEnvironment) -> Result<(), HostIssueFailure> {
     let client =
         host_http_client().map_err(|e| HostIssueFailure::settled("conn.session_failed", e))?;
@@ -378,7 +378,7 @@ async fn check_host_revocation(env: &cdb::NodeEnvironment) -> Result<(), HostIss
         return Err(HostIssueFailure::settled(
             "conn.admin_session_expired",
             format_args!(
-                "Orbit Gateway's admin session on {} was rejected (HTTP {status})",
+                "Orbit Hub's admin session on {} was rejected (HTTP {status})",
                 env.node
             ),
         ));
@@ -728,7 +728,7 @@ async fn issue(state: &AppState, row: &cdb::Held) -> JobResult {
         Some(row.id),
     )
     .await?;
-    // The key the token is sealed to lives only in this task: a Gateway restart fails the hold, and the caller holds again.
+    // The key the token is sealed to lives only in this task: a Hub restart fails the hold, and the caller holds again.
     let key = SealKey::generate();
     let params = json!({
         "instance_id": row.instance_id,
@@ -841,7 +841,7 @@ async fn pairing_revoke(
     (results, errors)
 }
 
-/// A database failure in an Instance revocation step, coded so its target reports it as the Gateway's own.
+/// A database failure in an Instance revocation step, coded so its target reports it as the Hub's own.
 fn internal(err: laravel::Error) -> super::JobError {
     super::JobError::coded("internal", db_err(err))
 }
@@ -1103,7 +1103,7 @@ impl AccessRemovalHook for AccessRemoval {
                 })?,
             };
             // An offline removal cannot reach the node's own Conn Server. Its sessions there are marked revoking, so
-            // the Gateway never hands their tokens out again, and their rows go with the node. The node's sessions on
+            // the Hub never hands their tokens out again, and their rows go with the node. The node's sessions on
             // other, live servers are still revoked there.
             let edges: Vec<_> = match change {
                 Revocation::Removal { offline: true } => edges
@@ -1148,11 +1148,11 @@ mod tests {
             .ok()
         };
         let hub = ("ORBIT_HUB_LABEL", "Fleet Hub");
-        let gateway = ("ORBIT_GATEWAY_LABEL", "Fleet Gateway");
+        let former = ("ORBIT_GATEWAY_LABEL", "Fleet Gateway");
         for (set, label) in [
             (&[][..], None),
-            (&[gateway][..], Some("Fleet Gateway")),
-            (&[gateway, hub][..], Some("Fleet Hub")),
+            (&[former][..], Some("Fleet Gateway")),
+            (&[former, hub][..], Some("Fleet Hub")),
         ] {
             let configured = configured(set);
             assert_eq!(configured.as_deref(), label);

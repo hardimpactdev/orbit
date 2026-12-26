@@ -5,7 +5,7 @@
 //! it ([`Playbook::overrides_immutability`]). Admission fixes the whole plan in the Operation's input: the target's own
 //! WireGuard address becomes the hub's, and every managed peer, the source among them at its old hub address, becomes
 //! a peer of the target. A VPN with imported peers (`vpn_peers`) is refused as `vpn.imported_peers_present`, and one
-//! whose hub serves a keyed Node without a managed Linux Technician (an operator Mac or Conn device) as
+//! whose hub serves a keyed Node without a managed Linux Orbit Agent (an operator Mac or Conn device) as
 //! `vpn.unmanaged_peers_present`: Orbit cannot restage configurations it does not manage.
 //!
 //! Before the cutover, in order:
@@ -73,7 +73,7 @@ const HANDSHAKE_ATTEMPTS: u32 = 12;
 const HANDSHAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(test)]
 const HANDSHAKE_WAIT: std::time::Duration = std::time::Duration::from_millis(5);
-/// How far the new hub's clock may run behind the Gateway's for a handshake to count as fresh.
+/// How far the new hub's clock may run behind the Hub's for a handshake to count as fresh.
 const CLOCK_SKEW_SECONDS: i64 = 120;
 
 /// One node the relocation re-points, with the address and key it keeps.
@@ -442,7 +442,7 @@ async fn new_plan(a: &Admission<'_>, check: Check) -> ApiResult<Plan> {
         }
         if !node.agent || node.platform != "linux" || a.state.is_serving_node(&node.name) {
             // The hub serves every keyed Node as a peer (`vpn::desired`), also an operator device such as a Mac or a
-            // Conn device. Orbit runs no Technician there, so it cannot restage its config, as with imported peers.
+            // Conn device. Orbit runs no Orbit Agent there, so it cannot restage its config, as with imported peers.
             if node.wireguard_public_key.is_some() && node.wireguard_ip.is_some() {
                 unmanaged.push(node.name);
             }
@@ -471,7 +471,7 @@ async fn new_plan(a: &Admission<'_>, check: Check) -> ApiResult<Plan> {
         return Err(refused(
             "vpn.unmanaged_peers_present",
             format!(
-                "Hub peers {} run no Orbit Technician; Orbit cannot restage their WireGuard configuration. Remove their WireGuard key or the Nodes first.",
+                "Hub peers {} run no Orbit Orbit Agent; Orbit cannot restage their WireGuard configuration. Remove their WireGuard key or the Nodes first.",
                 unmanaged.join(", ")
             ),
         ));
@@ -489,14 +489,14 @@ async fn new_plan(a: &Admission<'_>, check: Check) -> ApiResult<Plan> {
     })
 }
 
-/// Every participant runs the target's Technician version: each one carries out the staged switch the same way.
+/// Every participant runs the target's Orbit Agent version: each one carries out the staged switch the same way.
 fn check_version(target: &db::Node, node: &db::Node) -> ApiResult<()> {
     match (&target.version, &node.version) {
         (Some(want), Some(have)) if want == have => Ok(()),
         _ => Err(refused(
             "vpn.agent_incompatible",
             format!(
-                "Node {} runs Technician {} and the target {}; update them to one version first.",
+                "Node {} runs Orbit Agent {} and the target {}; update them to one version first.",
                 node.name,
                 node.version.as_deref().unwrap_or("unknown"),
                 target.version.as_deref().unwrap_or("unknown"),

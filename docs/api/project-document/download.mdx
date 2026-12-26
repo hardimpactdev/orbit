@@ -8,12 +8,12 @@ description: "Stream a Project Document file's raw bytes from private S3."
 Stream the current version's raw bytes from private S3.
 
 ```bash
-curl -s -o output.bin "$GATEWAY/api/v1/projects/acme/documents/12/download"
+curl -s -o output.bin "$HUB/api/v1/projects/acme/documents/12/download"
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `documents` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `project-document-download` when `documents` is enabled (subject to MCP's 2 MiB buffered response cap).
 
@@ -21,7 +21,7 @@ curl -s -o output.bin "$GATEWAY/api/v1/projects/acme/documents/12/download"
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Project or document entry not found. |
 | `409` | `extension.disabled` | The `documents` extension switch is off. |
 | `413` | `payload_too_large` | Response exceeds transport limit. |

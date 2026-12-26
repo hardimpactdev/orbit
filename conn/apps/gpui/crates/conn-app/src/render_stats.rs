@@ -6,7 +6,7 @@ use std::cell::Cell;
 /// Renders of each counted view since the thread started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RenderCounts {
-    /// `ConnApp`, the window's root: one per frame drawn.
+    /// `ConnMacApp`, the window's root: one per frame drawn.
     pub(crate) root: u64,
     /// The workspace rail and the thread sidebar.
     pub(crate) sidebar: u64,

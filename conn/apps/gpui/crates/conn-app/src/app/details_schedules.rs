@@ -6,7 +6,7 @@
 use conn_client::{Connection, StreamId};
 use gpui_kit::{Context, Task};
 
-use super::ConnApp;
+use super::ConnMacApp;
 
 /// What a subscription is for: a new thread, environment or connection starts a new one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,7 +38,7 @@ impl Drop for ScheduleSubscription {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// The subscription the open card needs now: none while it is closed or no thread is open.
     fn details_schedule_request(&self) -> Option<ScheduleRequest> {
         if !self.thread_details.open || self.draft.is_some() {

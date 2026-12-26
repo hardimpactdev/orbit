@@ -2,7 +2,7 @@
 # not run it. It sets `repo` and the cargo command, and defines the helpers both scripts use.
 #
 # Cargo: with CI=true (hosted CI) plain `cargo`, jobs left to cargo. Otherwise (Beast, Shark)
-# dev/cargo.sh at -j2, which queues on the host's build slots. CHECK_GATEWAY_API_CARGO=<command>
+# dev/cargo.sh at -j2, which queues on the host's build slots. CHECK_HUB_API_CARGO=<command>
 # overrides either.
 # shellcheck shell=bash
 
@@ -11,8 +11,8 @@ crate_rel=conn/apps/server/crates/conn-hub-api
 # shellcheck disable=SC2034 # used by check-hub-api.sh, which sources this file
 crate="$repo/$crate_rel"
 
-if [ -n "${CHECK_GATEWAY_API_CARGO:-}" ]; then
-  cargo_cmd=("$CHECK_GATEWAY_API_CARGO")
+if [ -n "${CHECK_HUB_API_CARGO:-}" ]; then
+  cargo_cmd=("$CHECK_HUB_API_CARGO")
   jobs=()
 elif [ "${CI:-}" = "true" ]; then
   cargo_cmd=(cargo)
@@ -24,11 +24,11 @@ fi
 export CARGO_INCREMENTAL=0
 
 # negative_targets: sets `negative_root`, the one folder every negative proof's build uses
-# (target/gateway-negative/, or CHECK_GATEWAY_NEGATIVE_TARGET), and refuses a relative one or one
+# (target/hub-negative/, or CHECK_HUB_NEGATIVE_TARGET), and refuses a relative one or one
 # inside the checkout that Git does not ignore. No negative build shares the checkout's targets.
 negative_targets() {
-  negative_root="${CHECK_GATEWAY_NEGATIVE_TARGET:-$repo/target/gateway-negative}"
-  case "$negative_root" in /*) ;; *) fail "CHECK_GATEWAY_NEGATIVE_TARGET must be absolute: $negative_root" ;; esac
+  negative_root="${CHECK_HUB_NEGATIVE_TARGET:-$repo/target/hub-negative}"
+  case "$negative_root" in /*) ;; *) fail "CHECK_HUB_NEGATIVE_TARGET must be absolute: $negative_root" ;; esac
   case "$negative_root/" in
     "$repo"/*) git -C "$repo" check-ignore -q --no-index "${negative_root#"$repo"/}/probe" ||
       fail "$negative_root is inside the checkout and not ignored by Git" ;;

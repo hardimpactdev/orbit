@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as Target node<br/>node · Instance container
   C->>GW: process:logs<br/>GET /api/v1/processes/{process}/logs
@@ -26,7 +26,7 @@ sequenceDiagram
     %%> Failure:
     %%> - contacts no node and starts no Operation
   else bounded snapshot (node systemd or docker)
-    %% deviation: sealed NATS request/reply process.logs call (30 s timeout) replaces Orbit's Gateway-local / SSH read
+    %% deviation: sealed NATS request/reply process.logs call (30 s timeout) replaces Orbit's Hub-local / SSH read
     GW->>A: Call process.logs<br/>orbit.agent.{node}.rpc
     %%> What it does:
     %%> - sends a sealed `process.logs` call as a NATS request (30 s timeout, with `runtime: "docker"` for Docker); starts no Operation and stores nothing
@@ -58,7 +58,7 @@ sequenceDiagram
       GW--xC: 502 process.logs_failed<br/>agent error or timeout
     end
   else follow=true (live stream)
-    %% deviation: direct HTTP NDJSON stream through Gateway replaces Orbit's Reverb viewer lease (open, subscribe, activate, log-streams.changed, 20 s renew, close)
+    %% deviation: direct HTTP NDJSON stream through Hub replaces Orbit's Reverb viewer lease (open, subscribe, activate, log-streams.changed, 20 s renew, close)
     GW->>A: Open live log stream<br/>Process target · lines
     opt Docker source on open or reconnect
       A->>N: Inspect managed Process labels and Process ID

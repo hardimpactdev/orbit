@@ -1,4 +1,4 @@
-# Slice 2 flows: Gateway → NATS → agent
+# Slice 2 flows: Hub → NATS → agent
 
 Internal design pages for Nick's review. They are not in the docs navigation.
 
@@ -22,7 +22,7 @@ gateway-rust already sends (branch `feat/gateway-rust-migration`). **(new)** mar
 
 - HTTP/MCP caller lane, no CLI: Omega has no CLI.
 - No node-access check by WireGuard identity: Omega has bearer auth only.
-- The Gateway sends one order per whole action (for example `instance.create`) over NATS JetStream, instead of starting one
+- The Hub sends one order per whole action (for example `instance.create`) over NATS JetStream, instead of starting one
   Swamp run. The step lists on these pages are the inside of that action, run by the agent.
 - Plain Orbit names, except Omega's own Incus project and pool on Beast (`omega-instances`, a new dataset of the fast pool).
 - Production uses release containers, as Orbit does.
@@ -32,7 +32,7 @@ gateway-rust already sends (branch `feat/gateway-rust-migration`). **(new)** mar
 1. **Long orders and restarts.** Decided (Nick, 2026-12-07): JetStream orders and receipts as in Orbit's ADR 0271. Each
    whole action is one order on the node's `ORDERS` stream and one receipt on the receipts stream. The agent keeps a results
    journal, so a resent order gets the stored answer and does not run twice. The agent sends progress acknowledgements
-   during long steps, so a running step is not resent. A Gateway restart no longer fails running work. This replaces the
+   during long steps, so a running step is not resent. A Hub restart no longer fails running work. This replaces the
    plain request/reply with 30 s, 20 min and 30 min waits.
 2. **Primitives or whole actions.** Decided (Nick, at the start): the agent carries out whole actions such as
    `instance.create`, as Omega's `AGENTS.md` says. Orbit's one-primitive-per-resource rule (ADR 0271, N3) is dropped as the
@@ -40,7 +40,7 @@ gateway-rust already sends (branch `feat/gateway-rust-migration`). **(new)** mar
    says a step must stay separate. `AGENTS.md` stays as it is.
 
 > **Superseded on implementation mechanics by [../architecture-charter.md](../architecture-charter.md) (2026-12-08).**
-> Preserve the operations and HTTP/MCP contracts documented in these flow pages, but implement them natively per the Architectural Charter (Docker via `bollard`, Dockerized Reverb on NATS KV, container-side `/__orbit/vite`, pure netlink nftables + Rust `orbit-proxy`, NATS KV + Request/Reply Gateway core, Caddy `admin.sock` JSON API + local `wake.sock` + Fleet Root CA, typed `incus`/`git` clients).
+> Preserve the operations and HTTP/MCP contracts documented in these flow pages, but implement them natively per the Architectural Charter (Docker via `bollard`, Dockerized Reverb on NATS KV, container-side `/__orbit/vite`, pure netlink nftables + Rust `orbit-proxy`, NATS KV + Request/Reply Hub core, Caddy `admin.sock` JSON API + local `wake.sock` + Fleet Root CA, typed `incus`/`git` clients).
 
 ## Per-flow decisions
 
@@ -62,7 +62,7 @@ Original 2026-12-07 scope notes (operations & user-facing features to include pe
 | websocket | Reverb on the Instances' own node | 8443 accepts the bridge, guarded by the container ACL |
 | websocket | Apply across nodes | In parallel, record each node's revision |
 | roles | One action per role or orders per phase | One whole action per role; phases in progress and receipt; digest skip in slice 5 |
-| roles | Pool on Beast | Gateway names the parent dataset; agent creates dataset and pool when absent |
+| roles | Pool on Beast | Hub names the parent dataset; agent creates dataset and pool when absent |
 | roles | Caddy port on Beast | Role setting `caddy_http_port`; the old Orbit's Caddy forwards `*.omega` to it |
 
 ## Built code: the largest gaps
@@ -84,4 +84,4 @@ Original 2026-12-07 scope notes (operations & user-facing features to include pe
   resume from the Operation's plan step. The agent converges each selected role within the node action.
 - Built: JetStream orders, per-send message IDs, receipts, the agent's results journal, phase progress on
   `<prefix>.agent.<node>.progress`, and startup resume for five durable Operation kinds.
-- Built: the Gateway publishes sealed websocket app changes to JetStream KV. The agent fetches a snapshot on startup and reconnect and writes live updates to Reverb's mounted registry file.
+- Built: the Hub publishes sealed websocket app changes to JetStream KV. The agent fetches a snapshot on startup and reconnect and writes live updates to Reverb's mounted registry file.

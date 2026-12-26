@@ -33,19 +33,19 @@ fn sha256_hex(bytes: &[u8]) -> Sha256Hex {
     Sha256Hex::parse(&HEXLOWER.encode(&Sha256::digest(bytes))).expect("valid sha256")
 }
 
-fn approved_station(bytes: &[u8]) -> ApprovedRelease {
+fn approved_conn_server(bytes: &[u8]) -> ApprovedRelease {
     ApprovedRelease::new(
-        ReleaseTarget::AgentStation,
+        ReleaseTarget::ConnServer,
         APPROVED_REPOSITORY,
         "0.7.8",
         SAMPLE_COMMIT,
         sha256_hex(bytes),
     )
-    .expect("valid approved Agent Station release")
+    .expect("valid approved Conn Server release")
 }
 
 fn sample_request(key: &str) -> SignReleaseRequest {
-    SignReleaseRequest::new(approved_station(UNSIGNED_ZIP), key).expect("valid request")
+    SignReleaseRequest::new(approved_conn_server(UNSIGNED_ZIP), key).expect("valid request")
 }
 
 async fn register_mini(agent: &Agent, platform: &str, managed_agent: bool, online: bool) {
@@ -174,50 +174,52 @@ impl AsyncRead for StalledZipReader {
 }
 
 #[test]
-fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution() {
-    let station = ReleaseTarget::AgentStation.policy();
-    assert_eq!(station.id, "agent-station");
-    assert_eq!(station.repository, "hardimpactdev/orbit");
-    assert_eq!(station.certificate_class, "Developer ID Application");
-    assert_eq!(station.developer_id_ca_oid, "1.2.840.113635.100.6.2.6");
+fn narrow_static_policies_keep_conn_server_operable_and_refuse_conn_mac_execution() {
+    let conn_server = ReleaseTarget::ConnServer.policy();
+    assert_eq!(conn_server.id, "agent-station");
+    assert_eq!(conn_server.repository, "hardimpactdev/orbit");
+    assert_eq!(conn_server.certificate_class, "Developer ID Application");
+    assert_eq!(conn_server.developer_id_ca_oid, "1.2.840.113635.100.6.2.6");
     assert_eq!(
-        station.developer_id_application_oid,
+        conn_server.developer_id_application_oid,
         "1.2.840.113635.100.6.1.13"
     );
-    assert_eq!(station.bundle, ApprovedBundle::Station);
-    assert_eq!(station.bundle_name(), "Conn Server.app");
-    assert_eq!(station.bundle_id(), "dev.hardimpact.conn.server");
-    assert_eq!(station.executable_name(), "conn-server");
-    assert_eq!(station.source_commit_plist_key(), "ConnServerCommit");
-    assert_eq!(station.helper_layouts, &[&[][..]]);
-    assert!(station.is_release_signing_enabled());
-    assert!(!station.requires_signed_cef_runtime());
-    assert!(ReleaseTarget::AgentStation.is_release_signing_enabled());
-    station.verify_requirements().expect("station policy valid");
+    assert_eq!(conn_server.bundle, ApprovedBundle::ConnServer);
+    assert_eq!(conn_server.bundle_name(), "Conn Server.app");
+    assert_eq!(conn_server.bundle_id(), "dev.hardimpact.conn.server");
+    assert_eq!(conn_server.executable_name(), "conn-server");
+    assert_eq!(conn_server.source_commit_plist_key(), "ConnServerCommit");
+    assert_eq!(conn_server.helper_layouts, &[&[][..]]);
+    assert!(conn_server.is_release_signing_enabled());
+    assert!(!conn_server.requires_signed_cef_runtime());
+    assert!(ReleaseTarget::ConnServer.is_release_signing_enabled());
+    conn_server
+        .verify_requirements()
+        .expect("Conn Server policy valid");
     assert_eq!(
-        station.designated_requirement(TRUSTED_TEAM_ID),
+        conn_server.designated_requirement(TRUSTED_TEAM_ID),
         format!(
             r#"anchor apple generic and identifier "dev.hardimpact.conn.server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{TRUSTED_TEAM_ID}""#
         )
     );
 
-    // Commander is operable only via ApprovedRelease::new_commander with a verified
+    // Conn is operable only via ApprovedRelease::new_conn_mac with a verified
     // SignedCefRuntimeBinding; bare ApprovedRelease::new(ReleaseTarget::Commander, ...) fails closed.
-    let commander = ReleaseTarget::Commander.policy();
-    assert_eq!(commander.id, "commander");
-    assert_eq!(commander.repository, "hardimpactdev/orbit");
-    assert_eq!(commander.certificate_class, "Developer ID Application");
-    assert_eq!(commander.bundle, ApprovedBundle::ConnGpui);
-    assert_eq!(commander.bundle_name(), "Conn.app");
-    assert_eq!(commander.bundle_id(), "dev.hardimpact.conn");
-    assert_eq!(commander.executable_name(), "conn");
-    assert_eq!(commander.source_commit_plist_key(), "OrbitSourceCommit");
-    assert!(commander.allowed_entitlements().is_empty());
-    assert!(commander.is_release_signing_enabled());
-    assert!(commander.requires_signed_cef_runtime());
-    assert!(ReleaseTarget::Commander.is_release_signing_enabled());
+    let conn_mac = ReleaseTarget::ConnMac.policy();
+    assert_eq!(conn_mac.id, "commander");
+    assert_eq!(conn_mac.repository, "hardimpactdev/orbit");
+    assert_eq!(conn_mac.certificate_class, "Developer ID Application");
+    assert_eq!(conn_mac.bundle, ApprovedBundle::ConnGpui);
+    assert_eq!(conn_mac.bundle_name(), "Conn.app");
+    assert_eq!(conn_mac.bundle_id(), "dev.hardimpact.conn");
+    assert_eq!(conn_mac.executable_name(), "conn");
+    assert_eq!(conn_mac.source_commit_plist_key(), "OrbitSourceCommit");
+    assert!(conn_mac.allowed_entitlements().is_empty());
+    assert!(conn_mac.is_release_signing_enabled());
+    assert!(conn_mac.requires_signed_cef_runtime());
+    assert!(ReleaseTarget::ConnMac.is_release_signing_enabled());
     assert_eq!(
-        commander.helper_layouts,
+        conn_mac.helper_layouts,
         &[
             &[
                 ApprovedHelper::ConnBrowserPanel,
@@ -249,11 +251,11 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
             ][..],
         ]
     );
-    commander
+    conn_mac
         .verify_requirements()
-        .expect("commander policy with all four layouts valid");
+        .expect("Conn policy with all four layouts valid");
     // Every layout lists its helpers in inside-out signing order (derived `Ord`).
-    for layout in commander.helper_layouts {
+    for layout in conn_mac.helper_layouts {
         let mut sorted = layout.to_vec();
         sorted.sort();
         assert_eq!(&sorted, layout);
@@ -273,7 +275,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
         ApprovedHelper::ConnPanelService.relative_path(),
         "Contents/MacOS/conn-panel-service"
     );
-    let jit_helpers: Vec<ApprovedHelper> = commander
+    let jit_helpers: Vec<ApprovedHelper> = conn_mac
         .helper_layouts
         .iter()
         .flat_map(|layout| layout.iter().copied())
@@ -293,7 +295,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
         ]
     );
     assert_eq!(
-        commander.identical_presign_helper_pairs(),
+        conn_mac.identical_presign_helper_pairs(),
         &[
             (
                 ApprovedHelper::ConnCefHelper,
@@ -326,25 +328,22 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     );
     // A policy whose layouts drift from the closed contract is refused.
     let drifted = ApprovedPolicy {
-        helper_layouts: &[COMMANDER_NESTED_CEF_HOST_HELPERS],
-        ..*commander
+        helper_layouts: &[CONN_MAC_NESTED_CEF_HOST_HELPERS],
+        ..*conn_mac
     };
     assert!(drifted.verify_requirements().is_err());
     let drifted_without_panel_service = ApprovedPolicy {
-        helper_layouts: &[
-            COMMANDER_FLAT_CEF_HELPERS,
-            COMMANDER_NESTED_CEF_HOST_HELPERS,
-        ],
-        ..*commander
+        helper_layouts: &[CONN_MAC_FLAT_CEF_HELPERS, CONN_MAC_NESTED_CEF_HOST_HELPERS],
+        ..*conn_mac
     };
     assert!(drifted_without_panel_service.verify_requirements().is_err());
     assert_eq!(
-        commander.cef_distribution_plist_keys(),
-        Some(COMMANDER_CEF_PLIST_KEYS)
+        conn_mac.cef_distribution_plist_keys(),
+        Some(CONN_MAC_CEF_PLIST_KEYS)
     );
-    assert_eq!(COMMANDER_CEF_PLIST_KEYS.version, "OrbitCefVersion");
+    assert_eq!(CONN_MAC_CEF_PLIST_KEYS.version, "OrbitCefVersion");
     assert_eq!(
-        COMMANDER_CEF_PLIST_KEYS.archive_sha256,
+        CONN_MAC_CEF_PLIST_KEYS.archive_sha256,
         "OrbitCefArchiveSha256"
     );
 
@@ -357,14 +356,14 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     );
     assert!(
         ApprovedPolicy {
-            helper_layouts: station.helper_layouts,
+            helper_layouts: conn_server.helper_layouts,
             ..*remote
         }
         .verify_requirements()
         .is_err()
     );
 
-    let orbit = ReleaseTarget::OrbitApp.policy();
+    let orbit = ReleaseTarget::OrbitMacApp.policy();
     assert_eq!(orbit.id, "orbit-app");
     assert_eq!(orbit.repository, "hardimpactdev/orbit");
     assert_eq!(orbit.bundle, ApprovedBundle::Orbit);
@@ -377,10 +376,10 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert!(orbit.is_release_signing_enabled());
     assert!(!orbit.requires_signed_cef_runtime());
     assert!(orbit.cef_distribution_plist_keys().is_none());
-    assert!(ReleaseTarget::OrbitApp.is_release_signing_enabled());
+    assert!(ReleaseTarget::OrbitMacApp.is_release_signing_enabled());
     orbit.verify_requirements().expect("orbit policy valid");
     let orbit_release = ApprovedRelease::new(
-        ReleaseTarget::OrbitApp,
+        ReleaseTarget::OrbitMacApp,
         APPROVED_REPOSITORY,
         "0.1.0",
         "0123456789abcdef0123456789abcdef01234567",
@@ -388,14 +387,14 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
             .unwrap(),
     )
     .expect("valid OrbitApp release binding");
-    assert_eq!(orbit_release.target(), ReleaseTarget::OrbitApp);
+    assert_eq!(orbit_release.target(), ReleaseTarget::OrbitMacApp);
     assert_eq!(
-        COMMANDER_CEF_PLIST_KEYS.archive_bytes,
+        CONN_MAC_CEF_PLIST_KEYS.archive_bytes,
         "OrbitCefArchiveBytes"
     );
-    assert!(station.cef_distribution_plist_keys().is_none());
-    assert!(station.identical_presign_helper_pairs().is_empty());
-    assert!(station.allowed_entitlements().is_empty());
+    assert!(conn_server.cef_distribution_plist_keys().is_none());
+    assert!(conn_server.identical_presign_helper_pairs().is_empty());
+    assert!(conn_server.allowed_entitlements().is_empty());
     assert!(
         ApprovedHelper::ConnBrowserPanel
             .allowed_entitlements()
@@ -415,12 +414,12 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
         ApprovedHelper::ConnCefRenderer.allowed_entitlements(),
         &[ALLOW_JIT_ENTITLEMENT]
     );
-    commander
+    conn_mac
         .verify_requirements()
-        .expect("commander policy retains strict Developer ID requirements");
+        .expect("Conn policy retains strict Developer ID requirements");
 
     let err = ApprovedRelease::new(
-        ReleaseTarget::Commander,
+        ReleaseTarget::ConnMac,
         APPROVED_REPOSITORY,
         "0.7.8",
         SAMPLE_COMMIT,
@@ -446,11 +445,11 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
 }
 
 #[test]
-fn release_binding_refuses_unapproved_repo_commander_bad_version_commit_and_key() {
+fn release_binding_refuses_unapproved_repo_conn_mac_bad_version_commit_and_key() {
     let digest = sha256_hex(UNSIGNED_ZIP);
 
     let ok = ApprovedRelease::new(
-        ReleaseTarget::AgentStation,
+        ReleaseTarget::ConnServer,
         APPROVED_REPOSITORY,
         "0.7.8",
         SAMPLE_COMMIT,
@@ -462,7 +461,7 @@ fn release_binding_refuses_unapproved_repo_commander_bad_version_commit_and_key(
     assert_eq!(ok.expected_input_sha256(), &digest);
 
     let wrong_repo = ApprovedRelease::new(
-        ReleaseTarget::AgentStation,
+        ReleaseTarget::ConnServer,
         "evil/orbit",
         "0.7.8",
         SAMPLE_COMMIT,
@@ -473,7 +472,7 @@ fn release_binding_refuses_unapproved_repo_commander_bad_version_commit_and_key(
 
     for bad_version in ["", "v0.7.8", "0.7", "01.2.3", "0.7.8+meta", "0.7.8-"] {
         let err = ApprovedRelease::new(
-            ReleaseTarget::AgentStation,
+            ReleaseTarget::ConnServer,
             APPROVED_REPOSITORY,
             bad_version,
             SAMPLE_COMMIT,
@@ -489,7 +488,7 @@ fn release_binding_refuses_unapproved_repo_commander_bad_version_commit_and_key(
 
     assert!(
         ApprovedRelease::new(
-            ReleaseTarget::AgentStation,
+            ReleaseTarget::ConnServer,
             APPROVED_REPOSITORY,
             "0.7.8-rc.1",
             SAMPLE_COMMIT,
@@ -500,7 +499,7 @@ fn release_binding_refuses_unapproved_repo_commander_bad_version_commit_and_key(
 
     for bad_commit in ["", "abc123", &"A".repeat(40), &"g".repeat(40)] {
         let err = ApprovedRelease::new(
-            ReleaseTarget::AgentStation,
+            ReleaseTarget::ConnServer,
             APPROVED_REPOSITORY,
             "0.7.8",
             bad_commit,
@@ -533,7 +532,7 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
         .expect("insert ci-runner");
     db::access::add_grant("ci-runner", SERVING_NODE, Utc::now())
         .await
-        .expect("grant to gateway");
+        .expect("grant to Hub");
     db::access::add_grant("ci-runner", SIGNING_HOST, Utc::now())
         .await
         .expect("grant to mini");
@@ -588,7 +587,7 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
         .expect("set address");
     db::set_role("hub-2", "gateway", "active", Utc::now())
         .await
-        .expect("activate gateway role");
+        .expect("activate Hub role");
     let hub2 = access::caller("10.44.0.8".parse().expect("ip"))
         .await
         .expect("lookup")
@@ -600,7 +599,7 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repeats_with_non_2xx(
+async fn conn_server_signing_sends_release_metadata_cleans_objects_and_rejects_repeats_with_non_2xx(
     app: Application,
 ) {
     let agent = make_agent(happy_mini_handler("orbit", SIGNED_ZIP));
@@ -608,15 +607,15 @@ async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repea
     register_mini(&agent, "macos", true, true).await;
     let caller = hub_caller(&s).await.expect("hub caller");
 
-    // 1. Agent Station happy path.
-    let station_req = sample_request("station-0.7.8");
-    let signed = sign_release_bytes(&s, &caller, station_req.clone(), UNSIGNED_ZIP)
+    // 1. Conn Server happy path.
+    let conn_server_req = sample_request("conn-server-0.7.8");
+    let signed = sign_release_bytes(&s, &caller, conn_server_req.clone(), UNSIGNED_ZIP)
         .await
-        .expect("station signing succeeds");
+        .expect("Conn Server signing succeeds");
     assert_eq!(signed.operation.status, Status::Succeeded);
     assert_eq!(signed.operation.node, SIGNING_HOST);
     assert_eq!(signed.operation.kind, action::MACOS_APP_SIGN);
-    assert_eq!(signed.policy.bundle, ApprovedBundle::Station);
+    assert_eq!(signed.policy.bundle, ApprovedBundle::ConnServer);
     assert_eq!(signed.receipt.bundle_id, "dev.hardimpact.conn.server");
     assert_eq!(signed.receipt.team_id, TRUSTED_TEAM_ID);
     assert!(signed.receipt.signed_helpers.is_empty());
@@ -639,7 +638,7 @@ async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repea
         .await;
 
     // 2. Repeating the succeeded key refuses with explicit non-2xx 410 artifact_not_retained.
-    let err = sign_release_bytes(&s, &caller, station_req.clone(), UNSIGNED_ZIP)
+    let err = sign_release_bytes(&s, &caller, conn_server_req.clone(), UNSIGNED_ZIP)
         .await
         .unwrap_err();
     assert_eq!(err.code(), error_code::ARTIFACT_NOT_RETAINED);
@@ -653,8 +652,9 @@ async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repea
 
     // 3. Reusing the key with different ZIP bytes, version, or commit conflicts (409).
     let other_zip = b"PK\x03\x04different-unsigned-zip-bytes";
-    let changed_zip_req = SignReleaseRequest::new(approved_station(other_zip), "station-0.7.8")
-        .expect("valid changed zip req");
+    let changed_zip_req =
+        SignReleaseRequest::new(approved_conn_server(other_zip), "conn-server-0.7.8")
+            .expect("valid changed zip req");
     let err = sign_release_bytes(&s, &caller, changed_zip_req, other_zip)
         .await
         .unwrap_err();
@@ -662,7 +662,7 @@ async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repea
     assert_eq!(err.http_status(), StatusCode::CONFLICT);
 
     let changed_commit_release = ApprovedRelease::new(
-        ReleaseTarget::AgentStation,
+        ReleaseTarget::ConnServer,
         APPROVED_REPOSITORY,
         "0.7.8",
         OTHER_COMMIT,
@@ -672,7 +672,7 @@ async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repea
     let err = sign_release_bytes(
         &s,
         &caller,
-        SignReleaseRequest::new(changed_commit_release, "station-0.7.8").expect("req"),
+        SignReleaseRequest::new(changed_commit_release, "conn-server-0.7.8").expect("req"),
         UNSIGNED_ZIP,
     )
     .await
@@ -680,7 +680,7 @@ async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repea
     assert_eq!(err.code(), "operation.idempotency_conflict");
 
     let changed_version_release = ApprovedRelease::new(
-        ReleaseTarget::AgentStation,
+        ReleaseTarget::ConnServer,
         APPROVED_REPOSITORY,
         "0.7.9",
         SAMPLE_COMMIT,
@@ -690,7 +690,7 @@ async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repea
     let err = sign_release_bytes(
         &s,
         &caller,
-        SignReleaseRequest::new(changed_version_release, "station-0.7.8").expect("req"),
+        SignReleaseRequest::new(changed_version_release, "conn-server-0.7.8").expect("req"),
         UNSIGNED_ZIP,
     )
     .await
@@ -707,7 +707,7 @@ async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repea
             .update()
             .await
             .expect("set status");
-        let err = sign_release_bytes(&s, &caller, station_req.clone(), UNSIGNED_ZIP)
+        let err = sign_release_bytes(&s, &caller, conn_server_req.clone(), UNSIGNED_ZIP)
             .await
             .unwrap_err();
         assert_eq!(err.code(), "operation.in_progress");
@@ -935,7 +935,7 @@ async fn input_digest_mismatch_and_non_zip_refuse_and_clean_up_before_dispatch(a
 
     // Wrong expected input digest: staged object is deleted immediately, zero orders sent.
     let bad_release = ApprovedRelease::new(
-        ReleaseTarget::AgentStation,
+        ReleaseTarget::ConnServer,
         APPROVED_REPOSITORY,
         "0.7.8",
         SAMPLE_COMMIT,
@@ -959,7 +959,7 @@ async fn input_digest_mismatch_and_non_zip_refuse_and_clean_up_before_dispatch(a
     // Non-ZIP input is refused before staging or dispatch.
     let non_zip_bytes = b"not-a-zip-archive";
     let non_zip_release = ApprovedRelease::new(
-        ReleaseTarget::AgentStation,
+        ReleaseTarget::ConnServer,
         APPROVED_REPOSITORY,
         "0.7.8",
         SAMPLE_COMMIT,
@@ -1379,7 +1379,7 @@ async fn interruption_and_cancellation_preserve_codes_on_failure_and_replay_with
         "replaying an interrupted key must not trigger duplicate signing"
     );
 
-    // 2. Gateway restart recovery (`operations::resume`) marks a running signing Operation failed
+    // 2. Hub restart recovery (`operations::resume`) marks a running signing Operation failed
     //    with `operation.interrupted`; replaying the key preserves `operation.interrupted` and
     //    never re-runs signing or returns success.
     db::sql(
@@ -1545,14 +1545,14 @@ fn sample_chromium_request(commit: &str, key: &str) -> SignArtifactRequest {
         .expect("valid chromium request")
 }
 
-fn approved_technician(bytes: &[u8]) -> ApprovedBinaryRelease {
+fn approved_agent(bytes: &[u8]) -> ApprovedBinaryRelease {
     ApprovedBinaryRelease::new(
-        BinaryTarget::DarwinTechnician,
+        BinaryTarget::DarwinAgent,
         APPROVED_REPOSITORY,
         SAMPLE_COMMIT,
         sha256_hex(bytes),
     )
-    .expect("valid approved Darwin Technician release")
+    .expect("valid approved Darwin Agent release")
 }
 
 /// The fingerprint of a signing request outlives the rename: it is stored with the idempotency key and in every retained
@@ -1562,13 +1562,13 @@ fn a_signing_fingerprint_keeps_the_names_it_was_stored_with() {
     let sha = "a".repeat(64);
     for (request, stored) in [
         (
-            sample_station_artifact_request("k"),
+            sample_conn_server_artifact_request("k"),
             format!(
                 r#"{{"scope":"macos.app_sign","policy":"agent-station","bundle":"station","repository":"{APPROVED_REPOSITORY}","release_version":"0.7.8","source_commit":"{SAMPLE_COMMIT}","input_sha256":"{sha}","input_bytes":7}}"#
             ),
         ),
         (
-            sample_technician_request("k"),
+            sample_agent_request("k"),
             format!(
                 r#"{{"scope":"macos.app_sign","policy":"darwin-technician","binary":"darwin_technician","repository":"{APPROVED_REPOSITORY}","source_commit":"{SAMPLE_COMMIT}","input_sha256":"{sha}","input_bytes":7}}"#
             ),
@@ -1581,20 +1581,26 @@ fn a_signing_fingerprint_keeps_the_names_it_was_stored_with() {
         );
     }
     // What such an Operation recorded still names the same target.
-    assert!(stored_as(Some(&json!("station")), ApprovedBundle::Station));
+    assert!(stored_as(
+        Some(&json!("station")),
+        ApprovedBundle::ConnServer
+    ));
     assert!(stored_as(
         Some(&json!("conn_server")),
-        ApprovedBundle::Station
+        ApprovedBundle::ConnServer
     ));
-    assert!(!stored_as(Some(&json!("orbit")), ApprovedBundle::Station));
+    assert!(!stored_as(
+        Some(&json!("orbit")),
+        ApprovedBundle::ConnServer
+    ));
 }
 
-fn sample_technician_request(key: &str) -> SignArtifactRequest {
-    SignArtifactRequest::new(approved_technician(UNSIGNED_TAR_GZ), key).expect("valid request")
+fn sample_agent_request(key: &str) -> SignArtifactRequest {
+    SignArtifactRequest::new(approved_agent(UNSIGNED_TAR_GZ), key).expect("valid request")
 }
 
-fn sample_station_artifact_request(key: &str) -> SignArtifactRequest {
-    SignArtifactRequest::new(approved_station(UNSIGNED_ZIP), key).expect("valid request")
+fn sample_conn_server_artifact_request(key: &str) -> SignArtifactRequest {
+    SignArtifactRequest::new(approved_conn_server(UNSIGNED_ZIP), key).expect("valid request")
 }
 
 type UnifiedSignHandler =
@@ -1751,18 +1757,18 @@ fn file_mode(path: &Path) -> u32 {
 }
 
 #[test]
-fn darwin_technician_policy_and_binding_validation_keep_commander_refused() {
-    let tech = BinaryTarget::DarwinTechnician.policy();
+fn darwin_agent_policy_and_binding_validation_keep_conn_mac_refused() {
+    let tech = BinaryTarget::DarwinAgent.policy();
     assert_eq!(tech.id, "darwin-technician");
     assert_eq!(tech.repository, "hardimpactdev/orbit");
     assert_eq!(tech.certificate_class, "Developer ID Application");
-    assert_eq!(tech.binary, ApprovedBinary::DarwinTechnician);
+    assert_eq!(tech.binary, ApprovedBinary::DarwinAgent);
     assert_eq!(tech.binary_name(), "orbit-agent");
     assert_eq!(tech.identifier(), "dev.hardimpact.orbit.agent");
     assert!(tech.is_release_signing_enabled());
-    assert!(BinaryTarget::DarwinTechnician.is_release_signing_enabled());
+    assert!(BinaryTarget::DarwinAgent.is_release_signing_enabled());
     tech.verify_requirements()
-        .expect("darwin technician policy valid");
+        .expect("Darwin Agent policy valid");
     assert_eq!(
         tech.designated_requirement(TRUSTED_TEAM_ID),
         format!(
@@ -1772,12 +1778,12 @@ fn darwin_technician_policy_and_binding_validation_keep_commander_refused() {
 
     let digest = sha256_hex(UNSIGNED_TAR_GZ);
     let ok = ApprovedBinaryRelease::new(
-        BinaryTarget::DarwinTechnician,
+        BinaryTarget::DarwinAgent,
         APPROVED_REPOSITORY,
         SAMPLE_COMMIT,
         digest.clone(),
     )
-    .expect("valid technician binding");
+    .expect("valid Orbit Agent binding");
     assert_eq!(ok.source_commit(), SAMPLE_COMMIT);
     assert_eq!(ok.expected_input_sha256(), &digest);
 
@@ -1799,7 +1805,7 @@ fn darwin_technician_policy_and_binding_validation_keep_commander_refused() {
     assert!(validate_sign_order(&artifact, &order).is_err());
 
     let wrong_repo = ApprovedBinaryRelease::new(
-        BinaryTarget::DarwinTechnician,
+        BinaryTarget::DarwinAgent,
         "evil/orbit",
         SAMPLE_COMMIT,
         digest.clone(),
@@ -1809,7 +1815,7 @@ fn darwin_technician_policy_and_binding_validation_keep_commander_refused() {
 
     for bad_commit in ["", "abc123", &"A".repeat(40), &"g".repeat(40)] {
         let err = ApprovedBinaryRelease::new(
-            BinaryTarget::DarwinTechnician,
+            BinaryTarget::DarwinAgent,
             APPROVED_REPOSITORY,
             bad_commit,
             digest.clone(),
@@ -1818,24 +1824,21 @@ fn darwin_technician_policy_and_binding_validation_keep_commander_refused() {
         assert_eq!(err.code(), error_code::VALIDATION_FAILED);
     }
 
-    // Commander stays explicitly refused pending its CEF proof.
-    let commander_err = ApprovedRelease::new(
-        ReleaseTarget::Commander,
+    // Conn stays explicitly refused pending its CEF proof.
+    let conn_mac_err = ApprovedRelease::new(
+        ReleaseTarget::ConnMac,
         APPROVED_REPOSITORY,
         "0.7.8",
         SAMPLE_COMMIT,
         sha256_hex(UNSIGNED_ZIP),
     )
     .unwrap_err();
-    assert_eq!(commander_err.code(), error_code::POLICY_VIOLATION);
-    assert_eq!(
-        commander_err.http_status(),
-        StatusCode::UNPROCESSABLE_ENTITY
-    );
+    assert_eq!(conn_mac_err.code(), error_code::POLICY_VIOLATION);
+    assert_eq!(conn_mac_err.http_status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn darwin_technician_ephemeral_signing_verifies_receipt_rejects_wrong_format_and_preserves_410_repeat(
+async fn darwin_agent_ephemeral_signing_verifies_receipt_rejects_wrong_format_and_preserves_410_repeat(
     app: Application,
 ) {
     let agent = make_unified_agent(happy_unified_mini_handler(
@@ -1847,31 +1850,32 @@ async fn darwin_technician_ephemeral_signing_verifies_receipt_rejects_wrong_form
     register_mini(&agent, "macos", true, true).await;
     let caller = hub_caller(&s).await.expect("hub caller");
 
-    // Wrong archive magic (ZIP fed to Technician, or gzip fed to Station) refuses before staging.
+    // Wrong archive magic (ZIP fed to Orbit Agent, or gzip fed to Conn Server) refuses before staging.
     let zip_as_tech =
-        SignArtifactRequest::new(approved_technician(UNSIGNED_ZIP), "tech-wrong-format")
-            .expect("req");
+        SignArtifactRequest::new(approved_agent(UNSIGNED_ZIP), "tech-wrong-format").expect("req");
     let err = sign_artifact_bytes(&s, &caller, zip_as_tech, UNSIGNED_ZIP)
         .await
         .unwrap_err();
     assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
     assert_eq!(err.http_status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    let gz_as_station =
-        SignArtifactRequest::new(approved_station(UNSIGNED_TAR_GZ), "station-wrong-format")
-            .expect("req");
-    let err = sign_artifact_bytes(&s, &caller, gz_as_station, UNSIGNED_TAR_GZ)
+    let gz_as_conn_server = SignArtifactRequest::new(
+        approved_conn_server(UNSIGNED_TAR_GZ),
+        "conn-server-wrong-format",
+    )
+    .expect("req");
+    let err = sign_artifact_bytes(&s, &caller, gz_as_conn_server, UNSIGNED_TAR_GZ)
         .await
         .unwrap_err();
     assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
     assert_eq!(agent.runs().len(), 0);
     assert_eq!(agent.stored_object_count(), 0);
 
-    // Darwin Technician happy path over shared macos.app_sign transport.
-    let req = sample_technician_request("technician-ephemeral-1");
+    // Darwin Agent happy path over shared macos.app_sign transport.
+    let req = sample_agent_request("agent-ephemeral-1");
     let signed = sign_artifact_bytes(&s, &caller, req.clone(), UNSIGNED_TAR_GZ)
         .await
-        .expect("technician signing succeeds");
+        .expect("Orbit Agent signing succeeds");
     assert_eq!(signed.operation.status, Status::Succeeded);
     assert_eq!(signed.operation.node, SIGNING_HOST);
     assert_eq!(signed.operation.kind, action::MACOS_APP_SIGN);
@@ -1881,7 +1885,7 @@ async fn darwin_technician_ephemeral_signing_verifies_receipt_rejects_wrong_form
     assert_eq!(signed.sha256(), &sha256_hex(SIGNED_TAR_GZ));
     assert_eq!(signed.bytes(), SIGNED_TAR_GZ.len() as u64);
     let bin_receipt = signed.binary_receipt().expect("expected BinarySignReceipt");
-    assert_eq!(bin_receipt.binary, ApprovedBinary::DarwinTechnician);
+    assert_eq!(bin_receipt.binary, ApprovedBinary::DarwinAgent);
     assert_eq!(bin_receipt.binary_name, "orbit-agent");
     assert_eq!(bin_receipt.source_commit, SAMPLE_COMMIT);
     assert_eq!(bin_receipt.binary_sha256, sha256_hex(SIGNED_AGENT_BIN));
@@ -1927,22 +1931,25 @@ async fn darwin_technician_ephemeral_signing_verifies_receipt_rejects_wrong_form
     );
     assert_eq!(agent.runs().len(), 1);
 
-    // Reusing the same key for Station conflicts (409 operation.idempotency_conflict).
-    let station_conflict = sign_artifact_bytes(
+    // Reusing the same key for Conn Server conflicts (409 operation.idempotency_conflict).
+    let conn_server_conflict = sign_artifact_bytes(
         &s,
         &caller,
-        sample_station_artifact_request("technician-ephemeral-1"),
+        sample_conn_server_artifact_request("agent-ephemeral-1"),
         UNSIGNED_ZIP,
     )
     .await
     .unwrap_err();
-    assert_eq!(station_conflict.code(), "operation.idempotency_conflict");
-    assert_eq!(station_conflict.http_status(), StatusCode::CONFLICT);
+    assert_eq!(
+        conn_server_conflict.code(),
+        "operation.idempotency_conflict"
+    );
+    assert_eq!(conn_server_conflict.http_status(), StatusCode::CONFLICT);
     assert_eq!(agent.runs().len(), 1);
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn darwin_technician_bad_receipts_and_non_gzip_output_are_rejected_and_cleaned_up(
+async fn darwin_agent_bad_receipts_and_non_gzip_output_are_rejected_and_cleaned_up(
     app: Application,
 ) {
     let tampered: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
@@ -2024,7 +2031,7 @@ async fn darwin_technician_bad_receipts_and_non_gzip_output_are_rejected_and_cle
         let err = sign_artifact_bytes(
             &s,
             &caller,
-            sample_technician_request(&format!("tech-bad-receipt-{case}")),
+            sample_agent_request(&format!("tech-bad-receipt-{case}")),
             UNSIGNED_TAR_GZ,
         )
         .await
@@ -2043,7 +2050,7 @@ async fn darwin_technician_bad_receipts_and_non_gzip_output_are_rejected_and_cle
     let err = sign_artifact_bytes(
         &s,
         &caller,
-        sample_technician_request("tech-non-gzip-output"),
+        sample_agent_request("tech-non-gzip-output"),
         UNSIGNED_TAR_GZ,
     )
     .await
@@ -2054,7 +2061,7 @@ async fn darwin_technician_bad_receipts_and_non_gzip_output_are_rejected_and_cle
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn retained_signing_persists_owner_only_files_replays_station_and_technician_and_preserves_ephemeral_410(
+async fn retained_signing_persists_owner_only_files_replays_conn_server_and_agent_and_preserves_ephemeral_410(
     app: Application,
 ) {
     let agent = make_unified_agent(happy_unified_mini_handler(
@@ -2069,12 +2076,12 @@ async fn retained_signing_persists_owner_only_files_replays_station_and_technici
     let temp = tempfile::tempdir().expect("tempdir");
     let store = temp.path().join("hub-private-signing");
 
-    // 1. Retained Agent Station signing + durable replay.
-    let station_req = sample_station_artifact_request("retained-station-1");
+    // 1. Retained Conn Server signing + durable replay.
+    let conn_server_req = sample_conn_server_artifact_request("retained-conn-server-1");
     let first =
-        sign_artifact_retained_bytes(&s, &caller, station_req.clone(), UNSIGNED_ZIP, &store)
+        sign_artifact_retained_bytes(&s, &caller, conn_server_req.clone(), UNSIGNED_ZIP, &store)
             .await
-            .expect("retained station signing succeeds");
+            .expect("retained Conn Server signing succeeds");
     assert_eq!(first.outcome, RetainedOutcome::Signed);
     assert_eq!(first.signed.archive, SIGNED_ZIP);
     assert_eq!(first.signed.operation.status, Status::Succeeded);
@@ -2113,9 +2120,9 @@ async fn retained_signing_persists_owner_only_files_replays_station_and_technici
 
     // Durable same-input retry loads authenticated verified bytes without touching mini.
     let replayed =
-        sign_artifact_retained_bytes(&s, &caller, station_req.clone(), UNSIGNED_ZIP, &store)
+        sign_artifact_retained_bytes(&s, &caller, conn_server_req.clone(), UNSIGNED_ZIP, &store)
             .await
-            .expect("retained station replay succeeds");
+            .expect("retained Conn Server replay succeeds");
     assert_eq!(replayed.outcome, RetainedOutcome::Replayed);
     assert_eq!(replayed.signed.operation.id, first.signed.operation.id);
     assert_eq!(replayed.signed.receipt, first.signed.receipt);
@@ -2131,7 +2138,7 @@ async fn retained_signing_persists_owner_only_files_replays_station_and_technici
     let ephemeral_err = sign_release_bytes(
         &s,
         &caller,
-        sample_request("retained-station-1"),
+        sample_request("retained-conn-server-1"),
         UNSIGNED_ZIP,
     )
     .await
@@ -2140,12 +2147,12 @@ async fn retained_signing_persists_owner_only_files_replays_station_and_technici
     assert_eq!(ephemeral_err.http_status(), StatusCode::GONE);
     assert_eq!(agent.runs().len(), 1);
 
-    // 2. Retained Darwin Technician signing + durable replay.
-    let tech_req = sample_technician_request("retained-tech-1");
+    // 2. Retained Darwin Agent signing + durable replay.
+    let tech_req = sample_agent_request("retained-tech-1");
     let tech_first =
         sign_artifact_retained_bytes(&s, &caller, tech_req.clone(), UNSIGNED_TAR_GZ, &store)
             .await
-            .expect("retained technician signing succeeds");
+            .expect("retained Orbit Agent signing succeeds");
     assert_eq!(tech_first.outcome, RetainedOutcome::Signed);
     assert_eq!(tech_first.signed.archive, SIGNED_TAR_GZ);
     assert_eq!(
@@ -2160,7 +2167,7 @@ async fn retained_signing_persists_owner_only_files_replays_station_and_technici
 
     let tech_replay = sign_artifact_retained_bytes(&s, &caller, tech_req, UNSIGNED_TAR_GZ, &store)
         .await
-        .expect("retained technician replay succeeds");
+        .expect("retained Orbit Agent replay succeeds");
     assert_eq!(tech_replay.outcome, RetainedOutcome::Replayed);
     assert_eq!(
         tech_replay.signed.operation.id,
@@ -2186,7 +2193,7 @@ async fn retained_signing_disconnect_settles_and_allows_durable_same_input_repla
 
     let temp = tempfile::tempdir().expect("tempdir");
     let store = temp.path().join("disconnect-store");
-    let req = sample_technician_request("retained-disconnect-1");
+    let req = sample_agent_request("retained-disconnect-1");
 
     agent.hold_kind(action::MACOS_APP_SIGN);
 
@@ -2272,7 +2279,7 @@ async fn retained_signing_refuses_unsafe_storage_roots_and_settles_failed_withou
         let err = sign_artifact_retained_bytes(
             &s,
             &caller,
-            sample_technician_request("bad-root-syntax"),
+            sample_agent_request("bad-root-syntax"),
             UNSIGNED_TAR_GZ,
             bad_root,
         )
@@ -2303,7 +2310,7 @@ async fn retained_signing_refuses_unsafe_storage_roots_and_settles_failed_withou
         let err = sign_artifact_retained_bytes(
             &s,
             &caller,
-            sample_technician_request("bad-root-fs"),
+            sample_agent_request("bad-root-fs"),
             UNSIGNED_TAR_GZ,
             bad_root,
         )
@@ -2326,7 +2333,7 @@ async fn retained_signing_refuses_unsafe_storage_roots_and_settles_failed_withou
     set_mode(&midflight_store, 0o700);
 
     agent.hold_kind(action::MACOS_APP_SIGN);
-    let req = sample_technician_request("disk-fail-midflight-1");
+    let req = sample_agent_request("disk-fail-midflight-1");
     let s_bg = s.clone();
     let caller_bg = caller.clone();
     let req_bg = req.clone();
@@ -2388,7 +2395,7 @@ async fn retained_signing_tamper_cases(app: Application) {
 
     let temp = tempfile::tempdir().expect("tempdir");
     let store = temp.path().join("tamper-store");
-    let req_a = sample_station_artifact_request("tamper-station-a");
+    let req_a = sample_conn_server_artifact_request("tamper-conn-server-a");
     let signed_a = sign_artifact_retained_bytes(&s, &caller, req_a.clone(), UNSIGNED_ZIP, &store)
         .await
         .expect("initial retained signing succeeds");
@@ -2536,7 +2543,7 @@ async fn retained_signing_tamper_cases(app: Application) {
     assert!(!wrong_store.exists());
 
     // 9. Cross-operation directory swap (place op B's valid files into op A's UUID dir) -> OUTPUT_MISMATCH.
-    let req_b = sample_station_artifact_request("tamper-station-b");
+    let req_b = sample_conn_server_artifact_request("tamper-conn-server-b");
     let signed_b = sign_artifact_retained_bytes(&s, &caller, req_b, UNSIGNED_ZIP, &store)
         .await
         .expect("second signing succeeds");
@@ -2564,7 +2571,7 @@ fn retained_persistence_refuses_overwriting_changed_bytes_and_allows_identical_e
 
     let make_binding = |bytes: &[u8]| {
         let receipt = SignReceipt::Binary(BinarySignReceipt {
-            binary: ApprovedBinary::DarwinTechnician.into(),
+            binary: ApprovedBinary::DarwinAgent.into(),
             binary_name: "orbit-agent".into(),
             identifier: "dev.hardimpact.orbit.agent".into(),
             team_id: TRUSTED_TEAM_ID.into(),
@@ -2585,7 +2592,7 @@ fn retained_persistence_refuses_overwriting_changed_bytes_and_allows_identical_e
             idempotency_key: "overwrite-test-1".into(),
             fingerprint: "a".repeat(64),
             policy: "darwin-technician".into(),
-            target: RetainedTarget::darwin_technician(),
+            target: RetainedTarget::darwin_agent(),
             repository: APPROVED_REPOSITORY.into(),
             release_version: None,
             cef_version: None,
@@ -2627,7 +2634,7 @@ fn retained_persistence_refuses_overwriting_changed_bytes_and_allows_identical_e
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn crash_after_persist_before_sqlite_success_recovers_and_reconciles_station_and_technician(
+async fn crash_after_persist_before_sqlite_success_recovers_and_reconciles_conn_server_and_agent(
     app: Application,
 ) {
     let agent = make_unified_agent(happy_unified_mini_handler(
@@ -2644,13 +2651,13 @@ async fn crash_after_persist_before_sqlite_success_recovers_and_reconciles_stati
 
     let cases: Vec<(SignArtifactRequest, &[u8], &[u8], &str)> = vec![
         (
-            sample_station_artifact_request("crash-window-station-1"),
+            sample_conn_server_artifact_request("crash-window-conn-server-1"),
             UNSIGNED_ZIP,
             SIGNED_ZIP,
             "signed.zip",
         ),
         (
-            sample_technician_request("crash-window-tech-1"),
+            sample_agent_request("crash-window-tech-1"),
             UNSIGNED_TAR_GZ,
             SIGNED_TAR_GZ,
             "signed.tar.gz",
@@ -2692,7 +2699,7 @@ async fn crash_after_persist_before_sqlite_success_recovers_and_reconciles_stati
         .await
         .expect("rewind update");
 
-        // Simulate Gateway restart: `operations::resume` marks the running Operation as terminal
+        // Simulate Hub restart: `operations::resume` marks the running Operation as terminal
         // `failed` with `operation.interrupted` while preserving the pending SQLite commitment.
         operations::resume(&s, |_, _| None)
             .await
@@ -2810,7 +2817,7 @@ async fn crash_recovery_refuses_forged_bindings_restore_missing_tampered_and_amb
     let temp = tempfile::tempdir().expect("tempdir");
     let store = temp.path().join("crash-refusal-store");
 
-    let req = sample_technician_request("crash-refusal-tech-1");
+    let req = sample_agent_request("crash-refusal-tech-1");
     let initial = sign_artifact_retained_bytes(&s, &caller, req.clone(), UNSIGNED_TAR_GZ, &store)
         .await
         .expect("initial retained signing succeeds");
@@ -2890,7 +2897,7 @@ async fn crash_recovery_refuses_forged_bindings_restore_missing_tampered_and_amb
     .await;
     let forged_tar_gz = b"\x1f\x8b\x08\x00attacker-forged-unsigned-orbit-agent-payload";
     let forged_receipt = SignReceipt::Binary(BinarySignReceipt {
-        binary: ApprovedBinary::DarwinTechnician.into(),
+        binary: ApprovedBinary::DarwinAgent.into(),
         binary_name: "orbit-agent".into(),
         identifier: "dev.hardimpact.orbit.agent".into(),
         team_id: TRUSTED_TEAM_ID.into(),
@@ -2911,7 +2918,7 @@ async fn crash_recovery_refuses_forged_bindings_restore_missing_tampered_and_amb
         idempotency_key: req.idempotency_key.clone(),
         fingerprint: rec.fingerprint.clone(),
         policy: "darwin-technician".into(),
-        target: RetainedTarget::darwin_technician(),
+        target: RetainedTarget::darwin_agent(),
         repository: APPROVED_REPOSITORY.into(),
         release_version: None,
         cef_version: None,
@@ -2992,7 +2999,7 @@ async fn crash_recovery_refuses_forged_bindings_restore_missing_tampered_and_amb
         Status::Failed
     );
 
-    // 5. Agent-reported `operation.interrupted` (non-Gateway-restart message) MUST NEVER recover.
+    // 5. Agent-reported `operation.interrupted` (non-Hub-restart message) MUST NEVER recover.
     set_interrupted_state(
         Some(&pending_result),
         operations::interrupt::CODE,
@@ -3034,7 +3041,7 @@ async fn crash_recovery_refuses_forged_bindings_restore_missing_tampered_and_amb
     .await;
     let other_commit_req = SignArtifactRequest::new(
         ApprovedBinaryRelease::new(
-            BinaryTarget::DarwinTechnician,
+            BinaryTarget::DarwinAgent,
             APPROVED_REPOSITORY,
             OTHER_COMMIT,
             sha256_hex(UNSIGNED_TAR_GZ),
@@ -3059,7 +3066,7 @@ async fn crash_recovery_refuses_forged_bindings_restore_missing_tampered_and_amb
 }
 
 #[test]
-fn chromium_static_policy_and_binding_validation_stay_closed_and_independent_of_commander() {
+fn chromium_static_policy_and_binding_validation_stay_closed_and_independent_of_conn_mac() {
     let policy = ChromiumTarget::CefFrameworkArm64.policy();
     assert_eq!(policy.id, "chromium-cef-arm64");
     assert_eq!(policy.repository, APPROVED_REPOSITORY);
@@ -3090,18 +3097,18 @@ fn chromium_static_policy_and_binding_validation_stay_closed_and_independent_of_
         .verify_requirements()
         .expect("static Chromium CEF policy invariants hold");
 
-    // Commander requires a Hub-verified SignedCefRuntimeBinding via new_commander; bare
+    // Conn requires a Hub-verified SignedCefRuntimeBinding via new_conn_mac; bare
     // ApprovedRelease::new(ReleaseTarget::Commander, ...) stays refused fail-closed.
-    assert!(ReleaseTarget::Commander.is_release_signing_enabled());
-    let commander_err = ApprovedRelease::new(
-        ReleaseTarget::Commander,
+    assert!(ReleaseTarget::ConnMac.is_release_signing_enabled());
+    let conn_mac_err = ApprovedRelease::new(
+        ReleaseTarget::ConnMac,
         APPROVED_REPOSITORY,
         "0.7.8",
         SAMPLE_COMMIT,
         sha256_hex(UNSIGNED_ZIP),
     )
     .unwrap_err();
-    assert_eq!(commander_err.code(), error_code::POLICY_VIOLATION);
+    assert_eq!(conn_mac_err.code(), error_code::POLICY_VIOLATION);
 
     let pinned_a = ApprovedChromiumRelease::new(SAMPLE_COMMIT).expect("valid pinned Chromium");
     let pinned_b = ApprovedChromiumRelease::new(OTHER_COMMIT).expect("valid pinned Chromium");
@@ -3459,7 +3466,7 @@ async fn chromium_interrupted_retained_crash_recovery_reconciles_across_commits_
     .expect("initial Chromium signing succeeds");
     let op_id = initial.signed.operation.id;
 
-    // Simulate Gateway restart right after retained ZIP persisted and pending commitment wrote,
+    // Simulate Hub restart right after retained ZIP persisted and pending commitment wrote,
     // before final `Status::Succeeded` update committed.
     let mut pending_result = initial
         .signed
@@ -3525,16 +3532,16 @@ fn other_signed_cef_binding() -> SignedCefRuntimeBinding {
         .expect("valid alternate signed CEF binding")
 }
 
-fn approved_commander(bytes: &[u8], cef: SignedCefRuntimeBinding) -> ApprovedRelease {
-    approved_commander_with_layout(bytes, cef, COMMANDER_FLAT_CEF_HELPERS)
+fn approved_conn_mac(bytes: &[u8], cef: SignedCefRuntimeBinding) -> ApprovedRelease {
+    approved_conn_mac_with_layout(bytes, cef, CONN_MAC_FLAT_CEF_HELPERS)
 }
 
-fn approved_commander_with_layout(
+fn approved_conn_mac_with_layout(
     bytes: &[u8],
     cef: SignedCefRuntimeBinding,
     helpers: &[ApprovedHelper],
 ) -> ApprovedRelease {
-    ApprovedRelease::new_commander(
+    ApprovedRelease::new_conn_mac(
         APPROVED_REPOSITORY,
         "0.7.8",
         SAMPLE_COMMIT,
@@ -3542,24 +3549,23 @@ fn approved_commander_with_layout(
         cef,
         helpers,
     )
-    .expect("valid approved Commander release")
+    .expect("valid approved Conn release")
 }
 
-fn sample_commander_request(key: &str, cef: SignedCefRuntimeBinding) -> SignArtifactRequest {
-    SignArtifactRequest::new(approved_commander(UNSIGNED_ZIP, cef), key)
-        .expect("valid Commander request")
+fn sample_conn_mac_request(key: &str, cef: SignedCefRuntimeBinding) -> SignArtifactRequest {
+    SignArtifactRequest::new(approved_conn_mac(UNSIGNED_ZIP, cef), key).expect("valid Conn request")
 }
 
 #[test]
-fn commander_approval_requires_valid_signed_cef_binding_and_preserves_existing_fingerprints() {
+fn conn_mac_approval_requires_valid_signed_cef_binding_and_preserves_existing_fingerprints() {
     let cef = sample_signed_cef_binding();
-    let commander = approved_commander(UNSIGNED_ZIP, cef.clone());
-    assert_eq!(commander.target(), ReleaseTarget::Commander);
-    assert_eq!(commander.signed_cef_runtime(), Some(&cef));
+    let conn_mac = approved_conn_mac(UNSIGNED_ZIP, cef.clone());
+    assert_eq!(conn_mac.target(), ReleaseTarget::ConnMac);
+    assert_eq!(conn_mac.signed_cef_runtime(), Some(&cef));
 
-    // Bare ApprovedRelease::new refuses Commander fail-closed without a signed CEF binding.
+    // Bare ApprovedRelease::new refuses Conn fail-closed without a signed CEF binding.
     let err = ApprovedRelease::new(
-        ReleaseTarget::Commander,
+        ReleaseTarget::ConnMac,
         APPROVED_REPOSITORY,
         "0.7.8",
         SAMPLE_COMMIT,
@@ -3569,7 +3575,7 @@ fn commander_approval_requires_valid_signed_cef_binding_and_preserves_existing_f
     assert_eq!(err.code(), error_code::POLICY_VIOLATION);
 
     // Invalid signed CEF bindings (upstream digest, placeholder, out-of-bounds size, wrong
-    // version/platform) fail closed on new_commander.
+    // version/platform) fail closed on new_conn_mac.
     for bad in [
         SignedCefRuntimeBinding {
             cef_version: "156.0.99".into(),
@@ -3596,62 +3602,62 @@ fn commander_approval_requires_valid_signed_cef_binding_and_preserves_existing_f
             ..cef.clone()
         },
     ] {
-        let err = ApprovedRelease::new_commander(
+        let err = ApprovedRelease::new_conn_mac(
             APPROVED_REPOSITORY,
             "0.7.8",
             SAMPLE_COMMIT,
             sha256_hex(UNSIGNED_ZIP),
             bad,
-            COMMANDER_FLAT_CEF_HELPERS,
+            CONN_MAC_FLAT_CEF_HELPERS,
         )
         .unwrap_err();
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
         assert_eq!(err.http_status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
-    // Commander fingerprint commits to signed_cef_runtime.
+    // Conn fingerprint commits to signed_cef_runtime.
     let fp_a = artifact_fingerprint(
-        &ApprovedArtifact::App(approved_commander(UNSIGNED_ZIP, cef)),
+        &ApprovedArtifact::App(approved_conn_mac(UNSIGNED_ZIP, cef)),
         sha256_hex(UNSIGNED_ZIP).as_str(),
         UNSIGNED_ZIP.len() as u64,
     );
     let fp_b = artifact_fingerprint(
-        &ApprovedArtifact::App(approved_commander(UNSIGNED_ZIP, other_signed_cef_binding())),
+        &ApprovedArtifact::App(approved_conn_mac(UNSIGNED_ZIP, other_signed_cef_binding())),
         sha256_hex(UNSIGNED_ZIP).as_str(),
         UNSIGNED_ZIP.len() as u64,
     );
     assert_ne!(fp_a, fp_b);
 
-    // Station fingerprint MUST stay bit-for-bit identical to the legacy pre-Commander schema
+    // Conn Server fingerprint MUST stay bit-for-bit identical to the legacy pre-Conn schema
     // (no signed_cef_runtime key serialized).
-    let station = approved_station(UNSIGNED_ZIP);
-    assert!(station.signed_cef_runtime().is_none());
-    let station_sha = sha256_hex(UNSIGNED_ZIP);
-    let station_fp = artifact_fingerprint(
-        &ApprovedArtifact::App(station),
-        station_sha.as_str(),
+    let conn_server = approved_conn_server(UNSIGNED_ZIP);
+    assert!(conn_server.signed_cef_runtime().is_none());
+    let conn_server_sha = sha256_hex(UNSIGNED_ZIP);
+    let conn_server_fp = artifact_fingerprint(
+        &ApprovedArtifact::App(conn_server),
+        conn_server_sha.as_str(),
         UNSIGNED_ZIP.len() as u64,
     );
-    let legacy_station_payload = serde_json::to_vec(&json!({
+    let legacy_conn_server_payload = serde_json::to_vec(&json!({
         "scope": action::MACOS_APP_SIGN,
         "policy": "agent-station",
         "bundle": "station",
         "repository": APPROVED_REPOSITORY,
         "release_version": "0.7.8",
         "source_commit": SAMPLE_COMMIT,
-        "input_sha256": station_sha.as_str(),
+        "input_sha256": conn_server_sha.as_str(),
         "input_bytes": UNSIGNED_ZIP.len() as u64,
     }))
     .expect("legacy payload");
-    let expected_legacy_fp = HEXLOWER.encode(&Sha256::digest(&legacy_station_payload));
+    let expected_legacy_fp = HEXLOWER.encode(&Sha256::digest(&legacy_conn_server_payload));
     assert_eq!(
-        station_fp, expected_legacy_fp,
-        "Station fingerprint must remain bit-for-bit compatible with prior operations"
+        conn_server_fp, expected_legacy_fp,
+        "Conn Server fingerprint must remain bit-for-bit compatible with prior operations"
     );
 }
 
 #[test]
-fn commander_release_binds_exactly_one_helper_layout_into_order_and_operation_input() {
+fn conn_mac_release_binds_exactly_one_helper_layout_into_order_and_operation_input() {
     let cef = sample_signed_cef_binding();
     let input = InputArchive {
         object: ObjectKey::parse("in-object").expect("key"),
@@ -3660,21 +3666,21 @@ fn commander_release_binds_exactly_one_helper_layout_into_order_and_operation_in
     };
     let output = ObjectKey::parse("out-object").expect("key");
     for layout in [
-        COMMANDER_FLAT_CEF_HELPERS,
-        COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
-        COMMANDER_NESTED_CEF_HOST_HELPERS,
-        COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+        CONN_MAC_FLAT_CEF_HELPERS,
+        CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+        CONN_MAC_NESTED_CEF_HOST_HELPERS,
+        CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
     ] {
         // Helper order in the caller's set is not significant; the release binds the canonical
         // inside-out layout.
         let mut reversed = layout.to_vec();
         reversed.reverse();
-        let release = approved_commander_with_layout(UNSIGNED_ZIP, cef.clone(), &reversed);
+        let release = approved_conn_mac_with_layout(UNSIGNED_ZIP, cef.clone(), &reversed);
         assert_eq!(release.helpers(), layout);
         let artifact = ApprovedArtifact::App(release);
         let order = build_sign_order(&artifact, input.clone(), output.clone());
         let SignOrder::App(app_order) = &order else {
-            panic!("Commander builds an app order");
+            panic!("Conn builds an app order");
         };
         assert_eq!(app_order.helpers, layout);
         validate_sign_order(&artifact, &order).expect("order matches approved release");
@@ -3693,9 +3699,9 @@ fn commander_release_binds_exactly_one_helper_layout_into_order_and_operation_in
     // Mixed, incomplete, extra, or duplicate helper sets are refused fail-closed.
     for bad in [
         vec![],
-        [COMMANDER_FLAT_CEF_HELPERS, &[ApprovedHelper::ConnCefHost]].concat(),
+        [CONN_MAC_FLAT_CEF_HELPERS, &[ApprovedHelper::ConnCefHost]].concat(),
         [
-            COMMANDER_FLAT_CEF_HELPERS,
+            CONN_MAC_FLAT_CEF_HELPERS,
             &[
                 ApprovedHelper::ConnCefHostHelper,
                 ApprovedHelper::ConnCefHostRenderer,
@@ -3703,46 +3709,46 @@ fn commander_release_binds_exactly_one_helper_layout_into_order_and_operation_in
             ],
         ]
         .concat(),
-        COMMANDER_NESTED_CEF_HOST_HELPERS[..4].to_vec(),
+        CONN_MAC_NESTED_CEF_HOST_HELPERS[..4].to_vec(),
         [
-            COMMANDER_NESTED_CEF_HOST_HELPERS,
+            CONN_MAC_NESTED_CEF_HOST_HELPERS,
             &[ApprovedHelper::RemoteControlHelper],
         ]
         .concat(),
         [
-            COMMANDER_NESTED_CEF_HOST_HELPERS,
+            CONN_MAC_NESTED_CEF_HOST_HELPERS,
             &[ApprovedHelper::ConnCefHost],
         ]
         .concat(),
         // conn-panel-service only ever completes a full flat or nested layout.
         vec![ApprovedHelper::ConnPanelService],
         [
-            &COMMANDER_FLAT_CEF_HELPERS[..3],
+            &CONN_MAC_FLAT_CEF_HELPERS[..3],
             &[ApprovedHelper::ConnPanelService],
         ]
         .concat(),
         [
-            &COMMANDER_NESTED_CEF_HOST_HELPERS[..4],
+            &CONN_MAC_NESTED_CEF_HOST_HELPERS[..4],
             &[ApprovedHelper::ConnPanelService],
         ]
         .concat(),
         [
-            COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+            CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
             &[ApprovedHelper::ConnPanelService],
         ]
         .concat(),
         [
-            COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+            CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
             &[ApprovedHelper::ConnCefHost],
         ]
         .concat(),
         [
-            COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+            CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
             &[ApprovedHelper::ConnCefHelper],
         ]
         .concat(),
     ] {
-        let err = ApprovedRelease::new_commander(
+        let err = ApprovedRelease::new_conn_mac(
             APPROVED_REPOSITORY,
             "0.7.8",
             SAMPLE_COMMIT,
@@ -3756,7 +3762,7 @@ fn commander_release_binds_exactly_one_helper_layout_into_order_and_operation_in
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn commander_retained_signing_carries_signed_cef_end_to_end_replays_and_conflicts_on_cef_change(
+async fn conn_mac_retained_signing_carries_signed_cef_end_to_end_replays_and_conflicts_on_cef_change(
     app: Application,
 ) {
     let agent = make_unified_agent(happy_unified_mini_handler(
@@ -3768,19 +3774,19 @@ async fn commander_retained_signing_carries_signed_cef_end_to_end_replays_and_co
     register_mini(&agent, "macos", true, true).await;
     let caller = hub_caller(&s).await.expect("hub caller");
     let temp = tempfile::tempdir().expect("tempdir");
-    let store = temp.path().join("commander-retained-store");
+    let store = temp.path().join("conn-mac-retained-store");
 
     let cef = sample_signed_cef_binding();
-    let key = "commander-retained-1";
+    let key = "conn-mac-retained-1";
     let first = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_commander_request(key, cef.clone()),
+        sample_conn_mac_request(key, cef.clone()),
         UNSIGNED_ZIP,
         &store,
     )
     .await
-    .expect("Commander retained signing succeeds with verified signed CEF binding");
+    .expect("Conn retained signing succeeds with verified signed CEF binding");
 
     assert_eq!(first.outcome, RetainedOutcome::Signed);
     assert_eq!(first.signed.archive, SIGNED_ZIP);
@@ -3822,12 +3828,12 @@ async fn commander_retained_signing_carries_signed_cef_end_to_end_replays_and_co
     let replayed = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_commander_request(key, cef.clone()),
+        sample_conn_mac_request(key, cef.clone()),
         UNSIGNED_ZIP,
         &store,
     )
     .await
-    .expect("identical Commander replay succeeds");
+    .expect("identical Conn replay succeeds");
     assert_eq!(replayed.outcome, RetainedOutcome::Replayed);
     assert_eq!(replayed.signed.operation.id, first.signed.operation.id);
     assert_eq!(replayed.signed.archive, SIGNED_ZIP);
@@ -3837,7 +3843,7 @@ async fn commander_retained_signing_carries_signed_cef_end_to_end_replays_and_co
     let conflict = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_commander_request(key, other_signed_cef_binding()),
+        sample_conn_mac_request(key, other_signed_cef_binding()),
         UNSIGNED_ZIP,
         &store,
     )
@@ -3860,7 +3866,7 @@ async fn commander_retained_signing_carries_signed_cef_end_to_end_replays_and_co
     let tampered_err = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_commander_request(key, cef.clone()),
+        sample_conn_mac_request(key, cef.clone()),
         UNSIGNED_ZIP,
         &store,
     )
@@ -3869,7 +3875,7 @@ async fn commander_retained_signing_carries_signed_cef_end_to_end_replays_and_co
     assert_eq!(tampered_err.code(), error_code::OUTPUT_MISMATCH);
     assert_eq!(agent.runs().len(), 1);
 
-    // Restore authentic binding.json and verify interrupted Commander retained signing reconciles
+    // Restore authentic binding.json and verify interrupted Conn retained signing reconciles
     // cleanly without re-dispatching to mini.
     std::fs::write(
         &first.retained.binding,
@@ -3904,30 +3910,30 @@ async fn commander_retained_signing_carries_signed_cef_end_to_end_replays_and_co
     let recovered = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_commander_request(key, cef),
+        sample_conn_mac_request(key, cef),
         UNSIGNED_ZIP,
         &store,
     )
     .await
-    .expect("interrupted Commander retained signing reconciles cleanly");
+    .expect("interrupted Conn retained signing reconciles cleanly");
     assert_eq!(recovered.outcome, RetainedOutcome::Replayed);
     assert_eq!(recovered.signed.operation.status, Status::Succeeded);
     assert_eq!(recovered.signed.archive, SIGNED_ZIP);
     assert_eq!(agent.runs().len(), 1);
 
-    // Station retained signing keeps signed_cef_runtime absent from Operation input/result and
-    // binding.json (backwards compatible with prior Station operations).
-    let station_res = sign_artifact_retained_bytes(
+    // Conn Server retained signing keeps signed_cef_runtime absent from Operation input/result and
+    // binding.json (backwards compatible with prior Conn Server operations).
+    let conn_server_res = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_station_artifact_request("station-no-cef-field-1"),
+        sample_conn_server_artifact_request("conn-server-no-cef-field-1"),
         UNSIGNED_ZIP,
         &store,
     )
     .await
-    .expect("Station retained signing succeeds");
+    .expect("Conn Server retained signing succeeds");
     assert!(
-        station_res
+        conn_server_res
             .signed
             .operation
             .input
@@ -3935,7 +3941,7 @@ async fn commander_retained_signing_carries_signed_cef_end_to_end_replays_and_co
             .is_none()
     );
     assert!(
-        station_res
+        conn_server_res
             .signed
             .operation
             .result
@@ -3943,29 +3949,29 @@ async fn commander_retained_signing_carries_signed_cef_end_to_end_replays_and_co
             .and_then(|v| v.get("signed_cef_runtime"))
             .is_none()
     );
-    let station_binding: Value = serde_json::from_slice(
-        &std::fs::read(&station_res.retained.binding).expect("read station binding"),
+    let conn_server_binding: Value = serde_json::from_slice(
+        &std::fs::read(&conn_server_res.retained.binding).expect("read Conn Server binding"),
     )
-    .expect("parse station binding");
-    assert!(station_binding.get("signed_cef_runtime").is_none());
+    .expect("parse Conn Server binding");
+    assert!(conn_server_binding.get("signed_cef_runtime").is_none());
     assert!(
-        station_binding["receipt"]
+        conn_server_binding["receipt"]
             .get("signed_cef_runtime")
             .is_none()
     );
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn commander_and_station_receipt_validation_enforce_exact_signed_cef_presence_and_match(
+async fn conn_mac_and_conn_server_receipt_validation_enforce_exact_signed_cef_presence_and_match(
     app: Application,
 ) {
     #[derive(Clone, Copy)]
     enum CefReceiptFault {
-        MissingForCommander,
-        MismatchedForCommander,
-        InjectedForStation,
+        MissingForConnMac,
+        MismatchedForConnMac,
+        InjectedForConnServer,
     }
-    let fault = Arc::new(Mutex::new(CefReceiptFault::MissingForCommander));
+    let fault = Arc::new(Mutex::new(CefReceiptFault::MissingForConnMac));
     let fault_for_cb = Arc::clone(&fault);
     let agent = make_unified_agent(move |agent, node, order| {
         let SignOrder::App(app_order) = order else {
@@ -3978,9 +3984,9 @@ async fn commander_and_station_receipt_validation_enforce_exact_signed_cef_prese
             SIGNED_ZIP.to_vec(),
         );
         let signed_cef_runtime = match *fault_for_cb.lock().expect("fault lock") {
-            CefReceiptFault::MissingForCommander => None,
-            CefReceiptFault::MismatchedForCommander => Some(other_signed_cef_binding()),
-            CefReceiptFault::InjectedForStation => Some(sample_signed_cef_binding()),
+            CefReceiptFault::MissingForConnMac => None,
+            CefReceiptFault::MismatchedForConnMac => Some(other_signed_cef_binding()),
+            CefReceiptFault::InjectedForConnServer => Some(sample_signed_cef_binding()),
         };
         let receipt = AppSignReceipt {
             bundle: app_order.bundle.clone(),
@@ -4001,16 +4007,16 @@ async fn commander_and_station_receipt_validation_enforce_exact_signed_cef_prese
     register_mini(&agent, "macos", true, true).await;
     let caller = hub_caller(&s).await.expect("hub caller");
     let temp = tempfile::tempdir().expect("tempdir");
-    let store = temp.path().join("commander-receipt-fault-store");
+    let store = temp.path().join("conn-mac-receipt-fault-store");
 
     let cef = sample_signed_cef_binding();
 
-    // 1. Commander receipt omitting signed_cef_runtime -> BAD_RECEIPT.
-    *fault.lock().expect("fault lock") = CefReceiptFault::MissingForCommander;
+    // 1. Conn receipt omitting signed_cef_runtime -> BAD_RECEIPT.
+    *fault.lock().expect("fault lock") = CefReceiptFault::MissingForConnMac;
     let err = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_commander_request("cmd-bad-receipt-missing-cef", cef.clone()),
+        sample_conn_mac_request("cmd-bad-receipt-missing-cef", cef.clone()),
         UNSIGNED_ZIP,
         &store,
     )
@@ -4019,12 +4025,12 @@ async fn commander_and_station_receipt_validation_enforce_exact_signed_cef_prese
     assert_eq!(err.code(), error_code::BAD_RECEIPT);
     assert_eq!(agent.stored_object_count(), 0);
 
-    // 2. Commander receipt with mismatched signed_cef_runtime -> BAD_RECEIPT.
-    *fault.lock().expect("fault lock") = CefReceiptFault::MismatchedForCommander;
+    // 2. Conn receipt with mismatched signed_cef_runtime -> BAD_RECEIPT.
+    *fault.lock().expect("fault lock") = CefReceiptFault::MismatchedForConnMac;
     let err = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_commander_request("cmd-bad-receipt-wrong-cef", cef),
+        sample_conn_mac_request("cmd-bad-receipt-wrong-cef", cef),
         UNSIGNED_ZIP,
         &store,
     )
@@ -4033,12 +4039,12 @@ async fn commander_and_station_receipt_validation_enforce_exact_signed_cef_prese
     assert_eq!(err.code(), error_code::BAD_RECEIPT);
     assert_eq!(agent.stored_object_count(), 0);
 
-    // 3. Station receipt injecting signed_cef_runtime -> BAD_RECEIPT.
-    *fault.lock().expect("fault lock") = CefReceiptFault::InjectedForStation;
+    // 3. Conn Server receipt injecting signed_cef_runtime -> BAD_RECEIPT.
+    *fault.lock().expect("fault lock") = CefReceiptFault::InjectedForConnServer;
     let err = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_station_artifact_request("station-bad-receipt-injected-cef"),
+        sample_conn_server_artifact_request("conn-server-bad-receipt-injected-cef"),
         UNSIGNED_ZIP,
         &store,
     )
@@ -4049,7 +4055,7 @@ async fn commander_and_station_receipt_validation_enforce_exact_signed_cef_prese
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_signature_and_boundaries(
+async fn lookup_retained_darwin_agent_verifies_archive_vs_binary_digest_signature_and_boundaries(
     app: Application,
 ) {
     let agent = make_unified_agent(happy_unified_mini_handler(
@@ -4064,20 +4070,20 @@ async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_sig
     let temp = tempfile::tempdir().expect("tempdir");
     let store = temp.path().join("tech-lookup-store");
 
-    // Sign and durably retain Darwin Technician for SAMPLE_COMMIT.
-    let req = sample_technician_request("auto:darwin-technician:lookup-valid");
+    // Sign and durably retain Darwin Agent for SAMPLE_COMMIT.
+    let req = sample_agent_request("auto:darwin-technician:lookup-valid");
     let retained = sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_TAR_GZ, &store)
         .await
-        .expect("retained technician signing succeeds");
+        .expect("retained Orbit Agent signing succeeds");
     assert_eq!(agent.runs().len(), 1);
 
     // Take `mini` offline to prove lookup is strictly local, read-only, and never re-signs.
     s.presence.forget(SIGNING_HOST);
 
-    let found = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+    let found = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
         .await
         .expect("lookup succeeds")
-        .expect("confirmed retained Darwin Technician found");
+        .expect("confirmed retained Darwin Agent found");
     assert_eq!(found.operation_id(), retained.signed.operation.id);
     assert_eq!(found.policy_id(), "darwin-technician");
     assert!(!found.is_app_bundle());
@@ -4097,7 +4103,7 @@ async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_sig
 
     // Static policy binds identifier, binary name, certificate class, OIDs, and DR.
     let policy = found.binary_policy().expect("legacy binary policy");
-    assert_eq!(policy.binary, ApprovedBinary::DarwinTechnician);
+    assert_eq!(policy.binary, ApprovedBinary::DarwinAgent);
     assert_eq!(policy.binary_name(), "orbit-agent");
     assert_eq!(policy.identifier(), "dev.hardimpact.orbit.agent");
     assert_eq!(policy.certificate_class, APPROVED_CERTIFICATE_CLASS);
@@ -4108,7 +4114,7 @@ async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_sig
     );
     assert_eq!(
         policy.designated_requirement(TRUSTED_TEAM_ID),
-        BinaryTarget::DarwinTechnician
+        BinaryTarget::DarwinAgent
             .policy()
             .designated_requirement(TRUSTED_TEAM_ID)
     );
@@ -4131,7 +4137,7 @@ async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_sig
         node: SIGNING_HOST.into(),
         idempotency_scope: "10.44.0.20 2026-01-01".into(),
     };
-    let err = lookup_retained_darwin_technician(&s, &non_hub, SAMPLE_COMMIT, &store)
+    let err = lookup_retained_darwin_agent(&s, &non_hub, SAMPLE_COMMIT, &store)
         .await
         .unwrap_err();
     assert_eq!(err.code(), error_code::CALLER_FORBIDDEN);
@@ -4139,25 +4145,23 @@ async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_sig
 
     // Malformed source SHAs and unsafe storage_root paths fail validation.
     for bad_commit in ["", "0123456789abcdef", &"A".repeat(40), &"z".repeat(40)] {
-        let err = lookup_retained_darwin_technician(&s, &caller, bad_commit, &store)
+        let err = lookup_retained_darwin_agent(&s, &caller, bad_commit, &store)
             .await
             .unwrap_err();
         assert_eq!(err.code(), error_code::VALIDATION_FAILED);
     }
-    let err =
-        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, Path::new("relative/store"))
-            .await
-            .unwrap_err();
+    let err = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, Path::new("relative/store"))
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), error_code::VALIDATION_FAILED);
-    let err =
-        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, Path::new("/tmp/../store"))
-            .await
-            .unwrap_err();
+    let err = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, Path::new("/tmp/../store"))
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), error_code::VALIDATION_FAILED);
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn lookup_retained_darwin_technician_ignores_other_products_commits_and_missing_success(
+async fn lookup_retained_darwin_agent_ignores_other_products_commits_and_missing_success(
     app: Application,
 ) {
     let agent = make_unified_agent(happy_unified_mini_handler(
@@ -4173,7 +4177,7 @@ async fn lookup_retained_darwin_technician_ignores_other_products_commits_and_mi
     let nonexistent_store = temp.path().join("never-created-store");
 
     // 1. Empty DB -> Ok(None) and never creates storage_root.
-    let none = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &nonexistent_store)
+    let none = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &nonexistent_store)
         .await
         .expect("empty lookup succeeds");
     assert!(none.is_none());
@@ -4182,17 +4186,17 @@ async fn lookup_retained_darwin_technician_ignores_other_products_commits_and_mi
         "read-only lookup must not create storage_root"
     );
 
-    // 2. Different products (AgentStation + Chromium) retained on SAMPLE_COMMIT -> Ok(None).
+    // 2. Different products (ConnServer + Chromium) retained on SAMPLE_COMMIT -> Ok(None).
     let store = temp.path().join("mixed-product-store");
     sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_station_artifact_request("station-same-commit"),
+        sample_conn_server_artifact_request("conn-server-same-commit"),
         UNSIGNED_ZIP,
         &store,
     )
     .await
-    .expect("station retained signing");
+    .expect("Conn Server retained signing");
     sign_artifact_retained_bytes(
         &s,
         &caller,
@@ -4203,17 +4207,17 @@ async fn lookup_retained_darwin_technician_ignores_other_products_commits_and_mi
     .await
     .expect("chromium retained signing");
     assert!(
-        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
             .await
             .expect("lookup with other products succeeds")
             .is_none(),
-        "AgentStation and Chromium retained outputs must not satisfy Darwin Technician lookup"
+        "AgentStation and Chromium retained outputs must not satisfy Darwin Agent lookup"
     );
 
-    // 3. Retained Darwin Technician on OTHER_COMMIT does not match SAMPLE_COMMIT.
+    // 3. Retained Darwin Agent on OTHER_COMMIT does not match SAMPLE_COMMIT.
     let other_commit_req = SignArtifactRequest::new(
         ApprovedBinaryRelease::new(
-            BinaryTarget::DarwinTechnician,
+            BinaryTarget::DarwinAgent,
             APPROVED_REPOSITORY,
             OTHER_COMMIT,
             sha256_hex(UNSIGNED_TAR_GZ),
@@ -4227,12 +4231,12 @@ async fn lookup_retained_darwin_technician_ignores_other_products_commits_and_mi
             .await
             .expect("other commit signing");
     assert!(
-        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
             .await
             .expect("lookup different commit")
             .is_none()
     );
-    let found_other = lookup_retained_darwin_technician(&s, &caller, OTHER_COMMIT, &store)
+    let found_other = lookup_retained_darwin_agent(&s, &caller, OTHER_COMMIT, &store)
         .await
         .expect("lookup matching other commit")
         .expect("other commit found");
@@ -4242,7 +4246,7 @@ async fn lookup_retained_darwin_technician_ignores_other_products_commits_and_mi
     );
     assert_eq!(found_other.source_commit(), OTHER_COMMIT);
 
-    // 4. Non-succeeded Darwin Technician records (queued, running, cancelled, failed) -> Ok(None).
+    // 4. Non-succeeded Darwin Agent records (queued, running, cancelled, failed) -> Ok(None).
     let insert_unconfirmed = |status: &'static str, error_code: Option<&'static str>| {
         let params = json!({
             "policy": "darwin-technician",
@@ -4286,17 +4290,17 @@ async fn lookup_retained_darwin_technician_ignores_other_products_commits_and_mi
     insert_unconfirmed("failed", Some(error_code::SIGN_FAILED)).await;
     insert_unconfirmed("failed", Some(error_code::SESSION_UNAVAILABLE)).await;
     assert!(
-        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
             .await
             .expect("unconfirmed ops return None")
             .is_none()
     );
 
-    // 5. Ephemeral-only succeeded Darwin Technician (never retained) fails closed with 410.
+    // 5. Ephemeral-only succeeded Darwin Agent (never retained) fails closed with 410.
     let commit_ephemeral = "1111111111111111111111111111111111111111";
     let eph_req = SignArtifactRequest::new(
         ApprovedBinaryRelease::new(
-            BinaryTarget::DarwinTechnician,
+            BinaryTarget::DarwinAgent,
             APPROVED_REPOSITORY,
             commit_ephemeral,
             sha256_hex(UNSIGNED_TAR_GZ),
@@ -4308,7 +4312,7 @@ async fn lookup_retained_darwin_technician_ignores_other_products_commits_and_mi
     let eph_signed = sign_artifact_bytes(&s, &caller, eph_req, UNSIGNED_TAR_GZ)
         .await
         .expect("ephemeral signing");
-    let err = lookup_retained_darwin_technician(&s, &caller, commit_ephemeral, &store)
+    let err = lookup_retained_darwin_agent(&s, &caller, commit_ephemeral, &store)
         .await
         .unwrap_err();
     assert_eq!(err.code(), error_code::ARTIFACT_NOT_RETAINED);
@@ -4320,9 +4324,7 @@ async fn lookup_retained_darwin_technician_ignores_other_products_commits_and_mi
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn lookup_retained_darwin_technician_handles_environmental_and_crash_recovery(
-    app: Application,
-) {
+async fn lookup_retained_darwin_agent_handles_environmental_and_crash_recovery(app: Application) {
     let attempt = Arc::new(Mutex::new(0u32));
     let attempt_for_cb = Arc::clone(&attempt);
     let agent = make_unified_agent(move |agent, node, order| {
@@ -4387,7 +4389,7 @@ async fn lookup_retained_darwin_technician_handles_environmental_and_crash_recov
     let err0 = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_technician_request(&key0),
+        sample_agent_request(&key0),
         UNSIGNED_TAR_GZ,
         &store,
     )
@@ -4398,7 +4400,7 @@ async fn lookup_retained_darwin_technician_handles_environmental_and_crash_recov
     let err1 = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_technician_request(&key1),
+        sample_agent_request(&key1),
         UNSIGNED_TAR_GZ,
         &store,
     )
@@ -4408,7 +4410,7 @@ async fn lookup_retained_darwin_technician_handles_environmental_and_crash_recov
 
     // Before slot :r2 succeeds, lookup returns Ok(None).
     assert!(
-        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
             .await
             .expect("lookup before recovery succeeds")
             .is_none()
@@ -4417,7 +4419,7 @@ async fn lookup_retained_darwin_technician_handles_environmental_and_crash_recov
     let recovered_slot = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_technician_request(&key2),
+        sample_agent_request(&key2),
         UNSIGNED_TAR_GZ,
         &store,
     )
@@ -4427,7 +4429,7 @@ async fn lookup_retained_darwin_technician_handles_environmental_and_crash_recov
 
     // Take `mini` offline and verify lookup finds the confirmed :r2 retained output.
     s.presence.forget(SIGNING_HOST);
-    let found = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+    let found = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
         .await
         .expect("lookup after environmental recovery succeeds")
         .expect("confirmed :r2 retained artifact found");
@@ -4468,7 +4470,7 @@ async fn lookup_retained_darwin_technician_handles_environmental_and_crash_recov
     .expect("apply interrupted state");
 
     assert!(
-        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
             .await
             .expect("unreconciled retained_pending returns None")
             .is_none(),
@@ -4483,7 +4485,7 @@ async fn lookup_retained_darwin_technician_handles_environmental_and_crash_recov
     let reconciled = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_technician_request(&key2),
+        sample_agent_request(&key2),
         UNSIGNED_TAR_GZ,
         &store,
     )
@@ -4492,7 +4494,7 @@ async fn lookup_retained_darwin_technician_handles_environmental_and_crash_recov
     assert_eq!(reconciled.outcome, RetainedOutcome::Replayed);
     assert_eq!(reconciled.signed.operation.status, Status::Succeeded);
 
-    let after_reconcile = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+    let after_reconcile = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
         .await
         .expect("lookup after crash reconciliation succeeds")
         .expect("reconciled artifact found");
@@ -4506,7 +4508,7 @@ async fn lookup_retained_darwin_technician_handles_environmental_and_crash_recov
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn lookup_retained_darwin_technician_rejects_byte_corruption_tampering_and_bad_records(
+async fn lookup_retained_darwin_agent_rejects_byte_corruption_tampering_and_bad_records(
     app: Application,
 ) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -4523,7 +4525,7 @@ async fn lookup_retained_darwin_technician_rejects_byte_corruption_tampering_and
     let temp = tempfile::tempdir().expect("tempdir");
     let store = temp.path().join("corrupt-lookup-store");
 
-    let req = sample_technician_request("auto:darwin-technician:corrupt-check");
+    let req = sample_agent_request("auto:darwin-technician:corrupt-check");
     let retained = sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_TAR_GZ, &store)
         .await
         .expect("initial retained signing");
@@ -4563,7 +4565,7 @@ async fn lookup_retained_darwin_technician_rejects_byte_corruption_tampering_and
         std::fs::Permissions::from_mode(0o600),
     )
     .expect("chmod 0600");
-    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+    let err = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
         .await
         .unwrap_err();
     assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
@@ -4575,7 +4577,7 @@ async fn lookup_retained_darwin_technician_rejects_byte_corruption_tampering_and
         format!("{}  signed.tar.gz\n", "0".repeat(64)),
     )
     .expect("corrupt checksum");
-    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+    let err = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
         .await
         .unwrap_err();
     assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
@@ -4589,7 +4591,7 @@ async fn lookup_retained_darwin_technician_rejects_byte_corruption_tampering_and
         serde_json::to_vec_pretty(&bad_binding).expect("encode binding"),
     )
     .expect("write bad binding");
-    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+    let err = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
         .await
         .unwrap_err();
     assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
@@ -4601,7 +4603,7 @@ async fn lookup_retained_darwin_technician_rejects_byte_corruption_tampering_and
         std::fs::Permissions::from_mode(0o644),
     )
     .expect("chmod 0644");
-    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+    let err = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
         .await
         .unwrap_err();
     assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
@@ -4611,7 +4613,7 @@ async fn lookup_retained_darwin_technician_rejects_byte_corruption_tampering_and
     std::fs::write(&external_file, &orig_artifact).expect("write external");
     std::fs::remove_file(&retained.retained.artifact).expect("rm artifact");
     std::os::unix::fs::symlink(&external_file, &retained.retained.artifact).expect("symlink");
-    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+    let err = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
         .await
         .unwrap_err();
     assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
@@ -4619,7 +4621,7 @@ async fn lookup_retained_darwin_technician_rejects_byte_corruption_tampering_and
 
     // 5. Missing retained directory -> OUTPUT_UNAVAILABLE without leaking storage_root path.
     std::fs::remove_dir_all(&retained.retained.directory).expect("remove op dir");
-    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+    let err = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
         .await
         .unwrap_err();
     assert_eq!(err.code(), error_code::OUTPUT_UNAVAILABLE);
@@ -4671,7 +4673,7 @@ async fn lookup_retained_darwin_technician_rejects_byte_corruption_tampering_and
             .update()
             .await
             .expect("update result");
-        let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        let err = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
             .await
             .expect_err(label);
         assert_eq!(err.code(), error_code::BAD_RECEIPT, "case: {label}");
@@ -4697,7 +4699,7 @@ async fn lookup_retained_darwin_technician_rejects_byte_corruption_tampering_and
         .update()
         .await
         .expect("update fingerprint");
-    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+    let err = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
         .await
         .unwrap_err();
     assert_eq!(err.code(), error_code::BAD_RECEIPT);
@@ -4711,7 +4713,7 @@ async fn lookup_retained_darwin_technician_rejects_byte_corruption_tampering_and
         .await
         .expect("restore fingerprint");
     assert!(
-        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
             .await
             .expect("restored lookup succeeds")
             .is_some()
@@ -4719,7 +4721,7 @@ async fn lookup_retained_darwin_technician_rejects_byte_corruption_tampering_and
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn lookup_retained_darwin_technician_rejects_conflicting_records_for_same_source_commit(
+async fn lookup_retained_darwin_agent_rejects_conflicting_records_for_same_source_commit(
     app: Application,
 ) {
     let agent = make_unified_agent(happy_unified_mini_handler(
@@ -4734,18 +4736,18 @@ async fn lookup_retained_darwin_technician_rejects_conflicting_records_for_same_
     let temp = tempfile::tempdir().expect("tempdir");
     let store = temp.path().join("conflict-lookup-store");
 
-    // Baseline confirmed retained Darwin Technician for SAMPLE_COMMIT.
+    // Baseline confirmed retained Darwin Agent for SAMPLE_COMMIT.
     let retained_1 = sign_artifact_retained_bytes(
         &s,
         &caller,
-        sample_technician_request("auto:darwin-technician:conflict-1"),
+        sample_agent_request("auto:darwin-technician:conflict-1"),
         UNSIGNED_TAR_GZ,
         &store,
     )
     .await
     .expect("first retained signing");
     assert!(
-        lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
             .await
             .expect("baseline lookup")
             .is_some()
@@ -4768,7 +4770,7 @@ async fn lookup_retained_darwin_technician_rejects_conflicting_records_for_same_
         .statement()
         .await
         .expect("insert active");
-        let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        let err = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
             .await
             .unwrap_err();
         assert_eq!(err.code(), "operation.in_progress", "status={status}");
@@ -4823,7 +4825,7 @@ async fn lookup_retained_darwin_technician_rejects_conflicting_records_for_same_
         .statement()
         .await
         .expect("insert non-authoritative");
-        let found = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+        let found = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
             .await
             .expect("non-authoritative failed sibling must be ignored")
             .expect("unique verified succeeded record returned");
@@ -4864,7 +4866,7 @@ async fn lookup_retained_darwin_technician_rejects_conflicting_records_for_same_
     .statement()
     .await
     .expect("insert ambiguous");
-    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+    let err = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
         .await
         .unwrap_err();
     assert_eq!(err.code(), "operation.idempotency_conflict");
@@ -4875,12 +4877,12 @@ async fn lookup_retained_darwin_technician_rejects_conflicting_records_for_same_
         .await
         .expect("delete ambiguous");
 
-    // 4. Two `Status::Succeeded` retained Darwin Technician operations for the same commit ->
+    // 4. Two `Status::Succeeded` retained Darwin Agent operations for the same commit ->
     //    IdempotencyConflict.
     let other_unsigned = b"\x1f\x8b\x08\x00second-unsigned-orbit-agent-darwin-arm64-tar-gz";
     let req_2 = SignArtifactRequest::new(
         ApprovedBinaryRelease::new(
-            BinaryTarget::DarwinTechnician,
+            BinaryTarget::DarwinAgent,
             APPROVED_REPOSITORY,
             SAMPLE_COMMIT,
             sha256_hex(other_unsigned),
@@ -4893,7 +4895,7 @@ async fn lookup_retained_darwin_technician_rejects_conflicting_records_for_same_
         .await
         .expect("second retained signing succeeds under separate key");
 
-    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+    let err = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store)
         .await
         .unwrap_err();
     assert_eq!(err.code(), "operation.idempotency_conflict");
@@ -4901,7 +4903,7 @@ async fn lookup_retained_darwin_technician_rejects_conflicting_records_for_same_
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn verify_retained_station_signing_refuses_the_retired_helper_and_a_mismatch(
+async fn verify_retained_conn_server_signing_refuses_the_retired_helper_and_a_mismatch(
     app: Application,
 ) {
     let agent = make_unified_agent(happy_unified_mini_handler(
@@ -4914,14 +4916,14 @@ async fn verify_retained_station_signing_refuses_the_retired_helper_and_a_mismat
     let caller = hub_caller(&s).await.expect("hub caller");
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let store = dir.path().join("station-legacy-store");
-    let req = sample_station_artifact_request("station-legacy-0.7.8");
+    let store = dir.path().join("conn-server-legacy-store");
+    let req = sample_conn_server_artifact_request("conn-server-legacy-0.7.8");
     let retained = sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_ZIP, &store)
         .await
-        .expect("retained station signing succeeds");
+        .expect("retained Conn Server signing succeeds");
 
     let helper_free = ApprovedRelease::new(
-        ReleaseTarget::AgentStation,
+        ReleaseTarget::ConnServer,
         APPROVED_REPOSITORY,
         "0.7.8",
         SAMPLE_COMMIT,
@@ -4930,7 +4932,7 @@ async fn verify_retained_station_signing_refuses_the_retired_helper_and_a_mismat
     .unwrap()
     .with_bundle_id("dev.hardimpact.conn.server")
     .unwrap();
-    let req = SignArtifactRequest::new(helper_free, "station-helper-free").unwrap();
+    let req = SignArtifactRequest::new(helper_free, "conn-server-helper-free").unwrap();
     let signed = sign_artifact_retained_bytes(
         &s,
         &caller,
@@ -4943,7 +4945,7 @@ async fn verify_retained_station_signing_refuses_the_retired_helper_and_a_mismat
     let operation = &signed.signed.operation;
     assert_eq!(operation.input["helpers"], json!([]));
     assert_eq!(operation.input["bundle_id"], "dev.hardimpact.conn.server");
-    verify_retained_station_signing(
+    verify_retained_conn_server_signing(
         &s,
         &caller,
         operation,
@@ -4955,7 +4957,7 @@ async fn verify_retained_station_signing_refuses_the_retired_helper_and_a_mismat
     let mut mixed = operation.clone();
     mixed.input["bundle_id"] = json!("com.nckrtl.conn-server");
     assert!(
-        verify_retained_station_signing(
+        verify_retained_conn_server_signing(
             &s,
             &caller,
             &mixed,
@@ -4970,7 +4972,7 @@ async fn verify_retained_station_signing_refuses_the_retired_helper_and_a_mismat
     let mut former = retained.signed.operation.clone();
     former.input["bundle"] = json!("station");
     former.result.as_mut().expect("result")["receipt"]["bundle"] = json!("station");
-    let verified = verify_retained_station_signing(
+    let verified = verify_retained_conn_server_signing(
         &s,
         &caller,
         &former,
@@ -4989,7 +4991,7 @@ async fn verify_retained_station_signing_refuses_the_retired_helper_and_a_mismat
     listed.result.as_mut().expect("result")["receipt"]["signed_helpers"] =
         json!(["factory_portal"]);
     for operation in [&unlisted, &listed] {
-        let err = verify_retained_station_signing(
+        let err = verify_retained_conn_server_signing(
             &s,
             &caller,
             operation,
@@ -5005,11 +5007,11 @@ async fn verify_retained_station_signing_refuses_the_retired_helper_and_a_mismat
 #[test]
 fn retained_target_round_trips_legacy_and_custom_ids_and_rejects_invalid() {
     let legacy_cases = [
-        (RetainedTarget::agent_station(), "agent-station"),
-        (RetainedTarget::commander(), "commander"),
+        (RetainedTarget::conn_server(), "agent-station"),
+        (RetainedTarget::conn_mac(), "commander"),
         (RetainedTarget::orbit_app(), "orbit-app"),
         (RetainedTarget::remote_control(), "remote-control"),
-        (RetainedTarget::darwin_technician(), "darwin-technician"),
+        (RetainedTarget::darwin_agent(), "darwin-technician"),
         (RetainedTarget::chromium_cef_arm64(), "chromium-cef-arm64"),
     ];
     for (target, expected_wire) in legacy_cases {

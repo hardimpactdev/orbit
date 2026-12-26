@@ -117,7 +117,7 @@ export function sealedEnv(dir) {
     HOME: freshHome(dir),
     SHELL: standInShell(dir),
     CONN_CLAUDE_STATUS_PROBE: "off",
-    // Nor the Codex status probe: an entry stays T3's pending one. Checks that probe Codex on
+    // Nor the Codex status probe: an entry stays upstream's pending one. Checks that probe Codex on
     // a stub turn it on.
     CONN_CODEX_STATUS_PROBE: "off",
   };

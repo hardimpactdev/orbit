@@ -18,4 +18,4 @@
 
 ## Compared with current Orbit
 
-The Rust Gateway in this repository (`crates/`) serves no `TARGET_NOTICES` stream, no `conn-target:` NATS user and no `nats.open.*` import yet. Its record events use the same `{type, id, at, data}` envelope on `<prefix>.events.<type>` (`crates/hub-core/src/realtime.rs`), and Conn decodes those with its own `RecordNotice`. So this wire is the legacy Gateway's, kept as it was, and `tests/fixtures/orbit-php-47c0ccc0.json` holds that exchange. When Orbit serves managed target notices, its charted contract takes over, and the fixtures show what must stay compatible.
+The Rust Hub in this repository (`crates/`) serves no `TARGET_NOTICES` stream, no `conn-target:` NATS user and no `nats.open.*` import yet. Its record events use the same `{type, id, at, data}` envelope on `<prefix>.events.<type>` (`crates/hub-core/src/realtime.rs`), and Conn decodes those with its own `RecordNotice`. So this wire is the legacy Hub's, kept as it was, and `tests/fixtures/orbit-php-47c0ccc0.json` holds that exchange. When Orbit serves managed target notices, its charted contract takes over, and the fixtures show what must stay compatible.

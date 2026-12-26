@@ -70,7 +70,7 @@ pub struct CodexProvider {
     server: Arc<client::AppServer>,
     /// The instance's `enabled`, `displayName`, `accentColor` and `customModels`.
     settings: status::StatusSettings,
-    /// The `ServerProvider` entry: T3's pending one until the first probe ends.
+    /// The `ServerProvider` entry: upstream's pending one until the first probe ends.
     status: Arc<Mutex<Value>>,
     /// One probe at a time.
     probing: tokio::sync::Mutex<()>,
@@ -121,8 +121,8 @@ impl CodexProvider {
     }
 
     /// The provider for one `providerInstances` entry (`None`: the default instance with no
-    /// entry), over the server's base configuration. Every instance is listed, as T3 lists
-    /// it: until the first probe with T3's pending entry, then with what the probe found (a
+    /// entry), over the server's base configuration. Every instance is listed, as upstream lists
+    /// it: until the first probe with upstream's pending entry, then with what the probe found (a
     /// missing binary is an error entry). A disabled one is listed disabled and starts
     /// nothing. It may read Codex's model cache: the caller runs it on a blocking thread.
     pub fn for_instance(
@@ -369,7 +369,7 @@ fn listed_efforts(entry: &Value, model: &str) -> Option<Vec<String>> {
     (!choices.is_empty()).then_some(choices)
 }
 
-/// T3's pending entry for these settings (`makePendingCodexProvider`, the instance stamped).
+/// Upstream's pending entry for these settings (`makePendingCodexProvider`, the instance stamped).
 fn pending_status(
     instance_id: &ProviderInstanceId,
     config: &CodexConfig,
@@ -486,7 +486,7 @@ pub fn capabilities() -> Value {
 /// writes `models_cache.<originator>.json` for the CCA originators (`codex_work_cca`,
 /// `orbit_cca_desktop` and the like, `ModelCatalogOriginator`). Those catalogs belong to other
 /// clients: the originator Conn sends (`ORIGINATOR`) is not partitioned, so its catalog stays
-/// in the default file. T3 reads only this file too (`readCodexModelsCacheFetchedAt`; its
+/// in the default file. Upstream reads only this file too (`readCodexModelsCacheFetchedAt`; its
 /// #45450 keeps the partitions out of shadow homes, which Conn does not build).
 pub fn models_cache_path(codex_home: &std::path::Path) -> std::path::PathBuf {
     codex_home.join("models_cache.json")
@@ -496,7 +496,7 @@ pub fn models_cache_path(codex_home: &std::path::Path) -> std::path::PathBuf {
 mod tests {
     use super::*;
 
-    /// Before its first probe the entry is T3's pending one (`makePendingCodexProvider`).
+    /// Before its first probe the entry is upstream's pending one (`makePendingCodexProvider`).
     #[test]
     fn registers_as_a_dyn_provider_with_a_pending_entry() {
         let provider: Box<dyn Provider> =
@@ -643,7 +643,7 @@ mod tests {
         }
     }
 
-    /// T3 lists an enabled instance whose binary is missing, with an error entry.
+    /// Upstream lists an enabled instance whose binary is missing, with an error entry.
     #[tokio::test(flavor = "current_thread")]
     async fn a_missing_binary_is_listed_with_an_error() {
         let config = CodexConfig {

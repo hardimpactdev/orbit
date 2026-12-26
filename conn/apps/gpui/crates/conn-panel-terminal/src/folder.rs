@@ -1,6 +1,6 @@
 //! The check a local shell runs before it starts in a thread's bound folder.
 //!
-//! It mirrors the Station's `directory::verify_folder` (`conn-engine/src/directory.rs`): the
+//! It mirrors the Conn Server's `directory::verify_folder` (`conn-engine/src/directory.rs`): the
 //! stored path must be absolute and canonical, must still resolve to exactly that path (so a
 //! moved folder, or a symlink swapped in for the folder or any folder above it, stops the
 //! launch), must be a directory, and must be readable and enterable. Nothing here creates,

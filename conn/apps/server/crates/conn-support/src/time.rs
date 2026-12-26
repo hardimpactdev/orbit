@@ -135,7 +135,7 @@ impl Mark {
         }
     }
 
-    /// The time from `self` to `later`: the larger of the two clocks' readings, as T3's
+    /// The time from `self` to `later`: the larger of the two clocks' readings, as upstream's
     /// `idleMs` (`McpSessionRegistry.ts`). Wall time that passed while the monotonic clock
     /// stood still counts, and a wall clock stepped back cannot extend a window.
     pub fn elapsed_to(&self, later: &Self) -> std::time::Duration {

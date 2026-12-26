@@ -1,7 +1,7 @@
 sequenceDiagram
   %% command: task:slot-release
   %% kind: tasks.slot_release
-  %% internal: `task:slot-release` and `tasks.slot_release` name an internal Gateway reaction to the triggers below; they are not a public API command, HTTP endpoint or MCP tool
+  %% internal: `task:slot-release` and `tasks.slot_release` name an internal Hub reaction to the triggers below; they are not a public API command, HTTP endpoint or MCP tool
   autonumber
   %% lane C icon=terminal pill=trigger tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -9,14 +9,14 @@ sequenceDiagram
   %% lane I icon=server pill=core tone=amber
   %% lane H icon=workflow pill=macos tone=green
   participant C as Trigger<br/>task park · task end · capacity change
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>slots · queue
   participant I as Instance family<br/>instance.sleep · instance.destroy · instance.create
   participant H as macOS host<br/>orbit-agent · VMPal
   Note over G: One Mac FIFO for starts<br/>each Mac limits its own running VMs
   %%> Checks:
-  %%> - each Mac has `max_concurrent_vms` slots (1 or 2, default 2). The Gateway counts its task VM claims, including starts and wakes in progress. VMs outside Orbit can still make a Mac report `instance.vm_limit_reached`
-  %%> - a queued start holds no slot or host. A parked VM keeps its pinned `host` and disk but releases its running slot. The Gateway keeps placements, claims and queued starts across restarts
+  %%> - each Mac has `max_concurrent_vms` slots (1 or 2, default 2). The Hub counts its task VM claims, including starts and wakes in progress. VMs outside Orbit can still make a Mac report `instance.vm_limit_reached`
+  %%> - a queued start holds no slot or host. A parked VM keeps its pinned `host` and disk but releases its running slot. The Hub keeps placements, claims and queued starts across restarts
   alt an automated task parks
     G->>I: Put the waiting VM to sleep<br/>see task/park-and-wake
     I->>H: vmpal stop<br/>keep the VM and checkout
@@ -51,7 +51,7 @@ sequenceDiagram
   opt slot released or capacity changed
     G-)G: Wake the shared Mac FIFO after commit<br/>one worker · no polling
     %%> What it does:
-    %%> - a signal during a pass triggers another pass. At Gateway start the worker checks pending Mac wakes and queued starts again
+    %%> - a signal during a pass triggers another pass. At Hub start the worker checks pending Mac wakes and queued starts again
     loop pending automatic Mac wakes before queued starts
       G->>D: Check the VM's pinned host<br/>see task/park-and-wake
       alt original Mac online with a slot

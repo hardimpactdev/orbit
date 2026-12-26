@@ -1,4 +1,4 @@
-//! The service process: one authenticated Unix socket for its shell (Commander) and one HTTP
+//! The service process: one authenticated Unix socket for its shell (Conn) and one HTTP
 //! bridge per session.
 //!
 //! - **Threads.** A blocking acceptor thread takes connections ([`IpcServer::accept_raw`]),

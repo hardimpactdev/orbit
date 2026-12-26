@@ -72,7 +72,7 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
                     return Err(Failure::Fail(failure));
                 }
             let value = to_json(&input);
-            // A desktop tab (T3's default runtime) is a record here; the desktop shows the page.
+            // A desktop tab (upstream's default runtime) is a record here; the desktop shows the page.
             if value.get("runtime").and_then(Value::as_str) != Some("server") {
                 return browser.open_desktop(&input.thread_id, &value).map_err(|e| Failure::die(e.to_string()));
             }
@@ -140,7 +140,7 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
         }
     });
 }
-/// The desktop tab relay (T3's `DesktopTabRelay`): a desktop hosts one of its tabs for
+/// The desktop tab relay (upstream's `DesktopTabRelay`): a desktop hosts one of its tabs for
 /// agents here. Calls are tied to the session that authenticated the WebSocket.
 fn desktop_relay(table: &mut MethodTable, preview: &Preview, environment_id: &str) {
     let relay_error =
@@ -184,7 +184,7 @@ fn desktop_relay(table: &mut MethodTable, preview: &Preview, environment_id: &st
                             },
                         }
                     }
-                    // Dropping the feed releases the registration, as T3's stream end does.
+                    // Dropping the feed releases the registration, as upstream's stream end does.
                     drop(feed);
                 });
                 Ok(rx)
@@ -204,7 +204,7 @@ fn desktop_relay(table: &mut MethodTable, preview: &Preview, environment_id: &st
     );
 }
 
-/// The auth session behind the call, T3's `currentSessionId`.
+/// The auth session behind the call, upstream's `currentSessionId`.
 fn session(ctx: &CallContext) -> String {
     ctx.principal.as_ref().map_or_else(
         || format!("connection-{}", ctx.connection_id),

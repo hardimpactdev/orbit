@@ -28,7 +28,7 @@ impl Playbook for Ingress {
         "ingress"
     }
 
-    /// Refuses the serving Gateway as the target; records the source's public Routes as `route_ids`.
+    /// Refuses the serving Hub as the target; records the source's public Routes as `route_ids`.
     fn admit<'a>(
         &'a self,
         admission: Admission<'a>,
@@ -38,7 +38,7 @@ impl Playbook for Ingress {
                 return Err(ApiError::new(
                     axum::http::StatusCode::UNPROCESSABLE_ENTITY,
                     "node.role_conflict",
-                    "The serving Gateway cannot take the ingress role.",
+                    "The serving Hub cannot take the ingress role.",
                 ));
             }
             let route_ids = moving_routes(admission.source, admission.target).await?;

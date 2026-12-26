@@ -92,7 +92,7 @@ pub fn is_full_commit_sha(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// A request refused before it leaves the client, shaped like a Station failure exit so
+/// A request refused before it leaves the client, shaped like a Conn Server failure exit so
 /// callers decode one form.
 fn pull_request_refusal(operation: &str, detail: &str) -> ClientError {
     ClientError::Rpc(serde_json::json!([{
@@ -553,8 +553,8 @@ impl Connection {
 
     /// Looks up a Laravel definition on the server that owns this thread.
     ///
-    /// When `query.expected_head_sha` is set, targets come back only when Station attests
-    /// that exact checkout `HEAD` in its answer (`verifiedHeadSha`). An older Station ignores
+    /// When `query.expected_head_sha` is set, targets come back only when Conn Server attests
+    /// that exact checkout `HEAD` in its answer (`verifiedHeadSha`). An older Conn Server ignores
     /// the field and attests nothing, so its answer gives no targets: the check fails closed.
     pub async fn source_definition(
         &self,
@@ -618,7 +618,7 @@ impl Connection {
     /// (`pullRequests.diffFileContents`).
     ///
     /// The read is always revision-bound: `base_sha` and `head_sha` must both be full 40- or
-    /// 64-character hex commit hashes. Station then answers for that pair or reports that the
+    /// 64-character hex commit hashes. Conn Server then answers for that pair or reports that the
     /// pull request changed; it never substitutes the current revision.
     ///
     /// # Errors
@@ -1761,7 +1761,7 @@ mod tests {
 
         let base = "0123456789abcdef0123456789abcdef01234567";
         let head = "f".repeat(64);
-        // Partial or abbreviated pairs never reach Station.
+        // Partial or abbreviated pairs never reach Conn Server.
         for input in [
             file_contents_input(base, None),
             file_contents_input("0123456", Some(&head)),
@@ -2405,7 +2405,7 @@ mod redirect_tests {
     fn diff_connection(base: &str) -> Connection {
         let config = ServerConfig {
             http_base_url: url::Url::parse(base).expect("base"),
-            credential: Credential::Bearer("synthetic-station-bearer".to_owned()),
+            credential: Credential::Bearer("synthetic-conn-server-bearer".to_owned()),
         };
         Connection::start(config, &tokio::runtime::Handle::current()).0
     }
@@ -2448,7 +2448,7 @@ mod redirect_tests {
             start_seen.lock().expect("log").last().cloned(),
             Some((
                 "/api/pull-requests/diff".to_owned(),
-                Some("Bearer synthetic-station-bearer".to_owned())
+                Some("Bearer synthetic-conn-server-bearer".to_owned())
             ))
         );
 
@@ -2468,7 +2468,7 @@ mod redirect_tests {
                     .await
                     .expect_err("a redirect is not followed");
                 assert!(
-                    !untyped.to_string().contains("synthetic-station-bearer"),
+                    !untyped.to_string().contains("synthetic-conn-server-bearer"),
                     "{code} {case}: {untyped}"
                 );
             }
@@ -3007,7 +3007,7 @@ mod pull_request_thread_tests {
 
     /// A connected client against a socket that answers each request with `answer` and
     /// reports every `(tag, payload)` it saw.
-    async fn pull_request_station(
+    async fn pull_request_conn_server(
         answer: impl Fn(&str, &Value) -> Exit + Send + 'static,
     ) -> Result<
         (
@@ -3098,7 +3098,7 @@ mod pull_request_thread_tests {
         reason = "test uses assert! for diffs while propagating setup errors with ?"
     )]
     async fn pull_request_activity_decodes_threads() -> Result<(), Box<dyn std::error::Error>> {
-        let (conn, mut seen, server) = pull_request_station(|_, _| {
+        let (conn, mut seen, server) = pull_request_conn_server(|_, _| {
             Exit::success(json!({
                 "comments": [],
                 "commentCount": 0,
@@ -3167,7 +3167,7 @@ mod pull_request_thread_tests {
         reason = "test uses assert! for diffs while propagating setup errors with ?"
     )]
     async fn pull_request_thread_comments_sends_cursor() -> Result<(), Box<dyn std::error::Error>> {
-        let (conn, mut seen, server) = pull_request_station(|_, _| {
+        let (conn, mut seen, server) = pull_request_conn_server(|_, _| {
             Exit::success(json!({
                 "comments": [{
                     "id": "c4",
@@ -3219,7 +3219,7 @@ mod pull_request_thread_tests {
     )]
     async fn pull_request_reply_to_thread_disallows_stale_cache()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (conn, mut seen, server) = pull_request_station(|_, payload| {
+        let (conn, mut seen, server) = pull_request_conn_server(|_, payload| {
             if payload["body"] == json!("denied") {
                 Exit::fail(json!({
                     "_tag": "EnvironmentAuthorizationError",
@@ -3288,7 +3288,7 @@ mod pull_request_thread_tests {
     async fn pull_request_set_thread_resolution_disallows_stale_cache()
     -> Result<(), Box<dyn std::error::Error>> {
         let (conn, mut seen, server) =
-            pull_request_station(|_, _| Exit::success(Value::Null)).await?;
+            pull_request_conn_server(|_, _| Exit::success(Value::Null)).await?;
         let input = |account: Option<&str>, thread: &str, resolved: bool| {
             conn_contract::PullRequestThreadResolutionInput {
                 project_id: "p1".to_owned(),
@@ -3397,7 +3397,7 @@ mod definition_tests {
     fn connection(address: std::net::SocketAddr) -> Connection {
         let config = ServerConfig {
             http_base_url: url::Url::parse(&format!("http://{address}/")).expect("base"),
-            credential: Credential::Bearer("synthetic-station-bearer".to_owned()),
+            credential: Credential::Bearer("synthetic-conn-server-bearer".to_owned()),
         };
         Connection::start(config, &tokio::runtime::Handle::current()).0
     }
@@ -3426,7 +3426,7 @@ mod definition_tests {
     }
 
     /// Both lookups forward `expectedHeadSha` in the body, beside `expectedLine`, and keep
-    /// the targets when Station attests that exact `HEAD` (hex case aside).
+    /// the targets when Conn Server attests that exact `HEAD` (hex case aside).
     #[tokio::test]
     async fn a_verified_head_keeps_the_targets_and_the_sha_is_forwarded() {
         let body = format!(
@@ -3468,13 +3468,13 @@ mod definition_tests {
         }
     }
 
-    /// An older Station ignores `expectedHeadSha` and answers the bare list: unverified, so
+    /// An older Conn Server ignores `expectedHeadSha` and answers the bare list: unverified, so
     /// no targets. So are an answer without `verifiedHeadSha` and one for another commit.
     #[tokio::test]
     async fn an_unattested_or_mismatched_answer_gives_no_targets() {
         let other = "f".repeat(40);
         for (case, body) in [
-            ("older Station", TARGETS.to_owned()),
+            ("older Conn Server", TARGETS.to_owned()),
             ("no verifiedHeadSha", format!(r#"{{"targets":{TARGETS}}}"#)),
             (
                 "null verifiedHeadSha",

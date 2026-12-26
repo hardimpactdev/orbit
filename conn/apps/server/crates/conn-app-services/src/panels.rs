@@ -233,7 +233,7 @@ impl PanelBroker {
                 return Err(PanelError {
                     reason: "rejected",
                     message: if targets.is_empty() {
-                        "Open this thread in Conn GPUI to use Files."
+                        "Open this thread in Conn for Mac to use Files."
                     } else {
                         "This thread is open in multiple windows. Keep it open in one to use Files."
                     }

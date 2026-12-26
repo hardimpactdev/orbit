@@ -1,4 +1,4 @@
-//! Commander's side of the persistent CEF host, with no CEF in this process: [`HostRuntime`]
+//! Conn's side of the persistent CEF host, with no CEF in this process: [`HostRuntime`]
 //! (the one host session of the process) and [`HostView`] (one page of it, with the surface the
 //! desktop's web views use).
 //!
@@ -40,7 +40,7 @@
 //!   download's save picker, goes to the owner ([`HostView::on_dialog`], [`HostView::on_picker`]).
 //!   One nobody answers is cancelled.
 //! - **Diagnostics.** [`HostRuntime::set_host_log_file`] names the host's lifecycle log, which
-//!   [`commander_launch`] passes to the hosts it launches (`--log-file`), and
+//!   [`conn_mac_launch`] passes to the hosts it launches (`--log-file`), and
 //!   [`HostRuntime::set_session_ended_hook`] receives a [`SessionEnded`] whenever a session ends,
 //!   called after the runtime's lock is released.
 
@@ -90,8 +90,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The stable socket directory a Commander's host serves, shared by every Commander of the same
-/// channel and profile so a host outlives the Commander that launched it and the next one
+/// The stable socket directory a Conn's host serves, shared by every Conn of the same
+/// channel and profile so a host outlives the Conn that launched it and the next one
 /// attaches to it.
 ///
 /// - **Release:** [`AppChannel::socket_dir_in`] (`<tmp>/dev.hardimpact.conn.cef-host`), else
@@ -108,7 +108,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// [`WebError::InvalidArgument`] when even the `/tmp` path is too long, or `profile_dir` is not
 /// absolute (Dev).
-pub fn commander_socket_dir(
+pub fn conn_mac_socket_dir(
     channel: AppChannel,
     temp_dir: &Path,
     profile_dir: &Path,
@@ -206,11 +206,11 @@ pub fn socket_path_fits(dir: &Path) -> bool {
 /// compatible host serves. It must never launch, replace or shut down a host.
 pub type ReadOnlyConnector = dyn FnOnce() -> Result<Option<HostSession>, LaunchError> + Send;
 
-/// The read-only connector for Commander's executable at `exe`: [`commander_launch`], then
+/// The read-only connector for Conn's executable at `exe`: [`conn_mac_launch`], then
 /// [`HostSession::connect_existing`].
-pub fn commander_read_only_connector(exe: PathBuf) -> Box<ReadOnlyConnector> {
+pub fn conn_mac_read_only_connector(exe: PathBuf) -> Box<ReadOnlyConnector> {
     Box::new(move || {
-        let (command, options) = commander_launch(&exe)?;
+        let (command, options) = conn_mac_launch(&exe)?;
         HostSession::connect_existing(&command, &options)
     })
 }
@@ -230,28 +230,28 @@ impl StartContext {
     }
 }
 
-/// How [`HostRuntime::start`] launches a host: the command and options for Commander's executable
-/// (see [`commander_launch`]), or a test's own.
+/// How [`HostRuntime::start`] launches a host: the command and options for Conn's executable
+/// (see [`conn_mac_launch`]), or a test's own.
 pub type Launcher = dyn FnOnce(&mut dyn FnMut(WebRuntimeState), StartContext) -> Result<HostSession, LaunchError>
     + Send;
 
-/// Commander's host for its executable at `exe`: [`HostCommand::for_commander`] (an official
+/// Conn's host for its executable at `exe`: [`HostCommand::for_conn_mac`] (an official
 /// bundle that does not verify fails closed with [`WebError::Integrity`]), the channel's profile
 /// (`profile` for release, `profile-dev` for development), the channel's stable socket directory
-/// for that profile ([`commander_socket_dir`]) and its staging directory
+/// for that profile ([`conn_mac_socket_dir`]) and its staging directory
 /// ([`AppChannel::staged_host_dir`]), where a launch stages a bundled host before it runs it.
 /// Keep Chromium warm even with no pages. The default disconnect grace still reaps an orphan.
 ///
 /// # Errors
 ///
-/// As [`HostCommand::for_commander`], [`AppChannel::profile_dir`],
-/// [`AppChannel::staged_host_dir`] and [`commander_socket_dir`].
-pub fn commander_launch(exe: &Path) -> Result<(HostCommand, HostOptions), WebError> {
+/// As [`HostCommand::for_conn_mac`], [`AppChannel::profile_dir`],
+/// [`AppChannel::staged_host_dir`] and [`conn_mac_socket_dir`].
+pub fn conn_mac_launch(exe: &Path) -> Result<(HostCommand, HostOptions), WebError> {
     let command =
-        HostCommand::for_commander(exe)?.with_log_file(HostRuntime::global().host_log_file());
+        HostCommand::for_conn_mac(exe)?.with_log_file(HostRuntime::global().host_log_file());
     let channel = command.channel();
     let profile = channel.profile_dir()?;
-    let socket_dir = commander_socket_dir(
+    let socket_dir = conn_mac_socket_dir(
         channel,
         &std::env::temp_dir(),
         &profile,
@@ -263,12 +263,12 @@ pub fn commander_launch(exe: &Path) -> Result<(HostCommand, HostOptions), WebErr
     Ok((command, options))
 }
 
-/// The launcher Commander's [`HostRuntime::start`] uses for its executable at `exe`:
-/// [`commander_launch`], then [`HostSession::connect_or_start`] with the runtime's
+/// The launcher Conn's [`HostRuntime::start`] uses for its executable at `exe`:
+/// [`conn_mac_launch`], then [`HostSession::connect_or_start`] with the runtime's
 /// cancellation flag and any departing host excluded.
-pub fn commander_launcher(exe: PathBuf) -> Box<Launcher> {
+pub fn conn_mac_launcher(exe: PathBuf) -> Box<Launcher> {
     Box::new(move |progress, start| {
-        let (command, mut options) = commander_launch(&exe)?;
+        let (command, mut options) = conn_mac_launch(&exe)?;
         start.apply_to(&mut options);
         HostSession::connect_or_start(&command, &options, progress)
     })
@@ -279,7 +279,7 @@ pub fn commander_launcher(exe: PathBuf) -> Box<Launcher> {
 pub enum QuitMode {
     /// Ask the host to exit and wait for it ([`HostRuntime::shutdown`]): an explicit quit.
     Shutdown,
-    /// Leave it running for the next Commander ([`HostRuntime::detach`]): an update restart or
+    /// Leave it running for the next Conn ([`HostRuntime::detach`]): an update restart or
     /// a handover.
     Detach,
 }
@@ -369,7 +369,7 @@ impl HostRuntime {
     }
 
     /// Names the lifecycle log of the hosts this runtime's launches start (`--log-file`;
-    /// [`commander_launch`]); `None` keeps none. A host already running keeps its own.
+    /// [`conn_mac_launch`]); `None` keeps none. A host already running keeps its own.
     pub fn set_host_log_file(&self, path: Option<PathBuf>) {
         *lock(&self.host_log_file) = path;
     }
@@ -472,7 +472,7 @@ impl HostRuntime {
     /// Starts a session with `launch` and returns its generation. Blocking: call it off the UI
     /// thread. Reuses a writable session and waits for a start already under way.
     /// When the runtime quits meanwhile the start fails, and the session it made is shut down
-    /// at once ([`HostRuntime::shutdown`]) or left running for the next Commander
+    /// at once ([`HostRuntime::shutdown`]) or left running for the next Conn
     /// ([`HostRuntime::detach`]).
     ///
     /// # Errors
@@ -527,7 +527,7 @@ impl HostRuntime {
                     QuitMode::Shutdown => {
                         session.shutdown();
                     }
-                    // An update or handover: the host stays for the next Commander; dropping
+                    // An update or handover: the host stays for the next Conn; dropping
                     // only detaches (and hands a launched child to a reaper).
                     QuitMode::Detach => session.detach(),
                 }
@@ -632,7 +632,7 @@ impl HostRuntime {
         self.quit(QuitMode::Shutdown);
     }
 
-    /// Leaves the host running for the next Commander and lets go of it: a start under way is
+    /// Leaves the host running for the next Conn and lets go of it: a start under way is
     /// cancelled and waited for (a session it still makes is detached, not shut down), a running
     /// session's threads stop and its connection closes with nothing sent, and its pages close
     /// here (the host keeps them for its disconnect grace). The socket directory stays. Later
@@ -782,7 +782,7 @@ impl HostRuntime {
             .is_some_and(|live| live.read_only.load(Ordering::Acquire))
     }
 
-    /// Lifts the running session's read-only mode, once this Commander commits to taking over:
+    /// Lifts the running session's read-only mode, once this Conn commits to taking over:
     /// from then on it may create pages and take control, and quitting may shut the host down.
     /// Blocking (one request to the host).
     ///
@@ -830,7 +830,7 @@ impl HostRuntime {
         self.live().and_then(|live| live.incarnation)
     }
 
-    /// Takes control of the page `page` that a previous Commander left in the host and makes a
+    /// Takes control of the page `page` that a previous Conn left in the host and makes a
     /// view of it, only when the running session's host is the process `expected`. The check and
     /// the attach use one captured session, so a host restarted meanwhile (whose page ids start
     /// again at 1) is never attached to. Blocking: call it off the UI thread.
@@ -851,7 +851,7 @@ impl HostRuntime {
         HostView::attach(&live, expected, page, bounds, scale)
     }
 
-    /// Closes the page `page` a previous Commander left in the host, only when the running
+    /// Closes the page `page` a previous Conn left in the host, only when the running
     /// session's host is the process `expected` (checked on the same captured session).
     /// Blocking: call it off the UI thread.
     ///
@@ -1934,7 +1934,7 @@ impl HostView {
     }
 
     /// The page's committed document and navigation sequence as last reported: the pair a later
-    /// Commander compares to tell whether the page still shows the document it knew.
+    /// Conn compares to tell whether the page still shows the document it knew.
     #[must_use]
     pub fn navigation(&self) -> Option<(Option<DocumentId>, u64)> {
         self.snapshot()
@@ -2278,7 +2278,7 @@ impl HostView {
     }
 
     /// Records the page's keyboard focus state without sending anything, as when this view
-    /// takes over a page another Commander left focused.
+    /// takes over a page another Conn left focused.
     pub fn note_page_focus(&self, focused: bool) {
         *lock(&self.sink.focus) = Some(focused);
     }

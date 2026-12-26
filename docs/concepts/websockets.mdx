@@ -9,14 +9,14 @@ Orbit runs one Reverb container on the node with the `websocket` [role](/concept
 
 The node runs a digest-pinned Reverb image. Its Caddy listener serves Instances over HTTPS on `reverb.<suffix>:8443`. Reverb reads `apps.json` from a directory mounted read-only in the container. The agent replaces the file when the registry changes, and Reverb loads it without stopping.
 
-Each websocket app has its own generated credentials stored in the Gateway:
+Each websocket app has its own generated credentials stored in the Hub:
 
 | Field | Description |
 | --- | --- |
-| `name` | Fleet-unique lowercase slug of at most 63 characters (for example `acme` or `acme-prod`). The name `gateway` is reserved for the Gateway itself. |
+| `name` | Fleet-unique lowercase slug of at most 63 characters (for example `acme` or `acme-prod`). The names `hub` and `gateway` are reserved for the Hub itself. |
 | `app_id` | Server-assigned Reverb identifier (independent of Orbit Project or Instance IDs). |
 | `key` | Public app key used by browser or native clients to open a websocket connection. |
-| `secret` | Private signing secret stored encrypted in the Gateway and never returned by API endpoints. |
+| `secret` | Private signing secret stored encrypted in the Hub and never returned by API endpoints. |
 | `credential_generation` | Integer counter starting at `1` and incremented on each secret rotation. |
 
 Reverb isolates channels per app. Clients connect with an app's public `key` and can only subscribe to that app's channels, while backend broadcast requests must be signed with that app's `secret`.
@@ -27,7 +27,7 @@ Reverb isolates channels per app. Clients connect with an app's public `key` and
 
 ## Managing websocket apps
 
-App changes return HTTP `202 Accepted` with an [Operation](/concepts/operations). The Gateway advances the registry revision and publishes the change. Connected websocket nodes apply it as it arrives. A node fetches a current snapshot when it starts or reconnects.
+App changes return HTTP `202 Accepted` with an [Operation](/concepts/operations). The Hub advances the registry revision and publishes the change. Connected websocket nodes apply it as it arrives. A node fetches a current snapshot when it starts or reconnects.
 
 - [Create](/api/websocket/app-create) generates an app ID, public key, and private signing secret.
 - [Rotate](/api/websocket/app-rotate) replaces the key and secret and increments the credential generation. It updates the stored environment of every attached Instance. Awake Instances receive the new credentials in `.env`. An asleep development Instance can sync its environment after waking.
@@ -39,7 +39,7 @@ App changes return HTTP `202 Accepted` with an [Operation](/concepts/operations)
 | [`websocket:app:list`](/api/websocket/app-list) | — | List websocket apps with their public metadata (`name`, `app_id`, `key`, `credential_generation`) and no secrets. |
 | [`websocket:app:show`](/api/websocket/app-show) | — | Inspect one websocket app and see which Instance IDs attach it. |
 | [`websocket:app:rotate`](/api/websocket/app-rotate) | `websocket.app_rotate` | Issue a new app key and secret and update attached Instances. |
-| [`websocket:app:destroy`](/api/websocket/app-destroy) | `websocket.app_destroy` | Remove an unused websocket app from the Gateway and every `websocket` node. Refused (`409 websocket.app_in_use`) while any Instance still attaches it. |
+| [`websocket:app:destroy`](/api/websocket/app-destroy) | `websocket.app_destroy` | Remove an unused websocket app from the Hub and every `websocket` node. Refused (`409 websocket.app_in_use`) while any Instance still attaches it. |
 | [`websocket:registry:show`](/api/websocket/registry-show) | — | Show the registry version and the configured Instance listeners. |
 | [`websocket:sync`](/api/websocket/sync) | `websocket.sync` | Republish the registry and prompt connected nodes to fetch it. |
 
@@ -47,7 +47,7 @@ App changes return HTTP `202 Accepted` with an [Operation](/concepts/operations)
 
 Websocket apps connect to [Instances](/concepts/projects-and-instances#instances) through the same explicit attachment pattern used for [databases](/concepts/databases#attaching-a-database-to-an-instance):
 
-- **Attach:** Call [`instance:websocket:add`](/api/instance/websocket-add) (`PUT /api/v1/instances/{instance}/websocket-apps/{app}`) with no request body. When the attachment changes the Instance, the Gateway starts an `instance.websocket_add` Operation (`202 Accepted`), chooses Reverb's private listener (the Instance's own node over the container bridge when that node serves Reverb, else the first `websocket` node by name over its private address), lets the container reach `reverb.<suffix>:8443` (adding an `allow` rule for port `8443` in its network ACL and a managed `/etc/hosts` line; the listener's certificate chains to the [Fleet Root CA](/concepts/certificates) every Instance image trusts), writes the managed realtime keys into `.env` in place, clears cached Laravel config, reloads active units, and records the attachment and encrypted keys only after `.env` is written. Repeating an unchanged attach returns `200 OK` with `changed: false` (`websocket.attachment_unchanged`).
+- **Attach:** Call [`instance:websocket:add`](/api/instance/websocket-add) (`PUT /api/v1/instances/{instance}/websocket-apps/{app}`) with no request body. When the attachment changes the Instance, the Hub starts an `instance.websocket_add` Operation (`202 Accepted`), chooses Reverb's private listener (the Instance's own node over the container bridge when that node serves Reverb, else the first `websocket` node by name over its private address), lets the container reach `reverb.<suffix>:8443` (adding an `allow` rule for port `8443` in its network ACL and a managed `/etc/hosts` line; the listener's certificate chains to the [Fleet Root CA](/concepts/certificates) every Instance image trusts), writes the managed realtime keys into `.env` in place, clears cached Laravel config, reloads active units, and records the attachment and encrypted keys only after `.env` is written. Repeating an unchanged attach returns `200 OK` with `changed: false` (`websocket.attachment_unchanged`).
 
 | Key | Value |
 | --- | --- |
@@ -69,9 +69,9 @@ Exposing an app's WebSocket endpoint on its existing public app [Route](/concept
 
 ## The Reverb server
 
-The Gateway stores app credentials encrypted in SQLite and publishes each app in the `orbit_websocket_apps` JetStream KV bucket. Each entry is sealed to the websocket node's key. Only nodes assigned the websocket role get the app subscription. The agent requests snapshots through Core NATS and applies live KV changes, including deletes, on top. The Gateway replies only to the requesting node's inbox.
+The Hub stores app credentials encrypted in SQLite and publishes each app in the `orbit_websocket_apps` JetStream KV bucket. Each entry is sealed to the websocket node's key. Only nodes assigned the websocket role get the app subscription. The agent requests snapshots through Core NATS and applies live KV changes, including deletes, on top. The Hub replies only to the requesting node's inbox.
 
-Reverb keeps the last valid file while the Gateway is unreachable or the file cannot be read. A running node reloads the file when its agent reconnects.
+Reverb keeps the last valid file while the Hub is unreachable or the file cannot be read. A running node reloads the file when its agent reconnects.
 
 ## Next steps
 

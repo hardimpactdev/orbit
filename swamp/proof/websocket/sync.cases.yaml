@@ -61,7 +61,7 @@ cases:
     batch: enrolled-nodes
     exclusive: true
     covers: [refused, auth, peer-identity]
-    summary: A request from app-prod after its Gateway record is removed returns 403 peer.identity_unknown.
+    summary: A request from app-prod after its Hub record is removed returns 403 peer.identity_unknown.
     setup:
       - api:
           method: DELETE

@@ -1,6 +1,6 @@
 //! Whole-container sleep, resume and discard of development Instances: freeze and swap, then a prefetched resume.
 //!
-//! The agent's sleep, its local wake and the Gateway's `instance.sleep` and `instance.wake` take [`Power::lock`], and
+//! The agent's sleep, its local wake and the Hub's `instance.sleep` and `instance.wake` take [`Power::lock`], and
 //! every step is safe to repeat. Keeping visitors away from a sleeping container is the agent's: its Caddy sends them
 //! to the agent's `wake.sock` while the Instance sleeps.
 mod incus;

@@ -159,7 +159,7 @@ export async function taskSettings(w: World, steps: Steps, project: string) {
     expect(names()).toEqual([]);
   });
 
-  // The factory's places, its report and what it says about packages it cannot read.
+  // The runners' places, the Tasks report and what it says about packages it cannot read.
   const reconcile = (projects: (number | null)[]) => run("PUT", "/ci/runners/dev", { projects }, { kind: "ci.runners_reconcile" });
   await reconcile([null]);
   expect(ok("GET", "/ci/runners").data).toEqual([expect.objectContaining({ node: "dev", place: 1, runner: null })]);
@@ -197,7 +197,7 @@ export async function githubApp(w: World, steps: Steps) {
     expect(text).not.toContain("PRIVATE KEY");
     expect(text).not.toContain(pem.slice(40, 80));
   };
-  // Whoever sends a webhook is nobody the Gateway knows. Only the signature speaks for it.
+  // Whoever sends a webhook is nobody the Hub knows. Only the signature speaks for it.
   const outside: Guest = "denied";
   const deliver = (event: string, body: object, { delivery, signature = "valid" }: { delivery?: string; signature?: "valid" | "none" | "other" } = {}) => {
     const raw = JSON.stringify(body);

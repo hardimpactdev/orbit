@@ -116,10 +116,10 @@ class CiResilienceTests(unittest.TestCase):
         self.assertEqual([c for c in calls if c.startswith("cargo audit ")], [])
         self.assertIn("Failed to clone RustSec/advisory-db.git after 3 attempts", out)
 
-    def test_conn_checks_bounds_gateway_api_timeout_and_runs_real_graph_tests(self):
+    def test_conn_checks_bounds_hub_api_timeout_and_runs_real_graph_tests(self):
         conn_checks = load("conn-checks.yml")
         api = conn_checks["jobs"]["api"]
-        self.assertLessEqual(api["timeout-minutes"], 25, "Gateway API hang must not freeze merge queue for 60m")
+        self.assertLessEqual(api["timeout-minutes"], 25, "Hub API hang must not freeze merge queue for 60m")
 
         contracts = conn_checks["jobs"]["contracts"]
         step = next(

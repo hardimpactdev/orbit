@@ -9,11 +9,11 @@
 //!
 //! Patches follow `applyServerSettingsPatch` (`packages/shared/src/serverSettings.ts`): a deep
 //! merge, with the replacements and entry maps listed in [`apply_patch`]. A patch must decode
-//! as `ClientServerSettingsPatch` and the result as `ServerSettings`. Secrets live in the T3
+//! as `ClientServerSettingsPatch` and the result as `ServerSettings`. Secrets live in the upstream
 //! server's secret store, `<state>/secrets/<name>.bin`, and the file holds `••••••` in their
-//! place (`settings/secrets.rs`); a secret found inline moves to the store at start, as in T3.
+//! place (`settings/secrets.rs`); a secret found inline moves to the store at start, as in upstream.
 //! Clients see secrets redacted per group, and a secret a client echoes as `••••••` keeps its
-//! stored value; the groups and fields come from the T3 server (`settings/generated.rs`,
+//! stored value; the groups and fields come from the upstream server (`settings/generated.rs`,
 //! hand-owned).
 
 use std::{
@@ -47,7 +47,7 @@ use generated::{
 };
 use secrets::redact;
 
-/// Drops the top-level keys that `ClientServerSettingsPatch` does not have, as the T3 server's
+/// Drops the top-level keys that `ClientServerSettingsPatch` does not have, as the upstream server's
 /// decode does: a client cannot set the theme defaults, which only the theme service writes.
 fn keep_client_patch_keys(patch: &mut Map<String, Value>) {
     patch.retain(|key, _| CLIENT_PATCH_KEYS.contains(&key.as_str()));
@@ -121,7 +121,7 @@ impl SettingsError {
 
 pub struct SettingsStore {
     path: PathBuf,
-    /// `<state>/secrets`, the T3 server's secret store.
+    /// `<state>/secrets`, the upstream server's secret store.
     secrets_dir: PathBuf,
     /// What readers see. Held only to read or publish, never across file or SQLite work:
     /// readers run on the runtime thread.
@@ -218,7 +218,7 @@ impl SettingsStore {
         self.retry.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Loads again after a failure that may have passed, as T3 keeps a failed load for no
+    /// Loads again after a failure that may have passed, as upstream keeps a failed load for no
     /// time. Blocking: call it from a blocking thread.
     pub fn reload_if_failed(&self) {
         if !self.needs_reload() {
@@ -266,7 +266,7 @@ impl SettingsStore {
         theme_defaults: bool,
     ) -> Result<Value, SettingsError> {
         let mut theme = Map::new();
-        // `30.0` is a whole number to T3: read it as one before the patch decodes.
+        // `30.0` is a whole number to upstream: read it as one before the patch decodes.
         let mut patch = patch;
         file::normalize_numbers(&mut patch);
         let patch = match patch {
@@ -303,7 +303,7 @@ impl SettingsStore {
         retain_supported_hosts(&mut patch);
         patch.extend(theme);
         let _writer = conn_support::lock(&self.writer);
-        // T3's `updateAndPersistSettings` reloads first, so an edit made outside the server
+        // Upstream's `updateAndPersistSettings` reloads first, so an edit made outside the server
         // survives an unrelated save, and a file the user broke is never replaced.
         let (reloaded, failure, retry) = load(&self.path, &self.secrets_dir);
         let current = reloaded.doc.clone();
@@ -381,7 +381,7 @@ pub fn contract_trim(text: &str) -> &str {
 }
 
 /// `loadSettingsFromDisk` ([`file::decode`]). A file that cannot be read, parsed or decoded
-/// gives T3's conservative defaults and the reason; it stays on disk byte for byte for the
+/// gives upstream's conservative defaults and the reason; it stays on disk byte for byte for the
 /// user to repair. Otherwise a secret the file holds inline moves to the store
 /// (`moveInlineSettingsSecrets`), and the file is rewritten when that or the legacy provider
 /// migration changed it. Both apply to the whole file; only the server's own view drops the
@@ -783,7 +783,7 @@ pub fn global_idle_compaction(source: &Map<String, Value>) -> String {
     }
 }
 
-/// `withIdleCompaction(settings, globalIdleCompaction(settings))`, which T3 applies when it
+/// `withIdleCompaction(settings, globalIdleCompaction(settings))`, which upstream applies when it
 /// loads the settings: clients see the mode (so they know this server reads modes) and the
 /// legacy switch, even before the first write.
 fn with_idle_compaction(settings: &mut Map<String, Value>) {
@@ -932,7 +932,7 @@ pub fn agent_browser_access(settings: &Map<String, Value>, project_id: Option<&s
 }
 
 /// `resolveProjectSettings(settings, projectId).settings.continueThreadsAfterServerUpdate`,
-/// for every project at once: the machine-wide value (T3's default `true`) and each project's
+/// for every project at once: the machine-wide value (upstream's default `true`) and each project's
 /// override, which wins either way.
 pub fn restart_policy(settings: &Map<String, Value>) -> conn_engine::RestartPolicy {
     let key = "continueThreadsAfterServerUpdate";
@@ -953,7 +953,7 @@ pub fn restart_policy(settings: &Map<String, Value>) -> conn_engine::RestartPoli
 }
 
 /// `resolveProjectSettings(settings, projectId).settings.removeAgentCreditsOnMerge`: the
-/// project's override when set, else the machine-wide value, else T3's default `false`.
+/// project's override when set, else the machine-wide value, else upstream's default `false`.
 pub fn remove_agent_credits_on_merge(settings: &Map<String, Value>, project_id: &str) -> bool {
     settings
         .get("projectSettingsOverrides")
@@ -968,7 +968,7 @@ pub fn remove_agent_credits_on_merge(settings: &Map<String, Value>, project_id: 
 }
 
 /// `resolveProjectSettings(settings, projectId).settings.responseStreamingMode`: the
-/// project's override when set, else the machine-wide value, else T3's default `paragraph`.
+/// project's override when set, else the machine-wide value, else upstream's default `paragraph`.
 pub fn response_streaming_mode(
     settings: &Map<String, Value>,
     project_id: Option<&str>,
@@ -1069,7 +1069,7 @@ pub fn provider_instance_enabled(
     })
 }
 
-/// `resolveProviderInstanceTerminalEnvironment` (T3 `terminal/Manager.ts`): the environment a
+/// `resolveProviderInstanceTerminalEnvironment` (upstream `terminal/Manager.ts`): the environment a
 /// terminal opened for `instance_id` starts with: `env`, then the instance's own entries, then
 /// `CODEX_HOME` or `CLAUDE_CONFIG_DIR` from its home settings. `None` when no such instance
 /// exists, configured or by default (`deriveProviderInstanceConfigMap`).
@@ -1109,7 +1109,7 @@ pub fn provider_terminal_env(
     Some(env)
 }
 
-/// T3's queue start (`startNextQueuedRun`): only an explicit project override or a machine
+/// Upstream's queue start (`startNextQueuedRun`): only an explicit project override or a machine
 /// entry turns an instance off; one with neither stays on.
 pub fn queue_instance_enabled(
     settings: &Map<String, Value>,
@@ -1181,7 +1181,10 @@ mod tests {
         let given = BTreeMap::from([("SHARED".to_owned(), "client".to_owned())]);
         let env = provider_terminal_env(&settings, "profile", given).unwrap();
         assert_eq!(env["MARKER"], "profile");
-        assert_eq!(env["SHARED"], "instance", "the instance wins, as in T3");
+        assert_eq!(
+            env["SHARED"], "instance",
+            "the instance wins, as in upstream"
+        );
         assert_eq!(env["CODEX_HOME"], "/codex/home");
         let claude = provider_terminal_env(&settings, "claudeLow", BTreeMap::new()).unwrap();
         assert_eq!(claude["CLAUDE_CONFIG_DIR"], "/claude/low");
@@ -1201,7 +1204,7 @@ mod tests {
 
     use super::*;
 
-    /// T3 `applyServerSettingsPatch`: a moved `worktreesDirectory` stays managed.
+    /// Upstream `applyServerSettingsPatch`: a moved `worktreesDirectory` stays managed.
     #[test]
     fn a_moved_and_cleared_worktrees_directory_stays_remembered() {
         let next = patched(
@@ -1251,7 +1254,7 @@ mod tests {
             json!({ "instanceId": "claudeAgent", "model": "b" })
         );
         assert_eq!(next["enableAgentBrowserAccess"], false);
-        // Every write stores the idle compaction mode, as the T3 server does.
+        // Every write stores the idle compaction mode, as the upstream server does.
         assert_eq!(next["idleCompaction"], "onReturn");
         assert_eq!(next["compactIdleThreads"], false);
     }
@@ -1499,7 +1502,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_secrets_move_to_the_store_at_start_under_t3_names() {
+    fn inline_secrets_move_to_the_store_at_start_under_upstream_names() {
         let dir = temp_state();
         fs::write(dir.join("settings.json"), inline_settings().to_string()).unwrap();
         let store = SettingsStore::open(dir.join("settings.json"));
@@ -1518,7 +1521,7 @@ mod tests {
         );
         assert_eq!(stored(&dir, "voice-cloud-openai").as_deref(), Some("sk"));
         assert_eq!(stored(&dir, "usage-limit-source-dQ").as_deref(), Some("mk"));
-        // Environment variables move on the next save, as in T3, not at start.
+        // Environment variables move on the next save, as in upstream, not at start.
         assert_eq!(stored(&dir, "provider-env-b2M-S0VZ"), None);
         let file = on_disk(&dir);
         assert_eq!(file["textGenerators"]["t"]["apiKey"], SECRET_REDACTED);
@@ -1820,8 +1823,8 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_state_folder_the_t3_server_wrote() {
-        // What the T3 server leaves after it moved a key (names from `mapSecretFieldGroups`).
+    fn reads_a_state_folder_the_upstream_server_wrote() {
+        // What the upstream server leaves after it moved a key (names from `mapSecretFieldGroups`).
         let dir = temp_state();
         fs::write(
             dir.join("settings.json"),
@@ -1856,12 +1859,12 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Source control host tokens the T3 server moved to its store reach the host code as
+    /// Source control host tokens the upstream server moved to its store reach the host code as
     /// tokens, never as the marker: GitHub sends the stored token,
     /// and a marker whose file is gone reads as no token, so the
     /// environment's token is tried (the `github.rs` discovery table covers both paths).
     #[test]
-    fn host_tokens_the_t3_server_moved_reach_source_control() {
+    fn host_tokens_the_upstream_server_moved_reach_source_control() {
         use conn_source_control::settings::{SecretSetting, Settings};
         let dir = temp_state();
         fs::write(
@@ -2183,7 +2186,7 @@ mod tests {
     }
 
     /// `serverSettings.test.ts`, "leaves settings.json with $label untouched and disables
-    /// destructive defaults": a file that does not decode gives T3's conservative defaults,
+    /// destructive defaults": a file that does not decode gives upstream's conservative defaults,
     /// stays byte for byte, and refuses saves until the user repairs it.
     #[test]
     fn an_undecodable_file_gives_safe_defaults_and_stays_untouched() {
@@ -2191,11 +2194,11 @@ mod tests {
             "{\"defaultAutoPull\": tru",
             "{\"responseStreamingMode\":\"typo\"}",
             "{\"usageHistoryRetentionDays\": 0}",
-            // T3 decodes the legacy fields apart; a wrong shape there is a broken file too.
+            // Upstream decodes the legacy fields apart; a wrong shape there is a broken file too.
             "{\"providers\":false}",
             // An optional key holds no explicit null, and the migration must not run.
             "{\"providers\":{},\"responseStreamingMode\":null}",
-            // T3's persisted schema takes no null here either, though no client sends them.
+            // Upstream's persisted schema takes no null here either, though no client sends them.
             "{\"projectSettingsFolded\":null}",
             "{\"providerInstances\":{\"claudeAgent\":{\"driver\":\"claudeAgent\",\"enabled\":null}}}",
             // Past `Number.MAX_SAFE_INTEGER`.
@@ -2474,11 +2477,11 @@ mod tests {
     }
 
     /// `serverSettings.test.ts`, "migrates saved token delivery to paragraph buffering without
-    /// resetting settings", with T3's lenient JSON (`fromLenientJson`): a T3 file with comments,
+    /// resetting settings", with upstream's lenient JSON (`fromLenientJson`): an upstream file with comments,
     /// trailing commas and the retired `token` mode loads, keeps its other preferences, and
     /// takes an unrelated save.
     #[test]
-    fn a_t3_file_with_comments_and_the_retired_token_mode_loads_and_saves() {
+    fn a_upstream_file_with_comments_and_the_retired_token_mode_loads_and_saves() {
         let dir = temp_state();
         let path = dir.join("settings.json");
         fs::write(
@@ -2504,7 +2507,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// `serverSettings.test.ts`, "moves customized legacy provider settings": T3's
+    /// `serverSettings.test.ts`, "moves customized legacy provider settings": upstream's
     /// `providers` map becomes provider instances at load, and an explicit instance wins.
     #[test]
     fn legacy_provider_settings_become_instances() {
@@ -2591,10 +2594,10 @@ mod tests {
         assert!(on_but_p.continues(Some("q")));
     }
 
-    /// A saved whole number written as a float is one to T3; one past the safe range is
+    /// A saved whole number written as a float is one to upstream; one past the safe range is
     /// refused and the file stays as it was.
     #[test]
-    fn saved_numbers_follow_t3() {
+    fn saved_numbers_follow_upstream() {
         let dir = temp_state();
         let path = dir.join("settings.json");
         let store = SettingsStore::open(path.clone());
@@ -2680,7 +2683,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_instance_enabled_follows_t3() {
+    fn provider_instance_enabled_follows_upstream() {
         let settings = |v: Value| v.as_object().cloned().unwrap();
         let empty = Map::new();
         assert!(provider_instance_enabled(&empty, None, "codex"));

@@ -2,13 +2,13 @@
 title: "annotation:screenshot:download"
 sidebarTitle: "annotation:screenshot:download"
 openapi: "/openapi.json GET /api/v1/annotations/{annotation}/screenshot"
-description: "Download a Hub annotation's screenshot, so a consuming Station can keep a local copy."
+description: "Download a Hub annotation's screenshot, so a consuming Conn Server can keep a local copy."
 ---
 
 Answers the owner thread's annotation's screenshot as its bytes, in its stored type.
 
 ```bash
-curl -s -o capture.png "$GATEWAY/api/v1/annotations/12/screenshot?environment_id=env-acme-dev&thread_id=thread-1"
+curl -s -o capture.png "$HUB/api/v1/annotations/12/screenshot?environment_id=env-acme-dev&thread_id=thread-1"
 ```
 
 ## Behavior

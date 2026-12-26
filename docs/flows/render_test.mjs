@@ -98,7 +98,7 @@ const LANES = `sequenceDiagram
   %% lane G tone=blue
   participant A as Agent
   participant N as NATS
-  participant G as Gateway
+  participant G as Hub
 `;
 
 test('every supported arrow draws one step', () => {
@@ -164,7 +164,7 @@ test('a self-message draws a loop inside the canvas', () => {
     assert.ok(Number(x) >= 0 && Number(x) + Number(w) <= width, 'label stays inside the canvas');
   }
   root.listeners.keydown({ key: 'ArrowDown', preventDefault() {} });
-  assert.match(text(panel), /Step 1 of 2 · Gateway → Gateway/);
+  assert.match(text(panel), /Step 1 of 2 · Hub → Hub/);
 });
 
 test('entities in a label show as their characters', () => {

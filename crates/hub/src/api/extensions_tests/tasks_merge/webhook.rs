@@ -1836,7 +1836,7 @@ async fn two_feedback_deliveries_during_a_wake_are_both_recorded_and_run_in_orde
             .unwrap();
         let agent = s.bus.agent().unwrap();
         agent.hold_kind(action::INSTANCE_WAKE);
-        // Like GitHub, each delivery gives up when the Gateway does not answer in time.
+        // Like GitHub, each delivery gives up when the Hub does not answer in time.
         let patient = Duration::from_secs(3);
         let first = fix_comment(70, &format!("/fix {REQUEST} First."));
         let answered = tokio::time::timeout(patient, deliver(&s, "issue_comment", &first, true)).await;
@@ -1898,7 +1898,7 @@ fn parking_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> 
     }
 }
 
-/// The Gateway's start parks the waiting task, and the node holds its freeze-only sleep until the test releases it.
+/// The Hub's start parks the waiting task, and the node holds its freeze-only sleep until the test releases it.
 async fn park_held(s: &TestState, instance: i64) {
     let agent = s.bus.agent().unwrap();
     agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
@@ -1919,7 +1919,7 @@ async fn feedback_and_green_ci_during_a_park_are_answered_and_the_round_runs_aft
         let (task, instance) = feedback_task(&s, &github).await;
         park_held(&s, instance).await;
 
-        // Like GitHub, each delivery gives up when the Gateway does not answer in time; the park holds no task lock.
+        // Like GitHub, each delivery gives up when the Hub does not answer in time; the park holds no task lock.
         let patient = Duration::from_secs(3);
         let fix = fix_comment(70, &format!("/fix {REQUEST} During the park."));
         let answered =
@@ -2009,7 +2009,7 @@ async fn task_cancel_during_a_park_is_admitted_at_once() {
     .await;
 }
 
-/// Model the successful Gateway push at the boundary of this fixture's missing bundle store.
+/// Model the successful Hub push at the boundary of this fixture's missing bundle store.
 async fn landed_draft(task: i64, github: &MockGitHub) {
     {
         let mut gh = github.lock().unwrap();

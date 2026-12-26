@@ -1,13 +1,13 @@
-# The Gateway tests replica_overlap_defers_the_inner_offer_until_a_slow_root_finishes and
+# The Hub tests replica_overlap_defers_the_inner_offer_until_a_slow_root_finishes and
 # replica_cleanup_serializes_each_node_and_generation_only control time and hold individual receipts.
-# The Gateway tests `replica_coalesces_deployments_and_manual_enable_through_finish` and
+# The Hub tests `replica_coalesces_deployments_and_manual_enable_through_finish` and
 # `replica_reenable_waits_for_the_fenced_transfer_even_on_the_same_seed` hold agent receipts to prove serialization.
 # A failed refresh runs again by itself (docs/api/instance/replica-set.mdx, "Refresh and recovery"). The live cases
 # need a second same-Cluster app-dev node, so the retries are proven by the hub-instances tests
-# `replica_refresh_interrupted_by_a_restart_runs_again_at_gateway_start`,
+# `replica_refresh_interrupted_by_a_restart_runs_again_at_hub_start`,
 # `replica_refresh_failed_on_an_unready_node_runs_again_when_it_is_ready` and
 # `replica_refresh_retries_only_the_current_seed_and_other_failures_at_start`, and the admission of a task start that
-# waited on the stale replica by the Gateway test `linux_task_admitted_after_a_stale_replica_refreshes_by_itself`.
+# waited on the stale replica by the Hub test `linux_task_admitted_after_a_stale_replica_refreshes_by_itself`.
 command: instance:replica:set
 chart: instance/replica-set
 target: app-dev

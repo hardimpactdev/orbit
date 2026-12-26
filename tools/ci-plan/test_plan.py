@@ -402,7 +402,7 @@ class PlannerTests(unittest.TestCase):
                 self.assertTrue(out["agent_changed"])
                 self.assertTrue(out["macos_agent"])
                 self.assertIn("orbit-agent", out["nats_packages"])
-                self.assertFalse(out["gateway_changed"])
+                self.assertFalse(out["hub_changed"])
                 selected = set(out["selected"].strip("[]").replace('"', "").split(","))
                 self.assertTrue({"rust", "nats", "macos-agent"} <= selected)
 
@@ -420,7 +420,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual((res_other.packages, res_other.releases), ([], []))
 
     def dns_workspace(self, folder):
-        """The real shape: orbit-vpn-zone reaches the Gateway, the agent and orbit-dns, which links nothing else."""
+        """The real shape: orbit-vpn-zone reaches the Hub, the agent and orbit-dns, which links nothing else."""
         from unittest.mock import patch
         with patch.dict(NAMES, {"orbit-dns": "crates/dns", "orbit-vpn-zone": "crates/vpn-zone"}), \
                 patch.dict(EDGES, {
@@ -445,7 +445,7 @@ class PlannerTests(unittest.TestCase):
                 self.assertEqual(result.releases, releases)
                 self.assertEqual(out["dns_changed"], "orbit-dns" in releases)
                 self.assertEqual(out["agent_changed"], "orbit-agent" in releases)
-                self.assertEqual(out["gateway_changed"], "orbit-hub" in releases)
+                self.assertEqual(out["hub_changed"], "orbit-hub" in releases)
                 self.assertNotIn("orbit-dns", out["nats_packages"].split())
                 if path.startswith("crates/dns/"):
                     self.assertEqual(result.packages, ["orbit-dns"])
@@ -481,7 +481,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(changed_paths(repo, "HEAD^"), {"old file", "new file", "gone"})
 
     def test_rust_and_nats_shards_cover_every_package_and_doctest_without_gaps(self):
-        # Full workspace: gateway splits 4-way with only gateway-1 saving cache; agent, ext & crates separate.
+        # Full workspace: the Hub splits 4-way with only hub-1 saving cache; agent, ext & crates separate.
         pkgs = [
             "orbit-agent", "orbit-firewall", "orbit-ext-tasks", "orbit-hub",
             "orbit-hub-core", "orbit-new-crate",
@@ -490,14 +490,14 @@ class PlannerTests(unittest.TestCase):
         shards = rust_shards(pkgs, docs, nightly=True)
         self.assertEqual(
             [s["id"] for s in shards],
-            ["gateway-1", "gateway-2", "gateway-3", "gateway-4", "agent", "ext", "crates"],
+            ["hub-1", "hub-2", "hub-3", "hub-4", "agent", "ext", "crates"],
         )
         by_id = {s["id"]: s for s in shards}
         for idx in range(1, 5):
-            shard = by_id[f"gateway-{idx}"]
+            shard = by_id[f"hub-{idx}"]
             self.assertEqual(shard["partition"], f"hash:{idx}/4")
             self.assertEqual(shard["save_cache"], idx == 1)
-            self.assertEqual(shard["cache_key"], "gateway")
+            self.assertEqual(shard["cache_key"], "hub")
             self.assertEqual(shard["doctests"], "orbit-hub" if idx == 1 else "")
         self.assertEqual(by_id["agent"]["packages"], "orbit-agent orbit-firewall")
         self.assertEqual(by_id["ext"]["packages"], "orbit-ext-tasks")
@@ -548,15 +548,15 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(sharded, declared)
         self.assertEqual(rust_shards([], [], nightly=False), [])
 
-        # NATS splits into core, agent-bin, and gateway-bin, emitting only non-empty shards.
+        # NATS splits into core, agent-bin, and hub-bin, emitting only non-empty shards.
         n_full = nats_shards(["orbit-agent", "orbit-hub", "orbit-hub-core", "orbit-hub-projects", "other"])
         self.assertEqual(n_full, [
             {"id": "core", "packages": "orbit-hub-core orbit-hub-projects"},
             {"id": "agent-bin", "packages": "orbit-agent"},
-            {"id": "gateway-bin", "packages": "orbit-hub"},
+            {"id": "hub-bin", "packages": "orbit-hub"},
         ])
         self.assertEqual(nats_shards(["orbit-agent"]), [{"id": "agent-bin", "packages": "orbit-agent"}])
-        self.assertEqual(nats_shards(["orbit-hub"]), [{"id": "gateway-bin", "packages": "orbit-hub"}])
+        self.assertEqual(nats_shards(["orbit-hub"]), [{"id": "hub-bin", "packages": "orbit-hub"}])
         self.assertEqual(nats_shards(["orbit-hub-core"]), [{"id": "core", "packages": "orbit-hub-core"}])
         self.assertEqual(nats_shards(["orbit-new-crate"]), [])
 

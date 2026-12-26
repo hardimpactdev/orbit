@@ -8,7 +8,7 @@ description: "List agent runs for a task with pull-only token usage, cost, and l
 List every Orbit-managed agent run recorded for a task, including pull-only token usage, computed cost from [`model-price:list`](/api/model-price/list), and line-diff totals.
 
 ```bash
-curl -s "$GATEWAY/api/v1/tasks/1/agents"
+curl -s "$HUB/api/v1/tasks/1/agents"
 ```
 
 Each agent carries its `turns`:
@@ -28,15 +28,15 @@ Each agent carries its `turns`:
 | `model` | The concrete ID frozen for this turn. For example, a role set to `astra` can show `gpt-6.3-astra` here. |
 | `effort` | The effort level, or `null` when the model's own default applied. |
 | `state` | `pending` while the outcome is unknown, `accepted` when the Conn Server took it, and `refused` when the guard refused the model or Conn Server refused its model or effort. Only an `accepted` turn's selection counts as the one the thread runs. |
-| `created_at` | When the Gateway first recorded the selection for the turn. |
+| `created_at` | When the Hub first recorded the selection for the turn. |
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Pull-only usage**: Usage and line diffs are pulled from Conn Server through `orbit-agent` at workflow checkpoints only (an agent's turn ends or the task completes), with no periodic polling. This read returns what the last checkpoint stored: it never pulls metrics, opens a Conn session or wakes the task instance, however often it runs.
 - **Every conversation**: `usage` and `line_diff` belong to the agent's current conversation. `conversations` lists every Conn conversation the agent ran in, oldest first, each with its own latest `usage` and `line_diff`, so a correction or conflict round's new conversation keeps the earlier one. `usage_total` sums them, each conversation's latest cumulative usage counted once, or is `null` when none has usage. A stale metrics reply about an earlier conversation changes nothing.
-- **Turns**: Each agent has `turns`, the provider instance, model and effort of every turn the Gateway sent, oldest first. A turn keeps the selection it was sent with: a later [`task:model-set`](/api/task/model-set) or Project default change never rewrites it. A `refused` turn is the exception: when you send its `request_id` and prompt again, the retry replaces its selection with the one that is effective then, and the same record goes back through `pending` to `accepted` (see [Turn records and retries](/api/task/model-set#turn-records-and-retries)).
+- **Turns**: Each agent has `turns`, the provider instance, model and effort of every turn the Hub sent, oldest first. A turn keeps the selection it was sent with: a later [`task:model-set`](/api/task/model-set) or Project default change never rewrites it. A `refused` turn is the exception: when you send its `request_id` and prompt again, the retry replaces its selection with the one that is effective then, and the same record goes back through `pending` to `accepted` (see [Turn records and retries](/api/task/model-set#turn-records-and-retries)).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-agent-list` when `tasks` is enabled.
 
 ## Error codes

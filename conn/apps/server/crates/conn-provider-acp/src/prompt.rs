@@ -1,4 +1,4 @@
-//! The text T3 sends with an ACP prompt: `t3AcpPromptWithInstructions` around the user's
+//! The text upstream sends with an ACP prompt: `t3AcpPromptWithInstructions` around the user's
 //! message and the runtime notes of `buildRuntimeInstructions`, from the generated texts in
 //! [`crate::instructions`].
 
@@ -269,7 +269,7 @@ mod tests {
                     state(&case["state"]),
                     previous
                 ),
-                // The recording has the fallback's variables under T3's names.
+                // The recording has the fallback's variables under upstream's names.
                 case["text"]
                     .as_str()
                     .unwrap()

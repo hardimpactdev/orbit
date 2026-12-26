@@ -128,7 +128,7 @@ def seed_archive_fixture(run, args):
                'fixture': f'{args["container"]}/{args["snapshot"]}'}
     stage = f'proof-archive-{args["container"]}'
     command = shlex.join(['bash', '-c', EXPORT_SEED, 'export-seed', request['fixture'], stage,
-                          run.fleet.gateway_url + path])
+                          run.fleet.hub_url + path])
     done = run.fleet.sh('app-dev', command, timeout=600)
     if done.returncode:
         return [f'seed_archive_fixture: export or upload failed: {done.stderr.strip()[-300:]}']

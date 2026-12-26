@@ -1,4 +1,4 @@
-//! The deployment history (`instance:deployment:list`, `instance:deployment:show`): what the Gateway recorded for each
+//! The deployment history (`instance:deployment:list`, `instance:deployment:show`): what the Hub recorded for each
 //! deploy and rollback, newest first. It reads no node.
 
 use axum::extract::Path;

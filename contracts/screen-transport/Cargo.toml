@@ -1,6 +1,6 @@
 [package]
 name = "screen-transport"
-description = "Optional UDP screen video wire format for Remote Control and Commander."
+description = "Optional UDP screen video wire format for Remote Control and Conn."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"

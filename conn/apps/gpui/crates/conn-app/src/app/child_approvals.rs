@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use gpui_kit::Context;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::chat::ChildApprovalCard;
 
 /// What the app keeps between syncs.
@@ -65,7 +65,7 @@ fn plan_subscriptions(wanted: &[&str], subscribed: &[&str]) -> (Vec<String>, Vec
     (add, stale)
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Opens the children of the open thread that ask for approval (and closes the ones that
     /// stopped asking), opens the selected thread, and returns the cards of the pending child
     /// approvals. Runs on every chat sync.

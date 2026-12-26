@@ -1,11 +1,11 @@
-//! Minimal GPUI-free protocol between `ConnApp` (host) and an out-of-process declarative panel
+//! Minimal GPUI-free protocol between `ConnMacApp` (host) and an out-of-process declarative panel
 //! child over line-delimited JSON on stdio.
 #![forbid(unsafe_code)]
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Messages sent from a panel child process to `ConnApp` over stdout.
+/// Messages sent from a panel child process to `ConnMacApp` over stdout.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PanelOutbound {
@@ -18,7 +18,7 @@ pub enum PanelOutbound {
     },
 }
 
-/// Messages sent from `ConnApp` to a panel child process over stdin.
+/// Messages sent from `ConnMacApp` to a panel child process over stdin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PanelInbound {
@@ -177,7 +177,7 @@ pub enum HostSlotKind {
     VaultButton,
 }
 
-/// Minimal declarative UI node tree reconciled into native GPUI elements by `ConnApp`.
+/// Minimal declarative UI node tree reconciled into native GPUI elements by `ConnMacApp`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiNode {

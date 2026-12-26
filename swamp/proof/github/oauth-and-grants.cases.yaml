@@ -28,7 +28,7 @@ cases:
       - "PUT /api/v1/github/personal-auth rejects blank credentials"
       - "GET /api/v1/github/node-grants lists grants and PUT /api/v1/github/node-grants/{node} rejects unknown nodes"
       - "PUT /api/v1/projects/{project}/pr-actor rejects unknown projects"
-    summary: Verify GitHub OAuth, personal auth, node write grant, and project PR actor endpoints on a clean Gateway.
+    summary: Verify GitHub OAuth, personal auth, node write grant, and project PR actor endpoints on a clean Hub.
     act:
       - api:
           method: GET

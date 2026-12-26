@@ -38,10 +38,10 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: wireguard-key-requires-gateway-authority
+  - id: wireguard-key-requires-hub-authority
     batch: enrolled-nodes
     covers: [refused, auth]
-    summary: PATCH /api/v1/nodes/app-dev with wireguard_public_key from app-prod without Gateway authority returns 403 node_access.required and starts no Operation.
+    summary: PATCH /api/v1/nodes/app-dev with wireguard_public_key from app-prod without Hub authority returns 403 node_access.required and starts no Operation.
     act:
       - api:
           method: PATCH
@@ -112,7 +112,7 @@ cases:
     batch: enrolled-nodes
     exclusive: true
     covers: [lan-address, update]
-    summary: The clone Gateway can set and clear a managed Node's LAN address without starting an Operation.
+    summary: The clone Hub can set and clear a managed Node's LAN address without starting an Operation.
     act:
       - api:
           method: PATCH

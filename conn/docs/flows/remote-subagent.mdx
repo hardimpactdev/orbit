@@ -3,7 +3,7 @@ title: "Remote Sub-Agent Delegation"
 description: "Interactive sequence diagram of delegating a sub-agent across linked Conn machines or Orbit environments with resilient following and cascading Stop."
 ---
 
-When an agent calls `delegate_task` with `target.environmentId`, the local Conn Server resolves credentials through Orbit Gateway's held-session API (a retired link in `peer-links.json` no longer authorizes a call), launches the remote child thread, and follows it asynchronously so the parent never polls.
+When an agent calls `delegate_task` with `target.environmentId`, the local Conn Server resolves credentials through Orbit Hub's held-session API (a retired link in `peer-links.json` no longer authorizes a call), launches the remote child thread, and follows it asynchronously so the parent never polls.
 
 <div className="flow-at" data-chart="remote-subagent"></div>
 

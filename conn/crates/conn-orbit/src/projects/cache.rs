@@ -43,7 +43,7 @@ use super::{
     OrbitProjectIcon, OrbitProjectSync, ProjectIconWriteError, ProjectIconWritten,
     ProjectSyncChanges, ProjectSyncSnapshot, reconcile_project_sync, validate_project_sync,
 };
-use crate::gateway::GatewayTransport;
+use crate::hub::HubTransport;
 use crate::profile::ProfileError;
 
 /// The on-disk format's version. Bump it with any change a previous build could misread; a file
@@ -461,7 +461,7 @@ pub struct CachedSyncOutcome {
 /// Hub revokes the scope's entry.
 #[derive(Clone)]
 pub struct CachedProjectSync {
-    transport: Arc<dyn GatewayTransport>,
+    transport: Arc<dyn HubTransport>,
     state: Arc<Mutex<SyncState>>,
 }
 
@@ -481,7 +481,7 @@ impl std::fmt::Debug for CachedProjectSync {
 impl CachedProjectSync {
     /// Reads through `transport` and keeps confirmed answers in `cache`.
     #[must_use]
-    pub fn new(transport: Arc<dyn GatewayTransport>, cache: ProjectIdentityCache) -> Self {
+    pub fn new(transport: Arc<dyn HubTransport>, cache: ProjectIdentityCache) -> Self {
         let reader_epoch = cache.epoch();
         Self {
             state: Arc::new(Mutex::new(SyncState {
@@ -543,7 +543,7 @@ impl CachedProjectSync {
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(error) => {
-                if let (Some(ticket), ProfileError::Gateway { status, .. }) = (&ticket, &error)
+                if let (Some(ticket), ProfileError::Hub { status, .. }) = (&ticket, &error)
                     && matches!(status, 401 | 403)
                 {
                     let _ = state.cache.revoke(ticket);
@@ -570,7 +570,7 @@ impl CachedProjectSync {
     }
 
     /// The current epoch's reader, rebuilt when the identity switched since the last read.
-    fn current_reader(state: &mut SyncState, transport: &Arc<dyn GatewayTransport>) -> u64 {
+    fn current_reader(state: &mut SyncState, transport: &Arc<dyn HubTransport>) -> u64 {
         let epoch = state.cache.epoch();
         if state.reader_epoch != epoch {
             state.reader = OrbitProjectSync::new(Arc::clone(transport));
@@ -630,7 +630,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::gateway::{BoxFuture, GatewayError, GatewayRequest, GatewayResponse};
+    use crate::hub::{BoxFuture, HubError, HubRequest, HubResponse};
     use crate::projects::{OrbitProjectIcon, ProjectIconColor, ThreadFiling, decode_project_sync};
 
     fn scratch() -> tempfile::TempDir {
@@ -1033,10 +1033,10 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // CachedProjectSync over a scripted Gateway
+    // CachedProjectSync over a scripted Hub
     // ------------------------------------------------------------------
 
-    type Reply = Result<GatewayResponse, GatewayError>;
+    type Reply = Result<HubResponse, HubError>;
 
     /// Answers each request with the next scripted reply; `hold` gates a reply until released.
     struct Scripted {
@@ -1066,11 +1066,8 @@ mod tests {
         }
     }
 
-    impl GatewayTransport for Scripted {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for Scripted {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             assert!(
                 matches!(request.path.as_str(), "/project-sync" | "/projects/acme"),
                 "unexpected path {}",
@@ -1097,14 +1094,14 @@ mod tests {
     }
 
     fn ok(body: &Value) -> Reply {
-        Ok(GatewayResponse {
+        Ok(HubResponse {
             status: 200,
             body: body.to_string(),
         })
     }
 
     fn status(code: u16, error: &str) -> Reply {
-        Ok(GatewayResponse {
+        Ok(HubResponse {
             status: code,
             body: json!({"error": {"code": error, "message": "no"}}).to_string(),
         })
@@ -1192,7 +1189,7 @@ mod tests {
         let transport = Scripted::new(vec![
             ok(&snap),
             ok(&snap),
-            Err(GatewayError::Timeout),
+            Err(HubError::Timeout),
             status(403, "node_access.required"),
         ]);
         let sync = CachedProjectSync::new(transport, ProjectIdentityCache::new(dir.path()));
@@ -1212,10 +1209,7 @@ mod tests {
         assert!(sync.with_cache(|c| c.active()).is_some());
         assert!(matches!(
             sync.sync().await,
-            Err(CachedSyncError::Sync(ProfileError::Gateway {
-                status: 403,
-                ..
-            }))
+            Err(CachedSyncError::Sync(ProfileError::Hub { status: 403, .. }))
         ));
         assert!(sync.with_cache(|c| c.active()).is_none());
         assert!(cache_files(dir.path()).is_empty());
@@ -1249,7 +1243,7 @@ mod tests {
         ]);
         let release = transport.hold();
         let sync = CachedProjectSync::new(
-            Arc::clone(&transport) as Arc<dyn GatewayTransport>,
+            Arc::clone(&transport) as Arc<dyn HubTransport>,
             confirmed(dir.path(), "hub-1", "user-1"),
         );
 
@@ -1303,7 +1297,7 @@ mod tests {
             written(json!({"kind": "emoji", "emoji": "🚀"}), 5),
         ]);
         let sync = CachedProjectSync::new(
-            Arc::clone(&transport) as Arc<dyn GatewayTransport>,
+            Arc::clone(&transport) as Arc<dyn HubTransport>,
             confirmed(dir.path(), "hub-1", "user-1"),
         );
 
@@ -1345,7 +1339,7 @@ mod tests {
         let transport = Scripted::new(vec![
             ok(&body(json!([acme_at(Value::Null, 3)]), json!([]))),
             status(403, "project.forbidden"),
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 409,
                 body:
                     json!({"error": {"code": "project.icon_revision_conflict", "message": "stale",
@@ -1354,7 +1348,7 @@ mod tests {
             }),
         ]);
         let sync = CachedProjectSync::new(
-            Arc::clone(&transport) as Arc<dyn GatewayTransport>,
+            Arc::clone(&transport) as Arc<dyn HubTransport>,
             confirmed(dir.path(), "hub-1", "user-1"),
         );
         sync.sync().await.expect("sync");
@@ -1362,8 +1356,8 @@ mod tests {
         let denied = sync.write_project_icon("acme", None, Some(3)).await;
         assert!(matches!(
             denied,
-            Err(CachedIconWriteError::Write(ProjectIconWriteError::Gateway(
-                ProfileError::Gateway { status: 403, .. }
+            Err(CachedIconWriteError::Write(ProjectIconWriteError::Hub(
+                ProfileError::Hub { status: 403, .. }
             )))
         ));
         assert!(

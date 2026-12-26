@@ -731,7 +731,7 @@ async fn split_deploy_web_failure_aborts_worker_candidate_and_preserves_live(app
     assert_eq!(wait_op(&s, &body).await["status"], "succeeded");
     let runs_before = agent.runs().len();
 
-    // Second deploy (COMMIT_2) fails during web deploy -> gateway runs abort_candidate on worker!
+    // Second deploy (COMMIT_2) fails during web deploy -> Hub runs abort_candidate on worker!
     let (status, body) = call(
         &s,
         Method::POST,
@@ -1141,7 +1141,7 @@ async fn split_deploy_post_switch_web_error_rolls_forward_worker_and_never_abort
     let runs_before = agent.runs().len();
 
     // Second deploy (COMMIT_2): web switches to COMMIT_2 and then fails in after_activation.
-    // Gateway must read back web, see live == COMMIT_2, and roll worker FORWARD (ActivateCandidate),
+    // Hub must read back web, see live == COMMIT_2, and roll worker FORWARD (ActivateCandidate),
     // NEVER AbortCandidate, while still honestly surfacing the after_activation failure.
     let (status, body) = call(
         &s,
@@ -1161,7 +1161,7 @@ async fn split_deploy_post_switch_web_error_rolls_forward_worker_and_never_abort
     assert_eq!(
         web_reads.len(),
         1,
-        "gateway must read back web once before deciding cutover"
+        "Hub must read back web once before deciding cutover"
     );
     let cutovers = find_runs(second_runs, "worker", action::INSTANCE_SPLIT_WORKER_CUTOVER);
     assert_eq!(

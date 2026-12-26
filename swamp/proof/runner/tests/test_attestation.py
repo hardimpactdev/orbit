@@ -16,7 +16,7 @@ import fleet as fleet_module  # noqa: E402
 import runner  # noqa: E402
 import spec as spec_module  # noqa: E402
 
-GATEWAY_SHA = 'a' * 64
+HUB_SHA = 'a' * 64
 AGENT_SHA = 'b' * 64
 STALE_SHA = 'c' * 64
 STATUS_FILE = PROOF_ROOT / 'hub' / 'status.cases.yaml'
@@ -29,12 +29,12 @@ class GuestFleet(fleet_module.Fleet):
     def __init__(self):
         super().__init__({role: {'instance': role, 'name': role, 'ip': ip} for role, ip in
                           zip(fleet_module.ROLES, ('10.232.2.11', '10.232.2.12', '10.232.2.13'), strict=True)},
-                         gateway_url='http://10.232.2.11:8080')
+                         hub_url='http://10.232.2.11:8080')
         # A matching `current` symlink: both staged builds are the expected ones.
-        self.files = {('gateway', fleet_module.GATEWAY_STAGED): GATEWAY_SHA, ('gateway', fleet_module.AGENT_STAGED): AGENT_SHA}
-        self.pids = {('gateway', fleet_module.GATEWAY_UNIT): 101, ('app-dev', fleet_module.AGENT_UNIT): 201,
+        self.files = {('gateway', fleet_module.HUB_STAGED): HUB_SHA, ('gateway', fleet_module.AGENT_STAGED): AGENT_SHA}
+        self.pids = {('gateway', fleet_module.HUB_UNIT): 101, ('app-dev', fleet_module.AGENT_UNIT): 201,
                      ('app-prod', fleet_module.AGENT_UNIT): 301}
-        self.exes = {('gateway', 101): GATEWAY_SHA, ('app-dev', 201): AGENT_SHA, ('app-prod', 301): AGENT_SHA}
+        self.exes = {('gateway', 101): HUB_SHA, ('app-dev', 201): AGENT_SHA, ('app-prod', 301): AGENT_SHA}
         self.roles = {'gateway': [], 'app-dev': ['app-dev', 'database'], 'app-prod': ['app-prod']}
         self.requests = []
 
@@ -66,7 +66,7 @@ class GuestFleet(fleet_module.Fleet):
     def operations(self, limit=200):
         return []
 
-    def wait_gateway_ready(self, seconds=120):
+    def wait_hub_ready(self, seconds=120):
         return {'database_ok': True, 'nats_connected': True}
 
     def fingerprint(self):
@@ -91,7 +91,7 @@ class AttestationTest(unittest.TestCase):
         self.assertEqual(placement['participating'], ['app-dev', 'app-prod'])
         self.assertEqual(placement['roles'], {'app-dev': ['app-dev', 'database'], 'app-prod': ['app-prod'], 'gateway': []})
         self.assertEqual(runner.running_digests(placement), {
-            'gateway orbit-hub.service': GATEWAY_SHA,
+            'gateway orbit-hub.service': HUB_SHA,
             'app-dev orbit-agent.service': AGENT_SHA,
             'app-prod orbit-agent.service': AGENT_SHA,
         })
@@ -259,7 +259,7 @@ class MatchedControlTest(unittest.TestCase):
                 problems = runner.match_control(control, runner.proof_record(CASE, self.digest, fleet.attest_placement(), 'candidate'))
                 self.assertTrue(problems)
         unobservable = GuestFleet()
-        unobservable.pids[('gateway', fleet_module.GATEWAY_UNIT)] = 0
+        unobservable.pids[('gateway', fleet_module.HUB_UNIT)] = 0
         control = self.control(unobservable)
         self.assertFalse(control['proof']['placement']['ok'])
         result = runner.run_negative(self.case, fleet, self.spec, self.root, self.digest, 'f' * 40, control)

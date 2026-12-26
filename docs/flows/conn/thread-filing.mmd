@@ -6,7 +6,7 @@ sequenceDiagram
   %% lane GW icon=gateway pill=policy tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP<br/>calling node
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant D as Database<br/>project_thread_filings · projects
   C->>GW: File, move, list, or unfile<br/>/api/v1/conn/environments/{environment}/thread-filings[/{thread}]
   %%> Requests:
@@ -17,14 +17,14 @@ sequenceDiagram
   Note over GW: Check the environment<br/>Instance or host Node · serving node
   %%> Requirements:
   %%> - a registered WireGuard peer (`403 peer.identity_unknown`, `peer.origin_forbidden`)
-  %%> - the environment is an Instance's or a host Node's registered Conn Server, else `404 not_found` whoever asks; a caller without Gateway authority sees `403 node_access.required` first
-  %%> - the caller is the serving node or holds a direct grant to it, else `403 node_access.required`; Gateway authority alone does not reach it
+  %%> - the environment is an Instance's or a host Node's registered Conn Server, else `404 not_found` whoever asks; a caller without Hub authority sees `403 node_access.required` first
+  %%> - the caller is the serving node or holds a direct grant to it, else `403 node_access.required`; Hub authority alone does not reach it
   alt PUT: file or move
-    Note over GW: Check the destination Project<br/>Gateway authority · its node · an Instance node
+    Note over GW: Check the destination Project<br/>Hub authority · its node · an Instance node
     %%> Requirements:
-    %%> - access to the destination Project: Gateway authority, being or holding a grant to the Project's own node or a node hosting one of its Instances, else `403 node_access.required`
+    %%> - access to the destination Project: Hub authority, being or holding a grant to the Project's own node or a node hosting one of its Instances, else `403 node_access.required`
     %%> - the Project a thread leaves is not checked, so a thread can move out of a Project its caller no longer reaches
-    %%> - a Project that does not exist: `422 validation.failed` for a caller with Gateway authority
+    %%> - a Project that does not exist: `422 validation.failed` for a caller with Hub authority
     GW->>D: Upsert the filing in one transaction<br/>environment_id · thread_id · project_id
     D-->>GW: The filing with the live slug
     GW-->>C: 200 OK<br/>environment_id · thread_id · project { id, slug } · updated_at

@@ -22,7 +22,7 @@ use gpui_kit::{
     Window,
 };
 
-use super::{ConnApp, DiscardedDraft, ThreadUndoKind, UndoEntry};
+use super::{ConnMacApp, DiscardedDraft, ThreadUndoKind, UndoEntry};
 use crate::sidebar::thread_list::{
     SidebarLists, current_unix_secs, parse_iso8601_unix_secs, sidebar_lists,
 };
@@ -76,7 +76,7 @@ fn nav_items(items: &[ThreadMenuItem]) -> Vec<MenuNavItem> {
         .collect()
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// A key pressed on the sidebar row `row` (`thread id`, `draft:<id>` or `shelf:settled`).
     /// Arrow keys, `Home` and `End` move the keyboard between rows without opening them;
     /// `Enter` / `Space` open the row, `F2` renames a thread, and `ContextMenu` / `Shift+F10`
@@ -1125,7 +1125,7 @@ impl ConnApp {
 }
 
 #[cfg(test)]
-impl ConnApp {
+impl ConnMacApp {
     /// The sidebar rows the keyboard can reach, top to bottom.
     pub(crate) fn sidebar_row_keys_for_test(&self) -> Vec<String> {
         self.sidebar_tree
@@ -1262,7 +1262,7 @@ impl ConnApp {
 }
 
 #[cfg(test)]
-impl ConnApp {
+impl ConnMacApp {
     pub(crate) fn forget_thread_draft_for_test(
         &mut self,
         thread_id: &str,

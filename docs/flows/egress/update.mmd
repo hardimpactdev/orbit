@@ -6,7 +6,7 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=amber
   %% lane N icon=server pill=policy tone=green
   participant C as API caller
-  participant G as Gateway
+  participant G as Hub
   participant D as Database
   participant N as Instance host
   C->>G: PATCH /api/v1/egress

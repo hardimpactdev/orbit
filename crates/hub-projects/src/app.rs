@@ -13,7 +13,7 @@ pub fn testing() -> Application {
     testing_with(|_| {})
 }
 
-/// The test app with the Hub's Actions observer, as the Gateway registers it, on [`OBSERVER_NOW`].
+/// The test app with the Hub's Actions observer, as the Hub registers it, on [`OBSERVER_NOW`].
 pub fn testing_with(change: fn(&mut AppState)) -> Application {
     build(change, true)
 }

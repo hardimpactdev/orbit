@@ -192,7 +192,7 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     ),
     (
         "a_staged_host_spawns_renderers_after_commander_is_deleted",
-        a_staged_host_spawns_renderers_after_commander_is_deleted,
+        a_staged_host_spawns_renderers_after_conn_mac_is_deleted,
     ),
     (
         "an_unlocked_page_survives_detach_connect_or_start_and_attach",
@@ -4985,14 +4985,14 @@ fn reaped(pid: u32) -> bool {
 
 /// Writes a development `Conn.app` under `root` as `scripts/bundle-app.sh` lays it out
 /// (the nested `Conn CEF Host.app` holds only `Info.plist` and `conn-cef-host`, a copy of
-/// this build's host) and returns Commander's executable path.
-fn write_dev_commander(root: &Path) -> PathBuf {
+/// this build's host) and returns Conn's executable path.
+fn write_dev_conn_mac(root: &Path) -> PathBuf {
     let app = root.join("Conn.app");
     let macos = app.join("Contents/MacOS");
     let host_app = app
         .join("Contents/Helpers")
         .join(conn_web::OFFICIAL_CEF_HOST_APP_NAME);
-    std::fs::create_dir_all(&macos).expect("Commander dirs");
+    std::fs::create_dir_all(&macos).expect("Conn dirs");
     std::fs::create_dir_all(host_app.join("Contents/MacOS")).expect("host dirs");
     let plist = |id: &str, exe: &str| {
         format!(
@@ -5009,9 +5009,9 @@ fn write_dev_commander(root: &Path) -> PathBuf {
         app.join("Contents/Info.plist"),
         plist("dev.hardimpact.conn.dev", "conn"),
     )
-    .expect("Commander Info.plist");
-    let commander = macos.join("conn");
-    std::fs::write(&commander, b"#!/bin/sh\nexit 0\n").expect("conn");
+    .expect("Conn Info.plist");
+    let conn_mac = macos.join("conn");
+    std::fs::write(&conn_mac, b"#!/bin/sh\nexit 0\n").expect("conn");
     std::fs::write(
         host_app.join("Contents/Info.plist"),
         plist("dev.hardimpact.conn.dev.cef-host", "conn-cef-host"),
@@ -5019,27 +5019,27 @@ fn write_dev_commander(root: &Path) -> PathBuf {
     .expect("host Info.plist");
     let host = host_app.join("Contents/MacOS/conn-cef-host");
     std::fs::copy(env!("CARGO_BIN_EXE_conn-cef-host"), &host).expect("copy conn-cef-host");
-    for exe in [&commander, &host] {
+    for exe in [&conn_mac, &host] {
         std::fs::set_permissions(exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .expect("chmod");
     }
-    commander
+    conn_mac
 }
 
-/// (35) A bundled development Commander stages its `Conn CEF Host.app` outside its bundle
+/// (35) A bundled development Conn stages its `Conn CEF Host.app` outside its bundle
 /// and `HostSession` launches it from there detached: its own session, holding the shared
 /// staging lock itself after the launcher let go of its descriptor. After the source
 /// `Conn.app` is renamed and deleted, a cross-site navigation still spawns a new renderer
 /// process from the staged copy, scripts run in it, and no native window appeared.
-fn a_staged_host_spawns_renderers_after_commander_is_deleted(session: &mut Session) {
+fn a_staged_host_spawns_renderers_after_conn_mac_is_deleted(session: &mut Session) {
     use conn_web::host_client::{HostCommand, HostSession};
     use conn_web::host_staging::staging_lock_is_free;
     use conn_web::spawn::{process_path, session_id};
 
     let root = session.root();
     let apps = root.join("apps");
-    let commander = write_dev_commander(&apps);
-    let command = HostCommand::for_commander(&commander).expect("a development Commander");
+    let conn_mac = write_dev_conn_mac(&apps);
+    let command = HostCommand::for_conn_mac(&conn_mac).expect("a development Conn");
     let source = apps
         .join("Conn.app/Contents/Helpers")
         .join(conn_web::OFFICIAL_CEF_HOST_APP_NAME);
@@ -5103,7 +5103,7 @@ fn a_staged_host_spawns_renderers_after_commander_is_deleted(session: &mut Sessi
         .as_u64()
         .expect("renderer pid on site A");
 
-    // Commander's bundle goes away entirely.
+    // Conn's bundle goes away entirely.
     let moved = apps.join("Commander-old.app");
     std::fs::rename(apps.join("Conn.app"), &moved).expect("rename Conn.app");
     std::fs::remove_dir_all(&moved).expect("delete Conn.app");
@@ -5369,7 +5369,7 @@ fn type_text(page: &PageHandle, text: &str) {
     }
 }
 
-/// (3b-ii a) A Commander detaches from its host, the next one finds it with
+/// (3b-ii a) A Conn detaches from its host, the next one finds it with
 /// `connect_or_start` (attached, same pid) and reattaches the page as controller: the DOM, the
 /// typed input, the scroll position, the JS heap, a session cookie and a live WebSocket all
 /// survive with no load event at all; the controller's emulation is reset with its epoch, and a
@@ -5428,13 +5428,13 @@ fn an_unlocked_page_survives_detach_connect_or_start_and_attach(session: &mut Se
     wait_value(&page, document, &origin, "window.innerWidth", &json!(320));
     assert_no_native_windows(&page, "the persistent host");
 
-    // Commander goes: the session only detaches.
+    // Conn goes: the session only detaches.
     drop(page);
     drop(first);
     std::thread::sleep(Duration::from_millis(500));
-    assert!(!reaped(pid), "the host outlives its Commander");
+    assert!(!reaped(pid), "the host outlives its Conn");
 
-    // The next Commander finds it.
+    // The next Conn finds it.
     let second = connect_or_start(&command, &options);
     assert!(second.is_attached(), "attached, not launched");
     assert_eq!(second.pid(), pid, "the same host");
@@ -5599,7 +5599,7 @@ fn a_locked_document_stays_locked_across_detach_and_reattach(session: &mut Sessi
     }
 }
 
-/// (3b-ii c) A bundled development Commander whose staged host is stale (its source bundle
+/// (3b-ii c) A bundled development Conn whose staged host is stale (its source bundle
 /// changed) replaces it: the old host gets `Replaced` and exits, the bundle is staged again, and
 /// a new host runs from it.
 fn a_stale_dev_bundle_is_replaced_by_a_restaged_host(session: &mut Session) {
@@ -5608,8 +5608,8 @@ fn a_stale_dev_bundle_is_replaced_by_a_restaged_host(session: &mut Session) {
 
     let root = session.root();
     let apps = root.join("reboot-apps");
-    let commander = write_dev_commander(&apps);
-    let command = HostCommand::for_commander(&commander).expect("a development Commander");
+    let conn_mac = write_dev_conn_mac(&apps);
+    let command = HostCommand::for_conn_mac(&conn_mac).expect("a development Conn");
     let source = apps
         .join("Conn.app/Contents/Helpers")
         .join(conn_web::OFFICIAL_CEF_HOST_APP_NAME);

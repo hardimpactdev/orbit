@@ -495,7 +495,7 @@ fn render_live_goal_banner() {
                     let tokens = tokens.clone();
                     move |window, cx| {
                         cx.new(|cx| {
-                            crate::app::ConnApp::new(
+                            crate::app::ConnMacApp::new(
                                 theme_def.id,
                                 tokens,
                                 Some(startup),

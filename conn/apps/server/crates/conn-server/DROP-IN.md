@@ -1,8 +1,8 @@
-# The Conn Server as a drop-in for the T3 server
+# The Conn Server as a drop-in for the upstream server
 
-What Orbit, Conn desktop and scripts do with the T3 server binary (`apps/server`), what the
+What Orbit, Conn desktop and scripts do with the upstream server binary (`apps/server`), what the
 Conn Server (`conn-server`) does in its place, and what stays open. Orbit references are to
-`/Users/nckrtl/apps/orbit` at `origin/main` `77f6bf5c22` (2026-11-13). T3 references are to
+`/Users/nckrtl/apps/orbit` at `origin/main` `77f6bf5c22` (2026-11-13). Upstream references are to
 this checkout.
 
 ## 1. Orbit Instance containers
@@ -14,18 +14,18 @@ this checkout.
 | Start                    | `ExecStart=/opt/orbit-agent/current/agent/bin/t3 serve --host=0.0.0.0 --port=3773 --no-browser`                                                                                                                                                                                             | `InstanceImage.php:179-212` (line 204)                                                                                                                                           | `serve`, `--host`, `--port`, `--no-browser`, `--flag=value` form: done                                                                                                                                                                                     |
 | Unit                     | `User=agent`, `WorkingDirectory=/home/agent`, `HOME=/home/agent`, `PATH=…/agent/bin:…`, `DISABLE_AUTOUPDATER=1`, `EnvironmentFile=/home/agent/.config/orbit/model.env`, `Type=simple`, `Restart=always`, `RestartSec=2`, no stop settings (SIGTERM, then SIGKILL)                           | `InstanceImage.php:188-209`                                                                                                                                                      | Home from `$HOME` → `~/.t3/userdata`; stops on SIGTERM in under 2 s: done                                                                                                                                                                                  |
 | Model access             | `model.env`: `ANTHROPIC_BASE_URL=http://<bridge>:8319`, `ANTHROPIC_AUTH_TOKEN`, `ORBIT_MODEL_KEY`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`; Codex reads `~/.codex/config.toml` (provider `orbit`, `env_key=ORBIT_MODEL_KEY`)       | `InstanceContainer.php:252-259`                                                                                                                                                  | The server passes its environment to provider CLIs; no sign-in: done                                                                                                                                                                                       |
-| Files Orbit writes first | `~/.t3/userdata/settings.json` = `{"linkedEnvironmentsEnabled": true}` (merged, only managed keys); `~/.claude.json`, `~/.codex/config.toml`, notes symlinks                                                                                                                                | `InstanceContainer.php:294-305`, `instance-container-phase.yml:819-840`                                                                                                          | `settings.json` read in the T3 format: done                                                                                                                                                                                                                |
-| Readiness                | `curl --fail --max-time 2 http://127.0.0.1:3773/.well-known/conn/environment`, once a second for 30 s, else `instance.t3_unready`; read again at registration (needs string `environmentId`, `label`, `serverVersion`)                                                                        | `instance-container-phase.yml:866-881, 912`; `HttpT3ServerClient.php:28-41`                                                                                                      | Served without auth: done. No `/health` is used by Orbit                                                                                                                                                                                                   |
-| Project (retired)        | Orbit no longer runs `t3 project add` (7D-8d): Technician launches task threads on the bound folder (`existing_folder`, no `projectId`) | `instance-container-phase.yml:884-900`                                                                                                                                           | `project add` and `projects.json` are gone; the command answers as unknown (exit 2). `POST /api/projects/mutate` stays for clients. |
-| Sessions                 | `t3 auth session issue --label "Orbit Gateway"                                                                                                                                                                                                                                              | "Orbit Swamp" --token-only`(stdout = token), checked with`GET /api/auth/session`(needs`authenticated: true`, `scopes`, `expiresAt`; Gateway needs `access:read`, `access:write`) | `instance-container-phase.yml:915-931`                                                                                                                                                                                                                     | Done, while the server runs (shared `auth.json`) |
-| Device pairing           | Removed (7D-6b): Station no longer serves `POST /api/auth/pairing-token`; it answers 404 for every body and caller. The Gateway gets a host held session from Technician `auth session issue` (PR #592, 7D-6a), and device links come from the CLI (`pair`, `auth pairing create`) | `http/controllers/mod.rs`, `http.rs` `pairing_token_route_absent_*` | Route absent: done |
+| Files Orbit writes first | `~/.t3/userdata/settings.json` = `{"linkedEnvironmentsEnabled": true}` (merged, only managed keys); `~/.claude.json`, `~/.codex/config.toml`, notes symlinks                                                                                                                                | `InstanceContainer.php:294-305`, `instance-container-phase.yml:819-840`                                                                                                          | `settings.json` read in the upstream format: done                                                                                                                                                                                                                |
+| Readiness                | `curl --fail --max-time 2 http://127.0.0.1:3773/.well-known/conn/environment`, once a second for 30 s, else `instance.upstream_unready`; read again at registration (needs string `environmentId`, `label`, `serverVersion`)                                                                        | `instance-container-phase.yml:866-881, 912`; `HttpT3ServerClient.php:28-41`                                                                                                      | Served without auth: done. No `/health` is used by Orbit                                                                                                                                                                                                   |
+| Project (retired)        | Orbit no longer runs `t3 project add` (7D-8d): Orbit Agent launches task threads on the bound folder (`existing_folder`, no `projectId`) | `instance-container-phase.yml:884-900`                                                                                                                                           | `project add` and `projects.json` are gone; the command answers as unknown (exit 2). `POST /api/projects/mutate` stays for clients. |
+| Sessions                 | `t3 auth session issue --label "Orbit Gateway"                                                                                                                                                                                                                                              | "Orbit Swamp" --token-only`(stdout = token), checked with`GET /api/auth/session`(needs`authenticated: true`, `scopes`, `expiresAt`; Hub needs `access:read`, `access:write`) | `instance-container-phase.yml:915-931`                                                                                                                                                                                                                     | Done, while the server runs (shared `auth.json`) |
+| Device pairing           | Removed (7D-6b): Conn Server no longer serves `POST /api/auth/pairing-token`; it answers 404 for every body and caller. The Hub gets a host held session from Orbit Agent `auth session issue` (PR #592, 7D-6a), and device links come from the CLI (`pair`, `auth pairing create`) | `http/controllers/mod.rs`, `http.rs` `pairing_token_route_absent_*` | Route absent: done |
 | Revocation               | `POST /api/auth/clients/revoke`, `POST /api/auth/pairing-links/revoke`; `GET /api/auth/clients` for owner checks; `t3 auth session list --json` in fixtures                                                                                                                                 | `workflow-operation-conn-pairing-revoke.yaml:149,198`, `environmentHttp.ts`                                                                                                      | Done                                                                                                                                                                                                                                                       |
 | Swamp driver             | `POST /mcp` (bearer); `POST /api/auth/websocket-ticket`, `/ws?orchestrationProtocol=2&wsTicket=…`; `orchestration.getThreadProjection`, `orchestration.forceStopThread`; MCP tools `conn_project_list`, `conn_thread_launch                                                                     | send                                                                                                                                                                             | wait                                                                                                                                                                                                                                                       | read`, `conn_pending_request`                      | `development-containers.md:892-909` | Tickets and `/ws`: done. `/mcp` is the MCP track; `forceStopThread` the engine track |
 | Network                  | Binds `0.0.0.0:3773`; an Incus proxy device publishes `<wg ip>:<3800-3999>`; no reverse proxy, no path routing; clients reach the origin directly; nft admits only uid 0 and 2750                                                                                                           | `instance-container-phase.yml:139-146`, `InstanceContainer.php:51-53,210,332-342`, `InstanceImage.php:152`                                                                       | Nothing to change                                                                                                                                                                                                                                          |
-| Logs                     | journald; T3 prints a pairing token at each start (journal readable by root and `agent`)                                                                                                                                                                                                    | `development-containers.md:834`                                                                                                                                                  | Prints no `pairingUrl:` at start (removed in 2B-7); `conn-server pair` prints one on request |
+| Logs                     | journald; upstream prints a pairing token at each start (journal readable by root and `agent`)                                                                                                                                                                                                    | `development-containers.md:834`                                                                                                                                                  | Prints no `pairingUrl:` at start (removed in 2B-7); `conn-server pair` prints one on request |
 
-Not used by Orbit: `T3CODE_*` variables, `--home-dir`, `environment link-orbit`, `t3 pair`,
-static web files, cookies, DPoP. Orbit never renews the 30-day Gateway session
+Not used by Orbit: `UPSTREAM_*` variables, `--home-dir`, `environment link-orbit`, `t3 pair`,
+static web files, cookies, DPoP. Orbit never renews the 30-day Hub session
 (`development-containers.md:832`).
 
 ### Task turns (2026-11-14)
@@ -33,7 +33,7 @@ static web files, cookies, DPoP. Orbit never renews the 30-day Gateway session
 Orbit's task-turn path (`swamp/ansible/task-copy-turn.yml` and `t3_copy_rpc.mjs` at Orbit
 `main` `569302a`, 2026-11-14) runs `t3` and Node in the container as `agent`, with `HOME=/home/agent`.
 Every item is built. `orbit-flow.mjs` runs the path in Orbit's order on the fake provider.
-Until the TypeScript checks were removed, `thread-cli-diff.mjs` ran the same commands on the T3
+Until the TypeScript checks were removed, `thread-cli-diff.mjs` ran the same commands on the upstream
 server with its own `t3` and found no difference (30 steps).
 
 | What | Orbit does | Reference | Conn Server |
@@ -45,15 +45,15 @@ server with its own `t3` and found no difference (30 steps).
 | A run that asks | `node - t3 read <thread>`, then `node - t3 interrupt <thread> <run> <request ids>` (`t3_copy_rpc.mjs`): `server-runtime.json`, `t3 auth session issue --scope orchestration:read [--scope orchestration:operate] --ttl 1m --label "orbit copy turn" --json`, `POST /api/auth/websocket-ticket`, `/ws`, `orchestration.getThreadProjection`, `orchestration.dispatchCommand {run.interrupt}`, `t3 auth session revoke <sessionId>` | `:406-461`; `t3_copy_rpc.mjs:30-145` | Done; the read, the interrupt and the revoke run in `thread-cli-diff.mjs` on both servers |
 
 How the `thread` commands reach the server, in both CLIs: read `userdata/server-runtime.json`
-(the origin, and a live `pid`), issue a session straight into the auth store (T3: an MCP client
+(the origin, and a live `pid`), issue a session straight into the auth store (upstream: an MCP client
 session, 30 days, scopes `orchestration:read`, `orchestration:operate`, `settings:write`,
 `source-control:write`, label `conn thread cli`), call `/mcp` with it, revoke it when the command
 ends. No token from outside is needed; whoever may write the auth store may run them.
 
 ### Release tarball for Orbit (2026-11-15)
 
-Nick decided on 2026-11-15 that an Orbit Project chooses the T3 server or the Conn Server for
-its containers. Only the binary differs; credentials stay as with T3 (`model.env`, Codex's
+Nick decided on 2026-11-15 that an Orbit Project chooses the upstream server or the Conn Server for
+its containers. Only the binary differs; credentials stay as with upstream (`model.env`, Codex's
 `config.toml`, through the AI router).
 
 **Build.** `node tools/release-tarball.mjs [--out <dir>]` on Linux x86_64 (needs `musl-gcc`
@@ -104,7 +104,7 @@ serve --host=0.0.0.0 --port=3773 --no-browser` in `t3.service`, and Orbit's `t3 
 become `conn-server ...`. The Orbit side of the choice is not built.
 
 **Node.** The SDK host asks for Node 24.10 or newer (`engines`); the Claude Agent SDK 0.3.358
-asks for 18.14. The T3 server allows `^22.16 || ^23.11 || >=24.10` (`apps/server/package.json`),
+asks for 18.14. The upstream server allows `^22.16 || ^23.11 || >=24.10` (`apps/server/package.json`),
 but its release `t3-0.1.7-linux-x64` embeds Node 26.12.1 and runs the SDK there. In Orbit the
 Conn Server runs the SDK on the runtime folder's Node 24.22.1. CI and the checks run the SDK
 host on 26.12.1. The SDK gives the `claude` CLI the same argv on 24.22.1 (proof below); a
@@ -188,9 +188,9 @@ launchd job, because Gatekeeper checks only quarantined files.
 
 | What       | Desktop does                                                                                                                                                                                                                                                                 | Reference                                                                                                               | Conn Server                                                                                                                                                                |
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Spawn      | `process.execPath` (Electron as Node) with `[--require <cache>] <server>/apps/server/dist/bin.mjs --bootstrap-fd 3`; env plus `ELECTRON_RUN_AS_NODE=1`, `T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING=1`, `T3CODE_CLI_PATH`; strips `T3CODE_PORT`, `T3CODE_MODE`, `T3CODE_HOST`, … | `apps/desktop/src/backend/DesktopBackendConfiguration.ts:487-551, 75-85`                                                | `--bootstrap-fd` and `T3CODE_BOOTSTRAP_FD`: done. The desktop must spawn a binary instead of Electron-as-Node (below)                                                      |
-| Bootstrap  | One JSON line on fd 3 (`DesktopBackendBootstrap`): `mode: "desktop"`, `noBrowser`, `port`, `host`, `t3Home`, `desktopBootstrapToken`, `desktopBootstrapSecret?`, telemetry fds 4/5, browser fds 6/7, … Read within 1 s                                                       | `packages/contracts/src/desktopBootstrap.ts:10-34`, `apps/server/src/bootstrap.ts:74-146`                               | Reads `mode`, `port`, `host`, `t3Home`, token and secret (flags win; `t3Home` yields only to `--state-dir`/`--base-dir`): done. Fds 4–7 ignored                            |
-| Credential | Token = hex HMAC-SHA256(secret, `t3-desktop-bootstrap:<12 h window>`), previous/current/next window valid; without a secret the token itself for 24 h; exchanged at `POST /oauth/token` (label "T3 Code Desktop", device `desktop`)                                          | `packages/shared/src/desktopBootstrapToken.ts`, `PairingGrantStore.ts:315-342`, `DesktopLocalEnvironmentAuth.ts:60-120` | Done; reusable, subject `desktop-bootstrap`; policy `desktop-managed-local` (`remote-reachable` with both methods on a LAN bind). Checked live: two exchanges on one token |
+| Spawn      | `process.execPath` (Electron as Node) with `[--require <cache>] <server>/apps/server/dist/bin.mjs --bootstrap-fd 3`; env plus `ELECTRON_RUN_AS_NODE=1`, `UPSTREAM_DESKTOP_SHELL_DISCOVERY_PENDING=1`, `UPSTREAM_CLI_PATH`; strips `T3CODE_PORT`, `UPSTREAM_MODE`, `T3CODE_HOST`, … | `apps/desktop/src/backend/DesktopBackendConfiguration.ts:487-551, 75-85`                                                | `--bootstrap-fd` and `UPSTREAM_BOOTSTRAP_FD`: done. The desktop must spawn a binary instead of Electron-as-Node (below)                                                      |
+| Bootstrap  | One JSON line on fd 3 (`DesktopBackendBootstrap`): `mode: "desktop"`, `noBrowser`, `port`, `host`, `upstreamHome`, `desktopBootstrapToken`, `desktopBootstrapSecret?`, telemetry fds 4/5, browser fds 6/7, … Read within 1 s                                                       | `packages/contracts/src/desktopBootstrap.ts:10-34`, `apps/server/src/bootstrap.ts:74-146`                               | Reads `mode`, `port`, `host`, `upstreamHome`, token and secret (flags win; `upstreamHome` yields only to `--state-dir`/`--base-dir`): done. Fds 4–7 ignored                            |
+| Credential | Token = hex HMAC-SHA256(secret, `t3-desktop-bootstrap:<12 h window>`), previous/current/next window valid; without a secret the token itself for 24 h; exchanged at `POST /oauth/token` (label "upstream Desktop", device `desktop`)                                          | `packages/shared/src/desktopBootstrapToken.ts`, `PairingGrantStore.ts:315-342`, `DesktopLocalEnvironmentAuth.ts:60-120` | Done; reusable, subject `desktop-bootstrap`; policy `desktop-managed-local` (`remote-reachable` with both methods on a LAN bind). Checked live: two exchanges on one token |
 | Readiness  | `GET /.well-known/conn/environment`, every 100 ms, 3 min                                                                                                                                                                                                                       | `DesktopBackendManager.ts:346-367, 573-590`                                                                             | Done                                                                                                                                                                       |
 | Stop       | SIGTERM, SIGKILL after 5 s; the server also exits when its parent changes (`launcherWatch.ts`, every 2 s)                                                                                                                                                                    | `DesktopBackendManager.ts:44-50`, `apps/server/src/launcherWatch.ts:13-36`                                              | Both: done                                                                                                                                                                 |
 | Restart    | Backoff to 10 s; exit 78 = home owned by another server, no restart                                                                                                                                                                                                          | `DesktopBackendManager.ts:835, 905-910, 1016-1080`                                                                      | Same `server-owner.sqlite` lock; exits 78 when owned: done                                                                                                                 |
@@ -202,44 +202,44 @@ What the desktop still needs before it can run the Conn Server (not done, not tr
 - The desktop telemetry and browser bridges (fds 4–7): the in-app browser, resource monitor
   and desktop telemetry go quiet. `server.commitDesktopUpdate` and the update flow are absent.
 - Methods the desktop shell calls that other tracks own: terminals, files, VCS, previews.
-- `T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING`: the T3 server reads the login shell's `PATH`
+- `UPSTREAM_DESKTOP_SHELL_DISCOVERY_PENDING`: the upstream server reads the login shell's `PATH`
   before starting providers. The Conn Server uses its own environment as is.
 - Windows: not built or tested (signals, `/dev/fd`, the ownership lock path all differ).
 
 ## 3. CLI subcommands scripts use
 
-| T3 command                                                                                                                            | Conn Server                                                                                                                              |
+| upstream command                                                                                                                            | Conn Server                                                                                                                              |
 | ------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | `t3 serve [--host --port --base-dir --no-browser --mode --bootstrap-fd] [cwd]`                                                        | Done; `--tailscale-serve`, `--lan`, `--dev-url`, `--log-*` accepted and ignored                                                          |
 | `t3 [cwd]` (web mode, opens a browser, bootstraps the cwd as a project)                                                               | The bare form serves the current folder as a project; no browser, no web files                                                           |
 | `t3 pair [--scopes --ttl --label]`                                                                                                    | Done: finds the server through `server-runtime.json`, issues a link, prints `Pairing URL:`/`Token:`/`Expires:` (no QR code, no app link) |
 | `t3 auth pairing create                                                                                                               | list                                                                                                                                     | revoke`, `t3 auth session issue | list    | revoke`                                                                           | Done with the same flags and output (`--json`, `--token-only`, `--base-url`, a repeated `--scope`; also `--scopes <list>`) |
-| `t3 thread list [--project] [--json]`, `t3 thread start <project> <message or -> [--title --provider --model --worktree --branch --wait --json]`, `t3 thread send <thread> <message or -> [--wait --json]`, `t3 thread show <thread> [--messages --json]` | Done (section 1, "Task turns"); output, error texts and exit codes as the T3 CLI |
+| `t3 thread list [--project] [--json]`, `t3 thread start <project> <message or -> [--title --provider --model --worktree --branch --wait --json]`, `t3 thread send <thread> <message or -> [--wait --json]`, `t3 thread show <thread> [--messages --json]` | Done (section 1, "Task turns"); output, error texts and exit codes as the upstream CLI |
 | `t3 project add <path> [--title]`                                                                                                     | Retired in 7D-8d: the command is gone and answers as an unknown command (nonzero exit) |
 | `t3 environment link-orbit <gateway-environment-id> [--access --gateway-url]` | Retired in 2B-7: the command is gone and answers as an unknown command (nonzero exit). `src/orbit_link.rs` keeps only the Hub/Gateway client. `link`, `list` and `unlink` not built. Orbit does not call them |
 | `up`, `status`, `connect`, `service`, `update`, `install`, `doctor`, `policy`, `theme`, `trace`, `triage`, `browser`, `app` | Not built; none is used by Orbit or the desktop                                                                                          |
 
-Environment read: `CONN_HOME` (default `~/.conn`), `CONN_PORT` and `CONN_HOST`; T3's
-`T3CODE_*` names and `~/.t3` are not read. With no `--host` the Conn Server binds `127.0.0.1` (the T3 server binds every
-interface in web mode); with no `--port` it takes the first free port from 3773, as T3 does.
+Environment read: `CONN_HOME` (default `~/.conn`), `CONN_PORT` and `CONN_HOST`; upstream's
+`UPSTREAM_*` names and `~/.t3` are not read. With no `--host` the Conn Server binds `127.0.0.1` (the upstream server binds every
+interface in web mode); with no `--port` it takes the first free port from 3773, as upstream does.
 
 ## 4. Auth decisions
 
 - **Cookie sessions and the web client's files: not built.** In a container nobody loads a page
   from the server's origin: devices pair through Conn's Connections (bearer token and
-  WebSocket ticket), the Gateway and Swamp use bearer tokens, and Orbit routes no path to
+  WebSocket ticket), the Hub and Swamp use bearer tokens, and Orbit routes no path to
   static files. Only `t3` on a user's own machine opening `http://localhost:3773` needs them
   (section 6c). Building them takes the web bundle (served from disk or embedded, ~10 MB),
   `POST /api/auth/browser-session`, an HttpOnly cookie per environment, and cookie auth on
   `/ws` and the HTTP routes. `tower-http`'s `ServeDir` would serve the files.
-- **DPoP and the T3 Connect relay: not built.** DPoP is used only on the relay path: ES256
+- **DPoP and the upstream Connect relay: not built.** DPoP is used only on the relay path: ES256
   proof verification (a P-256 crate), JWK thumbprints bound to tokens, replay markers, and
-  `dpop-access-token` sessions. The relay itself is an outbound tunnel client to T3 Connect
+  `dpop-access-token` sessions. The relay itself is an outbound tunnel client to upstream Connect
   plus its enrolment methods (`cloud.*`, `relay:*` scopes). Several days of work, and Orbit
   routes over WireGuard instead. Token exchanges that carry a DPoP proof are refused before
   the code is spent, so a relay client fails clearly.
 - **Lifetimes:** pairing links 5 min (startup link 24 h), sessions 30 days, tickets 5 min, as
-  the T3 server. Revocation removes the session at once and closes its open sockets, also
+  the upstream server. Revocation removes the session at once and closes its open sockets, also
   when the CLI revokes it from another process (seen within 30 s).
 - **Scopes:** each RPC I registered checks the scope `RpcAuthorization.ts` names; failures are
   `EnvironmentAuthorizationError` with the legacy parent scope. The methods registered before
@@ -247,57 +247,57 @@ interface in web mode); with no `--port` it takes the first free port from 3773,
 
 ## 5. State under `CONN_HOME`
 
-The Conn Server keeps state in `<home>/userdata`, as the T3 server does, so one home serves
+The Conn Server keeps state in `<home>/userdata`, as the upstream server does, so one home serves
 either server, never both at once.
 
-| Path (`userdata/` unless noted)                                                                                                                                    | T3 server                                                                                                   | Conn Server                                                                                                                                                                             |
+| Path (`userdata/` unless noted)                                                                                                                                    | upstream server                                                                                                   | Conn Server                                                                                                                                                                             |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `environment-id`                                                                                                                                                   | UUID + newline                                                                                              | **Reads it**; writes the same format. Clients keep recognising the environment                                                                                                          |
-| `settings.json`                                                                                                                                                    | Sparse settings                                                                                             | **Reads and writes it** (same format, see `src/settings.rs`). Inline secrets: the Conn Server keeps them in the file (0600); the T3 server moves them to `secrets/` when it next starts |
+| `settings.json`                                                                                                                                                    | Sparse settings                                                                                             | **Reads and writes it** (same format, see `src/settings.rs`). Inline secrets: the Conn Server keeps them in the file (0600); the upstream server moves them to `secrets/` when it next starts |
 | `keybindings.json`, `keybindings-migrations`                                                                                                                       | Rules, seeded with defaults                                                                                 | **Reads and writes both** (same format and backfill)                                                                                                                                    |
 | `server-owner.sqlite`                                                                                                                                              | Ownership lock                                                                                              | **Takes the same lock**                                                                                                                                                                 |
-| `server-runtime.json`                                                                                                                                              | Running server's origin                                                                                     | **Writes the same format**; T3's `t3 pair`/`project` CLI finds a running Conn Server                                                                                                    |
-| `statev2.sqlite` (+ `-wal`/`-shm`), `state.sqlite`                                                                                                                 | Threads, projects, auth sessions and pairing links (`auth_sessions`, `auth_pairing_links`), everything else | **Read once, never written.** At the first start (no `engine.sqlite` yet) its projects and threads become `engine.sqlite` (`conn-engine/src/t3_import.rs`, below), and its live bearer sessions, unspent pairing codes, peer links and scheduled tasks go to `auth.json`, `peer-links.json` and `scheduled-tasks.json` (`src/t3_carry.rs`): paired devices and Orbit keep their tokens |
-| `secrets/` (`server-signing-key.bin`, …)                                                                                                                           | Secret store, signing keys                                                                                  | Reads T3's `server-signing-key` to accept the session tokens T3 issued (carried-over sessions only) and the `peer-link-*` tokens of peer links; writes `peer-link-*` and the MCP OAuth key in the same format |
-| `model-manifest.json` | The model catalog the T3 server fetches from T3 Code's GitHub (`ModelManifest.ts`), `{"fetchedAtMs","manifest"}` | Holds the Hub's catalog instead: `{"fetchedAtMs","revision","catalog"}`, written when the Orbit Agent delivers one and restored at start. T3's `manifest` is ignored |
+| `server-runtime.json`                                                                                                                                              | Running server's origin                                                                                     | **Writes the same format**; upstream's `t3 pair`/`project` CLI finds a running Conn Server                                                                                                    |
+| `statev2.sqlite` (+ `-wal`/`-shm`), `state.sqlite`                                                                                                                 | Threads, projects, auth sessions and pairing links (`auth_sessions`, `auth_pairing_links`), everything else | **Read once, never written.** At the first start (no `engine.sqlite` yet) its projects and threads become `engine.sqlite` (`conn-engine/src/upstream_import.rs`, below), and its live bearer sessions, unspent pairing codes, peer links and scheduled tasks go to `auth.json`, `peer-links.json` and `scheduled-tasks.json` (`src/upstream_carry.rs`): paired devices and Orbit keep their tokens |
+| `secrets/` (`server-signing-key.bin`, …)                                                                                                                           | Secret store, signing keys                                                                                  | Reads upstream's `server-signing-key` to accept the session tokens upstream issued (carried-over sessions only) and the `peer-link-*` tokens of peer links; writes `peer-link-*` and the MCP OAuth key in the same format |
+| `model-manifest.json` | The model catalog the upstream server fetches from upstream's GitHub (`ModelManifest.ts`), `{"fetchedAtMs","manifest"}` | Holds the Hub's catalog instead: `{"fetchedAtMs","revision","catalog"}`, written when the Orbit Agent delivers one and restored at start. Upstream's `manifest` is ignored |
 | `attachments/`, `logs/`, `anonymous-id`, `themes/`, `browser-artifacts/`, `annotations/`, `speech/`, `providers/`, `usage-model-rates.json` | Feature data and caches                                                                                     | Ignored (other tracks may take attachments and logs)                                                                                                                                    |
 | `<home>/worktrees`, `caches`, `runtime`, `tools`, `projects`, `scratch`                                                                                            | Worktrees, caches, managed tools                                                                            | Ignored                                                                                                                                                                                 |
 | `engine.sqlite`, `auth.json`, `auth.lock`                                                                                                         | —                                                                                                           | **Conn Server only**: event store, sessions and links. An old `projects.json` stays on disk unread (7D-8d)                                                                                                |
 
-Switching back to the T3 server: settings, keybindings and the environment id carry over;
+Switching back to the upstream server: settings, keybindings and the environment id carry over;
 threads, sessions, pairings and scheduled-task changes made on the Conn Server do
-not. A session revoked on the Conn Server is live again under the T3 server.
+not. A session revoked on the Conn Server is live again under the upstream server.
 
 **Thread-history import (built, 2026-11-21).** `serve` imports it itself, before it listens,
-when the state folder holds `statev2.sqlite` and no `engine.sqlite`: T3's file is attached
+when the state folder holds `statev2.sqlite` and no `engine.sqlite`: upstream's file is attached
 read-only, every projection row is copied with its id and its JSON body in one transaction,
-the shell rows are computed, and the new store is renamed into place when it is complete. T3's
-file is not changed, so the T3 server can take over again with every thread it had. Live state
+the shell rows are computed, and the new store is renamed into place when it is complete. Upstream's
+file is not changed, so the upstream server can take over again with every thread it had. Live state
 is not resumed by the import: the engine's restart recovery ends runs that were live, as after
 any restart, and the provider resumes by its own session id on the next turn. Proof and limits:
-`docs/status.md`, "T3 state import".
+`docs/status.md`, "upstream state import".
 
 ## 6. Making the Conn Server the default
 
-The T3 server (`apps/server`) stays as upstream has it. The Conn Server becomes the default
+The upstream server (`apps/server`) stays as upstream has it. The Conn Server becomes the default
 place by place; each place keeps a way back.
 
 **(a) Orbit containers.** Ready when: `/mcp` serves Swamp's tools; a task thread launches on
 the bound folder with no project row; `forceStopThread` and the thread methods Swamp uses work; the Codex provider
 works through the AI router; a container has run a week of real use with the client showing
 no "not supported" error on the paths users take; memory is measured in the container.
-**Selection:** the agent bundle's `bin/t3` points at `conn-server` instead of the T3 tarball
+**Selection:** the agent bundle's `bin/t3` points at `conn-server` instead of the upstream tarball
 (the recipe's `instances.agent.t3` entry). Orbit needs no other change; rolling back is the
 recipe entry again. Moving an existing container keeps its settings, identity, threads,
-sessions and scheduled tasks (section 5). T3's peer links are not carried: Orbit grants the
+sessions and scheduled tasks (section 5). Upstream's peer links are not carried: Orbit grants the
 access.
 
 **(b) Conn desktop's local backend.** Ready when: everything a desktop user reaches from the
 chat view and Settings works (terminals, files, VCS, diffs, previews, attachments); the
 desktop's fds 4–7 bridges or their replacement; the update flow; signed binaries for macOS
 arm64/x64, Linux and Windows in the app bundle. **Selection:** a desktop setting ("Local
-server: Conn Server / T3 server"), read before spawning, choosing the binary and dropping
-`ELECTRON_RUN_AS_NODE`; the T3 server stays bundled as the fallback. The home is shared, so
+server: Conn Server / upstream server"), read before spawning, choosing the binary and dropping
+`ELECTRON_RUN_AS_NODE`; the upstream server stays bundled as the fallback. The home is shared, so
 switching is a restart; the ownership lock prevents both running.
 
 **(c) A user's own machine (`t3` / `conn-server` in a terminal, a service).** Ready when:
@@ -313,21 +313,21 @@ The Conn Server moves to its own repository, `conn-server`. For delivery:
 - **Release artifacts per target.** CI builds `conn-server-<version>-<target>.tar.gz` for
   `x86_64-unknown-linux-musl` (Orbit), `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`,
   `x86_64-apple-darwin` and later Windows, each with a sha256. Orbit's recipe pins one URL
-  and sha, exactly as it pins the T3 tarball today, and maps `bin/t3` to it. Conn desktop's
+  and sha, exactly as it pins the upstream tarball today, and maps `bin/t3` to it. Conn desktop's
   build downloads the pinned artifact per platform into the app bundle and signs it with the
   app.
-- **Version reporting.** `conn-server --version` prints its own version, the T3 server
+- **Version reporting.** `conn-server --version` prints its own version, the upstream server
   version whose contract it speaks, and the digest of the contract it was generated from
   (`conn-server 0.1.0 (T3 server 0.1.9 contract, contract digest 3f2a9c…)`). Release notes
   name the same three.
 - **The contract digest.** `crates/conn-contract/methods.json` records `contractDigest`, the
-  sha256 of the tracked contract inputs (`packages/contracts` and T3's `ProviderAdapter.ts`)
-  by path, frozen with the hand-owned contract since upstream T3 Code `05e3674636`. A Conn
+  sha256 of the tracked contract inputs (`packages/contracts` and upstream's `ProviderAdapter.ts`)
+  by path, frozen with the hand-owned contract since upstream `05e3674636`. A Conn
   release that changes the contract needs a Conn Server release built from it before Orbit or
   the desktop takes both.
 - **Which server a client talks to.** The descriptor (`/.well-known/conn/environment`) stays
-  T3's: `serverVersion` is the T3 version whose contract is served, so clients' version checks
+  upstream's: `serverVersion` is the upstream version whose contract is served, so clients' version checks
   behave. `GET /health` answers only on the Conn Server, with
-  `{"server":"conn-server","version","contractDigest","methods"}`; the T3 server has no such
+  `{"server":"conn-server","version","contractDigest","methods"}`; the upstream server has no such
   route. A typed field (for example `serverImplementation` in the descriptor) would need a
   contract change in Conn first.

@@ -1,4 +1,4 @@
-//! The Gateway owns the Conn relay inventory. Extensions opt in by Instance ID.
+//! The Hub owns the Conn relay inventory. Extensions opt in by Instance ID.
 
 pub mod catalog;
 
@@ -27,9 +27,9 @@ use crate::{AppState, api, db, extensions};
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(50);
 const METRICS_TIMEOUT: Duration = Duration::from_secs(10);
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
-/// A `task.work` call: the Technician's own 20 s deadline for the session and Station's read, and a little more.
+/// A `task.work` call: the Orbit Agent's own 20 s deadline for the session and Conn Server's read, and a little more.
 const WORK_TIMEOUT: Duration = Duration::from_secs(25);
-/// A `task.history` call: the Technician's own 25 s deadline for the session and Conn's pages, and a little more.
+/// A `task.history` call: the Orbit Agent's own 25 s deadline for the session and Conn's pages, and a little more.
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often JetStream delivers an observation that an extension keeps refusing, before the
 /// relay drops it. A refused observation must not hold the consumer's pending window.
@@ -296,7 +296,7 @@ pub async fn receipt(state: &AppState, call: &TaskReceipt) -> HostResult<conn::R
         .map_err(|message| Refusal::new(502, "conn.receipt_failed", message))
 }
 
-/// Reads Station's unsaved-work snapshot of an awake restricted Instance from its node. The Technician finds the
+/// Reads Conn Server's unsaved-work snapshot of an awake restricted Instance from its node. The Orbit Agent finds the
 /// Instance's Conn session itself, so only the node and its seal key are needed here; an Instance without a Conn
 /// session answers an error, never clean work.
 pub async fn work(state: &AppState, call: &TaskWork) -> HostResult<conn::Work> {
@@ -477,7 +477,7 @@ impl Cutover {
     }
 }
 
-/// Makes or keeps the Gateway's durable Conn observations consumer and opens its pull stream.
+/// Makes or keeps the Hub's durable Conn observations consumer and opens its pull stream.
 ///
 /// The stream keeps observations by its limits, so both consumers can exist at once. A new one starts after the last
 /// observation the one under the former name acknowledged. What that one settled out of order comes again, and the
@@ -1331,7 +1331,7 @@ mod tests {
             .unwrap();
     }
 
-    /// A refusing hook used to end the consumer, and with it the Gateway. Now it costs one
+    /// A refusing hook used to end the consumer, and with it the Hub. Now it costs one
     /// redelivery: the relay returns, the next extension still sees the observation and the next
     /// observation is delivered as usual.
     #[tokio::test]

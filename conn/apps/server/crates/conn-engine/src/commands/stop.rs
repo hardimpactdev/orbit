@@ -173,7 +173,7 @@ pub(crate) fn stop_thread_work(
 }
 
 /// Stop for one active run (`dispatchRunInterrupt`). Before the provider accepted the run's
-/// turn, the run ends in this commit and its start is abandoned, as T3's "before provider
+/// turn, the run ends in this commit and its start is abandoned, as upstream's "before provider
 /// start" branch does; what follows a run's end (a parent's wake, the next queued run) is
 /// planned here too. Otherwise the Stop is recorded (with `mark`) and the provider gets
 /// `Interrupt`, which waits in the thread's lane.
@@ -208,11 +208,11 @@ pub(crate) fn stop_run(
     Ok(effects)
 }
 
-/// T3's "before provider start" branch of `dispatchRunInterrupt`: the Stop request and its
+/// Upstream's "before provider start" branch of `dispatchRunInterrupt`: the Stop request and its
 /// result ("Run interrupted before provider start"), then the attempt, the root node and the
 /// run end `interrupted`, in that order. Nothing else is settled: no checkpoint is captured
-/// and the provider thread keeps its status, as in T3. Items need the run's provider thread
-/// and root node, as T3's do.
+/// and the provider thread keeps its status, as in upstream. Items need the run's provider thread
+/// and root node, as upstream's do.
 fn interrupt_before_start(
     tx: &mut Tx<'_>,
     thread_id: &str,
@@ -305,7 +305,7 @@ pub(crate) fn interrupt_request(
 
 /// `Orchestrator.markStoppedRun`: records the Stop on the run as a `run_interrupt_request`
 /// item, once per run. Clients show "Stopping" from it, and "Force stop" once it is marked
-/// unresponsive. A run with no root node or provider thread yet gets none, as in T3.
+/// unresponsive. A run with no root node or provider thread yet gets none, as in upstream.
 fn mark_stopped_run(
     tx: &mut Tx<'_>,
     thread_id: &str,
@@ -387,7 +387,7 @@ pub(crate) fn mark_stop_unresponsive(
     Ok(())
 }
 
-/// The id of a run's provider stop reason notice (T3's `runSignalTurnItem`).
+/// The id of a run's provider stop reason notice (upstream's `runSignalTurnItem`).
 pub fn provider_stop_reason_id(run_id: &str) -> String {
     join_id(
         "turn-item",
@@ -403,7 +403,7 @@ pub fn completed_without_result(stop_reason: Option<&str>) -> String {
 }
 
 /// `PROVIDER_STOP_REASON_SIGNAL`: Codex reports a turn a hook stopped as completed; the run
-/// keeps the hook's reason as a warning (`RunExecutionService`). Its id is T3's
+/// keeps the hook's reason as a warning (`RunExecutionService`). Its id is upstream's
 /// `runSignalTurnItem`, which `subagentProjection.ts` looks up.
 pub(crate) fn write_provider_stop_reason(
     tx: &mut Tx<'_>,

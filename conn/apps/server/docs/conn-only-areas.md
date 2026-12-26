@@ -1,17 +1,17 @@
 # Scheduled tasks and the Conn-only areas: the map
 
-What the T3 server does in each of these areas, where its state lives, and what each method
+What the upstream server does in each of these areas, where its state lives, and what each method
 and tool needs from outside the server. The order of work follows the "Needs" column: what a
 server can do alone comes first. `crates/conn-features/README.md` says what the Conn Server
 serves of it today.
 
-Source: the T3 server in the monorepo (written at Conn `b12470dcad`). `S/` means `apps/server/src/`, `C/` means
+Source: the upstream server in the monorepo (written at Conn `b12470dcad`). `S/` means `apps/server/src/`, `C/` means
 `packages/contracts/src/`, M the monorepo root. Scopes come from
 `crates/conn-server/src/scopes/generated.rs`. "unconfirmed" marks what was not verified.
 
 ## Scheduled tasks (8 methods, 4 tools)
 
-| Name | T3 handler | What it does | State | Scope or access | Needs |
+| Name | upstream handler | What it does | State | Scope or access | Needs |
 | --- | --- | --- | --- | --- | --- |
 | scheduledTasks.subscribe (stream) | S/ws.ts:2295 | The list and the server's time zone, again after each change | SQLite `scheduled_tasks` | orchestration:read | nothing |
 | scheduledTasks.upsert | S/ws.ts:2297 | Creates or edits a task; keeps the next run when the schedule is unchanged | same | orchestration:operate | nothing (a thread check reads the engine) |
@@ -26,7 +26,7 @@ Source: the T3 server in the monorepo (written at Conn `b12470dcad`). `S/` means
 | delete_scheduled_task | same file:132 | Deletes a task the caller may change | as above | `writes` | nothing |
 | run_scheduled_task_now | S/mcp/toolkits/thread/handlers.ts:94 | Runs a task now; returns its thread | as above | `writesEnvironment` | engine |
 
-Facts: the T3 server polls every 5 s (`S/scheduling/Scheduler.ts`) with a due hint that skips
+Facts: the upstream server polls every 5 s (`S/scheduling/Scheduler.ts`) with a due hint that skips
 SQL while nothing is due (`DueHint.ts`, 10 minute backstop). Minimum interval 60 s. A fixed time
 more than 10 minutes late is skipped and recorded as missed. A run left `running` by a stop is
 recorded as failed at start. A recurring run is skipped while an earlier copy still waits in
@@ -41,11 +41,11 @@ Rules used for the tables:
 
 - **Needs** is one of `nothing`, `engine`, `desktop client`, `other Conn server`, `outside service`. When two apply, the table names the later one in this list and says both in the "does" column.
 - For MCP tools, the caller gate in `S/mcp/McpToolAccess.ts` (finds the calling thread, checks modes) is not counted. A tool counts as `engine` only when its work uses threads, turns or projects beyond that gate.
-- "T3 handler" is the file:line where the T3 server answers the tag or tool.
+- "upstream handler" is the file:line where the upstream server answers the tag or tool.
 
-## Settings secrets (the T3 server's secret store)
+## Settings secrets (the upstream server's secret store)
 
-Every secret a `ServerSettings` field holds. The T3 server keeps the value in its secret store,
+Every secret a `ServerSettings` field holds. The upstream server keeps the value in its secret store,
 `<state>/secrets/<name>.bin` (`S/auth/ServerSecretStore.ts`: folder 0700, file 0600, a temp
 file `<name>.bin.<uuid>.tmp` and a rename), and `settings.json` holds `••••••` in its place.
 `e(x)` is base64url of the UTF-8 text without padding; `host` is a server host, trimmed and
@@ -78,22 +78,22 @@ lowercase. Names come from `mapSecretFieldGroups` (`S/settingsSecrets.ts`) and
   with `conn_support::secret_store`. The settings it hands its own code (`SettingsStore::raw`)
   hold the values read from the store, kept in memory as before. Before, it kept every value
   in `settings.json` (0600). Both servers can read and write the same state folder:
-  `secrets-interop.mjs` (removed with the TypeScript checks) ran the T3 server's own settings
+  `secrets-interop.mjs` (removed with the TypeScript checks) ran the upstream server's own settings
   service and this server on shared folders (a folder from before the change, saves by either server, a
   key used for a text generator request) and checked that no value is lost or left in the file.
 - **Who can read a value.** The OS user that runs the server (and any process of that user,
-  such as an agent's shell): the files are 0600 in a 0700 folder, in clear text, as in T3.
+  such as an agent's shell): the files are 0600 in a 0700 folder, in clear text, as in upstream.
   No client can: no method returns a settings secret.
 
 ## Finding that changes the plan
 
-At this pin the T3 server mounts only `annotations.subscribe`, `annotations.create` and `annotations.remove` from the Conn-only RPC group (`S/wsFork.ts:9-13`; `M/docs/conn-features.md`, "Fork RPC group"). `credentials.*`, `testLogins.*` and `panels.*` are declared in `ForkWsRpcGroup` (`C/rpc.ts:2329-2342`) but have **no handler**. [Fork RPC group](https://github.com/nckrtl/conn/blob/6a1f49065cd0d27d6806525b80e785b5e90f14e2/apps/conn-gpui/docs/reference/conn-features.md#fork-rpc-group): "`credentials*`, `testLogins*` and `panels.*` remain unmounted. Do not broaden this allowlist". `S/wsMountedRpc.test.ts:8-10` enforces a three-method allowlist. What a client sees for an unmounted tag is unconfirmed. The logic behind them exists as services (`TestLoginStore`, `CredentialAutofill`, `AgentPanelBroker`) and the MCP tools use it, so the table cites those lines.
+At this pin the upstream server mounts only `annotations.subscribe`, `annotations.create` and `annotations.remove` from the Conn-only RPC group (`S/wsFork.ts:9-13`; `M/docs/conn-features.md`, "Fork RPC group"). `credentials.*`, `testLogins.*` and `panels.*` are declared in `ForkWsRpcGroup` (`C/rpc.ts:2329-2342`) but have **no handler**. [Fork RPC group](https://github.com/nckrtl/conn/blob/6a1f49065cd0d27d6806525b80e785b5e90f14e2/apps/conn-gpui/docs/reference/conn-features.md#fork-rpc-group): "`credentials*`, `testLogins*` and `panels.*` remain unmounted. Do not broaden this allowlist". `S/wsMountedRpc.test.ts:8-10` enforces a three-method allowlist. What a client sees for an unmounted tag is unconfirmed. The logic behind them exists as services (`TestLoginStore`, `CredentialAutofill`, `AgentPanelBroker`) and the MCP tools use it, so the table cites those lines.
 
-Consequence: with no mounted `panels.requests` stream, `AgentPanelBroker.show` always fails with reason `no_desktop` on the T3 server at this pin (`S/panels/AgentPanelBroker.ts:92-97`) unless a client reaches the broker some other way (unconfirmed). So `panel_open`, `database_query`, `mcp_connect`, `mcp_call` cannot succeed against the T3 server as mounted.
+Consequence: with no mounted `panels.requests` stream, `AgentPanelBroker.show` always fails with reason `no_desktop` on the upstream server at this pin (`S/panels/AgentPanelBroker.ts:92-97`) unless a client reaches the broker some other way (unconfirmed). So `panel_open`, `database_query`, `mcp_connect`, `mcp_call` cannot succeed against the upstream server as mounted.
 
 ## RPC methods and streams (24)
 
-| Tag | T3 handler | What it does | State | Scope | Needs |
+| Tag | upstream handler | What it does | State | Scope | Needs |
 | --- | --- | --- | --- | --- | --- |
 | annotations.create | S/wsFork.ts:29 -> S/annotations/AnnotationStore.ts:346 | Creates an annotation, or edits one with the same id (keeps number, status, createdAt). Decodes an optional base64 screenshot to a file. Rejects an id that was removed. | Files `<stateDir>/annotations/<projectId>/<id>.json`, `<id>.<png|jpg|webp>`, `_sequence.json`, `_deleted.json` (AnnotationStore.ts:33-35, 141-145). Also an in-memory map per project. | preview:operate | nothing |
 | annotations.remove | S/wsFork.ts:33 -> AnnotationStore.ts:396 | Removes by `ids`, or `scope` `done` (all done) or `idle` (all not in progress), or all when neither is given. Writes `_deleted.json` first. | same files | preview:operate | nothing |
@@ -108,11 +108,11 @@ Consequence: with no mounted `panels.requests` stream, `AgentPanelBroker.show` a
 | credentials.listForSite | unmounted. S/credentials/CredentialAutofill.ts:255 | Lists test logins whose saved URL matches a tab URL (exact origin rules). Returns `{origin, items, unavailable}`. | `test-logins.bin`; setting `credentialAutofill.allowSubdomains` | preview:operate | nothing |
 | credentials.fillForSite | unmounted. CredentialAutofill.ts:281 | The user picked a login in the browser key menu; fills 1-3 fields into the tab without a prompt. Source `vault` answers `provider_unavailable` for every field (:300). Checks the tab origin first. | `test-logins.bin`; no state kept | preview:operate | desktop client |
 | secrets.answerRequest | S/ws.ts:2318 -> S/secrets/SecretRequests.ts:112 | The user answers a secret card: `save` (value), `decline`, or `reference` (read once from a secret provider, 1Password `op`). Stores the value under a one-use ref and records card status. Needs engine (card + run records); a `reference` answer also needs the outside secret provider. | Value: `<stateDir>/secrets/secret-request-<32hex>.bin`. Card status: orchestration events/projections (SQLite, `orchestration_v2_events`; exact turn-item table unconfirmed). | orchestration:operate | outside service |
-| peerLinks.list | S/ws.ts:2661 -> S/peer/PeerLinks.ts:618 | **Not served by Station since 2026-12-18; the text is the upstream behavior.** Lists links with a live status: `reachable`, `unreachable` or `expired`. Probes each link's addresses (3 s). Renames a link to the peer's current label. | SQLite `peer_environment_links` (migrations 070, 071) | access:read | other Conn server |
-| peerLinks.link | S/ws.ts:2663 -> PeerLinks.ts:497 | **Not served by Station since 2B-7; the text is the upstream behavior.** Links to a peer with a pairing code, using the peer's MCP OAuth (register, decide with `pairing-code`, token exchange, PKCE S256). Stores the token. | Row in `peer_environment_links`; token in `<stateDir>/secrets/peer-link-<32hex>.bin` | access:write | other Conn server |
-| peerLinks.unlink | S/ws.ts:2664 -> PeerLinks.ts:636 | **Not served by Station since 2B-7; the text is the upstream behavior.** Deletes the row and the token file. Does not tell the peer. Returns `{removed}`. | same | access:write | nothing |
-| peerLinks.answerRequest | S/ws.ts:2666 -> S/peer/PeerLinkRequests.ts:337 | **Not served by Station since 2B-7 (answer not supported); the text is the upstream behavior.** Answers a link card from `conn_environment_link`: `link` (calls `PeerLinks.link`), `use-existing`, or `decline`. Records the outcome on the card and wakes the agent. Needs engine (card, notification) and the peer for `link`. | Card: orchestration events (turn item `link_request`). Link: as above. | access:write | other Conn server |
-| guestShare.create | S/ws.ts:2314 -> S/guest/GuestShareService.ts:338 | Opens a guest share on a thread (dispatches `thread.guest-share.open`) and returns `https://<connect host>/guest#<id>.<sig>`. Needs the engine and the T3 Connect tunnel. | Share is in the thread projection (`thread.guestShare`, JSON in the thread payload). Signing key `<stateDir>/secrets/guest-share-signing-key.bin` (:71). Invite and session tokens are derived, not stored (:240-251). | access:write | outside service |
+| peerLinks.list | S/ws.ts:2661 -> S/peer/PeerLinks.ts:618 | **Not served by Conn Server since 2026-12-18; the text is the upstream behavior.** Lists links with a live status: `reachable`, `unreachable` or `expired`. Probes each link's addresses (3 s). Renames a link to the peer's current label. | SQLite `peer_environment_links` (migrations 070, 071) | access:read | other Conn server |
+| peerLinks.link | S/ws.ts:2663 -> PeerLinks.ts:497 | **Not served by Conn Server since 2B-7; the text is the upstream behavior.** Links to a peer with a pairing code, using the peer's MCP OAuth (register, decide with `pairing-code`, token exchange, PKCE S256). Stores the token. | Row in `peer_environment_links`; token in `<stateDir>/secrets/peer-link-<32hex>.bin` | access:write | other Conn server |
+| peerLinks.unlink | S/ws.ts:2664 -> PeerLinks.ts:636 | **Not served by Conn Server since 2B-7; the text is the upstream behavior.** Deletes the row and the token file. Does not tell the peer. Returns `{removed}`. | same | access:write | nothing |
+| peerLinks.answerRequest | S/ws.ts:2666 -> S/peer/PeerLinkRequests.ts:337 | **Not served by Conn Server since 2B-7 (answer not supported); the text is the upstream behavior.** Answers a link card from `conn_environment_link`: `link` (calls `PeerLinks.link`), `use-existing`, or `decline`. Records the outcome on the card and wakes the agent. Needs engine (card, notification) and the peer for `link`. | Card: orchestration events (turn item `link_request`). Link: as above. | access:write | other Conn server |
+| guestShare.create | S/ws.ts:2314 -> S/guest/GuestShareService.ts:338 | Opens a guest share on a thread (dispatches `thread.guest-share.open`) and returns `https://<connect host>/guest#<id>.<sig>`. Needs the engine and the upstream Connect tunnel. | Share is in the thread projection (`thread.guestShare`, JSON in the thread payload). Signing key `<stateDir>/secrets/guest-share-signing-key.bin` (:71). Invite and session tokens are derived, not stored (:240-251). | access:write | outside service |
 | projectClone.start | S/ws.ts:2845 -> S/project/ProjectCloneTracker.ts:281 | Prepares the clone, registers the project, runs `git clone` in the background. Returns `{projectId, cwd, remoteUrl, repository}` at once. With `provider`+`repository` it first looks the repo up through the provider CLI. | Memory only: `Ref<Map<ProjectId, TrackedClone>>`. The project itself goes through the project service (orchestration). | source-control:write | outside service |
 | projectClone.cancel | S/ws.ts:2905 -> ProjectCloneTracker.ts:369 | Interrupts a running clone and deletes the partial checkout. Returns `{applied}`. | Memory | source-control:write | nothing |
 | projectClone.retry | S/ws.ts:2907 -> ProjectCloneTracker.ts:388 | For a failed or cancelled clone: discards the partial folder and runs git again. Returns `{applied}`. | Memory | source-control:write | outside service |
@@ -124,7 +124,7 @@ Consequence: with no mounted `panels.requests` stream, `AgentPanelBroker.show` a
 
 All MCP tools are declared with `McpToolAccess` (`S/mcp/McpToolAccess.ts`). Rule lines: `reads` 142, `readsAsCaller` 148, `actsAsCaller` 151, `writes` 166, `writesEnvironment` 327. `readsAsCaller` and `actsAsCaller` need a calling thread (`requireThreadCaller`, :138). `actsAsCaller` also runs `writingCaller` (:128): refuses a read-only MCP client with `capability_denied`, and checks the thread is live. `writesEnvironment` (:327) needs a full-access/default caller, refuses linked callers unless `linkedCallers: "allowed"`, and refuses read-only clients.
 
-| Tool | T3 handler | What it does | State | Access rule | Needs |
+| Tool | upstream handler | What it does | State | Access rule | Needs |
 | --- | --- | --- | --- | --- | --- |
 | annotations_list | S/mcp/toolkits/annotations/handlers.ts:28 | Lists the caller thread's project annotations (todo and in progress; all with `all: true`). Conn: only the caller's own (`sourceThreadId`) and ownerless ones. | annotation files | `readsAsCaller` | engine |
 | annotations_claim | handlers.ts:37 | Claims the oldest todo that is not a question, or one by id. Sets `in_progress`, `claimedAt` and Conn's `claimedByThreadId` (the calling thread). Adds `screenshotPath` (a local file path). Returns `{annotation: null}` when nothing waits. Conn: only the caller's own or ownerless ones. | annotation files | `actsAsCaller` | engine |
@@ -142,7 +142,7 @@ All MCP tools are declared with `McpToolAccess` (`S/mcp/McpToolAccess.ts`). Rule
 | conn_environment_preferences_update | environment/handlers.ts:57 | Patches the same five preference fields. Takes the thread's executor lock when a thread calls. | Server settings | `writesEnvironment` | engine |
 | conn_environment_links | S/mcp/toolkits/orchestrator/handlers.ts:201 -> S/peer/PeerForwarding.ts (`links`) | Lists links and whether each answers now. Hidden when Linked environments is off. | `peer_environment_links` | `reads` | other Conn server |
 | conn_environment_link | orchestrator/handlers.ts:210 -> S/peer/PeerLinkRequests.ts:174 | Shows a link card and returns `pending` at once. Returns `linked` when the named machine already has a usable link. The answer arrives later as a notification message. | Card: orchestration events | `writesEnvironment` | other Conn server |
-| conn_environment_unlink | orchestrator/handlers.ts:217 | **Not served by Station since 2B-7; the text is the upstream behavior.** Forgets a link (row + token). Returns `{environmentId, removed}`. | `peer_environment_links`, token file | `writesEnvironment` | nothing |
+| conn_environment_unlink | orchestrator/handlers.ts:217 | **Not served by Conn Server since 2B-7; the text is the upstream behavior.** Forgets a link (row + token). Returns `{environmentId, removed}`. | `peer_environment_links`, token file | `writesEnvironment` | nothing |
 | conn_project_clone | S/mcp/toolkits/project/handlers.ts:407 | Clones into a new or empty folder, no timeout, no tracker, no project registration (the agent calls `conn_project_create` after). Uses `SourceControlRepositoryService.cloneRepository` (S/sourceControl/SourceControlRepositoryService.ts:~340). | Disk only | `writesEnvironment` with `linkedCallers: "allowed"` | outside service |
 
 Other tools in these areas: none found for guest share, agent sessions or secret providers. `conn_pending_request` (S/mcp/toolkits/thread/tools.ts:128) is about user-input questions, not secrets. `preview_*` tools call `CredentialAutofill.guardScript` (see credentials facts) and are out of scope.
@@ -160,7 +160,7 @@ Other tools in these areas: none found for guest share, agent sessions or secret
 
 ## Facts per area
 
-### Annotations (files, mounted on T3)
+### Annotations (files, mounted on upstream)
 
 - Id: `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,199}$` (C/annotations.ts:12). Number: per project, `lastNumber + 1`, kept on edit. `revision` rises on every change in the project (`save`, AnnotationStore.ts:300).
 - Statuses `todo`, `in_progress`, `done`. Claim needs `todo`; complete needs `in_progress` (done: no-op); release needs `in_progress` (todo: no-op). Wrong status: `AnnotationConflictError`, message "Annotation {id} is {status}; it must be {expected}. Read the list again." (C/annotations.ts:155).
@@ -209,7 +209,7 @@ Other tools in these areas: none found for guest share, agent sessions or secret
 
 ### Peer links
 
-This section describes the upstream T3 server. Station (Conn Server) retired peer-link pairing in
+This section describes the upstream server. Conn Server (Conn Server) retired peer-link pairing in
 2B-7 and stopped serving `peerLinks.list` on 2026-12-18: it serves `conn_environment_links`
 only, from Orbit. It does not list, link, unlink, answer a link card, issue peer-link codes or
 accept peer-link sign-in. Old stored links stay on disk, unread.
@@ -219,7 +219,7 @@ accept peer-link sign-in. Old stored links stay on disk, unread.
 - **Link flow** (PeerLinks.ts:497-): needs setting `linkedEnvironmentsEnabled` (default false, C/settings.ts:1659), else `PeerLinkError` reason `disabled`, "Linked environments is off on this machine. Turn it on in Settings → Labs." Probes the peer's descriptor (HTTP API `metadata.descriptor`); registers an OAuth client (redirect `http://127.0.0.1/t3code-peer-link`, `software_id` `MCP_PEER_LINK_SOFTWARE_ID`); PKCE `S256` with a 32-byte verifier; posts a `pairing-code` decision; exchanges the code; redirects are never followed (`redirect: "manual"`, :255). Expiry = `expires_in` from the token response. The peer must advertise `mcpModeLimitHeader` and `linkFence` capabilities.
 - **Timeouts:** descriptor probe 3 s for loopback, else 10 s, one retry after 1 s (PeerLinks.ts:55-58); list probe 3 s per link (:58). Addresses are probed in parallel at link time and `peer.environmentId` must match `expectedEnvironmentId`.
 - **Address rule:** http only for loopback, Tailscale hosts, or Orbit WireGuard `10.44.x.x` (Conn fork, PeerLinks.ts:158); everything else must be https. A loopback address of this machine is refused when a machine was picked ("{origin} is this machine, not {name}.").
-- **Errors** (`PeerLinkError.reason`): `unreachable`, `not_a_t3_environment`, `incompatible`, `self` ("That address is this environment."), `pairing_rejected`, `expired`, `unknown_link`, `storage` ("Linked environments could not be read or saved here. The server log has details."), `disabled`, `peer_disabled`. `PeerLinkRequestError` reasons: `load_failed` "Could not load the link request.", `not_found` "This link request no longer exists.", `already_answered` "This link request was already answered.", `record_failed` "Could not update the link request." (C/peerLink.ts:109-114).
+- **Errors** (`PeerLinkError.reason`): `unreachable`, `not_a_upstream_environment`, `incompatible`, `self` ("That address is this environment."), `pairing_rejected`, `expired`, `unknown_link`, `storage` ("Linked environments could not be read or saved here. The server log has details."), `disabled`, `peer_disabled`. `PeerLinkRequestError` reasons: `load_failed` "Could not load the link request.", `not_found` "This link request no longer exists.", `already_answered` "This link request was already answered.", `record_failed` "Could not update the link request." (C/peerLink.ts:109-114).
 - **Cards:** a link card is a turn item `turn-item:link-request:<threadId>:<namespace>:<key>` (PeerLinkRequests.ts:394). The agent call returns at once with `pending`; the user's answer wakes the agent with a notification message (`message:link-request:<id>`). The pairing code is used once and never recorded. One answer per card at a time (`KeyedLock`). No cap on cards.
 - **Unlink** does not tell the peer; the peer keeps the session until revoked there.
 - The forwarding of other tools to a peer (`PeerForwarding`, `PeerMcpClient`, `RemoteDelegation`) is not in the tag list. It is the reason `environmentId` exists on many MCP tools; its size is 1 500+ lines (unconfirmed what to cover).
@@ -227,10 +227,10 @@ accept peer-link sign-in. Old stored links stay on disk, unread.
 ### Guest share
 
 - **Constants** (C/guestShare.ts:18-28): TTL 24 h; message max 4 000 characters; name max 40; pending messages 3; resolved messages kept 20; files per message 4; file max 10 MiB; pending attachment bytes per share 20 MiB.
-- **Create:** needs setting `guestSharingEnabled` (default false), else `GuestShareCreateError` reason `disabled`, "Guest links are off. Turn them on in Settings > Labs."; needs a running T3 Connect tunnel hostname, else `connect_unavailable`, "Guest links need a running T3 Connect tunnel."; `thread_unavailable` "This thread cannot be shared."; `read_failed` "Failed to read the shared thread."; `changed` "The guest link changed while it was being created."
+- **Create:** needs setting `guestSharingEnabled` (default false), else `GuestShareCreateError` reason `disabled`, "Guest links are off. Turn them on in Settings > Labs."; needs a running upstream Connect tunnel hostname, else `connect_unavailable`, "Guest links need a running upstream Connect tunnel."; `thread_unavailable` "This thread cannot be shared."; `read_failed` "Failed to read the shared thread."; `changed` "The guest link changed while it was being created."
 - **Id and token:** share id = base64url of 16 random bytes (GuestShareService.ts:72, 346). Invite = `<shareId>.<sig>` where sig = first 16 bytes of HMAC-SHA256 key over `guest-invite:<shareId>`, base64url (:233-251). Key: 32 random bytes in `secrets/guest-share-signing-key.bin`. Nothing secret is stored per share; replacing the share in the thread revokes its tokens. URL: `https://<host>/guest#<credential>`.
 - Creating a new share replaces the thread's old one (revocation by replacement; exact behaviour of `thread.guest-share.open` on an existing share is unconfirmed).
-- Not RPC but part of the area: guest HTTP routes under `/api/guest` (S/guest/http.ts: redeem, submit, stream, session, render, item, history, command-output, attachment, media) and session cookie `t3_guest_<shareId>` (C/guestShare.ts:127). `guestShare.create` is in `authorizedUpstreamWsRpcTags.json` (first entry), so it is an upstream tag.
+- Not RPC but part of the area: guest HTTP routes under `/api/guest` (S/guest/http.ts: redeem, submit, stream, session, render, item, history, command-output, attachment, media) and session cookie `upstream_guest_<shareId>` (C/guestShare.ts:127). `guestShare.create` is in `authorizedUpstreamWsRpcTags.json` (first entry), so it is an upstream tag.
 
 ### Project clone
 
@@ -251,7 +251,7 @@ accept peer-link sign-in. Old stored links stay on disk, unread.
 
 ## Open items
 
-- What a client gets for an unmounted tag on the T3 server (unconfirmed).
+- What a client gets for an unmounted tag on the upstream server (unconfirmed).
 - Exact SQLite table for turn items (secret and link cards); the events table is `orchestration_v2_events`, projections are `orchestration_v2_projection_*`.
 - Whether `thread.guest-share.open` replaces an existing share (unconfirmed).
 - Peer forwarding (`S/peer/PeerForwarding.ts`, `PeerMcpClient.ts`, `RemoteDelegation.ts`) is outside the tag list and not mapped here.

@@ -116,7 +116,7 @@ pub(super) async fn update(
     version: Version,
     image: String,
 ) -> HostResult<()> {
-    // Migrations can commit before a health failure or a Gateway restart. Keep the requested
+    // Migrations can commit before a health failure or a Hub restart. Keep the requested
     // pin for retries and future deployments of these volumes, even if Docker restores the old container.
     store::pin_image(db, node, version, &image).await?;
     settled(host, host.process_update_image(process, image).await?).await

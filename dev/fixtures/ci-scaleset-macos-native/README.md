@@ -15,8 +15,8 @@ This directory holds a reproducible, secret-free, offline-safe manual GitHub Act
 - Real Apple Silicon `swiftc -O` and `xcodebuild -version` verification inside each job's isolated `$RUNNER_TEMP`.
 - Three jobs (`macos-swift-a`, `macos-swift-b`, `macos-swift-c`) targeting three distinct labels (`orbit-ci-nick-macos-proof-a`, `orbit-ci-nick-macos-proof-b`, `orbit-ci-nick-macos-proof-c`):
   - `macos-swift-a` and `macos-swift-b` compile and run concurrently on `nick`'s two host-wide slots with a bounded 45-second default overlap window (configurable up to 120 seconds) so both overlap demonstrably on real GitHub queue timing.
-  - `macos-swift-c` waits in strict host-wide FIFO order while both slots are busy, then claims and reuses the first slot that completes verified Hub + Technician cleanup.
-  - Even though all three jobs share one GitHub `workflow_run_id`, the Gateway generates a distinct internal `run_id` (`nick-<12hex>`) and distinct `order_id` per Operation so Technician at-most-once run deduplication never suppresses sibling jobs.
+  - `macos-swift-c` waits in strict host-wide FIFO order while both slots are busy, then claims and reuses the first slot that completes verified Hub + Orbit Agent cleanup.
+  - Even though all three jobs share one GitHub `workflow_run_id`, the Hub generates a distinct internal `run_id` (`nick-<12hex>`) and distinct `order_id` per Operation so Orbit Agent at-most-once run deduplication never suppresses sibling jobs.
 
 ## 1. Prepare the private repository and record immutable pins
 
@@ -25,9 +25,9 @@ This directory holds a reproducible, secret-free, offline-safe manual GitHub Act
 3. Commit `orbit-nick-macos-proof.yml` at `.github/workflows/orbit-nick-macos-proof.yml` on `refs/heads/main`.
 4. Record the repository's immutable numeric `repository_id` and the exact 40-character lowercase `head_sha` of that commit.
 
-## 2. Opt in on the Gateway (`gateway.env`)
+## 2. Opt in on the Hub (`gateway.env`)
 
-Native macOS Scale Set admission is disabled by default. Configure both variables on the Gateway and restart it (note one entry per unique `scale_set_name` + exact `job_name`):
+Native macOS Scale Set admission is disabled by default. Configure both variables on the Hub and restart it (note one entry per unique `scale_set_name` + exact `job_name`):
 
 ```sh
 ORBIT_CI_MACOS_NATIVE_ENABLED=true
@@ -74,11 +74,11 @@ ORBIT_CI_MACOS_NATIVE_ALLOWLIST='[
 ]'
 ```
 
-You may add multiple independent private repositories (and multiple distinct labels per repository) to `ORBIT_CI_MACOS_NATIVE_ALLOWLIST`; the Gateway enforces per-label exclusivity (`409 ci.scaleset_busy` on live same-label collisions) and the host-wide hard cap of 2 concurrent slots on `nick` across all allowlisted repositories.
+You may add multiple independent private repositories (and multiple distinct labels per repository) to `ORBIT_CI_MACOS_NATIVE_ALLOWLIST`; the Hub enforces per-label exclusivity (`409 ci.scaleset_busy` on live same-label collisions) and the host-wide hard cap of 2 concurrent slots on `nick` across all allowlisted repositories.
 
 ## 3. Clean stale workflow runs prior to retry
 
-Before dispatching a fresh proof run (especially after a cancelled or failed attempt), **cancel any stale `queued` or `in_progress` workflow runs** in the private repository targeting `orbit-ci-nick-macos-proof-{a,b,c}`. Because the Gateway fails closed on stale or unexpected jobs (`scaleset.correlation_mismatch` / `scaleset.unexpected_job`), an older queued job on the same label will cause the new single-job Scale Set to refuse admission without minting a JIT config.
+Before dispatching a fresh proof run (especially after a cancelled or failed attempt), **cancel any stale `queued` or `in_progress` workflow runs** in the private repository targeting `orbit-ci-nick-macos-proof-{a,b,c}`. Because the Hub fails closed on stale or unexpected jobs (`scaleset.correlation_mismatch` / `scaleset.unexpected_job`), an older queued job on the same label will cause the new single-job Scale Set to refuse admission without minting a JIT config.
 
 ## 4. Dispatch the manual workflow and start assignments
 
@@ -123,11 +123,11 @@ done
 
 ## 5. Verified quarantine recovery
 
-If an assignment is quarantined because either Technician cleanup or Hub GitHub cleanup could not be verified (for example, a Gateway restart mid-run, a lost NATS reply, a timed-out order, or a runner that GitHub still reported busy/online during teardown), its host slot and label stay durably blocked across restarts (`409 ci.scaleset_quarantined`).
+If an assignment is quarantined because either Orbit Agent cleanup or Hub GitHub cleanup could not be verified (for example, a Hub restart mid-run, a lost NATS reply, a timed-out order, or a runner that GitHub still reported busy/online during teardown), its host slot and label stay durably blocked across restarts (`409 ci.scaleset_quarantined`).
 
-The Gateway runs one unified verified reconciliation engine automatically on **Gateway startup** and **pre-admission** (whenever quarantine would block a slot or target label):
+The Hub runs one unified verified reconciliation engine automatically on **Hub startup** and **pre-admission** (whenever quarantine would block a slot or target label):
 
-1. **Technician verification:** queries `nick` via `CancelOrder` (`Fenced` proves no worker was created; `Finished` recalls the authoritative journaled receipt via an expired empty-params probe and requires `cleanup_verified == true` matching `(run_id, runner_name)`; `Signaled` waits boundedly for a verified receipt; `Recovering` or an offline node stays quarantined).
-   On an idle order, the Technician retries that order's quarantined slot even if both Hub slots are blocked. Startup and late cleanup persist verified absence against the order, run, runner and local slot before releasing the slot. The Technician adds this proof to the interrupted or failed journal answer without replaying the job or changing its failure. Missing or conflicting records cannot establish cleanup. The offline [receipt fixture](recovered-interruption.json) connects the Technician restart test to the Hub admission test.
+1. **Orbit Agent verification:** queries `nick` via `CancelOrder` (`Fenced` proves no worker was created; `Finished` recalls the authoritative journaled receipt via an expired empty-params probe and requires `cleanup_verified == true` matching `(run_id, runner_name)`; `Signaled` waits boundedly for a verified receipt; `Recovering` or an offline node stays quarantined).
+   On an idle order, the Orbit Agent retries that order's quarantined slot even if both Hub slots are blocked. Startup and late cleanup persist verified absence against the order, run, runner and local slot before releasing the slot. The Orbit Agent adds this proof to the interrupted or failed journal answer without replaying the job or changing its failure. Missing or conflicting records cannot establish cleanup. The offline [receipt fixture](recovered-interruption.json) connects the Orbit Agent restart test to the Hub admission test.
 2. **Hub verification:** checks owned GitHub runner and Scale Set ownership, **never deletes a busy/online runner**, removes only verified idle owned resources, and confirms read-back absence.
-3. **Clear condition:** quarantine clears and releases the slot/label ONLY when BOTH Technician and Hub cleanup positively verify. Once any live job exits and Technician cleanup settles, either restarting the Gateway or submitting the next assignment automatically reconciles and clears the quarantine with zero manual SQL edits.
+3. **Clear condition:** quarantine clears and releases the slot/label ONLY when BOTH Orbit Agent and Hub cleanup positively verify. Once any live job exits and Orbit Agent cleanup settles, either restarting the Hub or submitting the next assignment automatically reconciles and clears the quarantine with zero manual SQL edits.

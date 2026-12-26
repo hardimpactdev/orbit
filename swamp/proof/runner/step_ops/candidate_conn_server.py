@@ -1,6 +1,6 @@
 """`candidate_conn_server`: run a candidate Conn Server built from the clone's own checkout in task copies.
 
-A task copy gets its Conn Server from the Gateway's promoted release manifest: Hub pins the approved
+A task copy gets its Conn Server from the Hub's promoted release manifest: Hub pins the approved
 `conn-server-linux-x86_64` entry to the proof node (`app-dev`), and the agent downloads it, checks its sha256 and size,
 installs it under `/opt/orbit-runtime/conn-server/<sha256>/` and records that identity in
 `/var/lib/orbit/agent/conn-server.json`. `conn-server.service` in each Instance runs
@@ -9,7 +9,7 @@ published release, so it lacks what the checkout's Conn Server adds. This step p
 touching the promotion, the manifest, the node's release cache or the agent's install code:
 
 1. It reads the proof node's manifest-backed Conn Server identity (`conn-server.json`: commit, sha256 and size). Without one
-   the step fails closed: there is no embedded Conn Server to fall back to, so the Gateway needs a promoted release.
+   the step fails closed: there is no embedded Conn Server to fall back to, so the Hub needs a promoted release.
 2. It reads the candidate release tarball that the pre-step `tools/release-tarball.mjs` built from
    `conn/apps/server` in the clone (`conn-server` plus its `sdk-host`), checks its sha256 against the sidecar file,
    and refuses the approved archive itself, because that would prove nothing.
@@ -37,7 +37,7 @@ import fleet
 import registry
 import steps
 
-# Where the proof node's agent records the Conn Server it installed from the Gateway's promoted release manifest.
+# Where the proof node's agent records the Conn Server it installed from the Hub's promoted release manifest.
 CONN_SERVER_IDENTITY = '/var/lib/orbit/agent/conn-server.json'
 RUNTIME_CONN_SERVERS = '/opt/orbit-runtime/conn-server'
 TARBALL_DIR = fleet.CHECKOUT / 'conn' / 'apps' / 'server' / 'target' / 'release-tarball'
@@ -102,7 +102,7 @@ incus --project "$1" profile device add default orbit-proof-conn-server disk \
 def approved(text):
     """The manifest-backed Conn Server identity `{'commit', 'sha256', 'bytes'}` from the proof node's `conn-server.json`.
 
-    The agent writes that file only after it downloaded, checksummed and activated the Gateway's approved
+    The agent writes that file only after it downloaded, checksummed and activated the Hub's approved
     `conn-server-linux-x86_64` entry, so it is the proof identity. Anything missing or malformed fails closed.
     """
     try:

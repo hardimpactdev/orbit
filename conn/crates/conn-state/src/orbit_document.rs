@@ -4,7 +4,7 @@
 //! these links; `orbit-dev://`, `conn://` and `conn-dev://` name the same document). Clicking
 //! one opens the document read-only in the Files panel as its own right-panel tab
 //! ([`crate::PanelSurface::OrbitDocument`]). The tab needs no thread or workspace: the document
-//! is read from the Orbit Gateway, not from a Conn Server.
+//! is read from the Orbit Hub, not from a Conn Server.
 //!
 //! This module holds the reference a tab names and the text its read-only header shows. Fetching
 //! lives in `conn-orbit`; drawing in the Files panel.
@@ -149,12 +149,10 @@ mod tests {
         assert_eq!(
             orbit_document_header(
                 &doc,
-                Some(
-                    "Orbit - Hub and Commander implementation plan/Migration orchestrator guide.md"
-                ),
+                Some("Orbit - Hub and Conn implementation plan/Migration orchestrator guide.md"),
                 Some(1)
             ),
-            "orbit · Orbit - Hub and Commander implementation plan/Migration orchestrator guide.md · rev 1"
+            "orbit · Orbit - Hub and Conn implementation plan/Migration orchestrator guide.md · rev 1"
         );
         assert_eq!(orbit_document_header(&doc, None, None), "orbit · #341");
         assert_eq!(

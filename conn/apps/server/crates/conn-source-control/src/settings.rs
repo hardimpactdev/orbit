@@ -3,7 +3,7 @@
 //! `ServerSettings.sourceControlHosts.<kind>` holds each host's fields
 //! (`readSourceControlHostSettings` with the host's schema). A credential field is a
 //! `SettingsSecretValue`: a literal, or a `{provider, reference}` that a secret provider holds.
-//! This server resolves no secret provider, so a reference reads as the T3 server's
+//! This server resolves no secret provider, so a reference reads as the upstream server's
 //! `SettingsSecretUnresolvedError`.
 
 use serde_json::{Map, Value};

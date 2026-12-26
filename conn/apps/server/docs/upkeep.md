@@ -9,10 +9,10 @@ recordings, fake providers and recording stubs. No check calls a model.
   (`tools/ci-plan/surfaces.py`, shared with `monorepo/check.py`). It selects the Conn Server
   when a change touches `conn/apps/server/**`, `conn/rustfmt.toml`, `conn/.cargo/`, a crate
   the server uses through a path dependency, Orbit's NATS wire (`crates/proto/`,
-  `crates/gateway-websockets/`), the release workflow's toolchain pin, or the CI definitions.
+  `crates/hub-websockets/`), the release workflow's toolchain pin, or the CI definitions.
   A main push runs what its diff selects, unless a pull request already proved the same tree.
 - `conn-server-checks.yml` (`tools/check.sh`), called by `ci.yml`: two jobs, `--group rust`
-  (format, clippy, tests, decode check, gateway-api, cargo deny, sealed run) and
+  (format, clippy, tests, decode check, hub-api, cargo deny, sealed run) and
   `--group flows` (release build with every example, capabilities, orbit-flow,
   instances-flow). Both end with the canary. Its `Conn Server checks` job fails unless both
   passed, and `ci.yml`'s single `Required checks` job fails unless that call passed.
@@ -70,11 +70,11 @@ its models and which model cache it uses. Commit the change first, then its outp
 
 ## Rehearsing on a copy of a state folder
 
-A Conn Server started on a copy of a T3 home imports the threads that were running there and,
-like the T3 server after a restart, continues them. On a copy that repeats the original's work
+A Conn Server started on a copy of an upstream home imports the threads that were running there and,
+like the upstream server after a restart, continues them. On a copy that repeats the original's work
 (git pushes, PRs) while the original still runs. Start every copy with `CONN_SERVER_INERT=1`:
 no providers, no run recovery, no checkpoints, no scheduled-task timer or webhooks, no task
-followers, peer links, pull request sweeps or actions, and the sessions carried from T3 are
+followers, peer links, pull request sweeps or actions, and the sessions carried from upstream are
 dropped, so the original's clients cannot reach the copy. Imports, pairing and every read
 still work for a client paired with the copy itself. The real switch runs without it, so
-in-flight runs continue as after a T3 restart (`crates/conn-engine/src/restart.rs`).
+in-flight runs continue as after an upstream restart (`crates/conn-engine/src/restart.rs`).

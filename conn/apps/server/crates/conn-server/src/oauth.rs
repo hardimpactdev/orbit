@@ -6,14 +6,14 @@
 //! browser-session approval and the `.well-known` metadata, since this server has no browser
 //! sessions. `/mcp`'s 401 therefore names no `resource_metadata`.
 //!
-//! Station offers no peer-link sign-in. A registration with [`MCP_PEER_LINK_SOFTWARE_ID`] is
+//! Conn Server offers no peer-link sign-in. A registration with [`MCP_PEER_LINK_SOFTWARE_ID`] is
 //! always refused. A client id registered earlier as a peer link (its signed metadata still
 //! says so) can no longer complete a `pairing-code` decision or a token exchange. A stored
-//! peer-link pairing code, such as a T3 carry brings over, signs in nobody
+//! peer-link pairing code, such as an upstream carry brings over, signs in nobody
 //! (`AuthStore::consume_mcp_code`). Stored grants and files are left as they are.
 //!
-//! Registration keeps no state: the client id is its signed metadata, as in T3. The signing
-//! key lives in the T3 secret store (`mcp-oauth-signing-key`); its format is our own, so a
+//! Registration keeps no state: the client id is its signed metadata, as in upstream. The signing
+//! key lives in the upstream secret store (`mcp-oauth-signing-key`); its format is our own, so a
 //! client id from one server is unknown to the other, which only means registering again.
 //! Authorization codes live in memory for 60 s, at most [`MAX_PENDING_CODES`] at once.
 
@@ -78,7 +78,7 @@ pub struct Client {
     pub client_id: String,
     pub name: String,
     pub redirect_uris: Vec<String>,
-    /// Set only for a client id registered as a peer link before Station retired them: it
+    /// Set only for a client id registered as a peer link before Conn Server retired them: it
     /// parses, but can complete no decision or exchange. [`McpOAuth::register`] never sets it.
     pub peer_link: bool,
 }
@@ -195,7 +195,7 @@ impl std::fmt::Debug for McpOAuth {
 }
 
 impl McpOAuth {
-    /// `secrets_dir` is the T3 secret store (`<state>/secrets`).
+    /// `secrets_dir` is the upstream secret store (`<state>/secrets`).
     pub fn new(secrets_dir: &Path) -> Self {
         Self {
             secrets_dir: secrets_dir.to_owned(),
@@ -689,13 +689,13 @@ mod tests {
             .unwrap()
     }
 
-    /// A client id as one registered before Station retired peer links: signed, and marked
+    /// A client id as one registered before Conn Server retired peer links: signed, and marked
     /// `p: 1`. `register` no longer makes one, so the test signs it by hand.
     fn historical_peer_client(oauth: &McpOAuth) -> Client {
         let body = base64::url_encode(
             serde_json::to_string(&ClientIdPayload {
                 v: 1,
-                n: "T3 Code · other".into(),
+                n: "Upstream · other".into(),
                 r: vec![REDIRECT.into()],
                 p: Some(1),
             })
@@ -881,9 +881,9 @@ mod tests {
         let oauth = oauth();
         for (name, redirect_uris) in [
             (None, vec!["http://127.0.0.1/x".to_owned()]),
-            (Some("T3 Code · other"), vec![REDIRECT.to_owned()]),
+            (Some("Upstream · other"), vec![REDIRECT.to_owned()]),
             // A bad redirect does not change the answer.
-            (Some("T3 Code · other"), Vec::new()),
+            (Some("Upstream · other"), Vec::new()),
         ] {
             let refused = oauth
                 .register(Registration {
@@ -908,7 +908,7 @@ mod tests {
         assert!(!agent(&oauth).peer_link);
     }
 
-    /// A code a T3 carry or an old `auth.json` still holds for a peer link, and a client id
+    /// A code an upstream carry or an old `auth.json` still holds for a peer link, and a client id
     /// registered as one, can finish no sign-in: not the `pairing-code` decision with either
     /// kind of client, and not the token exchange. Nothing is stored for the refused sign-in.
     #[test]
@@ -1021,7 +1021,7 @@ mod tests {
         assert_eq!(
             auth.consume_mcp_code(&code, "full-access"),
             Err(McpCodeError::InsufficientScope),
-            "a read-only code lacks a broader access's scopes, named first as in T3"
+            "a read-only code lacks a broader access's scopes, named first as in upstream"
         );
         let auto = seed("auto");
         assert_eq!(

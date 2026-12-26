@@ -26,13 +26,13 @@ pub const ORIGINATOR: &str = CLIENT_NAME;
 pub const LAUNCH_ARGS_ENV: &str = "CONN_CODEX_LAUNCH_ARGS";
 /// `PortScanner.AGENT_THREAD_ENV`, set per thread through shell config, not the process env.
 pub const AGENT_THREAD_ENV: &str = "CONN_THREAD_ID";
-/// The `version` sent in `initialize`: the T3 server sends its own package version, so this is
+/// The `version` sent in `initialize`: the upstream server sends its own package version, so this is
 /// the pinned `apps/server` version, the one Conn Server reports as its server version.
 pub const CLIENT_VERSION: &str = conn_contract::CONTRACT_SERVER_VERSION;
 
-/// T3's `CODEX_STOP_CONFIRM_TIMEOUT_MS`.
+/// Upstream's `CODEX_STOP_CONFIRM_TIMEOUT_MS`.
 pub const STOP_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// T3's `CODEX_GOAL_CONTINUATION_GRACE`: Codex starts the next goal turn milliseconds after
+/// Upstream's `CODEX_GOAL_CONTINUATION_GRACE`: Codex starts the next goal turn milliseconds after
 /// the last one completes.
 pub const GOAL_CONTINUATION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -53,11 +53,11 @@ pub struct CodexConfig {
     /// The provider instance's own environment entries. Values may be secrets; its `Debug`
     /// prints names only.
     pub instance_env: InstanceEnv,
-    /// T3's attachment store (`<state>/attachments`): attachments are read from
+    /// Upstream's attachment store (`<state>/attachments`): attachments are read from
     /// `<dir>/<id><ext>`. `None`: attachments are listed as unavailable.
     pub attachments_dir: Option<PathBuf>,
     /// How long Stop waits for Codex to end the turn before it reports an interrupt timeout
-    /// (T3's `CODEX_STOP_CONFIRM_TIMEOUT_MS`, 10 s). Tests shorten it.
+    /// (upstream's `CODEX_STOP_CONFIRM_TIMEOUT_MS`, 10 s). Tests shorten it.
     pub stop_confirm_timeout: std::time::Duration,
     /// How long the session waits for the answer to a `turn/start` that Stop abandoned after
     /// it was written (the request's own limit, 60 s). Tests shorten it.
@@ -66,12 +66,12 @@ pub struct CodexConfig {
     /// checked with Codex (`thread/read`). Tests shorten it.
     pub child_check_interval: std::time::Duration,
     /// How long a completed goal turn's run waits for Codex to continue the goal before it
-    /// pauses the goal and settles (T3's `CODEX_GOAL_CONTINUATION_GRACE`, 5 s). Tests shorten it.
+    /// pauses the goal and settles (upstream's `CODEX_GOAL_CONTINUATION_GRACE`, 5 s). Tests shorten it.
     pub goal_continuation_grace: std::time::Duration,
     /// Whether the status probe runs (`checkCodexProviderStatus`). Checks turn it off, so no
-    /// check runs this machine's `codex`; the entry then stays T3's pending one.
+    /// check runs this machine's `codex`; the entry then stays upstream's pending one.
     pub status_probe: bool,
-    /// The folder the probe runs in: the server's working folder (T3's `process.cwd()`).
+    /// The folder the probe runs in: the server's working folder (upstream's `process.cwd()`).
     /// `None`: this process's working folder.
     pub status_cwd: Option<PathBuf>,
     /// The model manifest the server accepted last; the probe classifies models with it.
@@ -100,7 +100,7 @@ impl Default for CodexConfig {
 
 impl CodexConfig {
     /// This configuration with the instance's `providerInstances[id]` entry applied, as the
-    /// T3 server's Codex driver builds its adapter (`CodexDriver.ts` 188-221,
+    /// Upstream server's Codex driver builds its adapter (`CodexDriver.ts` 188-221,
     /// `resolveCodexHomeLayout`): `binaryPath` trimmed with `~` expanded (`codex` when empty);
     /// `homePath`, or else a `CODEX_HOME` the instance or the server sets, expanded and made
     /// absolute; the instance environment; `launchArgs` trimmed. `None`: the defaults.
@@ -138,7 +138,7 @@ impl CodexConfig {
             .or_else(|| std::env::var(LAUNCH_ARGS_ENV).ok())
     }
 
-    /// As in T3's unmanaged driver, look in the vendor install folder last. An empty PATH
+    /// As in upstream's unmanaged driver, look in the vendor install folder last. An empty PATH
     /// entry means the current directory, while an absent PATH leaves lookup to the OS.
     pub(crate) fn search_path(
         &self,
@@ -369,7 +369,7 @@ pub fn initialize_params() -> Value {
     })
 }
 
-/// T3 waits can block for an hour; Codex's own MCP timeout must stay above that.
+/// Upstream waits can block for an hour; Codex's own MCP timeout must stay above that.
 const MCP_TOOL_TIMEOUT_SECS: u64 = 65 * 60;
 
 /// `CODEX_THREAD_CONFIG`, the per-thread shell variable, and the session's MCP servers.
@@ -393,7 +393,7 @@ fn thread_config(app_thread_id: Option<&str>, mcp: &[McpServer]) -> Value {
 const DIRECT_ONLY_TOOLS: [&str; 2] = ["conn_thread_wait", "delegate_task"];
 
 /// `mcp_servers.<name>` overrides for one server, as `codexThreadRuntimeParams` builds them.
-/// T3's own server (`conn`) splits in two: [`DIRECT_ONLY_TOOLS`] go on a direct-only
+/// Upstream's own server (`conn`) splits in two: [`DIRECT_ONLY_TOOLS`] go on a direct-only
 /// server, out of code mode, so a wait never runs inside a script.
 fn mcp_server_config(server: &McpServer) -> Vec<(String, Value)> {
     let entry = |extra: Value| {
@@ -729,7 +729,7 @@ pub fn turn_start_params(
         "sandboxPolicy": sandbox,
         "collaborationMode": {"mode": interaction_mode, "settings": settings},
     });
-    // T3's context, then MCP app context as quoted user input (`kind: untrusted`).
+    // Upstream's context, then MCP app context as quoted user input (`kind: untrusted`).
     let mut context = conn_tools
         .map(|tools| additional_context(&model, effort.as_deref(), tools))
         .and_then(|c| c.as_object().cloned())
@@ -1176,7 +1176,7 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
         assert_eq!(main["tool_timeout_sec"], MCP_TOOL_TIMEOUT_SECS);
     }
 
-    /// T3 #45953 and #47811 (`codexReasoningEffort`): a thread loads at the selected effort,
+    /// Upstream #45953 and #47811 (`codexReasoningEffort`): a thread loads at the selected effort,
     /// else at the catalog's default for its model, else at the model's override; never at
     /// config.toml's. `turn/start` uses the same effort.
     #[test]
@@ -1393,7 +1393,7 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
     }
 
     /// `buildCodexTurnStartParams`: MCP app context goes in `additionalContext` as quoted user
-    /// input, beside T3's own entries.
+    /// input, beside upstream's own entries.
     #[test]
     fn app_context_is_untrusted_additional_context() {
         let policy: RuntimePolicy = from_json(

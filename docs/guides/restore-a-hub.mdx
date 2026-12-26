@@ -3,11 +3,11 @@ title: "Restore a Hub"
 description: "Restore the Hub's database from an encrypted backup onto a new host with orbit-hub hub-restore, set its serving identity, and check the Hub before reopening access."
 ---
 
-When the Hub host is lost, `orbit-hub hub-restore` recreates the Hub's SQLite database on a new host from one of its [hourly encrypted backups](/concepts/hub-backups). The command needs no existing database, no running Gateway and no NATS connection. It downloads one backup, verifies it, and installs it at the path you name.
+When the Hub host is lost, `orbit-hub hub-restore` recreates the Hub's SQLite database on a new host from one of its [hourly encrypted backups](/concepts/hub-backups). The command needs no existing database, no running Hub and no NATS connection. It downloads one backup, verifies it, and installs it at the path you name.
 
 ## Before you start
 
-- The new host, with the `orbit-hub` binary installed and the Gateway not running.
+- The new host, with the `orbit-hub` binary installed and the Hub not running.
 - The secrets you keep in escrow, as [Keys to keep off the Hub](/concepts/hub-backups#keys-to-keep-off-the-hub) lists: `ORBIT_HUB_BACKUP_KEY`, read-only S3 recovery credentials, `APP_KEY` and `ORBIT_NATS_SEED`.
 - The S3 endpoint, bucket and region the old Hub used for release artifact storage.
 - A record of access changes made after the backup you restore, as [Changes after the backup](/concepts/hub-backups#changes-after-the-backup) explains.
@@ -35,13 +35,13 @@ When the Hub host is lost, `orbit-hub hub-restore` recreates the Hub's SQLite da
   </Step>
 
   <Step title="Restore the database" titleSize="h2">
-    Run `hub-restore` with the database path the new Gateway will use (its `ORBIT_DB`):
+    Run `hub-restore` with the database path the new Hub will use (its `ORBIT_DB`):
 
     ```bash
     orbit-hub hub-restore --generation latest --database /var/lib/orbit/orbit.db
     ```
 
-    The command refuses to start when the database file, its `-wal` file or its `-shm` file already exists, so it never overwrites a database. It also refuses to write `gateway.db` beside a `hub.db`, or the reverse, because a Gateway does not start while both compete. It then:
+    The command refuses to start when the database file, its `-wal` file or its `-shm` file already exists, so it never overwrites a database. It also refuses to write `gateway.db` beside a `hub.db`, or the reverse, because a Hub does not start while both compete. It then:
 
     1. Reads the pointer, refusing a pointer version it does not know, and reads objects only under `hub-backups/gen/`.
     2. Decrypts and authenticates the manifest and the database with `ORBIT_HUB_BACKUP_KEY`.
@@ -52,18 +52,18 @@ When the Hub host is lost, `orbit-hub hub-restore` recreates the Hub's SQLite da
   </Step>
 
   <Step title="Set the serving identity" titleSize="h2">
-    The Gateway takes its serving node from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS`. The database holds the old Hub's node with its WireGuard address and grants. When the Gateway starts, it refuses in only two cases:
+    The Hub takes its serving node from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS`. The database holds the old Hub's node with its WireGuard address and grants. When the Hub starts, it refuses in only two cases:
 
     - `ORBIT_SERVING_ADDRESS` belongs to a different node in the database.
     - The node named by `ORBIT_SERVING_NODE` exists with a different WireGuard address.
 
-    A new node name with a new address is not refused. The Gateway adds the new node and starts, while the old Hub's node keeps its old address and its grants. A clean start therefore does not prove the identity is right.
+    A new node name with a new address is not refused. The Hub adds the new node and starts, while the old Hub's node keeps its old address and its grants. A clean start therefore does not prove the identity is right.
 
     Each backup's encrypted manifest records the serving node and address of the Hub that took it. `hub-restore` compares that identity with the one you name and never guesses one:
 
     - Without `--serving-node` and `--serving-address`, it keeps the backup's identity and prints it. When the shell that runs it already sets `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS` to a different identity, it refuses and asks for both flags.
     - With both flags, it moves the backup's serving node to the name and address you give. The node keeps its grants, roles and records under the new name. It refuses when another node in the backup already has that name or address, and when the flags differ from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS` set in its shell.
-    - A backup taken before the Gateway recorded its serving identity, or by a Gateway without one, has no serving record to rewrite. `hub-restore` installs it unchanged and refuses the flags.
+    - A backup taken before the Hub recorded its serving identity, or by a Hub without one, has no serving record to rewrite. `hub-restore` installs it unchanged and refuses the flags.
 
     When the new host uses a different node name or address, name the new identity:
 
@@ -72,11 +72,11 @@ When the Hub host is lost, `orbit-hub hub-restore` recreates the Hub's SQLite da
       --serving-node hub-2 --serving-address 10.8.0.20
     ```
 
-    It rewrites the serving record in its private copy after the integrity check and before the rename, checks the copy again, then prints the old and new node and address. When `ORBIT_WIREGUARD_CIDR` is set, the new address must lie inside it. Set the Gateway's `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS` to the values it prints.
+    It rewrites the serving record in its private copy after the integrity check and before the rename, checks the copy again, then prints the old and new node and address. When `ORBIT_WIREGUARD_CIDR` is set, the new address must lie inside it. Set the Hub's `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS` to the values it prints.
   </Step>
 
-  <Step title="Start the Gateway" titleSize="h2">
-    Give the Gateway its usual environment, with `ORBIT_DB` pointing at the restored file and the `APP_KEY`, `ORBIT_NATS_SEED` and `ORBIT_HUB_BACKUP_KEY` from escrow. Use the old Hub's `APP_KEY`. The Gateway decrypts every stored secret when it starts, with `APP_KEY` and then each key in `APP_PREVIOUS_KEYS`, and refuses to start with `could not decrypt <table>.<column>` when no key reads one. A restored database always holds encrypted values, so a wrong `APP_KEY` stops the start before the Gateway writes anything. Start the Gateway but keep normal access closed until you finish the checks below.
+  <Step title="Start the Hub" titleSize="h2">
+    Give the Hub its usual environment, with `ORBIT_DB` pointing at the restored file and the `APP_KEY`, `ORBIT_NATS_SEED` and `ORBIT_HUB_BACKUP_KEY` from escrow. Use the old Hub's `APP_KEY`. The Hub decrypts every stored secret when it starts, with `APP_KEY` and then each key in `APP_PREVIOUS_KEYS`, and refuses to start with `could not decrypt <table>.<column>` when no key reads one. A restored database always holds encrypted values, so a wrong `APP_KEY` stops the start before the Hub writes anything. Start the Hub but keep normal access closed until you finish the checks below.
   </Step>
 </Steps>
 
@@ -84,9 +84,9 @@ When the Hub host is lost, `orbit-hub hub-restore` recreates the Hub's SQLite da
 
 Run these checks before you reopen normal access:
 
-1. **The Gateway starts with the right identity.** A start that fails on `ORBIT_SERVING_ADDRESS` or the node's WireGuard address means the serving identity does not match. Stop the Gateway, delete the restored database and its `-wal` and `-shm` files, and restore again with `--serving-node` and `--serving-address`. A start without that error is not proof on its own: check that the database holds no second Hub node, such as the old Hub's node still at its old address with its grants.
-2. **Stored secrets decrypt.** A start that fails with `could not decrypt <table>.<column>` means the Gateway's `APP_KEY` is not the key the database was written with, and no key in `APP_PREVIOUS_KEYS` matches either. Set the old Hub's `APP_KEY` from escrow and start again.
+1. **The Hub starts with the right identity.** A start that fails on `ORBIT_SERVING_ADDRESS` or the node's WireGuard address means the serving identity does not match. Stop the Hub, delete the restored database and its `-wal` and `-shm` files, and restore again with `--serving-node` and `--serving-address`. A start without that error is not proof on its own: check that the database holds no second Hub node, such as the old Hub's node still at its old address with its grants.
+2. **Stored secrets decrypt.** A start that fails with `could not decrypt <table>.<column>` means the Hub's `APP_KEY` is not the key the database was written with, and no key in `APP_PREVIOUS_KEYS` matches either. Set the old Hub's `APP_KEY` from escrow and start again.
 3. **`hub.orbit` resolves to the new host.** From a WireGuard node, run `dig +short hub.orbit` and expect the new serving address. The [VPN hub](/concepts/vpn#private-dns-answers) answers it from the serving host's record.
 4. **Nodes reconnect over NATS.** Nodes report `online` again within seconds of reaching the broker. Orders and receipts that only the old broker's JetStream store held do not come back. See [What a backup leaves out](/concepts/hub-backups#what-a-backup-leaves-out).
 5. **Access matches today.** Reapply every revocation, grant change and credential rotation made after the restored backup's time.
-6. **Backups run again.** Within a few minutes of start, the Gateway logs `hub backup promoted` with a new backup ID. Until it does, the new Hub has no backup of its own.
+6. **Backups run again.** Within a few minutes of start, the Hub logs `hub backup promoted` with a new backup ID. Until it does, the new Hub has no backup of its own.

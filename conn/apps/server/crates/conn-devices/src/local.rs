@@ -45,7 +45,7 @@ pub(crate) struct Sdk {
 #[derive(Clone, Debug)]
 pub(crate) struct LocalEnv {
     pub(crate) cwd: PathBuf,
-    /// The T3 home: tools install under `<base>/tools`.
+    /// The upstream home: tools install under `<base>/tools`.
     pub(crate) base_dir: PathBuf,
     pub(crate) state_dir: PathBuf,
 }
@@ -1063,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_start_messages_follow_t3() {
+    fn agent_start_messages_follow_upstream() {
         assert_eq!(
             agent_start_message("", Some(2), "/s"),
             "Agent tools failed to start (exit code 2). The AgentDevice startup command failed. Inspect daemon diagnostics in /s.",

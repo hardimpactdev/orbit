@@ -100,7 +100,7 @@ test(
         expect(request(w, auth, "POST", undefined, foreign).text).not.toContain("token");
 
         const grant = quiet(() => mint());
-        // The Gateway keeps no copy of what it handed out.
+        // The Hub keeps no copy of what it handed out.
         expect(request(w, "/activity?limit=20").text).not.toContain(grant.token);
         await hears("gateway", grant);
         await turnedAway("gateway", null);
@@ -172,7 +172,7 @@ test(
       const hubPid = () => Number(exec(w, "gateway", ["systemctl", "show", "orbit-hub", "-p", "MainPID", "--value"]));
 
       async function cutover() {
-        // A Gateway that brought its own broker records it first, and only a broker that
+        // A Hub that brought its own broker records it first, and only a broker that
         // passes the Hub's own inspection.
         const adopt = () =>
           JSON.parse(script(w, "gateway", `set -a; . /etc/orbit/hub.env; set +a; ${root}/current/bin/orbit-hub broker-adopt --node gateway | tail -1`, 60));
@@ -225,7 +225,7 @@ test(
         const began = performance.now();
         const op = admit("POST", path, { force: true, from: "gateway" }, { kind: "node.role_relocate", node: "node-b" });
         expect(op.input).toMatchObject({ role: "nats", from: "gateway", local_source: true });
-        // The Gateway goes away and comes back in the middle of its own Operation.
+        // The Hub goes away and comes back in the middle of its own Operation.
         let done: any;
         await until(
           "the relocation",
@@ -302,7 +302,7 @@ test(
         await ping("node-a");
         expect(listeners("gateway")).toEqual([]);
 
-        // The new broker asks the Gateway who may come in: a replaced key is worth nothing.
+        // The new broker asks the Hub who may come in: a replaced key is worth nothing.
         const before = node("node-a").nats_key;
         refuse([
           [404, "not_found", "POST", "/nodes/no-such-node/credentials"],

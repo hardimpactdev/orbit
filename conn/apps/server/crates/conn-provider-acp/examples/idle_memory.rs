@@ -30,7 +30,7 @@ fn live() -> isize {
 }
 
 fn field<T: serde::de::DeserializeOwned>(v: &Value) -> T {
-    from_json(v.clone()).expect("a T3 call input field")
+    from_json(v.clone()).expect("an upstream call input field")
 }
 
 #[tokio::main(flavor = "current_thread")]

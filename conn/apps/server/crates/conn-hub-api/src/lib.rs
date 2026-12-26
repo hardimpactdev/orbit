@@ -1,10 +1,10 @@
-//! Typed Orbit Gateway operations, generated from the Gateway's OpenAPI document: Orbit's
+//! Typed Orbit Hub operations, generated from the Hub's OpenAPI document: Orbit's
 //! `docs/openapi.json` in this monorepo. Plan: nckrtl/conn#227.
 //!
 //! - [`types`]: serde types for every schema the operations in `operations.txt` use.
 //! - [`ops::UNSUPPORTED_OPERATION_IDS`]: the operations Conn used that the document no longer
 //!   serves, each with its reason (see `CONTRACT.md`).
-//! - [`ops`]: one struct per operation that implements [`GatewayOperation`]: method, path
+//! - [`ops`]: one struct per operation that implements [`HubOperation`]: method, path
 //!   template, path, query and header parameters, request body, success and error types, auth.
 //! - No HTTP client. A caller sends an operation through its own transport, so TLS, timeouts
 //!   and the iOS trust store stay where they are.
@@ -19,7 +19,7 @@
 //!
 //! `src/types.rs` and `src/ops.rs` are generated: never edit them by hand. Regenerate with
 //! `cargo run -p conn-hub-api --features gen` (see `README.md`). Checks such as
-//! `pattern`, `minLength` or `minimum` are not enforced; the Gateway validates them.
+//! `pattern`, `minLength` or `minimum` are not enforced; the Hub validates them.
 
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -57,7 +57,7 @@ impl Method {
     }
 }
 
-/// How the Gateway identifies the caller of an operation.
+/// How the Hub identifies the caller of an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthKind {
     /// The caller's WireGuard address names its Node; no credential in the request.
@@ -100,8 +100,8 @@ impl std::error::Error for DecodeError {
     }
 }
 
-/// One Gateway operation, ready for a caller's transport.
-pub trait GatewayOperation {
+/// One Hub operation, ready for a caller's transport.
+pub trait HubOperation {
     /// The OpenAPI `operationId`.
     const ID: &'static str;
     const METHOD: Method;
@@ -110,7 +110,7 @@ pub trait GatewayOperation {
     const AUTH: AuthKind;
     /// The documented 2xx statuses.
     const SUCCESS_STATUSES: &'static [u16];
-    /// The documented error statuses; each answers [`GatewayOperation::Error`].
+    /// The documented error statuses; each answers [`HubOperation::Error`].
     const ERROR_STATUSES: &'static [u16];
 
     /// The JSON request body, or [`NoBody`].

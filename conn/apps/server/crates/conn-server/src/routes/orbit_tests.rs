@@ -95,7 +95,7 @@ async fn serve_in(dir: TempDir, root: PathBuf) -> Server {
     serve_with(dir, root, projects).await
 }
 
-/// [`serve_in`] with `projects` as the Station's project rows: none for a rowless Station.
+/// [`serve_in`] with `projects` as the Conn Server's project rows: none for a rowless Conn Server.
 async fn serve_with(dir: TempDir, root: PathBuf, projects: Vec<ProjectConfig>) -> Server {
     let mut config = EngineConfig::new(dir.0.join("engine.sqlite"));
     config.projects = projects;
@@ -469,7 +469,7 @@ fn ids(ids: &[&str]) -> Vec<String> {
     ids.iter().map(|id| (*id).to_owned()).collect()
 }
 
-/// A Station with no project rows names each rowless thread's bound folder, once per folder,
+/// A Conn Server with no project rows names each rowless thread's bound folder, once per folder,
 /// with no project and every thread bound there.
 #[test]
 fn work_checkouts_name_rowless_bound_folders() {
@@ -624,11 +624,11 @@ fn work_checkouts_skip_malformed_folder_bindings() {
     }
 }
 
-/// A Station with no project rows, as a task instance boots: each rowless thread's folder is
+/// A Conn Server with no project rows, as a task instance boots: each rowless thread's folder is
 /// listed by `GET /api/orbit/work` with its threads and no project, archived threads still
 /// count, and a deleted thread no longer does.
 #[tokio::test(flavor = "current_thread")]
-async fn work_lists_rowless_bound_folders_on_a_station_with_no_projects() {
+async fn work_lists_rowless_bound_folders_on_a_conn_server_with_no_projects() {
     let dir = TempDir::new();
     clean_repo(&dir.0.join("workspace"));
     clean_repo(&dir.0.join("other"));
@@ -652,7 +652,7 @@ async fn work_lists_rowless_bound_folders_on_a_station_with_no_projects() {
     assert_eq!(
         server.engine.projects_snapshot().await.unwrap(),
         Vec::<Value>::new(),
-        "the Station holds no project row"
+        "the Conn Server holds no project row"
     );
     let row = |body: &Value, path: &std::path::Path| {
         body["checkouts"]

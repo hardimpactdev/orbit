@@ -1,6 +1,6 @@
 # Swamp proof cases for Hub annotation screenshots.
 # PUT/GET /api/v1/annotations/{annotation}/screenshot: one streamed PNG, JPEG or WebP screenshot per annotation, at most
-# 8 MiB, kept under <data_dir>/annotation-assets/ beside the Gateway database with its metadata in annotation_assets;
+# 8 MiB, kept under <data_dir>/annotation-assets/ beside the Hub database with its metadata in annotation_assets;
 # a retry of the same bytes replays by SHA-256, other bytes conflict, and only the owner thread with access to the
 # environment and the Project uploads to or downloads from a live annotation. Records and files only: no Operation
 # starts. The 8 MiB ceiling itself is proven through the real router in
@@ -21,7 +21,7 @@ cases:
     summary: >-
       A malformed owner query answers 422 validation.failed and a missing or unsupported Content-Type answers 415
       annotation_asset.unsupported_type before any lookup; an unknown Conn environment answers 404 for both commands,
-      even with Gateway authority. Nothing starts and no file is kept.
+      even with Hub authority. Nothing starts and no file is kept.
     act:
       - api:
           method: PUT

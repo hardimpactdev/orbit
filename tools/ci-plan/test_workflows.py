@@ -432,7 +432,7 @@ class WorkflowTests(unittest.TestCase):
     def test_a_dns_only_main_push_builds_and_publishes_linux_only(self):
         from test_publishing import required, simulate_ci
         out = {"selected": json.dumps(["lint", "rust", "rust-clippy"]), "releases": '["orbit-dns"]',
-               "gateway_changed": False, "agent_changed": False, "dns_changed": True, "publish": True,
+               "hub_changed": False, "agent_changed": False, "dns_changed": True, "publish": True,
                "apple_sign_agent": True}
         needs = simulate_ci(out)
         self.assertEqual({job: needs[job]["result"] for job in (*gate.RELEASE_JOBS, *gate.APPLE_SIGNING_JOBS)},
@@ -695,7 +695,7 @@ class WorkflowTests(unittest.TestCase):
             for value, runs in (("true", True), ("false", False), ("", False)):
                 self.assertEqual(evaluate(step["if"], {"needs.plan.outputs.conn_release_tools": value}), runs)
 
-    def test_tooling_runs_the_static_gateway_inventory_apart_from_its_own_checks(self):
+    def test_tooling_runs_the_static_hub_inventory_apart_from_its_own_checks(self):
         from test_publishing import evaluate
         tooling = self.jobs["tooling"]
         steps = {s.get("name"): s for s in tooling["steps"]}
@@ -703,16 +703,16 @@ class WorkflowTests(unittest.TestCase):
         for name in ("Install actionlint", "Lint every workflow", "Monorepo checks"):
             for value, runs in (("true", True), ("false", False), ("", False)):
                 self.assertEqual(evaluate(steps[name]["if"], {"needs.plan.outputs.tooling_checks": value}), runs, name)
-        yaml_step = steps["Ensure PyYAML is available for the provider checks and the Gateway inventory"]
-        inventory = steps["Gateway inventory, callers and gate test names (static)"]
+        yaml_step = steps["Ensure PyYAML is available for the provider checks and the Hub inventory"]
+        inventory = steps["Hub inventory, callers and gate test names (static)"]
         names = list(steps)
         self.assertLess(names.index(yaml_step["name"]), names.index(inventory["name"]))
         provider = steps["Provider package check tests"]
         self.assertLess(names.index(yaml_step["name"]), names.index(provider["name"]))
         for value, runs in (("true", True), ("false", False), ("", False)):
-            on = {"needs.plan.outputs.gateway_inventory": value, "needs.plan.outputs.provider_proofs": "false"}
+            on = {"needs.plan.outputs.hub_inventory": value, "needs.plan.outputs.provider_proofs": "false"}
             self.assertEqual((evaluate(yaml_step["if"], on), evaluate(inventory["if"], on)), (runs, runs))
-            on = {"needs.plan.outputs.gateway_inventory": "false", "needs.plan.outputs.provider_proofs": value}
+            on = {"needs.plan.outputs.hub_inventory": "false", "needs.plan.outputs.provider_proofs": value}
             self.assertEqual((evaluate(yaml_step["if"], on), evaluate(provider["if"], on)), (runs, runs))
         run = inventory["run"]
         for command in ("python3 -I contracts/hub-inventory/callers.py check",
@@ -729,13 +729,13 @@ class WorkflowTests(unittest.TestCase):
                        "contracts/hub-inventory/test_callers.py",
                        "contracts/hub-inventory/test_production_hub.py"):
             self.assertTrue((ROOT / script).exists(), script)
-        for output in ("gateway_inventory", "tooling_checks"):
+        for output in ("hub_inventory", "tooling_checks"):
             self.assertEqual(self.ci["jobs"]["plan"]["outputs"][output], f"${{{{ steps.plan.outputs.{output} }}}}")
         # The job runs exactly when either is planned: `selected` names tooling for both.
         for inventory_on, checks_on in ((True, False), (False, True), (True, True)):
-            selection = surfaces.Selection(gateway_inventory=inventory_on, tooling=checks_on)
+            selection = surfaces.Selection(hub_inventory=inventory_on, tooling=checks_on)
             self.assertIn("tooling", selection.jobs())
-            self.assertEqual(selection.conn_jobs()["gateway_inventory"], inventory_on)
+            self.assertEqual(selection.conn_jobs()["hub_inventory"], inventory_on)
             self.assertEqual(selection.conn_jobs()["tooling_checks"], checks_on)
         self.assertEqual(surfaces.Selection(provider_proofs=True).jobs(), {"tooling"})
         self.assertNotIn("tooling", surfaces.Selection().jobs())
@@ -1894,7 +1894,7 @@ class WorkflowTests(unittest.TestCase):
             for step in steps[:checks]
         ), "GPUI web panel tests require Node on both hosted and self-hosted macOS")
 
-    def test_conn_gpui_and_ios_mini_vm_invariants_isolation_toolchain_and_caches(self):
+    def test_conn_mac_and_ios_mini_vm_invariants_isolation_toolchain_and_caches(self):
         gpui_doc = load("conn-gpui-checks.yml")
         ios_doc = load("conn-ios-checks.yml")
         self.assertEqual(gpui_doc["permissions"], {"contents": "read"})
@@ -2839,12 +2839,12 @@ class WorkflowTests(unittest.TestCase):
                                         f"cargo runs at {folder}")
                         self.assertNotRegex(run, r"--manifest-path\s+\S*conn/")
 
-    def test_gateway_api_contract_and_contracts_jobs(self):
+    def test_hub_api_contract_and_contracts_jobs(self):
         document = load("conn-checks.yml")
         jobs = document["jobs"]
         self.assertIn("contracts", document["on"]["workflow_call"]["inputs"])
         api = {step.get("name"): step for step in jobs["api"]["steps"]}
-        checker = api["Gateway API contract, served document to generated client"]
+        checker = api["Hub API contract, served document to generated client"]
         # The hosted half: plain cargo (CI=true), no negative proofs, from the repository root.
         self.assertEqual((checker.get("working-directory"), checker["env"]), (".", {"CI": "true"}))
         self.assertIn("contracts/check-hub-api.sh --no-negative", checker["run"])
@@ -2874,10 +2874,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("api-negative", jobs["checks"]["needs"])
         self.assertIn('require "$API_NEGATIVE" "$WANT_API_NEGATIVE"', jobs["checks"]["steps"][0]["run"])
         self.assertEqual(jobs["api-negative"]["runs-on"], "ubuntu-24.04")
-        self.assertEqual(jobs["api-negative"]["if"], "inputs.gateway_api")
-        self.assertIn("--only-routes", api["Gateway API negative proof (exported route catalogue)"]["run"])
+        self.assertEqual(jobs["api-negative"]["if"], "inputs.hub_api")
+        self.assertIn("--only-routes", api["Hub API negative proof (exported route catalogue)"]["run"])
         api_neg = {step.get("name"): step for step in jobs["api-negative"]["steps"]}
-        self.assertIn("--skip-routes", api_neg["Gateway API negative proofs (real callers and previous consumers)"]["run"])
+        self.assertIn("--skip-routes", api_neg["Hub API negative proofs (real callers and previous consumers)"]["run"])
         # Every pin a step installs exists, and every folder a step names is real.
         for folder in (".", "conn", "conn/apps/server", "contracts", "conn/apps/gpui"):
             self.assertTrue((ROOT / folder / "rust-toolchain.toml").exists(), folder)
@@ -2886,6 +2886,16 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue((ROOT / script).exists(), script)
         self.assertEqual(self.jobs["conn-checks"]["with"]["contracts"],
                          "${{ needs.plan.outputs.conn_contracts == 'true' }}")
+
+    def test_every_pull_request_runs_the_naming_audit(self):
+        """In the job `plan.outputs` always selects, so no path rule can skip it, with nothing that lets it pass."""
+        lint = self.ci["jobs"]["lint"]
+        steps = {step.get("run"): step for step in lint["steps"]}
+        for command in ("python3 -m unittest contracts/test_check_naming_audit.py",
+                        "python3 -I contracts/check_naming_audit.py"):
+            self.assertEqual(steps[command], {"run": command})
+            self.assertTrue((ROOT / command.split()[-1]).exists(), command)
+        self.assertNotIn("continue-on-error", lint)
 
     def test_the_typescript_contract_runs_in_the_panels_lane(self):
         document = load("conn-checks.yml")
@@ -3034,7 +3044,7 @@ class WorkflowTests(unittest.TestCase):
             (rs.CONN_MACOS, ("build-conn", "attest-conn", "verify-conn")),
             (rs.REMOTE_CONTROL, ("build-remote-control", "attest-remote-control", "verify-remote-control")),
             (rs.ORBIT_MACOS, ("build-orbit", "attest-orbit", "verify-orbit")),
-            (rs.COMMANDER_IOS, ("build-ios", "attest-ios", "verify-ios")),
+            (rs.CONN_IOS, ("build-ios", "attest-ios", "verify-ios")),
         ):
             spec = asp.TARGETS[target]
             if build_key:
@@ -3059,7 +3069,7 @@ class WorkflowTests(unittest.TestCase):
         hub = SIGNING_RS.read_text()
         for contracts in (asp.TARGETS, asp.LEGACY_TARGETS):
             for target, spec in contracts.items():
-                if target == rs.COMMANDER_IOS:  # a Hub release pipeline names it, not signing.rs
+                if target == rs.CONN_IOS:  # a Hub release pipeline names it, not signing.rs
                     continue
                 for name in (spec["build_job"], spec["attest_job"], spec["verify_job"], *spec["verify_steps"],
                              spec["verified_artifact_prefix"], spec.get("unpinned_bootstrap_step")):
@@ -3101,7 +3111,7 @@ class WorkflowTests(unittest.TestCase):
     def test_polar_wires_through_apple_signing_inputs_without_legacy_marker(self):
         """Polar (commander-ios-arm64) now routes through apple-signing-inputs.yml (`ios` input)
         and removes the obsolete `Authorize verified Polar build` marker step from Required checks
-        so pre-PR2 Gateways gracefully see PolarDiscovery::None instead of launching a doomed VM."""
+        so pre-PR2 Hubs gracefully see PolarDiscovery::None instead of launching a doomed VM."""
         # Plan output and non-main fallback emit apple_deliver_polar.
         self.assertEqual(
             self.jobs["plan"]["outputs"]["apple_deliver_polar"],
@@ -3214,12 +3224,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("CONN_WEB_OFFICIAL_RELEASE", gpui_text)
         self.assertIn("scripts", gpui_wf["on"]["workflow_call"]["inputs"])
         self.assertEqual(
-            self.jobs["plan"]["outputs"]["conn_gpui_scripts"],
-            "${{ steps.plan.outputs.conn_gpui_scripts }}",
+            self.jobs["plan"]["outputs"]["conn_mac_scripts"],
+            "${{ steps.plan.outputs.conn_mac_scripts }}",
         )
         self.assertEqual(
             self.jobs["conn-gpui"]["with"]["scripts"],
-            "${{ needs.plan.outputs.conn_gpui_scripts == 'true' }}",
+            "${{ needs.plan.outputs.conn_mac_scripts == 'true' }}",
         )
 
         scripts_job = gpui_wf["jobs"]["scripts"]
@@ -3251,8 +3261,8 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual((build_step.get("env") or {}).get("CONN_WEB_OFFICIAL_RELEASE"), "1")
 
-    def test_commander_eligible_pinned_vs_unpinned_bootstrap_admission_contract(self):
-        """verify-conn unambiguously distinguishes eligible pinned Commander builds from
+    def test_conn_mac_eligible_pinned_vs_unpinned_bootstrap_admission_contract(self):
+        """verify-conn unambiguously distinguishes eligible pinned Conn builds from
         unpinned-bootstrap builds at Hub admission without changing job names or artifact format:
         only cef_pin_status == 'pinned' runs Authorize/Upload/Confirm, while unpinned-bootstrap
         skips upload/authorization and runs Record unpinned Conn bootstrap readiness."""
@@ -3375,7 +3385,7 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             summary = Path(tmp) / "summary.md"
             base_env = {"PATH": "/usr/bin:/bin", "GITHUB_STEP_SUMMARY": str(summary)}
-            # Full rerun attempt 2 passes (gateway-only and agent).
+            # Full rerun attempt 2 passes (hub-only and agent).
             for env_extra in (
                 {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
                 {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
@@ -3530,7 +3540,7 @@ class WorkflowTests(unittest.TestCase):
     def test_apple_signing_verify_scripts_offline_positive_and_negative(self):
         """Execute the real inline verification and artifact-confirmation scripts from
         apple-signing-inputs.yml offline with stubbed `gh` and synthetic artifacts, covering
-        positive flows and tampering/mismatch negatives for Station, Technician, and Commander."""
+        positive flows and tampering/mismatch negatives for Conn Server, Orbit Agent, and Conn."""
         import hashlib
         import io
         import json
@@ -3646,17 +3656,17 @@ class WorkflowTests(unittest.TestCase):
                 if mismatch is None:
                     self.assertIn(f"zip_sha256={digest}", (work / "out").read_text())
 
-        # ---- 1. Station verify + confirm ----
-        station_verify = next(
+        # ---- 1. Conn Server verify + confirm ----
+        conn_server_verify = next(
             s["run"] for s in wf["jobs"]["verify-conn-server"]["steps"]
             if s.get("name") == "Verify Conn Server provenance and manifest"
         )
-        station_confirm = next(
+        conn_server_confirm = next(
             s["run"] for s in wf["jobs"]["verify-conn-server"]["steps"]
             if s.get("name") == "Confirm verified Conn Server artifact record"
         )
 
-        def run_station(mutate=None):
+        def run_conn_server(mutate=None):
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 work = tmp_path / "work"
@@ -3733,25 +3743,25 @@ class WorkflowTests(unittest.TestCase):
                     "VERSION": version,
                     "GH_TOKEN": "stub",
                 }
-                proc = subprocess.run(["bash", "-c", station_verify], cwd=work, env=env, capture_output=True, text=True)
+                proc = subprocess.run(["bash", "-c", conn_server_verify], cwd=work, env=env, capture_output=True, text=True)
                 return proc, gh_out.read_text()
 
-        proc, out = run_station()
+        proc, out = run_conn_server()
         self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
         self.assertIn("zip_sha256=", out)
         for bad in ("codesig", "non_null_tag", "wrong_manifest_attempt", "self_hosted",
                     "wrong_attempt", "wrong_caller", "wrong_ref", "bad_digest", "extra_file"):
-            with self.subTest(station_negative=bad):
-                proc, _ = run_station(bad)
+            with self.subTest(conn_server_negative=bad):
+                proc, _ = run_conn_server(bad)
                 self.assertNotEqual(proc.returncode, 0, bad)
 
-        # ---- 2. Technician verify ----
+        # ---- 2. Orbit Agent verify ----
         tech_verify = next(
             s["run"] for s in wf["jobs"]["verify-agent"]["steps"]
             if s.get("name") == "Verify Orbit Agent provenance and archive"
         )
 
-        def run_technician(mutate=None):
+        def run_agent(mutate=None):
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 work = tmp_path / "work"
@@ -3828,7 +3838,7 @@ class WorkflowTests(unittest.TestCase):
                 verified_files = sorted(p.name for p in (work / "verified").iterdir()) if (work / "verified").exists() else []
                 return proc, verified_files
 
-        proc, verified_files = run_technician()
+        proc, verified_files = run_agent()
         self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
         self.assertEqual(verified_files, [f"orbit-agent-{sha}-darwin-arm64.zip"])
         for bad in (
@@ -3846,11 +3856,11 @@ class WorkflowTests(unittest.TestCase):
             "other_producer_digest",
             "no_producer_digest",
         ):
-            with self.subTest(technician_negative=bad):
-                proc, _ = run_technician(bad)
+            with self.subTest(agent_negative=bad):
+                proc, _ = run_agent(bad)
                 self.assertNotEqual(proc.returncode, 0, bad)
 
-        # ---- 3. Commander verify ----
+        # ---- 3. Conn verify ----
         cmd_verify = next(
             s["run"] for s in wf["jobs"]["verify-conn"]["steps"]
             if s.get("name") == "Verify Conn provenance and bundle"
@@ -3862,7 +3872,7 @@ class WorkflowTests(unittest.TestCase):
         sample_cef_bytes = 142345678
         sample_cef_url = f"https://github.com/hardimpactdev/orbit/releases/download/{sample_cef_tag}/conn-cef-macos-arm64.zip"
 
-        def run_commander(mutate=None, *, pin_status="pinned", layout="legacy", panel_service=False):
+        def run_conn_mac(mutate=None, *, pin_status="pinned", layout="legacy", panel_service=False):
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 work = tmp_path / "work"
@@ -4001,10 +4011,10 @@ class WorkflowTests(unittest.TestCase):
                 proc = subprocess.run(["bash", "-c", cmd_verify], cwd=work, env=env, capture_output=True, text=True)
                 return proc, gh_out.read_text()
 
-        proc, out = run_commander(pin_status="pinned")
+        proc, out = run_conn_mac(pin_status="pinned")
         self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
         self.assertIn("cef_pin_status=pinned", out)
-        proc, out = run_commander(pin_status="unpinned-bootstrap")
+        proc, out = run_conn_mac(pin_status="unpinned-bootstrap")
         self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
         self.assertIn("cef_pin_status=unpinned-bootstrap", out)
         for bad, status in (
@@ -4032,15 +4042,15 @@ class WorkflowTests(unittest.TestCase):
             ("dev_display_name", "pinned"),
             ("missing_bundle_name", "pinned"),
         ):
-            with self.subTest(commander_negative=bad):
-                proc, _ = run_commander(bad, pin_status=status)
+            with self.subTest(conn_mac_negative=bad):
+                proc, _ = run_conn_mac(bad, pin_status=status)
                 self.assertNotEqual(proc.returncode, 0, bad)
 
         # Nested CEF host layout: Contents/Helpers/Conn CEF Host.app holds the CEF
         # executables, while OrbitCef* stays on the outer Conn.app Info.plist.
         for status in ("pinned", "unpinned-bootstrap"):
-            with self.subTest(commander_nested_positive=status):
-                proc, out = run_commander(pin_status=status, layout="nested")
+            with self.subTest(conn_mac_nested_positive=status):
+                proc, out = run_conn_mac(pin_status=status, layout="nested")
                 self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
                 self.assertIn(f"cef_pin_status={status}", out)
         for bad, status in (
@@ -4064,8 +4074,8 @@ class WorkflowTests(unittest.TestCase):
             ("pinned_wrong_cef_sha", "pinned"),
             ("unpinned_stray_cef_key", "unpinned-bootstrap"),
         ):
-            with self.subTest(commander_nested_negative=bad, status=status):
-                proc, _ = run_commander(bad, pin_status=status, layout="nested")
+            with self.subTest(conn_mac_nested_negative=bad, status=status):
+                proc, _ = run_conn_mac(bad, pin_status=status, layout="nested")
                 self.assertNotEqual(proc.returncode, 0, bad)
 
         # Optional conn-panel-service: accepted present (non-empty) or absent in both layouts,
@@ -4074,9 +4084,9 @@ class WorkflowTests(unittest.TestCase):
             for status in ("pinned", "unpinned-bootstrap"):
                 for panel_service in (False, True):
                     with self.subTest(
-                        commander_panel_service_positive=layout, status=status, present=panel_service
+                        conn_mac_panel_service_positive=layout, status=status, present=panel_service
                     ):
-                        proc, out = run_commander(
+                        proc, out = run_conn_mac(
                             pin_status=status, layout=layout, panel_service=panel_service
                         )
                         self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
@@ -4089,20 +4099,20 @@ class WorkflowTests(unittest.TestCase):
                 ("missing_helper", True),
                 ("codesig", True),
             ):
-                with self.subTest(commander_panel_service_negative=bad, layout=layout, present=panel_service):
-                    proc, _ = run_commander(bad, layout=layout, panel_service=panel_service)
+                with self.subTest(conn_mac_panel_service_negative=bad, layout=layout, present=panel_service):
+                    proc, _ = run_conn_mac(bad, layout=layout, panel_service=panel_service)
                     self.assertNotEqual(proc.returncode, 0, (bad, layout))
         for bad in ("nested_mixed_flat_cef", "nested_codesig", "nested_extra_host_bin", "panel_service_in_cef_host"):
             for panel_service in (False, True):
-                with self.subTest(commander_panel_service_nested_negative=bad, present=panel_service):
-                    proc, _ = run_commander(bad, layout="nested", panel_service=panel_service)
+                with self.subTest(conn_mac_panel_service_nested_negative=bad, present=panel_service):
+                    proc, _ = run_conn_mac(bad, layout="nested", panel_service=panel_service)
                     self.assertNotEqual(proc.returncode, 0, bad)
-        proc, _ = run_commander("missing_cef_helper", layout="legacy", panel_service=True)
+        proc, _ = run_conn_mac("missing_cef_helper", layout="legacy", panel_service=True)
         self.assertNotEqual(proc.returncode, 0)
-        proc, _ = run_commander("empty_panel_service", layout="nested")
+        proc, _ = run_conn_mac("empty_panel_service", layout="nested")
         self.assertIn("conn-panel-service must be non-empty", proc.stdout + proc.stderr)
 
-        # ---- 3b. Commander pinned Chromium GitHub release metadata lookup (two-stage bootstrap) ----
+        # ---- 3b. Conn pinned Chromium GitHub release metadata lookup (two-stage bootstrap) ----
         cef_lookup = next(
             s["run"] for s in wf["jobs"]["build-conn"]["steps"]
             if s.get("name") == "Resolve pinned Chromium release metadata"
@@ -4297,7 +4307,7 @@ class WorkflowTests(unittest.TestCase):
                 proc, _ = run_ios(bad)
                 self.assertNotEqual(proc.returncode, 0, bad)
 
-        # ---- 4. Artifact confirmation step (Station, Technician, Commander):
+        # ---- 4. Artifact confirmation step (Conn Server, Orbit Agent, Conn):
         #      normalizes bare hex vs sha256: prefix, retries ONLY transient read-after-upload
         #      metadata 404 / list-visibility lag with short bounded backoff, never re-uploads,
         #      never retries auth/5xx/malformed/mismatched responses, and isolates attempt 2
@@ -4319,21 +4329,21 @@ class WorkflowTests(unittest.TestCase):
             if s.get("name") == "Confirm verified iOS artifact record"
         )
 
-        # Confirm uses a single YAML scalar run anchor (&confirm_verified_artifact) on Station
+        # Confirm uses a single YAML scalar run anchor (&confirm_verified_artifact) on Conn Server
         # aliased by every other target (never << merge keys).
         raw_wf = (WORKFLOWS / "apple-signing-inputs.yml").read_text(encoding="utf-8")
         self.assertEqual(raw_wf.count("run: &confirm_verified_artifact |"), 1)
         self.assertEqual(raw_wf.count("run: *confirm_verified_artifact"), 5)
         self.assertNotRegex(raw_wf, r"(?m)^\s*<<\s*:")
-        self.assertEqual(station_confirm, tech_confirm)
-        self.assertEqual(station_confirm, cmd_confirm)
-        self.assertEqual(station_confirm, orbit_confirm)
-        self.assertEqual(station_confirm, remote_confirm)
-        self.assertEqual(station_confirm, ios_confirm)
+        self.assertEqual(conn_server_confirm, tech_confirm)
+        self.assertEqual(conn_server_confirm, cmd_confirm)
+        self.assertEqual(conn_server_confirm, orbit_confirm)
+        self.assertEqual(conn_server_confirm, remote_confirm)
+        self.assertEqual(conn_server_confirm, ios_confirm)
 
         confirm_targets = {
             "conn-server": (
-                station_confirm,
+                conn_server_confirm,
                 "conn-server-darwin-arm64",
                 "### Verified Conn Server Signing Input",
                 {
@@ -4703,8 +4713,8 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(calls, ["artifact", "run-artifacts"], label)
 
 
-STATION_WORKFLOW = WORKFLOWS / "conn-server-linux.yml"
-STATION_BUILD = WORKFLOWS / "conn-server-linux-build.yml"
+CONN_SERVER_WORKFLOW = WORKFLOWS / "conn-server-linux.yml"
+CONN_SERVER_BUILD = WORKFLOWS / "conn-server-linux-build.yml"
 SIGNING_RS = ROOT / "crates/hub-projects/src/github/release/signing.rs"
 PINNED_ACTION = re.compile(r"^[\w.-]+/[\w.-]+(?:/[\w.-]+)?@[0-9a-f]{40}$")
 
@@ -4737,16 +4747,16 @@ def run_step(script, env, *, cwd=None):
         return done.returncode, output.read_text(), summary.read_text(), done.stdout + done.stderr
 
 
-class StationWorkflowTests(unittest.TestCase):
+class ConnServerWorkflowTests(unittest.TestCase):
     """The Linux Conn Server's main publication (conn-server-linux.yml), its shared build
     (conn-server-linux-build.yml) and ci.yml's pull request and merge group check."""
 
-    def station(self):
-        self.assertTrue(STATION_WORKFLOW.exists(), "no workflow publishes the Linux Conn Server on main")
+    def conn_server(self):
+        self.assertTrue(CONN_SERVER_WORKFLOW.exists(), "no workflow publishes the Linux Conn Server on main")
         return load("conn-server-linux.yml")
 
     def build(self):
-        self.assertTrue(STATION_BUILD.exists(), "no shared Linux Conn Server build workflow")
+        self.assertTrue(CONN_SERVER_BUILD.exists(), "no shared Linux Conn Server build workflow")
         return load("conn-server-linux-build.yml")
 
     def steps(self, job):
@@ -4754,29 +4764,29 @@ class StationWorkflowTests(unittest.TestCase):
 
     # ---- the original omission ----------------------------------------------------------------
 
-    def test_a_station_only_main_push_has_a_publisher_for_the_linux_station(self):
+    def test_a_conn_server_only_main_push_has_a_publisher_for_the_linux_conn_server(self):
         """At the base commit no workflow GitHub starts for a main push uploads a Linux Conn Server asset,
-        so a Station-only merge produced nothing for Orbit to distribute."""
+        so a Conn Server-only merge produced nothing for Orbit to distribute."""
         publishers = {name for name, document in main_push_workflows().items()
                       for job in (document.get("jobs") or {}).values()
                       for step in job.get("steps") or []
-                      if "github.py station-publish" in str(step.get("run", ""))}
+                      if "github.py conn-server-publish" in str(step.get("run", ""))}
         self.assertEqual(publishers, {"conn-server-linux.yml"})
-        # ci.yml publishes only the Gateway and the Agent: its publish job never names a Station asset.
+        # ci.yml publishes only the Hub and the Agent: its publish job never names a Conn Server asset.
         self.assertNotIn("station", str(load("ci.yml")["jobs"]["publish"]).lower())
-        # The selector maps a Station-only change to a main-push release of the Linux Conn Server.
+        # The selector maps a Conn Server-only change to a main-push release of the Linux Conn Server.
         import release_selection as rs
         self.assertIn(".github/workflows/conn-server-linux.yml", rs.PACKAGING)
         self.assertEqual(rs.PACKAGING[".github/workflows/conn-server-linux.yml"][0], (rs.CONN_SERVER_LINUX,))
 
     # ---- triggers, trust and permissions -------------------------------------------------------
 
-    def test_station_workflow_runs_only_for_trusted_main_pushes(self):
-        station = self.station()
-        self.assertEqual(station["on"], {"push": {"branches": ["main"]}})
-        self.assertNotIn("concurrency", station)  # a pending group would drop an eligible publication
-        self.assertEqual(station["permissions"], {})
-        plan_if = station["jobs"]["plan"]["if"]
+    def test_conn_server_workflow_runs_only_for_trusted_main_pushes(self):
+        conn_server = self.conn_server()
+        self.assertEqual(conn_server["on"], {"push": {"branches": ["main"]}})
+        self.assertNotIn("concurrency", conn_server)  # a pending group would drop an eligible publication
+        self.assertEqual(conn_server["permissions"], {})
+        plan_if = conn_server["jobs"]["plan"]["if"]
         from test_publishing import evaluate
         good = {"github.repository": "hardimpactdev/orbit", "github.event_name": "push", "github.ref": "refs/heads/main"}
         self.assertTrue(evaluate(plan_if, good))
@@ -4784,17 +4794,17 @@ class StationWorkflowTests(unittest.TestCase):
                        {"github.event_name": "workflow_dispatch"}, {"github.ref": "refs/heads/other"},
                        {"github.ref": "refs/tags/conn-server-v1.0.0"}):
             self.assertFalse(evaluate(plan_if, good | change), change)
-        for name, job in station["jobs"].items():
+        for name, job in conn_server["jobs"].items():
             for need in as_list(job.get("needs")):
-                self.assertIn(need, station["jobs"], name)
+                self.assertIn(need, conn_server["jobs"], name)
             if "needs" in job:
                 self.assertIn("plan", as_list(job["needs"]), name)
 
     def test_write_access_is_confined_to_publication_and_retention(self):
-        station = self.station()
-        writers = {name for name, job in station["jobs"].items() if (job.get("permissions") or {}).get("contents") == "write"}
+        conn_server = self.conn_server()
+        writers = {name for name, job in conn_server["jobs"].items() if (job.get("permissions") or {}).get("contents") == "write"}
         self.assertEqual(writers, {"publish", "prune"})
-        for name, job in station["jobs"].items():
+        for name, job in conn_server["jobs"].items():
             permissions = job.get("permissions")
             self.assertIsInstance(permissions, dict, name)
             if name == "checks":  # read-only: protected-checks lookup
@@ -4804,16 +4814,16 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertEqual(self.build()["permissions"], {"contents": "read"})
         for name, job in self.build()["jobs"].items():
             self.assertEqual(job["permissions"], {"contents": "read"}, name)
-        text = STATION_WORKFLOW.read_text() + STATION_BUILD.read_text()
+        text = CONN_SERVER_WORKFLOW.read_text() + CONN_SERVER_BUILD.read_text()
         self.assertIsNone(re.search(r"\$\{\{[^}]*secrets\.", text))
         # The verifier, which runs the downloaded executable, has no token in any step.
-        verify = station["jobs"]["verify"]
+        verify = conn_server["jobs"]["verify"]
         self.assertNotIn("GH_TOKEN", str(verify))
         self.assertNotIn("github.token", str(verify))
         self.assertIn("token set", (ROOT / "conn/apps/server/tools/release/conn-server-verify.sh").read_text())
 
     def test_hosted_pinned_and_without_persisted_credentials(self):
-        for document, name in ((self.station(), "conn-server-linux.yml"), (self.build(), "conn-server-linux-build.yml")):
+        for document, name in ((self.conn_server(), "conn-server-linux.yml"), (self.build(), "conn-server-linux-build.yml")):
             for job_name, job in document["jobs"].items():
                 if "uses" in job:
                     self.assertEqual(job["uses"], "./.github/workflows/conn-server-linux-build.yml")
@@ -4858,12 +4868,12 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertIn('archive="conn-server-$GITHUB_SHA-linux-x86_64.tar.gz"', run)
         self.assertNotIn('orbit-station', run)
         self.assertIn("printf '%s  %s\\n'", run)
-        self.assertIn('tools/release/conn-server-verify.sh "$RUNNER_TEMP/station" "$GITHUB_SHA" "$VERSION" "$digest"', run)
+        self.assertIn('tools/release/conn-server-verify.sh "$RUNNER_TEMP/conn-server" "$GITHUB_SHA" "$VERSION" "$digest"', run)
         # No Rust cache: every build is clean.
         self.assertFalse([s for s in build["jobs"]["archive"]["steps"] if "cache" in s.get("uses", "")])
         self.assertTrue((ROOT / "conn/apps/server/tools/release/conn-server-verify.sh").stat().st_mode & stat.S_IXUSR)
 
-    def test_station_build_runs_once_on_main_and_uploads_verified_pair(self):
+    def test_conn_server_build_runs_once_on_main_and_uploads_verified_pair(self):
         from test_publishing import evaluate
         build = self.build()
         self.assertEqual(set(build["jobs"]), {"archive"})
@@ -4872,11 +4882,11 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertEqual(upload["with"]["name"], "conn-server-linux-x86_64-attempt-${{ github.run_attempt }}")
         for value in (True, False):
             self.assertEqual(evaluate(upload["if"], {"inputs.upload": value}), value)
-        self.assertEqual(self.station()["jobs"]["build"]["with"], {"upload": True})
+        self.assertEqual(self.conn_server()["jobs"]["build"]["with"], {"upload": True})
 
     # ---- ci.yml independence and merge-group proof reuse ---------------------------------------
 
-    def test_ci_never_runs_station_linux_and_merge_group_reuses_proofs(self):
+    def test_ci_never_runs_conn_server_linux_and_merge_group_reuses_proofs(self):
         ci = load("ci.yml")["jobs"]
         self.assertNotIn("conn-server-linux", surfaces.CHECK_JOBS)
         self.assertNotIn("conn-server-linux", ci)
@@ -4890,11 +4900,11 @@ class StationWorkflowTests(unittest.TestCase):
 
     # ---- independence from ci.yml on main -------------------------------------------------------
 
-    def test_no_orbit_job_depends_on_a_station_job(self):
-        """Traverse every workflow's needs: no ci.yml or Orbit release job ever reaches a Station job,
+    def test_no_orbit_job_depends_on_a_conn_server_job(self):
+        """Traverse every workflow's needs: no ci.yml or Orbit release job ever reaches a Conn Server job,
         and conn-server-linux.yml is no callable workflow, so no aggregation can wait on it."""
-        station = self.station()
-        self.assertNotIn("workflow_call", station["on"])
+        conn_server = self.conn_server()
+        self.assertNotIn("workflow_call", conn_server["on"])
         for path in WORKFLOWS.glob("*.yml"):
             text = path.read_text()
             if path.name != "conn-server-linux.yml":
@@ -4905,7 +4915,7 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertEqual({job for job in ci if "station" in job or "conn-server-linux" in job}, set())
         from test_publishing import simulate_ci, required
         out = {"selected": json.dumps(["rust", "tooling"]), "releases": '["orbit-hub","orbit-agent"]',
-               "gateway_changed": True, "agent_changed": True, "publish": True}
+               "hub_changed": True, "agent_changed": True, "publish": True}
         needs = simulate_ci(out)
         self.assertEqual({job for job in gate.RELEASE_JOBS if needs[job]["result"] == "success"}, set(gate.RELEASE_JOBS))
         self.assertEqual(required(needs, out), [])
@@ -4913,7 +4923,7 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertTrue(gate.verdict(needs | {"rust": {"result": "failure"}}, ["rust", "tooling"], proved=False,
                                      event="push", checks_only=True))
 
-    def test_red_station_run_keeps_the_ci_run_eligible_for_technician_signing(self):
+    def test_red_conn_server_run_keeps_the_ci_run_eligible_for_agent_signing(self):
         """signing.rs lists only the pipeline's workflow runs (`actions/workflows/{file}/runs`) and
         accepts a run only when its path equals `expected_workflow_path` (which is
         `SIGNING_WORKFLOW_PATH` for Orbit's built-in pipelines), so a failed or cancelled
@@ -4943,10 +4953,10 @@ class StationWorkflowTests(unittest.TestCase):
         ci_run = {"path": ".github/workflows/ci.yml", "event": "push", "head_branch": "main", "head_sha": sha,
                   "run_number": 10, "run_attempt": 1, "status": "completed", "conclusion": "success"}
         for conclusion in ("failure", "cancelled", None):
-            station_run = dict(ci_run, path=".github/workflows/conn-server-linux.yml", run_number=11,
+            conn_server_run = dict(ci_run, path=".github/workflows/conn-server-linux.yml", run_number=11,
                                run_attempt=2, status="completed" if conclusion else "in_progress",
                                conclusion=conclusion)
-            self.assertTrue(eligible([ci_run, station_run]), conclusion)
+            self.assertTrue(eligible([ci_run, conn_server_run]), conclusion)
         # Failed Orbit checks still block signing.
         self.assertFalse(eligible([dict(ci_run, conclusion="failure")]))
 
@@ -4954,7 +4964,7 @@ class StationWorkflowTests(unittest.TestCase):
 
     def test_job_graph_conditions(self):
         from test_publishing import evaluate
-        jobs = self.station()["jobs"]
+        jobs = self.conn_server()["jobs"]
         self.assertEqual(jobs["build"]["needs"], ["plan"])
         self.assertEqual(jobs["checks"]["needs"], "plan")
         self.assertEqual(jobs["publish"]["needs"], ["plan", "checks", "build"])
@@ -4970,13 +4980,13 @@ class StationWorkflowTests(unittest.TestCase):
 
         for job in ("checks", "build", "publish", "verify", "prune"):
             self.assertTrue(runs(job), job)
-            # An unrelated Orbit change gives no Station result; a disabled switch publishes nothing.
+            # An unrelated Orbit change gives no Conn Server result; a disabled switch publishes nothing.
             self.assertFalse(runs(job, **{"needs__plan__outputs__selected": "false"}), job)
             self.assertFalse(runs(job, **{"needs__plan__outputs__publish": "false"}), job)
             self.assertFalse(runs(job, **{"needs__plan__outputs__selected": ""}), job)
         for state in ("failure", "cancelled", "skipped"):
             self.assertFalse(runs("publish", **{"needs__build__result": state}))
-            # No protected checks, no publication: a bypass push, a failed or skipped Station check.
+            # No protected checks, no publication: a bypass push, a failed or skipped Conn Server check.
             self.assertFalse(runs("publish", **{"needs__checks__result": state}))
             self.assertFalse(runs("verify", **{"needs__publish__result": state}))
             self.assertFalse(runs("prune", **{"needs__verify__result": state}))
@@ -4987,16 +4997,16 @@ class StationWorkflowTests(unittest.TestCase):
                 self.assertNotIn("continue-on-error", step, name)
 
     def test_publication_waits_for_the_protected_checks_of_this_commit(self):
-        jobs = self.station()["jobs"]
+        jobs = self.conn_server()["jobs"]
         checks = jobs["checks"]
         step = self.steps(checks)["Require ci.yml's protected results for this commit"]
-        self.assertIn('github.py station-checks "$GITHUB_SHA"', step["run"])
+        self.assertIn('github.py conn-server-checks "$GITHUB_SHA"', step["run"])
         self.assertIn("pipefail", step["run"])
         self.assertEqual(checks["permissions"], {"contents": "read", "actions": "read"})
         # It waits up to github.CHECKS_WAIT_SECONDS for ci.yml's main push run, inside its own timeout.
         self.assertGreater(checks["timeout-minutes"] * 60, github.CHECKS_WAIT_SECONDS)
         self.assertNotIn("continue-on-error", str(checks))
-        # Only the Station waits: no ci.yml job needs this workflow (test_no_orbit_job_depends_on_a_station_job).
+        # Only the Conn Server waits: no ci.yml job needs this workflow (test_no_orbit_job_depends_on_a_conn_server_job).
         self.assertIn("checks", jobs["publish"]["needs"])
         ci = load("ci.yml")
         self.assertIn("merge_group", ci["on"])
@@ -5004,7 +5014,7 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertEqual(ci["jobs"]["required"]["name"], github.CHECK)
 
     def test_selection_reads_the_shared_decision(self):
-        plan_job = self.station()["jobs"]["plan"]
+        plan_job = self.conn_server()["jobs"]["plan"]
         run = self.steps(plan_job)["Select the Linux Conn Server"]["run"]
         self.assertIn('python3 tools/ci-plan/conn_server.py select "$base"', run)
         self.assertIn("base=all", run)
@@ -5013,7 +5023,7 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertEqual(plan_job["outputs"]["publish"], "${{ steps.select.outputs.publish }}")
 
     def test_partial_reruns_are_refused_before_publication_and_verification(self):
-        jobs = self.station()["jobs"]
+        jobs = self.conn_server()["jobs"]
         publish = self.steps(jobs["publish"])["Require this run attempt's build"]["run"]
         verify = self.steps(jobs["verify"])["Require this run attempt's publication"]["run"]
         for attempts, ok in ((("2", "2", "2"), True), (("1", "2", "2"), False), (("2", "1", "2"), False),
@@ -5036,11 +5046,11 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertEqual(download["with"]["name"], "conn-server-linux-x86_64-attempt-${{ github.run_attempt }}")
         upload = self.steps(jobs["publish"])["Upload the Linux Conn Server pair to builds-main"]
         self.assertIn("set -euo pipefail", upload["run"])
-        self.assertIn('github.py station-publish "$RUNNER_TEMP/station" "$GITHUB_SHA" --sha256 "$SHA256"', upload["run"])
+        self.assertIn('github.py conn-server-publish "$RUNNER_TEMP/conn-server" "$GITHUB_SHA" --sha256 "$SHA256"', upload["run"])
         self.assertEqual(upload["env"]["SHA256"], "${{ needs.build.outputs.sha256 }}")
 
-    def test_station_piped_tee_steps_enable_pipefail(self):
-        jobs = self.station()["jobs"]
+    def test_conn_server_piped_tee_steps_enable_pipefail(self):
+        jobs = self.conn_server()["jobs"]
         piped_steps = []
         for job_name, job in jobs.items():
             for step in job.get("steps", []):
@@ -5048,8 +5058,8 @@ class StationWorkflowTests(unittest.TestCase):
                 if "| tee" in script:
                     piped_steps.append((job_name, step.get("name", ""), script))
                     self.assertIn("set -euo pipefail", script, f"{job_name}: {step.get('name')}")
-        self.assertTrue(any(job == "publish" and "station-publish" in script for job, _, script in piped_steps))
-        # Verify the upload step fails cleanly when station-publish exits non-zero (never masked by tee).
+        self.assertTrue(any(job == "publish" and "conn-server-publish" in script for job, _, script in piped_steps))
+        # Verify the upload step fails cleanly when conn-server-publish exits non-zero (never masked by tee).
         upload_run = self.steps(jobs["publish"])["Upload the Linux Conn Server pair to builds-main"]["run"]
         with tempfile.TemporaryDirectory() as bin_dir:
             fake_python = Path(bin_dir) / "python3"
@@ -5065,13 +5075,13 @@ class StationWorkflowTests(unittest.TestCase):
             self.assertIn("Bad Content-Length", logs)
 
     def test_verification_downloads_anonymously_and_checks_the_published_digest(self):
-        verify = self.station()["jobs"]["verify"]
+        verify = self.conn_server()["jobs"]["verify"]
         steps = self.steps(verify)
         download = steps["Download the published pair anonymously"]["run"]
-        self.assertIn("https://github.com/$STATION_REPOSITORY/releases/download/builds-main/$name", download)
+        self.assertIn("https://github.com/$CONN_SERVER_REPOSITORY/releases/download/builds-main/$name", download)
         self.assertIn("--fail", download)
         self.assertIn('for name in "$archive" "$archive.sha256"', download)
-        self.assertEqual(self.station()["env"]["STATION_REPOSITORY"], "hardimpactdev/orbit")
+        self.assertEqual(self.conn_server()["env"]["CONN_SERVER_REPOSITORY"], "hardimpactdev/orbit")
         self.assertIn('for product in conn-server orbit-station', download)
         check = steps["Verify the downloaded pair"]
         self.assertIn('tools/release/conn-server-verify.sh "$RUNNER_TEMP/download" "$GITHUB_SHA" "$VERSION" "$SHA256"', check["run"])
@@ -5101,17 +5111,17 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertEqual(steps["Setup Node"]["with"]["node-version"], load("conn-server-release.yml")["env"]["NODE_VERSION"])
 
     def test_retention_runs_only_after_verification_with_full_history(self):
-        prune = self.station()["jobs"]["prune"]
+        prune = self.conn_server()["jobs"]["prune"]
         steps = self.steps(prune)
         checkout = next(s for s in prune["steps"] if s.get("uses", "").startswith("actions/checkout@"))
         self.assertEqual(checkout["with"]["fetch-depth"], 0)
-        self.assertIn('github.py station-prune "$GITHUB_SHA"', steps["Keep the newest 20 complete Conn Server pairs"]["run"])
+        self.assertIn('github.py conn-server-prune "$GITHUB_SHA"', steps["Keep the newest 20 complete Conn Server pairs"]["run"])
         self.assertEqual(github.KEEP_BUILDS, 20)
 
     def test_every_job_reports_the_commit_and_failing_stage(self):
         expected = {"plan": "selection", "checks": "selection (protected checks)", "publish": "upload",
                     "verify": "verification", "prune": "retention"}
-        documents = [(self.station()["jobs"], expected), (self.build()["jobs"], {"archive": "build"})]
+        documents = [(self.conn_server()["jobs"], expected), (self.build()["jobs"], {"archive": "build"})]
         for jobs, stages in documents:
             for job, stage in stages.items():
                 step = self.steps(jobs[job])["Report the failed stage"]
@@ -5146,7 +5156,7 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
 
     def test_release_outputs_and_apple_signing_plan_use_push_before(self):
         outputs = self.jobs["plan"]["outputs"]
-        for key in ("releases", "release_packages", "gateway_changed", "agent_changed", "dns_changed"):
+        for key in ("releases", "release_packages", "hub_changed", "agent_changed", "dns_changed"):
             self.assertEqual(outputs[key], f"${{{{ steps.release_plan.outputs.{key} }}}}", key)
             self.assertEqual(self.plan_steps["release_plan"]["env"]["PLAN_" + key.upper()],
                              f"${{{{ steps.plan.outputs.{key} }}}}", key)
@@ -5161,12 +5171,12 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
         script = self.plan_steps["release_plan"]["run"]
         env = {"PUSH_BEFORE": "b" * 40,
                "PLAN_RELEASES": '["orbit-agent"]', "PLAN_RELEASE_PACKAGES": '{"orbit-agent":"orbit-agent"}',
-               "PLAN_GATEWAY_CHANGED": "false",
+               "PLAN_HUB_CHANGED": "false",
                "PLAN_AGENT_CHANGED": "true", "PLAN_DNS_CHANGED": "false"}
         status, outputs, _, log = run_step(script, env)
         self.assertEqual(status, 0, log)
         self.assertEqual(outputs, 'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'
-                                  'gateway_changed=false\n'
+                                  'hub_changed=false\n'
                                   'agent_changed=true\ndns_changed=false\nsupplement_agent_base=\n')
 
     def test_canonical_main_push_supplements_from_builds_main(self):
@@ -5177,11 +5187,11 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
             "GITHUB_REPOSITORY": "hardimpactdev/orbit", "GITHUB_SHA": "c" * 40,
             "GITHUB_SERVER_URL": "https://github.com", "GH_TOKEN": "tok",
             "PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}",
-            "PLAN_GATEWAY_CHANGED": "false", "PLAN_AGENT_CHANGED": "false", "PLAN_DNS_CHANGED": "false",
+            "PLAN_HUB_CHANGED": "false", "PLAN_AGENT_CHANGED": "false", "PLAN_DNS_CHANGED": "false",
         }
         expected = (
             'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'
-            'gateway_changed=false\nagent_changed=true\ndns_changed=false\n'
+            'hub_changed=false\nagent_changed=true\ndns_changed=false\n'
             f'supplement_agent_base={"a" * 40}\n'
         )
         stubs = (
@@ -5209,9 +5219,9 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
                                             "GITHUB_RUN_ATTEMPT": "2"})
         self.assertEqual(status, 1)
 
-    def test_station_linux_selects_from_push_before(self):
-        station = load("conn-server-linux.yml")
-        select = next(step for step in station["jobs"]["plan"]["steps"] if step.get("id") == "select")
+    def test_conn_server_linux_selects_from_push_before(self):
+        conn_server = load("conn-server-linux.yml")
+        select = next(step for step in conn_server["jobs"]["plan"]["steps"] if step.get("id") == "select")
         self.assertEqual(select["env"]["PUSH_BEFORE"], "${{ github.event.before }}")
         self.assertNotIn("PROMOTED_SHA256", select["env"])
         self.assertIn('conn_server.py select "$base"', select["run"])

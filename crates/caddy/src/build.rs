@@ -1,9 +1,9 @@
 //! Builds the node's whole Caddy configuration from the agent's [`State`] and the node's settings ([`Base`]): the
-//! Gateway's sites, merged with what only the agent knows (each production Instance's live release, each sleeping
+//! Hub's sites, merged with what only the agent knows (each production Instance's live release, each sleeping
 //! Instance's swapped upstream), the websocket role's servers and the certificate authority of private sites.
 //!
 //! A development site dials its container or the agent's `wake.sock` while it sleeps. A production site reads its
-//! live release from the agent state. A full load from the Gateway only replaces the sites,
+//! live release from the agent state. A full load from the Hub only replaces the sites,
 //! preserving sleeping swaps and live releases.
 //!
 //! Caddy counts each host's requests (`metrics.per_host`), which date an Instance's last visit ([`super::metrics`]).
@@ -940,7 +940,7 @@ fn transport(tls: bool, long: bool) -> Transport {
     }
 }
 
-/// Reverb's listener for Instances: the Gateway's host name on the listener's addresses, `/internal/*` refused because
+/// Reverb's listener for Instances: the Hub's host name on the listener's addresses, `/internal/*` refused because
 /// the agent reaches Reverb's internal endpoints directly on loopback.
 fn listener_server(listener: &Listener) -> Server {
     let group = || Some("websocket".to_owned());

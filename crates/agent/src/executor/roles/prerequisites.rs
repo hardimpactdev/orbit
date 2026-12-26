@@ -83,7 +83,7 @@ pub(super) fn check_paths(steps: &[Step]) -> Result<(), ActionError> {
             }
             Step::MailpitBind(bind) => check_path(&bind.file.path, Kind::File, &bind.file)?,
             Step::Link { path, .. } => check_path(path, Kind::Link, &Owned::root(path, 0o777))?,
-            Step::Fetch { dest, .. } | Step::FetchStation { dest, .. } => {
+            Step::Fetch { dest, .. } | Step::FetchConnServer { dest, .. } => {
                 let owner = Owned::root(dest, 0o644);
                 check_path(dest, Kind::File, &owner)?;
             }

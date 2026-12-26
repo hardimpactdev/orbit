@@ -2,8 +2,8 @@ name: Conn checks
 
 # The Conn checks outside the Cargo workspaces' own jobs, each run only when ci.yml's plan
 # (tools/ci-plan) selects it: the desktop web panels with their pinned Bun and the bundle
-# staging, the panel starter, the annotation overlay browser tests, the Gateway API contract
-# (contracts/check-hub-api.sh: the candidate Gateway's served document through the generated
+# staging, the panel starter, the annotation overlay browser tests, the Hub API contract
+# (contracts/check-hub-api.sh: the candidate Hub's served document through the generated
 # conn-hub-api and the hand-written conn-orbit clients, against the shared fixtures), the
 # contracts/ workspace with the Cargo dependency boundary check, the decode-check fixture, and the
 # Conn docs, and the TypeScript bridge contract (contracts/typescript/check.sh: offline, on the
@@ -26,7 +26,7 @@ on:
       typescript:
         type: boolean
         default: false
-      gateway_api:
+      hub_api:
         type: boolean
         default: false
       contracts:
@@ -99,10 +99,10 @@ jobs:
           crates/conn-panel-browser/run-overlay-browser-tests.sh "$(command -v google-chrome)"
 
   api:
-    name: Gateway API contract and decode-check
-    if: inputs.gateway_api || inputs.decode_check
+    name: Hub API contract and decode-check
+    if: inputs.hub_api || inputs.decode_check
     runs-on: ubuntu-24.04
-    # A cold Orbit Gateway test build plus conn-hub-api and conn-orbit (p90 ~9m, cold max ~16m).
+    # A cold Orbit Hub test build plus conn-hub-api and conn-orbit (p90 ~9m, cold max ~16m).
     timeout-minutes: 20
     defaults:
       run:
@@ -123,7 +123,7 @@ jobs:
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
           node-version: 24
-      # Each crate builds from its own folder with its own pin: Orbit's root for the Gateway,
+      # Each crate builds from its own folder with its own pin: Orbit's root for the Hub,
       # conn/ for conn-orbit, conn/apps/server for conn-hub-api and decode-check, and contracts/
       # for step 0's exporter (the script runs `cargo fetch --locked` there first, explicitly, then
       # every exporter run offline).
@@ -166,7 +166,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The inventory (2b, api-drift) reads Swamp's cases with the proof runner's YAML loader.
       - name: Ensure PyYAML is available
-        if: inputs.gateway_api
+        if: inputs.hub_api
         run: |
           if ! python3 -c 'import yaml' 2>/dev/null; then
             sudo apt-get update
@@ -175,8 +175,8 @@ jobs:
       # Steps 0-4 and the 2b join of the router's catalogue, which it keeps for the next step.
       # Negative proofs 5a-5f, 5h and 5i stay in the full local run (contracts/check-hub-api.sh
       # without --no-negative); 5g runs in the contracts job.
-      - name: Gateway API contract, served document to generated client
-        if: inputs.gateway_api
+      - name: Hub API contract, served document to generated client
+        if: inputs.hub_api
         working-directory: .
         env:
           CI: "true"
@@ -187,8 +187,8 @@ jobs:
       # Negative proof 5l (live route removed from the exported catalogue): Python-only and reads
       # the routes file emitted by the step above. Heavy Rust negative proofs 5j, 5k, 5m, 5n, 5o
       # run in parallel in `api-negative`.
-      - name: Gateway API negative proof (exported route catalogue)
-        if: inputs.gateway_api
+      - name: Hub API negative proof (exported route catalogue)
+        if: inputs.hub_api
         working-directory: .
         env:
           CI: "true"
@@ -196,7 +196,7 @@ jobs:
           set -o pipefail
           contracts/check-hub-negative.sh --routes "$RUNNER_TEMP/routes.json" --only-routes | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Operations against docs/openapi.json (report)
-        if: inputs.gateway_api
+        if: inputs.hub_api
         working-directory: .
         run: |
           set -o pipefail
@@ -206,11 +206,11 @@ jobs:
         run: cargo test --locked --manifest-path fixtures/decode-check/Cargo.toml
 
   # Negative proofs 5j, 5k, 5m, 5n, 5o on Conn's real callers and previous consumers in temp
-  # copies. None of these need the exported Gateway route catalogue, so they run in parallel with
+  # copies. None of these need the exported Hub route catalogue, so they run in parallel with
   # `api` on a free hosted runner.
   api-negative:
-    name: Gateway API negative proofs
-    if: inputs.gateway_api
+    name: Hub API negative proofs
+    if: inputs.hub_api
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -246,9 +246,9 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: |
-            contracts -> ../target/gateway-negative/contracts-export
-            conn -> ../target/gateway-negative/conn-root
-            conn/apps/server/crates/conn-hub-api -> ../../../../target/gateway-negative/conn-hub-api
+            contracts -> ../target/hub-negative/contracts-export
+            conn -> ../target/hub-negative/conn-root
+            conn/apps/server/crates/conn-hub-api -> ../../../../target/hub-negative/conn-hub-api
           shared-key: conn-hub-api-neg-v2
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Proof n runs the exporter offline (`CARGO_NET_OFFLINE=true`), so populate the locked crate
@@ -279,7 +279,7 @@ jobs:
             git cat-file -e "$rev^{commit}"
             echo "previous consumer $rev: $(git log -1 --format=%s "$rev")"
           done
-      - name: Gateway API negative proofs (real callers and previous consumers)
+      - name: Hub API negative proofs (real callers and previous consumers)
         env:
           CI: "true"
         run: |
@@ -340,7 +340,7 @@ jobs:
       # The exporter's offline negative proofs (a retyped or added wire field changes exactly its
       # slots; a removed definition stops the export). check-shape.sh sets CARGO_NET_OFFLINE, so
       # the locked dependencies are fetched first: a cold runner has none. It builds the exporter
-      # alone in contracts/target/check-shape, not the Gateway. The api job runs
+      # alone in contracts/target/check-shape, not the Hub. The api job runs
       # check-hub-api.sh --no-negative, so this is the only hosted run of these proofs.
       - name: Exporter shape proofs (contracts/hub-openapi/check-shape.sh)
         working-directory: contracts
@@ -413,8 +413,8 @@ jobs:
           CONTRACTS: ${{ needs.contracts.result }}
           DOCS: ${{ needs.docs.result }}
           WANT_PANELS: ${{ inputs.panels != '[]' || inputs.panel_starter || inputs.overlay || inputs.typescript }}
-          WANT_API: ${{ inputs.gateway_api || inputs.decode_check }}
-          WANT_API_NEGATIVE: ${{ inputs.gateway_api }}
+          WANT_API: ${{ inputs.hub_api || inputs.decode_check }}
+          WANT_API_NEGATIVE: ${{ inputs.hub_api }}
           WANT_CONTRACTS: ${{ inputs.contracts }}
           WANT_DOCS: ${{ inputs.docs }}
         run: |

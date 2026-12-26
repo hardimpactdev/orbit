@@ -1,4 +1,4 @@
-//! The answers' wire types. Field order, `null`s and absent fields follow the Gateway's bodies:
+//! The answers' wire types. Field order, `null`s and absent fields follow the Hub's bodies:
 //! a required field that may be `null` is an `Option` that is always written and must be present
 //! to read; an optional field is skipped when absent. Unknown fields are ignored on read.
 //!
@@ -75,8 +75,8 @@ pub enum TokenType {
     Bearer,
 }
 
-/// An Operation as the Gateway shows it, with its redacted public input.
-// The Gateway removes internal fields from `input` and redacts secret patterns in its strings
+/// An Operation as the Hub shows it, with its redacted public input.
+// The Hub removes internal fields from `input` and redacts secret patterns in its strings
 // before it answers; this type carries what it sent. `input` and `result` are whatever the
 // Operation's kind stores (an object for most kinds, but a `node.action` may store any JSON
 // value), so a reader of one kind checks their shape itself, as Conn's held-session read does for
@@ -198,7 +198,7 @@ pub struct BoundProfile {
     pub updated_at: String,
 }
 
-/// The Gateway's error body, `{"error": {...}}`.
+/// The Hub's error body, `{"error": {...}}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(rename = "ErrorResponse"))]

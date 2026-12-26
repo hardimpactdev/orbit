@@ -1,4 +1,4 @@
-//! The published Gateway document serves `conn-environment-session`, `operation-show`,
+//! The published Hub document serves `conn-environment-session`, `operation-show`,
 //! `instance-wake` and `conn-me` exactly as their Rust definitions in `contracts/hub-shared-operations`
 //! say: path, method, parameters, statuses, codes, bodies, examples, and the shapes of the schemas
 //! their wire types read.
@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
-/// Orbit's `docs/openapi.json` in this monorepo, the document the Gateway serves.
+/// Orbit's `docs/openapi.json` in this monorepo, the document the Hub serves.
 fn document() -> Value {
     let text = std::fs::read_to_string(format!("{ROOT}/../../../../../docs/openapi.json"))
         .expect("docs/openapi.json");

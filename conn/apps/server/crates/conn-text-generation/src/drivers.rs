@@ -24,11 +24,11 @@ pub const LIST_MODELS_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_MODEL_PAGES: usize = 10;
 /// `ANTHROPIC_VERSION`.
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-/// The T3 server reads a whole answer; this server stops at 8 MiB, after decoding, and a
+/// The upstream server reads a whole answer; this server stops at 8 MiB, after decoding, and a
 /// longer answer reads as one it could not read.
 const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
-/// The headers Node's `fetch` (undici) adds to each request the T3 server sends. An endpoint
+/// The headers Node's `fetch` (undici) adds to each request the upstream server sends. An endpoint
 /// sees them, so this server sends the same. `connection: keep-alive` is sent as fetch sends
 /// it, though this client opens one connection per request.
 const FETCH_HEADERS: [(&str, &str); 6] = [
@@ -43,7 +43,7 @@ const FETCH_HEADERS: [(&str, &str); 6] = [
 /// Decodes an answer as fetch does for `content-encoding: gzip` (or `x-gzip`) and `deflate`
 /// (zlib, or raw deflate when the first byte is not a zlib header). `None` when it does not
 /// decode or grows past [`MAX_ANSWER_BYTES`]: the answer then reads as unreadable, as a
-/// failed `response.json` does in T3.
+/// failed `response.json` does in upstream.
 fn decode_body(encoding: Option<&str>, body: Vec<u8>) -> Option<Vec<u8>> {
     use std::io::Read;
     let encoding = encoding.map(|e| e.trim().to_ascii_lowercase());
@@ -146,7 +146,7 @@ impl Connection {
             .fold(request, |request, &(name, value)| {
                 request.header(name, value)
             });
-        // A deliberate difference from the T3 server: a base URL that resolves to a link-local
+        // A deliberate difference from the upstream server: a base URL that resolves to a link-local
         // address (a cloud host's metadata service) is refused.
         let request = HttpRequest {
             max_response_bytes: MAX_ANSWER_BYTES,
@@ -208,7 +208,7 @@ impl Connection {
     }
 
     async fn generate_openai(&self, model: &str, prompt: &str) -> Result<String, RequestError> {
-        // Written by hand so the keys keep the T3 server's order: `{model, messages}`.
+        // Written by hand so the keys keep the upstream server's order: `{model, messages}`.
         let body = format!(
             r#"{{"model":{},"messages":[{{"role":"user","content":{}}}]}}"#,
             js::json_string(model),
@@ -323,7 +323,7 @@ impl Connection {
     }
 
     async fn list_anthropic(&self) -> Result<Vec<TextGeneratorModel>, RequestError> {
-        // A map by id, in first-seen order, as the T3 server's `Map`.
+        // A map by id, in first-seen order, as the upstream server's `Map`.
         let mut models: Vec<TextGeneratorModel> = Vec::new();
         let mut after: Option<String> = None;
         for _ in 0..MAX_MODEL_PAGES {
@@ -446,7 +446,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn describes_statuses_as_the_t3_server() {
+    fn describes_statuses_as_the_upstream_server() {
         assert_eq!(
             describe_status("OpenRouter", 401, Some(" Incorrect API key provided ")),
             "OpenRouter rejected the API key: Incorrect API key provided"

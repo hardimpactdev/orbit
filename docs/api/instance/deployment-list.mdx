@@ -5,10 +5,10 @@ openapi: "/openapi.json GET /api/v1/instances/{instance}/deployments"
 description: "List an Instance's recorded deploys and rollbacks, newest first."
 ---
 
-Lists the deployment history the Gateway recorded for an Instance, newest first. Each [`instance:deploy`](/api/instance/deploy) and [`instance:rollback`](/api/instance/rollback) writes a row when its Operation starts and updates it when it finishes. Contacts no node and starts no Operation.
+Lists the deployment history the Hub recorded for an Instance, newest first. Each [`instance:deploy`](/api/instance/deploy) and [`instance:rollback`](/api/instance/rollback) writes a row when its Operation starts and updates it when it finishes. Contacts no node and starts no Operation.
 
 ```sh
-curl  https://gateway.example/api/v1/instances/14/deployments
+curl  https://hub.example/api/v1/instances/14/deployments
 ```
 
 ## Behavior

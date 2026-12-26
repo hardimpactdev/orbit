@@ -1,6 +1,6 @@
 # Antigravity CLI
 
-Use the `agy` pin in [core.yaml](../../../../crates/core-yaml/core.yaml) and Google’s [Linux amd64 updater manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json). Verify its version, Google Storage build URL ending in `/linux-x64/cli_linux_x64.tar.gz` and archive SHA-512 (checking the pinned tarball SHA-256 too for the `agy` control). Never run a remote installer or substitute the editor or T3’s managed runtime.
+Use the `agy` pin in [core.yaml](../../../../crates/core-yaml/core.yaml) and Google’s [Linux amd64 updater manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json). Verify its version, Google Storage build URL ending in `/linux-x64/cli_linux_x64.tar.gz` and archive SHA-512 (checking the pinned tarball SHA-256 too for the `agy` control). Never run a remote installer or substitute the editor or upstream’s managed runtime.
 
 Reuse `crates/conn-provider-acp/src/antigravity.rs`, `antigravity_provider.rs`, `session.rs`, `tools.rs` and `testdata/antigravity/turns.json`. Set the enabled `antigravity` instance’s `config.binaryPath` explicitly to the staged CLI. Verify `agy acp` and the private `GEMINI_HOME`. Set `config.authMethod` to `gemini-api-key`, supply a synthetic `config.apiKey` and set `GOOGLE_GEMINI_BASE_URL` to the loopback Gemini endpoint. Confirm the child uses `GEMINI_API_KEY` and reaches only that endpoint, without exposing key material.
 

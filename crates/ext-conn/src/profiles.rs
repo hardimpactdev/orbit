@@ -1,7 +1,7 @@
 //! The six profile operations, shared by HTTP and MCP through the API router.
 //!
 //! A profile is a named settings document that the nodes bound to it share: one user's devices. A caller is the node
-//! it acts as. Gateway admins create, list and bind profiles and read and write any of them. Any other device reads
+//! it acts as. Hub admins create, list and bind profiles and read and write any of them. Any other device reads
 //! `conn:me` and reads and writes only the profile it is bound to. Node grants still decide, per device, which Conn
 //! servers and threads a profile shows: `attachedThreads` lists only threads on servers the caller has a direct grant
 //! to.
@@ -38,11 +38,11 @@ fn admin_required(what: &str) -> Refusal {
     Refusal::new(
         403,
         "node_access.required",
-        format!("Only a Gateway admin may {what}."),
+        format!("Only a Hub admin may {what}."),
     )
 }
 
-/// The calling node and whether it holds Gateway authority.
+/// The calling node and whether it holds Hub authority.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Viewer<'a> {
     pub(crate) node: &'a str,
@@ -58,7 +58,7 @@ impl Viewer<'_> {
         }
     }
 
-    /// The profile a path names, when the viewer may use it. A device that is not a Gateway admin reaches only the
+    /// The profile a path names, when the viewer may use it. A device that is not a Hub admin reaches only the
     /// profile it is bound to; any other key, an unknown one included, is refused the same way so it reveals nothing.
     async fn profile(&self, key: &str) -> Result<Profile> {
         let found = store::find(key).await?;
@@ -144,7 +144,7 @@ pub(crate) async fn me(node: &str) -> Result<Value> {
 }
 
 /// `conn:me:profile`: binds a node to one profile, `{"profile_id": <id>, "node": <name>}`, replacing any earlier
-/// binding, and answers what `conn:me` reads for that node. `node` defaults to the caller. Only a Gateway admin binds:
+/// binding, and answers what `conn:me` reads for that node. `node` defaults to the caller. Only a Hub admin binds:
 /// a device may only confirm the binding it has.
 pub(crate) async fn bind(host: &dyn Host, viewer: Viewer<'_>, body: &Value) -> Result<Value> {
     let mut v = Validator::default();
@@ -194,14 +194,14 @@ pub(crate) async fn bind(host: &dyn Host, viewer: Viewer<'_>, body: &Value) -> R
     caller_view(&node).await
 }
 
-/// `conn:profile:list`: every profile, by name. Gateway admins only.
+/// `conn:profile:list`: every profile, by name. Hub admins only.
 pub(crate) async fn list(viewer: Viewer<'_>) -> Result<Value> {
     viewer.require_admin("list Conn profiles")?;
     let profiles: Vec<Value> = store::list().await?.iter().map(summary).collect();
     Ok(json!({ "data": profiles }))
 }
 
-/// `conn:profile:create`: a new profile, `{"name": "..."}`, with an empty workspace list at version 1. Gateway admins
+/// `conn:profile:create`: a new profile, `{"name": "..."}`, with an empty workspace list at version 1. Hub admins
 /// only.
 pub(crate) async fn create(viewer: Viewer<'_>, body: &Value) -> Result<Value> {
     viewer.require_admin("create Conn profiles")?;

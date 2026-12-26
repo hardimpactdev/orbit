@@ -11,19 +11,19 @@ Host mode publishes the native exporter on port `9100` by default and cAdvisor o
 
 The `__metrics_path__` label selects `/metrics` for Caddy or `/frankenphp/<id>` for an awake, routed Instance with effective `metrics: true`. FrankenPHP groups also carry `orbit_instance`. The setting defaults to `true` for production Instances and `false` for development Instances. Override it with [`instance:update`](/api/instance/update).
 
-External exporters appear while their WireGuard address matches, even when the agent is offline. Online nodes in Docker mode publish registered exporter Processes. Discovery omits all targets for disabled exporter selections. Prometheus reads task delivery metrics from the Gateway at `/api/v1/metrics/task-insights`.
+External exporters appear while their WireGuard address matches, even when the agent is offline. Online nodes in Docker mode publish registered exporter Processes. Discovery omits all targets for disabled exporter selections. Prometheus reads task delivery metrics from the Hub at `/api/v1/metrics/task-insights`.
 
 On Linux, the same host exporter also serves [website metrics](/concepts/metrics#website-efficiency) for edge-cached Routes and live production releases independently of the Instance's `metrics` setting. This adds no scrape target and sends no request to a sleeping Instance.
 
 <div className="flow-at" data-chart="metrics/discovery"></div>
 
 ```bash
-curl -s "$GATEWAY/api/v1/metrics/discovery"
+curl -s "$HUB/api/v1/metrics/discovery"
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `metrics` extension to be enabled (`409 extension.disabled` when off).
 
 ## Error codes

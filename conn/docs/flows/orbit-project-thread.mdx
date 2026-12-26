@@ -1,9 +1,9 @@
 ---
 title: "Start a Thread on an Orbit Project"
-description: "Interactive sequence diagram of cloning an Orbit Project into an isolated container and attaching Commander on Mac or iPhone to its Factory."
+description: "Interactive sequence diagram of cloning an Orbit Project into an isolated container and attaching Conn for Mac or iPhone to its Conn Server."
 ---
 
-Starting a thread directly on an **Orbit Project** lets Commander users on Mac and iPhone go from picking a repository and branch to chatting inside a dedicated Linux container at `/srv/workspace` — with zero manual SSH, zero pairing cards, and identical shared code in `crates/conn-orbit/src/thread_start.rs`.
+Starting a thread directly on an **Orbit Project** lets Conn users on Mac and iPhone go from picking a repository and branch to chatting inside a dedicated Linux container at `/srv/workspace` — with zero manual SSH, zero pairing cards, and identical shared code in `crates/conn-orbit/src/thread_start.rs`.
 
 <div className="flow-at" data-chart="orbit-project-thread"></div>
 
@@ -18,7 +18,7 @@ Starting a thread directly on an **Orbit Project** lets Commander users on Mac a
 | **Session handoff** | `GET /api/v1/conn/environments/{id}/session` | Returns a scoped `ConnHeldSession` over WireGuard HTTPS (no pairing card, bearer never written to logs). |
 | **Workspace root** | Fixed `/srv/workspace` (`ORBIT_CLONE_WORKSPACE`) | Once `/ws?orchestrationProtocol=2` connects, the thread runs identically to any local host thread. |
 
-Orbit owns the [Gateway session endpoint](https://github.com/hardimpactdev/orbit/blob/main/docs/api/conn/environment-session.mdx) and [Operation status](https://github.com/hardimpactdev/orbit/blob/main/docs/guides/follow-an-operation.mdx). The diagram above describes the Conn client’s expectations.
+Orbit owns the [Hub session endpoint](https://github.com/hardimpactdev/orbit/blob/main/docs/api/conn/environment-session.mdx) and [Operation status](https://github.com/hardimpactdev/orbit/blob/main/docs/guides/follow-an-operation.mdx). The diagram above describes the Conn client’s expectations.
 
 ## Related documentation
 

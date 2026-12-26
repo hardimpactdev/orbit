@@ -47,7 +47,7 @@ struct Tab {
     console_entries: std::collections::VecDeque<Value>,
     network_entries: std::collections::VecDeque<Value>,
     timeline: std::collections::VecDeque<Value>,
-    /// Test-login secrets filled into this tab, newest last (T3's `filledSecrets`, at most 32).
+    /// Test-login secrets filled into this tab, newest last (upstream's `filledSecrets`, at most 32).
     /// The page decides what it keeps, and console and network entries outlive the document,
     /// so they are redacted until the tab closes.
     filled: std::collections::VecDeque<String>,
@@ -166,7 +166,7 @@ impl Preview {
     }
 
     /// A thread's tabs as `session` sees them: each desktop tab a desktop hosts names its
-    /// `host` (the device), and `hostedHere` says whether `session` is that desktop (T3's
+    /// `host` (the device), and `hostedHere` says whether `session` is that desktop (upstream's
     /// `PreviewManager.list`). A tab no desktop hosts has neither.
     pub fn list_for(&self, thread: &str, session: Option<&str>) -> Value {
         let state = lock(&self.0.state);
@@ -191,7 +191,7 @@ impl Preview {
                 snapshot["hostedHere"] = json!(session == Some(host_session.as_str()));
             }
         }
-        // T3 lists a thread's tabs by `updatedAt`, server and desktop tabs together.
+        // Upstream lists a thread's tabs by `updatedAt`, server and desktop tabs together.
         sessions.sort_by(|a, b| {
             let at = |v: &Value| {
                 v.get("updatedAt")
@@ -2386,7 +2386,7 @@ mod tests {
     }
 }
 
-/// Node's name for this platform, as T3 keys the user agent.
+/// Node's name for this platform, as upstream keys the user agent.
 fn node_platform() -> &'static str {
     match std::env::consts::OS {
         "macos" => "darwin",
@@ -2396,7 +2396,7 @@ fn node_platform() -> &'static str {
 }
 
 /// Fills a spec launch flag: the profile directory, and Chrome's user agent (the flag is dropped
-/// where T3 has none for this platform, as T3 does).
+/// where upstream has none for this platform, as upstream does).
 fn launch_arg(
     arg: &str,
     directory: &std::path::Path,

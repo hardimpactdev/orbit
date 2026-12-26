@@ -10,7 +10,7 @@ sequenceDiagram
   participant APP as Orbit.app<br/>menu-bar panel
   participant A as Node agent<br/>orbit-agent
   participant B as NATS<br/>KV · pub/sub
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant P as Panels & HUD<br/>NATS WebSocket
   Note over A,GW: Startup or reconnect: sync policy down
   A-)B: Subscribe managed.changed<br/>orbit.agent.{node}.managed.changed
@@ -21,8 +21,8 @@ sequenceDiagram
     GW-->>A: Managed inventory<br/>tools (id · manager · package · display_name · pinned · installed_version · status · failed_operation) · processes
     Note over A: Save policy cache<br/>ORBIT_STATE_DIR/managed-cache.json
     %%> Result:
-    %%> - Gateway policy always wins on reconnect; Tools removed on Gateway while offline are dropped immediately and never re-adopted
-    %%> - `installed_version`, `status` and `failed_operation` are optional, so an older agent or Gateway keeps working
+    %%> - Hub policy always wins on reconnect; Tools removed on Hub while offline are dropped immediately and never re-adopted
+    %%> - `installed_version`, `status` and `failed_operation` are optional, so an older agent or Hub keeps working
     %%> - leaves out the core `orbit-agent` Tool and every Tool being removed
   else offline
     Note over A: Load last policy cache<br/>managed-cache.json
@@ -31,8 +31,8 @@ sequenceDiagram
   end
   Note over A: Observe host reality<br/>startup · 30 m · after mutation · manual check
   %%> What it checks:
-  %%> - reads local CPU, memory, and disk directly from macOS (no Gateway or node_exporter dependency)
-  %%> - scans installed versions and process states locally; runs upstream outdated checks (`available_version`, `needs_quit`, `updates_checked_at`) on startup, every 30 min, after any local or Gateway mutation, on policy change, or when the user clicks Check for Updates
+  %%> - reads local CPU, memory, and disk directly from macOS (no Hub or node_exporter dependency)
+  %%> - scans installed versions and process states locally; runs upstream outdated checks (`available_version`, `needs_quit`, `updates_checked_at`) on startup, every 30 min, after any local or Hub mutation, on policy change, or when the user clicks Check for Updates
   %%> - 30 s NodeState heartbeats reuse the cached outdated results without hitting external registries
   %%> - apps Orbit installs itself (manager `orbit`) are not scanned: their version and install state come only from the managed inventory
   A-->>APP: Push snapshot over Unix IPC<br/>tools · available updates · processes · metrics · activity
@@ -52,7 +52,7 @@ sequenceDiagram
   else offline
     Note over A: Hold latest snapshot locally<br/>reconciles on first NodeState after reconnect
   end
-  Note over GW,P: Policy change on Gateway (adopt · pin · remove · install · update · Orbit app delivery)
+  Note over GW,P: Policy change on Hub (adopt · pin · remove · install · update · Orbit app delivery)
   Note over GW: Commit Tool or Process policy change<br/>SQLite transaction
   GW-->>P: Publish live event<br/>orbit.events.tool.{created,updated,deleted}
   GW-)B: Publish policy notice<br/>orbit.agent.{node}.managed.changed
@@ -66,9 +66,9 @@ sequenceDiagram
   A-->>APP: Push updated snapshot over Unix IPC
   Note over APP,A: Local Mac action from Orbit.app (online or offline)
   APP->>A: Local action over Unix IPC<br/>tools.upgrade · tools.check_updates · process.{start,stop,restart}
-  Note over A: Acquire node mutation mutex<br/>serializes with incoming Gateway orders
+  Note over A: Acquire node mutation mutex<br/>serializes with incoming Hub orders
   %%> Rules:
-  %%> - local actions execute directly on the node without creating a Gateway Operation or backfilling `operations`/`activities`
+  %%> - local actions execute directly on the node without creating a Hub Operation or backfilling `operations`/`activities`
   %%> - refuses any package or process not present in the adopted policy cache
   %%> - never upgrades an `orbit` app: "Update All" leaves it out and a named `orbit:` target is refused
   alt not in adopted policy cache
@@ -81,10 +81,10 @@ sequenceDiagram
       B-->>GW: KV watch reconciles Tools
       GW-->>P: Publish live event<br/>orbit.events.tool.updated
     else offline
-      Note over A: Updated locally; Gateway and panels<br/>reconcile automatically on reconnect
+      Note over A: Updated locally; Hub and panels<br/>reconcile automatically on reconnect
     end
   end
-  Note over A,GW: Gateway-ordered action (Orbit Panel · MCP · maintenance)
+  Note over A,GW: Hub-ordered action (Orbit Panel · MCP · maintenance)
   GW->>B: Publish JetStream order<br/>orbit.agent.{node}.orders
   B->>A: Deliver order
   Note over A: Acquire same node mutation mutex<br/>execute order · refresh snapshot

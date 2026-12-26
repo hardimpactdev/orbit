@@ -148,8 +148,8 @@ fn retry_interrupted_change(change: InterruptedChange) {
                 None => None,
             };
             let before_instance = idb::get(instance).await.unwrap().unwrap();
-            // The node accepts Caddy and .env. The Gateway stops after instance.env reaches the node
-            // and before the Gateway sees its receipt.
+            // The node accepts Caddy and .env. The Hub stops after instance.env reaches the node
+            // and before the Hub sees its receipt.
             agent.hold_kind(action::INSTANCE_DEV_ENV);
             let (status, res) = call(&s, method.clone(), &uri, Some(body.clone())).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{res}");
@@ -1155,7 +1155,7 @@ fn failed_route_create_for_active_instance_can_be_destroyed_and_recreated() {
 }
 
 /// An identical `route:create` after a failed create restarts the same Route, holds it, re-runs
-/// converge and APP_URL sync, and activates it — also after a Gateway
+/// converge and APP_URL sync, and activates it — also after a Hub
 /// restart and for custom proxy Routes.
 #[test]
 fn identical_route_create_restarts_failed_route_and_activates_it() {
@@ -1188,7 +1188,7 @@ fn identical_route_create_restarts_failed_route_and_activates_it() {
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(maybe_fail);
 
-    // Gateway #1: APP_URL write fails and rolls back, leaving the Route `failed`.
+    // Hub #1: APP_URL write fails and rolls back, leaving the Route `failed`.
     let (inst_id, route_id, proxy_id) = {
         let app = crate::app::testing_on(&db_path, &key, Arc::clone(&agent));
         laravel::testing::__run(app.scope(async || {
@@ -1233,7 +1233,7 @@ fn identical_route_create_restarts_failed_route_and_activates_it() {
         }))
     };
 
-    // Gateway #2 boots on the same SQLite DB after the node issue is resolved.
+    // Hub #2 boots on the same SQLite DB after the node issue is resolved.
     let runs_before = agent.runs().len();
     FAILING.store(false, Ordering::SeqCst);
     let app2 = crate::app::testing_on(&db_path, &key, Arc::clone(&agent));

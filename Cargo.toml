@@ -10,7 +10,7 @@ version = "0.1.0"
 [workspace.dependencies]
 anyhow = "1"
 laravel-rust = { version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
-# The migrator laravel-rust's `migrate` command uses; the Gateway migrates when it starts.
+# The migrator laravel-rust's `migrate` command uses; the Hub migrates when it starts.
 laravel-database = { package = "laravel-rust-database", version = "=0.4.0", default-features = false }
 async-nats = "0.53"
 axum = "0.8"
@@ -31,7 +31,7 @@ regex = "1"
 sha2 = "0.10"
 tempfile = "3"
 zeroize = "1"
-# Gateway HTTP operations defined once, shared with Conn through contracts/: the Gateway registers and answers
+# Hub HTTP operations defined once, shared with Conn through contracts/: the Hub registers and answers
 # the routes it defines (`conn:environment:session`, `operation:show`) from it.
 orbit-hub-shared-operations = { path = "contracts/hub-shared-operations" }
 # The Hub's own operations and Node observation wire types, on the same primitives. No Conn workspace depends on it.
@@ -39,7 +39,7 @@ orbit-hub-operations = { path = "contracts/hub-operations" }
 orbit-github-pr = { path = "contracts/github-pr" }
 
 # The lints of the executor crates (incus, git, docker, host, firewall, power, redact). Each of them sets
-# `[lints] workspace = true`; the Gateway, the agent and proto do not.
+# `[lints] workspace = true`; the Hub, the agent and proto do not.
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"          # each unsafe op needs its own unsafe block
 missing_debug_implementations = "warn"   # every public type implements Debug

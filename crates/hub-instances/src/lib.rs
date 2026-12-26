@@ -1,4 +1,4 @@
-//! Gateway instances resource handlers and jobs.
+//! Hub instances resource handlers and jobs.
 
 #![cfg_attr(
     not(test),

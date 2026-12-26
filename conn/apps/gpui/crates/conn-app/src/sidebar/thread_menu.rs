@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 
 use crate::a11y::ConnA11yExt as _;
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::icons;
 use crate::sidebar::submenu_placement::{
     MENU_SURFACE_INSET_PX, SUBMENU_VIEWPORT_MARGIN_PX, placed_submenu,
@@ -396,7 +396,7 @@ pub(crate) fn render_thread_action_menu(
     viewport: gpui_kit::Size<Pixels>,
     focus: &FocusHandle,
     tokens: &Tokens,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> AnyElement {
     let list = render_menu_list(
         "thread-menu",
@@ -430,7 +430,7 @@ fn render_menu_list(
     viewport: gpui_kit::Size<Pixels>,
     focus: Option<&FocusHandle>,
     tokens: &Tokens,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let fg = hsla(tokens.popover_foreground);
     let destructive = hsla(tokens.destructive);

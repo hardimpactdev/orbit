@@ -2417,18 +2417,18 @@ open class ConnSession: ConnSessionProtocol, @unchecked Sendable {
         return try! rustCall { uniffi_conn_ffi_fn_clone_connsession(self.handle, $0) }
     }
     /**
-     * Creates the session over an Orbit Gateway client (`gateway_url`, or the default).
+     * Creates the session over an Orbit Hub client (`hub_url`, or the default).
      *
      * # Errors
      *
      * Returns the [`FfiError`] of [`OrbitCore::new`].
      */
-public convenience init(gatewayUrl: String?, cacheDirectory: String?, listener: SessionListener)throws  {
+public convenience init(hubUrl: String?, cacheDirectory: String?, listener: SessionListener)throws  {
     let handle =
         try rustCallWithError(FfiConverterTypeFfiError_lift) {
         uniffiCallStatus in
     uniffi_conn_ffi_fn_constructor_connsession_new(
-        FfiConverterOptionString.lower(gatewayUrl),
+        FfiConverterOptionString.lower(hubUrl),
         FfiConverterOptionString.lower(cacheDirectory),
         FfiConverterTypeSessionListener_lower(listener),uniffiCallStatus
     )
@@ -4224,12 +4224,12 @@ public func FfiConverterTypeOfflineReader_lower(_ value: OfflineReader) -> UInt6
 
 
 /**
- * UniFFI handle to the Orbit Gateway client, NATS realtime follower, and shared Tokio runtime handle.
+ * UniFFI handle to the Orbit Hub client, NATS realtime follower, and shared Tokio runtime handle.
  */
 public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
     /**
-     * Asks Hub where a task-agent link stands, before any linked store, Station connection or
+     * Asks Hub where a task-agent link stands, before any linked store, Conn Server connection or
      * wake. Sends passive `GET` reads only, and none for a bare link
      * ([`FfiAgentLinkDisposition::NotTaskAgent`]). Dropping the call aborts its reads, so a newer
      * link can supersede an older one.
@@ -4342,8 +4342,8 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     /**
      * Which Hub and profile this device is bound to now: one `GET /api/v1/conn/me` read, and the
      * Hub identity of the connection that answered it, read right after the answer
-     * ([`conn_orbit::gateway::GatewayTransport::hub_identity`]). The Hub identity tells Hubs that
-     * share a Gateway origin apart; it is `None` when the connection named no Hub (no verified
+     * ([`conn_orbit::hub::HubTransport::hub_identity`]). The Hub identity tells Hubs that
+     * share a Hub origin apart; it is `None` when the connection named no Hub (no verified
      * TLS chain with a Fleet CA key id).
      *
      * # Errors
@@ -4518,7 +4518,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
      *
      * # Errors
      *
-     * Returns [`FfiError::InvalidInput`] if `text` is blank, [`FfiError::Orbit`] on Gateway
+     * Returns [`FfiError::InvalidInput`] if `text` is blank, [`FfiError::Orbit`] on Hub
      * errors, or any connection/RPC [`FfiError`].
      */
     func startProjectThread(target: FfiOrbitProjectTarget, text: String, listener: CoreListener) async throws  -> FfiStartedOrbitThread
@@ -4571,7 +4571,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
      * # Errors
      *
      * Returns [`FfiError::Orbit`] if reading the task list fails. If reading `/task-insights`
-     * fails independently (e.g. an older Gateway), `insights` degrades gracefully to `None`.
+     * fails independently (e.g. an older Hub), `insights` degrades gracefully to `None`.
      */
     func tasksBoard(query: FfiTasksBoardQuery) async throws  -> FfiTasksBoard
     
@@ -4597,9 +4597,9 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
      * # Errors
      *
      * [`FfiError::InvalidInput`] before sending when `expected_icon_revision` is missing or
-     * negative, or `slug` is not a Gateway path segment. [`FfiError::Orbit`] with the mapped
+     * negative, or `slug` is not a Hub path segment. [`FfiError::Orbit`] with the mapped
      * [`FfiOrbitErrorReason`] when the Hub refused the write (`401`/`403`, reason by its code:
-     * `AccessRequired` for `node_access.required`, `NotANode`, else `Gateway`), was unreachable
+     * `AccessRequired` for `node_access.required`, `NotANode`, else `Hub`), was unreachable
      * or answered invalidly. A revision conflict is
      * [`FfiOrbitProjectIconWriteOutcome::Conflict`], never an error.
      */
@@ -4705,7 +4705,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
 }
 /**
- * UniFFI handle to the Orbit Gateway client, NATS realtime follower, and shared Tokio runtime handle.
+ * UniFFI handle to the Orbit Hub client, NATS realtime follower, and shared Tokio runtime handle.
  */
 open class OrbitCore: OrbitCoreProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -4747,21 +4747,21 @@ open class OrbitCore: OrbitCoreProtocol, @unchecked Sendable {
         return try! rustCall { uniffi_conn_ffi_fn_clone_orbitcore(self.handle, $0) }
     }
     /**
-     * Creates a new [`OrbitCore`] targeting `gateway_url` (or `https://hub.orbit` when
+     * Creates a new [`OrbitCore`] targeting `hub_url` (or `https://hub.orbit` when
      * `None`), backed by `rustls-platform-verifier` for macOS Keychain and iOS trust store roots.
      *
      * # Errors
      *
-     * Returns [`FfiError::InvalidUrl`] if `gateway_url` is not a valid `http://` or `https://`
+     * Returns [`FfiError::InvalidUrl`] if `hub_url` is not a valid `http://` or `https://`
      * URL, [`FfiError::Orbit`] if the TLS/HTTP client fails to initialize, or
      * [`FfiError::Connection`] if the background Tokio runtime cannot be built.
      */
-public convenience init(gatewayUrl: String?)throws  {
+public convenience init(hubUrl: String?)throws  {
     let handle =
         try rustCallWithError(FfiConverterTypeFfiError_lift) {
         uniffiCallStatus in
     uniffi_conn_ffi_fn_constructor_orbitcore_new(
-        FfiConverterOptionString.lower(gatewayUrl),uniffiCallStatus
+        FfiConverterOptionString.lower(hubUrl),uniffiCallStatus
     )
 }
     self.init(unsafeFromHandle: handle)
@@ -4780,7 +4780,7 @@ public convenience init(gatewayUrl: String?)throws  {
 
     
     /**
-     * Asks Hub where a task-agent link stands, before any linked store, Station connection or
+     * Asks Hub where a task-agent link stands, before any linked store, Conn Server connection or
      * wake. Sends passive `GET` reads only, and none for a bare link
      * ([`FfiAgentLinkDisposition::NotTaskAgent`]). Dropping the call aborts its reads, so a newer
      * link can supersede an older one.
@@ -5055,8 +5055,8 @@ open func me()async throws  -> FfiOrbitMe  {
     /**
      * Which Hub and profile this device is bound to now: one `GET /api/v1/conn/me` read, and the
      * Hub identity of the connection that answered it, read right after the answer
-     * ([`conn_orbit::gateway::GatewayTransport::hub_identity`]). The Hub identity tells Hubs that
-     * share a Gateway origin apart; it is `None` when the connection named no Hub (no verified
+     * ([`conn_orbit::hub::HubTransport::hub_identity`]). The Hub identity tells Hubs that
+     * share a Hub origin apart; it is `None` when the connection named no Hub (no verified
      * TLS chain with a Fleet CA key id).
      *
      * # Errors
@@ -5455,7 +5455,7 @@ open func startGithubOauthUrl()async throws  -> String  {
      *
      * # Errors
      *
-     * Returns [`FfiError::InvalidInput`] if `text` is blank, [`FfiError::Orbit`] on Gateway
+     * Returns [`FfiError::InvalidInput`] if `text` is blank, [`FfiError::Orbit`] on Hub
      * errors, or any connection/RPC [`FfiError`].
      */
 open func startProjectThread(target: FfiOrbitProjectTarget, text: String, listener: CoreListener)async throws  -> FfiStartedOrbitThread  {
@@ -5563,7 +5563,7 @@ open func taskDetail(taskId: Int64)async throws  -> FfiTaskDetail  {
      * # Errors
      *
      * Returns [`FfiError::Orbit`] if reading the task list fails. If reading `/task-insights`
-     * fails independently (e.g. an older Gateway), `insights` degrades gracefully to `None`.
+     * fails independently (e.g. an older Hub), `insights` degrades gracefully to `None`.
      */
 open func tasksBoard(query: FfiTasksBoardQuery)async throws  -> FfiTasksBoard  {
     return
@@ -5617,9 +5617,9 @@ open func wakeInstance(instanceId: Int64)async throws  -> Int64?  {
      * # Errors
      *
      * [`FfiError::InvalidInput`] before sending when `expected_icon_revision` is missing or
-     * negative, or `slug` is not a Gateway path segment. [`FfiError::Orbit`] with the mapped
+     * negative, or `slug` is not a Hub path segment. [`FfiError::Orbit`] with the mapped
      * [`FfiOrbitErrorReason`] when the Hub refused the write (`401`/`403`, reason by its code:
-     * `AccessRequired` for `node_access.required`, `NotANode`, else `Gateway`), was unreachable
+     * `AccessRequired` for `node_access.required`, `NotANode`, else `Hub`), was unreachable
      * or answered invalidly. A revision conflict is
      * [`FfiOrbitProjectIconWriteOutcome::Conflict`], never an error.
      */
@@ -5893,7 +5893,7 @@ public func FfiConverterTypeOrbitCore_lower(_ value: OrbitCore) -> UInt64 {
 
 
 /**
- * Foreign callback listener implemented in Swift to receive Orbit Gateway realtime invalidations.
+ * Foreign callback listener implemented in Swift to receive Orbit Hub realtime invalidations.
  *
  * Every method is called with no internal locks held. Invalidations only notify the app to
  * re-read the authoritative state via [`OrbitCore`].
@@ -5929,7 +5929,7 @@ public protocol OrbitListener: AnyObject, Sendable {
     
 }
 /**
- * Foreign callback listener implemented in Swift to receive Orbit Gateway realtime invalidations.
+ * Foreign callback listener implemented in Swift to receive Orbit Hub realtime invalidations.
  *
  * Every method is called with no internal locks held. Invalidations only notify the app to
  * re-read the authoritative state via [`OrbitCore`].
@@ -9023,7 +9023,7 @@ public func FfiConverterTypeFfiFilePatch_lower(_ value: FfiFilePatch) -> RustBuf
 public struct FfiHubTaskState: Equatable, Hashable {
     public var power: FfiTaskPower
     public var setup: FfiTaskSetup
-    public var station: FfiTaskStation
+    public var connServer: FfiTaskConnServer
     /**
      * Hub's admitted transitions in Hub order, unfiltered. An empty list grants nothing.
      */
@@ -9035,7 +9035,7 @@ public struct FfiHubTaskState: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(power: FfiTaskPower, setup: FfiTaskSetup, station: FfiTaskStation, 
+    public init(power: FfiTaskPower, setup: FfiTaskSetup, connServer: FfiTaskConnServer, 
         /**
          * Hub's admitted transitions in Hub order, unfiltered. An empty list grants nothing.
          */availableActions: [FfiTaskAction], 
@@ -9044,7 +9044,7 @@ public struct FfiHubTaskState: Equatable, Hashable {
          */reviewApprovalId: String?) {
         self.power = power
         self.setup = setup
-        self.station = station
+        self.connServer = connServer
         self.availableActions = availableActions
         self.reviewApprovalId = reviewApprovalId
     }
@@ -9067,7 +9067,7 @@ public struct FfiConverterTypeFfiHubTaskState: FfiConverterRustBuffer {
             try FfiHubTaskState(
                 power: FfiConverterTypeFfiTaskPower.read(from: &buf), 
                 setup: FfiConverterTypeFfiTaskSetup.read(from: &buf), 
-                station: FfiConverterTypeFfiTaskStation.read(from: &buf), 
+                connServer: FfiConverterTypeFfiTaskConnServer.read(from: &buf), 
                 availableActions: FfiConverterSequenceTypeFfiTaskAction.read(from: &buf), 
                 reviewApprovalId: FfiConverterOptionString.read(from: &buf)
         )
@@ -9076,7 +9076,7 @@ public struct FfiConverterTypeFfiHubTaskState: FfiConverterRustBuffer {
     public static func write(_ value: FfiHubTaskState, into buf: inout [UInt8]) {
         FfiConverterTypeFfiTaskPower.write(value.power, into: &buf)
         FfiConverterTypeFfiTaskSetup.write(value.setup, into: &buf)
-        FfiConverterTypeFfiTaskStation.write(value.station, into: &buf)
+        FfiConverterTypeFfiTaskConnServer.write(value.connServer, into: &buf)
         FfiConverterSequenceTypeFfiTaskAction.write(value.availableActions, into: &buf)
         FfiConverterOptionString.write(value.reviewApprovalId, into: &buf)
     }
@@ -9488,7 +9488,7 @@ public func FfiConverterTypeFfiLinkedDiscovery_lower(_ value: FfiLinkedDiscovery
 
 
 /**
- * A conversation Hub confirmed reachable on the task's own usable Station.
+ * A conversation Hub confirmed reachable on the task's own usable Conn Server.
  */
 public struct FfiLiveAgentLink: Equatable, Hashable {
     public var taskId: Int64
@@ -9498,7 +9498,7 @@ public struct FfiLiveAgentLink: Equatable, Hashable {
     public var agentId: Int64?
     public var role: FfiAgentLinkRole?
     /**
-     * The task's Station, which is also the conversation's environment.
+     * The task's Conn Server, which is also the conversation's environment.
      */
     public var environmentId: String
     public var threadId: String
@@ -9510,7 +9510,7 @@ public struct FfiLiveAgentLink: Equatable, Hashable {
          * `None` for a child thread Hub knows only by its attempt.
          */agentId: Int64?, role: FfiAgentLinkRole?, 
         /**
-         * The task's Station, which is also the conversation's environment.
+         * The task's Conn Server, which is also the conversation's environment.
          */environmentId: String, threadId: String) {
         self.taskId = taskId
         self.agentId = agentId
@@ -10419,7 +10419,7 @@ public func FfiConverterTypeFfiOrbitAppearance_lower(_ value: FfiOrbitAppearance
  */
 public struct FfiOrbitBinding: Equatable, Hashable {
     /**
-     * The Gateway origin and its Fleet Root CA's key id; `None` when the connection named none.
+     * The Hub origin and its Fleet Root CA's key id; `None` when the connection named none.
      */
     public var hubIdentity: String?
     /**
@@ -10431,7 +10431,7 @@ public struct FfiOrbitBinding: Equatable, Hashable {
     // declare one manually.
     public init(
         /**
-         * The Gateway origin and its Fleet Root CA's key id; `None` when the connection named none.
+         * The Hub origin and its Fleet Root CA's key id; `None` when the connection named none.
          */hubIdentity: String?, 
         /**
          * The bound profile; `None` when the device is bound to none.
@@ -10850,7 +10850,7 @@ public func FfiConverterTypeFfiOrbitCustomTheme_lower(_ value: FfiOrbitCustomThe
  */
 public struct FfiOrbitEnvironment: Equatable, Hashable {
     /**
-     * Gateway wire identifier (`environment_id` on the wire).
+     * Hub wire identifier (`environment_id` on the wire).
      */
     public var serverId: String
     public var label: String
@@ -10884,7 +10884,7 @@ public struct FfiOrbitEnvironment: Equatable, Hashable {
     // declare one manually.
     public init(
         /**
-         * Gateway wire identifier (`environment_id` on the wire).
+         * Hub wire identifier (`environment_id` on the wire).
          */serverId: String, label: String, displayTitle: String, displaySubtitle: String, nodeName: String?, url: String, roles: [String], 
         /**
          * The Node carries the Orbit `agent` role, i.e. it is the Conn entry point.
@@ -11062,7 +11062,7 @@ public func FfiConverterTypeFfiOrbitInstanceNameCheck_lower(_ value: FfiOrbitIns
 
 
 /**
- * Caller Node identity seen by the Orbit Gateway (`GET /api/v1/conn/me`).
+ * Caller Node identity seen by the Orbit Hub (`GET /api/v1/conn/me`).
  */
 public struct FfiOrbitMe: Equatable, Hashable {
     public var id: Int64
@@ -13762,7 +13762,7 @@ public struct FfiProjectIdentityStatus: Equatable, Hashable {
     public var confirmed: Bool
     /**
      * Where the shown identity came from; `None` when none is shown (threads then fall back to
-     * Station's filings).
+     * Conn Server's filings).
      */
     public var shown: FfiProjectIdentityOrigin?
 
@@ -13774,7 +13774,7 @@ public struct FfiProjectIdentityStatus: Equatable, Hashable {
          */confirmed: Bool, 
         /**
          * Where the shown identity came from; `None` when none is shown (threads then fall back to
-         * Station's filings).
+         * Conn Server's filings).
          */shown: FfiProjectIdentityOrigin?) {
         self.confirmed = confirmed
         self.shown = shown
@@ -14793,7 +14793,7 @@ public func FfiConverterTypeFfiReviewOmittedFile_lower(_ value: FfiReviewOmitted
 
 
 /**
- * One Station diff page bound to the comparison it shows.
+ * One Conn Server diff page bound to the comparison it shows.
  */
 public struct FfiReviewPatch: Equatable, Hashable {
     public var revision: FfiReviewRevision
@@ -15896,7 +15896,7 @@ public struct FfiTaskDraftSubmission: Equatable, Hashable {
     public var baseCommit: String?
     public var excludedChanges: [String]?
     /**
-     * A private opaque reference to where the brief came from. Needs Gateway access.
+     * A private opaque reference to where the brief came from. Needs Hub access.
      */
     public var sourceLink: String?
 
@@ -15931,7 +15931,7 @@ public struct FfiTaskDraftSubmission: Equatable, Hashable {
          * The full lower-case commit `base_ref` pointed to.
          */baseCommit: String?, excludedChanges: [String]?, 
         /**
-         * A private opaque reference to where the brief came from. Needs Gateway access.
+         * A private opaque reference to where the brief came from. Needs Hub access.
          */sourceLink: String?) {
         self.projectId = projectId
         self.title = title
@@ -18105,7 +18105,7 @@ public struct FfiThreadSummary: Equatable, Hashable {
     public var agents: [FfiActiveAgent]
     /**
      * The name the thread's Orbit Project shows: the Hub's display name (else its slug) where
-     * the session's Hub identity covers the thread's environment, else Station's slug. `None`
+     * the session's Hub identity covers the thread's environment, else Conn Server's slug. `None`
      * when the thread is not filed.
      */
     public var orbitProjectLabel: String?
@@ -18144,7 +18144,7 @@ public struct FfiThreadSummary: Equatable, Hashable {
          */agents: [FfiActiveAgent], 
         /**
          * The name the thread's Orbit Project shows: the Hub's display name (else its slug) where
-         * the session's Hub identity covers the thread's environment, else Station's slug. `None`
+         * the session's Hub identity covers the thread's environment, else Conn Server's slug. `None`
          * when the thread is not filed.
          */orbitProjectLabel: String? = nil, 
         /**
@@ -19192,13 +19192,13 @@ public func FfiConverterTypeFfiAgentLinkCaptureIssue_lower(_ value: FfiAgentLink
 public enum FfiAgentLinkDisposition: Equatable, Hashable {
     
     /**
-     * Open the conversation on its Station: Hub confirmed it awake, ready and usable just now.
+     * Open the conversation on its Conn Server: Hub confirmed it awake, ready and usable just now.
      */
     case live(link: FfiLiveAgentLink
     )
     /**
      * Open the history Hub kept in the hosted Tasks history. Never wake the Instance or contact
-     * its Station for it.
+     * its Conn Server for it.
      */
     case history(history: FfiAgentLinkHistory
     )
@@ -19292,7 +19292,7 @@ public func FfiConverterTypeFfiAgentLinkDisposition_lower(_ value: FfiAgentLinkD
 
 /**
  * A link that could not be resolved. Mirrors [`AgentLinkErrorKind`]; none of these mean the link
- * is revoked, and none allow a wake, a cached environment or a Station call in its place.
+ * is revoked, and none allow a wake, a cached environment or a Conn Server call in its place.
  */
 public 
 enum FfiAgentLinkError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
@@ -19425,7 +19425,7 @@ public func FfiConverterTypeFfiAgentLinkError_lower(_ value: FfiAgentLinkError) 
 
 
 /**
- * Why the link opens history and not the Station. Mirrors [`AgentLinkHistoryReason`].
+ * Why the link opens history and not the Conn Server. Mirrors [`AgentLinkHistoryReason`].
  */
 
 public enum FfiAgentLinkHistoryReason: Equatable, Hashable {
@@ -19443,11 +19443,11 @@ public enum FfiAgentLinkHistoryReason: Equatable, Hashable {
      */
     case gone
     /**
-     * Hub did not confirm the Instance awake, set up and serving a usable Station.
+     * Hub did not confirm the Instance awake, set up and serving a usable Conn Server.
      */
     case notReady
     /**
-     * The conversation lives on an environment the task's Station no longer is.
+     * The conversation lives on an environment the task's Conn Server no longer is.
      */
     case staleEnvironment
     /**
@@ -22514,34 +22514,34 @@ public func FfiConverterTypeFfiOrbitBranchSelection_lower(_ value: FfiOrbitBranc
 public enum FfiOrbitConnectFailure: Equatable, Hashable {
     
     /**
-     * The Gateway doesn't know this device's WireGuard address.
+     * The Hub doesn't know this device's WireGuard address.
      */
     case notANode
     /**
-     * The Gateway did not answer: no route, a refused connection or a timeout.
+     * The Hub did not answer: no route, a refused connection or a timeout.
      */
-    case gatewayUnreachable
+    case hubUnreachable
     /**
      * No registered Node carries the `agent` role.
      */
     case noAgentNode
     /**
-     * The Gateway would not mint a pairing for the agent Node.
+     * The Hub would not mint a pairing for the agent Node.
      */
     case pairingRefused
     /**
-     * The TLS handshake with the Gateway failed, or its certificate is not trusted.
+     * The TLS handshake with the Hub failed, or its certificate is not trusted.
      */
-    case gatewayCertificate
+    case hubCertificate
     /**
      * The Hub is still holding or preparing the session (a hold that ran out of time, a pending
      * or unavailable session).
      */
     case sessionHeld
     /**
-     * The Gateway answered with a server error, or an answer Conn can't use.
+     * The Hub answered with a server error, or an answer Conn can't use.
      */
-    case gatewayError
+    case hubError
     /**
      * The Hub denied this device access to the server (`401`/`403`).
      */
@@ -22573,17 +22573,17 @@ public struct FfiConverterTypeFfiOrbitConnectFailure: FfiConverterRustBuffer {
         
         case 1: return .notANode
         
-        case 2: return .gatewayUnreachable
+        case 2: return .hubUnreachable
         
         case 3: return .noAgentNode
         
         case 4: return .pairingRefused
         
-        case 5: return .gatewayCertificate
+        case 5: return .hubCertificate
         
         case 6: return .sessionHeld
         
-        case 7: return .gatewayError
+        case 7: return .hubError
         
         case 8: return .accessDenied
         
@@ -22601,7 +22601,7 @@ public struct FfiConverterTypeFfiOrbitConnectFailure: FfiConverterRustBuffer {
             writeInt(&buf, Int32(1))
         
         
-        case .gatewayUnreachable:
+        case .hubUnreachable:
             writeInt(&buf, Int32(2))
         
         
@@ -22613,7 +22613,7 @@ public struct FfiConverterTypeFfiOrbitConnectFailure: FfiConverterRustBuffer {
             writeInt(&buf, Int32(4))
         
         
-        case .gatewayCertificate:
+        case .hubCertificate:
             writeInt(&buf, Int32(5))
         
         
@@ -22621,7 +22621,7 @@ public struct FfiConverterTypeFfiOrbitConnectFailure: FfiConverterRustBuffer {
             writeInt(&buf, Int32(6))
         
         
-        case .gatewayError:
+        case .hubError:
             writeInt(&buf, Int32(7))
         
         
@@ -22753,7 +22753,7 @@ public enum FfiOrbitErrorReason: Equatable, Hashable {
     case invalidResponse
     case versionConflict
     case unsupported
-    case gateway
+    case hub
 
 
 
@@ -22791,7 +22791,7 @@ public struct FfiConverterTypeFfiOrbitErrorReason: FfiConverterRustBuffer {
         
         case 8: return .unsupported
         
-        case 9: return .gateway
+        case 9: return .hub
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -22833,7 +22833,7 @@ public struct FfiConverterTypeFfiOrbitErrorReason: FfiConverterRustBuffer {
             writeInt(&buf, Int32(8))
         
         
-        case .gateway:
+        case .hub:
             writeInt(&buf, Int32(9))
         
         }
@@ -23745,7 +23745,7 @@ public func FfiConverterTypeFfiOrbitReservationState_lower(_ value: FfiOrbitRese
 
 
 /**
- * Registration status of an Orbit Node or Instance on the Gateway.
+ * Registration status of an Orbit Node or Instance on the Hub.
  */
 
 public enum FfiOrbitTargetStatus: Equatable, Hashable {
@@ -25627,6 +25627,82 @@ public func FfiConverterTypeFfiTaskAction_lower(_ value: FfiTaskAction) -> RustB
 
 
 /**
+ * Conn Server availability according to Hub records.
+ */
+
+public enum FfiTaskConnServer: Equatable, Hashable {
+    
+    case unknown
+    case unavailable
+    case usable
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiTaskConnServer: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskConnServer: FfiConverterRustBuffer {
+    typealias SwiftType = FfiTaskConnServer
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskConnServer {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unknown
+        
+        case 2: return .unavailable
+        
+        case 3: return .usable
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiTaskConnServer, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .unavailable:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .usable:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskConnServer_lift(_ buf: RustBuffer) throws -> FfiTaskConnServer {
+    return try FfiConverterTypeFfiTaskConnServer.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskConnServer_lower(_ value: FfiTaskConnServer) -> RustBuffer {
+    return FfiConverterTypeFfiTaskConnServer.lower(value)
+}
+
+
+
+/**
  * The status dot on a row's project tile (`taskDotState`).
  */
 
@@ -26123,82 +26199,6 @@ public func FfiConverterTypeFfiTaskSetup_lower(_ value: FfiTaskSetup) -> RustBuf
 
 
 
-/**
- * Station availability according to Hub Gateway records.
- */
-
-public enum FfiTaskStation: Equatable, Hashable {
-    
-    case unknown
-    case unavailable
-    case usable
-
-
-
-
-
-}
-
-#if compiler(>=6)
-extension FfiTaskStation: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeFfiTaskStation: FfiConverterRustBuffer {
-    typealias SwiftType = FfiTaskStation
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskStation {
-        let variant: Int32 = try readInt(&buf)
-        switch variant {
-        
-        case 1: return .unknown
-        
-        case 2: return .unavailable
-        
-        case 3: return .usable
-        
-        default: throw UniffiInternalError.unexpectedEnumCase
-        }
-    }
-
-    public static func write(_ value: FfiTaskStation, into buf: inout [UInt8]) {
-        switch value {
-        
-        
-        case .unknown:
-            writeInt(&buf, Int32(1))
-        
-        
-        case .unavailable:
-            writeInt(&buf, Int32(2))
-        
-        
-        case .usable:
-            writeInt(&buf, Int32(3))
-        
-        }
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiTaskStation_lift(_ buf: RustBuffer) throws -> FfiTaskStation {
-    return try FfiConverterTypeFfiTaskStation.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiTaskStation_lower(_ value: FfiTaskStation) -> RustBuffer {
-    return FfiConverterTypeFfiTaskStation.lower(value)
-}
-
-
-
 
 public enum FfiTaskStatus: Equatable, Hashable {
     
@@ -26350,7 +26350,7 @@ enum FfiTaskSubmitError: Swift.Error, Equatable, Hashable, Foundation.LocalizedE
     )
     /**
      * `403` with the Hub's code, such as `node_access.required` for a source link without
-     * Gateway access.
+     * Hub access.
      */
     case Forbidden(code: String, message: String
     )
@@ -31199,7 +31199,7 @@ public func decodePhoneTasksCache(data: Data, scope: String) -> FfiPhoneTasks?  
 })
 }
 /**
- * `list` as a cache blob for `scope`, an opaque key for the Gateway and bound profile the list
+ * `list` as a cache blob for `scope`, an opaque key for the Hub and bound profile the list
  * was read for. The blob holds only the list: no credentials.
  */
 public func encodePhoneTasksCache(list: FfiPhoneTasks, scope: String) -> Data  {
@@ -31492,7 +31492,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_func_decode_phone_tasks_cache() != 22984) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_func_encode_phone_tasks_cache() != 49300) {
+    if (uniffi_conn_ffi_checksum_func_encode_phone_tasks_cache() != 54507) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_func_phone_tasks_append_done() != 32247) {
@@ -31762,7 +31762,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_offlinereader_outline() != 61849) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_resolve_agent_link() != 29930) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_resolve_agent_link() != 49545) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_bound_profile() != 29553) {
@@ -31798,7 +31798,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_me() != 57472) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_orbit_binding() != 53908) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_orbit_binding() != 24179) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_panel_bridge_authorize_host_action() != 58066) {
@@ -31846,7 +31846,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_start_github_oauth_url() != 59885) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_start_project_thread() != 62391) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_start_project_thread() != 49625) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_start_realtime() != 43584) {
@@ -31861,13 +31861,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_task_detail() != 31762) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_tasks_board() != 33711) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_tasks_board() != 32039) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_wake_instance() != 2957) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_write_project_icon() != 21687) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_write_project_icon() != 32991) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_phone_tasks() != 53374) {
@@ -32029,10 +32029,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_constructor_conncore_connect() != 19757) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_constructor_orbitcore_new() != 58770) {
+    if (uniffi_conn_ffi_checksum_constructor_orbitcore_new() != 27249) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_constructor_connsession_new() != 1365) {
+    if (uniffi_conn_ffi_checksum_constructor_connsession_new() != 19307) {
         return InitializationResult.apiChecksumMismatch
     }
 

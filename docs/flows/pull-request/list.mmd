@@ -6,12 +6,12 @@ sequenceDiagram
   %% lane G icon=gateway pill=reads tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP<br/>Conn Desktop · iOS · API client
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>pr_sources · pull_requests · projects · tasks
   C->>G: List projected pull requests<br/>GET /api/v1/pull-requests
-  Note over G: Check WireGuard peer, Gateway access & query<br/>403 · 422
+  Note over G: Check WireGuard peer, Hub access & query<br/>403 · 422
   %%> Checks:
-  %%> - requires WireGuard peer identity and Gateway scope (`403`)
+  %%> - requires WireGuard peer identity and Hub scope (`403`)
   %%> - accepts `state` (`open|closed|merged|all`), `project`, `q`, `limit` (`1..=100`), and keyset `cursor`
   G->>D: Read projected PRs joined with Orbit Projects<br/>ordered by updated_at DESC, repository_id ASC, number DESC
   D-->>G: Page of pull requests & sync freshness

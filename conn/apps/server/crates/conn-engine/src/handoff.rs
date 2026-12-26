@@ -1,4 +1,4 @@
-//! Context handoffs, as the T3 server prepares and delivers them: the history a provider gets
+//! Context handoffs, as the upstream server prepares and delivers them: the history a provider gets
 //! when a fork's work is merged back into its parent (`merge_back`), or when the thread moves
 //! to another provider (`provider_handoff`).
 //!
@@ -10,7 +10,7 @@
 //! - Delivery follows `ContextHandoffDelivery.ts` (`deliverContextHandoffs`): injected into
 //!   the native thread when the provider can, else inline ahead of the user's text.
 //!
-//! The tests here hold the values T3's own functions gave on the same inputs, recorded once.
+//! The tests here hold the values upstream's own functions gave on the same inputs, recorded once.
 
 use conn_support::text::{is_js_space, js_trim, utf16_prefix};
 use serde_json::{Value, json};
@@ -374,7 +374,7 @@ fn summarize_item(item: &Value) -> Option<String> {
     })
 }
 
-/// T3 keeps the most recent activity and reserves space for the framing and read pointer.
+/// Upstream keeps the most recent activity and reserves space for the framing and read pointer.
 pub(crate) fn side_chat_digest(parent: &str, items: &[Value]) -> String {
     let framing = "You are in a side chat beside the main thread. The main thread may still be running in the same worktree. Answer the user's questions; do not continue or redo the main thread's task.";
     let header = "Main thread activity since this side chat's starting point:";
@@ -772,7 +772,7 @@ pub(crate) fn plan_delivery(
 
 impl Delivery {
     /// The handoffs with their delivery recorded as `status` on `native_thread_id`. Without a
-    /// native thread nothing is recorded (T3 the same).
+    /// native thread nothing is recorded (upstream the same).
     pub(crate) fn recorded(&self, native_thread_id: Option<&str>, status: &str) -> Vec<Value> {
         self.handoffs
             .iter()
@@ -811,11 +811,11 @@ pub(crate) fn with_inline_context(context: &str, user_text: &str) -> String {
 mod tests {
     use super::*;
 
-    /// T3's own functions on the same inputs (recorded once from T3's code).
+    /// Upstream's own functions on the same inputs (recorded once from upstream's code).
     #[test]
     fn handoff_functions_match_t3s() {
         let cases: Vec<Value> =
-            serde_json::from_str(include_str!("handoff-cases.json")).expect("T3 cases");
+            serde_json::from_str(include_str!("handoff-cases.json")).expect("Upstream cases");
         assert!(cases.len() > 20);
         for case in cases {
             let input = &case["input"];

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::annotations_tests::{MAC, capture, create, fleet, list, project_id, remove};
 use crate::AppState;
 use crate::access::instance_caller::{self, HEADER};
-use crate::api::tests::GatewayRequests as _;
+use crate::api::tests::HubRequests as _;
 use crate::db::{self, conn as cdb};
 
 const SABRE: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 10));
@@ -365,7 +365,7 @@ async fn vouched_malformed_header_is_refused(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn vouched_direct_linux_container_request_without_proof_is_refused(app: Application) {
     let f = vouching_fleet(&app).await;
-    // A container reaches the Gateway as its host node and names its Instance, without the node's proof.
+    // A container reaches the Hub as its host node and names its Instance, without the node's proof.
     let call = Call {
         instance: Some(f.shop.to_string()),
         json: Some(owned_capture("t1", "cap-1")),
@@ -429,7 +429,7 @@ async fn vouched_non_running_instance_is_refused(app: Application) {
 
 #[laravel::test(app = crate::app::testing)]
 async fn vouched_independently_authenticated_routes_refuse_instance_headers(app: Application) {
-    use crate::gateway_release::macos_signing::STATION_PROOF_ROUTE;
+    use crate::hub_release::macos_signing::CONN_SERVER_PROOF_ROUTE;
 
     let f = vouching_fleet(&app).await;
     for (method, uri, ordinary_error) in [
@@ -449,7 +449,11 @@ async fn vouched_independently_authenticated_routes_refuse_instance_headers(app:
             "github.webhook_unconfigured",
         ),
         (Method::POST, "/api/v1/ci/runner-lease", "ci.oidc_missing"),
-        (Method::POST, STATION_PROOF_ROUTE, "peer.identity_unknown"),
+        (
+            Method::POST,
+            CONN_SERVER_PROOF_ROUTE,
+            "peer.identity_unknown",
+        ),
     ] {
         let unsigned = Call {
             instance: Some(f.shop.to_string()),
@@ -904,7 +908,7 @@ mod delivery {
         }
     }
 
-    fn gateway() -> (Application, Calls) {
+    fn hub() -> (Application, Calls) {
         let (tx, rx) = mpsc::unbounded_channel();
         let agent = Agent::new_with_node(move |node, kind, params| {
             assert_eq!(kind, "annotation.deliver");
@@ -951,7 +955,7 @@ mod delivery {
 
     #[tokio::test]
     async fn annotation_delivery_vouched_intake_sends_after_commit() {
-        let (app, mut calls) = gateway();
+        let (app, mut calls) = hub();
         app.scope(async || {
             let f = vouching_fleet(&app).await;
             keys(&app).await;
@@ -975,7 +979,7 @@ mod delivery {
 
     #[tokio::test]
     async fn annotation_delivery_notify_owner_sends() {
-        let (app, mut calls) = gateway();
+        let (app, mut calls) = hub();
         app.scope(async || {
             fleet().await;
             keys(&app).await;
@@ -999,7 +1003,7 @@ mod delivery {
 
     #[tokio::test]
     async fn annotation_delivery_plain_intake_sends_nothing() {
-        let (app, mut calls) = gateway();
+        let (app, mut calls) = hub();
         app.scope(async || {
             fleet().await;
             keys(&app).await;
@@ -1019,7 +1023,7 @@ mod delivery {
 
     #[tokio::test]
     async fn annotation_delivery_replay_sends_once() {
-        let (app, mut calls) = gateway();
+        let (app, mut calls) = hub();
         app.scope(async || {
             fleet().await;
             keys(&app).await;
@@ -1099,7 +1103,7 @@ mod delivery {
 
     #[tokio::test]
     async fn annotation_delivery_expected_screenshot_waits_for_upload() {
-        let (app, mut calls) = gateway();
+        let (app, mut calls) = hub();
         app.scope(async || {
             let id = waiting(&app).await;
             assert!(calls.0.try_recv().is_err());
@@ -1121,7 +1125,7 @@ mod delivery {
 
     #[tokio::test]
     async fn annotation_delivery_missing_screenshot_sends_text() {
-        let (app, mut calls) = gateway();
+        let (app, mut calls) = hub();
         app.scope(async || {
             let id = waiting(&app).await;
             let uri = format!("/api/v1/annotations/{id}");
@@ -1142,7 +1146,7 @@ mod delivery {
 
     #[tokio::test]
     async fn annotation_delivery_send_failure_never_fails_the_request() {
-        let (app, mut calls) = gateway();
+        let (app, mut calls) = hub();
         app.scope(async || {
             fleet().await;
             keys(&app).await;

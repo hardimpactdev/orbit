@@ -9,7 +9,7 @@ Use `tool:converge` to apply a node's Tools again: all of them, or the ones you 
 
 ```sh
 curl -X POST -H "Content-Type: application/json" \
-  -d '{"tool_ids":[7,9]}' https://gateway.example/api/v1/nodes/web-1/tools/converge
+  -d '{"tool_ids":[7,9]}' https://hub.example/api/v1/nodes/web-1/tools/converge
 ```
 
 ## Request body
@@ -24,10 +24,10 @@ Without `tool_ids`, Orbit includes the agent Tool once [`tool:install`](/api/too
 
 ## What happens
 
-1. The Gateway checks the node and the selection, holds the node, records a `tool.converge` Operation with input `{tool_ids}`, and answers `202 Accepted`.
+1. The Hub checks the node and the selection, holds the node, records a `tool.converge` Operation with input `{tool_ids}`, and answers `202 Accepted`.
 2. It checks that the node is online. With no Tool chosen, the Operation then succeeds with `changed: 0`. Otherwise it marks each chosen Tool `installing` (a Tool not yet installed) or `updating`.
 3. It publishes one `tool.converge` order (`orbit.agent.{node}.orders`), with its params sealed to the node's key. Each apt repository the Tools use goes first, with its login and owned packages, and each Tool carries the Processes that run it (`processes`). The agent publishes the repositories, then applies each Tool, the agent Tool last.
-4. When the agent Tool swaps to a new version, the Gateway waits for the heartbeat that reports the swap, as in [`tool:update`](/api/tool/update#updating-the-agent).
+4. When the agent Tool swaps to a new version, the Hub waits for the heartbeat that reports the swap, as in [`tool:update`](/api/tool/update#updating-the-agent).
 5. Each Tool is recorded from its own result: `installed`, or `failed` with its `error_code`. The Operation fails when any Tool failed, and its error lists each one, such as `tool apt/jq: tool.package_held: jq is held at 1.7`.
 
 On success, `result` is the agent's answer: `repositories` (`name`, `status`, optional `error_code`), `tools` (one result per Tool, with its `id`), and `changed`.
@@ -52,10 +52,10 @@ On success, `result` is the agent's answer: `repositories` (`name`, `status`, op
 | `409` | `hub.agent_asset_not_ready` | No verified retained signed `darwin-arm64` build is ready for the macOS `agent` Tool commit (`details` gives `platform`, `reason`, and `retryable`). |
 | `409` | `node.busy` | Another Operation holds the node. |
 | `422` | `validation_failed` | The body is invalid, `tool_ids` is empty, or it names a Tool that is not on this node. |
-| `422` | `tool.release_invalid` | `tool_ids` names an agent Tool with no pinned version yet, or a macOS `agent` Tool whose stored pin is not the Gateway's verified retained signed `darwin-arm64` pin for a 40-character commit SHA. |
+| `422` | `tool.release_invalid` | `tool_ids` names an agent Tool with no pinned version yet, or a macOS `agent` Tool whose stored pin is not the Hub's verified retained signed `darwin-arm64` pin for a 40-character commit SHA. |
 | `422` | `tool.scope_invalid` | `tool_ids` names a Tool that converge does not apply: one being removed, an Orbit-delivered app, or one recorded only for Simulators that are off. |
 | `500` | `internal` | Internal database error. |
-| `502` | `hub.agent_asset_unavailable` | The Gateway could not verify the retained signed `darwin-arm64` archive for a macOS `agent` Tool. |
+| `502` | `hub.agent_asset_unavailable` | The Hub could not verify the retained signed `darwin-arm64` archive for a macOS `agent` Tool. |
 | `503` | `hub.agent_assets_disabled` | `ORBIT_GATEWAY_RELEASE_URL` is unconfigured while converging a macOS `agent` Tool. |
 
 The Operation fails with `tool.node_offline` when the node is offline. Each failed Tool carries its own code, as listed for [`tool:install`](/api/tool/install#error-codes) and [`tool:update`](/api/tool/update#error-codes).

@@ -479,7 +479,7 @@ async fn serve(
                 async move {
                     // Before the first connection there is nothing to ask; connecting requests a policy sync.
                     if let Some(handle) = handle {
-                        sync.sync_policy_from_gateway(&handle).await?;
+                        sync.sync_policy_from_hub(&handle).await?;
                     }
                     Ok(())
                 }
@@ -885,7 +885,7 @@ async fn serve(
         }
     });
 
-    // Conn sessions, turns and observations of the task clones, all through this host: the Gateway never connects to a guest.
+    // Conn sessions, turns and observations of the task clones, all through this host: the Hub never connects to a guest.
     let relay = Arc::new(nats::conn_relay(&ctx).context("build the Conn relay")?);
     let _conn_events = AbortOnDrop(tokio::spawn({
         let relay = Arc::clone(&relay);
@@ -995,7 +995,7 @@ async fn serve(
 
     // The Mac's own Conn Server (the primary user's launchd job), when installed, is registered with Hub at start and
     // renewed before its session ends. Hub's certificate chains to the Fleet Root CA in the system trust store.
-    let _host_station_registration = AbortOnDrop(tokio::spawn({
+    let _host_conn_server_registration = AbortOnDrop(tokio::spawn({
         use orbit_agent::conn_guest::register;
         let wg = wg.clone();
         register::run(register::Daemon {

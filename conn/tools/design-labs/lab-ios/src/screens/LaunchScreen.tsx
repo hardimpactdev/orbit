@@ -26,7 +26,7 @@ const errors = {
     title: "Not connected to an Orbit network",
     message: "Turn on your Orbit WireGuard tunnel, then try again.",
   },
-  "no-gateway": {
+  "no-hub": {
     title: "Couldn’t reach the Orbit server",
     message: "Check that https://gateway.orbit is available, then try again.",
   },

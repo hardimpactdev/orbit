@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests of what the base keeps in its inner fleet: the inner guests' limits (inner-setup.sh limits) and the inner
-# hub.env (GATEWAY_ENV_SH in fanout-common.sh).
+# hub.env (HUB_ENV_SH in fanout-common.sh).
 #   bash dev/fanout/tests/inner.test.sh
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -38,20 +38,20 @@ limits >/dev/null; check "a missing guest fails" "$?" 1
 
 # The hub.env step, with a fake systemctl that records the restart.
 printf '#!/bin/sh\necho "$*" >>"%s/systemctl.log"\n' "$stub" >"$stub/systemctl"; chmod +x "$stub/systemctl"
-env_sh=$(FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"; printf %s "$GATEWAY_ENV_SH"' t "$HERE")
+env_sh=$(FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"; printf %s "$HUB_ENV_SH"' t "$HERE")
 env_file=$stub/hub.env
 gw_env() { env PATH="$stub:$PATH" sh -c "$env_sh" env "$env_file" test gateway 10.232.2.11 10.232.2.0/24 wss://10.232.2.11:8443 /etc/nats/ws.pem 2>&1; }
 
 printf 'APP_KEY=base64:k\n' >"$env_file"
 gw_env >/dev/null
 check "the suffix is added" "$(grep -c '^ORBIT_DOMAIN_SUFFIX=test$' "$env_file")" 1
-check "the Gateway serving node is added" "$(grep '^ORBIT_SERVING_NODE=' "$env_file")" "ORBIT_SERVING_NODE=gateway"
-check "the Gateway serving address is added" "$(grep '^ORBIT_SERVING_ADDRESS=' "$env_file")" "ORBIT_SERVING_ADDRESS=10.232.2.11"
+check "the Hub serving node is added" "$(grep '^ORBIT_SERVING_NODE=' "$env_file")" "ORBIT_SERVING_NODE=gateway"
+check "the Hub serving address is added" "$(grep '^ORBIT_SERVING_ADDRESS=' "$env_file")" "ORBIT_SERVING_ADDRESS=10.232.2.11"
 check "the inner WireGuard subnet is added" "$(grep '^ORBIT_WIREGUARD_CIDR=' "$env_file")" "ORBIT_WIREGUARD_CIDR=10.232.2.0/24"
 check "the realtime WSS URL is added" "$(grep '^ORBIT_REALTIME_URL=' "$env_file")" "ORBIT_REALTIME_URL=wss://10.232.2.11:8443"
 check "the NATS WS PEM path is added" "$(grep '^ORBIT_NATS_WS_PEM=' "$env_file")" "ORBIT_NATS_WS_PEM=/etc/nats/ws.pem"
 check "the key is kept" "$(grep -c '^APP_KEY=base64:k$' "$env_file")" 1
-check "the Gateway restarts after a change" "$(cat "$stub/systemctl.log")" "try-restart orbit-hub"
+check "the Hub restarts after a change" "$(cat "$stub/systemctl.log")" "try-restart orbit-hub"
 rm "$stub/systemctl.log"
 check "a second run prints nothing" "$(gw_env)" ""
 check "a second run restarts nothing" "$(cat "$stub/systemctl.log" 2>/dev/null)" ""
@@ -65,11 +65,11 @@ rm -f "$stub/systemctl.log"
 printf 'ORBIT_TOKEN=old\n' >>"$env_file"
 check "a stale bearer token is reported without its value" "$(gw_env)" "ORBIT_TOKEN removed from $env_file"
 check "a stale bearer token is removed" "$(grep -c '^ORBIT_TOKEN=' "$env_file")" 0
-check "the Gateway restarts after the token is removed" "$(cat "$stub/systemctl.log")" "try-restart orbit-hub"
+check "the Hub restarts after the token is removed" "$(cat "$stub/systemctl.log")" "try-restart orbit-hub"
 
 # The hub.db step: a database the schema migration cannot adopt moves aside, any other stays.
 printf '#!/bin/sh\ntrue\n' >"$stub/chown"; chmod +x "$stub/chown"
-db_sh=$(FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"; printf %s "$GATEWAY_DB_SH"' t "$HERE")
+db_sh=$(FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"; printf %s "$HUB_DB_SH"' t "$HERE")
 state=$stub/state
 gw_db() { env PATH="$stub:$PATH" sh -c "$db_sh" db "$state" 2>&1; }
 make_db() { # make_db <migrations...|-> ("-" for no migrations table)
@@ -90,7 +90,7 @@ rm -f "$stub/systemctl.log"
 # shellcheck disable=SC2046
 make_db $(earlier 28); gw_db >/dev/null
 check "a part-way earlier chain moves aside" "$(moved)" moved
-check "the Gateway stops and starts on a fresh database" "$(grep -c 'orbit-hub' "$stub/systemctl.log")" 3
+check "the Hub stops and starts on a fresh database" "$(grep -c 'orbit-hub' "$stub/systemctl.log")" 3
 aside=("$state"/pre-schema-*/hub.db); check "the old database is kept aside" "${#aside[@]} $([ -f "${aside[0]}" ] && echo file)" "1 file"
 make_db -; gw_db >/dev/null; check "a rusqlite database moves aside" "$(moved)" moved
 make_db; gw_db >/dev/null; check "an empty migrations table moves aside" "$(moved)" moved

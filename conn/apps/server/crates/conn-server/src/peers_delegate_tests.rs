@@ -170,8 +170,8 @@ impl Server {
         (thread, token)
     }
 
-    /// A session the Orbit Gateway would hold here, made as Orbit makes it now: the
-    /// Technician (or the Node agent) issues it with this server's CLI under the held subject.
+    /// A session the Orbit Hub would hold here, made as Orbit makes it now: the
+    /// Orbit Agent (or the Node agent) issues it with this server's CLI under the held subject.
     fn held_session(&self, scopes: &[&str]) -> auth::IssuedSession {
         self.auth()
             .issue_session(auth::SessionRequest {
@@ -395,9 +395,9 @@ fn refusal(reply: &Value) -> (String, String) {
     )
 }
 
-/// An Orbit Gateway that answers this Node's session read for `environment` with `token` at
+/// An Orbit Hub that answers this Node's session read for `environment` with `token` at
 /// `url`, as Orbit does for an Orbit instance, a task copy or a linked Node.
-fn gateway(environment: String, url: String, token: String) -> OrbitAccess {
+fn hub(environment: String, url: String, token: String) -> OrbitAccess {
     let transport: Transport = Arc::new(move |_method, path| {
         let expected = format!(
             "/api/v1/conn/environments/{}/session",
@@ -475,7 +475,7 @@ async fn an_mcp_peer_link_session_from_orbit_is_refused_there() {
             auth::MCP_CLIENT_SESSION_TTL_MS,
         )
         .unwrap();
-    let orbit = gateway(there.id(), there.url.clone(), link.token.clone());
+    let orbit = hub(there.id(), there.url.clone(), link.token.clone());
     let here = Server::start("link-here", "Here", Some(orbit)).await;
     let (parent, token) = here.running_thread().await;
     assert_refused_there(&here, &token, &parent, &there).await;
@@ -498,7 +498,7 @@ async fn assert_refused_there(here: &Server, token: &str, parent: &str, there: &
 async fn a_read_only_session_is_refused_for_access_not_version() {
     let there = Server::start("ro-there", "There", None).await;
     let held = there.held_session(&["orchestration:read"]);
-    let orbit = gateway(there.id(), there.url.clone(), held.token.clone());
+    let orbit = hub(there.id(), there.url.clone(), held.token.clone());
     let here = Server::start("ro-here", "Here", Some(orbit)).await;
     let (_, token) = here.running_thread().await;
     let before = there.engine.shell_snapshot().await.unwrap()["threads"].clone();
@@ -512,9 +512,9 @@ async fn a_read_only_session_is_refused_for_access_not_version() {
     );
 }
 
-/// (b) Orbit's held session (CLI-issued under `orbit-held-session`), read from the Gateway by
+/// (b) Orbit's held session (CLI-issued under `orbit-held-session`), read from the Hub by
 /// the real resolver: for an Orbit instance and for a task copy, both of which Orbit registers
-/// with an admin session labeled "Orbit Gateway" (the Technician's host Station registration, a
+/// with an admin session labeled "Orbit Hub" (the Orbit Agent's host Conn Server registration, a
 /// copy's `clone-register`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_orbit_held_delegate_is_a_subagent_there() {
@@ -522,7 +522,7 @@ async fn an_orbit_held_delegate_is_a_subagent_there() {
         let there = Server::start(&format!("held-{kind}"), kind, None).await;
         let held = there.held_session(auth::STANDARD_SCOPES);
         assert_eq!(held.principal.subject, auth::SUBJECT_ORBIT_HELD, "{kind}");
-        let orbit = gateway(there.id(), there.url.clone(), held.token.clone());
+        let orbit = hub(there.id(), there.url.clone(), held.token.clone());
         let here = Server::start(&format!("held-{kind}-here"), "Here", Some(orbit)).await;
         let (parent, token) = here.running_thread().await;
         assert_child_is_a_subagent(&here, &token, &parent, &there).await;
@@ -537,7 +537,7 @@ async fn a_one_time_token_session_from_orbit_is_refused_there() {
     let there = Server::start("ott-there", "Beast", None).await;
     let session = there.one_time_session();
     assert_eq!(session.principal.subject, auth::SUBJECT_ONE_TIME_TOKEN);
-    let orbit = gateway(there.id(), there.url.clone(), session.token.clone());
+    let orbit = hub(there.id(), there.url.clone(), session.token.clone());
     let here = Server::start("ott-here", "Agent", Some(orbit)).await;
     let (parent, token) = here.running_thread().await;
     assert_refused_there(&here, &token, &parent, &there).await;
@@ -549,7 +549,7 @@ async fn a_one_time_token_session_from_orbit_is_refused_there() {
 async fn a_server_without_the_marker_refuses_before_any_thread() {
     let called: Arc<Mutex<Vec<String>>> = Arc::default();
     let old = old_server(called.clone()).await;
-    let orbit = gateway(OLD_ID.into(), old, "token".into());
+    let orbit = hub(OLD_ID.into(), old, "token".into());
     let here = Server::start("old-here", "Here", Some(orbit)).await;
     let (parent, token) = here.running_thread().await;
     let reply = mcp_call(
@@ -629,21 +629,21 @@ async fn old_server(called: Arc<Mutex<Vec<String>>>) -> String {
     format!("http://{addr}")
 }
 
-// ---- The held session read over real HTTP from a scripted Orbit Gateway ----
+// ---- The held session read over real HTTP from a scripted Orbit Hub ----
 
 const HOLD_ID: &str = "0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
 const OTHER_HOLD_ID: &str = "0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6b";
 /// A synthetic secret: it must never reach a reply, a log line or a stored error.
 const CANARY: &str = "canary-SECRET-d1e9c3";
 
-/// One scripted answer: status, body, and how long the Gateway waits before it.
+/// One scripted answer: status, body, and how long the Hub waits before it.
 type Answer = (u16, String, Duration);
 type Script = Arc<dyn Fn(&str, usize) -> Answer + Send + Sync>;
 
-/// An Orbit Gateway on loopback that answers each request from a script (by path and the
+/// An Orbit Hub on loopback that answers each request from a script (by path and the
 /// number of times that path was asked), and records every `(method, path)`. Reached through
 /// the Server's own held-session transport (`held_transport`), over real HTTP.
-struct ScriptedGateway {
+struct ScriptedHub {
     url: String,
     asked: Arc<Mutex<Vec<(String, String)>>>,
     script: Arc<Mutex<Script>>,
@@ -651,7 +651,7 @@ struct ScriptedGateway {
     nodes: Arc<Mutex<Vec<Value>>>,
 }
 
-impl ScriptedGateway {
+impl ScriptedHub {
     async fn start() -> Self {
         let asked: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let script: Arc<Mutex<Script>> = Arc::new(Mutex::new(Arc::new(|path: &str, _| {
@@ -730,12 +730,10 @@ impl ScriptedGateway {
         self.asked().iter().filter(|(_, p)| *p == path).count()
     }
 
-    /// This Gateway as the Server reaches it: the held-session transport, never a proxy.
+    /// This Hub as the Server reaches it: the held-session transport, never a proxy.
     fn orbit(&self) -> OrbitAccess {
         OrbitAccess {
-            gateway: crate::orbit_link::Gateway::new(
-                crate::orbit_link::held_transport(&self.url).unwrap(),
-            ),
+            hub: crate::orbit_link::Hub::new(crate::orbit_link::held_transport(&self.url).unwrap()),
             configured: true,
         }
     }
@@ -758,7 +756,7 @@ impl ScriptedGateway {
             assert_eq!(method, "GET", "{path}");
             assert!(
                 path == session || path.starts_with("/api/v1/operations/"),
-                "an unexpected Gateway request: {method} {path}"
+                "an unexpected Hub request: {method} {path}"
             );
         }
     }
@@ -779,14 +777,14 @@ fn now() -> Duration {
     Duration::ZERO
 }
 
-/// The held session as the deployed Gateway answers it.
+/// The held session as the deployed Hub answers it.
 fn held_session_json(environment: &str, url: &str, token: &str, expires_at: Value) -> String {
     json!({"data": {"environment_id": environment, "url": url, "token_type": "Bearer",
         "access_token": token, "expires_at": expires_at}})
     .to_string()
 }
 
-/// A `conn.session_hold` Operation as the deployed Gateway sends it: every field, a UUID id,
+/// A `conn.session_hold` Operation as the deployed Hub sends it: every field, a UUID id,
 /// `error_code`, and the Operation's own `error` text (which holds the canary: it must never
 /// be read).
 fn hold_json(id: &str, kind: &str, status: &str, error_code: Option<&str>) -> String {
@@ -828,13 +826,13 @@ async fn a_pending_held_session_is_followed_over_http_and_delegates() {
     let there = Server::start("hold-http-there", "There", None).await;
     let first = there.held_session(auth::STANDARD_SCOPES).token;
     let second = there.held_session(auth::STANDARD_SCOPES).token;
-    let gateway = ScriptedGateway::start().await;
+    let hub = ScriptedHub::start().await;
     let (id, url) = (there.id(), there.url.clone());
     let (session, hold) = (session_path(&id), hold_path(HOLD_ID));
     {
         let (id, url, first, second) = (id.clone(), url.clone(), first.clone(), second.clone());
         let (session, hold) = (session.clone(), hold.clone());
-        gateway.script(move |path, n| {
+        hub.script(move |path, n| {
             let answer = |status, body| (status, body, now());
             if path == session {
                 return match n {
@@ -860,14 +858,14 @@ async fn a_pending_held_session_is_followed_over_http_and_delegates() {
             }
         });
     }
-    let here = Server::start("hold-http-here", "Here", Some(gateway.orbit())).await;
+    let here = Server::start("hold-http-here", "Here", Some(hub.orbit())).await;
     let (parent, token) = here.running_thread().await;
     let started = std::time::Instant::now();
     assert_child_is_a_subagent(&here, &token, &parent, &there).await;
     let took = started.elapsed();
     // The delegate's own reads come first; the task's follower reads Orbit for each of its
     // calls after the delegate returned, so later requests are not counted.
-    let paths: Vec<String> = gateway.asked().into_iter().map(|(_, p)| p).collect();
+    let paths: Vec<String> = hub.asked().into_iter().map(|(_, p)| p).collect();
     assert_eq!(
         paths.get(..5),
         Some(
@@ -884,7 +882,7 @@ async fn a_pending_held_session_is_followed_over_http_and_delegates() {
     // 2 s after the pending 409, then 1 s and 1 s of `poll_after_seconds`.
     assert!(took >= Duration::from_secs(4), "{took:?}");
     assert!(took < Duration::from_secs(30), "{took:?}");
-    gateway.assert_only_held_reads(&id);
+    hub.assert_only_held_reads(&id);
 
     // Revoked there: the next delegate reads Orbit again, which now holds the second session.
     there
@@ -892,18 +890,12 @@ async fn a_pending_held_session_is_followed_over_http_and_delegates() {
         .logout(&first)
         .unwrap()
         .expect("a live session");
-    let reads = |gateway: &ScriptedGateway| {
-        gateway
-            .asked()
-            .iter()
-            .filter(|(_, p)| *p == session)
-            .count()
-    };
-    let mark = reads(&gateway);
+    let reads = |hub: &ScriptedHub| hub.asked().iter().filter(|(_, p)| *p == session).count();
+    let mark = reads(&hub);
     let reply = here.delegate(&token, &there).await;
     assert!(ok(&reply)["taskId"].is_string(), "{reply}");
-    assert!(reads(&gateway) > mark, "the delegate did not read Orbit");
-    gateway.assert_only_held_reads(&id);
+    assert!(reads(&hub) > mark, "the delegate did not read Orbit");
+    hub.assert_only_held_reads(&id);
     let text = reply.to_string();
     assert!(!text.contains(&first) && !text.contains(CANARY), "{text}");
 }
@@ -915,8 +907,8 @@ async fn a_pending_held_session_is_followed_over_http_and_delegates() {
 async fn held_session_refusals_end_the_delegate_over_http() {
     let there = Server::start("hold-refuse-there", "There", None).await;
     let held = there.held_session(auth::STANDARD_SCOPES).token;
-    let gateway = ScriptedGateway::start().await;
-    let here = Server::start("hold-refuse-here", "Here", Some(gateway.orbit())).await;
+    let hub = ScriptedHub::start().await;
+    let here = Server::start("hold-refuse-here", "Here", Some(hub.orbit())).await;
     let (_, token) = here.running_thread().await;
     let (id, url) = (there.id(), there.url.clone());
     let session = session_path(&id);
@@ -1096,7 +1088,7 @@ async fn held_session_refusals_end_the_delegate_over_http() {
     let before = thread_ids(&there).await;
     for (name, answer, requests, code, words) in cases {
         let answer = Arc::new(answer);
-        gateway.script(move |path, n| {
+        hub.script(move |path, n| {
             let (status, body) = answer(path, n);
             (status, body, now())
         });
@@ -1107,13 +1099,8 @@ async fn held_session_refusals_end_the_delegate_over_http() {
             !message.contains(CANARY) && !message.contains(&held),
             "{name}: {message}"
         );
-        assert_eq!(
-            gateway.asked().len(),
-            requests,
-            "{name}: {:?}",
-            gateway.asked()
-        );
-        gateway.assert_only_held_reads(&id);
+        assert_eq!(hub.asked().len(), requests, "{name}: {:?}", hub.asked());
+        hub.assert_only_held_reads(&id);
         assert!(
             crate::lock(&here.peers.fetching).is_empty(),
             "{name}: slot left"
@@ -1133,15 +1120,15 @@ async fn held_session_refusals_end_the_delegate_over_http() {
 }
 
 /// One deadline per caller over real HTTP: a repeated `409 conn.session_pending` and a hanging
-/// Gateway end at a caller's shorter limit; callers share one read; a waiter whose leader ran
+/// Hub end at a caller's shorter limit; callers share one read; a waiter whose leader ran
 /// out of its own shorter time reads again; and when every caller goes away the in-flight
 /// slot goes too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_session_deadlines_and_sharing_over_http() {
     let there = Server::start("hold-time-there", "There", None).await;
     let held = there.held_session(auth::STANDARD_SCOPES).token;
-    let gateway = ScriptedGateway::start().await;
-    let here = Server::start("hold-time-here", "Here", Some(gateway.orbit())).await;
+    let hub = ScriptedHub::start().await;
+    let here = Server::start("hold-time-here", "Here", Some(hub.orbit())).await;
     let peers = here.peers.clone();
     let (id, url) = (there.id(), there.url.clone());
     let session = session_path(&id);
@@ -1149,7 +1136,7 @@ async fn held_session_deadlines_and_sharing_over_http() {
     // Pending forever. The deadline includes HTTP latency, so a slow second
     // response can leave too little time for another full polling interval.
     let limit = Duration::from_secs(5);
-    gateway.script(|_, _| (409, refused_json("conn.session_pending", "again"), now()));
+    hub.script(|_, _| (409, refused_json("conn.session_pending", "again"), now()));
     let started = std::time::Instant::now();
     let error = peers
         .orbit_session_within(&id, None, Some(limit))
@@ -1159,7 +1146,7 @@ async fn held_session_deadlines_and_sharing_over_http() {
     let took = started.elapsed();
     assert!(error.message.contains("in time"), "{}", error.message);
     let interval = held_session::PENDING_INTERVAL;
-    let waits = match gateway.asked().len() {
+    let waits = match hub.asked().len() {
         2 => 1,
         3 => 2,
         reads => panic!("{reads} reads in {took:?}"),
@@ -1168,8 +1155,8 @@ async fn held_session_deadlines_and_sharing_over_http() {
     assert!(took + interval >= limit, "another retry fit after {took:?}");
     assert!(took <= limit + Duration::from_millis(500), "{took:?}");
 
-    // A Gateway that does not answer: the request is cut at the caller's limit.
-    gateway.script(|_, _| (200, String::new(), Duration::from_secs(30)));
+    // A Hub that does not answer: the request is cut at the caller's limit.
+    hub.script(|_, _| (200, String::new(), Duration::from_secs(30)));
     let started = std::time::Instant::now();
     let error = peers
         .orbit_session_within(&id, None, Some(Duration::from_secs(1)))
@@ -1187,7 +1174,7 @@ async fn held_session_deadlines_and_sharing_over_http() {
     // Concurrent callers share one read through the Operation.
     {
         let (id, url, held, session) = (id.clone(), url.clone(), held.clone(), session.clone());
-        gateway.script(move |path, n| {
+        hub.script(move |path, n| {
             if path == session && n == 0 {
                 (
                     202,
@@ -1213,14 +1200,14 @@ async fn held_session_deadlines_and_sharing_over_http() {
     while let Some(done) = set.join_next().await {
         assert_eq!(done.unwrap().unwrap(), Secret::new(held.clone()));
     }
-    assert_eq!(gateway.asked().len(), 3, "{:?}", gateway.asked());
+    assert_eq!(hub.asked().len(), 3, "{:?}", hub.asked());
     assert!(crate::lock(&peers.fetching).is_empty());
     peers.forget_orbit(&id);
 
     // A leader with a 1 s limit runs out; its waiter, with its own time left, reads again.
     {
         let (id, url, held) = (id.clone(), url.clone(), held.clone());
-        gateway.script(move |_, n| {
+        hub.script(move |_, n| {
             let delay = if n == 0 {
                 Duration::from_secs(3)
             } else {
@@ -1246,12 +1233,12 @@ async fn held_session_deadlines_and_sharing_over_http() {
     let leader = leader.await.unwrap().unwrap_err();
     assert!(leader.message.contains("in time"), "{}", leader.message);
     assert_eq!(waiter.await.unwrap().unwrap(), Secret::new(held.clone()));
-    assert_eq!(gateway.asked().len(), 2, "{:?}", gateway.asked());
+    assert_eq!(hub.asked().len(), 2, "{:?}", hub.asked());
     peers.forget_orbit(&id);
 
     // Every caller goes away mid-read: the slot goes with the last one, and a later call
     // reads afresh.
-    gateway.script(|_, _| (200, String::new(), Duration::from_secs(30)));
+    hub.script(|_, _| (200, String::new(), Duration::from_secs(30)));
     let callers: Vec<_> = (0..3)
         .map(|_| {
             let (peers, id) = (peers.clone(), id.clone());
@@ -1275,14 +1262,14 @@ async fn held_session_deadlines_and_sharing_over_http() {
     );
     {
         let (id, url, held) = (id.clone(), url.clone(), held.clone());
-        gateway.script(move |_, _| (200, held_session_json(&id, &url, &held, Value::Null), now()));
+        hub.script(move |_, _| (200, held_session_json(&id, &url, &held, Value::Null), now()));
     }
     assert_eq!(
         peers.resolve(&id).await.unwrap().token,
         Secret::new(held.clone())
     );
-    assert_eq!(gateway.asked().len(), 1);
-    gateway.assert_only_held_reads(&id);
+    assert_eq!(hub.asked().len(), 1);
+    hub.assert_only_held_reads(&id);
 }
 
 // ---- Orbit authorizes every outbound call (Phase 2B-4) ----
@@ -1361,17 +1348,17 @@ async fn a_saved_link_cannot_bypass_hub_denial() {
         .token;
     let warm = Server::start("bypass-warm", "Warm", None).await;
     let held = warm.held_session(auth::STANDARD_SCOPES).token;
-    let gateway = ScriptedGateway::start().await;
+    let hub = ScriptedHub::start().await;
     let withdrawn = Arc::new(AtomicBool::new(false));
     {
         let (denied, granted) = (session_path(&there.id()), session_path(&warm.id()));
         let (warm_id, warm_url, held, withdrawn) =
             (warm.id(), warm.url.clone(), held.clone(), withdrawn.clone());
-        gateway.script(move |path, _| {
+        hub.script(move |path, _| {
             if path == denied {
                 return node_access_refused();
             }
-            assert_eq!(path, granted, "an unexpected Gateway request");
+            assert_eq!(path, granted, "an unexpected Hub request");
             if withdrawn.load(std::sync::atomic::Ordering::SeqCst) {
                 return node_access_refused();
             }
@@ -1383,9 +1370,9 @@ async fn a_saved_link_cannot_bypass_hub_denial() {
         });
     }
     // The directory lists both: a directory row is not access.
-    gateway.list(&[&there, &warm]);
-    let here = Server::start("bypass-here", "Here", Some(gateway.orbit())).await;
-    gateway.list(&[&there, &warm]);
+    hub.list(&[&there, &warm]);
+    let here = Server::start("bypass-here", "Here", Some(hub.orbit())).await;
+    hub.list(&[&there, &warm]);
     store_link(&here.peers, &there, &saved).await;
     let stored = std::fs::read_to_string(legacy_file(&here.peers)).unwrap();
     let (parent, token) = here.running_thread().await;
@@ -1393,7 +1380,7 @@ async fn a_saved_link_cannot_bypass_hub_denial() {
     // ---- Cold: the saved link to a target Orbit refuses.
     let before = thread_ids(&there).await;
     let reply = here.delegate(&token, &there).await;
-    let reads = gateway.session_reads(&there.id());
+    let reads = hub.session_reads(&there.id());
     let after = thread_ids(&there).await;
     let refused = reply["result"]["isError"] == true;
     if !refused || reads != 1 || after != before {
@@ -1433,7 +1420,7 @@ async fn a_saved_link_cannot_bypass_hub_denial() {
 
     // ---- Local work stays local: an untargeted tool, or one aimed at this environment, reads
     // nothing from Orbit.
-    let mark = gateway.asked().len();
+    let mark = hub.asked().len();
     ok(&mcp_call(&here.url, &token, "conn_environment_read", json!({})).await);
     ok(&mcp_call(
         &here.url,
@@ -1442,7 +1429,7 @@ async fn a_saved_link_cannot_bypass_hub_denial() {
         json!({"environmentId": here.id()}),
     )
     .await);
-    assert_eq!(gateway.asked().len(), mark, "local work asked Orbit");
+    assert_eq!(hub.asked().len(), mark, "local work asked Orbit");
 
     // ---- Warm: one forwarded call through Orbit's held session, then Orbit withdraws access
     // while the target still takes that bearer.
@@ -1451,7 +1438,7 @@ async fn a_saved_link_cannot_bypass_hub_denial() {
         .call(read("conn_environment_read"))
         .await
         .expect("a call Orbit authorizes goes through");
-    assert_eq!(gateway.session_reads(&warm.id()), 1);
+    assert_eq!(hub.session_reads(&warm.id()), 1);
     withdrawn.store(true, std::sync::atomic::Ordering::SeqCst);
     ok(&mcp_call(&warm.url, &held, "conn_environment_read", json!({})).await);
     let mut through = 0;
@@ -1469,7 +1456,7 @@ async fn a_saved_link_cannot_bypass_hub_denial() {
             )),
         }
     }
-    let reads = gateway.session_reads(&warm.id());
+    let reads = hub.session_reads(&warm.id());
     if through > 0 || reads != 4 {
         defects.push(format!(
             "warm-session withdrawal: {through} of 3 calls after withdrawal went through; Orbit's session was read {} time(s) after withdrawal, want 3",
@@ -1492,10 +1479,10 @@ async fn a_saved_link_cannot_bypass_hub_denial() {
         defects.push(format!("the parent has subagents {rows}"));
     }
     let held_reads = [session_path(&there.id()), session_path(&warm.id())];
-    for (method, path) in gateway.asked() {
+    for (method, path) in hub.asked() {
         assert!(
             method == "GET" && held_reads.contains(&path),
-            "an unexpected Gateway request: {method} {path}"
+            "an unexpected Hub request: {method} {path}"
         );
     }
     assert!(defects.is_empty(), "{}", defects.join("\n"));
@@ -1509,12 +1496,12 @@ async fn a_saved_link_cannot_bypass_hub_denial() {
 async fn a_remote_task_rechecks_orbit_after_a_restart() {
     let there = Server::start("restart-there", "There", None).await;
     let held = there.held_session(auth::STANDARD_SCOPES).token;
-    let gateway = ScriptedGateway::start().await;
+    let hub = ScriptedHub::start().await;
     {
         let (id, url, held) = (there.id(), there.url.clone(), held.clone());
-        gateway.script(move |_, _| (200, held_session_json(&id, &url, &held, Value::Null), now()));
+        hub.script(move |_, _| (200, held_session_json(&id, &url, &held, Value::Null), now()));
     }
-    let here = Server::start("restart-here", "Here", Some(gateway.orbit())).await;
+    let here = Server::start("restart-here", "Here", Some(hub.orbit())).await;
     let here_id = here.id();
     let (parent, token) = here.running_thread().await;
     assert_child_is_a_subagent(&here, &token, &parent, &there).await;
@@ -1527,7 +1514,7 @@ async fn a_remote_task_rechecks_orbit_after_a_restart() {
     let reads = Arc::new(AtomicUsize::new(0));
     {
         let reads = reads.clone();
-        gateway.script(move |_, _| {
+        hub.script(move |_, _| {
             if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 (502, refused_json("conn.session_failed", "upstream"), now())
             } else {
@@ -1535,7 +1522,7 @@ async fn a_remote_task_rechecks_orbit_after_a_restart() {
             }
         });
     }
-    let here = Server::open(dir, "Here", Some(gateway.orbit())).await;
+    let here = Server::open(dir, "Here", Some(hub.orbit())).await;
     assert_eq!(here.id(), here_id, "the same state");
     here.mcp.start_remote_tasks();
     let mut rows = Value::Null;
@@ -1552,12 +1539,8 @@ async fn a_remote_task_rechecks_orbit_after_a_restart() {
     let result = row["result"].as_str().unwrap_or_default();
     assert!(result.contains("node access"), "{row}");
     assert!(!result.contains(CANARY) && !result.contains(&held), "{row}");
-    assert!(
-        gateway.session_reads(&there.id()) >= 2,
-        "{:?}",
-        gateway.asked()
-    );
-    gateway.assert_only_held_reads(&there.id());
+    assert!(hub.session_reads(&there.id()) >= 2, "{:?}", hub.asked());
+    hub.assert_only_held_reads(&there.id());
     // Nothing started there, and the child there was not interrupted: it still runs.
     assert_eq!(thread_ids(&there).await, threads);
     let projection = there
@@ -1575,15 +1558,10 @@ async fn a_remote_task_rechecks_orbit_after_a_restart() {
 
     // Another restart: the settled task is skipped and Orbit is not asked.
     let dir = here.stop().await;
-    gateway.script(|_, _| node_access_refused());
-    let here = Server::open(dir, "Here", Some(gateway.orbit())).await;
+    hub.script(|_, _| node_access_refused());
+    let here = Server::open(dir, "Here", Some(hub.orbit())).await;
     here.mcp.start_remote_tasks();
     tokio::time::sleep(Duration::from_millis(1_500)).await;
-    assert_eq!(
-        gateway.session_reads(&there.id()),
-        0,
-        "{:?}",
-        gateway.asked()
-    );
+    assert_eq!(hub.session_reads(&there.id()), 0, "{:?}", hub.asked());
     assert_eq!(subagents(&here, &parent).await, rows);
 }

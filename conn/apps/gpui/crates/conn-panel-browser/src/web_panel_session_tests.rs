@@ -536,7 +536,7 @@ fn a_close_that_outlasts_its_service_never_closes_the_new_services_session(
 }
 
 #[gpui_kit::test]
-fn dropping_a_panel_closes_its_session_unless_this_commander_detaches(cx: &mut TestAppContext) {
+fn dropping_a_panel_closes_its_session_unless_this_conn_mac_detaches(cx: &mut TestAppContext) {
     for detaching in [false, true] {
         let service = AutoService::new();
         install(cx, &service, None);
@@ -556,7 +556,7 @@ fn dropping_a_panel_closes_its_session_unless_this_commander_detaches(cx: &mut T
     }
 }
 
-/// The session an earlier Commander left for `panel` under `owner`, as the service holds it.
+/// The session an earlier Conn left for `panel` under `owner`, as the service holds it.
 fn left_session(
     cx: &mut TestAppContext,
     panel: WebPanelConfig,
@@ -1023,7 +1023,7 @@ fn ledger_on_disk(path: &std::path::Path) -> crate::panel_service::SessionLedger
     crate::panel_service::SessionLedger::load(path)
 }
 
-/// The reviewer's case: Cmd+Q left panel A's record (session 1) behind; the next Commander
+/// The reviewer's case: Cmd+Q left panel A's record (session 1) behind; the next Conn
 /// starts a fresh service, panel B opens first and gets session 1 again. Opening A must never
 /// attach to, or close, B's session: the stale record is dropped with the old service.
 #[gpui_kit::test]

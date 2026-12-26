@@ -10,7 +10,7 @@
 //!   swap limits opened, an Incus freeze, a plan of the resident memory, and a reclaim into swap. When the memory does
 //!   not fit in swap the container is stopped instead. A sleep that fails before the freeze swaps the upstream back.
 //! - Wake: read the planned memory back from swap, unfreeze (or boot a container that sleep stopped), write the
-//!   container's `instance.env` when the Gateway sent a newer one, wait until the web port answers, then swap the
+//!   container's `instance.env` when the Hub sent a newer one, wait until the web port answers, then swap the
 //!   upstream back to the container.
 
 use std::sync::OnceLock;
@@ -97,7 +97,7 @@ struct SleepParams {
     instance_id: u64,
     #[serde(default)]
     production: bool,
-    /// The address the Gateway records as the container's upstream. The sleep reserves it on the NIC first, so a
+    /// The address the Hub records as the container's upstream. The sleep reserves it on the NIC first, so a
     /// container that sleep stops boots with it again.
     #[serde(default)]
     address: Option<String>,
@@ -605,7 +605,7 @@ pub fn restore_autostart_if_running(
 
 /// Pure selection rule for startup/boot recovery: stopped development containers configured with `boot.autostart=false`
 /// that are not yet recorded in Caddy's `sleeping` map and not exempted by the Agent's `never_sleep` list need their
-/// routes moved to `wake.sock` and Gateway notified `asleep`.
+/// routes moved to `wake.sock` and Hub notified `asleep`.
 fn stopped_defaults_needing_recovery(
     containers: &[super::incus::ListedContainer],
     sleeping: &std::collections::BTreeMap<u64, Dial>,
@@ -625,7 +625,7 @@ fn stopped_defaults_needing_recovery(
 /// After a host reboot (or agent start), ensures any stopped non-exempt development default container with
 /// `boot.autostart=false` has its Caddy routes pointed at `wake.sock` (and recorded in `state.sleeping` for headless
 /// defaults too) and any stale freeze plan discarded, returning the recovered Instance IDs so the caller notifies the
-/// Gateway `asleep`.
+/// Hub `asleep`.
 pub fn reconcile_stopped_defaults(ctx: &Context) -> Result<Vec<u64>, String> {
     let sleeping = caddy::block_on(async {
         Ok::<_, String>(
@@ -679,7 +679,7 @@ pub fn reconcile_stopped_defaults(ctx: &Context) -> Result<Vec<u64>, String> {
 
 /// The sleep's order: `to_wake` (visits go to `wake.sock`), then `freeze`. When the freeze fails and the container
 /// still runs, `back` swaps the visits back to it; a container left frozen or stopped keeps the swap, so its next
-/// visit or the Gateway's rollback wake brings it back.
+/// visit or the Hub's rollback wake brings it back.
 fn sleep_with(
     to_wake: impl FnOnce() -> Result<(), String>,
     freeze: impl FnOnce() -> std::io::Result<orbit_power::Receipt>,
@@ -725,7 +725,7 @@ struct WakeParams {
     /// How long to wait for the web port; 30 seconds when absent.
     #[serde(default)]
     ready_seconds: Option<u64>,
-    /// The address the Gateway records as the container's upstream. A wake that boots the container reserves it on the
+    /// The address the Hub records as the container's upstream. A wake that boots the container reserves it on the
     /// NIC first and refuses (`instance.address_changed`) when the container comes up with another.
     #[serde(default)]
     address: Option<String>,
@@ -735,7 +735,7 @@ struct WakeParams {
     dev_env: Option<DevEnv>,
     /// Current websocket projection for an explicit wake; local wakes use the staged one.
     websocket_env: Option<InstanceEnv>,
-    /// True for internal Gateway lifecycle wakes (`deploy`, `setup`, `clone`, `destroy`), which should not count as
+    /// True for internal Hub lifecycle wakes (`deploy`, `setup`, `clone`, `destroy`), which should not count as
     /// explicit user activity.
     #[serde(default)]
     internal: bool,
@@ -768,7 +768,7 @@ fn yes() -> bool {
 pub enum Visitors {
     /// Swap them back to the container: visitors reach the app.
     Release,
-    /// Leave them as they are: the Gateway renders the Instance's stale Process units, then wakes it again to release
+    /// Leave them as they are: the Hub renders the Instance's stale Process units, then wakes it again to release
     /// visitors.
     Hold,
 }
@@ -1041,7 +1041,7 @@ pub(super) struct Wake<'a> {
 
 impl Wake<'_> {
     /// The start of a container its create is still making. The create picks the Mailpit itself, from the holder the
-    /// Gateway named with it: the node's stored target may be a holder that is gone by now.
+    /// Hub named with it: the node's stored target may be a holder that is gone by now.
     pub(super) const fn for_create() -> Wake<'static> {
         Wake {
             mail: false,
@@ -1070,7 +1070,7 @@ impl Wake<'_> {
     }
 }
 
-/// The running container holds `ip`, the address the Gateway records, and its NIC reserves it: a container that was
+/// The running container holds `ip`, the address the Hub records, and its NIC reserves it: a container that was
 /// running unpinned keeps it from now on. Refuses (`instance.address_changed`) a container that holds another address,
 /// which is not pinned, as the `app-dev` converge leaves it.
 fn check_address(project: &str, name: &str, ip: &str) -> Result<(), String> {
@@ -1408,7 +1408,7 @@ mod tests {
         assert!(parse::<WakeParams>(&json!({"instance_id": 3})).unwrap().web);
         let p: WakeParams = parse(&json!({"instance_id": 3, "address": "10.253.0.30"})).unwrap();
         assert_eq!(p.address.as_deref(), Some("10.253.0.30"));
-        // A field this agent does not know is ignored: a Gateway with a newer order shape still wakes it.
+        // A field this agent does not know is ignored: a Hub with a newer order shape still wakes it.
         assert!(parse::<WakeParams>(&json!({"instance_id": 3, "extra": 1})).is_ok());
         assert!(parse::<SleepParams>(&json!({"instance_id": 3, "route": false})).is_ok());
         let probe = |v: Value| parse::<WakeParams>(&v).unwrap().probe();

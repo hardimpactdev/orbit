@@ -12,11 +12,11 @@ use crate::panels::SurfaceVisibility;
 use crate::shell::DIVIDER_WIDTH_PX;
 
 use super::{
-    ConnApp, FilesSubscription, PRIMARY_NOT_READY, PanelOrigin, SeamDrag,
+    ConnMacApp, FilesSubscription, PRIMARY_NOT_READY, PanelOrigin, SeamDrag,
     TERMINAL_DRAWER_DEFAULT_PX, agent_panel_tab, clamp_terminal_drawer_height,
 };
 
-impl ConnApp {
+impl ConnMacApp {
     /// Whether the right panel is open, and whether a GPUI overlay covers it.
     pub(super) fn right_panel_visibility(&self) -> SurfaceVisibility {
         SurfaceVisibility {
@@ -571,7 +571,7 @@ impl ConnApp {
     /// Switches the active route powering external web-panel add-on `panel_id`, or resets it to
     /// its canonical default route when `next_url` is `None`.
     ///
-    /// Profile-owned routes take effect when the Gateway confirms the write.
+    /// Profile-owned routes take effect when the Hub confirms the write.
     pub(crate) fn set_panel_route(
         &mut self,
         panel_id: &str,

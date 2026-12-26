@@ -3,22 +3,22 @@ title: "Hub backups"
 description: "What the Hub's hourly encrypted backups cover, what they leave out, which keys to keep off the Hub, and what to check after a restore."
 ---
 
-The Gateway backs up the Hub's SQLite database every hour. It writes an encrypted copy to private S3 storage, so you can [restore the Hub onto a new host](/guides/restore-a-hub) when the old one is lost. This page sets the limits of that backup: how much data a restore can lose, what the backup does not hold, and what you must keep somewhere other than the Hub.
+The Hub backs up the Hub's SQLite database every hour. It writes an encrypted copy to private S3 storage, so you can [restore the Hub onto a new host](/guides/restore-a-hub) when the old one is lost. This page sets the limits of that backup: how much data a restore can lose, what the backup does not hold, and what you must keep somewhere other than the Hub.
 
 ## When backups run
 
-The serving Gateway takes its first backup 2 minutes after it starts, then one every hour. Backups run only when both of these are set up:
+The serving Hub takes its first backup 2 minutes after it starts, then one every hour. Backups run only when both of these are set up:
 
-- `ORBIT_HUB_BACKUP_KEY` is set in the Gateway's environment. It holds 32 random bytes, written as `base64:<base64>`, plain base64 or 64 hex digits. It is a separate key from `APP_KEY`.
+- `ORBIT_HUB_BACKUP_KEY` is set in the Hub's environment. It holds 32 random bytes, written as `base64:<base64>`, plain base64 or 64 hex digits. It is a separate key from `APP_KEY`.
 - Release artifact S3 storage is configured with `PUT /api/v1/release-artifact-storage`. Backups use the same private bucket as release artifacts.
 
 ```bash
 echo "base64:$(openssl rand -base64 32)"
 ```
 
-Without either one, the Gateway logs `hub backup disabled` once and takes no backups.
+Without either one, the Hub logs `hub backup disabled` once and takes no backups.
 
-Each backup copies the live database, refuses the copy unless SQLite's `PRAGMA integrity_check` returns `ok`, then encrypts it with AES-256-GCM under `ORBIT_HUB_BACKUP_KEY`. The Gateway uploads the encrypted database and an encrypted manifest, reads both back and compares their SHA-256 digests before it moves any pointer.
+Each backup copies the live database, refuses the copy unless SQLite's `PRAGMA integrity_check` returns `ok`, then encrypts it with AES-256-GCM under `ORBIT_HUB_BACKUP_KEY`. The Hub uploads the encrypted database and an encrypted manifest, reads both back and compares their SHA-256 digests before it moves any pointer.
 
 ## The latest and previous backups
 
@@ -29,23 +29,23 @@ The bucket holds one rolling pair of backups, and nothing older. For longer rete
 | `hub-backups/latest.json` | Pointer to the newest verified backup. |
 | `hub-backups/previous.json` | Pointer to the backup `latest` named before the newest one. |
 | `hub-backups/gen/<id>.db.enc` | The encrypted database. |
-| `hub-backups/gen/<id>.manifest.enc` | The encrypted manifest: the backup's ID, digests, size, the Gateway version that took it, and the serving node and address it ran as. |
+| `hub-backups/gen/<id>.manifest.enc` | The encrypted manifest: the backup's ID, digests, size, the Hub version that took it, and the serving node and address it ran as. |
 
-A backup ID is its UTC time and the SHA-256 of its encrypted database, such as `20261218T140000Z-3f2a…`. The two pointers are plain JSON. They name objects and digests only and hold no secret. A new backup becomes `latest` only after its upload is verified, and the old `latest` becomes `previous`. The Gateway then deletes every backup the two pointers no longer name.
+A backup ID is its UTC time and the SHA-256 of its encrypted database, such as `20261218T140000Z-3f2a…`. The two pointers are plain JSON. They name objects and digests only and hold no secret. A new backup becomes `latest` only after its upload is verified, and the old `latest` becomes `previous`. The Hub then deletes every backup the two pointers no longer name.
 
 ## How much data a restore can lose
 
 While backups succeed, a restore from `latest` loses at most the last hour of changes. That limit holds only while backups keep succeeding. A failed backup leaves both pointers unchanged and retries at the next hour, so every failed or skipped hour adds to what a restore loses.
 
-The Gateway logs `hub backup promoted` with the backup ID after each success, and `hub backup failed; retrying next hour` with the failed stage after each failure. It keeps the last attempt, success, backup ID and failure in its database and logs them as `hub backup status` when it starts. Watch for these lines: a stale `latest` means a restore loses more than an hour.
+The Hub logs `hub backup promoted` with the backup ID after each success, and `hub backup failed; retrying next hour` with the failed stage after each failure. It keeps the last attempt, success, backup ID and failure in its database and logs them as `hub backup status` when it starts. Watch for these lines: a stale `latest` means a restore loses more than an hour.
 
 ## What a backup leaves out
 
 A backup holds the Hub's SQLite database and nothing else. A restore does not bring back:
 
-- **The NATS JetStream store.** Orders, receipts, node presence and node state live in the broker's own file-backed store, outside the Hub database. Nodes put their presence and state again within seconds of reconnecting. The Gateway resumes its Operations from the database, but orders and receipts that only JetStream held are gone.
+- **The NATS JetStream store.** Orders, receipts, node presence and node state live in the broker's own file-backed store, outside the Hub database. Nodes put their presence and state again within seconds of reconnecting. The Hub resumes its Operations from the database, but orders and receipts that only JetStream held are gone.
 - **Changes made after the backup.** Everything the Hub recorded after the restored backup is lost, including access changes. See [Changes after the backup](#changes-after-the-backup).
-- **Secrets in the Gateway's environment.** `APP_KEY`, `ORBIT_NATS_SEED`, `ORBIT_HUB_BACKUP_KEY` and the S3 credentials are not in the backup. See [Keys to keep off the Hub](#keys-to-keep-off-the-hub).
+- **Secrets in the Hub's environment.** `APP_KEY`, `ORBIT_NATS_SEED`, `ORBIT_HUB_BACKUP_KEY` and the S3 credentials are not in the backup. See [Keys to keep off the Hub](#keys-to-keep-off-the-hub).
 
 ## Changes after the backup
 
@@ -60,16 +60,16 @@ A backup is useless without the keys that decrypt it and the secrets the restore
 | Secret | Why you need it |
 | --- | --- |
 | `ORBIT_HUB_BACKUP_KEY` | Decrypts the backup. Without it, no backup can be restored. |
-| Read-only S3 recovery credentials | Read the backup objects. Create an access key that can only read `hub-backups/`, separate from the read-write key the Gateway uses. |
-| `APP_KEY` | Decrypts every secret stored in the database, such as database passwords and Instance `.env` values. When it starts, the Gateway decrypts every stored secret with `APP_KEY`, then with each key in `APP_PREVIOUS_KEYS`. When no key reads a value, it refuses to start with `could not decrypt <table>.<column>`. A restored database always holds such values, at least the encrypted S3 credentials backups need, so a Gateway with the wrong `APP_KEY` does not start. |
+| Read-only S3 recovery credentials | Read the backup objects. Create an access key that can only read `hub-backups/`, separate from the read-write key the Hub uses. |
+| `APP_KEY` | Decrypts every secret stored in the database, such as database passwords and Instance `.env` values. When it starts, the Hub decrypts every stored secret with `APP_KEY`, then with each key in `APP_PREVIOUS_KEYS`. When no key reads a value, it refuses to start with `could not decrypt <table>.<column>`. A restored database always holds such values, at least the encrypted S3 credentials backups need, so a Hub with the wrong `APP_KEY` does not start. |
 | `ORBIT_NATS_SEED` | Derives the Hub's NATS keys, which the broker's authorization names. A different seed gives the Hub keys the broker does not accept. |
 
 ## After a restore
 
 A restored Hub needs a few checks before it serves normal traffic. The [restore guide](/guides/restore-a-hub#check-the-restored-hub) walks through them:
 
-1. **Serving identity.** The Gateway takes its serving node from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS`. At start it refuses only when that address belongs to a different node in the database, or when that node exists with a different WireGuard address. A new node name with a new address is not refused: the Gateway adds the new node and leaves the old Hub's node at its old address with its grants. `orbit-hub hub-restore` rewrites the restored record only when you pass `--serving-node` and `--serving-address`.
-2. **`APP_KEY`.** A start that fails with `could not decrypt <table>.<column>` means the Gateway does not have the `APP_KEY` the database was written with.
+1. **Serving identity.** The Hub takes its serving node from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS`. At start it refuses only when that address belongs to a different node in the database, or when that node exists with a different WireGuard address. A new node name with a new address is not refused: the Hub adds the new node and leaves the old Hub's node at its old address with its grants. `orbit-hub hub-restore` rewrites the restored record only when you pass `--serving-node` and `--serving-address`.
+2. **`APP_KEY`.** A start that fails with `could not decrypt <table>.<column>` means the Hub does not have the `APP_KEY` the database was written with.
 3. **`hub.orbit`.** The [VPN hub](/concepts/vpn#private-dns-answers) answers `hub.orbit` with the serving host's address. Check that it points at the new host.
 4. **NATS.** Check that nodes reconnect and report online.
 5. **Access changes.** Reapply [changes made after the backup](#changes-after-the-backup).

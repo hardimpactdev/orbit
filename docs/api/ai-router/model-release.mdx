@@ -5,14 +5,14 @@ openapi: "/openapi.json POST /api/v1/ai-router/models/release"
 description: "Move a model family to a new version on every machine."
 ---
 
-Use `POST /api/v1/ai-router/models/release` to choose the version a family runs. A newer model that the router offers does not move its family until you release it. Run the request from an [authenticated WireGuard peer with Gateway access](/api/overview#authentication).
+Use `POST /api/v1/ai-router/models/release` to choose the version a family runs. A newer model that the router offers does not move its family until you release it. Run the request from an [authenticated WireGuard peer with Hub access](/api/overview#authentication).
 
 ## Release a version
 
 Update the provider CLIs on your machines first. An older CLI refuses a model it does not know. Then [list the models](/api/ai-router/model-list) and find a row in `catalog.models` with the desired `provider` and `family`.
 
 ```bash
-curl -sS -X POST "$GATEWAY/api/v1/ai-router/models/release" \
+curl -sS -X POST "$HUB/api/v1/ai-router/models/release" \
   --json '{"provider":"codex","family":"astra","model":"gpt-6.10-astra"}'
 ```
 
@@ -54,7 +54,7 @@ A refusal leaves the catalog, the pins and the released versions unchanged. Erro
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden browser origin or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden browser origin or missing Hub access. |
 | `409` | `extension.disabled`, `ai_router.disabled` | The extension is off or AI Router has no setup. |
 | `409` | `extension.busy` | Another writer holds the lock. |
 | `422` | `validation.failed` | Invalid fields, an unknown model, or a model from another family or provider. |

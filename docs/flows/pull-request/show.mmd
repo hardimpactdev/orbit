@@ -7,11 +7,11 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   %% lane GH icon=cloud pill=external tone=green
   participant C as HTTP<br/>Conn Desktop · iOS · API client
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>projects · pull_requests
   participant GH as GitHub<br/>GraphQL & REST API
   C->>G: Read PR view<br/>GET /api/v1/pull-requests/{project}/{number}?view=detail|activity|diff|file_contents
-  Note over G: Check WireGuard peer, Gateway access & params<br/>403 · 422
+  Note over G: Check WireGuard peer, Hub access & params<br/>403 · 422
   G->>D: Resolve Project by slug & verify GitHub App source
   alt Project unknown or not GitHub App
     G--xC: 404 not_found · 422 validation.failed

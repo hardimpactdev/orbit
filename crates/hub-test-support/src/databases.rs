@@ -1,4 +1,4 @@
-//! Database fixtures shared by resource and Gateway integration tests.
+//! Database fixtures shared by resource and Hub integration tests.
 use crate::{TestState, call, finished};
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
@@ -12,20 +12,20 @@ use serde_json::{Value, json};
 pub async fn active_database() -> i64 {
     db::insert_node("db", "h", &["database".into()], Utc::now())
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     db::set_role("db", "database", "active", Utc::now())
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     orbit_hub_core::presence::test_seen("db", "0.1.0", Utc::now())
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     let server = ddb::upsert_server("pg", "pgsql", "db", "18", 5432, Utc::now())
         .await
-        .expect("valid Gateway test fixture")
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture")
+        .expect("valid Hub test fixture");
     ddb::set_server_active(server, "10.0.0.5", None, Utc::now())
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     let id = ddb::insert_database(
         &ddb::NewDatabase {
             slug: "shop",
@@ -40,11 +40,11 @@ pub async fn active_database() -> i64 {
         Utc::now(),
     )
     .await
-    .expect("valid Gateway test fixture")
-    .expect("valid Gateway test fixture");
+    .expect("valid Hub test fixture")
+    .expect("valid Hub test fixture");
     ddb::set_database_status(id, "active", Utc::now())
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     id
 }
 
@@ -54,11 +54,11 @@ pub async fn reachable_database(s: &crate::TestState) -> i64 {
     let key = s
         .bus
         .agent()
-        .expect("valid Gateway test fixture")
+        .expect("valid Hub test fixture")
         .seal_key("db");
     db::record_seal_key("db", &key)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     id
 }
 
@@ -94,31 +94,31 @@ pub async fn active_agent_pg_server(agent: &orbit_hub_core::bus::fake::Agent) ->
     let now = Utc::now();
     db::insert_node("db", "10.0.0.5", &["database".into()], now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     db::set_role("db", "database", "active", now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     db::record_seal_key("db", &agent.seal_key("db"))
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     orbit_hub_core::presence::test_seen("db", "0.1.0", now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     let pg_server = ddb::upsert_server("pg", "pgsql", "db", "18", 5432, now)
         .await
-        .expect("valid Gateway test fixture")
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture")
+        .expect("valid Hub test fixture");
     ddb::root_password(pg_server, "pg-admin-secret")
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     ddb::set_server_active(pg_server, "10.0.0.5", Some("10.253.0.1"), now)
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     pg_server
 }
 
 pub async fn pg_with_instance(s: &TestState) -> i64 {
-    let agent = s.bus.agent().expect("valid Gateway test fixture").clone();
+    let agent = s.bus.agent().expect("valid Hub test fixture").clone();
     active_agent_pg_server(&agent).await;
     crate::instance_on("db", "shop", "laravel-app", "active").await
 }
@@ -128,9 +128,7 @@ pub async fn create(s: &TestState, body: Value) -> Value {
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     finished(
         s,
-        res["data"]["id"]
-            .as_str()
-            .expect("valid Gateway test fixture"),
+        res["data"]["id"].as_str().expect("valid Hub test fixture"),
     )
     .await
 }
@@ -146,9 +144,7 @@ pub async fn destroy(s: &TestState, slug: &str) -> Value {
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     finished(
         s,
-        res["data"]["id"]
-            .as_str()
-            .expect("valid Gateway test fixture"),
+        res["data"]["id"].as_str().expect("valid Hub test fixture"),
     )
     .await
 }

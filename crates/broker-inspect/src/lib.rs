@@ -1,8 +1,8 @@
 //! The read-only host read of an installed `nats-server`: its systemd unit file, its main process and the config it
 //! reads, its TCP listeners and any other process on the broker's ports, and the owner of its `JetStream` store.
 //!
-//! The `nats` role's Technician answers the Hub's `nats.inspect` call with [`inspect`], and the Hub's own
-//! `orbit-hub broker-adopt` reads a broker on the serving host itself, which runs no Technician, with the same
+//! The `nats` role's Orbit Agent answers the Hub's `nats.inspect` call with [`inspect`], and the Hub's own
+//! `orbit-hub broker-adopt` reads a broker on the serving host itself, which runs no Orbit Agent, with the same
 //! function. Everything here reads files under `/etc`, the store and `/proc`; nothing writes, signals or starts
 //! anything. A [`BrokerInspection`] holds public facts only: SHA-256 digests stand for files, and secret-bearing
 //! command-line values read `[REDACTED]`.

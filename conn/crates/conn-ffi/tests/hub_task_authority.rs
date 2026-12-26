@@ -1,5 +1,5 @@
 //! The phone sees Hub's task actions and review approval exactly as Hub sent them: the real shared
-//! decoder reads a fake Gateway, and every iPhone projection (list summary, detail, receipt row,
+//! decoder reads a fake Hub, and every iPhone projection (list summary, detail, receipt row,
 //! Tasks tab row) carries the same actions and approval identity with no local availability filter.
 //!
 //! The assertions compare the serialized `hub` value so this file compiles against older bindings.
@@ -15,9 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use conn_ffi::{FfiPhoneTasks, FfiTaskDetail, FfiTaskSummary, phone_tasks_view, task_receipt_row};
 use conn_orbit::OrbitTasksClient;
-use conn_orbit::gateway::{
-    GatewayError, GatewayMethod, GatewayRequest, GatewayResponse, GatewayTransport,
-};
+use conn_orbit::hub::{HubError, HubMethod, HubRequest, HubResponse, HubTransport};
 use conn_orbit::tasks::TasksListQuery;
 use futures::executor::block_on;
 use futures::future::BoxFuture;
@@ -27,14 +25,14 @@ const FIXTURE: &str = include_str!("../../conn-orbit/testdata/task_hub_review.js
 const APPROVAL: &str = "a4c2e7f1-93b8-4d6a-b5e0-2f71c8d94a3e";
 const NOW_MS: i64 = 1_797_000_000_000;
 
-/// A Gateway that answers `/tasks`, `/tasks/{id}` and `/instances`, and records every request.
+/// A Hub that answers `/tasks`, `/tasks/{id}` and `/instances`, and records every request.
 #[derive(Default)]
-struct FakeGateway {
+struct FakeHub {
     tasks: Mutex<Vec<Value>>,
-    requests: Mutex<Vec<GatewayRequest>>,
+    requests: Mutex<Vec<HubRequest>>,
 }
 
-impl FakeGateway {
+impl FakeHub {
     fn with(tasks: Vec<Value>) -> Arc<Self> {
         Arc::new(Self {
             tasks: Mutex::new(tasks),
@@ -46,7 +44,7 @@ impl FakeGateway {
         *self.tasks.lock().unwrap() = tasks;
     }
 
-    fn answer(&self, request: &GatewayRequest) -> Value {
+    fn answer(&self, request: &HubRequest) -> Value {
         let tasks = self.tasks.lock().unwrap().clone();
         match request.path.as_str() {
             "/tasks" => json!({ "data": tasks, "meta": { "next_cursor": null } }),
@@ -74,7 +72,7 @@ impl FakeGateway {
 
     fn assert_read_only(&self) {
         for request in self.requests.lock().unwrap().iter() {
-            assert_eq!(request.method, GatewayMethod::Get, "{request:?}");
+            assert_eq!(request.method, HubMethod::Get, "{request:?}");
             assert!(request.body.is_none(), "{request:?}");
             assert!(
                 request.path == "/tasks"
@@ -86,14 +84,11 @@ impl FakeGateway {
     }
 }
 
-impl GatewayTransport for FakeGateway {
-    fn send(
-        &self,
-        request: GatewayRequest,
-    ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+impl HubTransport for FakeHub {
+    fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         let body = self.answer(&request).to_string();
         self.requests.lock().unwrap().push(request);
-        Box::pin(async move { Ok(GatewayResponse { status: 200, body }) })
+        Box::pin(async move { Ok(HubResponse { status: 200, body }) })
     }
 }
 
@@ -113,7 +108,7 @@ fn expected(actions: &[&str], approval: Option<&str>) -> Value {
     json!({
         "power": "Awake",
         "setup": "Ready",
-        "station": "Usable",
+        "conn_server": "Usable",
         "available_actions": actions,
         "review_approval_id": approval,
     })
@@ -165,8 +160,8 @@ fn phone_hub(client: &OrbitTasksClient, id: i64) -> Value {
 
 #[test]
 fn phone_receives_every_hub_action_and_the_exact_approval() {
-    let gateway = FakeGateway::with(vec![review_task()]);
-    let client = OrbitTasksClient::new(gateway.clone());
+    let hub = FakeHub::with(vec![review_task()]);
+    let client = OrbitTasksClient::new(hub.clone());
     assert_eq!(
         phone_hub(&client, 7312),
         expected(&["Complete", "Cancel", "RequestChanges"], Some(APPROVAL))
@@ -183,7 +178,7 @@ fn phone_receives_every_hub_action_and_the_exact_approval() {
         detail.brief,
         "Return 404, not 500, when the Project is missing."
     );
-    gateway.assert_read_only();
+    hub.assert_read_only();
 }
 
 #[test]
@@ -210,8 +205,8 @@ fn phone_follows_hub_where_the_old_filter_disagreed() {
             t["hub"]["review_approval_id"] = Value::Null;
         }),
     ];
-    let gateway = FakeGateway::with(tasks);
-    let client = OrbitTasksClient::new(gateway.clone());
+    let hub = FakeHub::with(tasks);
+    let client = OrbitTasksClient::new(hub.clone());
     assert_eq!(
         phone_hub(&client, 7312),
         expected(&["Start", "Cancel"], None)
@@ -221,7 +216,7 @@ fn phone_follows_hub_where_the_old_filter_disagreed() {
         expected(&["MoveToTodo", "Cancel"], None)
     );
     assert_eq!(phone_hub(&client, 7321), expected(&["Cancel"], None));
-    gateway.assert_read_only();
+    hub.assert_read_only();
 }
 
 #[test]
@@ -263,8 +258,8 @@ fn phone_keeps_absent_approval_empty_actions_and_ignores_unknown_ones() {
             });
         }),
     ];
-    let gateway = FakeGateway::with(tasks);
-    let client = OrbitTasksClient::new(gateway.clone());
+    let hub = FakeHub::with(tasks);
+    let client = OrbitTasksClient::new(hub.clone());
     let offered = ["Complete", "Cancel", "RequestChanges"];
     assert_eq!(phone_hub(&client, 7313), expected(&offered, None));
     assert_eq!(phone_hub(&client, 7314), expected(&offered, None));
@@ -279,31 +274,31 @@ fn phone_keeps_absent_approval_empty_actions_and_ignores_unknown_ones() {
         phone_hub(&client, 7341),
         expected(&["Complete", "Cancel"], None)
     );
-    gateway.assert_read_only();
+    hub.assert_read_only();
 }
 
 #[test]
 fn phone_drops_stale_actions_and_approval_after_hub_changes() {
-    let gateway = FakeGateway::with(vec![review_task()]);
-    let client = OrbitTasksClient::new(gateway.clone());
+    let hub = FakeHub::with(vec![review_task()]);
+    let client = OrbitTasksClient::new(hub.clone());
     assert_eq!(
         phone_hub(&client, 7312),
         expected(&["Complete", "Cancel", "RequestChanges"], Some(APPROVAL))
     );
 
-    gateway.replace(vec![task(7312, |t| {
+    hub.replace(vec![task(7312, |t| {
         t["hub"]["available_actions"] = json!(["cancel"]);
         t["hub"]["review_approval_id"] = Value::Null;
     })]);
     assert_eq!(phone_hub(&client, 7312), expected(&["Cancel"], None));
 
     let renewed = "e81d5b3a-0c47-4f29-9a6e-d2b4c7f8a105";
-    gateway.replace(vec![task(7312, |t| {
+    hub.replace(vec![task(7312, |t| {
         t["hub"]["review_approval_id"] = json!(renewed);
     })]);
     assert_eq!(
         phone_hub(&client, 7312),
         expected(&["Complete", "Cancel", "RequestChanges"], Some(renewed))
     );
-    gateway.assert_read_only();
+    hub.assert_read_only();
 }

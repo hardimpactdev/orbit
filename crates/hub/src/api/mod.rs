@@ -10,8 +10,8 @@ pub(crate) mod converge;
 pub use orbit_hub_databases::api::databases;
 pub(crate) mod extensions;
 pub use orbit_hub_nodes::api::firewall_rules;
-mod gateway;
-mod gateway_releases;
+mod hub;
+mod hub_releases;
 mod release_pipelines;
 mod release_storage;
 pub use orbit_hub_projects::api::ci_inventory;
@@ -108,15 +108,15 @@ pub fn routes(route: &mut Router) {
     let mut operations = Vec::new();
     let mut api = Api::new(route, &mut operations, "");
     api.get("hub:health", "/health", async || {
-        Json(crate::gateway_release::Health {
+        Json(crate::hub_release::Health {
             status: "ok".into(),
-            version: crate::gateway_release::VERSION.into(),
+            version: crate::hub_release::VERSION.into(),
         })
     });
     api.http_only("hub:health");
     // These routes authenticate independently of the peer API. None accepts an Instance caller.
     route.middleware(refuse_instance_caller).group(|route| {
-        crate::gateway_release::macos_signing::routes(route);
+        crate::hub_release::macos_signing::routes(route);
         route.prefix(PREFIX).group(|route| {
             github::public_routes(&mut Api::new(route, &mut operations, PREFIX));
         });
@@ -131,7 +131,7 @@ pub fn routes(route: &mut Router) {
             api.get(
                 "hub:agent-asset:download",
                 orbit_hub_core::release_assets::DOWNLOAD_ROUTE,
-                crate::gateway_release::agent_assets::download,
+                crate::hub_release::agent_assets::download,
             );
             api.http_only("hub:agent-asset:download");
             github_oauth::callback_routes(api);
@@ -149,8 +149,8 @@ pub fn routes(route: &mut Router) {
             annotations::routes(route);
             clusters::routes(route);
             realtime::routes(route);
-            gateway::routes(route);
-            gateway_releases::routes(route);
+            hub::routes(route);
+            hub_releases::routes(route);
             release_pipelines::routes(route);
             release_storage::routes(route);
             github::routes(route);
@@ -282,21 +282,18 @@ async fn authorize_caller(state: &AppState, request: &Request) -> ApiResult<()> 
             "Cross-origin browser requests are forbidden.",
         ));
     }
-    let scope = request
-        .current_route()
-        .map_or(access::Scope::Gateway, |route| {
-            let operation = operation(request.method(), route.uri());
-            if operation.is_some_and(|op| op.peer) {
-                access::Scope::Peer
-            } else if operation.is_some_and(|op| op.extension.is_some())
-                && let Some((_, project)) =
-                    route.params().iter().find(|(name, _)| name == "project")
-            {
-                access::Scope::Project(project.clone())
-            } else {
-                access::scope(request.method(), route.uri(), route.params())
-            }
-        });
+    let scope = request.current_route().map_or(access::Scope::Hub, |route| {
+        let operation = operation(request.method(), route.uri());
+        if operation.is_some_and(|op| op.peer) {
+            access::Scope::Peer
+        } else if operation.is_some_and(|op| op.extension.is_some())
+            && let Some((_, project)) = route.params().iter().find(|(name, _)| name == "project")
+        {
+            access::Scope::Project(project.clone())
+        } else {
+            access::scope(request.method(), route.uri(), route.params())
+        }
+    });
     require_access(state, caller, &scope).await
 }
 
@@ -327,8 +324,8 @@ pub(crate) fn request_origin_allowed(
 ///
 /// A browser cannot hide where a request comes from: it sets `Sec-Fetch-Site`, sends `Origin` on every request that
 /// changes records, and names the page's host in `Host`. DNS rebinding makes a foreign page same-origin with the
-/// Gateway's address, so `Origin` and `Sec-Fetch-Site` agree with `Host` there. The `Host` itself gives it away: it is
-/// not one of the Gateway's names. `forwarded` is true when a trusted proxy supplied the request scheme.
+/// Hub's address, so `Origin` and `Sec-Fetch-Site` agree with `Host` there. The `Host` itself gives it away: it is
+/// not one of the Hub's names. `forwarded` is true when a trusted proxy supplied the request scheme.
 fn origin_allowed(
     hosts: &crate::access::HubHosts,
     headers: &axum::http::HeaderMap,
@@ -428,7 +425,7 @@ mod origin_tests {
     }
 
     #[test]
-    fn requests_to_the_gateways_own_names_and_addresses_pass() {
+    fn requests_to_the_hubs_own_names_and_addresses_pass() {
         // Agents and scripts: a host, no browser headers.
         assert!(allowed(&[("host", "10.44.0.1:8080")], false));
         for host in ["hub.orbit", "gateway.orbit"] {
@@ -480,7 +477,7 @@ mod origin_tests {
 
     #[test]
     fn a_rebound_host_is_refused_even_when_the_browser_calls_it_same_origin() {
-        // After rebinding, the attacker's page is same-origin with the Gateway's address: a read has no Origin.
+        // After rebinding, the attacker's page is same-origin with the Hub's address: a read has no Origin.
         assert!(!allowed(
             &[
                 ("host", "attacker.example:8080"),
@@ -499,7 +496,7 @@ mod origin_tests {
         ));
         // An older browser sends no Sec-Fetch-Site at all.
         assert!(!allowed(&[("host", "attacker.example:8080")], false));
-        // Names that only resemble the Gateway's.
+        // Names that only resemble the Hub's.
         for host in ["gateway.orbit.attacker.example", "evil.gateway.orbit"] {
             assert!(!allowed(&[("host", host)], false), "{host}");
         }

@@ -1,7 +1,7 @@
 import XCTest
 @testable import Conn
 
-/// The app shows the Commander identity, keeps its Conn bundle identifier and opens both `orbit://` and
+/// The app shows the Conn identity, keeps its Conn bundle identifier and opens both `orbit://` and
 /// `conn://` links.
 final class AppMetadataTests: XCTestCase {
     #if DEBUG && targetEnvironment(simulator)
@@ -16,7 +16,7 @@ final class AppMetadataTests: XCTestCase {
         get throws { try XCTUnwrap(Bundle(for: CoreStore.self).infoDictionary) }
     }
 
-    func testDisplayNameIsCommander() throws {
+    func testDisplayNameIsConnMac() throws {
         XCTAssertEqual(try info["CFBundleDisplayName"] as? String, "Commander")
     }
 
@@ -30,7 +30,7 @@ final class AppMetadataTests: XCTestCase {
         XCTAssertEqual(Set(schemes), ["orbit", "conn"])
     }
 
-    func testUsageDescriptionsNameCommanderAndFactory() throws {
+    func testUsageDescriptionsNameConnMacAndFactory() throws {
         let info = try info
         XCTAssertEqual(info["NSLocalNetworkUsageDescription"] as? String,
                        "Commander connects to your Factory on the local network.")

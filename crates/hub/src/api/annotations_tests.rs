@@ -10,7 +10,7 @@ use chrono::Utc;
 use laravel::Application;
 use serde_json::{Value, json};
 
-use crate::api::tests::{GatewayRequests, record_serving};
+use crate::api::tests::{HubRequests, record_serving};
 use crate::db::{self, conn as cdb, projects::ProjectTarget};
 
 pub(super) const MAC: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 20));
@@ -938,10 +938,10 @@ async fn changes(state: &crate::api::tests::TestState) -> (i64, usize) {
 
 /// Completion finishes a claim with its trimmed summary and replays a `done` annotation unchanged; only the named
 /// holder may finish it, and the owner without a claimant ends whichever claim it holds. Release gives the claim back
-/// with Station's summary and question semantics and replays a `todo` annotation unchanged. Each committed change
+/// with Conn Server's summary and question semantics and replays a `todo` annotation unchanged. Each committed change
 /// advances the change log once and queues one `annotation.invalidated`; a replay or refusal does neither.
 #[laravel::test(app = crate::app::testing)]
-async fn completion_and_release_follow_station_semantics(app: Application) {
+async fn completion_and_release_follow_conn_server_semantics(app: Application) {
     fleet().await;
     let s = crate::api::tests::state(&app).await;
     let (_, created) = create(

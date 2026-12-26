@@ -1,5 +1,5 @@
 // The iPhone WebKit transport (`window.webkit.messageHandlers.connPanel`, `3L-2`): every PR read
-// and write goes through Hub `api.send`, Station-only extras degrade, and the page never holds or
+// and write goes through Hub `api.send`, Conn Server-only extras degrade, and the page never holds or
 // sends a credential. The desktop loopback transport is checked alongside so it stays unchanged.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -16,7 +16,7 @@ import {
   hubLookupPullRequest,
   hubPullRequestWrite,
   hubShowPullRequestView,
-  orbitGatewayRequest,
+  orbitHubRequest,
   resolveHubProjectSlug,
   subscribeConnEvents,
   WEBKIT_MAX_CONCURRENT,
@@ -93,7 +93,7 @@ function installWebKit(search = ""): void {
 }
 
 const WEBKIT: ConnPanelBridgeConfig = webkitBridgeConfig();
-const LOOPBACK: ConnPanelBridgeConfig = { url: "http://127.0.0.1:4100", token: "station-secret" };
+const LOOPBACK: ConnPanelBridgeConfig = { url: "http://127.0.0.1:4100", token: "conn-server-secret" };
 
 beforeEach(() => {
   installWebKit();
@@ -137,7 +137,7 @@ describe("iPhone WebKit transport detection", () => {
     expect(bridges).toEqual([{ url: "", token: "", transport: "webkit" }]);
     expect(bridgeCapabilities(bridges[0])).toEqual({
       transport: "webkit",
-      stationRpc: false,
+      connServerRpc: false,
       hostActions: false,
       liveEvents: false,
     });
@@ -148,7 +148,7 @@ describe("iPhone WebKit transport detection", () => {
     const bridges: ConnPanelBridgeConfig[] = [];
     bootstrapConnPanel({ onBridge: (b) => bridges.push(b), onContext: () => {}, tools: () => [] })();
     expect(bridges).toEqual([{ url: "http://127.0.0.1:4100", token: "t0k" }]);
-    expect(bridgeCapabilities(bridges[0]).stationRpc).toBe(true);
+    expect(bridgeCapabilities(bridges[0]).connServerRpc).toBe(true);
   });
 
   test("bridge configs compare by transport as well as URL and token", () => {
@@ -234,7 +234,7 @@ describe("Hub reads over the iPhone handler", () => {
     ]);
   });
 
-  test("diff pages stay on the Hub view, not Station's /conn/pull-requests/diff", async () => {
+  test("diff pages stay on the Hub view, not Conn Server's /conn/pull-requests/diff", async () => {
     harness.respond = () =>
       reply(200, { data: { data: { patch: "", truncated: false, nextCursor: null } } });
     await hubShowPullRequestView(WEBKIT, "hauzer", 140, "diff", { cursor: "c2" });
@@ -353,16 +353,16 @@ describe("iPhone concurrency and credentials", () => {
       const headerNames = Object.keys(req.headers ?? {}).map((h) => h.toLowerCase());
       expect(headerNames.some((h) => ["authorization", "cookie", "proxy-authorization", "x-api-key"].includes(h))).toBe(false);
       expect(req.url).not.toMatch(/token|access_token|auth=/i);
-      expect(JSON.stringify(req)).not.toMatch(/Bearer|station-secret/);
+      expect(JSON.stringify(req)).not.toMatch(/Bearer|conn-server-secret/);
       expect(typeof req.timeoutMs).toBe("number");
     }
   });
 });
 
-// ─── Station-only extras ────────────────────────────────────────────────────
+// ─── Conn Server-only extras ────────────────────────────────────────────────────
 
-describe("Station-only extras degrade on iPhone", () => {
-  test("Station RPC (thread context, reviewers, labels, viewed files) rejects as unsupported without a request", async () => {
+describe("Conn Server-only extras degrade on iPhone", () => {
+  test("Conn Server RPC (thread context, reviewers, labels, viewed files) rejects as unsupported without a request", async () => {
     for (const method of [
       "orchestration.getThreadProjection",
       "pullRequests.reviewerCandidates",
@@ -375,7 +375,7 @@ describe("Station-only extras degrade on iPhone", () => {
     expect(harness.posted).toHaveLength(0);
   });
 
-  test("no Station SSE stream is opened", () => {
+  test("no Conn Server SSE stream is opened", () => {
     const stop = subscribeConnEvents(WEBKIT, () => {});
     stop();
     expect(fetchCalls).toHaveLength(0);
@@ -390,10 +390,10 @@ describe("Station-only extras degrade on iPhone", () => {
     expect(fetchCalls).toHaveLength(0);
   });
 
-  test("DetailView hides reviewer and label pickers, viewed toggles and prompt actions without Station", () => {
+  test("DetailView hides reviewer and label pickers, viewed toggles and prompt actions without Conn Server", () => {
     const render = (extras: boolean, tab: "description" | "checks" | "timeline" | "code") =>
       renderToStaticMarkup(
-        createElement(DetailView, detailProps(tab, { stationExtras: extras, canSendPrompt: extras })),
+        createElement(DetailView, detailProps(tab, { connServerExtras: extras, canSendPrompt: extras })),
       );
     const desktop = render(true, "description");
     expect(desktop).toContain('aria-label="Edit labels"');
@@ -423,7 +423,7 @@ describe("Station-only extras degrade on iPhone", () => {
 // ─── Desktop regression ─────────────────────────────────────────────────────
 
 describe("desktop loopback transport is unchanged", () => {
-  test("Hub requests still go through Station /api/send with the loopback bearer token", async () => {
+  test("Hub requests still go through Conn Server /api/send with the loopback bearer token", async () => {
     delete g.window;
     g.fetch = ((url: string, init?: RequestInit) => {
       fetchCalls.push({ url, init });
@@ -435,7 +435,7 @@ describe("desktop loopback transport is unchanged", () => {
     expect(entry.projectSlug).toBe("hauzer");
     expect(fetchCalls[0].url).toBe("http://127.0.0.1:4100/api/send");
     const headers = fetchCalls[0].init?.headers as Record<string, string>;
-    expect(headers.Authorization).toBe("Bearer station-secret");
+    expect(headers.Authorization).toBe("Bearer conn-server-secret");
     const sent = JSON.parse(String(fetchCalls[0].init?.body));
     expect(sent.method).toBe("GET");
     expect(sent.url).toBe(
@@ -466,8 +466,8 @@ describe("desktop loopback transport is unchanged", () => {
       return Promise.resolve(new Response(JSON.stringify({ status: 200, body: '{"data":{}}' })));
     }) as unknown as typeof fetch;
     for (const bridge of bridges) {
-      await orbitGatewayRequest(bridge, "GET", "/api/v1/pull-requests?state=open");
-      await orbitGatewayRequest(bridge, "POST", "/api/v1/pull-requests/refresh", {});
+      await orbitHubRequest(bridge, "GET", "/api/v1/pull-requests?state=open");
+      await orbitHubRequest(bridge, "POST", "/api/v1/pull-requests/refresh", {});
     }
     expect(fetchCalls.map((c) => c.url)).toEqual(Array(4).fill("http://127.0.0.1:4100/api/send"));
     expect(fetchCalls.map((c) => JSON.parse(String(c.init?.body)).url)).toEqual(
@@ -489,7 +489,7 @@ describe("desktop loopback transport is unchanged", () => {
     expect(bridgeConfigsEqual(LOOPBACK, { ...LOOPBACK, hubUrl: "https://hub.example.com" })).toBe(false);
   });
 
-  test("Station RPC and host actions still reach /conn/rpc and /conn/host-action", async () => {
+  test("Conn Server RPC and host actions still reach /conn/rpc and /conn/host-action", async () => {
     g.fetch = ((url: string, init?: RequestInit) => {
       fetchCalls.push({ url, init });
       return Promise.resolve(new Response(JSON.stringify({ ok: true, result: { candidates: [] } })));
@@ -504,15 +504,15 @@ describe("desktop loopback transport is unchanged", () => {
     expect(harness.posted).toHaveLength(0);
     expect(bridgeCapabilities(LOOPBACK)).toEqual({
       transport: "loopback",
-      stationRpc: true,
+      connServerRpc: true,
       hostActions: true,
       liveEvents: true,
     });
   });
 
-  test("orbitGatewayRequest surfaces Station bridge failures as before", async () => {
+  test("orbitHubRequest surfaces Conn Server bridge failures as before", async () => {
     g.fetch = (() => Promise.resolve(new Response("", { status: 502 }))) as unknown as typeof fetch;
-    await expect(orbitGatewayRequest(LOOPBACK, "GET", "/api/v1/pull-requests")).rejects.toThrow(
+    await expect(orbitHubRequest(LOOPBACK, "GET", "/api/v1/pull-requests")).rejects.toThrow(
       "Orbit bridge error (502)",
     );
   });

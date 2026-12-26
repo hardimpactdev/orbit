@@ -2,7 +2,7 @@
 
 It listens on loopback in the `gateway` guest, where `ORBIT_GITHUB_API_URL` of every proof world points, so no request
 can reach github.com. The key it hands out is the throwaway one of crates/hub-test-support/fixtures. The proof drives the
-Gateway itself (proofs/task/lifecycle.test.ts) and signs its own webhook deliveries with WEBHOOK_SECRET.
+Hub itself (proofs/task/lifecycle.test.ts) and signs its own webhook deliveries with WEBHOOK_SECRET.
 
 `GET /__stub/seen` lists how often each path was asked, the issuers of the App JWTs and the commits whose runs Actions
 observation read, in order. It holds no token, key or secret.

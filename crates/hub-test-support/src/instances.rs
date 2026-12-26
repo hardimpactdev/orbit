@@ -1,4 +1,4 @@
-//! Production Instance fixtures used by Gateway integration tests.
+//! Production Instance fixtures used by Hub integration tests.
 use crate::{TestState, call, instance_on, settle};
 use axum::http::Method;
 use chrono::Utc;
@@ -12,13 +12,13 @@ use serde_json::json;
 pub async fn prod_node() {
     db::insert_node("dev", "h", &["app-dev".into()], Utc::now())
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     db::insert_node("prod", "h", &["app-prod".into()], Utc::now())
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     db::set_role("prod", "app-prod", "active", Utc::now())
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
 }
 
 pub fn clone_url(id: i64) -> String {
@@ -39,10 +39,10 @@ pub async fn serving(s: &TestState) -> i64 {
     settle(s, &body["data"]).await;
     let id = body["data"]["input"]["instance_id"]
         .as_i64()
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     idb::set_status(id, status::ACTIVE, Utc::now())
         .await
-        .expect("valid Gateway test fixture");
+        .expect("valid Hub test fixture");
     let (c1, c2) = ("1".repeat(40), "2".repeat(40));
     idb::set_release(
         id,
@@ -56,6 +56,6 @@ pub async fn serving(s: &TestState) -> i64 {
         Utc::now(),
     )
     .await
-    .expect("valid Gateway test fixture");
+    .expect("valid Hub test fixture");
     id
 }

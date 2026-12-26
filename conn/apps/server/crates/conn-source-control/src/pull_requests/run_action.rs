@@ -1,9 +1,9 @@
-//! Change request actions on GitHub: T3's `runPullRequestAction` (`GitHubPullRequestApi.ts`)
+//! Change request actions on GitHub: upstream's `runPullRequestAction` (`GitHubPullRequestApi.ts`)
 //! for merge, auto-merge, branch updates, ready/draft, close/reopen and revert, and the
 //! permission read the service checks first (`getViewerPermissions`).
 //!
 //! Not built: deleting the source branch, approving fork workflows and stack actions. The panel
-//! does not advertise them and refuses them with T3's texts.
+//! does not advertise them and refuses them with upstream's texts.
 
 use super::{
     Client, Error, Lookup, detail::can_write_permission, generated, merge_message, normalize::text,
@@ -23,7 +23,7 @@ pub(super) fn found(result: &Value) -> Result<&Value, Error> {
         })
 }
 
-/// The actions this server runs, in T3's capability order.
+/// The actions this server runs, in upstream's capability order.
 pub const SERVED: [&str; 9] = [
     "merge",
     "ready",

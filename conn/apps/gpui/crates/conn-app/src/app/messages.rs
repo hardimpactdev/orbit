@@ -5,9 +5,9 @@ use conn_state::sidebar_rows::{OpenThreadState, OpenTimelineFacts, stale_timelin
 use conn_state::thread_details::ThreadRecord;
 use gpui_kit::{Context, Window};
 
-use super::{ConnApp, send_pending};
+use super::{ConnMacApp, send_pending};
 
-impl ConnApp {
+impl ConnMacApp {
     /// Sends `text` (without attachments) to the selected thread (or launches the active draft).
     pub(crate) fn send_prompt(&mut self, text: String, cx: &mut Context<'_, Self>) {
         self.send_prompt_with_attachments(
@@ -753,7 +753,7 @@ impl ConnApp {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Switches the selected thread's (or active draft's) runtime permission mode
     /// (`thread.runtime-mode.set`).
     pub(super) fn set_runtime_mode(&mut self, mode: &str, cx: &mut Context<'_, Self>) {

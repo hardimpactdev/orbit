@@ -7,8 +7,8 @@
 //! - [`TextGenerators::run`] sends one prompt for a feature such as [`title`].
 //!
 //! The key: settings keep it (`textGenerators.<id>.apiKey`, see `settings.rs`). When settings
-//! hold the redaction marker, the key is in the T3 server's secret store
-//! (`<state-dir>/secrets/text-generator-<id>-apiKey.bin`, names in base64url), where a T3 server
+//! hold the redaction marker, the key is in the upstream server's secret store
+//! (`<state-dir>/secrets/text-generator-<id>-apiKey.bin`, names in base64url), where an upstream server
 //! moved it; it is read from there, as `materializeSettingsSecrets` does. A key named by a
 //! secret provider (`{provider, reference}`) cannot be read: this server runs no secret
 //! provider. The key exists only in the request's header ([`conn_source_control::Secret`]).
@@ -78,7 +78,7 @@ pub async fn generate(
     }
 }
 
-/// Model lists kept, one per generator id; the oldest goes first. The T3 server keeps one per
+/// Model lists kept, one per generator id; the oldest goes first. The upstream server keeps one per
 /// id without a cap.
 const MAX_CACHED_LISTS: usize = 32;
 

@@ -6,7 +6,7 @@ use laravel::Application;
 use serde_json::{Value, json};
 
 use crate::{
-    api::tests::{GatewayRequests, TestState, call, state},
+    api::tests::{HubRequests, TestState, call, state},
     db::{self, clusters},
     realtime::{self, ClusterChange},
 };
@@ -203,7 +203,7 @@ async fn cluster_events_publish_committed_snapshots_and_audit_records_targets(ap
 }
 
 #[laravel::test(app = crate::app::testing_mcp)]
-async fn cluster_tools_dispatch_through_gateway_access_and_openapi(app: Application) {
+async fn cluster_tools_dispatch_through_hub_access_and_openapi(app: Application) {
     let s = state(&app).await;
     let unknown = laravel::testing::MakesHttpRequests::get(&app, CLUSTERS).await;
     assert_eq!(unknown.status(), StatusCode::FORBIDDEN);
@@ -353,7 +353,7 @@ enum Listener {
     Closed,
 }
 
-/// Keep probe faults local to the test Gateway. Concurrent Clusters can use the same Router addresses.
+/// Keep probe faults local to the test Hub. Concurrent Clusters can use the same Router addresses.
 type Listeners = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, &'static str, Listener)>>>;
 /// The hub refuses the next DNS answer naming this Router address once.
 static REFUSE_DNS_FOR: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
@@ -396,8 +396,8 @@ fn probe_listeners(
     }
     Some(Ok(probe_report(node, probes)))
 }
-/// Nodes whose Technician predates the direct-client capability: its probe answer omits `direct_client_policy`.
-static LEGACY_TECHNICIANS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+/// Nodes whose Orbit Agent predates the direct-client capability: its probe answer omits `direct_client_policy`.
+static LEGACY_AGENTS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 /// The hub refuses the next DNS answer naming one of these domains at its owner's WireGuard address, once each.
 static REFUSE_DIRECT_DNS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
@@ -414,9 +414,9 @@ fn refuses_direct_dns(dns: &Value) -> bool {
     true
 }
 
-/// A Technician's `route.cluster_probe` answer, with the direct-client capability unless it is a legacy one.
+/// An Orbit Agent's `route.cluster_probe` answer, with the direct-client capability unless it is a legacy one.
 fn probe_report(node: &str, probes: &[Value]) -> Value {
-    if LEGACY_TECHNICIANS.lock().unwrap().contains(&node) {
+    if LEGACY_AGENTS.lock().unwrap().contains(&node) {
         json!({"probed": probes.len()})
     } else {
         json!({"probed": probes.len(), "direct_client_policy": true})
@@ -2262,13 +2262,13 @@ async fn cluster_mode_round_trips_router_direct_router_with_proved_dns(app: Appl
 }
 
 #[laravel::test(app = router_agent)]
-async fn cluster_mode_refuses_legacy_technicians_and_rolls_back_refused_dns(app: Application) {
+async fn cluster_mode_refuses_legacy_agents_and_rolls_back_refused_dns(app: Application) {
     use orbit_proto::action;
 
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
     routed_cluster(&s, "refused-shop.orbit").await;
-    // A member only this test names, so its legacy Technician never meets another test's probes.
+    // A member only this test names, so its legacy Orbit Agent never meets another test's probes.
     node("legacy", None).await;
     db::vpn::set_wireguard_ip("legacy", Some("10.44.0.12".parse().unwrap()))
         .await
@@ -2310,14 +2310,11 @@ async fn cluster_mode_refuses_legacy_technicians_and_rolls_back_refused_dns(app:
     assert_eq!(status, StatusCode::OK, "{same}");
     assert_eq!(same["meta"]["skipped"], "cluster.mode_unchanged");
 
-    // A Technician without the capability flag is refused before any member changes.
-    LEGACY_TECHNICIANS.lock().unwrap().push("legacy");
+    // An Orbit Agent without the capability flag is refused before any member changes.
+    LEGACY_AGENTS.lock().unwrap().push("legacy");
     let before = agent.runs().len();
     let refused = mode_set(&s, json!({"mode": "direct"})).await;
-    LEGACY_TECHNICIANS
-        .lock()
-        .unwrap()
-        .retain(|n| *n != "legacy");
+    LEGACY_AGENTS.lock().unwrap().retain(|n| *n != "legacy");
     assert_eq!(refused["status"], "failed", "{refused}");
     assert_eq!(refused["error_code"], "cluster.direct_capability_missing");
     assert!(
@@ -4416,14 +4413,14 @@ async fn failed_router_lan_cutovers_restore_and_the_same_request_retries_them(ap
 }
 
 #[laravel::test(app = router_agent)]
-async fn a_gateway_restart_finishes_an_interrupted_router_lan_cutover(app: Application) {
+async fn a_hub_restart_finishes_an_interrupted_router_lan_cutover(app: Application) {
     use orbit_proto::action;
 
     let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
-    // The previous Gateway stopped after saving the change.
+    // The previous Hub stopped after saving the change.
     let now = Utc::now();
     db::sql("UPDATE nodes SET lan_ip = '192.168.7.10' WHERE name = 'router'")
         .unwrap()
@@ -4461,7 +4458,7 @@ async fn a_gateway_restart_finishes_an_interrupted_router_lan_cutover(app: Appli
     assert!(router_change().await.is_none());
     assert_router_kept().await;
 
-    // An older Gateway marked DNS published. Recovery still configures and probes the Router.
+    // An older Hub marked DNS published. Recovery still configures and probes the Router.
     db::sql("UPDATE nodes SET lan_ip = '192.168.7.20' WHERE name = 'router'")
         .unwrap()
         .statement()

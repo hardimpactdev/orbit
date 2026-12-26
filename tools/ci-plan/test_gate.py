@@ -31,12 +31,12 @@ def needs(selected, *, releases=(), apple_signing=(), **overrides):
     return out
 
 
-def check(results, selected, *, proved=False, event="pull_request", gateway=False, agent=False, dns=False,
+def check(results, selected, *, proved=False, event="pull_request", hub=False, agent=False, dns=False,
           publish=True, ref="refs/heads/main", repo="hardimpactdev/orbit",
           conn_server=False, agent_signing=False, conn=False, orbit=False, polar=False):
     """The release mechanics after a reviewed opt-in, unless `publish` says otherwise."""
     return verdict(results, selected, proved=proved, event=event, ref=ref, repo=repo,
-                   gateway_changed=gateway, agent_changed=agent, dns_changed=dns, publish=publish,
+                   hub_changed=hub, agent_changed=agent, dns_changed=dns, publish=publish,
                    apple_sign_conn_server=conn_server, apple_sign_agent=agent_signing,
                    apple_sign_conn=conn, apple_sign_orbit=orbit,
                    apple_deliver_polar=polar)
@@ -97,14 +97,14 @@ class GateTests(unittest.TestCase):
     def test_orbit_only_merge_publishes_only_its_binaries(self):
         selected = ["rust", "nats"]
         results = needs(selected, releases=("release-binaries", "publish"))
-        self.assertEqual(check(results, selected, event="push", gateway=True), [])
+        self.assertEqual(check(results, selected, event="push", hub=True), [])
         # The agent changed: the macOS agent build is required as well.
         self.assertTrue(check(results, selected, event="push", agent=True))
         results = needs(selected, releases=RELEASE_JOBS)
         self.assertEqual(check(results, selected, event="push", agent=True), [])
         # A publish that did not run fails the push.
         results = needs(selected, releases=("release-binaries",))
-        self.assertTrue(check(results, selected, event="push", gateway=True))
+        self.assertTrue(check(results, selected, event="push", hub=True))
 
     def test_a_dns_only_merge_publishes_linux_without_the_macos_agent(self):
         selected = ["rust", "rust-clippy"]
@@ -140,15 +140,15 @@ class GateTests(unittest.TestCase):
         for event in ("pull_request", "merge_group", "workflow_dispatch"):
             with self.subTest(event=event):
                 results = needs(["rust"], releases=("release-binaries", "publish"))
-                self.assertTrue(check(results, ["rust"], event=event, gateway=True))
+                self.assertTrue(check(results, ["rust"], event=event, hub=True))
 
     def test_a_proved_push_expects_the_checks_skipped_and_still_publishes(self):
         selected = ["rust", *CONN]
         results = needs([], releases=("release-binaries", "publish"))
-        self.assertEqual(check(results, selected, proved=True, event="push", gateway=True), [])
+        self.assertEqual(check(results, selected, proved=True, event="push", hub=True), [])
         # Checks that ran anyway mean the proof and the workflow disagree.
         self.assertTrue(check(needs(selected, releases=("release-binaries", "publish")),
-                              selected, proved=True, event="push", gateway=True))
+                              selected, proved=True, event="push", hub=True))
         # Only a push or merge_group reuses a proof; pull_request and workflow_dispatch never do.
         self.assertEqual(check(needs([]), selected, proved=True, event="merge_group"), [])
         self.assertTrue(check(needs([]), selected, proved=True, event="pull_request"))
@@ -158,20 +158,20 @@ class GateTests(unittest.TestCase):
         selected = ["rust", *CONN]
         # The import as a main push: both binaries changed, publishing off (publishing.json).
         quiet = needs(selected)
-        self.assertEqual(check(quiet, selected, event="push", gateway=True, agent=True, publish=False), [])
+        self.assertEqual(check(quiet, selected, event="push", hub=True, agent=True, publish=False), [])
         for job in RELEASE_JOBS:
             with self.subTest(job=job):
                 ran = needs(selected, releases=(job,))
-                problems = check(ran, selected, event="push", gateway=True, agent=True, publish=False)
+                problems = check(ran, selected, event="push", hub=True, agent=True, publish=False)
                 self.assertEqual(problems, [f"{job}: runs only for a main push that changed it while "
                                             "publishing is on, but it is success"])
         # A selected check that did not pass still fails: no false green from skipped releases.
-        self.assertTrue(check(needs(selected, rust="skipped"), selected, event="push", gateway=True,
+        self.assertTrue(check(needs(selected, rust="skipped"), selected, event="push", hub=True,
                               publish=False))
         # After the reviewed opt-in the same push must run and pass every release job.
-        self.assertTrue(check(quiet, selected, event="push", gateway=True, agent=True, publish=True))
+        self.assertTrue(check(quiet, selected, event="push", hub=True, agent=True, publish=True))
         full = needs(selected, releases=RELEASE_JOBS)
-        self.assertEqual(check(full, selected, event="push", gateway=True, agent=True, publish=True), [])
+        self.assertEqual(check(full, selected, event="push", hub=True, agent=True, publish=True), [])
 
     def test_an_unreadable_publish_switch_fails(self):
         for publish in (None, "true", "false", 1):
@@ -181,7 +181,7 @@ class GateTests(unittest.TestCase):
 
     def test_optional_dispatch_checks_everything_and_publishes_nothing(self):
         selected = list(CHECK_JOBS)
-        self.assertEqual(check(needs(selected), selected, event="workflow_dispatch", gateway=True, agent=True), [])
+        self.assertEqual(check(needs(selected), selected, event="workflow_dispatch", hub=True, agent=True), [])
 
     def test_conn_ios_is_a_check_job_that_must_pass_when_selected(self):
         self.assertIn("conn-ios", CHECK_JOBS)

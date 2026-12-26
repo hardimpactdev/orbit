@@ -4,7 +4,7 @@
 # drops signed-order, expired-order, and PHP idle-sweep daemon quirks.
 # The fan-out fleet uses Incus. For VMPal, mac_credential_sleep_and_wake_replace_the_address
 # covers withdrawal on both stop orders and ownership of the fresh address after wake.
-# Restricted Mac task VMs use pooled admission. The Gateway tests cover the VMPal path
+# Restricted Mac task VMs use pooled admission. The Hub tests cover the VMPal path
 # in task_wake_parks_and_reclaims_the_original_mac_slot and restricted_mac_wakes_cannot_bypass_tasks_but_direct_destroy_needs_no_slot.
 command: instance:sleep
 chart: instance/sleep

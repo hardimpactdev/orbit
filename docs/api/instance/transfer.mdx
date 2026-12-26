@@ -9,7 +9,7 @@ Moves an Instance to another node of the same kind. A development Instance moves
 
 ```sh
 curl -X POST -H "Content-Type: application/json" \
-  -d '{"node": "dev-2"}' https://gateway.example/api/v1/instances/12/transfer
+  -d '{"node": "dev-2"}' https://hub.example/api/v1/instances/12/transfer
 ```
 
 ## Request
@@ -20,20 +20,20 @@ curl -X POST -H "Content-Type: application/json" \
 
 ## Behavior
 
-The Gateway checks the request against the Instance's kind and refuses an Instance whose attached database server is being moved by [`database:server:transfer`](/api/database/server-transfer) (`409 database.server_busy`). It then starts an `instance.transfer` Operation and returns `202 Accepted`. A [development Instance](#development-instances) and a [production Instance](#production-instances) then move in different ways.
+The Hub checks the request against the Instance's kind and refuses an Instance whose attached database server is being moved by [`database:server:transfer`](/api/database/server-transfer) (`409 database.server_busy`). It then starts an `instance.transfer` Operation and returns `202 Accepted`. A [development Instance](#development-instances) and a [production Instance](#production-instances) then move in different ways.
 
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `instance.transfer` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Polling**: `poll_after_seconds` starts at `2` seconds, grows by `1` second every `10` seconds after the first `10` seconds, caps at `15`, and becomes `null` once finished.
 
 ### Development Instances
 
-The Gateway checks that the Instance is `active` and no lifecycle Operation holds it, that both nodes are online app-dev nodes, that the Instance stores environment configuration (`409 env.configuration_missing`), that every attached database server and WebSocket app is reachable from the destination node, and that a Project's `default` has no copies left (copies use its seed, which stays behind).
+The Hub checks that the Instance is `active` and no lifecycle Operation holds it, that both nodes are online app-dev nodes, that the Instance stores environment configuration (`409 env.configuration_missing`), that every attached database server and WebSocket app is reachable from the destination node, and that a Project's `default` has no copies left (copies use its seed, which stays behind).
 
 Then:
 
-1. The source wakes a sleeping container through its power path (the sleep's memory plan and swap limits go, and its Routes point back at the container), stops it, drops the address its network interface reserves on the source's bridge (the destination's Incus refuses an address outside its own subnet or one in use there), and writes its export into its own out-bucket, which it can add to but not read. The Gateway checks that the export's metadata names only that object, copies it into the destination's in-bucket and drops the source's copy. See [NATS access and sealed orders](/concepts/nodes-and-roles#nats-access-and-sealed-orders).
-2. The destination reads the export from its in-bucket through the Gateway, checks its size and SHA-256, ensures the Instance's network ACL, and imports the container. When the import or any later step on the destination fails, the destination removes the container and the ACL it made. Before the first start it writes its own bridge gateway and development mail target into the container's node-bound files: the egress proxy in the runtime environment and apt, FrankenPHP's trusted proxy, and the mail proxies. It starts the container through its power path and reserves the address the destination's bridge gives it, which the Gateway records. The Gateway then drops the export from the destination's in-bucket.
-3. The Gateway sends `instance.connection_environment` to the destination to re-render `.env` and container network access (database server ACL rules and Reverb `/etc/hosts` line) for the destination node.
+1. The source wakes a sleeping container through its power path (the sleep's memory plan and swap limits go, and its Routes point back at the container), stops it, drops the address its network interface reserves on the source's bridge (the destination's Incus refuses an address outside its own subnet or one in use there), and writes its export into its own out-bucket, which it can add to but not read. The Hub checks that the export's metadata names only that object, copies it into the destination's in-bucket and drops the source's copy. See [NATS access and sealed orders](/concepts/nodes-and-roles#nats-access-and-sealed-orders).
+2. The destination reads the export from its in-bucket through the Hub, checks its size and SHA-256, ensures the Instance's network ACL, and imports the container. When the import or any later step on the destination fails, the destination removes the container and the ACL it made. Before the first start it writes its own bridge gateway and development mail target into the container's node-bound files: the egress proxy in the runtime environment and apt, FrankenPHP's trusted proxy, and the mail proxies. It starts the container through its power path and reserves the address the destination's bridge gives it, which the Hub records. The Hub then drops the export from the destination's in-bucket.
+3. The Hub sends `instance.connection_environment` to the destination to re-render `.env` and container network access (database server ACL rules and Reverb `/etc/hosts` line) for the destination node.
 4. The destination waits until the Instance serves.
 5. The Instance, its updated stored `.env`, its Processes, and its Routes move to the destination. Both nodes render their Routes again.
 6. The source deletes its old container.
@@ -44,7 +44,7 @@ A default's seed snapshot does not move, so after a transfer the default has no 
 
 ### Production Instances
 
-A production Instance moves its live release to another `app-prod` node. A single-node one moves with its Processes and Schedules. A split one, with a separate `worker_node`, moves only its web release: see [Split production Instances](#split-production-instances). The Gateway checks that:
+A production Instance moves its live release to another `app-prod` node. A single-node one moves with its Processes and Schedules. A split one, with a separate `worker_node`, moves only its web release: see [Split production Instances](#split-production-instances). The Hub checks that:
 
 - both nodes, and a split Instance's `worker_node`, are online with an active `app-prod` role (`409 instance.host_unavailable`, `409 instance.node_inactive`) and neither the destination nor the `worker_node` is being removed (`409 node.removing`)
 - a split Instance's destination is not its `worker_node` (`409 instance.transfer_split_unsupported`): moving web and worker onto one node, or moving the worker, is not supported
@@ -59,13 +59,13 @@ Only the live release moves. The previous release kept for [`instance:rollback`]
 Then:
 
 1. The source drains the live release: it disables its Schedule timers, waits for running Schedule runs to end, and stops its Processes. It points the Instance's upstream at no release, so the public Routes answer `503` and no visit wakes it, then stops the release (downtime starts).
-2. The source exports the live release container, the shared volume `instance-<id>-shared`, and the release state under `/var/lib/orbit/production/<id>/` as one export of at most 16 GiB, which the Gateway copies to the destination as it does for a development Instance. The source keeps all of it until step 6.
+2. The source exports the live release container, the shared volume `instance-<id>-shared`, and the release state under `/var/lib/orbit/production/<id>/` as one export of at most 16 GiB, which the Hub copies to the destination as it does for a development Instance. The source keeps all of it until step 6.
 3. The destination checks the export's size and SHA-256, imports the shared volume and the release container, writes the release state with no `old` release, and checks the release's artifact digest. It writes the `.env` rendered for the destination node, starts the release at the address its bridge gives it, and checks readiness: the live commit is checked out, FrankenPHP runs without PCOV or PHP Data Bridge, and `/up` or `/` answers three consecutive exact `200`s within 60 seconds. It then points the upstream at the release, starts its Processes and enables its Schedule timers. When the import or any later step on the destination fails, the destination removes the container, the volume and the folder it made.
 4. The Instance, its release record, its Processes and its Routes move to the destination.
 5. The destination publishes the public Routes, which serve the live release, and the source withdraws them. Orbit does not change public DNS: point the domains at the destination node, or at an `ingress` node in front of it.
 6. The source deletes its release containers, preparation container, shared volume, bare mirror and Instance folder.
 
-A failure in steps 1 to 3 deletes what the destination made, starts the source's live release again at its recorded address (`instance.address_changed` when it comes up with another), checks its readiness, points the upstream back at it, and starts its Processes and Schedule timers again. The Gateway records each rollback step, so after a restart it continues the rollback and never resumes the move. From step 4 on the destination serves and takes writes, and the transfer never goes back: when a later step keeps failing the Operation fails with `instance.transfer_incomplete`, and when only step 6 fails it fails with `instance.transfer_cleanup_failed`. In both cases the Instance runs on the destination.
+A failure in steps 1 to 3 deletes what the destination made, starts the source's live release again at its recorded address (`instance.address_changed` when it comes up with another), checks its readiness, points the upstream back at it, and starts its Processes and Schedule timers again. The Hub records each rollback step, so after a restart it continues the rollback and never resumes the move. From step 4 on the destination serves and takes writes, and the transfer never goes back: when a later step keeps failing the Operation fails with `instance.transfer_incomplete`, and when only step 6 fails it fails with `instance.transfer_cleanup_failed`. In both cases the Instance runs on the destination.
 
 ### Split production Instances
 
@@ -86,7 +86,7 @@ A failure before step 4 deletes what the destination made, starts the source's w
 <Accordion title="Changes from Orbit">
 - Moves production Instances between `app-prod` nodes with the same orders (`flavor: "production"`), carrying the live release, the shared volume and the release state in one export. A split production Instance moves only its web release (`split_web`) and keeps its `worker_node`; moving onto the worker node is refused (`instance.transfer_split_unsupported`).
 - Replaced CLI downtime confirmation (`--force`) with HTTP / MCP and a `{node}` JSON body.
-- Replaced Swamp, pinned SSH, host-checkout tar/worktree checks, `.env` vault push, and setup-step reruns with Incus container export/import through each node's own JetStream object store buckets (`orbit-out-<node>` and `orbit-in-<node>`), with the Gateway copying the export between them: the container carries its checkout, `.env`, Processes, and installed dependencies.
+- Replaced Swamp, pinned SSH, host-checkout tar/worktree checks, `.env` vault push, and setup-step reruns with Incus container export/import through each node's own JetStream object store buckets (`orbit-out-<node>` and `orbit-in-<node>`), with the Hub copying the export between them: the container carries its checkout, `.env`, Processes, and installed dependencies.
 - Replaced Swamp child workflows and CSR signing with whole-action NATS JetStream orders (`instance.transfer_export`, `instance.transfer_import`, `instance.connection_environment`, `instance.wake`, `route.caddy_converge`, `instance.destroy`, `instance.transfer_restore`) and journaled receipts; signed orders are being built.
 - Accepts `Idempotency-Key` via HTTP header (`409 operation.idempotency_conflict` on mismatch).
 - Destination rename (`--name`), `--sqlite-source-path`, and pausing and re-registering Instance Schedules across transfer are kept in the flow as not built yet.

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { globSync, readFileSync, statSync } from "node:fs";
-import { allVolumes, appDevices, validateStationPin, volumeConfig, volumes, type StationPin } from "./apps";
+import { allVolumes, appDevices, validateConnServerPin, volumeConfig, volumes, type ConnServerPin } from "./apps";
 import {
   incus,
   incusAsync,
@@ -35,7 +35,7 @@ export function checkHost(on = enabled, name = project, pool = sharedPool, requi
 
 const tag = "user.proof-golden";
 const baked = "user.proof-golden-baked";
-const pinned = "user.proof-golden-station";
+const pinned = "user.proof-golden-conn-server";
 const snapshot = "golden";
 
 export const inputs = [
@@ -67,7 +67,7 @@ export function digestFiles(patterns: string[], cwd = ".") {
   return total.digest("hex");
 }
 
-export type Recipe = Pick<World, "topology" | "image_fingerprint" | "machine_fingerprint" | "station" | "cidr">;
+export type Recipe = Pick<World, "topology" | "image_fingerprint" | "machine_fingerprint" | "connServer" | "cidr">;
 export function recipe(w: Recipe, spec: unknown, source = digestFiles(inputs)) {
   if (!w.cidr) throw Error("a golden world needs a fixed subnet");
   return createHash("sha256")
@@ -77,7 +77,7 @@ export function recipe(w: Recipe, spec: unknown, source = digestFiles(inputs)) {
         spec,
         w.image_fingerprint,
         w.machine_fingerprint ?? null,
-        w.station?.sha256 ?? null,
+        w.connServer?.sha256 ?? null,
         w.cidr,
         source,
       ]),
@@ -117,15 +117,15 @@ export function complete(w: World, found: Inventory, now = Date.now()) {
   return [...guests, ...disks].every(Boolean) && age >= 0 && age < MAX_AGE;
 }
 
-// Every Conn merge publishes another Station, which no proof here is about. Keep
+// Every Conn merge publishes another Conn Server, which no proof here is about. Keep
 // using the one a template was baked with. An explicit pin still decides.
-export function stations(w: Pick<World, "topology" | "slot">, found: Inventory): StationPin[] {
+export function connServers(w: Pick<World, "topology" | "slot">, found: Inventory): ConnServerPin[] {
   const family = new RegExp(`^golden-${w.topology}-${w.slot ?? 0}-[0-9a-f]{12}-gateway$`);
   return found.instances
     .filter((i) => family.test(i.name) && i.config[baked] && i.config[pinned])
     .sort((a, b) => b.config[baked].localeCompare(a.config[baked]))
     .map((i) => i.config[pinned].split(":"))
-    .map(([commit, sha256]) => validateStationPin(commit, sha256));
+    .map(([commit, sha256]) => validateConnServerPin(commit, sha256));
 }
 
 type Run = (...args: string[]) => Promise<string>;
@@ -196,7 +196,7 @@ export async function publish(w: World, run: Run = incusAsync, found = inventory
     "config",
     "set",
     base + "-gateway",
-    ...(w.station ? [`${pinned}=${w.station.commit}:${w.station.sha256}`] : []),
+    ...(w.connServer ? [`${pinned}=${w.connServer.commit}:${w.connServer.sha256}`] : []),
     baked + "=" + new Date().toISOString(),
   );
   await remove(superseded(found, base), run);

@@ -146,7 +146,7 @@ struct NodePresence {
     agent: Option<AgentState>,
 }
 
-/// The Gateway's live view of node presence (from NATS connection events) and admitted agent facts
+/// The Hub's live view of node presence (from NATS connection events) and admitted agent facts
 /// (from `NodeState.agent`). Every change bumps [`Presence::changes`].
 #[derive(Clone)]
 pub struct Presence {
@@ -444,7 +444,7 @@ impl Presence {
         self.changed.subscribe()
     }
 
-    /// The presence view of the test Gateways on database file `path`: every Gateway started on
+    /// The presence view of the test Hubs on database file `path`: every Hub started on
     /// that file shares it.
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn bucket_for(path: &std::path::Path) -> Self {
@@ -523,7 +523,7 @@ pub async fn test_heartbeat(node: &str, at: DateTime<Utc>) -> db::Result<bool> {
 }
 
 /// Simulates a node check-in with agent `version` at `at` in the test application; the node's seal
-/// key stays as it is. False for a node the Gateway does not record.
+/// key stays as it is. False for a node the Hub does not record.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub async fn test_seen(node: &str, version: &str, at: DateTime<Utc>) -> db::Result<bool> {
     if db::get_node(node).await?.is_none() {
@@ -693,7 +693,7 @@ async fn snapshot(store: &Store) -> anyhow::Result<(Vec<Entry>, u64)> {
     Ok((entries, last))
 }
 
-/// The stored time of an entry on the Gateway's clock: never later than now.
+/// The stored time of an entry on the Hub's clock: never later than now.
 fn stored_at(entry: &Entry, now: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp(entry.created.unix_timestamp(), entry.created.nanosecond())
         .map_or(now, |at| at.min(now))
@@ -1089,7 +1089,7 @@ fn sync_cluster_lan(state: &AppState, node: &str) {
     });
 }
 
-/// Follows NATS connection advisories and the node state KV bucket for the Gateway's life.
+/// Follows NATS connection advisories and the node state KV bucket for the Hub's life.
 struct Follower {
     state: AppState,
     node_states: Store,
@@ -1133,11 +1133,11 @@ async fn record_state(
             .is_some_and(|report| report.failed.is_some())
     };
     let clis_recovered = !clis_failed(&observed) && previous.as_ref().is_some_and(clis_failed);
-    let wake_station = queue_events
+    let wake_conn_server = queue_events
         && node.agent
         && node.platform == "linux"
         && state.presence.is_online(&node.name)
-        && crate::converge::host_station_wake(previous.as_ref(), &observed);
+        && crate::converge::host_conn_server_wake(previous.as_ref(), &observed);
     // The first report after a restart, or after the last one expired. A report between them never starts work, so a
     // Mac that cannot apply its settings is asked once each time it returns.
     let returned = queue_events
@@ -1150,7 +1150,7 @@ async fn record_state(
     if returned {
         reconcile_mac(state, &node.name);
     }
-    if wake_station && let Some(wake) = state.hooks.wake_station_rollout {
+    if wake_conn_server && let Some(wake) = state.hooks.wake_conn_server_rollout {
         wake(state.clone()).await;
     }
     if changed && queue_events {
@@ -1394,7 +1394,7 @@ async fn apply_agent_state(
 }
 
 impl Follower {
-    /// Takes one node state entry from a node the Gateway knows. A seed (`queue_events` false)
+    /// Takes one node state entry from a node the Hub knows. A seed (`queue_events` false)
     /// wakes nothing.
     async fn node_state(&self, entry: Entry, queue_events: bool) {
         if entry.operation != Operation::Put {
@@ -1627,10 +1627,10 @@ pub(crate) async fn wait_retry(
 
 /// Creates the node state KV bucket, subscribes to NATS connection advisories, and seeds live
 /// presence from CONNZ and node states from KV before answering, then follows both until the
-/// Gateway stops.
+/// Hub stops.
 ///
 /// Retries the initial subscribe + CONNZ seed with short backoff (`0.5, 1, 2, 4, 8 s`) for up to
-/// [`STARTUP_SEED_TIMEOUT`]; if seeding still fails, returns the error so the Gateway fails
+/// [`STARTUP_SEED_TIMEOUT`]; if seeding still fails, returns the error so the Hub fails
 /// `/health` and the release rolls back. After startup succeeds, re-subscribes and re-seeds on
 /// every Hub NATS reconnect or stream interruption using the same short backoff.
 pub async fn start(state: &AppState) -> anyhow::Result<()> {
@@ -2420,7 +2420,7 @@ mod tests {
         assert_eq!(drain_node_updates(&state).await, 1);
     }
 
-    /// The live tests: a real `nats-server` with the Gateway's auth callout and two nodes, `a` and `b`.
+    /// The live tests: a real `nats-server` with the Hub's auth callout and two nodes, `a` and `b`.
     mod live {
         use std::time::Duration;
 
@@ -2541,10 +2541,10 @@ mod tests {
             assert_eq!(bus.unfinished_orders("a").await.unwrap(), (0, 0));
         }
 
-        /// The Gateway's state on `live`, with nodes `a` and `b` recorded with their real NATS keys.
-        async fn gateway(app: &Application, live: &Live, keys: &[(&str, &KeyPair)]) -> AppState {
+        /// The Hub's state on `live`, with nodes `a` and `b` recorded with their real NATS keys.
+        async fn hub(app: &Application, live: &Live, keys: &[(&str, &KeyPair)]) -> AppState {
             let mut s = (*state(app).await).clone();
-            s.nats = live.gateway.clone();
+            s.nats = live.hub.clone();
             s.subject_prefix = "alt".into();
             s.presence = Presence::default();
             s.node_states = crate::converge::NodeStates::default();
@@ -2610,7 +2610,7 @@ mod tests {
         ) {
             let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
             let live = Live::start(&[("a", &a), ("b", &b)]).await;
-            let node_states = bucket(&live.gateway, "alt").await.unwrap();
+            let node_states = bucket(&live.hub, "alt").await.unwrap();
             let (node_a, node_b) = (live.node("a", &a).await, live.node("b", &b).await);
             let (js_a, js_b) = (
                 jetstream::new(node_a.clone()),
@@ -2739,7 +2739,7 @@ mod tests {
         async fn live_nats_hub_tracks_liveness_from_connection_events_and_connz(app: Application) {
             let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
             let live = Live::start(&[("a", &a), ("b", &b)]).await;
-            let s = gateway(&app, &live, &[("a", &a), ("b", &b)]).await;
+            let s = hub(&app, &live, &[("a", &a), ("b", &b)]).await;
             start_with(&s, Duration::from_secs(2), CONNZ_PAGE_LIMIT)
                 .await
                 .unwrap();
@@ -2802,7 +2802,7 @@ mod tests {
                 Liveness::Offline { since: Some(since) }
             );
 
-            // A restarted Gateway seeds `b` online from CONNZ and retains `a`'s offline_since from SQLite.
+            // A restarted Hub seeds `b` online from CONNZ and retains `a`'s offline_since from SQLite.
             let mut again = s.clone();
             again.presence = Presence::default();
             again.node_states = crate::converge::NodeStates::default();
@@ -2836,25 +2836,25 @@ mod tests {
             let (mut live, authorization) =
                 Live::start_in_accounts(&[("a", &a, "NODE_a"), ("b", &b, nats_proto::ACCOUNT)])
                     .await;
-            let s = gateway(&app, &live, &[("a", &a), ("b", &b)]).await;
+            let s = hub(&app, &live, &[("a", &a), ("b", &b)]).await;
 
             // The Hub's own connections and a secondary one of each node fill the first pages.
-            let _hub = (live.gateway_again().await, live.gateway_again().await);
+            let _hub = (live.hub_again().await, live.hub_again().await);
             let _secondary = (
                 connect_secondary(&live, "a", &a).await,
                 connect_secondary(&live, "b", &b).await,
             );
             let mut main_a = connect_main(&live, "a", &a).await;
             let main_b = connect_main(&live, "b", &b).await;
-            let paged = fetch_connz(&live.gateway, PAGE).await.unwrap();
+            let paged = fetch_connz(&live.hub, PAGE).await.unwrap();
             assert_eq!(paged.len(), 7, "{paged:?}");
             assert_eq!(
                 paged,
-                fetch_connz(&live.gateway, CONNZ_PAGE_LIMIT).await.unwrap()
+                fetch_connz(&live.hub, CONNZ_PAGE_LIMIT).await.unwrap()
             );
 
             start_with(&s, Duration::from_secs(1), PAGE).await.unwrap();
-            let server = live.gateway.server_info().server_id;
+            let server = live.hub.server_info().server_id;
             for node in ["a", "b"] {
                 assert!(tracked_on(&s.presence, node, &server), "{node} is seeded");
             }
@@ -2865,11 +2865,11 @@ mod tests {
             until(&s.presence, Duration::from_secs(5), |p| !p.is_online("a")).await;
             assert!(s.presence.is_online("b"));
             let key = a.public_key();
-            let absent = await_agent(&live.gateway, "a", &key, Duration::from_millis(300)).await;
+            let absent = await_agent(&live.hub, "a", &key, Duration::from_millis(300)).await;
             assert!(absent.is_err());
             let connected;
             (connected, main_a) = tokio::join!(
-                await_agent(&live.gateway, "a", &key, Duration::from_secs(10)),
+                await_agent(&live.hub, "a", &key, Duration::from_secs(10)),
                 connect_main(&live, "a", &a)
             );
             connected.unwrap();
@@ -2881,17 +2881,12 @@ mod tests {
             until(&s.presence, Duration::from_secs(5), |p| p.is_online("b")).await;
 
             live.restart(&authorization).await;
-            let restarted = live.gateway.server_info().server_id;
+            let restarted = live.hub.server_info().server_id;
             assert_ne!(restarted, server);
             for (node, key) in [("a", &a), ("b", &b)] {
-                await_agent(
-                    &live.gateway,
-                    node,
-                    &key.public_key(),
-                    Duration::from_secs(20),
-                )
-                .await
-                .unwrap();
+                await_agent(&live.hub, node, &key.public_key(), Duration::from_secs(20))
+                    .await
+                    .unwrap();
             }
             // As the Hub's own client reports its reconnect.
             s.nats_connection.send_replace((1, true));
@@ -2911,13 +2906,13 @@ mod tests {
             let a = KeyPair::new_user();
             let live = Live::boot().await;
             // Takes the callout's requests and answers none.
-            let mut requests = crate::nats_auth::subscribe(&live.gateway).await.unwrap();
+            let mut requests = crate::nats_auth::subscribe(&live.hub).await.unwrap();
             let connecting = async_nats::ConnectOptions::with_nkey(a.seed().unwrap())
                 .name("orbit-agent a")
                 .connect(&live.url);
             let read = async {
                 requests.next().await.unwrap();
-                fetch_connz(&live.gateway, CONNZ_PAGE_LIMIT).await.unwrap()
+                fetch_connz(&live.hub, CONNZ_PAGE_LIMIT).await.unwrap()
             };
             let connections = tokio::select! {
                 connections = read => connections,
@@ -2937,18 +2932,14 @@ mod tests {
                 Live::start_in_accounts(&[("a", &a, "NODE_a"), ("b", &b, nats_proto::ACCOUNT)])
                     .await;
             let mut every = live
-                .gateway
+                .hub
                 .subscribe(nats_proto::ACCOUNT_ADVISORY_WILDCARD)
                 .await
                 .unwrap();
-            let mut orbit = live
-                .gateway
-                .subscribe("$SYS.ACCOUNT.ORBIT.*")
-                .await
-                .unwrap();
+            let mut orbit = live.hub.subscribe("$SYS.ACCOUNT.ORBIT.*").await.unwrap();
             // The broker answers after it has taken the subscriptions sent before.
             let connz = live
-                .gateway
+                .hub
                 .request(nats_proto::ACCOUNT_CONNZ, "{}".into())
                 .await
                 .unwrap();
@@ -3009,7 +3000,7 @@ mod tests {
             let without_connz = authorization_without_connz(&keys);
             let live =
                 Live::start_with_authorization(&[("a", &a), ("b", &b)], &without_connz).await;
-            let s = gateway(&app, &live, &[("a", &a), ("b", &b)]).await;
+            let s = hub(&app, &live, &[("a", &a), ("b", &b)]).await;
 
             let _main_b = connect_main(&live, "b", &b).await;
 
@@ -3039,7 +3030,7 @@ mod tests {
             let without_connz = authorization_without_connz(&keys);
             let live =
                 Live::start_with_authorization(&[("a", &a), ("b", &b)], &without_connz).await;
-            let s = gateway(&app, &live, &[("a", &a), ("b", &b)]).await;
+            let s = hub(&app, &live, &[("a", &a), ("b", &b)]).await;
 
             // Connect `b` before Hub starts so CONNZ seeding after the reload picks it up.
             let _main_b = connect_main(&live, "b", &b).await;
@@ -3067,7 +3058,7 @@ mod tests {
         async fn live_nats_bucket_drops_existing_max_age_without_losing_entries(_app: Application) {
             let (a,) = (KeyPair::new_user(),);
             let live = Live::start(&[("a", &a)]).await;
-            let js = jetstream::new(live.gateway.clone());
+            let js = jetstream::new(live.hub.clone());
             let name = kv::node_state_bucket("alt");
             let mut old_cfg = bucket_config(&name);
             old_cfg.max_age = Duration::from_secs(75);
@@ -3083,7 +3074,7 @@ mod tests {
             .await
             .unwrap();
 
-            let store = bucket(&live.gateway, "alt").await.unwrap();
+            let store = bucket(&live.hub, "alt").await.unwrap();
             let mut stream = store.stream.clone();
             let info = stream.info().await.unwrap();
             assert_eq!(info.config.max_age, Duration::ZERO);
@@ -3100,8 +3091,8 @@ mod tests {
         async fn live_nats_purge_node_state_removes_only_target_key(app: Application) {
             let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
             let live = Live::start(&[("a", &a), ("b", &b)]).await;
-            let s = gateway(&app, &live, &[("a", &a), ("b", &b)]).await;
-            let store = bucket(&live.gateway, &s.subject_prefix).await.unwrap();
+            let s = hub(&app, &live, &[("a", &a), ("b", &b)]).await;
+            let store = bucket(&live.hub, &s.subject_prefix).await.unwrap();
 
             for (name, kp) in [("a", &a), ("b", &b)] {
                 let conn = live.node(name, kp).await;

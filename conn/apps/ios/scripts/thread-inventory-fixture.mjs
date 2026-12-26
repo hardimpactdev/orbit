@@ -1,14 +1,14 @@
 // bun apps/ios/scripts/thread-inventory-fixture.mjs <task simulator UDID> [scenario]   (from conn/)
 // Scenarios: inventory (default), child-project, archived-child-project, sleeping, session-open.
 // session-open (testHeldSessionOpensLinkedThread) opens a linked Instance thread through the shared
-// client's held session: the Gateway refuses it, then cancels its hold, then holds it after a
+// client's held session: the Hub refuses it, then cancels its hold, then holds it after a
 // pending read; the linked server accepts only that held bearer and reports what it served. Then a
-// cold saved launch: the Gateway refuses again, the app relaunches with its saved sessions, and the
-// saved held bearer must open nothing until the Gateway holds the session again.
-// Every environment connects through the Gateway's held sessions, as the app has no other way in:
+// cold saved launch: the Hub refuses again, the app relaunches with its saved sessions, and the
+// saved held bearer must open nothing until the Hub holds the session again.
+// Every environment connects through the Hub's held sessions, as the app has no other way in:
 // the primary Node is the fleet's primary agent, and the linked server is a Node that discovery
 // connects (inventory) or an Instance that thread links open (sleeping, session-open).
-// The Orbit Gateway it serves is thread-inventory-gateway.mjs. CONN_FIXTURE_GATEWAY selects its
+// The Orbit Hub it serves is thread-inventory-hub.mjs. CONN_FIXTURE_HUB selects its
 // version: orbit-held-session-v1 (default, the current contract) or legacy-pairing-v0 (the
 // retired environment list and pairing links, only to replay old builds).
 import { readFileSync, readdirSync } from "node:fs";
@@ -16,7 +16,7 @@ import { randomBytes } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { CURRENT, NODE, createGateway, toResponse } from "./thread-inventory-gateway.mjs";
+import { CURRENT, NODE, createHub, toResponse } from "./thread-inventory-hub.mjs";
 
 const root = fileURLToPath(new URL("../../..", import.meta.url));
 const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
@@ -31,7 +31,7 @@ const sessionTest = scenario === "session-open";
 // What the linked server saw in session-open. Bearers are compared, never stored or printed.
 const linkedSeen = { heldRequests: 0, refusedRequests: 0, heldSockets: 0, threads: [] };
 let linkedMode = "deny"; // session-open: deny, then cancel, then allow, then revoke and allow again
-// session-open: what the linked server had seen when the Gateway revoked the session.
+// session-open: what the linked server had seen when the Hub revoked the session.
 let revokedAt = null;
 const heldSockets = new Set();
 const releaseDiscovery = Promise.withResolvers();
@@ -117,7 +117,7 @@ function environment(name) {
     hostname: "127.0.0.1", port: 0,
     fetch(req, server) {
       const path = new URL(req.url).pathname;
-      const fleetState = gateway.state.fleetState;
+      const fleetState = hub.state.fleetState;
       if (name === "linked" && sleepingTest && fleetState !== "running") {
         sleepingServerAttempts++;
         return new Response(null, { status: 503 });
@@ -127,7 +127,7 @@ function environment(name) {
       }
       if (sessionTest && name === "linked" && path !== "/.well-known/conn/environment") {
         // The held bearer is the only credential this server accepts, so a connection proves the
-        // shared client used the Gateway's held session and nothing else. The descriptor is public.
+        // shared client used the Hub's held session and nothing else. The descriptor is public.
         if (req.headers.get("authorization") !== "Bearer " + heldToken("linked")) {
           linkedSeen.refusedRequests++;
           return new Response(null, { status: 401 });
@@ -160,7 +160,7 @@ function environment(name) {
               send([snapshot([row({ id: "transient-" + name })])]);
               receiveAck = receiveSubscription;
             } else {
-              const id = name === "witness" ? "witness-" + gateway.state.fleetState : "old-" + name;
+              const id = name === "witness" ? "witness-" + hub.state.fleetState : "old-" + name;
               const title = name === "linked" && wakeCount ? "Linked machine resumed " + wakeCount : id;
               send([snapshot([row({ id, title })]), marker]);
             }
@@ -244,8 +244,8 @@ const linkedServer = childProjectTest ? {}
   : sleepingTest || sessionTest
     ? { linked: { kind: "instance", instanceId: 19, label: "Linked instance", url: linked.url } }
     : { linked: { kind: "node", label: "Linked machine", url: linked.url } };
-const gateway = createGateway({
-  version: process.env.CONN_FIXTURE_GATEWAY || CURRENT,
+const hub = createHub({
+  version: process.env.CONN_FIXTURE_HUB || CURRENT,
   servers: {
     primary: { kind: "node", primary: true, url: primary.url },
     ...(witness ? { witness: { kind: "node", url: witness.url },
@@ -255,27 +255,27 @@ const gateway = createGateway({
   token: heldToken,
   // Two operation:show reads per hold, so the app polls a running hold before it ends.
   polls: sessionTest ? 2 : 1,
-  beforeList: async () => { if (gateway.state.fleetState === "stopped") await releaseDiscovery.promise; },
+  beforeList: async () => { if (hub.state.fleetState === "stopped") await releaseDiscovery.promise; },
   log: (line) => console.log(line),
 });
-if (sessionTest) gateway.refuse("linked", 403, ...DENIED);
+if (sessionTest) hub.refuse("linked", 403, ...DENIED);
 const SESSION_PATH = "/api/v1/conn/environments/linked/session";
-const holds = () => gateway.operations().filter((op) => op.kind === "conn.session_hold");
+const holds = () => hub.operations().filter((op) => op.kind === "conn.session_hold");
 
 // session-open: whether the steps so far hold, as redacted counts and states.
 function sessionProof() {
-  const reads = gateway.state.requests.filter((r) => r.path === SESSION_PATH).map((r) => r.status);
+  const reads = hub.state.requests.filter((r) => r.path === SESSION_PATH).map((r) => r.status);
   const shows = new Set(holds().map((op) => "/api/v1/operations/" + op.id));
   return {
     mode: linkedMode,
     sessionReads: reads,
     holds: holds().map((op) => ({ status: op.status, error_code: op.error_code, node: op.node,
       input: op.input, result: op.result })),
-    operationShows: gateway.state.requests.filter((r) => r.method === "GET" && shows.has(r.path)).length,
-    wakeCalls: gateway.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/wake")).length,
-    retiredCalls: gateway.state.retiredCalls.length,
-    sleepingConnectionAttempts: sleepingServerAttempts + gateway.state.sleepingConnectionAttempts,
-    fleetState: gateway.state.fleetState,
+    operationShows: hub.state.requests.filter((r) => r.method === "GET" && shows.has(r.path)).length,
+    wakeCalls: hub.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/wake")).length,
+    retiredCalls: hub.state.retiredCalls.length,
+    sleepingConnectionAttempts: sleepingServerAttempts + hub.state.sleepingConnectionAttempts,
+    fleetState: hub.state.fleetState,
     linked: { ...linkedSeen, threads: [...linkedSeen.threads] },
     // After the revoke: the session reads since, and what the linked server served since.
     revoked: revokedAt && {
@@ -329,42 +329,42 @@ const control = Bun.serve({
   async fetch(req) {
     const url = new URL(req.url);
     if (url.pathname.startsWith("/api/v1/")) {
-      const answer = await gateway.handle(req.method, url.pathname + url.search);
+      const answer = await hub.handle(req.method, url.pathname + url.search);
       // In the cancel step an operator cancels each new hold as soon as it starts.
       if (sessionTest && linkedMode === "cancel" && url.pathname === SESSION_PATH && answer.status === 202) {
-        await gateway.handle("POST", `/api/v1/operations/${answer.body.data.id}/cancel`);
+        await hub.handle("POST", `/api/v1/operations/${answer.body.data.id}/cancel`);
       }
       return toResponse(answer);
     }
     const step = url.pathname.slice(1);
     switch (step) {
       case "saved": await waitForSavedInventories(); break;
-      case "sleep": gateway.setFleetState("stopped"); break;
+      case "sleep": hub.setFleetState("stopped"); break;
       case "discover-sleeping": releaseDiscovery.resolve(); break;
       case "wake-machine":
         wakeCount++;
-        gateway.setFleetState("running");
+        hub.setFleetState("running");
         primary.closeSocket();
         break;
       case "sleep-live":
         sleepingDriver = linked.socketId();
-        gateway.setFleetState("stopped");
+        hub.setFleetState("stopped");
         primary.closeSocket();
         break;
       case "driver-stopped": await driverClosed.promise; break;
       case "remove-machine":
-        gateway.setFleetState("removed");
+        hub.setFleetState("removed");
         primary.closeSocket();
         break;
       case "sleeping-connection-attempts":
-        return new Response(String(sleepingServerAttempts + gateway.state.sleepingConnectionAttempts));
-      case "retired-gateway-calls": return new Response(String(gateway.state.retiredCalls.length));
+        return new Response(String(sleepingServerAttempts + hub.state.sleepingConnectionAttempts));
+      case "retired-hub-calls": return new Response(String(hub.state.retiredCalls.length));
       case "session-proof": return Response.json(sessionProof());
       case "session-denied":
         return awaitProof((p) => p.sessionReads.includes(403));
       case "session-cancel":
         linkedMode = "cancel";
-        gateway.allow("linked");
+        hub.allow("linked");
         break;
       case "session-cancelled":
         return awaitProof((p) => p.holds.some((h) => h.status === "cancelled")
@@ -372,22 +372,22 @@ const control = Bun.serve({
       case "session-allow":
         // One pending refusal first, which the shared client reads again after a pause.
         linkedMode = "allow";
-        gateway.inject("GET", SESSION_PATH, 409, "conn.session_pending", "Node access is changing. Read again.");
+        hub.inject("GET", SESSION_PATH, 409, "conn.session_pending", "Node access is changing. Read again.");
         break;
       case "session-opened":
         return awaitProof((p) => p.linked.threads.includes("old-linked"), 50);
       case "session-revoke":
-        // The app is closed. The Gateway no longer holds the session; the app keeps its bearer.
+        // The app is closed. The Hub no longer holds the session; the app keeps its bearer.
         linkedMode = "revoked";
-        gateway.refuse("linked", 403, ...DENIED);
+        hub.refuse("linked", 403, ...DENIED);
         revokedAt = {
-          reads: gateway.state.requests.filter((r) => r.path === SESSION_PATH).length,
+          reads: hub.state.requests.filter((r) => r.path === SESSION_PATH).length,
           heldSockets: linkedSeen.heldSockets,
           heldRequests: linkedSeen.heldRequests,
         };
         break;
       case "session-restore-refused": {
-        // The relaunched app asked the Gateway and was refused. A bearer fallback would follow
+        // The relaunched app asked the Hub and was refused. A bearer fallback would follow
         // the refusal at once, so wait a little longer before answering what it served.
         const refused = await awaitProof((p) => p.revoked?.sessionReads.includes(403));
         if (refused.status !== 200) return refused;
@@ -396,7 +396,7 @@ const control = Bun.serve({
       }
       case "session-reallow":
         linkedMode = "allow";
-        gateway.allow("linked");
+        hub.allow("linked");
         break;
       case "session-reopened":
         return awaitProof((p) => p.revoked?.heldSockets > 0, 50);
@@ -452,9 +452,9 @@ const child = spawn("xcodebuild", ["test", "-project", "apps/ios/Conn.xcodeproj"
     TEST_RUNNER_CONN_INVENTORY_FIXTURE: control.url.href,
   } });
 child.on("exit", (code) => {
-  if (gateway.state.retiredCalls.length) {
-    console.error("The app called retired Gateway routes: " + [...new Set(gateway.state.retiredCalls)].join(", "));
-    if (gateway.version === CURRENT) process.exit(code || 1);
+  if (hub.state.retiredCalls.length) {
+    console.error("The app called retired Hub routes: " + [...new Set(hub.state.retiredCalls)].join(", "));
+    if (hub.version === CURRENT) process.exit(code || 1);
   }
   process.exit(code ?? 1);
 });

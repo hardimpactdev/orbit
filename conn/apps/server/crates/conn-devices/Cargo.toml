@@ -21,10 +21,10 @@ hyper-util.workspace = true
 http-body-util.workspace = true
 # Signals a recorded hub or daemon pid; already in the tree with these features.
 rustix = { workspace = true, features = ["process"] }
-# Local interface addresses: an SSH host that is this machine is not listed twice (T3's
+# Local interface addresses: an SSH host that is this machine is not listed twice (upstream's
 # `isLocalSshDeviceHost`). Already in the tree with this feature.
 nix.workspace = true
-# The hub proxy's path allow-lists, T3's own patterns (generated). Already in the tree.
+# The hub proxy's path allow-lists, upstream's own patterns (generated). Already in the tree.
 regex-automata.workspace = true
 
 [dev-dependencies]

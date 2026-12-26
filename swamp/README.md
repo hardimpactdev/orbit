@@ -1,6 +1,6 @@
 # Swamp
 
-`swamp/` is the permanent declarative proof suite for Orbit's operations and API endpoints. Swamp does not operate the fleet: the Gateway's `node:add` bootstraps a node over SSH, and `orbit-agent` handles everything else (see "Add a node" in the root [README.md](../README.md)).
+`swamp/` is the permanent declarative proof suite for Orbit's operations and API endpoints. Swamp does not operate the fleet: the Hub's `node:add` bootstraps a node over SSH, and `orbit-agent` handles everything else (see "Add a node" in the root [README.md](../README.md)).
 
 ## Retention & coverage invariant
 

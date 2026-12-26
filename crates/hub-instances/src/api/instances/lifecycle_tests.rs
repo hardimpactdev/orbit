@@ -605,7 +605,7 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
         .position(|x| *x == ("b", action::INSTANCE_WAKE))
         .unwrap();
     assert!(import_at < env_at && env_at < wake_at, "{kinds:?}");
-    // The export goes into the source's out-bucket; the Gateway copies it to the destination's in-bucket, which the
+    // The export goes into the source's out-bucket; the Hub copies it to the destination's in-bucket, which the
     // destination reads through the relay. The source's copy goes only once the copy is recorded, and the destination's
     // once imported.
     let p = &s.subject_prefix;
@@ -909,7 +909,7 @@ fn sleeping_lifecycle_app() -> Application {
 }
 
 #[laravel::test(app = sleeping_lifecycle_app)]
-async fn destroy_retry_withdraws_routes_after_gateway_restart(app: Application) {
+async fn destroy_retry_withdraws_routes_after_hub_restart(app: Application) {
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
     dev_node("dev", "10.9.0.5", true).await;
@@ -933,7 +933,7 @@ async fn destroy_retry_withdraws_routes_after_gateway_restart(app: Application) 
         .await
         .unwrap()
         .unwrap();
-        // The stopping Gateway marked the Route before sending its updated site list to Caddy.
+        // The stopping Hub marked the Route before sending its updated site list to Caddy.
         rdb::set_status(route, "removing", now).await.unwrap();
         if recover {
             idb::set_status(id, idb::status::DESTROYING, now)
@@ -1195,7 +1195,7 @@ fn failing_transfer_app() -> Application {
 }
 
 /// A transfer of a sleeping Instance that fails before or after its export restores and wakes the source container, and
-/// the Gateway records the Instance `awake`, as the container now is.
+/// the Hub records the Instance `awake`, as the container now is.
 #[laravel::test(app = failing_transfer_app)]
 async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application) {
     use crate::operations::transfer::{Plan, TRANSFER, transfer};
@@ -2101,7 +2101,7 @@ fn legacy_agent_app() -> Application {
             }
             action::INSTANCE_WAKE => Ok(json!({"wake": "resumed"})),
             action::INSTANCE_SLEEP => panic!(
-                "mixed-version safety: Gateway must never send automatic INSTANCE_SLEEP to an older agent without automatic_sleep: true"
+                "mixed-version safety: Hub must never send automatic INSTANCE_SLEEP to an older agent without automatic_sleep: true"
             ),
             action::ROUTE_CADDY_CONVERGE | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
                 Ok(json!({"installed": []}))
@@ -2114,7 +2114,7 @@ fn legacy_agent_app() -> Application {
     })
 }
 
-/// Fleet upgrades Gateway first: an older agent that omits `automatic_sleep: true` in its create, deploy, and wake
+/// Fleet upgrades Hub first: an older agent that omits `automatic_sleep: true` in its create, deploy, and wake
 /// receipts must never receive automatic `instance.sleep` (preventing it from ignoring `respect_recent_activity` or
 /// `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` and freezing an actively used default).
 #[laravel::test(app = legacy_agent_app)]
@@ -2414,7 +2414,7 @@ async fn a_task_sleep_on_an_offline_node_leaves_the_instance_awake(app: Applicat
     assert_eq!(idb::get(id).await.unwrap().unwrap().power, "awake");
 }
 
-/// A Gateway restart while a task instance's freeze-only sleep runs resumes it: the Instance stays held, so a task step
+/// A Hub restart while a task instance's freeze-only sleep runs resumes it: the Instance stays held, so a task step
 /// that comes first goes through the wake; the node answers the same order and the Instance is recorded asleep. Any
 /// other sleep still ends interrupted.
 #[laravel::test(app = task_sleep_app)]
@@ -2426,7 +2426,7 @@ async fn a_restart_during_a_task_sleep_resumes_it_and_keeps_the_instance_held(ap
         .await
         .unwrap();
     let id = instance_on("dev", "shop", "laravel-app", idb::status::ACTIVE).await;
-    // The sleep was recorded and running when the Gateway stopped.
+    // The sleep was recorded and running when the Hub stopped.
     let parked = operations::record(
         "dev",
         operations::power::SLEEP,

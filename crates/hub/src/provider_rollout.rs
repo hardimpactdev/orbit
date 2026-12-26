@@ -668,7 +668,7 @@ pub(crate) async fn start(state: &AppState, target: Target) -> Result<Option<Ope
         return Ok(None);
     }
     let op = db::transaction(async |_| {
-        if db::has_running_gateway_release().await? || open().await?.is_some() {
+        if db::has_running_hub_release().await? || open().await?.is_some() {
             return Ok(None);
         }
         operations::record(operations::kinds::CONVERGE_MANY, KIND, target.input())

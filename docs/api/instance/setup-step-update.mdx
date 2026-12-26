@@ -8,7 +8,7 @@ description: "Update a named setup step on a Project."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Updates the named setup step on the Project in the Gateway database and returns HTTP `200 OK` with the updated step. Changes Project configuration only; makes no node contact and starts no Operation. Unknown JSON fields are rejected with `422`.
+- **Execution**: Updates the named setup step on the Project in the Hub database and returns HTTP `200 OK` with the updated step. Changes Project configuration only; makes no node contact and starts no Operation. Unknown JSON fields are rejected with `422`.
 - **Request body** (send at least one change, else `422` `validation.failed`):
   - `command`: replacement shell command (1 to 4096 characters, no NUL bytes).
   - `timeout_seconds`: integer from `1` to `900`. A list holds at most 32 steps whose timeouts total at most 3,600 seconds, the limit every step list keeps.
@@ -20,7 +20,7 @@ description: "Update a named setup step on a Project."
 <div className="flow-at" data-chart="instance/setup-step-update"></div>
 
 <Accordion title="Changes from Orbit">
-- Added the `inputs` field and aligned error codes (`404 setup_step.not_found`, `422 validation.failed`) with `orbit-gateway`.
+- Added the `inputs` field and aligned error codes (`404 setup_step.not_found`, `422 validation.failed`) with `orbit-hub`.
 - Every step list keeps one limit: 900 seconds a step and 3,600 seconds a list. The `rebalance` field is gone.
 - Removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>

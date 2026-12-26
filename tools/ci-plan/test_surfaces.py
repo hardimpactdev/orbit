@@ -102,12 +102,12 @@ class SelectorTests(unittest.TestCase):
         for path in ("crates/agent/src/lib.rs", "docs/index.mdx", "README.md", "dev/cargo.sh", "swamp/x.yaml"):
             with self.subTest(path):
                 result = self.select(path)
-                # The agent's sources hold Gateway callers (the caller scan) and every crate's src/
+                # The agent's sources hold Hub callers (the caller scan) and every crate's src/
                 # can register a route; Swamp's proofs are the inventory's evidence. Only the light
                 # inventory step, in tooling.
                 inventory = path.startswith(("crates/", "swamp/proof/"))
                 self.assertEqual(result.jobs(), {"tooling"} if inventory else set())
-                self.assertEqual(result.gateway_inventory, inventory)
+                self.assertEqual(result.hub_inventory, inventory)
                 self.assertEqual(result.orbit_paths, {path})
                 self.assertFalse(result.full)
         self.assertEqual(self.loads, 0)
@@ -140,7 +140,7 @@ class SelectorTests(unittest.TestCase):
         self.assertFalse(result.server)
         self.assertTrue(self.select("conn/apps/server/fixtures/sessions/a.jsonl").decode_check)
 
-    def test_every_gateway_api_file_reaches_its_users(self):
+    def test_every_hub_api_file_reaches_its_users(self):
         # conn-orbit and conn-server use the library by path, and the generator writes that
         # library's checked-in src/. Runtime sources, generator, operations.txt, tests, prose,
         # manifest and lockfile reach both clients and the server.
@@ -151,7 +151,7 @@ class SelectorTests(unittest.TestCase):
             with self.subTest(path):
                 result = self.select(path)
                 self.assertEqual(result.core, {"conn-orbit", "conn-ffi"})
-                self.assertTrue(result.gateway_api and result.server and result.gpui and result.ios)
+                self.assertTrue(result.hub_api and result.server and result.gpui and result.ios)
                 # The inventory reads operations.txt and release 2214's fixture, the caller scan its
                 # sources (not the generated or the generator, which callers.json ignores, but a
                 # Rust file anywhere in conn/ can hold a classified symbol); prose and manifests no.
@@ -166,20 +166,20 @@ class SelectorTests(unittest.TestCase):
             with self.subTest(path):
                 result = self.select(path)
                 self.assertEqual(result.core, {"conn-orbit", "conn-ffi"})
-                self.assertTrue(result.gateway_api and result.server and result.gpui and result.ios)
+                self.assertTrue(result.hub_api and result.server and result.gpui and result.ios)
 
-    def test_the_generators_document_checks_gateway_api_without_client_fanout(self):
+    def test_the_generators_document_checks_hub_api_without_client_fanout(self):
         # Nothing pins the whole document: a docs/openapi.json-only edit runs the API contract
         # (conn-checks / api); when a consumed wire type changes, src/types.rs or src/ops.rs changes
         # too and fans out to users.
         result = self.select("docs/openapi.json")
-        self.assertTrue(result.gateway_api)
+        self.assertTrue(result.hub_api)
         self.assertEqual(result.core, set())
         self.assertFalse(result.server or result.gpui or result.ios or result.contracts or result.full)
         self.assertEqual(result.jobs(), {"conn-checks", "tooling"})
         self.assertEqual(result.orbit_paths, {"docs/openapi.json"})
 
-    def test_docs_beside_a_gateway_api_change_neither_narrow_nor_widen(self):
+    def test_docs_beside_a_hub_api_change_neither_narrow_nor_widen(self):
         alone = self.select(f"{API}/src/bin/gen.rs")
         for docs in ("docs/concepts/x.mdx", "conn/docs/x.md", "contracts/README.md", "monorepo/README.md",
                      "conn/apps/ios/README.md", "conn/apps/server/README.md"):
@@ -187,18 +187,18 @@ class SelectorTests(unittest.TestCase):
                 mixed = self.select(f"{API}/src/bin/gen.rs", docs)
                 self.assertEqual(mixed.jobs(), alone.jobs())
                 self.assertEqual(mixed.core, alone.core)
-                self.assertTrue(mixed.server and mixed.gpui and mixed.ios and mixed.gateway_api)
+                self.assertTrue(mixed.server and mixed.gpui and mixed.ios and mixed.hub_api)
                 self.assertFalse(mixed.full)
                 # The docs alone select no Conn check but their own.
                 narrow = self.select(docs)
                 self.assertFalse(narrow.server or narrow.gpui or narrow.ios or narrow.core
-                                 or narrow.gateway_api or narrow.full, docs)
+                                 or narrow.hub_api or narrow.full, docs)
 
     def test_schema_edges(self):
         for path in ("contracts/conn-me.json", "contracts/conn-session.json", "contracts/check-hub-api.sh"):
             with self.subTest(path):
                 result = self.select(path)
-                self.assertTrue(result.gateway_api)
+                self.assertTrue(result.hub_api)
                 self.assertFalse(result.contracts)
                 # The fixtures and the checker are read by the API job's tests, and the light inventory
                 # (fixture evidence, the gate's test names).
@@ -211,10 +211,14 @@ class SelectorTests(unittest.TestCase):
             with self.subTest(path):
                 result = self.select(path)
                 self.assertTrue(result.contracts)
-                self.assertFalse(result.gateway_api or result.full)
+                self.assertFalse(result.hub_api or result.full)
                 self.assertEqual(result.jobs(), {"conn-checks"})
                 self.assertTrue(result.conn_jobs()["conn_contracts"])
         self.assertEqual(self.select("contracts/README.md").jobs(), set())
+        # A rename that shortens the naming audit's list is no change of an API fixture: only lint reads the list.
+        for path in ("contracts/naming-exceptions.json", "contracts/naming-handoff.md"):
+            self.assertEqual(self.select(path).jobs(), set(), path)
+        self.assertEqual(self.select("contracts/check_naming_audit.py").jobs(), {"conn-checks"})
         self.assertTrue(self.select("Cargo.lock").contracts)
         self.assertTrue(everything(self.root, "").contracts)
 
@@ -224,7 +228,7 @@ class SelectorTests(unittest.TestCase):
             with self.subTest(path):
                 result = self.select(path)
                 self.assertTrue(result.typescript and result.conn_jobs()["conn_typescript"])
-                self.assertFalse(result.contracts or result.gateway_api or result.full or result.panels)
+                self.assertFalse(result.contracts or result.hub_api or result.full or result.panels)
                 self.assertEqual(result.jobs(), {"conn-checks"})
         self.assertEqual(self.loads, 0)  # no Cargo graph is read for it
         # Its inputs outside its folder: the document it exports and the fixture its tests decode.
@@ -235,7 +239,7 @@ class SelectorTests(unittest.TestCase):
 
     def test_the_document_sources_run_every_consumer_check(self):
         # The definitions and the offline exporter write docs/openapi.json's derived slots: the
-        # contracts job, the Gateway API contract and the TypeScript bridge's check, even for a
+        # contracts job, the Hub API contract and the TypeScript bridge's check, even for a
         # crate in no product graph (the exporter). Their provenance and the contracts README are
         # prose and select nothing.
         for path in ("contracts/hub-openapi/src/lib.rs", "contracts/hub-openapi/check-shape.sh",
@@ -244,7 +248,7 @@ class SelectorTests(unittest.TestCase):
                      "contracts/hub-shared-operations/tests/new_contract.rs"):
             with self.subTest(path):
                 result = self.select(path)
-                self.assertTrue(result.contracts and result.gateway_api and result.typescript)
+                self.assertTrue(result.contracts and result.hub_api and result.typescript)
                 expected = {"conn-checks"}
                 if path.startswith("contracts/hub-shared-operations/"):
                     expected.update({"tooling", "remote-control"})
@@ -258,11 +262,11 @@ class SelectorTests(unittest.TestCase):
                 self.assertEqual(result.orbit_paths, {path})
                 self.assertFalse(result.full or result.unknown)
         # Only a crate's own top-level PROVENANCE.md is prose; a nested one is still the crate's.
-        self.assertTrue(self.select("contracts/hub-openapi/src/PROVENANCE.md").gateway_api)
+        self.assertTrue(self.select("contracts/hub-openapi/src/PROVENANCE.md").hub_api)
 
     def test_hub_only_contract_edits_build_no_conn_client(self):
         """contracts/hub-operations is Orbit's alone: no Conn workspace resolves it (check_boundaries.py).
-        An edit there writes the document's derived slots, so it runs the contracts job, the Gateway API
+        An edit there writes the document's derived slots, so it runs the contracts job, the Hub API
         contract, the TypeScript check and the static inventory, and Orbit's users of the crate, never GPUI,
         conn-core, the Conn Server or iOS. The shared crate it splits from still reaches them all."""
         shared = "contracts/hub-shared-operations"
@@ -284,8 +288,8 @@ class SelectorTests(unittest.TestCase):
         for path in ("contracts/hub-operations/src/task.rs", "contracts/hub-operations/src/remote_control_token.rs"):
             with self.subTest(path):
                 result = select({path}, self.root, graphs)
-                self.assertTrue(result.contracts and result.gateway_api and result.typescript)
-                self.assertTrue(result.gateway_inventory)
+                self.assertTrue(result.contracts and result.hub_api and result.typescript)
+                self.assertTrue(result.hub_inventory)
                 self.assertFalse(result.gpui or result.core or result.server or result.server_packages
                                  or result.server_release or result.ios or result.ios_rust)
                 jobs = result.jobs()
@@ -316,7 +320,7 @@ class SelectorTests(unittest.TestCase):
         surfaces._INCLUDES.clear()
         self.addCleanup(surfaces._INCLUDES.clear)
         result = self.select("docs/openapi.json")
-        self.assertTrue(result.contracts and result.gateway_api)
+        self.assertTrue(result.contracts and result.hub_api)
         self.assertEqual(self.select("contracts/conn-me.json").contracts, False)
 
     def test_a_fixture_conn_tests_read_runs_those_packages_not_their_dependents(self):
@@ -349,7 +353,7 @@ class SelectorTests(unittest.TestCase):
         self.addCleanup(surfaces._INCLUDES.clear)
         result = self.select("contracts/conn-session.json")
         self.assertEqual(result.core, {"conn-orbit"})
-        self.assertTrue(result.gpui and result.gateway_api and result.gateway_inventory)
+        self.assertTrue(result.gpui and result.hub_api and result.hub_inventory)
         self.assertFalse(result.ios or result.server or result.full)
         self.assertEqual(result.jobs(), {"conn-checks", "conn-gpui", "tooling"})
         result = self.select("contracts/conn-me.json")
@@ -367,7 +371,7 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(both.core, {"conn-orbit"})
         self.assertTrue(both.gpui)
 
-    def test_the_gateway_inventory_and_its_gate_run_on_their_inputs_and_stay_light(self):
+    def test_the_hub_inventory_and_its_gate_run_on_their_inputs_and_stay_light(self):
         # The inventory's own tools and data, and the gate scripts: the API job (the join of the real
         # catalogue, negative proofs l and m) and the light inventory. Their prose: nothing.
         for path in ("contracts/hub_inventory.py", "contracts/test_hub_inventory.py",
@@ -379,7 +383,7 @@ class SelectorTests(unittest.TestCase):
                      surfaces.CATALOGUE_EXPORT):
             with self.subTest(path):
                 result = self.select(path)
-                self.assertTrue(result.gateway_api and result.gateway_inventory, path)
+                self.assertTrue(result.hub_api and result.hub_inventory, path)
                 self.assertFalse(result.contracts or result.core or result.server or result.full)
                 self.assertEqual(result.jobs(), {"conn-checks", "tooling"})
                 self.assertFalse(result.conn_jobs()["tooling_checks"])
@@ -388,12 +392,12 @@ class SelectorTests(unittest.TestCase):
             with self.subTest(path):
                 result = self.select(path)
                 self.assertEqual(result.jobs(), set())
-                self.assertFalse(result.gateway_inventory or result.gateway_api or result.full)
+                self.assertFalse(result.hub_inventory or result.hub_api or result.full)
         # Prose beside an inventory change neither narrows nor widens it.
         alone = self.select("contracts/hub-inventory/callers.json")
         mixed = self.select("contracts/hub-inventory/callers.json", "contracts/hub-inventory/README.md")
-        self.assertEqual((mixed.jobs(), mixed.gateway_api, mixed.gateway_inventory),
-                         (alone.jobs(), alone.gateway_api, alone.gateway_inventory))
+        self.assertEqual((mixed.jobs(), mixed.hub_api, mixed.hub_inventory),
+                         (alone.jobs(), alone.hub_api, alone.hub_inventory))
         # The inventory's other inputs select the light step: the document, the registering crates'
         # sources, the definitions, Conn's operation lists, release 2214's fixture, the TypeScript
         # allowlist, Swamp's proofs.
@@ -402,19 +406,19 @@ class SelectorTests(unittest.TestCase):
                      f"{API}/tests/release-2214.txt", "contracts/typescript/export.mjs",
                      "swamp/proof/conn/conn.cases.yaml"):
             with self.subTest(path):
-                self.assertTrue(self.select(path).gateway_inventory, path)
+                self.assertTrue(self.select(path).hub_inventory, path)
         # The gate name check resolves names in a `.rs` file below its crates' src/ and tests/, so a new
         # test file there (which could define a name twice) runs it; nothing else in those crates does.
         for crate in surfaces.GATE_CRATES:
             for path in (f"{crate}/tests/new_contract.rs", f"{crate}/src/new_module.rs"):
                 with self.subTest(path):
-                    self.assertTrue(self.select(path).gateway_inventory, path)
+                    self.assertTrue(self.select(path).hub_inventory, path)
         for path in ("docs/index.mdx", "crates/hub/Cargo.toml", "crates/hub/benches/x.rs",
                      "crates/hub/tests/fixture.txt", "crates/agent/tests/x.rs", "dev/cargo.sh",
                      "contracts/typescript/README.md", "README.md"):
             with self.subTest(path):
-                self.assertFalse(self.select(path).gateway_inventory, path)
-        self.assertTrue(everything(self.root, "all").gateway_inventory)
+                self.assertFalse(self.select(path).hub_inventory, path)
+        self.assertTrue(everything(self.root, "all").hub_inventory)
 
     def test_new_renamed_and_removed_callers_run_the_caller_scan(self):
         # Every file kind the scan opens below its roots, in an existing or a new file or folder: Conn's
@@ -424,30 +428,30 @@ class SelectorTests(unittest.TestCase):
             "conn/crates/conn-orbit/src/fleet.rs", "conn/crates/conn-orbit/src/brand_new.rs",
             "conn/crates/conn-new-client/src/lib.rs",
             "conn/apps/server/crates/conn-server/src/orbit_link.rs", "conn/apps/server/crates/conn-server/src/thread_push.rs",
-            "conn/apps/gpui/crates/conn-app/src/gateway_view.rs",
-            "conn/apps/ios/Conn/GatewayClient.swift", "conn/apps/ios/Conn/New/Calls.swift",
-            "apps/macos/Sources/OrbitToolbar/GatewayClient.swift", "apps/macos/Sources/NewTarget/Client.swift",
+            "conn/apps/gpui/crates/conn-app/src/hub_view.rs",
+            "conn/apps/ios/Conn/HubClient.swift", "conn/apps/ios/Conn/New/Calls.swift",
+            "apps/macos/Sources/OrbitToolbar/HubClient.swift", "apps/macos/Sources/NewTarget/Client.swift",
             "conn/apps/gpui/panels/pull-request/src/api.ts", "conn/apps/gpui/panels/new-panel/src/client.tsx",
             "conn/apps/gpui/panels/new-panel/conn-panel.json",
             "conn/tools/orbit-call.sh", "conn/tools/release-check.py", "conn/apps/server/tools/orbit-probe.mjs",
-            "conn/apps/ios/scripts/thread-inventory-gateway.mjs", "conn/tools/bin/orbit-call",
-            "crates/agent/src/executor/gateway_client.rs",
+            "conn/apps/ios/scripts/thread-inventory-hub.mjs", "conn/tools/bin/orbit-call",
+            "crates/agent/src/executor/hub_client.rs",
         )
         for path in callers:
             with self.subTest(path):
                 result = self.select(path)
-                self.assertTrue(result.gateway_inventory, path)
+                self.assertTrue(result.hub_inventory, path)
                 self.assertIn("tooling", result.jobs())
                 self.assertFalse(result.conn_jobs()["tooling_checks"] and not result.full)
         renamed = self.select("conn/apps/ios/Conn/Old.swift", "conn/apps/ios/Conn/New.swift")
-        self.assertTrue(renamed.gateway_inventory)
+        self.assertTrue(renamed.hub_inventory)
         # What the scan never opens: assets, prose, other JSON, generated bindings, build output.
         for path in ("conn/apps/gpui/icons/a.svg", "conn/apps/ios/docs/features.md", "conn/apps/ios/docs/features.json",
                      "conn/apps/ios/ConnCore/Generated/conn_ffi.swift", "conn/apps/gpui/panels/pull-request/dist/x.js",
                      "conn/apps/gpui/panels/pull-request/node_modules/x/index.js", "conn/tools/design-labs/x.html",
                      "apps/macos/Tests/OrbitCoreTests/ModelsTests.swift", "conn/docs/index.mdx"):
             with self.subTest(path):
-                self.assertFalse(self.select(path).gateway_inventory, path)
+                self.assertFalse(self.select(path).hub_inventory, path)
 
     def test_the_caller_roots_come_from_callers_json(self):
         data = self.root / surfaces.CALLERS_DATA
@@ -455,12 +459,12 @@ class SelectorTests(unittest.TestCase):
         data.write_text('{"roots": ["conn/crates", "apps/elsewhere"]}')
         surfaces._CALLER_ROOTS.clear()
         self.addCleanup(surfaces._CALLER_ROOTS.clear)
-        self.assertTrue(self.select("apps/elsewhere/x.ts").gateway_inventory)
-        self.assertFalse(self.select("apps/macos/Sources/X/Client.swift").gateway_inventory)
+        self.assertTrue(self.select("apps/elsewhere/x.ts").hub_inventory)
+        self.assertFalse(self.select("apps/macos/Sources/X/Client.swift").hub_inventory)
         # Unreadable data falls back to the known roots, never to none.
         data.write_text("{")
         surfaces._CALLER_ROOTS.clear()
-        self.assertTrue(self.select("apps/macos/Sources/X/Client.swift").gateway_inventory)
+        self.assertTrue(self.select("apps/macos/Sources/X/Client.swift").hub_inventory)
 
     def test_every_file_a_gate_script_names_tests_in_selects_the_name_check(self):
         # Committed, so a change that renames or removes a test there selects it by the path alone,
@@ -470,25 +474,25 @@ class SelectorTests(unittest.TestCase):
         for path in surfaces.GATE_TEST_FILES:
             with self.subTest(path):
                 result = self.select(path)
-                self.assertTrue(result.gateway_inventory)
+                self.assertTrue(result.hub_inventory)
                 self.assertIn("tooling", result.jobs())
 
     def test_conn_orbit_negative_proof_readers_select_the_api_job(self):
         # A change that only adds a fallback renames nothing: the negative proofs themselves must run.
         orbit = "conn/crates/conn-orbit/src"
-        for name in ("fleet.rs", "gateway.rs", "held_session.rs", "held_session/tests.rs", "held_session/new.rs",
+        for name in ("fleet.rs", "hub.rs", "held_session.rs", "held_session/tests.rs", "held_session/new.rs",
                      "profile.rs", "realtime.rs"):
             with self.subTest(name):
                 self.assertTrue(surfaces.negative_proof_reader(f"{orbit}/{name}"))
-                self.assertTrue(self.select(f"{orbit}/{name}").gateway_api)
+                self.assertTrue(self.select(f"{orbit}/{name}").hub_api)
         for name in ("board.rs", "lib.rs", "profile/panels.rs", "held_session_extra.rs", "fleet.rs.orig"):
             with self.subTest(name):
                 self.assertFalse(surfaces.negative_proof_reader(f"{orbit}/{name}"))
-                self.assertFalse(self.select(f"{orbit}/{name}").gateway_api)
+                self.assertFalse(self.select(f"{orbit}/{name}").hub_api)
 
-    def test_orbit_proto_and_websockets_do_not_select_conn_gpui_or_ios(self):
-        # Hub/Technician-only crates under crates/proto/ and crates/hub-websockets/ have no
-        # Cargo or file-read dependency from Conn; PR #794's diff must not select Conn GPUI or iOS.
+    def test_orbit_proto_and_websockets_do_not_select_conn_mac_or_ios(self):
+        # Hub/Orbit Agent-only crates under crates/proto/ and crates/hub-websockets/ have no
+        # Cargo or file-read dependency from Conn; PR #794's diff must not select Conn for Mac or iOS.
         pr_794_paths = (
             "crates/agent/src/macos/mod.rs",
             "crates/agent/src/observer/mod.rs",
@@ -509,12 +513,12 @@ class SelectorTests(unittest.TestCase):
             "crates/hub/src/api/tasks_linux_placement_tests.rs",
             "crates/hub/src/api/tests.rs",
             "crates/hub/src/app.rs",
-            "crates/hub/src/gateway_release/app_delivery.rs",
-            "crates/hub/src/gateway_release/automation/fleet.rs",
-            "crates/hub/src/gateway_release/automation/fleet/tests.rs",
-            "crates/hub/src/gateway_release/macos_signing/auto.rs",
-            "crates/hub/src/gateway_release/macos_signing/chromium.rs",
-            "crates/hub/src/gateway_release/polar.rs",
+            "crates/hub/src/hub_release/app_delivery.rs",
+            "crates/hub/src/hub_release/automation/fleet.rs",
+            "crates/hub/src/hub_release/automation/fleet/tests.rs",
+            "crates/hub/src/hub_release/macos_signing/auto.rs",
+            "crates/hub/src/hub_release/macos_signing/chromium.rs",
+            "crates/hub/src/hub_release/polar.rs",
             "crates/hub/src/node_maintenance.rs",
             "crates/hub/src/operations/converge.rs",
             "crates/hub/tests/support/metrics.rs",
@@ -538,7 +542,7 @@ class SelectorTests(unittest.TestCase):
                 if any(path.startswith("crates/proto/") for path in paths):
                     expected.add("remote-control")
                 self.assertEqual(result.jobs(), expected)
-                self.assertTrue(result.gateway_inventory)
+                self.assertTrue(result.hub_inventory)
                 self.assertEqual(result.orbit_paths, set(paths))
         self.assertEqual(self.loads, 0)
 
@@ -555,7 +559,7 @@ class SelectorTests(unittest.TestCase):
         self.assertTrue(self.select("conn/apps/server/helpers/sdk-host/package-lock.json").server)
         result = self.select("conn/apps/gpui/panels/pull-request/src/x.ts")
         self.assertEqual((result.panels, result.gpui, result.full), ({"apps/gpui/panels/pull-request"}, False, []))
-        # Its own Bun checks only (plus the Gateway caller scan); no desktop build or bundle.
+        # Its own Bun checks only (plus the Hub caller scan); no desktop build or bundle.
         self.assertIn("conn-checks", result.jobs())
         self.assertNotIn("conn-gpui", result.jobs())
         self.assertNotIn("conn_bundle", result.conn_jobs())
@@ -586,7 +590,7 @@ class SelectorTests(unittest.TestCase):
                 self.assertFalse(result.full)
                 self.assertTrue(result.gpui)
                 self.assertIn("apps/gpui/panels/api", result.panels)
-                # A panel manifest is a caller scan input (a panel's own Gateway routes).
+                # A panel manifest is a caller scan input (a panel's own Hub routes).
                 self.assertEqual(result.jobs(), {"conn-gpui", "conn-checks", "tooling"})
         result = self.select("conn/apps/gpui/panels/pull-request/icon.svg")
         self.assertTrue(result.gpui and "apps/gpui/panels/pull-request" in result.panels)
@@ -597,7 +601,7 @@ class SelectorTests(unittest.TestCase):
                 result = self.select(path)
                 self.assertFalse(result.gpui)
                 self.assertEqual(result.jobs(), {"conn-checks", "tooling"})
-                self.assertTrue(result.gateway_inventory)
+                self.assertTrue(result.hub_inventory)
         self.assertEqual(self.loads, 0)
 
     def test_the_agents_planner_launcher_runs_the_planner_reuse_tests(self):
@@ -641,7 +645,7 @@ class SelectorTests(unittest.TestCase):
         self.assertFalse(result.conn_jobs()["conn_release_tools"])
         # Tooling runs the light inventory for the server crate's source, not its own checks.
         self.assertEqual(result.conn_jobs()["tooling_checks"], False)
-        self.assertTrue(result.gateway_inventory)
+        self.assertTrue(result.hub_inventory)
         # With a core crate: the core's checks and the suite.
         result = self.select(test, "conn/crates/conn-theme/src/lib.rs")
         self.assertIn("conn-gpui", result.jobs())
@@ -701,7 +705,7 @@ class SelectorTests(unittest.TestCase):
 
     def test_orbit_macos_app_and_static_php_select_their_checks(self):
         result = self.select("apps/macos/Sources/OrbitCore/Models.swift")
-        # The app's sources hold Gateway callers: the light inventory's caller scan reads them.
+        # The app's sources hold Hub callers: the light inventory's caller scan reads them.
         self.assertEqual(result.jobs(), {"macos-ipc", "tooling"})
         self.assertEqual(result.conn_jobs()["tooling_checks"], False)
         self.assertEqual(self.select("apps/macos/Tests/OrbitCoreTests/ModelsTests.swift").jobs(), {"macos-ipc"})
@@ -749,9 +753,9 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(result.core, {"conn-state", "conn-ffi", "conn-orbit"} - {"conn-orbit"})
         result = self.select("conn/rustfmt.toml")
         self.assertEqual(result.core, {""})
-        self.assertTrue(result.gpui and result.server and result.gateway_api)
+        self.assertTrue(result.gpui and result.server and result.hub_api)
         result = self.select("conn/apps/server/rust-toolchain.toml")
-        self.assertTrue(result.server and result.gateway_api)
+        self.assertTrue(result.server and result.hub_api)
 
     def test_rename_and_delete_select_both_sides(self):
         # A crate moved from core into the server: the old path no longer has a package.
@@ -861,7 +865,7 @@ class SelectorTests(unittest.TestCase):
                 # (skipped by the scan) are not.
                 scanned = path.endswith((".swift", ".sh")) and "/Generated/" not in path
                 self.assertEqual(result.jobs(), {"conn-ios"} | ({"tooling"} if scanned else set()))
-                self.assertEqual(result.gateway_inventory, scanned)
+                self.assertEqual(result.hub_inventory, scanned)
                 self.assertFalse(result.full or result.core or result.gpui)
         self.assertEqual(self.loads, 0)
 
@@ -1010,7 +1014,7 @@ class SelectorTests(unittest.TestCase):
 
         mini = self.select("conn/apps/gpui/scripts/mini_sign_chromium_runtime.py")
         self.assertEqual(mini.orbit_paths, {"conn/apps/gpui/scripts/mini_sign_chromium_runtime.py"})
-        self.assertTrue(mini.gpui_scripts and mini.conn_jobs()["conn_gpui_scripts"])
+        self.assertTrue(mini.gpui_scripts and mini.conn_jobs()["conn_mac_scripts"])
         self.assertFalse(mini.gpui or mini.full)
         self.assertEqual(mini.jobs(), {"conn-gpui"})
         self.assertEqual(mini.unknown, [])
@@ -1026,7 +1030,7 @@ class SelectorTests(unittest.TestCase):
             with self.subTest(gpui_script=path):
                 result = self.select(path)
                 self.assertEqual(result.orbit_paths, set())
-                self.assertTrue(result.gpui_scripts and result.conn_jobs()["conn_gpui_scripts"])
+                self.assertTrue(result.gpui_scripts and result.conn_jobs()["conn_mac_scripts"])
                 self.assertFalse(result.gpui or result.full)
                 self.assertEqual(result.jobs(), {"conn-gpui"})
                 self.assertEqual(result.unknown, [])

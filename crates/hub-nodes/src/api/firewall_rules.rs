@@ -5,10 +5,10 @@
 //! - `DELETE /nodes/{node}/firewall-rules/{firewall_rule}` starts `firewall.remove` for the rule with that id.
 //! - `GET /firewall-rules` lists the rules with their stored drift, by node; `managed` and `live` need `node`.
 //!
-//! The Gateway normalises the input, owns the protected ports, the one-change-per-node lock, `not_found` and the label
+//! The Hub normalises the input, owns the protected ports, the one-change-per-node lock, `not_found` and the label
 //! (stored only here); the agent applies whole rules (`crate::operations::firewall`). Ported from Orbit's
 //! `StoreFirewallRuleRequest`, `StoreFirewallRuleAction`, `RemoveFirewallRuleAction` and `ListFirewallRulesRequest`,
-//! and the old Rust Gateway's `firewall.rs`, `firewall_deny.rs` and `firewall_remove.rs`.
+//! and the old Rust Hub's `firewall.rs`, `firewall_deny.rs` and `firewall_remove.rs`.
 
 use axum::{
     Extension, Json,

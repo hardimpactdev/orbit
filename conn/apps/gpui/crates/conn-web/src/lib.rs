@@ -10,7 +10,7 @@
 //! returns [`WebRuntimeState::NotInstalled`] / [`WebError::Unsupported`].
 //!
 //! Without `cef` the crate links no Chromium: it keeps the persistent CEF host's IPC ([`ipc`]),
-//! its client proxy ([`proxy`]) and launcher (`host_client::HostSession`), Commander's runtime and
+//! its client proxy ([`proxy`]) and launcher (`host_client::HostSession`), Conn's runtime and
 //! views over the host (`host_runtime::HostRuntime`, `host_runtime::HostView`), the shared wire and
 //! policy helpers, the pinned archive digest ([`PINNED_CEF_ARCHIVE_SHA256`]), and the official
 //! build's path, identity and signature checks (`verify_official_cef_host`, `AppChannel`).
@@ -101,7 +101,7 @@ pub const CEF_ARCHIVE_SHA256_MACOSX64: &str =
     "28b343526664cacb8d855891ce112c62437684b4d9cbdc55fb5a6d7e5eac18fb";
 
 /// SHA-256 of the pinned CEF archive this build runs (arm64 or x86-64), the digest development
-/// Commanders and hosts exchange in their `HELLO`. It needs no CEF: a host launcher built
+/// Conn and hosts exchange in their `HELLO`. It needs no CEF: a host launcher built
 /// without the `cef` feature uses it as is.
 pub const PINNED_CEF_ARCHIVE_SHA256: &str = if cfg!(target_arch = "x86_64") {
     CEF_ARCHIVE_SHA256_MACOSX64

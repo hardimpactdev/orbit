@@ -1,5 +1,5 @@
 //! The tool definitions `apps/server` advertises, one compact JSON line per tool, hand-owned
-//! since upstream T3 Code `05e3674636` (once generated). `tools/list` splices the bytes unparsed; a call parses only its own
+//! since upstream `05e3674636` (once generated). `tools/list` splices the bytes unparsed; a call parses only its own
 //! tool's line, to check the arguments against the advertised input schema.
 
 use serde_json::{Map, Value};
@@ -9,7 +9,7 @@ const CATALOG: &str = include_str!("catalog.jsonl");
 /// `<tool> <argument>` per line: the arguments whose schema takes `null`, so an explicit
 /// `null` reaches the handler. Once generated from the Effect schemas.
 const NULL_ARGUMENTS: &str = include_str!("null-arguments.txt");
-/// The output schemas `tools/list` leaves out (unions), from T3's toolkits.
+/// The output schemas `tools/list` leaves out (unions), from upstream's toolkits.
 const RESULT_SCHEMAS: &str = include_str!("result-schemas.jsonl");
 
 /// The schema a tool's answer must decode with: the listed `outputSchema`, else its union.
@@ -272,7 +272,7 @@ pub(crate) fn check_arguments(
     arguments.retain(|key, value| {
         !value.is_null() || required.contains(&key.as_str()) || keeps_null(name, key)
     });
-    // T3 decodes with every issue: each missing key is listed, in schema order.
+    // Upstream decodes with every issue: each missing key is listed, in schema order.
     let missing: Vec<String> = required
         .iter()
         .filter(|key| !arguments.contains_key(**key))
@@ -418,7 +418,7 @@ fn range_problem(schema: &Value, n: f64) -> Option<String> {
 }
 
 /// The JSON Schema subset the advertised output schemas use.
-/// Whether `value` decodes with `schema` as T3's Effect schema would: `anyOf`, `not`, `enum`,
+/// Whether `value` decodes with `schema` as upstream's Effect schema would: `anyOf`, `not`, `enum`,
 /// types (an integral number such as `1.0` is an integer), string lengths in UTF-16 units, number
 /// bounds, array item counts and object fields.
 /// `value` encoded with `schema` as an Effect struct encode does: fields the schema does not
@@ -607,7 +607,7 @@ mod tests {
         for line in lines() {
             let mut ours: Value = serde_json::from_str(line).unwrap();
             // Two advertised differences from TS, in a launch's and a configure's
-            // `modelSelection`: the neutral `effort`, which the Station maps to the model's
+            // `modelSelection`: the neutral `effort`, which the Conn Server maps to the model's
             // effort option, and the task marker `exact`, which asks it to check the instance
             // and the model (`threads::resolve_task_selection`). Checked here, then compared
             // without them.
@@ -765,7 +765,7 @@ mod tests {
         assert!(!args.contains_key("runId"));
         let mut args = json!({"threadId": 5}).as_object().unwrap().clone();
         assert!(check_arguments("conn_thread_wait", &wait, &wait_order, &mut args).is_err());
-        // T3 #30976: a limit above the maximum passes, and the tool clamps it.
+        // Upstream #30976: a limit above the maximum passes, and the tool clamps it.
         let mut args = json!({"limit": 101}).as_object().unwrap().clone();
         check_arguments("conn_thread_list", &schema, &order, &mut args).unwrap();
         let mut args = json!({"limit": 0}).as_object().unwrap().clone();
@@ -802,7 +802,7 @@ mod tests {
         for (args, problem) in [
             (
                 json!({"action": "list", "limit": 0}),
-                // `clampedPositiveInt(100)` since T3 #30976: only the lower bound refuses.
+                // `clampedPositiveInt(100)` since upstream #30976: only the lower bound refuses.
                 Some("Expected a value greater than or equal to 1\n  at [\"limit\"]"),
             ),
             (

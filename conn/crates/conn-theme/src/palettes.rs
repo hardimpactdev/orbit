@@ -8,7 +8,7 @@ use crate::color::parse_color;
 use crate::palette_data::{
     CONN_DARK_ROLES, CONN_LIGHT_ROLES, EMBER_DARK_ROLES, EMBER_LIGHT_ROLES, GROVE_DARK_ROLES,
     GROVE_LIGHT_ROLES, IRIS_DARK_ROLES, IRIS_LIGHT_ROLES, OCEAN_DARK_ROLES, OCEAN_LIGHT_ROLES,
-    T3_CHAT_DARK_ROLES, T3_CHAT_LIGHT_ROLES,
+    UPSTREAM_CHAT_DARK_ROLES, UPSTREAM_CHAT_LIGHT_ROLES,
 };
 use crate::{Appearance, Rgba, ThemeDefinition, ThemeError};
 
@@ -27,7 +27,7 @@ struct RawThemeFile {
 /// Parses a Conn custom theme JSON file into a [`ThemeDefinition`].
 ///
 /// Missing roles fall back to the default palette for the theme's [`Appearance`]
-/// (T3 Chat Light for light themes, T3 Chat Dark for dark themes), matching
+/// (upstream Chat Light for light themes, upstream Chat Dark for dark themes), matching
 /// `getDefaultThemeColors` in `apps/web/src/themePalette.ts`.
 ///
 /// The legacy key `terminalSelectionBackground` (present in e.g. `dark-ocean.json`)
@@ -110,8 +110,8 @@ pub fn theme_from_role_colors(
 /// `apps/web/src/themePalette.ts`.
 pub(crate) fn default_roles_for_appearance(appearance: Appearance) -> BTreeMap<String, Rgba> {
     let table = match appearance {
-        Appearance::Light => T3_CHAT_LIGHT_ROLES,
-        Appearance::Dark => T3_CHAT_DARK_ROLES,
+        Appearance::Light => UPSTREAM_CHAT_LIGHT_ROLES,
+        Appearance::Dark => UPSTREAM_CHAT_DARK_ROLES,
     };
     parse_static_roles(table)
 }
@@ -136,12 +136,17 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
             CONN_LIGHT_ROLES,
         ),
         ("conn-dark", "Conn Dark", Appearance::Dark, CONN_DARK_ROLES),
-        ("t3-chat", "T3 Chat", Appearance::Light, T3_CHAT_LIGHT_ROLES),
+        (
+            "t3-chat",
+            "T3 Chat",
+            Appearance::Light,
+            UPSTREAM_CHAT_LIGHT_ROLES,
+        ),
         (
             "t3-chat-dark",
             "T3 Chat Dark",
             Appearance::Dark,
-            T3_CHAT_DARK_ROLES,
+            UPSTREAM_CHAT_DARK_ROLES,
         ),
         ("grove", "Grove", Appearance::Light, GROVE_LIGHT_ROLES),
         (

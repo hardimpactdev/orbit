@@ -1,6 +1,6 @@
 # Orbit live read API
 
-The contract fleet panels such as the Orbit Panel in Conn build on. The Gateway identifies callers by their WireGuard peer address and node access grants
+The contract fleet panels such as the Orbit Panel in Conn build on. The Hub identifies callers by their WireGuard peer address and node access grants
 (no bearer token). Answers are
 `{"data": ...}`; lists add `"meta": {"next_cursor": ...}` (pass it back as `cursor`; `null` on the last page).
 Errors are `{"error": {"code", "message", "details?"}}` (`validation.failed` includes per-field `details`). The full schemas are in `docs/openapi.json`.
@@ -9,7 +9,7 @@ Errors are `{"error": {"code", "message", "details?"}}` (`validation.failed` inc
 
 | Call | Filters (query) | Fields a fleet panel uses |
 | --- | --- | --- |
-| `GET /api/v1/nodes`, `GET /api/v1/nodes/{name}` | `limit`, `cursor` | `name`, `host`, `roles[] {role, status}`, `online`, `health`, `last_seen` (last presence put this Gateway saw, or `null`), `version`, `platform`; show adds `drift` |
+| `GET /api/v1/nodes`, `GET /api/v1/nodes/{name}` | `limit`, `cursor` | `name`, `host`, `roles[] {role, status}`, `online`, `health`, `last_seen` (last presence put this Hub saw, or `null`), `version`, `platform`; show adds `drift` |
 | `GET /api/v1/instances`, `GET /api/v1/instances/{id}` | `project`, `node`, `limit`, `cursor` | `id`, `project`, `node`, `name`, `status`, `branch`, `domain`, `url`, `container`, `updated_at` |
 | `GET /api/v1/routes`, `GET /api/v1/routes/{id}` | `node`, `instance`, `limit`, `cursor` | `id`, `domain`, `publication`, `node`, `instance_id`, `upstream`, `status`, `targets` |
 | `GET /api/v1/processes`, `GET /api/v1/processes/{id}` | none (every Process), `node`, or `target_type` + `target_id` (one owner); `limit`, `cursor` | `id`, `node`, `instance_id`, `name`, `runtime`, `desired_state`, `status`, `runtime_status` (environment values show as `[REDACTED]`) |
@@ -27,7 +27,7 @@ Activity lists changes and failures; a successful read appears only with `includ
 `GET /api/v1/realtime` answers:
 
 ```json
-{"data": {"url": "wss://gateway.orbit:4223", "subject": "orbit.events.>", "events": ["node.created", "..."]}}
+{"data": {"url": "wss://hub.orbit:4223", "subject": "orbit.events.>", "events": ["node.created", "..."]}}
 ```
 
 Mint a 15-minute peer-bound NATS WebSocket grant with `POST /api/v1/realtime/auth` (returns
@@ -35,7 +35,7 @@ Mint a 15-minute peer-bound NATS WebSocket grant with `POST /api/v1/realtime/aut
 NATS (`nats.ws` in a browser), pass that grant as `token`, and subscribe to `subject`. The connection may subscribe
 only to that subject and publish nothing; an invalid, expired, or wrong-peer grant is refused. When the grant expires
 after 15 minutes, mint a fresh grant through `POST /api/v1/realtime/auth` and reconnect. `url` is `null` until the
-Gateway has `ORBIT_REALTIME_URL`.
+Hub has `ORBIT_REALTIME_URL`.
 
 ```js
 import { connect } from "nats.ws";
@@ -72,7 +72,7 @@ Each message is on `<prefix>.events.<type>`:
 - No payload holds a secret: snapshots never include Process specs, Instance `.env` values, Operation inputs/results, or
   Activity properties, and every string is run through the secret redaction.
 
-## Gateway setup for the subscription
+## Hub setup for the subscription
 
 The NATS server needs a WebSocket listener for a browser (add to `nats.conf`, next to `orbit-hub nats-config`):
 
@@ -81,4 +81,4 @@ websocket { listen: "0.0.0.0:4223", tls { cert_file: "...", key_file: "..." } }
 ```
 
 Use `no_tls: true` instead of `tls` only on a LAN test setup. Then set `ORBIT_REALTIME_URL=wss://<host>:4223` on the
-Gateway. Realtime grants are admitted only on the NATS WebSocket listener, not on the plain NATS port.
+Hub. Realtime grants are admitted only on the NATS WebSocket listener, not on the plain NATS port.

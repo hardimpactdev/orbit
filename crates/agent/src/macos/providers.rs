@@ -1,5 +1,5 @@
 //! Native host maintenance serialized with agent Tool writes. A VM's
-//! Station and DB Tools have separate owners and never enter this path.
+//! Conn Server and DB Tools have separate owners and never enter this path.
 
 mod launchd;
 mod releases;
@@ -242,8 +242,8 @@ fn reconcile(
             .write(&login, LOGIN.as_bytes())
             .map_err(|_| INSTALL)?;
     }
-    let station = &job.station;
-    let at = station.address().ok_or(ADDRESS)?;
+    let conn_server = &job.conn_server;
+    let at = conn_server.address().ok_or(ADDRESS)?;
     // Runs right before every session, so no bearer leaves for an address that
     // this Mac does not hold or for a server with another identity.
     let serving = || {
@@ -251,12 +251,12 @@ fn reconcile(
             return Err(ADDRESS);
         }
         let environment = conn_guest::environment(at).map_err(|_| UNREACHABLE)?;
-        if environment.id != station.environment_id {
+        if environment.id != conn_server.environment_id {
             return Err(IDENTITY);
         }
         Ok(())
     };
-    let cli = |args: &[&str]| station.cli(args);
+    let cli = |args: &[&str]| conn_server.cli(args);
     let current = manager.process(&job)?;
     if current != before || Job::discover(host)?.as_ref() != Some(&job) {
         return Err(CHANGED);
@@ -280,7 +280,7 @@ fn reconcile(
         }
         plan.adopt(manager, &job, &current, &restart)?;
         // bootstrap returns before launchd has necessarily exec'd the new
-        // process or Station has bound its port. Never restart on timeout.
+        // process or Conn Server has bound its port. Never restart on timeout.
         let deadline = Instant::now() + Duration::from_secs(15);
         let switched = || {
             let next = manager.process(&job)?;

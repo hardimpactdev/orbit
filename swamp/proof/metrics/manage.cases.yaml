@@ -24,8 +24,8 @@ cases:
     covers:
       - "GET /api/v1/metrics/status reports enabled: false and missing Prometheus/Grafana before deployment"
       - "GET /api/v1/metrics/discovery returns an empty target group array when unconfigured"
-      - "GET /api/v1/metrics/grafana/authorize returns 204 for a caller with Gateway access"
-      - "GET /api/v1/metrics/task-insights returns 200 Prometheus text exposition for a Gateway-authorized caller"
+      - "GET /api/v1/metrics/grafana/authorize returns 204 for a caller with Hub access"
+      - "GET /api/v1/metrics/task-insights returns 200 Prometheus text exposition for a Hub-authorized caller"
       - "GET /api/v1/metrics/credentials and POST /api/v1/metrics/credentials/reset refuse cleanly before stack deployment"
     summary: Verify Metrics reads, Grafana authorization, and task insights before deployment.
     setup:
@@ -168,30 +168,30 @@ cases:
           path: nodes/app-prod
           save: {data.wireguard_ip: prod_ip}
           expect: {status: 200}
-      # The inner fleet uses eth0 for its private addresses. Admit only the Gateway's exporter probes.
+      # The inner fleet uses eth0 for its private addresses. Admit only the Hub's exporter probes.
       - api:
           method: GET
           path: nodes/gateway
-          save: {data.wireguard_ip: gateway_ip}
+          save: {data.wireguard_ip: hub_ip}
           expect: {status: 200}
       - api:
           method: POST
           path: nodes/app-dev/firewall-rules
-          body: {action: allow, protocol: tcp, port: "9100", source: "${gateway_ip}"}
+          body: {action: allow, protocol: tcp, port: "9100", source: "${hub_ip}"}
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
       - api:
           method: POST
           path: nodes/app-prod/firewall-rules
-          body: {action: allow, protocol: tcp, port: "9100", source: "${gateway_ip}"}
+          body: {action: allow, protocol: tcp, port: "9100", source: "${hub_ip}"}
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
       - api:
           method: POST
           path: nodes/app-prod/firewall-rules
-          body: {action: allow, protocol: tcp, port: "19103", source: "${gateway_ip}"}
+          body: {action: allow, protocol: tcp, port: "19103", source: "${hub_ip}"}
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
@@ -477,12 +477,12 @@ cases:
       - api:
           method: GET
           path: nodes/gateway
-          save: {data.wireguard_ip: gateway_ip}
+          save: {data.wireguard_ip: hub_ip}
           expect: {status: 200}
       - api:
           method: POST
           path: nodes/app-dev/firewall-rules
-          body: {action: allow, protocol: tcp, port: "9100", source: "${gateway_ip}"}
+          body: {action: allow, protocol: tcp, port: "9100", source: "${hub_ip}"}
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
@@ -679,12 +679,12 @@ cases:
       - api:
           method: GET
           path: nodes/gateway
-          save: {data.wireguard_ip: gateway_ip}
+          save: {data.wireguard_ip: hub_ip}
           expect: {status: 200}
       - api:
           method: POST
           path: nodes/app-dev/firewall-rules
-          body: {action: allow, protocol: tcp, port: "9100", source: "${gateway_ip}"}
+          body: {action: allow, protocol: tcp, port: "9100", source: "${hub_ip}"}
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]

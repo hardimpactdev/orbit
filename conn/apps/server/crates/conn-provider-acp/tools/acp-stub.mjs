@@ -106,7 +106,7 @@ function worker() {
   parent.on("close", parentGone);
 }
 
-// Replay gates (T3's `ProviderReplayGate` across processes): the agent line of a transcript
+// Replay gates (upstream's `ProviderReplayGate` across processes): the agent line of a transcript
 // entry with a gated label is held, with every line after it, until the test writes
 // `<gateDir>/gate-<label>.release`; the worker writes `gate-<label>.reached` when it holds one.
 async function forwardAgentOutput(agent) {

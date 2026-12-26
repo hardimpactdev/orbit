@@ -5,9 +5,9 @@
 //! [`RepositoryHosts`]; the server passes [`crate::hosts::Hosts`], tests a fake. Every other
 //! step is `git`: the clone (its own child, see [`run_clone`]), the remote, the push.
 //!
-//! What reaches the client: a host's failure reads as T3's fixed "could not be completed" text
+//! What reaches the client: a host's failure reads as upstream's fixed "could not be completed" text
 //! regardless of the host's error. Git's stderr reaches it only through the redacted last
-//! lines of a failed clone; a failed push only through T3's fixed texts.
+//! lines of a failed clone; a failed push only through upstream's fixed texts.
 
 use std::{
     collections::VecDeque,
@@ -120,7 +120,7 @@ impl RepositoryError {
         Self::generic(operation, provider)
     }
 
-    /// The contract error. The T3 server also sends a `cause`; clients read `detail`.
+    /// The contract error. The upstream server also sends a `cause`; clients read `detail`.
     pub fn to_contract(&self) -> SourceControlRepositoryError {
         SourceControlRepositoryError {
             tag: lit::SourceControlRepositoryError,
@@ -357,7 +357,7 @@ fn https_fallback_url(
     clone_url_for_protocol(&prepared.clone_url, CloneProtocol::Https)
 }
 
-/// `cloneRepository`, with T3's two-minute deadline in `ctx.clone_timeout`.
+/// `cloneRepository`, with upstream's two-minute deadline in `ctx.clone_timeout`.
 pub async fn clone<H: RepositoryHosts>(
     hosts: &H,
     ctx: ServiceContext<'_>,
@@ -782,7 +782,7 @@ async fn push_current_branch(
     Ok(branch)
 }
 
-/// `recordPushedUpstream`. T3 only logs a failure; this server ignores it.
+/// `recordPushedUpstream`. Upstream only logs a failure; this server ignores it.
 async fn record_pushed_upstream(
     ctx: ServiceContext<'_>,
     cwd: &Path,

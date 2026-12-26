@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Marks a credential request on the node's existing, publish-scoped Gateway relay subject.
+/// Marks a credential request on the node's existing, publish-scoped Hub relay subject.
 pub const REQUEST_HEADER: &str = "Orbit-GitHub-Credentials";
 /// The version of the credential request and reply.
 pub const VERSION: &str = "1";

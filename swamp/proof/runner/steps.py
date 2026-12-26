@@ -1,6 +1,6 @@
 """Case steps for Orbit proofs.
 
-Declarative HTTP API, MCP, NATS/agent, SQLite, and local fixture steps for Orbit's Gateway -> NATS -> agent stack.
+Declarative HTTP API, MCP, NATS/agent, SQLite, and local fixture steps for Orbit's Hub -> NATS -> agent stack.
 """
 import base64
 import binascii
@@ -434,7 +434,7 @@ def _op_ids(run):
      'until_seconds', 'retry_on_extension_busy'},
 )
 def api(run, args):
-    """Send one HTTP request to the inner Gateway API (or root path starting with `/`).
+    """Send one HTTP request to the inner Hub API (or root path starting with `/`).
 
     The body is one of `body` (JSON), `raw_body` (text, sent as UTF-8) or `raw_body_base64` (bytes, such as an image).
     """
@@ -479,7 +479,7 @@ def api(run, args):
     until = args.get('until_seconds')
     if until is not None and (method != 'GET' or not expect.get('json') or 'operation' in expect):
         raise Infra(f'{label}: until_seconds needs a GET with json expectations and no operation')
-    # The wait covers work the Gateway does on its own, which may start Operations of its own meanwhile.
+    # The wait covers work the Hub does on its own, which may start Operations of its own meanwhile.
     if until is not None and 'request' in expect:
         raise Infra(f'{label}: until_seconds waits on background work and cannot expect request: none')
     retry_busy = args.get('retry_on_extension_busy', False)
@@ -508,7 +508,7 @@ def api(run, args):
                 failures.append(f'{label}: still HTTP 409 extension.busy after {attempts} attempts')
                 break
         failures = check_reply(run, label, args, answer, answer.get('body'))
-        # A read-only wait for a condition the Gateway reaches on its own, such as a resumed start: retry until the
+        # A read-only wait for a condition the Hub reaches on its own, such as a resumed start: retry until the
         # expectations hold or the bound passes, then report the last answer.
         if not failures or until is None or time.monotonic() >= deadline:
             break

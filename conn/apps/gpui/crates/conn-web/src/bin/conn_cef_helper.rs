@@ -1,4 +1,4 @@
-//! Standalone CEF helper subprocess binary for official signed Commander builds.
+//! Standalone CEF helper subprocess binary for official signed Conn builds.
 //!
 //! Staged inside `Conn.app/Contents/MacOS/` under two signed names:
 //! - `conn-cef-helper` (`dev.hardimpact.conn.cef-helper`, zero entitlements) for GPU,

@@ -1,4 +1,4 @@
-//! Gateway projects resource handlers and jobs.
+//! Hub projects resource handlers and jobs.
 
 #![cfg_attr(
     not(test),

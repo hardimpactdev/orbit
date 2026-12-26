@@ -8,7 +8,7 @@ description: "Edit a task in backlog or before provisioning reserves it."
 Edit a task in `backlog` or correct queued work in `todo` until Orbit reserves provisioning. For example, suppose [task:show](/api/task/show) reports task 42 in `todo` with `start_waiting.position` equal to 2 in the Linux capacity queue. Correct the title in place.
 
 ```bash
-curl -s -X PATCH "$GATEWAY/api/v1/tasks/42" \
+curl -s -X PATCH "$HUB/api/v1/tasks/42" \
   -H "Content-Type: application/json" \
   -d '{ "title": "Add /up health endpoint" }'
 ```
@@ -19,7 +19,7 @@ To edit [objectives](/api/task/create#objectives), send the complete replacement
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Fields.** A task takes `title`, `brief`, `status`, `mode`, `objectives`, `runner` and `blocked_by`. Omit `objectives` to keep the current checklist. Supply a complete nonempty list to replace it.
 - **Backlog and todo.** Set `status` to `todo` to queue a start. You can edit and promote in one request. Orbit validates the resulting task, checks runner admission and records `ready_at` on the first move. Moving back to backlog withdraws the queued start. Only backlog tasks can change mode.
@@ -43,7 +43,7 @@ The reservation determines which edits Orbit accepts.
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `tasks.provisioning` | Provisioning reserved this todo task. Read its current state before retrying or cancelling. |

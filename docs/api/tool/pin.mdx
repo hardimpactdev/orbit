@@ -5,12 +5,12 @@ openapi: "/openapi.json PATCH /api/v1/tools/{tool}"
 description: "Set or clear a Tool's maintenance pin to opt it out of nightly and on-demand node maintenance."
 ---
 
-Use `tool:pin` to change whether [node maintenance](/concepts/node-maintenance) skips a Tool during nightly and on-demand runs. This updates the Tool record in the Gateway synchronously, publishes `tool.updated` to [live events](/concepts/live-events), notifies `orbit.agent.<node>.managed.changed`, and returns the updated Tool.
+Use `tool:pin` to change whether [node maintenance](/concepts/node-maintenance) skips a Tool during nightly and on-demand runs. This updates the Tool record in the Hub synchronously, publishes `tool.updated` to [live events](/concepts/live-events), notifies `orbit.agent.<node>.managed.changed`, and returns the updated Tool.
 
 ```bash
 curl -X PATCH -H "Content-Type: application/json" \
   -d '{"pinned": true}' \
-  https://gateway.example/api/v1/tools/7
+  https://hub.example/api/v1/tools/7
 ```
 
 ## Request body

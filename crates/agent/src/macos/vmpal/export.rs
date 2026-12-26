@@ -2,7 +2,7 @@
 //!
 //! Git builds the bundle inside the guest and `vmpal cp` brings it to a private host folder. The host then holds the bundle
 //! to the Linux executor's rules before anything leaves the node: at most 16 MiB, a header that names the task branch at
-//! the reviewed commit, and a guest checkout that still matches before and after. The Gateway's `task_publish.rs` reads
+//! the reviewed commit, and a guest checkout that still matches before and after. The Hub's `task_publish.rs` reads
 //! the object unchanged. The host folder and the guest copy are removed on every path.
 
 use std::io::Read as _;

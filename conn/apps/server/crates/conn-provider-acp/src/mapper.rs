@@ -158,7 +158,7 @@ struct Turn {
     mcp: crate::mcp_recovery::TurnRecovery,
     /// Most recently closed assistant segment, for `PromptSteerBoundary` pre-steer anchoring.
     last_assistant_segment: Option<Segment>,
-    /// Per-turn Antigravity prompt-steer boundary classifier (T3 #49057).
+    /// Per-turn Antigravity prompt-steer boundary classifier (upstream #49057).
     steer_boundary: Option<crate::antigravity::PromptSteerBoundary>,
     /// Deferred prompt-steers waiting for the prior reply to finish and post-boundary work to begin.
     pending_prompt_steers: Vec<PendingPromptSteer>,
@@ -198,7 +198,7 @@ pub(crate) enum PromptOutcome {
     /// `stopReason` from the reply (or Grok's `prompt_complete`).
     Stopped(String),
     Native(crate::antigravity_outcome::Failure),
-    /// The request failed: T3's `makeProviderFailure` of the error.
+    /// The request failed: upstream's `makeProviderFailure` of the error.
     Failed {
         message: String,
         code: Option<i64>,
@@ -229,7 +229,7 @@ pub(crate) struct Mapper<E: Env> {
     awaited_goal: Option<(String, Value)>,
     pending: HashMap<String, PendingRequest>,
     logged: HashSet<String>,
-    /// `compactionMarkers`: set when the session compacted, so the next prompt resends T3's
+    /// `compactionMarkers`: set when the session compacted, so the next prompt resends upstream's
     /// instructions and runtime notes. Each mark is a new number, so a late prompt success
     /// cannot clear a later compaction.
     compaction_marker: Option<u64>,
@@ -367,7 +367,7 @@ impl<E: Env> Mapper<E> {
         self.marker_seq
     }
 
-    /// A prompt that carried T3's instructions succeeded: the compaction it saw is handled,
+    /// A prompt that carried upstream's instructions succeeded: the compaction it saw is handled,
     /// unless a newer one came since.
     pub(crate) fn clear_compaction_marker(&mut self, observed: Option<u64>) {
         if observed.is_some() && self.compaction_marker == observed {
@@ -2042,7 +2042,7 @@ impl<E: Env> Mapper<E> {
                         )
                     })
                     .collect();
-                // Map order is arbitrary; T3 walks insertion order. Ordinals record it.
+                // Map order is arbitrary; upstream walks insertion order. Ordinals record it.
                 tools.sort_by_key(|tool| {
                     turn.item_ordinals
                         .get(&format!(
@@ -2317,7 +2317,7 @@ impl<E: Env> Mapper<E> {
         params
     }
 
-    /// `session/request_permission` that T3 asks the user about (`beginApprovalRequest`).
+    /// `session/request_permission` that upstream asks the user about (`beginApprovalRequest`).
     /// `params` already carries the tracked tool's fields.
     pub(crate) fn permission_request(&mut self, id: RequestId, params: &Value) -> Vec<Out> {
         let mut out = Vec::new();
@@ -3002,7 +3002,7 @@ impl<E: Env> Mapper<E> {
     }
 
     /// Settled-turn Stop: end any released tools and carryover subagents as `"interrupted"`
-    /// and clear pending background state (T3 #49409).
+    /// and clear pending background state (upstream #49409).
     pub(crate) fn stop_background_work(&mut self) -> Vec<Out> {
         let mut out = Vec::new();
         self.end_released_tools("interrupted", &mut out);
@@ -3748,7 +3748,7 @@ mod tests {
         }
     }
 
-    /// T3's `recovers T3 MCP tool results across omitted outputs, replays, errors, and turn
+    /// Upstream's `recovers upstream MCP tool results across omitted outputs, replays, errors, and turn
     /// boundaries` (AntigravityAdapterV2.test.ts), for Conn's tool names.
     #[test]
     fn dropped_conn_mcp_results_are_recovered_across_replays_errors_and_turns() {

@@ -40,7 +40,7 @@ pub(super) fn finished(run: &str) -> Event {
     Event::TurnFinished { run_id: run.into() }
 }
 
-/// The node's settle for Conn's result run `latest`, with the receipt files the Gateway reads for it by handoff ID.
+/// The node's settle for Conn's result run `latest`, with the receipt files the Hub reads for it by handoff ID.
 pub(super) fn settled(
     latest: &str,
     receipts: &[(&str, ReceiptFile)],
@@ -1407,7 +1407,7 @@ async fn a_change_after_turn_one_reconfigures_only_the_next_request(_app: Applic
         thread_id: "thread-1".into(),
         model: turn_model("codex-work", "gpt-6.2-sol", Some("xhigh")),
     };
-    // The Station refuses the attempt; a new choice corrects the same request, which configures again.
+    // The Conn Server refuses the attempt; a new choice corrects the same request, which configures again.
     let request = Uuid::new_v4();
     assert_eq!(freeze(id, agent, request).await, sol);
     settle_turn(agent, request, Refused).await;
@@ -2127,7 +2127,7 @@ fn the_handoff_instruction_names_the_id_and_the_command() {
 }
 
 /// Two requests open on the accepted run resolve on their own, in any order. A request with a missing, blank or
-/// stale run matches no run and opens no wait, and Station's replay of an open request after a reconnect changes
+/// stale run matches no run and opens no wait, and Conn Server's replay of an open request after a reconnect changes
 /// nothing.
 #[test]
 fn requests_need_their_own_run_and_resolve_independently() {

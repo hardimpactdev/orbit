@@ -165,7 +165,7 @@ impl FleetRootCa {
     }
 }
 
-/// Observes the same PEM bytes the Gateway hashes, without following a symlink.
+/// Observes the same PEM bytes the Hub hashes, without following a symlink.
 pub(crate) fn observed_sha256(files: &Files, prefix: &str) -> String {
     checked_path(files, prefix)
         .ok()

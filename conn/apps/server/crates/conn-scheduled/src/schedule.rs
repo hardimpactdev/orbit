@@ -2,7 +2,7 @@
 //! the contract's checks on a saved schedule (`packages/contracts/src/scheduledTask.ts`).
 //!
 //! Times are milliseconds since the epoch. Fixed times use the server's time zone, as the
-//! T3 server uses its process's local zone.
+//! Upstream server uses its process's local zone.
 
 use conn_contract::{
     ScheduledTaskSchedule, ScheduledTaskScheduleFixedTime, ScheduledTaskScheduleInterval,

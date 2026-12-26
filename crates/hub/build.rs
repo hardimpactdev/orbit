@@ -244,7 +244,7 @@ fn resolve_refs(openapi: &Value, value: &Value) -> Value {
     }
 }
 
-/// Render tokens for `json!` with Rust string escaping, so the Gateway never parses schema JSON.
+/// Render tokens for `json!` with Rust string escaping, so the Hub never parses schema JSON.
 fn rust_json(value: &Value) -> String {
     match value {
         Value::String(value) => format!("{value:?}"),

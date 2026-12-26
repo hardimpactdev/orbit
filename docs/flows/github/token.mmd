@@ -8,9 +8,9 @@ sequenceDiagram
   %% lane D icon=server pill=target tone=amber
   %% lane GH icon=cloud pill=external tone=green
   participant C as HTTP<br/>API client
-  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  %% deviation: plain orbit-hub label instead of Rust handler / PHP passthrough — plain Orbit naming
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant GH as GitHub API<br/>api.github.com
   %% deviation: scoped to one Project's github.com repository with contents: read and pull_requests: read, backed by a 45-minute in-RAM cache
   C->>G: Request Project read token<br/>GET /api/v1/github/token?project={slug}
@@ -18,7 +18,7 @@ sequenceDiagram
   %%> - `GET /api/v1/github/token?project={slug}`
   Note over G: Check WireGuard peer, access & query<br/>403 · 422
   %%> Checks:
-  %%> - requires WireGuard peer identity and Gateway access (`403`)
+  %%> - requires WireGuard peer identity and Hub access (`403`)
   %%> - requires `project` query parameter; rejects unknown parameters (`422 validation.failed`)
   G->>D: Look up Project & GitHub App<br/>projects · github_app
   %%> Checks:

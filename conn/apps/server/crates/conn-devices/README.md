@@ -1,21 +1,21 @@
 # conn-devices
 
 Device hosts for the Device panel and the device tools: iOS Simulators and Android Emulators
-on this machine, or on a Mac over SSH. The T3 server's `apps/server/src/device` is the
+on this machine, or on a Mac over SSH. The upstream server's `apps/server/src/device` is the
 reference. A Conn Server in a Linux container reaches simulators only on an SSH host, so that
 is the main path.
 
 | Path | Holds |
 | --- | --- |
 | `src/service.rs` | `Devices`: the hosts, the published `DeviceServiceState`, `device.*` |
-| `src/ssh.rs` | An SSH host: T3's Node bootstrap, `ssh -L` for the hub and daemon, reconnects |
+| `src/ssh.rs` | An SSH host: upstream's Node bootstrap, `ssh -L` for the hub and daemon, reconnects |
 | `src/local.rs` | This machine: npm installs under `<home>/tools`, the hub and daemon as children |
 | `src/hub.rs` | expo-device-hub: list, boot, attach, shutdown, screenshot |
 | `src/actions.rs` | Device settings: simctl, serve-sim's helper, adb |
 | `src/agent.rs` | agent-device sessions, config files, launchers |
 | `src/tool_api.rs` | `device_list`, `device_open`, `device_screenshot`, `device_close` |
 | `src/proxy.rs` | The hub proxy's allow-lists and the MJPEG still-frame repeat |
-| `src/generated.rs` | From `apps/server`, hand-owned since upstream T3 Code `05e3674636` |
+| `src/generated.rs` | From `apps/server`, hand-owned since upstream `05e3674636` |
 
 The server side: `conn-server/src/methods/devices.rs` (the methods) and
 `conn-server/src/routes/device_hub.rs` (`/api/device-hub/*`); `conn-mcp/src/tools/devices.rs`.
@@ -43,11 +43,11 @@ frame (at most 16 MiB). Launchers follow the sessions; all go at start.
 
 ## Drift
 
-T3's bootstrap script, launcher, tool pins (`deviceToolVersions.json`), screenshot script and
+Upstream's bootstrap script, launcher, tool pins (`deviceToolVersions.json`), screenshot script and
 proxy lists are hand-owned in `src/generated.rs`. Test changes with `cargo test -p conn-devices`.
 
 ## Not served
 
 Expo and Simlock hosts (cloud and leased devices): the state leaves `supportsEasHosts` and
 `supportsSimlockHosts` out, so clients do not offer them, and `device.easAccount` and
-`device.simlockIdentity` answer the T3 device service's own typed error for that case.
+`device.simlockIdentity` answer the upstream device service's own typed error for that case.

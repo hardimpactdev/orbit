@@ -60,7 +60,7 @@ pub(super) fn thread_create(tx: &mut Tx<'_>, command: Value) -> Outcome {
     if tx.thread(&c.thread_id)?.is_some() {
         return reject(format!("Thread {} already exists.", c.thread_id));
     }
-    // T3's `dispatchThreadCreate` does not look the project up: a thread may name a project
+    // Upstream's `dispatchThreadCreate` does not look the project up: a thread may name a project
     // this server does not know (its replay fixtures do). `launchThread` checks it.
     let model = normalize_model_selection(&c.model_selection);
     let now = tx.now().to_owned();
@@ -117,9 +117,9 @@ pub(super) fn thread_create(tx: &mut Tx<'_>, command: Value) -> Outcome {
     Ok(vec![])
 }
 
-/// T3's `liveSideChatIds`: side chats live inside their parent, so deleting or archiving the
+/// Upstream's `liveSideChatIds`: side chats live inside their parent, so deleting or archiving the
 /// parent takes them too. Found by lineage, not by fork run: a side chat opened during the
-/// parent's first turn has none. The command's one transaction stands in for T3's locks.
+/// parent's first turn has none. The command's one transaction stands in for upstream's locks.
 fn live_side_chats(tx: &Tx<'_>, parent_id: &str) -> StoreResult<Vec<Value>> {
     Ok(tx
         .threads_where("lineage.parentThreadId", parent_id)?
@@ -128,7 +128,7 @@ fn live_side_chats(tx: &Tx<'_>, parent_id: &str) -> StoreResult<Vec<Value>> {
         .collect())
 }
 
-/// T3's `hasRunningDelegatedTasks`: an app-owned task with a child thread still at work.
+/// Upstream's `hasRunningDelegatedTasks`: an app-owned task with a child thread still at work.
 fn has_running_delegated_tasks(tx: &Tx<'_>, thread_id: &str) -> StoreResult<bool> {
     Ok(tx.entities(thread_id, "subagents")?.iter().any(|task| {
         task["origin"] == "app_owned"
@@ -140,7 +140,7 @@ fn has_running_delegated_tasks(tx: &Tx<'_>, thread_id: &str) -> StoreResult<bool
     }))
 }
 
-/// T3's archive of one thread (`Orchestrator.ts` `thread.archive`): queued and preparing runs
+/// Upstream's archive of one thread (`Orchestrator.ts` `thread.archive`): queued and preparing runs
 /// are cancelled (a delegated child's task finalizes), live provider sessions detach, pending link requests close, and the thread's
 /// terminals and devices go (`ThreadClosed`).
 fn archive_one(tx: &mut Tx<'_>, thread_id: &str) -> Outcome {
@@ -160,7 +160,7 @@ fn archive_one(tx: &mut Tx<'_>, thread_id: &str) -> Outcome {
             ended = Some(run_id.to_owned());
         }
     }
-    // T3's run end: a delegated child's task finalizes with its cancelled run.
+    // Upstream's run end: a delegated child's task finalizes with its cancelled run.
     let mut effects = match &ended {
         Some(run_id) => crate::families::deliver_run_end(tx, thread_id, run_id)?,
         None => vec![],
@@ -199,7 +199,7 @@ fn archive_one(tx: &mut Tx<'_>, thread_id: &str) -> Outcome {
 
 pub(super) fn thread_archive(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let c: ThreadOnly = decode(command)?;
-    // T3's guards, decided before either thread changes.
+    // Upstream's guards, decided before either thread changes.
     if !live_thread(tx, &c.thread_id)?["archivedAt"].is_null() {
         return reject(format!("Thread {} is already archived.", c.thread_id));
     }
@@ -259,7 +259,7 @@ struct ThreadDelete {
 pub(super) fn thread_delete(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let c: ThreadDelete = decode(command)?;
     live_thread(tx, &c.thread_id)?;
-    // Checked under the thread lock (T3's `onlyIfUnused`): a message sent since the client
+    // Checked under the thread lock (upstream's `onlyIfUnused`): a message sent since the client
     // looked keeps the thread, and the delete is accepted with no change.
     if c.only_if_unused == Some(true) && is_used(tx, &c.thread_id)? {
         return Ok(vec![]);
@@ -307,7 +307,7 @@ struct ThreadVisit {
     visited_at: Value,
 }
 
-/// `thread.visit`: the time parses as T3's `DateTime.make` reads it, or the command is refused.
+/// `thread.visit`: the time parses as upstream's `DateTime.make` reads it, or the command is refused.
 pub(super) fn thread_visit(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let c: ThreadVisit = decode(command)?;
     live_thread(tx, &c.thread_id)?;
@@ -318,7 +318,7 @@ pub(super) fn thread_visit(tx: &mut Tx<'_>, command: Value) -> Outcome {
             c.thread_id
         ));
     };
-    // T3's `dispatchThreadVisit`: only a later visit moves the read mark, compared as times,
+    // Upstream's `dispatchThreadVisit`: only a later visit moves the read mark, compared as times,
     // and the event carries the visit, not the thread.
     let thread = live_thread(tx, &c.thread_id)?;
     // The stored mark may be in any form main stored; read it as the command time is read.
@@ -466,7 +466,7 @@ pub(super) fn thread_metadata_update(tx: &mut Tx<'_>, mut command: Value) -> Out
             ));
         }
     }
-    // A launch's claim on an existing thread (`expectedEmpty` in T3's `Orchestrator`).
+    // A launch's claim on an existing thread (`expectedEmpty` in upstream's `Orchestrator`).
     let expects_empty = command["expectedEmpty"] == true;
     if expects_empty && is_used(tx, &c.thread_id)? {
         return reject(format!("Thread {} is no longer empty.", c.thread_id));
@@ -575,7 +575,7 @@ pub(super) fn thread_metadata_update(tx: &mut Tx<'_>, mut command: Value) -> Out
     } else {
         None
     };
-    // T3 queues the follow-up in the same commit, as the agent through /mcp, so a workspace
+    // Upstream queues the follow-up in the same commit, as the agent through /mcp, so a workspace
     // change cannot settle the thread before it exists. A refused message refuses the update.
     if let Some(continuation) = c.continuation {
         effects.extend(message_dispatch(

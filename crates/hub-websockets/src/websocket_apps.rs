@@ -14,7 +14,7 @@ use crate::{
 };
 
 const PAGE_SIZE: usize = 128;
-// Only Gateway can open this copy. The relay can serve the current KV value even to a newly
+// Only Hub can open this copy. The relay can serve the current KV value even to a newly
 // assigned role holder that did not have a node-sealed copy when the app was published.
 const SNAPSHOT_APP: &str = "Orbit-Registry-App";
 
@@ -124,7 +124,7 @@ pub async fn delete(state: &AppState, app_id: &str, version: &apps::Version) -> 
     Ok(())
 }
 
-/// Repairs the projection from the Gateway's durable registry, then asks connected agents to resnapshot.
+/// Repairs the projection from the Hub's durable registry, then asks connected agents to resnapshot.
 pub async fn sync(state: &AppState) -> Result<()> {
     #[cfg(any(test, feature = "test-fixtures"))]
     if state.bus.agent().is_some() {
@@ -176,7 +176,7 @@ pub async fn serve(state: AppState, mut requests: NodeRequests) {
     requests.serve(16, |request| answer(&state, request)).await;
 }
 
-/// Relay the latest-per-key KV snapshot using Gateway authority. Node JWTs can subscribe to
+/// Relay the latest-per-key KV snapshot using Hub authority. Node JWTs can subscribe to
 /// live KV subjects, but cannot create or read a JetStream consumer.
 async fn snapshot_page(state: &AppState, after: Option<&str>) -> Result<wire::Page> {
     let store = bucket(state).await?;

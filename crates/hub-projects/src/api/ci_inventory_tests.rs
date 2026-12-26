@@ -18,7 +18,7 @@ use laravel::Application;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::api::tests::{GatewayRequests, TestState, state};
+use crate::api::tests::{HubRequests, TestState, state};
 use crate::db::{self, actions as adb, scaleset as sdb, scaleset_macos as mdb};
 use crate::github::{
     Credentials,
@@ -380,7 +380,7 @@ async fn seed_sqlite() {
         quarantined,
         true,
         false,
-        "technician cleanup unverified",
+        "Orbit Agent cleanup unverified",
         now,
     )
     .await
@@ -392,13 +392,13 @@ async fn seed_sqlite() {
         .await
         .unwrap();
     let busy = macos_assignment("orbit-mac-busy", 900, Some(1), now).await;
-    // The reason `macos.rs` stores when the Technician is offline, naming the order it could not verify.
+    // The reason `macos.rs` stores when the Orbit Agent is offline, naming the order it could not verify.
     mdb::mark_assignment_quarantined(
         busy,
         true,
         false,
         &format!(
-            "Technician node nick is offline; cannot verify cleanup for order {busy}{ORDER_SUFFIX}"
+            "Orbit Agent node nick is offline; cannot verify cleanup for order {busy}{ORDER_SUFFIX}"
         ),
         now,
     )
@@ -496,7 +496,7 @@ fn assert_sqlite_parts(data: &Value) {
     assert_eq!(proofs[0]["repository"], "hardimpactdev/orbit");
     assert_eq!(
         proofs[0]["quarantine_reason"],
-        "technician cleanup unverified"
+        "Orbit Agent cleanup unverified"
     );
 
     let sets = data["scalesets"]["macos_sets"].as_array().unwrap();
@@ -513,7 +513,7 @@ fn assert_sqlite_parts(data: &Value) {
     assert_eq!(assignments[0]["phase"], "quarantined");
     assert_eq!(
         assignments[0]["quarantine_reason"],
-        "Technician node nick is offline; cannot verify cleanup for order [REDACTED]",
+        "Orbit Agent node nick is offline; cannot verify cleanup for order [REDACTED]",
         "the order the reason named is not answered"
     );
 
@@ -786,9 +786,9 @@ fn quarantine_reasons_keep_prose_and_drop_identifiers() {
     let op = "1d8998a2-e691-4fe1-9aa9-b55af651ac21";
     assert_eq!(
         sanitize_reason(&format!(
-            "Technician node nick is offline; cannot verify cleanup for order {op}{ORDER_SUFFIX}"
+            "Orbit Agent node nick is offline; cannot verify cleanup for order {op}{ORDER_SUFFIX}"
         )),
-        "Technician node nick is offline; cannot verify cleanup for order [REDACTED]"
+        "Orbit Agent node nick is offline; cannot verify cleanup for order [REDACTED]"
     );
     assert_eq!(
         sanitize_reason(&format!("cleanup failed for order {op}.")),
@@ -801,7 +801,7 @@ fn quarantine_reasons_keep_prose_and_drop_identifiers() {
         "session [REDACTED] gone ([REDACTED])"
     );
     for kept in [
-        "technician cleanup unverified",
+        "Orbit Agent cleanup unverified",
         "Scale Set orbit-ci-sabre-1 on node sabre timed out after 120s",
         "assignment orbit-mac-busy in phase WaitingCompletion lacks persisted order_id",
     ] {

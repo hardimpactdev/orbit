@@ -440,7 +440,7 @@ pub(super) const CACHED_PREVIEW: &str = "https://task-629.orbit.test";
 /// The primary environment every preview test learns, so agent rows can name it.
 pub(super) const PREVIEW_ENV: &str = "env-a";
 
-/// A Gateway that answers `GET /tasks/{id}` from a queue and records each read.
+/// A Hub that answers `GET /tasks/{id}` from a queue and records each read.
 pub(super) struct HubTasks {
     replies: std::sync::Mutex<std::collections::VecDeque<(u16, serde_json::Value)>>,
     reads: std::sync::Mutex<Vec<String>>,
@@ -459,13 +459,13 @@ impl HubTasks {
     }
 }
 
-impl conn_desktop::orbit::GatewayTransport for HubTasks {
+impl conn_desktop::orbit::HubTransport for HubTasks {
     fn send(
         &self,
-        request: conn_desktop::orbit::GatewayRequest,
+        request: conn_desktop::orbit::HubRequest,
     ) -> futures::future::BoxFuture<
         '_,
-        Result<conn_desktop::orbit::GatewayResponse, conn_desktop::orbit::GatewayError>,
+        Result<conn_desktop::orbit::HubResponse, conn_desktop::orbit::HubError>,
     > {
         self.reads.lock().expect("reads").push(request.path);
         let (status, body) = self
@@ -478,7 +478,7 @@ impl conn_desktop::orbit::GatewayTransport for HubTasks {
                 json!({ "error": { "code": "http.404", "message": "gone" } }),
             ));
         Box::pin(async move {
-            Ok(conn_desktop::orbit::GatewayResponse {
+            Ok(conn_desktop::orbit::HubResponse {
                 status,
                 body: body.to_string(),
             })
@@ -528,9 +528,9 @@ pub(super) fn mount_preview_app(
     hub: &std::sync::Arc<HubTasks>,
 ) -> (
     gpui_kit::AnyWindowHandle,
-    gpui_kit::Entity<crate::app::ConnApp>,
+    gpui_kit::Entity<crate::app::ConnMacApp>,
 ) {
-    // The Gateway read runs on the shared runtime's threads.
+    // The Hub read runs on the shared runtime's threads.
     cx.executor().allow_parking();
     let (window, app) = mount_two_thread_app(cx);
     let client = conn_desktop::orbit::OrbitTasksClient::new(hub.clone());
@@ -548,7 +548,7 @@ pub(super) fn mount_preview_app(
 pub(super) fn settle_preview(
     cx: &mut TestAppContext,
     window: gpui_kit::AnyWindowHandle,
-    app: &gpui_kit::Entity<crate::app::ConnApp>,
+    app: &gpui_kit::Entity<crate::app::ConnMacApp>,
 ) -> Result<String, String> {
     (0..200)
         .find_map(|_| {
@@ -565,7 +565,7 @@ pub(super) fn settle_preview(
 /// The address each browser tab of the shown thread loads.
 pub(super) fn shown_targets(
     cx: &mut TestAppContext,
-    app: &gpui_kit::Entity<crate::app::ConnApp>,
+    app: &gpui_kit::Entity<crate::app::ConnMacApp>,
 ) -> Vec<Option<String>> {
     cx.update(|cx| {
         let app = app.read(cx);

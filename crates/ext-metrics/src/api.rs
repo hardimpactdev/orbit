@@ -79,7 +79,7 @@ pub(super) async fn enable(
     let address = host.node_http_address().ok_or_else(|| {
         Refusal::conflict(
             "metrics.discovery_unavailable",
-            "Configure the Gateway's WireGuard HTTP address.",
+            "Configure the Hub's WireGuard HTTP address.",
         )
     })?;
     stack::route(&*host, &placement).await?;
@@ -181,7 +181,7 @@ pub(super) async fn authorize(
         Refusal::new(
             403,
             "node_access.required",
-            "Gateway access is required for Grafana.",
+            "Hub access is required for Grafana.",
         )
     };
     let Extension(caller) = caller.ok_or_else(denied)?;
@@ -200,10 +200,10 @@ pub(super) async fn authorize(
             .and_then(|peer| peer.parse().ok())
             .ok_or_else(denied)?;
         let peer = host.wireguard_caller(address).await?.ok_or_else(denied)?;
-        // Until initialization verifies and commits the password, only the Gateway itself can reach Grafana.
+        // Until initialization verifies and commits the password, only the Hub itself can reach Grafana.
         if host
             .node_http_address()
-            .is_none_or(|gateway| gateway.ip() != address.to_canonical())
+            .is_none_or(|hub| hub.ip() != address.to_canonical())
             && placement.readiness != store::Readiness::Ready
         {
             return Err(denied());
@@ -212,7 +212,7 @@ pub(super) async fn authorize(
     } else {
         caller
     };
-    if host.gateway_access(&peer).await? {
+    if host.hub_access(&peer).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(denied())
@@ -233,9 +233,9 @@ impl TargetGroup {
         }
     }
 
-    fn gateway(job: &'static str, gateway: std::net::SocketAddr, path: &str) -> Self {
+    fn hub(job: &'static str, hub: std::net::SocketAddr, path: &str) -> Self {
         Self {
-            targets: [gateway.to_string()],
+            targets: [hub.to_string()],
             labels: BTreeMap::from([
                 ("job", job.into()),
                 ("__metrics_path__", format!("/api/v1{path}")),
@@ -276,7 +276,7 @@ pub(super) async fn discovery(
     let mut groups = Vec::new();
     if let Some(placement) = store::stack(&db).await? {
         require_scraper(caller.as_ref(), &placement.node)?;
-        let gateway = host.node_http_address();
+        let hub = host.node_http_address();
         let scraper = host
             .node(&placement.node)
             .await?
@@ -294,12 +294,8 @@ pub(super) async fn discovery(
                 ));
             }
         }
-        if let Some(gateway) = gateway {
-            groups.push(TargetGroup::gateway(
-                "task-insights",
-                gateway,
-                TASK_INSIGHTS_PATH,
-            ));
+        if let Some(hub) = hub {
+            groups.push(TargetGroup::hub("task-insights", hub, TASK_INSIGHTS_PATH));
         }
         for selected in store::exporters(&db)
             .await?
@@ -405,7 +401,7 @@ pub(super) async fn task_insights(
     insights: Inject<dyn TaskInsights>,
     Extension(caller): Extension<Caller>,
 ) -> HostResult<PrometheusText> {
-    if !host.gateway_access(&caller).await? {
+    if !host.hub_access(&caller).await? {
         let db = host.database()?;
         let placement = store::stack(&db).await?;
         if placement
