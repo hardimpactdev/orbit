@@ -144,7 +144,7 @@ fn nats_config_reuses_valid_pem_and_reissues_when_expiring_or_mismatched() {
     assert_eq!(pem.metadata().unwrap().permissions().mode() & 0o777, 0o640);
 }
 
-/// `orbit-gateway nats-config` output as it was before the renderer moved to `orbit_proto::nats`, byte for byte.
+/// The whole `orbit-gateway nats-config` output, byte for byte.
 pub(crate) const GOLDEN_AUTHORIZATION: &str = r##"# Orbit NATS authorization, from `orbit-gateway nats-config`. Public keys only; the seed
 # stays in the Gateway's environment (ORBIT_NATS_SEED).
 ping_interval: 20s
@@ -158,7 +158,7 @@ SYS { exports: [
 { stream: "$SYS.ACCOUNT.ORBIT.CONNECT", accounts: [ORBIT] }
 { stream: "$SYS.ACCOUNT.ORBIT.DISCONNECT", accounts: [ORBIT] }
 ] }
-ORBIT { jetstream: enabled, users: [ { nkey: UA245W7G3G7NWBTJMYH4X2ZGMHHPY7LNSV5DKN5VMQKJNUF4U43R47VA, allowed_connection_types: [ STANDARD ] } ]
+ORBIT { jetstream: { max_file: 40G, max_mem: 512M }, users: [ { nkey: UA245W7G3G7NWBTJMYH4X2ZGMHHPY7LNSV5DKN5VMQKJNUF4U43R47VA, allowed_connection_types: [ STANDARD ] } ]
 imports: [
 { service: { account: SYS, subject: "$SYS.REQ.SERVER.*.CONNZ" } }
 { service: { account: SYS, subject: "$SYS.REQ.SERVER.*.KICK" } }
@@ -182,7 +182,7 @@ websocket {
 "##;
 
 #[test]
-fn nats_config_output_is_byte_identical_to_the_pre_extraction_bytes() {
+fn nats_config_output_is_byte_identical_to_the_golden_bytes() {
     let keys = nats_auth::tests::keys();
     assert_eq!(
         keys.server_config().as_bytes(),
@@ -256,4 +256,89 @@ async fn hub_prepares_the_broker_config_for_the_nats_node(app: laravel::Applicat
             .unwrap()
             .is_none()
     );
+}
+
+/// `nats-server` accepts every config Orbit renders: the authorization a broker includes beside its own
+/// `jetstream { store_dir }`, and the whole config of the `nats` role, each with and without WebSocket.
+#[test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+fn live_nats_server_accepts_every_rendered_config() {
+    let binary = std::env::var("ORBIT_TEST_NATS_SERVER").unwrap();
+    let keys = nats_auth::tests::keys();
+    let root = pki::new_root(Utc::now()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let pem = dir.path().join("ws.pem");
+    let pem = pem.to_str().unwrap();
+    let store = dir.path().join("js");
+    let store = store.to_str().unwrap();
+    let url = parse_url("wss://nats.orbit:4223").unwrap().unwrap();
+    let check = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        let output = std::process::Command::new(&binary)
+            .arg("-t")
+            .arg("-c")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    let with_websocket = render(&keys, &root, &url, "127.0.0.1:4223", pem).unwrap();
+    for auth in [keys.server_config(), with_websocket] {
+        std::fs::write(dir.path().join("nats-auth.conf"), auth).unwrap();
+        check(
+            "including.conf",
+            &format!("jetstream {{ store_dir: \"{store}\" }}\ninclude nats-auth.conf\n"),
+        );
+    }
+
+    let mut config = orbit_proto::nats::BrokerConfig {
+        listen: "127.0.0.1:4222".parse().unwrap(),
+        store_dir: store.to_owned(),
+        authorization: keys.authorization(),
+        websocket: None,
+        server: orbit_proto::nats::ServerBinary::pinned(),
+    };
+    check("whole.conf", &config.render(pem));
+    config.websocket = Some(orbit_proto::nats::Websocket {
+        listen: "127.0.0.1:4223".parse().unwrap(),
+        certificate: String::new(),
+        key: orbit_proto::nats::Secret::new(""),
+    });
+    check("whole-websocket.conf", &config.render(pem));
+}
+
+/// The running broker enforces the account's caps, and they leave room for the two object buckets of every node.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_the_account_is_capped_and_still_fits_every_nodes_buckets() {
+    use orbit_proto::object::{in_bucket, out_bucket};
+
+    let live = nats_auth::tests::Live::boot().await;
+    let js = async_nats::jetstream::new(live.gateway.clone());
+    for node in ["a", "b", "c"] {
+        for bucket in [in_bucket("alt", node), out_bucket("alt", node)] {
+            crate::objects::bucket(&live.gateway, bucket).await.unwrap();
+        }
+    }
+    let account = js.query_account().await.unwrap();
+    assert_eq!(account.limits.max_storage, Some(40_000_000_000));
+    assert_eq!(account.limits.max_memory, Some(512_000_000));
+    assert_eq!(account.streams, 6);
+
+    // Asking again finds the bucket and what it holds.
+    let store = crate::objects::bucket(&live.gateway, in_bucket("alt", "a"))
+        .await
+        .unwrap();
+    store.put("kept", &mut &b"bytes"[..]).await.unwrap();
+    let again = crate::objects::bucket(&live.gateway, in_bucket("alt", "a"))
+        .await
+        .unwrap();
+    assert_eq!(again.info("kept").await.unwrap().size, 5);
+    assert_eq!(js.query_account().await.unwrap().streams, 6);
 }

@@ -35,6 +35,16 @@ pub const ACCOUNT_ADVISORY_WILDCARD: &str = "$SYS.ACCOUNT.ORBIT.*";
 /// Where the managed broker keeps its JetStream store.
 pub const STORE_DIR: &str = "/var/lib/nats";
 
+/// The most the [`ACCOUNT`]'s streams may store on disk together (40 GB), so a runaway upload stops there.
+///
+/// It sits on the account, not in the top-level `jetstream` block: the authorization is also included by brokers whose
+/// own config names the store, and `nats-server` lets a second top-level block silently replace the first, store
+/// directory included. JetStream reserves a stream's `max_bytes` from this cap when the stream is made.
+pub const MAX_FILE: &str = "40G";
+
+/// The most the [`ACCOUNT`]'s memory-backed streams may hold together (512 MB).
+pub const MAX_MEM: &str = "512M";
+
 /// The `nats-server` release every Orbit broker runs. `dev/fanout/orbit-runtime-refresh` (the fleet runtime's
 /// `bin/nats-server`) and CI's live NATS tests install this same release; a test here keeps them in step.
 pub const NATS_SERVER_VERSION: &str = "2.15.2";
@@ -196,7 +206,7 @@ pub fn authorization(keys: &Authorization) -> String {
              {{ stream: \"{CONNECT_ADVISORY}\", accounts: [{ACCOUNT}] }}\n\
              {{ stream: \"{DISCONNECT_ADVISORY}\", accounts: [{ACCOUNT}] }}\n\
            ] }}\n\
-           {ACCOUNT} {{ jetstream: enabled, users: [ {users} ]\n\
+           {ACCOUNT} {{ jetstream: {{ max_file: {MAX_FILE}, max_mem: {MAX_MEM} }}, users: [ {users} ]\n\
              imports: [\n\
                {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.CONNZ\" }} }}\n\
                {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.KICK\" }} }}\n\
@@ -326,6 +336,30 @@ mod tests {
             "websocket {\n  listen: \"10.44.0.9:4223\"\n  tls { cert_file: \"/etc/nats/ws.pem\", key_file: \"/etc/nats/ws.pem\" }\n}\n"
         ));
         assert!(!wss.contains("BEGIN"));
+    }
+
+    #[test]
+    fn caps_the_account_and_never_adds_a_second_top_level_jetstream_block() {
+        let top_level = |text: &str| {
+            text.lines()
+                .filter(|line| line.starts_with("jetstream"))
+                .count()
+        };
+        let cap = "ORBIT { jetstream: { max_file: 40G, max_mem: 512M }, users: [";
+        // What a broker includes beside its own `jetstream { store_dir }`.
+        for included in [
+            authorization(&keys()),
+            with_websocket(&keys(), "10.44.0.9:4223", "/etc/nats/ws.pem"),
+        ] {
+            assert_eq!(included.matches(cap).count(), 1, "{included}");
+            assert!(included.contains("ping_interval: 20s\nping_max: 2\n"));
+            assert_eq!(top_level(&included), 0, "{included}");
+        }
+        for websocket in [false, true] {
+            let whole = config(websocket).render("/etc/nats/ws.pem");
+            assert_eq!(whole.matches(cap).count(), 1, "{whole}");
+            assert_eq!(top_level(&whole), 1, "{whole}");
+        }
     }
 
     #[test]

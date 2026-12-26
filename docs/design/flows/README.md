@@ -78,7 +78,7 @@ Original 2026-12-07 scope notes (operations & user-facing features to include pe
   deploys, and production attachments) in release containers; see [production.md](production.md#built-code-compared) for
   remaining differences (preparation stops rather than freezing into swap; parallel capacity reservations and Schedules
   handover are not built).
-- Built: per-node X25519 order sealing (`Order::sealed`) and NATS auth callout (per-node nkeys, 1-hour scoped JWTs), so
+- Built: per-node X25519 order sealing (`Order::sealed`) and NATS auth callout (per-node nkeys, scoped JWTs of about an hour), so
   no credentials travel in plain text on NATS.
 - Built: `node.converge` with digest comparison against JetStream KV node state, parallel per-node dispatch, and startup
   resume from the Operation's plan step. The agent converges each selected role within the node action.

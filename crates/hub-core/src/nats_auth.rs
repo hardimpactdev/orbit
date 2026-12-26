@@ -32,9 +32,19 @@ pub const ACCOUNT: &str = orbit_proto::nats::ACCOUNT;
 const AUTH_SUBJECT: &str = "$SYS.REQ.USER.AUTH";
 const SERVER_REQUEST: &str = orbit_proto::nats::SERVER_REQUEST;
 
-/// How long a node's user JWT lasts. The server then disconnects it and its reconnect asks the
-/// callout again, so a removed node or a rotated key loses the bus within this time.
+/// How long a node's user JWT lasts, give or take [`JITTER_SECS`]. The server then disconnects it and its reconnect
+/// asks the callout again, so a removed node or a rotated key loses the bus within the two together.
 pub const LIFETIME_SECS: i64 = 3600;
+
+/// How far a node's user JWT may expire before or after [`LIFETIME_SECS`]. Nodes that all connected at once, as after a
+/// broker restart, then do not all reconnect at once an hour later.
+pub const JITTER_SECS: i64 = 5 * 60;
+
+/// When a node's user JWT issued at `now` expires: [`LIFETIME_SECS`] later, moved by up to [`JITTER_SECS`] at random.
+fn node_expiry(now: i64) -> i64 {
+    let random = getrandom::u32().expect("the OS gives random bytes");
+    now + LIFETIME_SECS - JITTER_SECS + i64::from(random) % (2 * JITTER_SECS + 1)
+}
 
 const REALTIME_GRANT_SECS: i64 = 15 * 60;
 
@@ -367,14 +377,22 @@ fn jwt(issuer: &KeyPair, mut claims: Value) -> String {
 }
 
 impl Keys {
-    /// A user JWT for the connection `user_nkey` in [`ACCOUNT`] with the permissions of who it proved to be.
-    fn user_jwt(&self, user_nkey: &str, prefix: &str, who: &Admitted, now: i64) -> String {
+    /// A user JWT for the connection `user_nkey` in [`ACCOUNT`] with the permissions of who it proved to be. A node's
+    /// expires at `node_expires_at`, a realtime user's with its grant.
+    fn user_jwt(
+        &self,
+        user_nkey: &str,
+        prefix: &str,
+        who: &Admitted,
+        now: i64,
+        node_expires_at: i64,
+    ) -> String {
         let (name, (publish, subscribe), responses, expires_at) = match who {
             Admitted::Node(node, websocket) => (
                 format!("node-{node}"),
                 node_permissions(prefix, node, *websocket),
                 Some(NODE_RESPONSES),
-                now + LIFETIME_SECS,
+                node_expires_at,
             ),
             Admitted::Realtime {
                 node,
@@ -442,11 +460,13 @@ impl Keys {
                 },
             }}),
         );
+        let now = chrono::Utc::now().timestamp();
         let response = authorize(
             self,
             prefix,
             &request(req.as_bytes()).expect("readable auth request"),
-            chrono::Utc::now().timestamp(),
+            now,
+            node_expiry(now),
             async |key: String| {
                 db::node_by_nats_key(&key)
                     .await
@@ -523,12 +543,13 @@ where
         .ok_or("nats.node_unknown")
 }
 
-/// The callout's signed answer to a parsed authorization request.
+/// The callout's signed answer to a parsed authorization request. An admitted node's JWT expires at `node_expires_at`.
 async fn authorize<F, Fut>(
     keys: &Keys,
     prefix: &str,
     req: &Request,
     now: i64,
+    node_expires_at: i64,
     node_for: F,
     realtime_allowed: impl AsyncFnOnce(&RealtimeGrant) -> bool,
 ) -> String
@@ -539,7 +560,7 @@ where
     let answer = match identify(req, keys, prefix, now, node_for, realtime_allowed).await {
         Ok(who) => {
             tracing::debug!(?who, "NATS connection admitted");
-            Ok(keys.user_jwt(&req.user_nkey, prefix, &who, now))
+            Ok(keys.user_jwt(&req.user_nkey, prefix, &who, now, node_expires_at))
         }
         Err(error) => {
             tracing::warn!(error, "NATS connection refused");
@@ -884,6 +905,7 @@ pub async fn serve(state: AppState, mut requests: async_nats::Subscriber) -> any
             &state.subject_prefix,
             &req,
             now,
+            node_expiry(now),
             node_for,
             async |grant| {
                 realtime_allowed(&state, grant).await.unwrap_or_else(|err| {
@@ -1008,6 +1030,7 @@ pub mod tests {
                         "alt",
                         &req,
                         now,
+                        node_expiry(now),
                         async |k| known.get(&k).cloned(),
                         async |_| true,
                     )
@@ -1752,6 +1775,7 @@ mod unit_tests {
             "alt",
             &request(payload).expect("a readable request"),
             1000,
+            node_expiry(1000),
             async |key: String| (key == public).then(|| ("a".to_owned(), false)),
             async |_| true,
         )
@@ -1820,7 +1844,8 @@ mod unit_tests {
         let user = verified(&keys().issuer, response["nats"]["jwt"].as_str().unwrap());
         assert_eq!(user["aud"], ACCOUNT);
         assert_eq!(user["sub"], "UCONNECTION");
-        assert_eq!(user["exp"], 1000 + LIFETIME_SECS);
+        let expires_at = user["exp"].as_i64().unwrap();
+        assert!((1000 + 3300..=1000 + 3900).contains(&expires_at));
         let publish = user["nats"]["pub"]["allow"].as_array().unwrap();
         let subscribe = user["nats"]["sub"]["allow"].as_array().unwrap();
         assert!(publish.contains(&json!("$JS.API.CONSUMER.MSG.NEXT.ALT_ORDERS.node-a")));
@@ -1868,6 +1893,24 @@ mod unit_tests {
                 .iter()
                 .any(|s| s.as_str().unwrap().starts_with("_INBOX"))
         );
+    }
+
+    #[tokio::test]
+    async fn node_jwts_expire_spread_around_an_hour() {
+        let node = KeyPair::new_user();
+        let payload = auth_request(signed_by(&node, "n0nce"), "n0nce");
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            let response = answer(&payload, &node).await;
+            let user = claims(response["nats"]["jwt"].as_str().unwrap().as_bytes()).unwrap();
+            assert_eq!(user["iat"], 1000);
+            let lifetime = user["exp"].as_i64().unwrap() - 1000;
+            assert!((3300..=3900).contains(&lifetime), "{lifetime}");
+            seen.insert(lifetime);
+        }
+        // 200 draws from 601 values: a spread this narrow is out of reach of chance.
+        assert!(seen.len() > 50, "{seen:?}");
+        assert!(seen.last().unwrap() - seen.first().unwrap() > 300);
     }
 
     #[test]
@@ -2096,14 +2139,15 @@ mod unit_tests {
                 let Some(req) = request(&msg.payload) else {
                     continue;
                 };
-                // A JWT lives LIFETIME_SECS from `now`: backdate it so this one expires `lifetime` from now.
-                let now = chrono::Utc::now().timestamp() - LIFETIME_SECS + lifetime;
-                exp.store(now + LIFETIME_SECS, Ordering::SeqCst);
+                let now = chrono::Utc::now().timestamp();
+                let expires_at = now + lifetime;
+                exp.store(expires_at, Ordering::SeqCst);
                 let answer = authorize(
                     &keys(),
                     "alt",
                     &req,
                     now,
+                    expires_at,
                     async |k| (k == known).then(|| (node.clone(), false)),
                     async |_| true,
                 )

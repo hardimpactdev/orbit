@@ -39,6 +39,10 @@ pub fn seed_archive_bucket(prefix: &str) -> String {
 }
 
 /// The bucket `name`, made when it does not exist yet. Only the Gateway makes buckets.
+///
+/// It has no `max_bytes`: JetStream reserves that much of the account's storage when the bucket is made, and every node
+/// has two buckets, so a cap above the largest transfer would leave no room for the next node's. The account's
+/// [`orbit_proto::nats::MAX_FILE`] bounds them all together.
 pub async fn bucket(client: &async_nats::Client, name: String) -> Result<ObjectStore, String> {
     let js = jetstream::new(client.clone());
     if let Ok(store) = js.get_object_store(&name).await {
