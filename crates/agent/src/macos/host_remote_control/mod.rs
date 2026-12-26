@@ -4,6 +4,8 @@
 pub(crate) mod signature;
 mod user;
 #[cfg(target_os = "macos")]
+pub(in crate::macos) use user::run_as_user;
+#[cfg(target_os = "macos")]
 pub(crate) use user::user_main;
 
 use std::{

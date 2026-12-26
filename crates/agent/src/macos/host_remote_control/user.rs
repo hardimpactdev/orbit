@@ -92,6 +92,23 @@ pub(crate) fn user_main() -> anyhow::Result<std::process::ExitCode> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn execute(uid: u32, job: &Job) -> io::Result<()> {
+    run_as_user(
+        uid,
+        "--remote-control-user",
+        &serde_json::to_vec(job)?,
+        matches!(job, Job::Remove),
+    )
+}
+
+/// Runs this binary's `mode` as `uid` in their login session, with `input` on standard input. Screen and the device
+/// tools set up the console user's session through it.
+#[cfg(target_os = "macos")]
+pub(in crate::macos) fn run_as_user(
+    uid: u32,
+    mode: &str,
+    input: &[u8],
+    cleanup: bool,
+) -> io::Result<()> {
     use super::super::{app_sign, host};
     use std::{
         io::Write,
@@ -110,10 +127,10 @@ pub(super) fn execute(uid: u32, job: &Job) -> io::Result<()> {
         &user,
         Path::new("/tmp"),
         exe.to_str().ok_or(io::ErrorKind::InvalidInput)?,
-        &["--remote-control-user"],
+        &[mode],
     );
     // Cleanup must work after logout, when the GUI bootstrap domain is already gone.
-    let offset = if matches!(job, Job::Remove) && host::console_uid() != Some(uid) {
+    let offset = if cleanup && host::console_uid() != Some(uid) {
         3
     } else {
         0
@@ -127,7 +144,7 @@ pub(super) fn execute(uid: u32, job: &Job) -> io::Result<()> {
         .stdin
         .take()
         .ok_or(io::ErrorKind::BrokenPipe)?
-        .write_all(&serde_json::to_vec(job)?);
+        .write_all(input);
     let status = child.wait()?;
     written?;
     if status.success() {

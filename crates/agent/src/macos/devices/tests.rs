@@ -1,0 +1,814 @@
+//! A fixture Mac behind the real supervisor, user job, definitions and loopback probes.
+use super::super::nats;
+use super::*;
+use orbit_proto::{
+    ActionResult, action,
+    host_link::{DeviceSettings, Identity, Node},
+    state::NodeState,
+    tool_pins::DEVICE_TOOLS,
+};
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    os::unix::fs::PermissionsExt as _,
+    sync::atomic::{AtomicBool, AtomicU16, Ordering},
+};
+
+const LOGIN_WINDOW: u32 = 0;
+const SECRET: &str = "synthetic-bearer";
+
+/// A loopback HTTP server that answers one status.
+struct Server {
+    port: u16,
+    status: Arc<AtomicU16>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Server {
+    fn start(port: u16) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status = Arc::new(AtomicU16::new(200));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (answer, stopped) = (Arc::clone(&status), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut stream = stream.unwrap();
+                let mut request = [0; 512];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]);
+                let known = ["GET /readyz ", "GET /health "]
+                    .iter()
+                    .any(|line| request.starts_with(line));
+                let code = if known {
+                    answer.load(Ordering::Acquire)
+                } else {
+                    404
+                };
+                let _ = write!(stream, "HTTP/1.1 {code} X\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        Self {
+            port,
+            status,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
+struct State {
+    now: Instant,
+    console: u32,
+    busy: bool,
+    fail_install: bool,
+    /// Gets an off order while the next install runs.
+    switch_off: Option<Arc<Supervisor>>,
+    fail_bootstrap: bool,
+    xcode: bool,
+    installs: Vec<String>,
+    /// Successful `bootstrap` calls by label.
+    starts: Vec<String>,
+    services: BTreeMap<String, (u32, Server)>,
+    next_pid: u32,
+}
+
+struct Mac {
+    dir: tempfile::TempDir,
+    uid: u32,
+    state: Mutex<State>,
+}
+
+impl Mac {
+    fn new() -> Arc<Self> {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = super::super::host::effective_uid();
+        let mac = Self {
+            dir,
+            uid,
+            state: Mutex::new(State {
+                now: Instant::now(),
+                console: uid,
+                busy: false,
+                fail_install: false,
+                switch_off: None,
+                fail_bootstrap: false,
+                xcode: true,
+                installs: Vec::new(),
+                starts: Vec::new(),
+                services: BTreeMap::new(),
+                next_pid: 100,
+            }),
+        };
+        fs::create_dir(mac.home()).unwrap();
+        mac.android(true);
+        Arc::new(mac)
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    /// How many installs and service starts ran.
+    fn counts(&self) -> (usize, usize) {
+        let state = self.state();
+        (state.installs.len(), state.starts.len())
+    }
+
+    fn home(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap().join("user")
+    }
+
+    fn devices_dir(&self) -> PathBuf {
+        job::state_dir(&self.home())
+    }
+
+    fn node(&self) -> PathBuf {
+        self.home().join("brew/opt/node/bin/node")
+    }
+
+    fn npm(&self) -> PathBuf {
+        self.home().join("npm")
+    }
+
+    fn android(&self, installed: bool) {
+        let sdk = job::android_sdk(&self.home());
+        for tool in [
+            "platform-tools/adb",
+            "emulator/emulator",
+            "cmdline-tools/latest/bin/avdmanager",
+        ] {
+            executable(&sdk.join(tool));
+        }
+        if !installed {
+            fs::remove_file(sdk.join("emulator/emulator")).unwrap();
+        }
+    }
+
+    fn package(&self, tool: &DeviceTool, version: &str) {
+        let root = self.npm().join(tool.package);
+        for entry in ["dist/server/cli.mjs", "dist/src/internal/daemon.js"] {
+            write(&root.join(entry), "");
+        }
+        write(
+            &root.join("package.json"),
+            &json!({ "version": version }).to_string(),
+        );
+    }
+
+    fn supervisor(self: &Arc<Self>) -> Arc<Supervisor> {
+        let dir = self.dir.path();
+        Arc::new(Supervisor::with_host(
+            dir,
+            "mini",
+            Arc::new(MacSync::new(dir.display().to_string())),
+            Arc::default(),
+            Box::new(Arc::clone(self)),
+        ))
+    }
+
+    /// An enabled supervisor with healthy services.
+    fn ready(self: &Arc<Self>) -> Arc<Supervisor> {
+        let supervisor = self.supervisor();
+        supervisor.converge(order(true)).unwrap();
+        supervisor.supervise();
+        assert_eq!(statuses(&supervisor), Some((Status::Ready, Status::Ready)));
+        supervisor
+    }
+
+    fn pass(&self, supervisor: &Supervisor, seconds: u64) {
+        self.state().now += Duration::from_secs(seconds);
+        supervisor.supervise();
+    }
+
+    fn definition(&self, label: &str) -> plist::Dictionary {
+        plist::Value::from_file(self.devices_dir().join(format!("{label}.plist")))
+            .unwrap()
+            .into_dictionary()
+            .unwrap()
+    }
+
+    fn answer(&self, label: &str, status: u16) {
+        self.state().services[label]
+            .1
+            .status
+            .store(status, Ordering::Release);
+    }
+
+    fn launchctl(&self, args: &[&str]) -> i32 {
+        let mut state = self.state();
+        match args {
+            ["bootstrap", domain, path] => {
+                assert_eq!(*domain, format!("gui/{}", self.uid));
+                if state.fail_bootstrap {
+                    return 5;
+                }
+                let label = Path::new(path).file_stem().unwrap().to_str().unwrap();
+                let definition = self.definition(label);
+                assert_eq!(definition["Label"].as_string(), Some(label));
+                let port = if label == job::ENGINE {
+                    argument(&definition, "--port").parse().unwrap()
+                } else {
+                    0
+                };
+                assert!(!state.services.contains_key(label), "duplicate {label}");
+                let pid = state.next_pid;
+                state.next_pid += 1;
+                let server = Server::start(port);
+                if label == job::DRIVER {
+                    let file = self.devices_dir().join("daemon.json");
+                    let body = json!({"pid": pid, "httpPort": server.port, "token": format!("{SECRET}-{pid}")});
+                    orbit_atomic_file::publish_file(&file, body.to_string().as_bytes(), 0o600)
+                        .unwrap();
+                }
+                state.services.insert(label.into(), (pid, server));
+                state.starts.push(label.into());
+                0
+            }
+            [verb, service] => {
+                let label = service.rsplit('/').next().unwrap();
+                let loaded = state.services.contains_key(label);
+                match *verb {
+                    "bootout" if loaded => {
+                        state.services.remove(label);
+                        0
+                    }
+                    "bootout" => 3,
+                    "print" if loaded => 0,
+                    "print" => job::NO_SERVICE,
+                    _ => panic!("unexpected launchctl {args:?}"),
+                }
+            }
+            _ => panic!("unexpected launchctl {args:?}"),
+        }
+    }
+}
+
+impl Host for Arc<Mac> {
+    fn now(&self) -> Instant {
+        self.state().now
+    }
+
+    fn primary(&self) -> Option<User> {
+        Some(User {
+            uid: self.uid,
+            home: self.home(),
+        })
+    }
+
+    fn console(&self) -> Option<u32> {
+        Some(self.state().console)
+    }
+
+    fn tools(&self) -> Lookup {
+        if self.state().busy {
+            return Lookup::Busy;
+        }
+        job::find(&self.node(), Some(&self.npm())).map_or_else(Lookup::Missing, Lookup::Ready)
+    }
+
+    fn install(&self, tool: &'static DeviceTool) -> Result<(), String> {
+        assert_eq!(self.state().console, self.uid);
+        assert!(
+            self.state().services.is_empty(),
+            "installed under a service"
+        );
+        self.state().installs.push(format!(
+            "{} {}@{}",
+            tool.manager,
+            tool.package,
+            tool.version.unwrap_or("any")
+        ));
+        let switch_off = self.state().switch_off.take();
+        if let Some(supervisor) = switch_off {
+            supervisor.converge(order(false)).unwrap();
+            assert_eq!(supervisor.digest(), Some(order(false).digest()));
+        }
+        if self.state().fail_install {
+            return Err("tool.write_failed".into());
+        }
+        match tool.version {
+            None => executable(&self.node()),
+            Some(version) => self.package(tool, version),
+        }
+        Ok(())
+    }
+
+    fn execute(&self, uid: u32, job: &Job) -> io::Result<()> {
+        assert_eq!(uid, self.uid);
+        // The job crosses a process boundary as JSON, so nothing secret may be in it.
+        let wire = serde_json::to_string(job).unwrap();
+        assert!(!wire.contains(SECRET));
+        serde_json::from_str::<Job>(&wire)
+            .unwrap()
+            .apply(&self.home(), uid, |args| Ok(self.launchctl(args)))
+    }
+
+    fn services(&self, _: u32) -> io::Result<[Option<Service>; 2]> {
+        let state = self.state();
+        Ok(job::LABELS.map(|label| {
+            state.services.get(label).map(|(pid, _)| Service {
+                state: Some("running".into()),
+                pid: Some(*pid),
+            })
+        }))
+    }
+
+    fn sdks(&self, user: &User) -> Sdks {
+        let developer = user.home.join("Xcode/Developer");
+        executable(&developer.join("usr/bin/simctl"));
+        let xcode = self.state().xcode;
+        Sdks {
+            xcode: host::xcode(xcode.then_some(developer.as_path()), || true),
+            android: host::android(&user.home),
+        }
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn executable(path: &Path) {
+    write(path, "");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn argument(definition: &plist::Dictionary, name: &str) -> String {
+    let args = definition["ProgramArguments"].as_array().unwrap();
+    let at = args
+        .iter()
+        .position(|arg| arg.as_string() == Some(name))
+        .unwrap();
+    args[at + 1].as_string().unwrap().into()
+}
+
+fn order(enabled: bool) -> DevicesOrder {
+    DevicesOrder {
+        settings: DeviceSettings {
+            enabled,
+            allow_agents: false,
+        },
+        identity: enabled.then(|| Identity {
+            target: Node {
+                node: "mini".into(),
+                wireguard_ip: Ipv4Addr::new(10, 44, 0, 9),
+                wireguard_network: "10.44.0.0/24".into(),
+            },
+            hub_key: [7; 32],
+        }),
+    }
+}
+
+fn statuses(supervisor: &Supervisor) -> Option<(Status, Status)> {
+    let devices = supervisor.platforms()?;
+    Some((devices.ios.unwrap(), devices.android.unwrap()))
+}
+
+const STARTING: Option<(Status, Status)> = Some((Status::Starting, Status::Starting));
+
+fn endpoints(supervisor: &Supervisor) -> Option<Endpoints> {
+    supervisor.endpoints().borrow().clone()
+}
+
+fn detail(supervisor: &Supervisor) -> String {
+    supervisor.snapshot().detail.unwrap_or_default()
+}
+
+fn mode(path: &Path) -> u32 {
+    path.metadata().unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn devices_lifecycle_installs_pins_in_order_and_runs_once_on_loopback() {
+    let mac = Mac::new();
+    let supervisor = mac.supervisor();
+    supervisor.supervise();
+    assert_eq!((supervisor.platforms(), supervisor.digest()), (None, None));
+
+    // The order alone installs nothing, so its receipt never waits for a package manager.
+    supervisor.converge(order(true)).unwrap();
+    assert!(mac.state().installs.is_empty());
+    assert_eq!(statuses(&supervisor), STARTING);
+    assert_eq!(supervisor.digest(), Some(order(true).digest()));
+    supervisor.supervise();
+    assert_eq!(
+        mac.state().installs,
+        [
+            "brew node@any",
+            "npm expo-device-hub@0.22.1",
+            "npm agent-device@0.21.36"
+        ]
+    );
+    assert_eq!(mac.state().starts, job::LABELS);
+
+    let live = endpoints(&supervisor).unwrap();
+    let ports = [live.engine.port(), live.driver.port(), device_relay::PORT];
+    assert!(live.engine.ip().is_loopback() && live.driver.ip().is_loopback());
+    assert!(ports[0] != ports[1] && !ports[..2].contains(&ports[2]));
+    assert_eq!(*live.driver_token, format!("{SECRET}-101"));
+    assert!(!format!("{live:?}").contains(SECRET));
+
+    let engine = mac.definition(job::ENGINE);
+    assert_eq!(argument(&engine, "--host"), "127.0.0.1");
+    assert_eq!(argument(&engine, "--port"), ports[0].to_string());
+    let driver = mac.definition(job::DRIVER);
+    let env = driver["EnvironmentVariables"].as_dictionary().unwrap();
+    assert_eq!(
+        env["AGENT_DEVICE_STATE_DIR"].as_string(),
+        mac.devices_dir().to_str()
+    );
+    assert_eq!(
+        env["AGENT_DEVICE_DAEMON_SERVER_MODE"].as_string(),
+        Some("http")
+    );
+    assert_eq!(mode(&mac.devices_dir()), 0o700);
+    for label in job::LABELS {
+        let plist = mac.devices_dir().join(format!("{label}.plist"));
+        assert_eq!(mode(&plist), 0o600);
+        assert!(!fs::read_to_string(plist).unwrap().contains(SECRET));
+    }
+    assert!(!mac.home().join("Library/LaunchAgents").exists());
+    let saved = mac.dir.path().join("devices.json");
+    assert_eq!(mode(&saved), 0o600);
+    assert!(!fs::read_to_string(saved).unwrap().contains(SECRET));
+
+    // A reconnect repeats the order, and allowing agents changes only the order. A new Agent process adopts both services.
+    let mut agents = order(true);
+    agents.settings.allow_agents = true;
+    for next in [order(true), agents.clone()] {
+        supervisor.converge(next).unwrap();
+        supervisor.supervise();
+    }
+    let restarted = mac.supervisor();
+    assert_eq!(endpoints(&restarted), None);
+    restarted.supervise();
+    assert_eq!(restarted.digest(), Some(agents.digest()));
+    assert_eq!(endpoints(&restarted), Some(live));
+    assert_eq!(mac.counts(), (3, 2));
+}
+
+#[test]
+fn devices_lifecycle_follows_the_console_user() {
+    let mac = Mac::new();
+    let supervisor = mac.ready();
+    for other in [LOGIN_WINDOW, mac.uid + 1] {
+        mac.state().console = other;
+        supervisor.supervise();
+        assert!(mac.state().services.is_empty());
+        assert_eq!(endpoints(&supervisor), None);
+        assert_eq!(statuses(&supervisor), STARTING);
+        assert!(detail(&supervisor).contains("log in"));
+        assert!(!mac.devices_dir().join("daemon.json").exists());
+        // An Agent that starts at the login window starts nothing either.
+        let restarted = mac.supervisor();
+        restarted.supervise();
+        assert!(mac.state().services.is_empty());
+
+        mac.state().console = mac.uid;
+        supervisor.supervise();
+        assert_eq!(mac.state().services.len(), 2);
+        assert_eq!(statuses(&supervisor), Some((Status::Ready, Status::Ready)));
+    }
+    assert_eq!(mac.state().installs.len(), 3);
+}
+
+#[test]
+fn devices_lifecycle_updates_restart_and_failures_retry() {
+    let mac = Mac::new();
+    let supervisor = mac.ready();
+    let before = endpoints(&supervisor).unwrap();
+    let [_, engine, driver] = &DEVICE_TOOLS;
+
+    // While another package write runs, the files prove nothing: the healthy pair stays.
+    mac.package(driver, "0.1.0");
+    mac.state().busy = true;
+    supervisor.supervise();
+    assert_eq!(endpoints(&supervisor).as_ref(), Some(&before));
+
+    // A pin the disk does not hold stops both, and a failed update never leaves them ready.
+    mac.state().busy = false;
+    mac.state().fail_install = true;
+    supervisor.supervise();
+    assert_eq!(endpoints(&supervisor), None);
+    assert_eq!(statuses(&supervisor), STARTING);
+    assert_eq!(
+        detail(&supervisor),
+        "could not install agent-device; trying again"
+    );
+    assert!(mac.state().services.is_empty());
+    mac.state().fail_install = false;
+    mac.pass(&supervisor, 29);
+    assert_eq!(mac.state().installs.len(), 4);
+    mac.pass(&supervisor, 1);
+    assert_eq!(mac.state().installs.len(), 5);
+    let updated = endpoints(&supervisor).unwrap();
+    assert_ne!(updated.driver_token, before.driver_token);
+
+    // The Hub's own Tool order may repair a failed install first. Nothing waits for the retry then.
+    mac.package(driver, "0.1.0");
+    mac.state().fail_install = true;
+    supervisor.supervise();
+    assert_eq!(statuses(&supervisor), STARTING);
+    mac.state().fail_install = false;
+    mac.package(driver, driver.version.unwrap());
+    mac.pass(&supervisor, 5);
+    assert_eq!(statuses(&supervisor), Some((Status::Ready, Status::Ready)));
+    let installs = mac.counts().0;
+
+    // An upgraded Node restarts both without an install.
+    let cellar = mac.home().join("brew/Cellar/node/27/bin/node");
+    executable(&cellar);
+    fs::remove_file(mac.node()).unwrap();
+    std::os::unix::fs::symlink(&cellar, mac.node()).unwrap();
+    supervisor.supervise();
+    assert_eq!(mac.counts().0, installs);
+    let program = &mac.definition(job::ENGINE)["ProgramArguments"];
+    assert_eq!(program.as_array().unwrap()[0].as_string(), cellar.to_str());
+
+    // A failed start leaves neither service, and the next one waits.
+    mac.package(engine, "0.1.0");
+    mac.state().fail_bootstrap = true;
+    supervisor.supervise();
+    assert!(mac.state().services.is_empty());
+    assert!(detail(&supervisor).contains("could not start"));
+    mac.state().fail_bootstrap = false;
+    mac.pass(&supervisor, 5);
+    assert!(mac.state().services.is_empty());
+    mac.pass(&supervisor, 25);
+    assert_eq!(statuses(&supervisor), Some((Status::Ready, Status::Ready)));
+}
+
+#[test]
+fn devices_lifecycle_opt_out_leaves_screen_and_shared_tools() {
+    let mac = Mac::new();
+    // Screen is off and has no files. Its later setup is not this switch's.
+    let supervisor = mac.ready();
+    let screen = [
+        mac.home().join(".orbit/remote-control/node.json"),
+        mac.home()
+            .join("Library/LaunchAgents/dev.hardimpact.orbit.remote-control.plist"),
+        mac.dir.path().join("host-remote-control.json"),
+    ];
+    for file in &screen {
+        write(file, "screen");
+    }
+
+    supervisor.converge(order(false)).unwrap();
+    assert!(mac.state().services.is_empty());
+    assert_eq!(endpoints(&supervisor), None);
+    assert_eq!(supervisor.platforms(), None);
+    assert_eq!(supervisor.digest(), Some(order(false).digest()));
+    for label in job::LABELS {
+        assert!(!mac.devices_dir().join(format!("{label}.plist")).exists());
+    }
+    assert!(!mac.devices_dir().join("daemon.json").exists());
+    for file in &screen {
+        assert_eq!(fs::read_to_string(file).unwrap(), "screen");
+    }
+    assert!(mac.node().exists());
+    assert!(mac.npm().join("agent-device/package.json").exists());
+    mac.pass(&supervisor, 5);
+    let restarted = mac.supervisor();
+    restarted.supervise();
+    assert_eq!(restarted.digest(), Some(order(false).digest()));
+    assert_eq!(mac.counts(), (3, 2));
+
+    // Without a record, an off order still stops what an earlier one left.
+    supervisor.converge(order(true)).unwrap();
+    supervisor.supervise();
+    assert_eq!(mac.state().services.len(), 2);
+    fs::remove_file(mac.dir.path().join("devices.json")).unwrap();
+    supervisor.supervise();
+    assert_eq!((supervisor.digest(), endpoints(&supervisor)), (None, None));
+    supervisor.converge(order(false)).unwrap();
+    assert!(mac.state().services.is_empty());
+
+    // A Mac that leaves its fleet keeps no service and no order.
+    let supervisor = mac.ready();
+    supervisor.retire().unwrap();
+    assert!(mac.state().services.is_empty());
+    assert!(!mac.dir.path().join("devices.json").exists());
+}
+
+#[test]
+fn devices_lifecycle_off_order_does_not_wait_for_an_install() {
+    let mac = Mac::new();
+    let supervisor = mac.supervisor();
+    supervisor.converge(order(true)).unwrap();
+    mac.state().switch_off = Some(Arc::clone(&supervisor));
+    supervisor.supervise();
+    // The running install ends, no further one starts, and nothing runs.
+    assert_eq!(mac.counts(), (1, 0));
+    assert_eq!(supervisor.platforms(), None);
+}
+
+/// The generated definitions against this Mac's launchd and the pinned packages. Needs a login session and
+/// `ORBIT_TEST_DEVICE_TOOLS`: a global npm folder that holds both packages.
+#[test]
+#[ignore = "needs launchd, Homebrew's Node and the pinned npm packages"]
+fn live_devices_run_the_pinned_tools_under_launchd() {
+    let npm = PathBuf::from(std::env::var_os("ORBIT_TEST_DEVICE_TOOLS").unwrap());
+    let tools = job::find(Path::new("/opt/homebrew/opt/node/bin/node"), Some(&npm)).unwrap();
+    let mac = Mac::new();
+    let user = mac.primary().unwrap();
+    let run = |job: &Job| {
+        job.apply(&user.home, user.uid, |args| {
+            job::launchctl(args).map(|(code, _)| code)
+        })
+    };
+    let services = || {
+        job::LABELS.map(|label| {
+            let service = format!("gui/{}/{label}", user.uid);
+            let (code, text) = job::launchctl(&["print", &service]).unwrap();
+            (code == 0).then(|| orbit_agent_tools::agent_install::launchd::parse_print(&text))
+        })
+    };
+    assert_eq!(
+        services(),
+        [None, None],
+        "the device tools already run here"
+    );
+    let engine_port = free_port().unwrap();
+    run(&Job::Start { tools, engine_port }).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let live = loop {
+        match probe(&services(), engine_port, &user) {
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            result => break result.map(|_| ()),
+        }
+    };
+    run(&Job::Stop).unwrap();
+    assert_eq!(live, Ok(()));
+    assert_eq!(services(), [None, None]);
+    assert!(job::daemon(&user.home, user.uid).is_none());
+}
+
+/// The three ways this Mac reports its state, over one supervisor.
+struct Reports {
+    ctx: nats::MacContext,
+    cached: Mutex<NodeState>,
+}
+
+impl Reports {
+    fn new(supervisor: &Arc<Supervisor>) -> Self {
+        let mut ctx = nats::tests::ctx();
+        ctx.node = "mini".into();
+        ctx.devices = Arc::clone(supervisor);
+        // Skips the package manager scans. The full report keeps its real builder.
+        ctx.awaiting_fixed_path = true;
+        let cached = Mutex::new(ctx.fast_baseline_node_state());
+        Self { ctx, cached }
+    }
+
+    #[track_caller]
+    fn expect(&self, devices: serde_json::Value) {
+        let mut cached = self.cached.lock().unwrap();
+        self.ctx.refresh_network_state(&mut cached);
+        for report in [
+            self.ctx.fast_baseline_node_state(),
+            self.ctx.build_node_state(),
+            cached.clone(),
+        ] {
+            assert_eq!(report.device_settings, self.ctx.devices.digest());
+            let report = serde_json::to_value(report).unwrap();
+            assert_eq!(report["devices"], devices);
+            assert!(!report.to_string().contains(SECRET));
+        }
+        let local = serde_json::to_string(&self.ctx.devices.snapshot()).unwrap();
+        assert!(!local.contains(SECRET));
+    }
+}
+
+#[test]
+fn devices_reports_follow_login_health_and_each_sdk() {
+    let mac = Mac::new();
+    let supervisor = mac.supervisor();
+    let reports = Reports::new(&supervisor);
+    let starting = json!({"ios": "starting", "android": "starting"});
+    let ready = json!({"ios": "ready", "android": "ready"});
+    reports.expect(serde_json::Value::Null);
+
+    mac.state().console = LOGIN_WINDOW;
+    supervisor.converge(order(true)).unwrap();
+    supervisor.supervise();
+    reports.expect(starting.clone());
+    assert!(detail(&supervisor).contains("log in"));
+
+    mac.state().console = mac.uid;
+    supervisor.supervise();
+    reports.expect(ready.clone());
+
+    // Either service failing its probe withdraws both platforms at once and recovers on the next good answer.
+    for (label, part) in [(job::ENGINE, "engine"), (job::DRIVER, "driver")] {
+        mac.answer(label, 503);
+        mac.pass(&supervisor, 5);
+        reports.expect(starting.clone());
+        assert!(detail(&supervisor).contains(part));
+        assert_eq!(endpoints(&supervisor), None);
+        mac.answer(label, 200);
+        mac.pass(&supervisor, 5);
+        reports.expect(ready.clone());
+    }
+
+    // A missing SDK marks its own platform. The services keep running and it recovers without an order.
+    let starts = mac.state().starts.len();
+    mac.state().xcode = false;
+    mac.pass(&supervisor, 30);
+    reports.expect(json!({"ios": "xcode_missing", "android": "ready"}));
+    assert!(endpoints(&supervisor).is_some());
+    mac.state().xcode = true;
+    mac.android(false);
+    mac.pass(&supervisor, 30);
+    reports.expect(json!({"ios": "ready", "android": "android_sdk_missing"}));
+    mac.android(true);
+    mac.pass(&supervisor, 30);
+    reports.expect(ready.clone());
+    assert_eq!(mac.state().starts.len(), starts);
+
+    // Services that stay unhealthy start again with a new port and bearer.
+    let before = endpoints(&supervisor).unwrap();
+    mac.answer(job::ENGINE, 503);
+    mac.pass(&supervisor, 5);
+    mac.pass(&supervisor, 59);
+    assert_eq!(mac.state().starts.len(), starts);
+    mac.pass(&supervisor, 1);
+    assert_eq!(mac.state().starts.len(), starts + 2);
+    reports.expect(ready);
+    assert_ne!(endpoints(&supervisor).unwrap(), before);
+
+    supervisor.converge(order(false)).unwrap();
+    reports.expect(serde_json::Value::Null);
+}
+
+#[test]
+fn devices_reports_withhold_a_stale_or_exposed_driver_credential() {
+    let mac = Mac::new();
+    let supervisor = mac.ready();
+    let file = mac.devices_dir().join("daemon.json");
+    let current = fs::read_to_string(&file).unwrap();
+
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    supervisor.supervise();
+    assert_eq!(
+        (endpoints(&supervisor), statuses(&supervisor)),
+        (None, STARTING)
+    );
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    supervisor.supervise();
+    assert!(endpoints(&supervisor).is_some());
+
+    // The port still answers, but another process wrote the file.
+    fs::write(&file, current.replace("\"pid\":101", "\"pid\":77")).unwrap();
+    supervisor.supervise();
+    assert_eq!(
+        (endpoints(&supervisor), statuses(&supervisor)),
+        (None, STARTING)
+    );
+
+    // Its successor's port and bearer replace the old ones.
+    fs::write(&file, current.replace(SECRET, "synthetic-next")).unwrap();
+    supervisor.supervise();
+    let live = endpoints(&supervisor).unwrap();
+    assert!(live.driver_token.starts_with("synthetic-next"));
+}
+
+#[test]
+fn devices_lifecycle_order_reaches_the_supervisor_only_for_this_mac() {
+    let mac = Mac::new();
+    let supervisor = mac.supervisor();
+    let mut ctx = nats::tests::ctx();
+    ctx.devices = Arc::clone(&supervisor);
+    let dispatch = |ctx: &nats::MacContext| -> ActionResult {
+        nats::dispatch_order(ctx, action::DEVICES_CONVERGE, &json!(order(true)))
+    };
+    let refused = dispatch(&ctx);
+    assert_eq!(refused.error_code.as_deref(), Some("validation.failed"));
+    assert_eq!(supervisor.digest(), None);
+
+    ctx.node = "mini".into();
+    let applied = dispatch(&ctx);
+    assert!(applied.ok, "{:?}", applied.error);
+    let state: NodeState = serde_json::from_value(applied.output["state"].clone()).unwrap();
+    assert_eq!(state.device_settings, Some(order(true).digest()));
+    let capability = orbit_proto::DEVICES_CONVERGE_CAPABILITY;
+    let offers = |state: &NodeState| state.extra_capabilities.iter().any(|c| c == capability);
+    assert!(offers(&ctx.fast_baseline_node_state()));
+    ctx.awaiting_fixed_path = true;
+    assert!(!offers(&ctx.fast_baseline_node_state()));
+}

@@ -8,6 +8,7 @@ pub(crate) mod app_permissions;
 pub(crate) mod app_scan;
 pub(crate) mod app_sign;
 pub mod config;
+pub(crate) mod devices;
 pub mod host;
 pub(crate) mod host_remote_control;
 pub(crate) mod ios_delivery;
@@ -444,6 +445,7 @@ async fn serve(
         changed: changed.clone(),
         sync: Arc::clone(&sync),
         remote_control: Default::default(),
+        devices: Default::default(),
         activity: Mutex::new(Vec::new()),
         wireguard: wg.clone(),
         enroll_tx,
@@ -582,6 +584,22 @@ async fn serve(
             }
         }
     }));
+    let devices = ipc_state
+        .devices
+        .get_or_init(|| {
+            Arc::new(devices::Supervisor::new(
+                Path::new(&state_dir),
+                &node,
+                primary_user.clone(),
+                Arc::clone(&sync),
+                Arc::clone(&network_changed),
+                Arc::clone(&changed),
+            ))
+        })
+        .clone();
+    // The agent's fixed path comes first: a legacy path installs no Tools, and its swap would cut an install.
+    let _devices =
+        (!agent.awaiting_fixed_path).then(|| AbortOnDrop(tokio::spawn(devices.clone().run())));
     let scaleset_cfg =
         build_scaleset_config(&node, primary_user.clone(), enrolled.ci_scaleset.as_ref());
     let scaleset = Arc::new(scaleset::NativeRunner::new(
@@ -744,6 +762,7 @@ async fn serve(
         links,
         routes: Arc::new(routes),
         remote_control,
+        devices,
         scaleset: Arc::clone(&scaleset),
         wireguard: wg.clone(),
         lan_peers_trigger: wg.tunnel_up_notify(),
@@ -1189,6 +1208,7 @@ mod tests {
             runtime_version: None,
             awaiting_fixed_path: false,
             remote_control: Default::default(),
+            devices: devices::Supervisor::unused(),
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
             links: Arc::new(vmpal::Links::unused()),
             scaleset: Arc::new(scaleset::NativeRunner::new(
