@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { request } from "../lib/api";
+import { operationFact, request } from "../lib/api";
 import { protect } from "../lib/diagnostics";
 import { record, section } from "../lib/evidence";
-import { exec, script, settle } from "../lib/incus";
+import { exec, script, settle, until } from "../lib/incus";
 import { inside, instances, records } from "../lib/instances";
+import { tunnel } from "../lib/tunnel";
 
 const node = "dev";
 type Refused = [number, string, string, string, object?];
@@ -98,6 +99,17 @@ test(
       }
 
       let original: any;
+
+      async function mail() {
+        await tunnel(w, [node, "app-a"]);
+        await run("POST", "/nodes/app-a/roles", { role: "mail-dev" }, { kind: "node.role_add", node: "app-a", seconds: 120 });
+        await run("POST", "/nodes/dev/converge", { roles: ["app-dev"] }, { kind: "node.converge", seconds: 120 });
+      }
+
+      function publish(project: string, branch: string, commit: string) {
+        exec(w, "gateway", ["runuser", "-u", "www-data", "--", "git", "--git-dir=/srv/" + project + ".git", "update-ref", "refs/heads/" + branch, commit]);
+      }
+
       async function built() {
         refuse(
           [
@@ -123,8 +135,9 @@ test(
         expect(original).toMatchObject({ default: true, purpose: "default", branch: "main", starting_commit: commits.A, domain: body.domain, power: "asleep", kind: "development" });
         expect(original.seed).toEqual({ snapshot: "seed-" + commits.A, commit: commits.A });
         // The same request again names the same Operation, and another branch is another Instance.
+        const first = outcomes.find((o) => o.id === "instance.create")!.operation;
         const again = ok("POST", "/instances", body, { status: 202 }).data;
-        expect(again).toMatchObject({ status: "succeeded", input: { instance_id: original.id } });
+        expect(again).toMatchObject({ id: first, status: "succeeded", input: { instance_id: original.id } });
         refuse([[409, "instance.placement_conflict", "POST", "/instances", { project: slug, node, name: "default", branch: "other" }]], () => show(original.id));
         original = await awake(original.id);
         // The agent owns the checkout, the web server's group reads it, and strangers do not.
@@ -145,17 +158,23 @@ test(
       let copies: any[];
       async function copied() {
         at(original, "echo only-here >.proof-late; git -c user.name=p -c user.email=p@example.test commit -q --allow-empty -m later", "agent");
+        publish(slug, "main", commits.B);
+        publish(slug, "topic-two", commits.C);
         copies = await settle([create(slug, "feat-one"), create(slug, "feat-two", { branch: "topic-two" })]);
         expect(copies.map((c) => [c.branch, c.purpose, c.source_instance_id, c.starting_commit, c.power])).toEqual([
-          ["feat-one", "feature", original.id, commits.A, "awake"],
-          ["topic-two", "feature", original.id, commits.A, "awake"],
+          ["feat-one", "feature", original.id, commits.B, "awake"],
+          ["topic-two", "feature", original.id, commits.C, "awake"],
         ]);
         expect(new Set([original, ...copies].map((i) => i.address)).size).toBe(3);
+        const ids = [original, ...copies].map((c) => at(c, "cat /etc/machine-id"));
+        for (const id of ids) expect(id).toMatch(/^[a-f0-9]{32}$/);
+        expect(new Set(ids).size).toBe(3);
         for (const [i, copy] of copies.entries()) {
           // A copy starts from the seed, not from what the default did since.
-          expect(at(copy, "git branch --show-current; git rev-parse HEAD; cat .proof-setup; ls .proof-late 2>/dev/null || true; stat -c %U:%G public/index.php", "agent").split("\n")).toEqual([
+          expect(at(copy, "git branch --show-current; git rev-parse HEAD; git status --porcelain; cat .proof-setup; ls .proof-late 2>/dev/null || true; stat -c %U:%G public/index.php", "agent").split("\n")).toEqual([
             copies[i].branch,
-            commits.A,
+            copy.starting_commit,
+            "?? .proof-setup",
             "built-by-agent",
             "agent:www-data",
           ]);
@@ -164,6 +183,22 @@ test(
         }
         expect(at(original, "curl -fsS --noproxy '*' http://127.0.0.1:8080/; echo; cat .proof-setup .proof-late")).toBe(w.id + "-A\nbuilt-by-agent\nonly-here");
         expect(ok("GET", "/instances?project=" + slug).data.map((i: any) => i.name).toSorted()).toEqual(["default", "feat-one", "feat-two"]);
+      }
+
+      async function reboot(feature: any) {
+        const { container, address } = feature;
+        const incus = (...args: string[]) => exec(w, node, ["incus", "--project", "orbit-instances", ...args]);
+        const machine = at(feature, "cat /etc/machine-id");
+        const boot = () => at(feature, "cat /proc/sys/kernel/random/boot_id");
+        const before = boot();
+        exec(w, node, ["incus", "restart", "--project", "orbit-instances", container], "", 90);
+        await until("copy reboot", 60, () => boot() !== before, true);
+        await until("copy address after reboot", 45, () => at(feature, "ip -4 -o addr show dev eth0").includes(" " + address + "/"), true);
+        expect(boot()).not.toBe(before);
+        at(feature, "(systemctl is-system-running --wait || true) | grep -Ex 'running|degraded'");
+        expect(at(feature, "cat /etc/machine-id")).toBe(machine);
+        expect(incus("config", "device", "get", container, "eth0", "ipv4.address")).toBe(address);
+        at(feature, 'for p in 1025 2525; do timeout 10 bash -c \'read -r code rest </dev/tcp/127.0.0.1/$1; test "$code" = 220\' _ "$p"; done');
       }
 
       async function setups() {
@@ -441,6 +476,14 @@ incus --project orbit-instances export ${stage} ${archive} --instance-only --com
         expect(at(imported, "cat .proof-archive-marker; grep -x PROOF_ARCHIVE=kept .env; cat .proof-adoption-setup", "agent").split("\n")).toEqual(["exported-from-source", "PROOF_ARCHIVE=kept", "destination-setup"]);
         expect(exec(w, node, ["incus", "snapshot", "list", "--project", "orbit-instances", imported.container, "--format=csv", "--columns=n"]).split("\n")).toContain(imported.seed.snapshot);
         facts.push({ seed_archive: uploaded, source: source.id, imported: imported.id, seed: imported.seed });
+        // The local HTTPS origin has no GitHub checks API. Seed only the policy, then exercise real admission and checkout.
+        publish("proof-seed-destination", "main", commits.B);
+        exec(w, "gateway", ["sqlite3", "/var/lib/orbit/hub.db", `UPDATE instances SET auto_deploy=1, auto_deploy_merge_check='required' WHERE id=${imported.id}`]);
+        const gated = await create("proof-seed-destination", "gated");
+        expect(gated.starting_commit).toBe(commits.A);
+        expect(at(gated, "git branch --show-current; git rev-parse HEAD; git diff --exit-code HEAD", "agent")).toBe("gated\n" + commits.A);
+        await reboot(gated);
+        await destroy(gated.id);
         await destroy(imported.id);
         ok("DELETE", "/projects/proof-seed-destination");
       }
@@ -459,12 +502,24 @@ incus --project orbit-instances export ${stage} ${archive} --instance-only --com
         ["renames", renames],
         ["logs", logs],
         ["teardowns", teardowns],
+        ["fleet mail", mail],
         ["indexed seed", indexed],
         ["Conn Server over TCP and UDP", connProxies],
         ["pinned Claude", claude],
         ["adopted seed", adopted],
       ] as const)
         await section(observations, name, part);
+
+      const children = ok("GET", "/operations?kind=schedule.install_instance_definitions&limit=50").data
+        .map(({ id }: { id: string }) => operationFact(ok("GET", "/operations/" + id).data));
+      const creates = outcomes.filter((o) => o.id === "instance.create").map((o) => o.operation);
+      expect(children.map((op: any) => op.input.parent_operation_id).sort()).toEqual(creates.sort());
+      for (const op of children) expect(op.status).toBe("succeeded");
+      facts.push(...children);
+      const withMail = (facts as any[]).filter((op) => op.kind === "instance.create").slice(3);
+      expect(withMail).toHaveLength(4);
+      for (const op of withMail) expect(["applied", "unchanged"]).toContain(op.result.mail.proxy.status);
+      await run("DELETE", "/nodes/app-a/roles/mail-dev", { force: true }, { kind: "node.role_remove", node: "app-a", seconds: 120 });
     }),
   900000,
 );

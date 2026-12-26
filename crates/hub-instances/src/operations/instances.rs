@@ -221,6 +221,9 @@ pub async fn create(
     databases: Vec<AttachDatabase>,
     files: Option<Vec<orbit_proto::instance::AgentHomeFile>>,
 ) -> JobResult {
+    let job = Instant::now();
+    let operation = super::current_operation();
+    tracing::info!(id, ?operation, "create job started");
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         return finish_failed_provision_rollback(&state, id, &rollback).await;
     }
@@ -252,6 +255,12 @@ pub async fn create(
                 out["sleep"] = sleep["sleep"].clone();
             }
             state.catalog_ready.instance(id).await;
+            tracing::info!(
+                id,
+                ?operation,
+                job_ms = job.elapsed().as_millis(),
+                "create job ready"
+            );
             Ok(out)
         }
         // As Orbit: a failed create withdraws the Instance's Route; the record stays for the destroy.
@@ -624,6 +633,12 @@ async fn create_phases(
             let generation = params["source"]["replica"]["generation"]
                 .as_str()
                 .map(str::to_owned);
+            tracing::info!(
+                id,
+                prep_ms = started.elapsed().as_millis(),
+                "create prepared"
+            );
+            let sent = Instant::now();
             let made = match send_action(state, &i.node, action::INSTANCE_CREATE, params).await {
                 Ok(made) => made,
                 Err(e) => {
@@ -644,6 +659,11 @@ async fn create_phases(
                     return Err(e);
                 }
             };
+            tracing::info!(
+                id,
+                round_trip_ms = sent.elapsed().as_millis(),
+                "create answered"
+            );
             let units = &made["started"];
             crate::db::transaction(async |_| jobs::apply_instance_plan(&plan, units).await)
                 .await

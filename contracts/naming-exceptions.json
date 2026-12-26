@@ -157,7 +157,7 @@
       "proofs/fixtures/nats_observations.py": {"gateway": 3},
       "proofs/fixtures/outside.py": {"gateway": 1},
       "proofs/hub/release-deploy.test.ts": {"gateway": 16},
-      "proofs/instance/development.test.ts": {"gateway": 2},
+      "proofs/instance/development.test.ts": {"gateway": 4},
       "proofs/instance/fixtures.ts": {"gateway": 7},
       "proofs/instance/releases.ts": {"gateway": 3},
       "proofs/instance/runtime.test.ts": {"gateway": 1},

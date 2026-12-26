@@ -632,6 +632,9 @@ impl Bus {
         let body = serde_json::to_vec(order).map_err(|e| format!("encode order: {e}"))?;
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Msg-Id", msg_id);
+        if order.kind == orbit_proto::action::INSTANCE_CREATE {
+            tracing::info!(order = %order.id, "create dispatch");
+        }
         self.js
             .publish_with_headers(subject::orders(&self.prefix, node), headers, body.into())
             .await

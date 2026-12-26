@@ -110,7 +110,18 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     if req.kind == action::CI_SCALESET_RUN {
         return scaleset::run_action(ctx, req.id, &req.params);
     }
+    let create = req.kind == action::INSTANCE_CREATE;
+    let _span = create.then(|| {
+        tracing::info_span!("create", instance = req.params["instance_id"].as_u64()).entered()
+    });
+    let start = std::time::Instant::now();
     let _instance = instance_lock::instance_of(&req.kind, &req.params).map(instance_lock::hold);
+    if create {
+        tracing::info!(
+            instance_lock_ms = start.elapsed().as_millis(),
+            "create lock acquired"
+        );
+    }
     let result = match req.kind.as_str() {
         action::INSTANCE_CHECK => instance::check::run(ctx, &req.params),
         action::INSTANCE_TASK_EXPORT => instance::publish::export(ctx, &req.params),
@@ -335,7 +346,15 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             | action::INSTANCE_SPLIT_WORKER_CUTOVER
             | action::NODE_CONVERGE
     ) {
+        let refresh = std::time::Instant::now();
         roles::egress::owners::refresh(&ctx.roles);
+        if create {
+            tracing::info!(
+                owner_ms = refresh.elapsed().as_millis(),
+                action_ms = start.elapsed().as_millis(),
+                "create refreshed"
+            );
+        }
     }
     finalize(req.id, &req.kind, result)
 }

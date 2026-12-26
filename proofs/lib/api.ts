@@ -325,6 +325,7 @@ export function operationFact(op: any) {
     progress: progress?.map(({ phase, state, seconds }: any) => ({ phase, state, seconds })),
     input: input && {
       instance_id: input.instance_id,
+      parent_operation_id: input.parent_operation_id,
       commit: input.commit,
       transfer: input.transfer,
       source: input.source,
@@ -337,6 +338,11 @@ export function operationFact(op: any) {
       restore_database: input.restore_database,
     },
     result: result && {
+      ...(kind === "instance.create" && {
+        seconds: result.seconds,
+        phases: Object.entries(result.phases ?? {}).map(([name, { state, seconds }]: any) => ({ name, state, seconds })),
+        mail: { proxy: { status: result.mail?.proxy?.status } },
+      }),
       rule_id: result.rule_id,
       outcome: result.outcome,
       error_code: result.error_code,

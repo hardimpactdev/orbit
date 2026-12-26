@@ -797,13 +797,23 @@ fn own_machine_id(project: &str, name: &str) -> Result<(), String> {
 /// would shift them again from the wrong base. A failed unshift deletes the copy, as in Orbit.
 fn start_container(project: &str, name: &str, unshift: Option<(&str, &str)>) -> Result<(), String> {
     unshift_start(project, name, unshift)?;
-    wait_systemd(project, name)
+    let t = Instant::now();
+    wait_systemd(project, name)?;
+    tracing::info!(
+        container = name,
+        systemd_ms = t.elapsed().as_millis(),
+        "boot ready"
+    );
+    Ok(())
 }
 
 fn unshift_start(project: &str, name: &str, unshift: Option<(&str, &str)>) -> Result<(), String> {
+    let t = Instant::now();
     if incus::instance(project, name)?.is_some_and(|c| c.status != "Running") {
         incus::mask_wait_online(project, name)?;
     }
+    let mask_ms = t.elapsed().as_millis();
+    let ensure = Instant::now();
     let order = InstanceRequest {
         unshift: unshift.map(|(from, source)| UnshiftSource {
             project: from.into(),
@@ -855,6 +865,12 @@ fn unshift_start(project: &str, name: &str, unshift: Option<(&str, &str)>) -> Re
         }
         return Err(e);
     }
+    tracing::info!(
+        container = name,
+        mask_ms,
+        ensure_ms = ensure.elapsed().as_millis(),
+        "boot ensured"
+    );
     Ok(())
 }
 

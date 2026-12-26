@@ -1405,7 +1405,9 @@ impl Machine for Container<'_> {
 
     fn address(&mut self) -> Result<String, ActionError> {
         let address = address(&self.project, &self.name)?;
+        let t = Instant::now();
         crate::executor::roles::egress::owners::refresh(&self.ctx.roles);
+        tracing::info!(owner_ms = t.elapsed().as_millis(), "address refreshed");
         Ok(address)
     }
 
@@ -2094,8 +2096,10 @@ fi
     }
 
     fn write_manifest(&mut self, commit: &str) -> Result<(), ActionError> {
+        let started = Instant::now();
         let at = git_at(&self.project, &self.name)?;
         let state = read_worktree(&orbit_git::NodeSystem::new(), WORKSPACE, Some(&at))?;
+        tracing::info!(worktree_ms = started.elapsed().as_millis(), "seed worktree");
         let clean = !state.workspace.dirty && state.untracked == 0;
         let manifest = json!({
             "instance_id": self.id,
