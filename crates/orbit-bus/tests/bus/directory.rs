@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use orbit_bus_client::Credentials;
 use orbit_bus_client::client::{Delivery, Event, Synced};
+use orbit_bus_proto::control::HubPresence;
 use orbit_bus_proto::directory::{Acl, Changes, Update};
 use orbit_bus_proto::{Principal, code};
 use sha2::{Digest as _, Sha256};
@@ -53,6 +54,51 @@ async fn the_newest_hub_owns_the_directory() {
     assert_eq!(code_of(refusal), code::DIRECTORY_STALE);
     let shown = second.inspect().await.unwrap().directory.unwrap();
     assert_eq!((shown.version, shown.principals), (2, 1));
+}
+
+/// The newer Hub goes away while the older one still has its connection. The Hub is away then: the older one gets neither
+/// its place nor the directory back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_hub_stays_replaced_when_the_newer_one_goes() {
+    let fleet = Fleet::new();
+    let bus = fleet.bus(limits());
+    let first = fleet.connect(&Principal::Hub, all(&bus)).await;
+    let known = fleet.directory(1, &[node("a"), node("b"), user("7")]);
+    sync(&first, &known).await;
+    let a = fleet.connect(&node("a"), all(&bus)).await;
+    let mut hub = a.hub();
+    hub.borrow_and_update();
+    let second = fleet.connect(&Principal::Hub, all(&bus)).await;
+    let changed = tokio::time::timeout(SOON, hub.changed()).await;
+    changed.unwrap().unwrap();
+    sync(&second, &fleet.directory(2, &[node("a"), user("7")])).await;
+    hub.borrow_and_update();
+    second.close().await;
+    let changed = tokio::time::timeout(SOON, hub.changed()).await;
+    changed.unwrap().unwrap();
+    assert_eq!(*hub.borrow_and_update(), HubPresence::Offline);
+
+    let later = fleet.directory(3, &[node("a"), node("b"), user("7")]);
+    for directory in [&known, &later] {
+        let update = Update::Snapshot(directory.clone());
+        let refusal = first.sync_directory(directory.stamp(), &update).await;
+        assert_eq!(code_of(refusal), code::DIRECTORY_STALE);
+    }
+    let shown = first.inspect().await.unwrap();
+    assert_eq!(shown.hub_session_id, None);
+    assert_eq!(shown.directory.unwrap().version, 2);
+    let revoked = fleet.start(&node("b"), all(&bus));
+    refused(&revoked, code::UNKNOWN_PRINCIPAL).await;
+    // The time without a Hub runs, also for new apps, and the older Hub's end does not start it again.
+    tokio::time::sleep(limits().conn_offline_grace).await;
+    first.close().await;
+    let app = fleet.client(Credentials::Ticket(fleet.ticket("7", 600)), all(&bus));
+    refused(&app, code::HUB_OFFLINE).await;
+    assert!(!hub.has_changed().unwrap());
+
+    let third = fleet.connect(&Principal::Hub, all(&bus)).await;
+    sync(&third, &fleet.directory(1, &[node("a"), user("7")])).await;
+    connected(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

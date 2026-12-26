@@ -6,6 +6,7 @@
 //! waited for. So the Hub sends an order again whenever it lost the answer, such as after its own restart.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use orbit_bus_proto::order::Order;
@@ -28,6 +29,8 @@ struct Running {
     kind: String,
     outcome: watch::Receiver<Option<Outcome>>,
     cancel: CancellationToken,
+    /// The number of the delivery that came last. Only that one may cancel the action.
+    owner: Arc<AtomicU64>,
 }
 
 /// The orders of this node.
@@ -45,6 +48,26 @@ struct Ended(Arc<BusOrders>, String);
 impl Drop for Ended {
     fn drop(&mut self) {
         self.0.running().remove(&self.1);
+    }
+}
+
+/// Held by one delivery while it waits. Dropped before it is disarmed, it cancels the action, unless the order was
+/// delivered again since: the end of an earlier call, such as one of a Hub that restarted, says nothing about the newer.
+struct CancelOnDrop {
+    orders: Arc<BusOrders>,
+    generation: u64,
+    owner: Arc<AtomicU64>,
+    cancel: CancellationToken,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        // Deliveries join under this lock, so none does between the look and the cancellation.
+        let _joining = self.orders.running();
+        if self.armed && self.generation == self.owner.load(Ordering::Acquire) {
+            self.cancel.cancel();
+        }
     }
 }
 
@@ -66,8 +89,8 @@ impl BusOrders {
 
     /// Answers one delivery of an order. `run` runs its action when the order is new here, or when it began before the
     /// agent restarted and may run again; the flag says which. The action runs on its own: it goes on when the future of
-    /// this call is held by nobody but a caller that left. When that future is dropped, which the bus does for a call that
-    /// is cancelled, the action's token is cancelled, and it should stop and say so in its result.
+    /// this call is held by nobody but a caller that left. When the future of the newest delivery is dropped, which the bus
+    /// does for a call that is cancelled, the action's token is cancelled, and it should stop and say so in its result.
     ///
     /// # Errors
     /// The order is not the Hub's for this node now, or [`UNAVAILABLE`].
@@ -84,25 +107,35 @@ impl BusOrders {
         if !is_order_id(&order.order_id) {
             return Err(invalid("the order's id is malformed"));
         }
-        let mut running = self.join(order, run)?;
-        let cancelled = running.cancel.drop_guard();
+        let (mut running, mut cancel) = self.join(order, run)?;
         let outcome = running.outcome.wait_for(Option::is_some).await;
-        cancelled.disarm();
+        cancel.armed = false;
         // The action ended without a result when the sender is gone.
         let outcome = outcome.ok().and_then(|outcome| outcome.clone());
         outcome.unwrap_or_else(|| Err(unavailable(&"the action ended without a result")))
     }
 
-    /// The run of `order`: the one that goes on already, or a new one.
-    fn join<F, Fut>(self: &Arc<Self>, order: Order, run: F) -> Result<Running, Refusal>
+    /// The run of `order`, the one that goes on already or a new one, and this delivery's hold on it.
+    fn join<F, Fut>(
+        self: &Arc<Self>,
+        order: Order,
+        run: F,
+    ) -> Result<(Running, CancelOnDrop), Refusal>
     where
         F: FnOnce(ActionRequest, bool, CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = ActionResult> + Send + 'static,
     {
+        let hold = |running: &Running| CancelOnDrop {
+            orders: Arc::clone(self),
+            generation: running.owner.fetch_add(1, Ordering::AcqRel) + 1,
+            owner: Arc::clone(&running.owner),
+            cancel: running.cancel.clone(),
+            armed: true,
+        };
         let mut all = self.running();
         if let Some(running) = all.get(&order.order_id) {
             if running.kind == order.kind {
-                return Ok(running.clone());
+                return Ok((running.clone(), hold(running)));
             }
             let other = "the order's id names an order of another kind";
             return Err(Refusal::new(code::ORDER_INVALID, other));
@@ -112,7 +145,9 @@ impl BusOrders {
             kind: order.kind.clone(),
             outcome,
             cancel: CancellationToken::new(),
+            owner: Arc::default(),
         };
+        let held = hold(&running);
         all.insert(order.order_id.clone(), running.clone());
         drop(all);
         let ended = Ended(Arc::clone(self), order.order_id.clone());
@@ -123,7 +158,7 @@ impl BusOrders {
             drop(ended);
             sender.send_replace(Some(outcome));
         });
-        Ok(running)
+        Ok((running, held))
     }
 
     async fn run<F, Fut>(&self, order: Order, cancel: CancellationToken, run: F) -> Outcome
@@ -382,9 +417,56 @@ mod tests {
         began.notified().await;
         // The bus drops the call's future.
         call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
         let result = node.deliver(&signed).await.unwrap();
         assert_eq!(result.error_code.as_deref(), Some(rpc::CANCELLED));
         assert_eq!(node.runs(), 0);
+    }
+
+    /// The Hub restarted and sent the order again. Its first call ends late, and that must not stop what the second one
+    /// waits for. The second one can stop it, also while the first is still held.
+    #[tokio::test]
+    async fn only_the_newest_delivery_cancels_the_action() {
+        for first_ends in [true, false] {
+            let node = Node::new();
+            let signed = order("op.write.0", WRITE).sign(&node.key).unwrap();
+            let (began, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let deliver = || {
+                let (orders, signed) = (Arc::clone(&node.orders), signed.clone());
+                let (began, go) = (Arc::clone(&began), Arc::clone(&go));
+                tokio::spawn(async move {
+                    let run = |request: ActionRequest, _, cancel: CancellationToken| async move {
+                        began.notify_one();
+                        tokio::select! {
+                            () = cancel.cancelled() => {
+                                ActionResult::failure(request.id, rpc::cancelled())
+                            }
+                            () = go.notified() => ActionResult::success(request.id, json!({})),
+                        }
+                    };
+                    orders.answer(&signed, run).await
+                })
+            };
+            let first = deliver();
+            began.notified().await;
+            let second = deliver();
+            // On this one thread the second delivery joins before the test goes on.
+            tokio::task::yield_now().await;
+            let running = node.orders.running().get("op.write.0").cloned().unwrap();
+            if first_ends {
+                first.abort();
+                assert!(first.await.unwrap_err().is_cancelled());
+                assert!(!running.cancel.is_cancelled());
+                go.notify_one();
+                assert!(second.await.unwrap().unwrap().ok);
+            } else {
+                second.abort();
+                assert!(second.await.unwrap_err().is_cancelled());
+                assert!(running.cancel.is_cancelled());
+                let result = first.await.unwrap().unwrap();
+                assert_eq!(result.error_code.as_deref(), Some(rpc::CANCELLED));
+            }
+        }
     }
 
     #[tokio::test]

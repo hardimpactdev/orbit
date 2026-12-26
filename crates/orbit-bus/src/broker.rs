@@ -171,9 +171,10 @@ struct State {
     services: BTreeMap<u64, Service>,
     watches: HashMap<u64, Arc<Watch>>,
     nodes: BTreeMap<String, Node>,
-    /// The connected Hub's connections, the newest last.
-    hubs: Vec<Id>,
-    /// Since when no Hub is connected; none while one is.
+    /// The connection of the Hub that came last, also when it is gone. An older one never takes its place again: it may be
+    /// of a Hub that another one replaced.
+    newest_hub: Option<Id>,
+    /// Since when that Hub is not connected; none while it is.
     hub_left: Option<Instant>,
     /// The server stops: nobody comes in any more.
     stopped: bool,
@@ -254,7 +255,7 @@ impl State {
     }
 
     fn hub_presence(&self) -> HubPresence {
-        match self.hubs.last().and_then(|id| self.sessions.get(id)) {
+        match self.newest_hub.and_then(|id| self.sessions.get(&id)) {
             Some(hub) => HubPresence::Online {
                 hub_session_id: hub.client,
             },
@@ -395,7 +396,7 @@ impl Broker {
                 state.mark_node(name);
             }
             Principal::Hub => {
-                state.hubs.push(session.id);
+                state.newest_hub = Some(session.id);
                 state.hub_left = None;
             }
             _ => {}
@@ -441,11 +442,8 @@ impl Broker {
                     state.mark_node(name);
                 }
             }
-            Principal::Hub => {
-                state.hubs.retain(|id| *id != session.id);
-                if state.hubs.is_empty() {
-                    state.hub_left = Some(Instant::now());
-                }
+            Principal::Hub if state.newest_hub == Some(session.id) => {
+                state.hub_left = Some(Instant::now());
                 self.hub.send_replace(state.hub_presence());
             }
             _ => {}
@@ -704,7 +702,7 @@ impl Broker {
         let (revoked, forbidden) = {
             let mut state = self.state();
             // A Hub that was replaced may have sent this before, and it arrives only now.
-            if state.hubs.last() != Some(&hub.id) {
+            if state.newest_hub != Some(hub.id) {
                 return Err(Refusal::new(
                     code::DIRECTORY_STALE,
                     "a newer connection of the Hub owns the directory",
