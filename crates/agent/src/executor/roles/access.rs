@@ -274,6 +274,25 @@ mod tests {
         assert_eq!(bridge_ports(Flavor::Production), BTreeSet::from([3128]));
     }
 
+    /// Devices use the services door the guard already opens. No rule names a Mac, its device relay or the Hub.
+    #[test]
+    fn devices_wiring_opens_no_wireguard_route_to_a_mac() {
+        let bridge = Ipv4Addr::new(10, 253, 2, 1);
+        let (egress, _) = guard_rules(bridge, &bridge_ports(Flavor::Development), &[]);
+        let opened: BTreeSet<_> = egress
+            .iter()
+            .map(|rule| (rule.destination.as_str(), rule.destination_port.as_str()))
+            .collect();
+        assert_eq!(
+            opened,
+            BTreeSet::from([("10.253.2.1/32", "3128"), ("10.253.2.1/32", "8319")])
+        );
+        assert!(instance_rules(&BTreeSet::new()).is_empty());
+        let nic = nic("orbitinst0", "orbit-instances,orbit-instance-3");
+        assert_eq!(nic["security.acls.default.egress.action"], "reject");
+        assert!(!bridge_ports(Flavor::Development).contains(&orbit_proto::device_relay::PORT));
+    }
+
     #[test]
     fn the_development_guard_opens_exactly_the_mail_listener_in_use() {
         use mailpit::tests::{own_mailpit, target};

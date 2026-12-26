@@ -21976,7 +21976,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Requires a grant to the node or Hub authority. The Hub signs single-use Ed25519 claims with `v` 2, `target_node`, viewer `node` and `wireguard_ip`, the requested `scope`, `iat`, `exp` 60 seconds later and a random `jti`. A Remote Control token does not work for devices, nor a device token for Remote Control. Connect at `http://<node wireguard_ip>:3790`. The Hub checks the `devices` setting and that the Mac is online, not the last platform report. `agent` is refused with `403 devices.agent_refused`: it is reserved for authenticated Instances. No request body, Operation or node contact.",
+        "description": "Requires a grant to the node or Hub authority. The Hub signs single-use Ed25519 claims with `v` 2, `target_node`, viewer `node` and `wireguard_ip`, the requested `scope`, `iat`, `exp` 60 seconds later and a random `jti`. A Remote Control token does not work for devices, nor a device token for Remote Control. Connect at `http://<node wireguard_ip>:3790`. The Hub checks the `devices` setting and that the Mac is online, not the last platform report. `agent` is only for a Linux development Instance its host vouches for (`X-Orbit-Instance` with the host's node proof), which gets no other scope. It also needs `devices_allow_agents` on the Mac and a direct grant from the host to it: Hub authority does not stand in. The claims name the host and its address, never the Instance. No request body, Operation or node contact.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -21985,7 +21985,7 @@
             "name": "scope",
             "in": "query",
             "required": true,
-            "description": "`read` lists and watches running devices, `operate` also starts and controls them, `agent` is reserved for authenticated Instances.",
+            "description": "`read` lists and watches running devices, `operate` also starts and controls them, `agent` does the same for a vouched Instance and is the only scope one gets.",
             "schema": {
               "type": "string"
             },
@@ -22021,7 +22021,7 @@
             }
           },
           "403": {
-            "description": "The caller is not a registered WireGuard peer (`peer.identity_unknown`), the request comes from a browser origin (`peer.origin_forbidden`), the caller has no grant to the node (`node_access.required`), or it asked for an `agent` token (`devices.agent_refused`).",
+            "description": "The caller is not a registered WireGuard peer (`peer.identity_unknown`), the request comes from a browser origin (`peer.origin_forbidden`), the caller has no grant to the node (`node_access.required`), a caller that is no Instance asked for an `agent` token (`devices.agent_refused`), the Mac does not allow agents (`devices.agents_not_allowed`), or the call names an Instance its node cannot vouch for or asks for another scope for one (`instance_caller.refused`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -22045,6 +22045,47 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          }
+        },
+        "x-orbit-http-only": true
+      }
+    },
+    "/api/v1/devices/nodes": {
+      "get": {
+        "operationId": "devices-node-list",
+        "summary": "List the Macs whose devices an Instance's agents may use",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Only for a Linux development Instance its host vouches for (`X-Orbit-Instance` with the host's node proof). Lists the Macs the host node holds a direct grant to that have a WireGuard address, `devices` and `devices_allow_agents` on, by name. Hub authority on the host adds none. An answer never names another node, an address or a token. `platforms` is the Mac's last report, or `offline` for each platform while the Mac is not online. No Operation or node contact.",
+        "responses": {
+          "200": {
+            "description": "The Macs, by name. Empty when the Instance's agents may use none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/AgentDeviceNodes"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is not a registered WireGuard peer (`peer.identity_unknown`), the request comes from a browser origin (`peer.origin_forbidden`), names no Instance (`devices.agent_refused`), or names one its node cannot vouch for (`instance_caller.refused`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         },
         "x-orbit-http-only": true
@@ -36153,6 +36194,40 @@
           }
         },
         "description": "A connect token for a Mac's device relay. The token's format and claims are `orbit_proto::remote_control`'s; the relay's port, path and operations are `orbit_hub_shared_operations::device_relay`'s."
+      },
+      "AgentDeviceNode": {
+        "type": "object",
+        "required": [
+          "name",
+          "platforms"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The Mac's node name."
+          },
+          "platforms": {
+            "$ref": "#/components/schemas/NodeDevices",
+            "description": "Each device platform's status. Empty until the Mac reports one."
+          }
+        },
+        "description": "A Mac whose devices an Instance's agents may use. It carries no address: the Instance's host connects."
+      },
+      "AgentDeviceNodes": {
+        "type": "object",
+        "required": [
+          "nodes"
+        ],
+        "properties": {
+          "nodes": {
+            "type": "array",
+            "description": "The Macs.",
+            "items": {
+              "$ref": "#/components/schemas/AgentDeviceNode"
+            }
+          }
+        },
+        "description": "The Macs whose devices an Instance's agents may use now, by name."
       },
       "RemoteControlToken": {
         "type": "object",

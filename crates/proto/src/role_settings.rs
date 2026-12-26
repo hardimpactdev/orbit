@@ -184,6 +184,12 @@ impl RoleSettings {
         self.devices == Some(true)
     }
 
+    /// Whether the Mac offers its devices to agents in vouched Instances. Each switch is off until set.
+    #[must_use]
+    pub fn offers_devices_to_agents(&self) -> bool {
+        self.offers_devices() && self.devices_allow_agents == Some(true)
+    }
+
     /// What a Mac's device relay should do, once either device switch was ever set.
     #[must_use]
     pub fn device_settings(&self) -> Option<crate::host_link::DeviceSettings> {

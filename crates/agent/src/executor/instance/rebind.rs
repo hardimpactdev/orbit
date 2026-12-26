@@ -2385,6 +2385,49 @@ mod tests {
         );
     }
 
+    /// Conn Server gets the device route from the environment its systemd unit already reads: the host's services door
+    /// and the Instance's own credential, the same with model forwarding on or off.
+    #[test]
+    fn devices_wiring_gives_conn_server_the_door_and_its_own_credential() {
+        let bridge = Ipv4Addr::new(10, 253, 7, 1);
+        for models in [false, true] {
+            let fake = stopped_instance_fake(INST_NAME);
+            let local = orbit_incus::Local::at(&fake.socket());
+            let hub = FakeHub::default();
+            local
+                .make_dir(
+                    orbit_incus::FilePath::new("orbit-dev", INST_NAME, AGENT_HOME).unwrap(),
+                    AGENT_DIR,
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .unwrap();
+            let provision = provision(&hub, INST_NAME);
+            assert_eq!(format!("{provision:?}"), "Credential(..)");
+            sync_model_files(&local, "orbit-dev", INST_NAME, bridge, &provision, models).unwrap();
+            let token = token_of(provision);
+            let (owner, env) = fake.guest_file(&guest_url(ENV_PATH)).unwrap();
+            // Only root reads the credential; systemd passes it to the service.
+            assert_eq!(owner, (0, 0, 0o600));
+            let env = String::from_utf8(env).unwrap();
+            let orbit: Vec<_> = env.lines().filter(|l| l.starts_with("ORBIT_")).collect();
+            assert_eq!(
+                orbit,
+                [
+                    format!("ORBIT_MODEL_KEY={token}").as_str(),
+                    "ORBIT_SERVICES_URL=http://10.253.7.1:8319"
+                ]
+            );
+            assert!(!env.contains(&orbit_proto::device_relay::PORT.to_string()));
+            let (_, drop_in) = fake.guest_file(&guest_url(DROP_IN_PATH)).unwrap();
+            let drop_in = String::from_utf8(drop_in).unwrap();
+            assert!(drop_in.contains(&format!(
+                "EnvironmentFile=-{}",
+                orbit_ai_forwarder::MODEL_ENV
+            )));
+            assert!(!drop_in.contains(&*token));
+        }
+    }
+
     #[test]
     fn services_route_no_credential_writes_no_services_lines() {
         let fake = stopped_instance_fake(INST_NAME);

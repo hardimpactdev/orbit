@@ -367,7 +367,7 @@ impl crate::HubOperation for ConnProfileSettingsShow {
 pub struct DevicesNodeToken {
     /// Node name.
     pub node: String,
-    /// `read` lists and watches running devices, `operate` also starts and controls them, `agent` is reserved for authenticated Instances.
+    /// `read` lists and watches running devices, `operate` also starts and controls them, `agent` does the same for a vouched Instance and is the only scope one gets.
     pub scope: String,
 }
 impl crate::HubOperation for DevicesNodeToken {
