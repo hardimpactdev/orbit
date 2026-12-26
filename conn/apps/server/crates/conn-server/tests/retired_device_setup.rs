@@ -48,7 +48,7 @@ impl Drop for Server {
 }
 
 impl Server {
-    fn start(root: &Path, home: &Path) -> Self {
+    fn start(root: &Path, home: &Path, folder: [&str; 2]) -> Self {
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         for tool in TOOLS {
@@ -66,8 +66,8 @@ impl Server {
         conn_support::test_util::executable(&shell, &profile).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_conn-server"))
             .args(["serve", "--listen", "127.0.0.1:0", "--no-browser"])
-            .arg("--base-dir")
-            .arg(home.join(".conn"))
+            .arg(folder[0])
+            .arg(home.join(folder[1]))
             .arg(home)
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
@@ -137,8 +137,11 @@ fn left(root: &Path, files: &[&str]) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn check(root: &Path, home: &Path) {
-    let server = Server::start(root, home);
+/// The default layout: the state is in `.conn/userdata`.
+const BASE: [&str; 2] = ["--base-dir", ".conn"];
+
+fn check(root: &Path, home: &Path, folder: [&str; 2]) {
+    let server = Server::start(root, home, folder);
     for request in [
         "GET /api/device-hub/api/devices",
         "GET /api/device-hub/vendor/serve-sim/helper/SAME/stream.mjpeg",
@@ -167,7 +170,7 @@ fn device_cleanup_starts_on_an_empty_home_without_any_setup() {
     let root = temp();
     let home = root.0.join("home");
     std::fs::create_dir_all(&home).unwrap();
-    check(&root.0, &home);
+    check(&root.0, &home, BASE);
     for never in [".conn/tools", ".conn/device", ".conn/userdata/device"] {
         assert!(!home.join(never).exists(), "{never}");
     }
@@ -175,17 +178,20 @@ fn device_cleanup_starts_on_an_empty_home_without_any_setup() {
 
 #[test]
 fn device_cleanup_removes_only_conns_own_access_from_an_old_home() {
-    // The commands and daemon tokens of the retired hosts.
-    const OWNED: [&str; 2] = [
-        ".conn/userdata/device/targets/command.json",
+    // The launchers and daemon tokens of the retired hosts.
+    const OWNED: [&str; 3] = [
+        ".conn/userdata/device/targets/session/agent-device-launcher.mjs",
+        ".conn/userdata/device/targets/session/agent-device",
         ".conn/userdata/device/hosts/0123456789abcdef01234567.json",
     ];
     // Installs, daemon state and everything that is not Conn's.
-    const UNRELATED: [&str; 8] = [
+    const UNRELATED: [&str; 10] = [
         ".conn/tools/expo-device-hub/0.22.1/.install-complete",
         ".conn/tools/chrome/marker",
         ".conn/userdata/device/agent-device/daemon.json",
         ".conn/userdata/device/notes.txt",
+        ".conn/userdata/device/targets/notes.txt",
+        ".conn/userdata/device/targets/mixed/notes.txt",
         ".conn/userdata/secrets/peer-link-synthetic.bin",
         ".conn/device/hosts/other/hub.json",
         ".ssh/config",
@@ -204,11 +210,46 @@ fn device_cleanup_removes_only_conns_own_access_from_an_old_home() {
     std::fs::write(&settings, old.to_string()).unwrap();
     let before = left(&home, &UNRELATED);
 
-    check(&root.0, &home);
+    check(&root.0, &home, BASE);
 
     assert_eq!(left(&home, &OWNED), BTreeMap::new());
     assert_eq!(left(&home, &UNRELATED), before);
     let kept: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
     assert_eq!(kept["guestSharingEnabled"], true, "{kept}");
     assert!(!kept.to_string().contains("evice"), "{kept}");
+}
+
+/// With `~/.conn` itself as the state folder, `device/hosts` is also where the old SSH setup kept
+/// the state of every other server that used this Mac.
+#[test]
+fn device_cleanup_keeps_other_owners_state_in_an_explicit_state_folder() {
+    const OWNED: [&str; 2] = [
+        ".conn/device/hosts/0123456789abcdef01234567.json",
+        ".conn/device/targets/session/agent-device",
+    ];
+    // An owner's folder has 24 hex digits too. The last ones only look like a daemon's file.
+    const OTHERS: [&str; 8] = [
+        ".conn/device/hosts/89abcdef0123456789abcdef/hub.json",
+        ".conn/device/hosts/89abcdef0123456789abcdef/daemon.json",
+        ".conn/device/hosts/89abcdef0123456789abcdef/agent.json",
+        ".conn/device/hosts/89abcdef0123456789abcdef/hub.log",
+        ".conn/device/hosts/fedcba9876543210fedcba98.json/hub.json",
+        ".conn/device/hosts/notes.json",
+        ".conn/device/hosts/0123456789abcdef01234567.json.bak",
+        ".conn/device/tools/expo-device-hub@0.22.1/.install-complete",
+    ];
+    let root = temp();
+    let home = root.0.join("home");
+    write(&home, &OWNED);
+    write(&home, &OTHERS);
+    let before = left(&home, &OTHERS);
+
+    check(&root.0, &home, ["--state-dir", ".conn"]);
+
+    assert_eq!(left(&home, &OWNED), BTreeMap::new());
+    assert_eq!(left(&home, &OTHERS), before);
+    assert!(
+        home.join(".conn/engine.sqlite").is_file(),
+        "the state folder"
+    );
 }

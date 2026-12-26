@@ -63,9 +63,12 @@ here drops them after the same time.
 ## What earlier versions left
 
 Earlier versions also served a Device panel from this machine and from Macs over SSH. At start the
-server removes what they wrote into its own state folder to reach devices without asking the Hub:
-`<state>/device/targets` (agents' commands) and `<state>/device/hosts` (daemon addresses and tokens).
-The settings load drops their settings and secrets
-([Settings secrets](../../docs/conn-only-areas.md)). It touches nothing else: the npm installs in
-`<home>/tools`, `<state>/device/agent-device` and `~/.conn/device` on a Mac stay as they are, unused,
-and no process is stopped.
+server removes the files it wrote into its own state folder to reach devices without asking the Hub:
+the launchers in `<state>/device/targets/<session>` and the daemon addresses and tokens in
+`<state>/device/hosts/<24 hex digits>.json`. The settings load drops their settings and secrets
+([Settings secrets](../../docs/conn-only-areas.md)).
+
+It touches nothing else. With `--state-dir ~/.conn` on a Mac, `device/hosts` also holds the folders
+of other servers that used the Mac over SSH, and those stay. So do the npm installs in
+`<home>/tools`, `<state>/device/agent-device` and `~/.conn/device`, all unused, and no process is
+stopped.
