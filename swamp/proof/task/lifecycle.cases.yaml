@@ -10,6 +10,8 @@
 # draft_rejection_returns_findings_immediately_and_ignores_late_ci covers immediate repair and the review limit.
 # publication_tests_join_both_orders_once_and_stop_after_two_repairs covers approval waiting for CI and a single
 # combined repair when CI fails before the reviewer requests changes.
+# ci_fix_on_an_approved_draft_is_reviewed_from_the_approved_head and
+# a_correction_after_approval_keeps_its_scope_and_a_ci_fixup_does_not cover the review of a CI fix on an approved head.
 #
 # A merged pull request ends its task (`task/publish-and-merge`, `task/complete`) only after a real GitHub merge and its
 # signed `pull_request` `closed` delivery, which a clean proof fleet cannot produce. The Hub tests in

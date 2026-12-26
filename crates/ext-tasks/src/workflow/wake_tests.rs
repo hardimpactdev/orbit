@@ -63,7 +63,7 @@ pub(super) struct ReviewScopes {
     commit: Commit,
     base: Option<Commit>,
     round: Option<Commit>,
-    repair: Option<Commit>,
+    pub(super) repair: Option<Commit>,
 }
 
 #[derive(Default)]
@@ -5450,11 +5450,16 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
             .unwrap();
         let candidate = (role == Role::Reviewer).then(|| commit(HEAD));
         let instruction = match &candidate {
-            Some(commit) => {
-                review_instruction(group.id, commit, None, context::ConflictScope::Draft, None)
-                    .await
-                    .unwrap()
-            }
+            Some(commit) => review_instruction(
+                group.id,
+                commit,
+                None,
+                context::ConflictScope::Draft,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
             None => "Implement.".into(),
         };
         let observed = task_checks::Observation::live(
@@ -5992,6 +5997,7 @@ async fn conflict_review_rpc_binds_incoming_base_and_published_head(_app: Applic
             merge_base: Some(&incoming_base),
             conflict_scope: context::ConflictScope::Draft,
             rejected: Some(&rejected),
+            prior_approved: None,
             check: None,
         },
     )
@@ -6018,6 +6024,7 @@ async fn conflict_review_rpc_binds_incoming_base_and_published_head(_app: Applic
             merge_base: Some(&incoming_base),
             conflict_scope: context::ConflictScope::Draft,
             rejected: None,
+            prior_approved: None,
             check: None,
         },
     )

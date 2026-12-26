@@ -836,10 +836,16 @@ async fn task_review_boundary_recovery_fences_unrestricted_reviewer(_app: Applic
 async fn publish_checked(task: i64, n: u8) -> Commit {
     let head = sha(n);
     checked(task, &n.to_string(), &head).await;
+    publish(task, &head).await;
+    head
+}
+
+/// Publishes the checked candidate `head` as the managed draft.
+async fn publish(task: i64, head: &Commit) {
     assert!(should_publish(task).await.unwrap());
     let pr = publication(task).await.unwrap().unwrap();
     assert!(pr.draft);
-    assert_eq!(pr.commit, head);
+    assert_eq!(&pr.commit, head);
     assert!(!dispatch_pending(task).await.unwrap());
     publish::published(
         task,
@@ -852,7 +858,6 @@ async fn publish_checked(task: i64, n: u8) -> Commit {
     .await
     .unwrap();
     assert!(!should_publish(task).await.unwrap());
-    head
 }
 
 #[laravel::test(app = super::wake_tests::app)]
@@ -1277,4 +1282,205 @@ async fn green_rerun_recovers_ready_pr_at_limit_and_respects_human_redraft(_app:
     assert!(matches!(restored.step, Step::Approved(ref c) if c == &head3));
     assert!(tasks::find(ready_task).await.unwrap().attention.is_none());
     assert!(!feedback::pending(ready_task).await.unwrap());
+}
+
+const CI_FIX_RULE: &str = "- Post-approval CI fix:";
+
+/// An automated task with an Instance and its first implementer turn queued.
+async fn dispatchable() -> i64 {
+    let group = super::wake_tests::task_with_instance().await;
+    let initial = queue(&group, Role::Implementer, None, "Implement first.")
+        .await
+        .unwrap();
+    store::save(group.id, &initial).await.unwrap();
+    group.id
+}
+
+/// Sends the queued reviewer turn and returns the `repair` base bound to its handoff.
+async fn sent_repair(
+    fake: &super::wake_tests::Fake,
+    host: &Arc<dyn Host>,
+    task: i64,
+) -> Option<Commit> {
+    let before = fake.review_scopes.lock().unwrap().len();
+    resume(host, task).await.unwrap();
+    let scopes = fake.review_scopes.lock().unwrap();
+    assert_eq!(scopes.len(), before + 1, "one review is sent");
+    scopes.last().unwrap().repair.clone()
+}
+
+/// The reviewer answers the turn the Host already sent with `verdict`.
+async fn answer(task: i64, verdict: &Value) {
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(active) = &mut workflow.step else {
+        panic!("expected an active reviewer")
+    };
+    let Turn::Accepted { run_id, .. } = &active.turn else {
+        panic!("expected a sent turn")
+    };
+    let run = run_id.clone();
+    // `observe_receipt` names the receipt after the run.
+    remember(&mut active.handoffs, &run);
+    let conversation = store::agent(active.id).await.unwrap().conversation_id;
+    let turn = (active.id, conversation.unwrap());
+    store::save(task, &workflow).await.unwrap();
+    observe_receipt(task, &turn, &run, verdict).await;
+}
+
+/// Red CI on an approved draft: the next review is scoped to the approved head, and keeps that scope when it is
+/// rebuilt after publication. A rejection of the fix returns to the ordinary re-review.
+#[laravel::test(app = super::wake_tests::app)]
+async fn ci_fix_on_an_approved_draft_is_reviewed_from_the_approved_head(_app: Application) {
+    let task = dispatchable().await;
+    let fake = super::wake_tests::fake("awake").await;
+    let host = fake.host();
+    let approved = sha(1);
+    checked(task, "1", &approved).await;
+    let (_, _, first) = reviewer_turn(task).await;
+    assert!(!first.contains(CI_FIX_RULE) && !first.contains("Repair diff:"));
+    publish(task, &approved).await;
+    review(task, "review-1", &approval_of(&approved)).await;
+    observe_ci(task, &approved, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, &approved, Some("unit_test failed")))
+            .await
+            .unwrap()
+    );
+
+    let fix = sha(2);
+    let scoped = format!("- Repair diff: {}..{}\n", approved.as_str(), fix.as_str());
+    checked(task, "2", &fix).await;
+    let (reviewer, _, prompt) = reviewer_turn(task).await;
+    for expected in [CI_FIX_RULE, &scoped, "unit_test failed"] {
+        assert!(prompt.contains(expected), "{expected}\n{prompt}");
+    }
+    assert!(!prompt.contains("- Re-review:"), "{prompt}");
+    publish(task, &fix).await;
+
+    // A reviewer turn rebuilt after publication reads the same scope from the saved round.
+    accept(task, "unrestricted", Role::Reviewer, "").await;
+    store::accept(
+        reviewer,
+        &AcceptedTaskTurn {
+            environment_id: "env".into(),
+            thread_id: "old".into(),
+            run_id: "unrestricted".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(start(task).await);
+    let (_, _, rebuilt) = reviewer_turn(task).await;
+    for expected in [CI_FIX_RULE, &scoped, "unit_test failed"] {
+        assert!(rebuilt.contains(expected), "{expected}\n{rebuilt}");
+    }
+    assert_eq!(sent_repair(&fake, &host, task).await, Some(approved));
+
+    answer(task, &changes_on(&fix, "The test is skipped.")).await;
+    assert!(
+        tasks::transaction(return_findings(task, &fix, None))
+            .await
+            .unwrap()
+    );
+    checked(task, "3", &sha(3)).await;
+    let (_, _, rereview) = reviewer_turn(task).await;
+    assert!(!rereview.contains(CI_FIX_RULE), "{rereview}");
+    for expected in [
+        "- Re-review:",
+        "The test is skipped.",
+        &format!("- Repair diff: {}..{}\n", fix.as_str(), sha(3).as_str()),
+    ] {
+        assert!(rereview.contains(expected), "{expected}\n{rereview}");
+    }
+    publish(task, &sha(3)).await;
+    assert_eq!(sent_repair(&fake, &host, task).await, Some(fix));
+}
+
+/// Red CI on a Ready pull request scopes its fix-up round; a requested change after approval stays unscoped until its
+/// own head is approved.
+#[laravel::test(app = super::wake_tests::app)]
+async fn a_correction_after_approval_keeps_its_scope_and_a_ci_fixup_does_not(_app: Application) {
+    let task = dispatchable().await;
+    let fake = super::wake_tests::fake("awake").await;
+    let host = fake.host();
+    let feedback = |source: FeedbackSource, body: &str| GitHubFeedback {
+        repository: "acme/shop".into(),
+        source,
+        reviewer: 0,
+        url: "https://github.com/acme/shop/pull/42".into(),
+        body: body.into(),
+        location: None,
+        commit: None,
+    };
+    let approve = async |n: u8| {
+        let head = sha(n);
+        answer(task, &approval_of(&head)).await;
+        observe_ci(task, &head, CiOutcome::Green, None)
+            .await
+            .unwrap();
+        assert!(
+            tasks::transaction(join(task, &head, None)).await.unwrap(),
+            "{n} is approved"
+        );
+    };
+    checked(task, "1", &sha(1)).await;
+    publish(task, &sha(1)).await;
+    assert_eq!(sent_repair(&fake, &host, task).await, None);
+    approve(1).await;
+
+    let red = feedback(FeedbackSource::Checks(sha(1)), "merge group failed");
+    assert_eq!(
+        record_feedback(task, red).await.unwrap(),
+        FeedbackAdmission::Recorded
+    );
+    checked(task, "2", &sha(2)).await;
+    let (_, _, prompt) = reviewer_turn(task).await;
+    for expected in [
+        CI_FIX_RULE,
+        &format!("- Repair diff: {}..{}\n", sha(1).as_str(), sha(2).as_str()),
+    ] {
+        assert!(prompt.contains(expected), "{expected}\n{prompt}");
+    }
+    assert_eq!(prompt.matches("merge group failed").count(), 1, "{prompt}");
+    publish(task, &sha(2)).await;
+    assert_eq!(sent_repair(&fake, &host, task).await, Some(sha(1)));
+    approve(2).await;
+
+    let change = feedback(FeedbackSource::Review(5), "Handle an empty cart.");
+    assert_eq!(
+        record_feedback(task, change).await.unwrap(),
+        FeedbackAdmission::Recorded
+    );
+    checked(task, "3", &sha(3)).await;
+    let (_, _, correction) = reviewer_turn(task).await;
+    assert!(correction.contains("Handle an empty cart."), "{correction}");
+    assert!(
+        !correction.contains(CI_FIX_RULE) && !correction.contains("Repair diff:"),
+        "{correction}"
+    );
+    publish(task, &sha(3)).await;
+    assert_eq!(sent_repair(&fake, &host, task).await, None);
+
+    // The approved correction turns red: only its CI fix is scoped, and the request stays in view.
+    answer(task, &approval_of(&sha(3))).await;
+    observe_ci(task, &sha(3), CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, &sha(3), Some("lint failed")))
+            .await
+            .unwrap()
+    );
+    checked(task, "4", &sha(4)).await;
+    let (_, _, prompt) = reviewer_turn(task).await;
+    for expected in [
+        CI_FIX_RULE,
+        "Handle an empty cart.",
+        "lint failed",
+        &format!("- Repair diff: {}..{}\n", sha(3).as_str(), sha(4).as_str()),
+    ] {
+        assert!(prompt.contains(expected), "{expected}\n{prompt}");
+    }
 }

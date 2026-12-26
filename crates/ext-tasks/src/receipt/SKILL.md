@@ -39,7 +39,9 @@ for changes may omit this list or report only the criteria assessed.
 Reviewers use `orbit_review_read` with `view` set to `files` or `diff`. On a
 first review inspect all pages of the `task` (and any `round`) scope through
 `next_offset` null; on a re-review start with the `repair` scope and listed
-findings and inspect the full `task` scope only as needed. Use `view` set to
+findings and inspect the full `task` scope only as needed; on a post-approval
+CI fix inspect only the `repair` scope and its interactions with the approved
+head. Use `view` set to
 `file` with a repository-relative `path` (omit `path` or pass `.` for the root)
 to read a committed file or directory listing, and `view` set to `search` (with
 `pattern`, optional `fixed_strings: true`, and optional `path` filter) to check
