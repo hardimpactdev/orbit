@@ -1381,7 +1381,7 @@ mod tests {
     /// everything it had delivered was replayed, and not before.
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn observations_replay_on_the_renamed_consumer_before_the_former_one_goes() {
+    async fn live_nats_observations_replay_on_the_renamed_consumer_before_the_former_one_goes() {
         use async_nats::jetstream::{AckKind, consumer};
 
         let nats = crate::bus::test_nats::Nats::start().await;

@@ -6395,7 +6395,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
 /// without a second create order, a second clone call or `start_failed`.
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn interrupted_start_replays_after_default_promotion() {
+async fn live_nats_interrupted_start_replays_after_default_promotion() {
     use orbit_extension::{OperationStatus, RestrictedClone};
     use orbit_proto::{action, instance::AgentHomeFile, rpc};
     use std::sync::Arc;
