@@ -806,7 +806,7 @@ async fn apply(
         let error = result.as_ref().err();
         let receipt = result.as_ref().ok();
         tracing::info!(
-            operation = ?super::current_operation(),
+            operation = super::current_operation().map(tracing::field::display),
             node = %target.node,
             phase,
             duration_ms = start.elapsed().as_millis() as u64,
