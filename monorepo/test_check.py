@@ -501,15 +501,22 @@ class ProseOnlyChanges(unittest.TestCase):
         self.assertIn("PASS  [prose] links in the changed prose", out.getvalue())
         self.assertIn("1 passed, 0 inapplicable (platform or live), 0 failed", out.getvalue())
 
-    def test_agent_instructions_beside_prose_are_checked_with_it(self):
-        fixture = self.FIXTURES[0]
-        for paths in ([fixture, "AGENTS.md"], [fixture, "conn/AGENTS.md"],
-                      [fixture, "AGENTS.md", "conn/AGENTS.md"]):
+    def test_agent_instructions_are_checked_alone_together_and_beside_prose(self):
+        instructions = list(surfaces.AGENT_INSTRUCTIONS)
+        # Every tracked AGENTS.md is listed, so an edit of any one passes a strict run.
+        self.assertEqual(sorted(p for p in tracked() if Path(p).name == "AGENTS.md"), sorted(instructions))
+        for paths in (*([p] for p in instructions), instructions, [self.FIXTURES[0], *instructions]):
             with self.subTest(paths=paths):
                 self.assert_prose(paths)
+                self.assertEqual(check.plan(paths, graphs=GRAPHS, workspace=WORKSPACE)[1]["jobs"], [])
+        with patch_argv(["check.py", "run", "--strict", "--paths", "AGENTS.md"]), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(check.main(), 0, out.getvalue())
+        self.assertIn("PASS  [prose] links in the changed prose", out.getvalue())
 
     def test_other_changes_gain_no_prose_step(self):
-        for paths in (["AGENTS.md"], ["conn/AGENTS.md", "AGENTS.md"], ["conn/README.md"],
+        for paths in (["CLAUDE.md"], ["AGENTS.md", "CLAUDE.md"], ["AGENTS.md", "newtop/x"], ["conn/README.md"],
+                      ["conn/apps/server/CLAUDE.md"],
                       ["monorepo/README.md", "CLAUDE.md"], ["monorepo/README.md", "conn/CLAUDE.md"],
                       ["monorepo/README.md", "AGENTS.md", "newtop/x"],
                       ["monorepo/README.md", "AGENTS.md", "apps/macos/Sources/x.swift"],
@@ -523,7 +530,8 @@ class ProseOnlyChanges(unittest.TestCase):
             with self.subTest(paths=paths):
                 steps, _ = check.plan(paths)
                 self.assertNotIn("prose", {s.group for s in steps})
-        for paths in (["AGENTS.md"], ["conn/AGENTS.md"], ["monorepo/README.md", "CLAUDE.md"],
+        for paths in (["CLAUDE.md"], ["conn/CLAUDE.md"], ["AGENTS.md", "CLAUDE.md"], ["README.md"],
+                      ["monorepo/README.md", "CLAUDE.md"],
                       [".agents/skills/x/scripts/x.py"], [".agents/skills/x/agents/openai.yaml"],
                       [".agents/skills/x/SKILL.md", ".agents/skills/x/scripts/x.py"]):
             with self.subTest(paths=paths):
@@ -546,7 +554,8 @@ class ProseOnlyChanges(unittest.TestCase):
 
     def test_the_prose_command_refuses_other_paths(self):
         for paths in ([], ["README.md"], ["conn/apps/ios/docs/sub/x.md"], ["monorepo/README.md", "monorepo/check.py"],
-                      ["AGENTS.md"], ["AGENTS.md", "conn/AGENTS.md"], ["monorepo/README.md", "CLAUDE.md"]):
+                      ["CLAUDE.md"], ["AGENTS.md", "conn/CLAUDE.md"], ["AGENTS.md", "newtop/x"],
+                      ["docs/AGENTS.md"], ["monorepo/README.md", "CLAUDE.md"]):
             with self.subTest(paths=paths):
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     self.assertEqual(check.cmd_prose(paths), 2)
@@ -577,6 +586,33 @@ class ProseOnlyChanges(unittest.TestCase):
                 self.assertEqual(check.cmd_prose(["conn/apps/ios/docs/features.md"]), 1)
                 (ios / "docs/features.md").write_text("<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n")
                 self.assertEqual(check.cmd_prose(["conn/apps/ios/docs/features.md"]), 1)
+
+    def test_agent_instructions_fail_on_broken_links_conflicts_and_links_to_a_deleted_one(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "conn").mkdir()
+            (root / "AGENTS.md").write_text("[conn](conn/AGENTS.md)\n")
+            (root / "conn/AGENTS.md").write_text("[up](../AGENTS.md)\n")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+
+            def prose(path):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    return check.cmd_prose([path]), out.getvalue()
+
+            with patch.object(check, "ROOT", root):
+                self.assertEqual(prose("AGENTS.md")[0], 0)
+                (root / "conn/AGENTS.md").write_text("[gone](missing.md)\n<<<<<<< ours\n")
+                code, out = prose("conn/AGENTS.md")
+                self.assertEqual(code, 1)
+                self.assertIn("conn/AGENTS.md: broken link missing.md", out)
+                self.assertIn("conn/AGENTS.md: conflict marker", out)
+                (root / "conn/AGENTS.md").unlink()
+                code, out = prose("conn/AGENTS.md")
+                self.assertEqual(code, 1)
+                self.assertIn("AGENTS.md: links to deleted conn/AGENTS.md", out)
 
     def test_a_skill_is_checked_when_edited_and_when_deleted(self):
         import tempfile

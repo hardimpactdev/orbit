@@ -327,6 +327,9 @@ IOS_DOCS = ("conn/apps/ios/*.md", "conn/apps/ios/docs/*.md", "conn/apps/ios/scri
 # The repository skills' Markdown, which agents read and no CI job does. Exact shapes only: a skill's
 # scripts and configuration (scripts/*.py, agents/openai.yaml) are not prose.
 AGENT_SKILL_DOCS = (".agents/skills/*/SKILL.md", ".agents/skills/*/references/*.md")
+# The repository's agent instructions. They select no CI job; monorepo/check.py checks their links as it does the
+# exempt prose's. Exact paths only (their CLAUDE.md symlinks are not listed), and not is_prose(): checks may name them.
+AGENT_INSTRUCTIONS = ("AGENTS.md", "conn/AGENTS.md", "conn/apps/server/AGENTS.md", "conn/apps/gpui/AGENTS.md")
 # Paths that no check reads. Each entry is deliberate; anything unlisted is conservative.
 CONN_INERT = (
     "conn/*.md", "conn/LICENSE", "conn/t3.json", "conn/.gitignore",
