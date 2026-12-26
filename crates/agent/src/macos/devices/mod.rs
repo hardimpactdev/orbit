@@ -263,8 +263,17 @@ impl Supervisor {
 
     /// Writes one Tool of the Hub's device order, or nothing while the `primary_user` may not run the device tools. The
     /// supervisor installs it once they may. The caller holds the Mac's mutation lock.
+    ///
+    /// A failure keeps its code alone. The rest is the package manager's output, which can hold a registry credential,
+    /// and a receipt carries it to the journal and the Hub.
     pub(super) fn write(&self, tool: &ToolOrderParams) -> Option<Result<Value, ActionError>> {
-        self.may_write().then(|| self.host.write(tool))
+        self.may_write().then(|| {
+            self.host.write(tool).map_err(|err| {
+                let (manager, package) = (&tool.manager, &tool.package);
+                let text = format!("could not install or update {manager} package {package}");
+                ActionError::coded(err.code(), text)
+            })
+        })
     }
 
     /// Keeps an update of Node that [`Self::write`] refused for the next login. The npm packages follow their versions.
@@ -533,7 +542,6 @@ impl Supervisor {
                 };
                 match self.write(&tool.order()) {
                     None => continue,
-                    // Only the code: a package manager's output can hold registry credentials.
                     Some(result) => result.map_err(|err| err.code().to_owned()),
                 }
             };

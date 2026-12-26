@@ -300,7 +300,9 @@ impl Host for Arc<Mac> {
             assert_eq!(supervisor.digest(), Some(order(false).digest()));
         }
         if self.state().fail_install {
-            return Err(ActionError::coded("tool.write_failed", SECRET));
+            // As npm prints a failed download.
+            let output = format!("exited with status 1: GET https://registry.test/?token={SECRET}");
+            return Err(ActionError::coded("tool.write_failed", output).with_step(SECRET));
         }
         match version {
             None => executable(&self.node()),
@@ -676,6 +678,8 @@ fn tool_order(ctx: &nats::MacContext, driver_version: &str) -> Vec<Value> {
     let params = json!({"repositories": [], "tools": tools});
     let result = nats::dispatch_order(ctx, action::TOOL_CONVERGE, &params);
     assert!(result.ok, "{:?}", result.error);
+    // The journal keeps this receipt and the Hub gets it.
+    assert!(!serde_json::to_string(&result).unwrap().contains(SECRET));
     result.output["tools"].as_array().unwrap().clone()
 }
 
@@ -759,6 +763,10 @@ fn devices_lifecycle_keeps_the_hubs_versions_over_this_builds_pins() {
     mac.state().fail_install = true;
     let failed = tool_order(&ctx, "0.99.1");
     assert_eq!(failed[2]["error_code"], "tool.write_failed");
+    assert_eq!(
+        failed[2]["error"],
+        "tool.write_failed: could not install or update npm package agent-device"
+    );
     mac.state().fail_install = false;
     mac.pass(&restarted, 5);
     assert!(installed().contains("0.99.1"));
@@ -832,6 +840,15 @@ fn devices_lifecycle_maintenance_updates_a_device_node_after_the_login() {
     mac.state().console = mac.uid;
     supervisor.supervise();
     assert_eq!((writes(), statuses(&supervisor)), (7, ready));
+
+    // A failed one tells the Hub its code and package, never what the package manager printed.
+    mac.state().fail_install = true;
+    let failed = update(device_node.clone());
+    assert!(!failed.ok);
+    assert_eq!(failed.error_code.as_deref(), Some("tool.write_failed"));
+    let receipt = serde_json::to_string(&failed).unwrap();
+    assert!(receipt.contains("could not install or update brew package node"));
+    assert!(!receipt.contains(SECRET));
 }
 
 #[test]
