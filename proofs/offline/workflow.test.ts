@@ -2,8 +2,10 @@ import "./env";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { parseStationSidecar, resolveStation, selectLatestStation, validateStationPin } from "../lib/apps";
 import { hash, manifest, sha, testStamp, verifiedBuild } from "../lib/candidates";
+import { sources, verifiedConnServer } from "../lib/conn-server";
 import { topologies } from "../lib/topology";
 
 const workflow = Bun.YAML.parse(readFileSync(".github/workflows/proofs-spike.yml", "utf8")) as any;
@@ -78,6 +80,23 @@ test("every checkout and the candidate build use the workflow commit", () => {
   }
 });
 
+// WORLD_BIN stands for a finished build, which nobody may add to. The build job makes one, so its
+// steps must see none. This imports the module as each step would, and asks where it builds.
+test("the Conn Server is built where the next step packs it", () => {
+  const { steps } = jobs.build;
+  const at = (name: string) => steps.findIndex((s: any) => s.name === name);
+  const build = steps[at("Build the Conn Server")];
+  expect(build.run).toContain("bun proofs/lib/conn-server.ts");
+  expect(at("Pack locked candidates")).toBeGreaterThan(at("Build the Conn Server"));
+  const folder = (env: object) => {
+    const { CARGO_TARGET_DIR: _, ...own } = process.env;
+    const code = 'console.log((await import("./proofs/lib/conn-server.ts")).folder)';
+    return Bun.spawnSync([process.execPath, "-e", code], { env: { ...own, ...env } }).stdout.toString().trim();
+  };
+  expect(folder({ ...workflow.env, ...jobs.build.env, ...build.env })).toBe(resolve("target/proof-conn-server"));
+  expect(folder(workflow.env)).toBe("/tmp/proof-bin/proof-conn-server");
+});
+
 // Run the actual producer and consumer shell steps.
 function step(job: string, name: string, cwd: string, env: Record<string, string>) {
   const { run } = jobs[job].steps.find((s: any) => s.name === name);
@@ -108,13 +127,19 @@ test("candidate transport preserves only the locked executable set and original 
     const locked = JSON.stringify({ build_sha, candidates, release });
     writeFileSync(source + "/" + manifest, locked);
     writeFileSync(source + "/unrelated", "do not upload");
+    mkdirSync(env.CARGO_TARGET_DIR + "/proof-conn-server");
+    const archive = env.CARGO_TARGET_DIR + "/proof-conn-server/conn-server.tar.gz";
+    writeFileSync(archive, "conn");
+    const conn = { sources: sources(), archive: "conn-server.tar.gz", sha256: hash(archive), binary: "b" };
+    writeFileSync(env.CARGO_TARGET_DIR + "/proof-conn-server/build.json", JSON.stringify(conn));
     expect(step("build", "Pack locked candidates", dir, env)).toBe(0);
-    rmSync(source, { recursive: true });
+    rmSync(env.CARGO_TARGET_DIR, { recursive: true });
     const digest = readFileSync(dir + "/output", "utf8").trim().split("=")[1];
     const restore = () => step("proof", "Restore locked candidates", dir, { ...env, DIGEST: digest });
     expect(restore()).toBe(0);
     const dest = env.WORLD_BIN;
-    expect(readdirSync(dest).sort()).toEqual(["orbit-agent", "orbit-dns", "orbit-hub", "orbit-hub-b", manifest]);
+    expect(readdirSync(dest).sort()).toEqual(["orbit-agent", "orbit-dns", "orbit-hub", "orbit-hub-b", manifest, "proof-conn-server"]);
+    expect(verifiedConnServer(dest + "/proof-conn-server/build.json")).toEqual({ ...conn, archive: dest + "/proof-conn-server/conn-server.tar.gz" });
     for (const name of [...Object.keys(candidates), "orbit-hub-b"])
       expect(statSync(dest + "/" + name).mode & 0o777).toBe(0o755);
     expect(readFileSync(dest + "/" + manifest, "utf8")).toBe(locked);

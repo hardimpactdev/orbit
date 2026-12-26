@@ -16,6 +16,44 @@ export function serve(w: World, guest: Guest, unit: string, command: string, pro
   script(w, guest, `systemd-run --quiet --collect --unit=${unit} -p Type=notify -p TimeoutStartSec=15${more} ${command}`, 20);
 }
 
+// Read, or change, the JetStream store of the world's own broker.
+export const broker = (w: World, ...args: string[]) =>
+  JSON.parse(exec(w, "gateway", ["python3", "-I", fixture(w, "gateway", "nats_observations.py"), ...args], "", 60));
+
+// A service that answers what a proof tells it to and lists what it was asked.
+export type Routes = Record<string, { status?: number; body?: unknown; headers?: Record<string, string> }>;
+export function stub(w: World, guest: Guest, name: string, port: number, routes: Routes) {
+  const file = `${fixtures}/${name}.json`;
+  const script = fixture(w, guest, "stub.py");
+  // Replaced whole, since the service reads it for every request.
+  const answer = (next: Routes) => {
+    exec(w, guest, ["tee", file + ".next"], JSON.stringify(next));
+    exec(w, guest, ["mv", file + ".next", file]);
+  };
+  answer(routes);
+  daemon(w, guest, "proof-" + name, port, `python3 -I ${script} ${port} ${file}`);
+  const requests = (): { method: string; path: string }[] => ask(w, guest, `http://127.0.0.1:${port}/__stub/requests`).requests;
+  return { url: `http://${w.ips[guest]}:${port}`, port, answer, requests };
+}
+
+// A unit that listens on `port` when this returns. For a script that cannot tell systemd so itself.
+export function daemon(w: World, guest: Guest, unit: string, port: number, command: string) {
+  script(
+    w,
+    guest,
+    `systemd-run --quiet --collect --unit=${unit} ${command}
+for i in {1..100}; do
+  if (exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null; then exit 0; fi
+  sleep 0.1
+done
+journalctl -u ${unit} -o cat --no-pager | tail -5 >&2
+exit 1`,
+    20,
+  );
+}
+export const ask = (w: World, guest: Guest, url: string) =>
+  JSON.parse(exec(w, guest, ["curl", "-qfsS", "--noproxy", "*", "--max-time", "10", url]));
+
 // The PHP applications and the tool that serves them from an Instance. A golden world keeps
 // both, and every package their locks name, so no proof downloads one.
 export const phpApps = "/var/lib/proof-php";

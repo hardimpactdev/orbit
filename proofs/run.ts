@@ -4,12 +4,14 @@ import { tmpdir } from "node:os";
 import { resolveStation } from "./lib/apps";
 import { checkHost, enabled as golden } from "./lib/golden";
 import { bin, sha, verifiedBuild } from "./lib/candidates";
+import { buildConnServer } from "./lib/conn-server";
 import { diagnostic, serialize } from "./lib/diagnostics";
 import { command, incus, project, scoped, sharedPool, type World } from "./lib/incus";
 import { hosts, spec, worlds, type Topology } from "./lib/topology";
 
-// A lifecycle proof covers several operations. It names their charts in `covers`.
-export type Proof = { test: string; chart: string; covers?: string[]; seconds: number };
+// A lifecycle proof covers several operations. It names their charts in `covers`. `conn` marks one
+// whose Instances run this checkout's Conn Server.
+export type Proof = { test: string; chart: string; covers?: string[]; seconds: number; conn?: true };
 // `seconds` is a warm run's length, which only balances lanes and shards.
 export const catalog: Record<Topology, Proof[]> = {
   control: [
@@ -142,7 +144,7 @@ export const catalog: Record<Topology, Proof[]> = {
         "instance/auto-deploy-policy-update",
         "route/target-set",
       ],
-      seconds: 285,
+      seconds: 265,
     },
     {
       test: "instance/development",
@@ -176,13 +178,13 @@ export const catalog: Record<Topology, Proof[]> = {
       test: "instance/runtime",
       chart: "instance/wake",
       covers: ["instance/sleep", "env/update", "env/sync"],
-      seconds: 110,
+      seconds: 100,
     },
     {
       test: "database/transfer",
       chart: "database/server-transfer",
       covers: ["database/show", "database/query", "instance/database-add", "instance/database-remove"],
-      seconds: 100,
+      seconds: 85,
     },
     {
       test: "database/lifecycle",
@@ -206,7 +208,7 @@ export const catalog: Record<Topology, Proof[]> = {
         "database/test-pool-release",
         "database/test-pool-cleanup",
       ],
-      seconds: 85,
+      seconds: 80,
     },
     {
       test: "process/attachments",
@@ -239,8 +241,89 @@ export const catalog: Record<Topology, Proof[]> = {
         "project-schedule/update",
         "project-schedule/destroy",
       ],
-      seconds: 120,
+      seconds: 115,
     },
+    {
+      test: "websocket/lifecycle",
+      chart: "websocket/app-create",
+      covers: [
+        "websocket/app-list",
+        "websocket/app-show",
+        "websocket/app-rotate",
+        "websocket/app-destroy",
+        "websocket/registry-show",
+        "websocket/sync",
+        "instance/websocket-add",
+        "instance/websocket-remove",
+        "node/role-add",
+        "node/role-remove",
+      ],
+      seconds: 65,
+    },
+    {
+      test: "metrics/lifecycle",
+      chart: "metrics/enable",
+      covers: ["metrics/exporter-enable", "metrics/discovery", "analytics/manage", "instance/analytics-enable"],
+      seconds: 135,
+    },
+    {
+      test: "conn/session-events",
+      chart: "decisions/conn-server-task-events",
+      covers: [
+        "conn/environment-register",
+        "conn/environment-session",
+        "conn/pairing-revoke",
+        "conn/profile",
+        "conn/thread-filing",
+        "annotations/annotation",
+        "annotations/resolve-target",
+        "annotations/screenshot",
+      ],
+      seconds: 115,
+      conn: true,
+    },
+    {
+      test: "task/lifecycle",
+      chart: "task/start",
+      covers: [
+        "task/lifecycle",
+        "task/update",
+        "task/brief-review",
+        "task/turn",
+        "task/finish",
+        "task/wake",
+        "task/cancel",
+        "task/archive",
+        "task/history",
+        "task/model-set",
+        "task/task-models",
+        "task/model-price",
+        "task/insights",
+        "task/ci-runners",
+        "project/dev-deploy-step-create",
+        "project/dev-deploy-step-list",
+        "project/dev-deploy-step-update",
+        "project/dev-deploy-step-destroy",
+        "github/app-install",
+        "github/app-register",
+        "github/app-callback",
+        "github/app-show",
+        "github/app-sync",
+        "github/app-adopt",
+        "github/app-destroy",
+        "github/webhook",
+      ],
+      seconds: 110,
+      conn: true,
+    },
+    {
+      test: "ai-router/provider-rollout",
+      chart: "node/provider-rollout",
+      covers: ["ai-router/setup", "ai-router/model-pin", "ai-router/model-release", "ai-router/task-guard"],
+      seconds: 350,
+      conn: true,
+    },
+    { test: "storage/integrations", chart: "document/entries", covers: ["document/storage", "vault/manage"], seconds: 40 },
   ],
   "transfer-dev": [{ test: "instance/transfer-dev", chart: "instance/transfer", seconds: 115 }],
 };
@@ -251,7 +334,7 @@ export const everyProof = () =>
 
 // A topology with many proofs runs on several worlds at once. Each takes a slot of its
 // own, and with it a subnet, a template and a Btrfs pool that no other world touches.
-export const SLOTS: Partial<Record<Topology, number>> = { control: 4, app: 3 };
+export const SLOTS: Partial<Record<Topology, number>> = { control: 4, app: 4 };
 const LAST_SLOT = 9;
 
 // Lanes run side by side, so the longest one decides how long a run takes. A world costs
@@ -462,6 +545,8 @@ if (import.meta.main) {
     verifiedBuild(bin, true);
     built = Math.round(performance.now() - began);
   }
+
+  if (plan.some((lane) => lane.proofs.some((proof) => proof.conn))) buildConnServer();
 
   const env: Record<string, string | undefined> = {
     ...process.env,

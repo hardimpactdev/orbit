@@ -5,7 +5,7 @@ import { allVolumes } from "../lib/apps";
 import { inputs, templateName } from "../lib/golden";
 import { gate, members, nested, running, volumePool, type World } from "../lib/incus";
 import { appNodes, databaseNodes, devNodes, hosts, rolesOf, spec, subnet, topologies, worlds, type Topology } from "../lib/topology";
-import { enginePins, firstRoles, packagesOf } from "../lib/world";
+import { bw, enginePins, firstRoles, metricsPins, packagesOf } from "../lib/world";
 import { catalog, SLOTS, spread } from "../run";
 
 const app = { id: "op0123456789ab", topology: "app" } as World;
@@ -55,17 +55,17 @@ test("guests get what their topology names beside the common packages, each once
   expect(packagesOf({ ...app, topology: "transfer-dev" } as World, "app-a")).not.toContain("docker.io");
 });
 
-test("three World B slots share neither subnet, template nor pool, and keep every proof", () => {
+test("four World B slots share neither subnet, template nor pool, and keep every proof", () => {
   const plan = spread({ app: catalog.app });
-  expect(plan.map((lane) => lane.slot)).toEqual([0, 1, 2]);
-  expect(SLOTS.app).toBe(3);
+  expect(plan.map((lane) => lane.slot)).toEqual([0, 1, 2, 3]);
+  expect(SLOTS.app).toBe(4);
   expect(plan.flatMap((lane) => lane.proofs.map((p) => p.test)).toSorted()).toEqual(catalog.app.map((p) => p.test).toSorted());
   const own = plan.map(({ topology, slot }) => {
     const world = { ...app, topology, slot, cidr: subnet(topology, slot), golden: "a".repeat(64) } as World;
     return [world.cidr, volumePool(world), templateName(world)];
   });
-  for (const column of [0, 1, 2]) expect(new Set(own.map((row) => row[column])).size).toBe(3);
-  expect(own.map((row) => row[1])).toEqual(["golden-app-0", "golden-app-1", "golden-app-2"]);
+  for (const column of [0, 1, 2]) expect(new Set(own.map((row) => row[column])).size).toBe(4);
+  expect(own.map((row) => row[1])).toEqual(["golden-app-0", "golden-app-1", "golden-app-2", "golden-app-3"]);
 });
 
 test("the database images are the ones the Agent pins, and a new pin bakes a new world", () => {
@@ -75,6 +75,23 @@ test("the database images are the ones the Agent pins, and a new pin bakes a new
   expect(() => enginePins('const POSTGRES_IMAGE: &str = "postgres:18";')).toThrow("three database engines");
   expect(inputs).toContain("crates/agent-database/src/server.rs");
   expect(inputs).toContain("proofs/fixtures/php-bridge/**");
+});
+
+test("the Metrics images and the vault's CLI are pinned the same way", () => {
+  const pins = metricsPins();
+  expect(new Set(pins.map((pin) => pin.split("@")[0]))).toEqual(new Set(["prom/prometheus", "grafana/grafana", "prom/node-exporter", "ghcr.io/google/cadvisor"]));
+  expect(() => metricsPins(['"prom/prometheus:latest"'])).toThrow("four metrics images");
+  expect(spec(app).metrics).toEqual(["dev"]);
+  for (const input of ["crates/ext-metrics/src/{workload,exporters}.rs", "proofs/fixtures/vault.py"]) expect(inputs).toContain(input);
+  // The Gateway checks the digest of what it runs there, so the path is nobody else's.
+  expect(bw).toStartWith("/var/lib/proof-vault/");
+});
+
+test("no proof Gateway can ask the real GitHub", () => {
+  const source = readFileSync("proofs/lib/world.ts", "utf8");
+  // One address for every world, on its own loopback, whatever else the world adds.
+  expect(source.match(/ORBIT_GITHUB_API_URL=\S+?(?=["`\n])/g)).toEqual(["ORBIT_GITHUB_API_URL=http://127.0.0.1:8099"]);
+  expect(source).toContain("ORBIT_LISTEN=0.0.0.0:8080\n${github}\n");
 });
 
 test("a command waits for its first line of input, inside a container as on the Node", () => {

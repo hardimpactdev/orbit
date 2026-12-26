@@ -3,17 +3,21 @@
 It runs inside the gateway guest and answers three addresses:
 
 - 127.0.0.1:8099, GitHub's REST API for one App and one repository with published builds;
-- 127.0.0.1:8446, an S3 bucket over TLS;
+- 127.0.0.1:8446, two S3 buckets over TLS, `orbit-releases` in bucket/ and `proof-documents` in documents/, which
+  check every request's Signature Version 4 in full and answer 503 to each method named in the file `refuse`;
 - 0.0.0.0:8445, the TLS front of the Gateway itself, which names the calling peer.
 
 Only what stands outside Orbit is imitated. Every Gateway and Agent in the world is real.
 
 usage: outside.py DIR
-DIR holds host.crt and host.key, bucket/ with the objects, and state.json:
+DIR holds host.crt and host.key, the buckets' folders with their objects, and state.json:
 {"commits": [{"sha", "parents": [{"sha"}]}], "assets": {name: path}, "hub": "http://IP:8080"}
 state.json is read again for every request, so a proof can publish more builds later.
 """
 
+import calendar
+import hashlib
+import hmac
 import http.client
 import http.server
 import json
@@ -26,12 +30,53 @@ import threading
 import time
 from email.utils import formatdate
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlsplit
 from xml.sax.saxutils import escape
 
-ROOT = Path(sys.argv[1])
+ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
 REPOSITORY = "/repos/hardimpactdev/orbit"
 CHUNK = 1024 * 1024
+BUCKETS = {"orbit-releases": "bucket", "proof-documents": "documents"}
+# A synthetic key pair. Only a client that was given both can sign a request.
+ACCESS_KEY = "proof-access"
+SECRET_KEY = "proof-storage-value"
+CREDENTIAL = re.compile(r"AWS4-HMAC-SHA256 Credential=([^/,]+)/(\d{8})/([^/,]+)/s3/aws4_request, ?"
+                        r"SignedHeaders=([a-z0-9;-]+), ?Signature=([0-9a-f]{64})")
+
+
+def signature(method, path, query, headers, body_sha256, scope, names):
+    """The Signature Version 4 a request with these parts must carry. `path` is still percent-encoded."""
+    day, region = scope
+    pairs = sorted((quote(k, safe="-_.~"), quote(v, safe="-_.~")) for k, v in parse_qsl(query, keep_blank_values=True))
+    canonical = "\n".join([
+        method, path, "&".join(f"{k}={v}" for k, v in pairs),
+        *(f"{name}:{' '.join((headers.get(name) or '').split())}" for name in names), "", ";".join(names), body_sha256,
+    ])
+    text = "\n".join(["AWS4-HMAC-SHA256", headers.get("x-amz-date") or "", f"{day}/{region}/s3/aws4_request",
+                      hashlib.sha256(canonical.encode()).hexdigest()])
+    key = ("AWS4" + SECRET_KEY).encode()
+    for part in (day, region, "s3", "aws4_request"):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    return hmac.new(key, text.encode(), hashlib.sha256).hexdigest()
+
+
+def signed(method, target, headers, body, now=None):
+    """Whether this very request, body included, was signed with the key pair in the last quarter of an hour."""
+    found = CREDENTIAL.fullmatch(headers.get("Authorization") or "")
+    if not found or found[1] != ACCESS_KEY:
+        return False
+    names = found[4].split(";")
+    digest = hashlib.sha256(body).hexdigest()
+    if headers.get("x-amz-content-sha256") != digest or not {"host", "x-amz-content-sha256", "x-amz-date"} <= set(names):
+        return False
+    try:
+        at = calendar.timegm(time.strptime(headers.get("x-amz-date") or "", "%Y%m%dT%H%M%SZ"))
+    except ValueError:
+        return False
+    if abs((now or time.time()) - at) > 900:
+        return False
+    url = urlsplit(target)
+    return hmac.compare_digest(signature(method, url.path, url.query, headers, digest, (found[2], found[3]), names), found[5])
 
 
 def state():
@@ -143,40 +188,55 @@ class GitHub(Handler):
 
 
 class Bucket(Handler):
-    def key(self):
-        parts = unquote(urlsplit(self.path).path).lstrip("/").split("/", 1)
-        if parts[0] != "orbit-releases" or ".." in self.path:
-            return None
-        return parts[1] if len(parts) > 1 else ""
+    def locate(self):
+        """The bucket's folder and the object's key, which is empty for the bucket itself."""
+        bucket, _, key = unquote(urlsplit(self.path).path).lstrip("/").partition("/")
+        if bucket not in BUCKETS or any(part in (".", "..") for part in key.split("/")):
+            return None, None
+        return ROOT / BUCKETS[bucket], key
 
-    def signed(self):
-        return "Credential=proof-access/" in self.headers.get("Authorization", "")
+    def error(self, status, code):
+        return self.reply(status, f"<Error><Code>{code}</Code></Error>".encode(), "application/xml")
 
-    def do_GET(self):
+    def handle_s3(self):
         self.record("s3")
-        if self.key() != "":
-            return self.reply(404, b"<Error/>", "application/xml")
-        if not self.signed():
-            return self.reply(403, b"<Error><Code>AccessDenied</Code></Error>", "application/xml")
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        folder, key = self.locate()
+        if not signed(self.command, self.path, self.headers, body):
+            return self.error(403, "SignatureDoesNotMatch")
+        refused = ROOT / "refuse"
+        if refused.exists() and self.command in refused.read_text().split():
+            return self.error(503, "SlowDown")
+        if folder is None:
+            return self.error(404, "NoSuchBucket")
+        if not key:
+            return self.listing(folder) if self.command == "GET" else self.error(405, "MethodNotAllowed")
+        path = folder / key
+        if self.command == "PUT":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+            return self.reply(200)
+        if self.command == "DELETE":
+            path.unlink(missing_ok=True)
+            self.send_response(204)
+            self.end_headers()
+            return None
+        if not path.is_file():
+            return self.error(404, "NoSuchKey")
+        return self.reply(200, path.read_bytes(), "application/octet-stream")
+
+    do_GET = do_PUT = do_DELETE = handle_s3
+
+    def listing(self, folder):
         prefix = parse_qs(urlsplit(self.path).query).get("prefix", [""])[0]
         rows = []
-        for path in sorted((ROOT / "bucket").rglob("*")):
-            name = path.relative_to(ROOT / "bucket").as_posix()
+        for path in sorted(folder.rglob("*")):
+            name = path.relative_to(folder).as_posix()
             if path.is_file() and name.startswith(prefix):
                 rows.append(f"<Contents><Key>{escape(name)}</Key><LastModified>{stamp(path.stat().st_mtime)}"
                             f"</LastModified><Size>{path.stat().st_size}</Size></Contents>")
         body = f"<ListBucketResult><IsTruncated>false</IsTruncated>{''.join(rows)}</ListBucketResult>"
         return self.reply(200, body.encode(), "application/xml")
-
-    def do_DELETE(self):
-        self.record("s3")
-        path = ROOT / "bucket" / (self.key() or "missing")
-        if not self.signed():
-            return self.reply(403, b"<Error/>", "application/xml")
-        path.unlink(missing_ok=True)
-        self.send_response(204)
-        self.end_headers()
-        return None
 
 
 class Front(Handler):

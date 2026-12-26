@@ -128,3 +128,17 @@ export async function restartHub(w: World) {
   if (before === after || !/^[1-9]\d*$/.test(after)) throw Error("the Gateway did not restart");
   return { before: Number(before), after: Number(after) };
 }
+
+// Hold the Agent's process still and cut it off from the broker, so that its Node goes offline in
+// seconds and its PID stays the one a receipt names. Returns what lets it go on.
+export function agentAway(w: World, guest: Guest) {
+  const pid = agentPid(w, guest);
+  script(w, guest, `kill -STOP ${pid}`);
+  const cut = () => script(w, "gateway", `ss -K state established src ${w.ips.gateway}:4222 dst ${w.ips[guest]} >/dev/null`);
+  let held = true;
+  const resume = () => {
+    if (held) script(w, guest, `kill -CONT ${pid}`);
+    held = false;
+  };
+  return { pid, cut, resume };
+}

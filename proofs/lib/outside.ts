@@ -6,6 +6,8 @@ export const dir = "/run/proof-outside";
 export const front = (w: World) => `https://${w.ips.gateway}:8445`;
 // The Hub refuses a storage endpoint on a private name, so the guest maps a public one.
 export const storage = "https://storage.proof.example:8446";
+// The key pair the buckets check every signature with (proofs/fixtures/outside.py).
+export const keys = { access_key_id: "proof-access", secret_access_key: "proof-storage-value" };
 
 type Build = { name: string; from: string };
 
@@ -16,7 +18,7 @@ export async function outside(w: World, commits: string[], builds: Build[] = [])
     w,
     "gateway",
     `
-install -d -m700 ${dir} ${dir}/bucket ${dir}/assets
+install -d -m700 ${dir} ${dir}/bucket ${dir}/documents ${dir}/assets
 cd ${dir}
 umask 077
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -days 2 -subj /CN=proof-outside \\

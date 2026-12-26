@@ -815,6 +815,8 @@ class SelectorTests(unittest.TestCase):
         self.assertTrue(proof.conn_jobs()["proofs_offline"])
         self.assertFalse(proof.tooling)
         self.assertFalse(self.select("docs/README.md").conn_jobs()["proofs_offline"])
+        for pinned in ("crates/proto/src/nats.rs", "crates/ext-metrics/src/exporters.rs"):
+            self.assertTrue(self.select(pinned).proofs_offline, pinned)
         workflow = self.select(".github/workflows/proofs-spike.yml")
         self.assertTrue(workflow.proofs_offline)
         self.assertEqual(workflow.jobs(), {"tooling"})

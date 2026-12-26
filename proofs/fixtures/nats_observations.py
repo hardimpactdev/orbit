@@ -7,6 +7,9 @@ It runs on a world's `gateway` guest and prints one JSON document:
   per event ID: the Technician publishes it with the `Nats-Msg-Id` `<subject>:<instance>:<event ID>`.
 - `store`: every stream, key-value buckets included, with its settings and a digest of each message.
 - `fill COUNT`: makes the stream `PROOF_HANDOFF` and the bucket `proof_handoff` and writes COUNT messages to each.
+- `keys BUCKET`: the keys the Gateway's bucket `<prefix>_BUCKET` holds, without the ones whose last entry deletes them.
+- `drift BUCKET LOST ORPHAN`: takes the key LOST out of that bucket and writes a key ORPHAN that names nothing, as a
+  broker that lost a write and kept an old one would leave it.
 
 `observations` and `store` are read only: `$JS.API.STREAM.INFO`, `LIST` and `MSG.GET` leave every stream and consumer
 as they are.
@@ -17,7 +20,7 @@ on another guest, under the same rule. It connects as the Gateway's own NATS use
 `ORBIT_NATS_SEED` as `crates/hub-core/src/nats_auth.rs` derives it (HMAC-SHA256 with the label
 `orbit-nats-user:gateway`): the user of every Hub that has not run `orbit-hub hub-rename`, as in a proof world. The seed and the key stay in this process: they are never printed, written or passed on.
 
-usage: nats_observations.py [--server URL] observations INSTANCE | store | fill COUNT
+usage: nats_observations.py [--server URL] observations INSTANCE | store | fill COUNT | keys BUCKET | drift BUCKET LOST ORPHAN
 """
 import base64
 import hashlib
@@ -314,16 +317,43 @@ def fill(nats, count):
     return last
 
 
+def live(message):
+    """Whether a bucket's entry holds a value: a delete or a purge leaves a marker in its headers."""
+    return b'KV-Operation:' not in base64.b64decode(message.get('hdrs') or '')
+
+
+def keys(nats, bucket):
+    info = nats.request(f'$JS.API.STREAM.INFO.KV_{bucket}', None)
+    if 'error' in info:
+        raise SystemExit(f"{bucket}: {info['error'].get('description')}")
+    prefix = f'$KV.{bucket}.'
+    return sorted(message['subject'][len(prefix):] for _, message in messages(nats, f'KV_{bucket}', info['state']) if live(message))
+
+
+def drift(nats, bucket, lost, orphan):
+    for subject, payload in ((f'$JS.API.STREAM.PURGE.KV_{bucket}', {'filter': f'$KV.{bucket}.{lost}'}),
+                             (f'$KV.{bucket}.{orphan}', b'{}')):
+        reply = nats.request(subject, payload)
+        if 'error' in reply:
+            raise SystemExit(f"{subject}: {reply['error'].get('description')}")
+    return keys(nats, bucket)
+
+
+COMMANDS = {'observations': 1, 'store': 0, 'fill': 1, 'keys': 1, 'drift': 3}
+
+
 def main(argv):
     server = None
     if argv[:1] == ['--server']:
         server, argv = argv[1], argv[2:]
-    if len(argv) != (1 if argv[:1] == ['store'] else 2) or argv[0] not in ('observations', 'store', 'fill'):
+    if not argv or COMMANDS.get(argv[0]) != len(argv) - 1:
         raise SystemExit(__doc__.rsplit('\n\n', 1)[-1].strip())
     with open(ENV_FILE, encoding='utf-8') as file:
         nats, prefix = connect(file.read(), server)
     if argv[0] == 'observations':
         out = observations(nats, prefix, int(argv[1]))
+    elif argv[0] in ('keys', 'drift'):
+        out = (keys if argv[0] == 'keys' else drift)(nats, f'{prefix}_{argv[1]}', *argv[2:])
     else:
         out = store(nats) if argv[0] == 'store' else fill(nats, int(argv[1]))
     print(json.dumps(out, sort_keys=True))

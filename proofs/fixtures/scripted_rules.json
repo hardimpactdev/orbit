@@ -1,0 +1,58 @@
+{
+  "event-path": [
+    {
+      "id": "ask",
+      "when": "PROOF-ASK",
+      "ask": {
+        "question": "Proceed with the event path proof?",
+        "options": [
+          "Yes",
+          "No"
+        ],
+        "approve": "ls -la /srv/workspace"
+      }
+    }
+  ],
+  "finish": [
+    {
+      "id": "review",
+      "when": "(?s)\\A(?!.*PROOF-PRIVATE)(?!.*Project policy v1.*Project policy v1).*Independently review checked commit (?P<commit>[0-9a-f]{40}).*Objective tests: passed.*Project policy v1 \\(sha256:[0-9a-f]{64}\\).*Write a review receipt",
+      "review": [
+        "orbit-proof-marker-A",
+        "orbit-proof-marker-B"
+      ]
+    },
+    {
+      "id": "edit-b",
+      "when": "(?s)\\A(?!.*PROOF-PRIVATE)(?!.*Project policy v1).*PROOF-EDIT-B",
+      "run": "set -eu\ncd /srv/workspace\ngrep -q orbit-proof-marker-A public/orbit-proof.html\necho '<p>orbit-proof-marker-B</p>' >> public/orbit-proof.html\ngit add public/orbit-proof.html\ngit -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker B'\nprintf '{\"candidate_commit\":\"%s\",\"check_results\":[{\"command\":\"grep marker B\",\"status\":\"passed\"}],\"objective_evidence\":[{\"id\":\"tests\",\"evidence\":\"Checked the proof fixture.\"}],\"verification_summary\":\"Marker B is beside marker A.\"}' \"$(git rev-parse HEAD)\" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'\n"
+    },
+    {
+      "id": "edit-a",
+      "when": "(?s)\\A(?!.*PROOF-PRIVATE)(?!.*Independently review)(?!.*Project policy v1.*Project policy v1).*PROOF-EDIT-A.*Project policy v1 \\(sha256:[0-9a-f]{64}\\).*Write a delivery receipt",
+      "run": "set -eu\ncd /srv/workspace\nfor attempt in $(seq 1 100); do test -e .git/orbit-proof-release && break; sleep 1; done\ntest -e .git/orbit-proof-release\nmkdir -p public\necho '<p>orbit-proof-marker-A</p>' > public/orbit-proof.html\ngit add public/orbit-proof.html\ngit -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker A'\nprintf '{\"candidate_commit\":\"%s\",\"check_results\":[{\"command\":\"grep marker A\",\"status\":\"passed\"}],\"objective_evidence\":[{\"id\":\"tests\",\"evidence\":\"Checked the proof fixture.\"}],\"verification_summary\":\"Marker A is on the proof page.\"}' \"$(git rev-parse HEAD)\" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'\n"
+    }
+  ],
+  "models": [
+    {
+      "id": "review",
+      "when": "Independently review checked commit (?P<commit>[0-9a-f]{40})",
+      "review": [
+        "orbit-proof-marker-A",
+        "orbit-proof-marker-B"
+      ]
+    },
+    {
+      "id": "edit",
+      "when": "PROOF-EDIT-(?P<mark>[A-D])",
+      "run": "set -eu\ncd /srv/workspace\nmkdir -p public\necho '<p>orbit-proof-marker-{{mark}}</p>' >> public/orbit-proof.html\ngit add public/orbit-proof.html\ngit -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker {{mark}}'\nprintf '{\"candidate_commit\":\"%s\",\"check_results\":[{\"command\":\"grep marker {{mark}}\",\"status\":\"passed\"}],\"objective_evidence\":[{\"id\":\"tests\",\"evidence\":\"Checked the proof fixture.\"}],\"verification_summary\":\"Marker {{mark}} is on the proof page.\"}' \"$(git rev-parse HEAD)\" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'\n"
+    }
+  ],
+  "forward": [
+    {
+      "id": "forward",
+      "when": "PROOF-FORWARD",
+      "run": "echo proof-forwarded"
+    }
+  ]
+}

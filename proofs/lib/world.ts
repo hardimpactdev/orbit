@@ -27,7 +27,7 @@ import {
   type Guest,
   type World,
 } from "./incus";
-import { bin, sha, verifiedBuild } from "./candidates";
+import { bin, hash, sha, verifiedBuild } from "./candidates";
 import {
   allVolumes,
   attachPool,
@@ -42,6 +42,7 @@ import {
 import { api, get, observe, Events, uuid } from "./api";
 import { phpPackages } from "./fixture";
 import * as golden from "./golden";
+import { natsServer } from "./nats";
 import { originRepository, originServer } from "../instance/fixtures";
 import { warmNodes } from "./warm";
 import { appNodes, databaseNodes, devNodes, hosts, rolesOf, spec, subnet, type Node, type Topology } from "./topology";
@@ -148,7 +149,7 @@ async function stageCandidates(w: World, guests: readonly Guest[]) {
   await settle(
     guests.map(async (guest) => {
       if (guest !== "gateway") return void (await push(guest, bin + "/orbit-agent", agent + "/orbit-agent"));
-      const nats = process.env.ORBIT_TEST_NATS_SERVER || Bun.which("nats-server") || "nats-server";
+      const nats = natsServer();
       const managed = w.release && layout(w);
       await push(guest, bin + "/orbit-hub", managed ? managed.initial : runtime + "/orbit-hub");
       await push(guest, bin + "/orbit-agent", "/opt/orbit-agent/candidate/bin/orbit-agent");
@@ -169,11 +170,18 @@ async function stageCandidates(w: World, guests: readonly Guest[]) {
   );
 }
 
-// Where a managed Gateway looks for GitHub and publishes its own downloads. Nothing
-// listens at either until a proof starts proofs/fixtures/outside.py.
-const external = (ip: string) => `ORBIT_GITHUB_API_URL=http://127.0.0.1:8099
-ORBIT_HUB_RELEASE_URL=https://${ip}:8445
+// Where every Gateway looks for GitHub, so that none can reach the real one. Nothing listens
+// there until a proof starts proofs/fixtures/outside.py or github_app.py. A managed Gateway
+// also publishes its own downloads.
+const github = "ORBIT_GITHUB_API_URL=http://127.0.0.1:8099";
+const external = (ip: string) => `ORBIT_HUB_RELEASE_URL=https://${ip}:8445
 ORBIT_TRUSTED_PROXIES=127.0.0.1`;
+
+// The Vault extension runs a Bitwarden CLI only when it has the digest its host pinned. A proof
+// puts proofs/fixtures/vault.py there, and the pin is what refuses anything else.
+export const bw = "/var/lib/proof-vault/bw";
+const vault = () => `ORBIT_BW_PATH=${bw}
+ORBIT_BW_SHA256=${hash("proofs/fixtures/vault.py")}`;
 
 async function configure(w: World, cidr: string) {
   const gateway = gatewayDir(w);
@@ -211,7 +219,8 @@ ORBIT_NATS_SEED=base64:$(openssl rand -base64 32)
 ORBIT_DB=/var/lib/orbit/hub.db
 ORBIT_DOMAIN_SUFFIX=test
 ORBIT_LISTEN=0.0.0.0:8080
-${managed ? external(ip) : ""}
+${github}
+${managed ? external(ip) : vault()}
 ORBIT_NATS_URL=nats://127.0.0.1:4222
 ORBIT_AGENT_NATS_URL=nats://${ip}:4222
 ORBIT_SUBJECT_PREFIX=orbit
@@ -430,6 +439,10 @@ function createNetwork(w: World) {
   w.WORLD_API_URL = `http://${w.ips.gateway}:8080/api/v1`;
 }
 
+// A machine's disk is a block device, which must stay off the shared ZFS pool. Nothing on it
+// outlives a host crash, so its flushes are dropped. Incus takes one option per flag.
+export const machineDisk = ["--vm", "-d", "root,size=8GiB", "-d", "root,io.cache=unsafe"];
+
 async function createGuests(w: World) {
   if (nested(w)) createPool(w);
   else if (!w.pool) incus("storage", "create", w.id, "dir", "user.proof=" + w.id);
@@ -448,8 +461,7 @@ async function createGuests(w: World) {
         machine ? "local:proof-machine" : "local:proof-base",
         name,
         "--no-profiles",
-        // A machine's disk is a block device, which must stay off the shared ZFS pool.
-        ...(machine ? ["--vm", "-d", "root,size=8GiB"] : []),
+        ...(machine ? machineDisk : []),
         "-s",
         machine ? volumePool(w) : poolOf(w),
         "-c",
@@ -551,7 +563,7 @@ async function enrolledWorld(w: World) {
   await ready(w, false);
   await timed(w, "enroll", () => enroll(w));
   if (w.release) await timed(w, "roles", () => warmNodes(w));
-  if (databaseNodes(w).length) await timed(w, "images", () => databaseImages(w));
+  await timed(w, "images", () => images(w));
   if (spec(w).composer) await timed(w, "packages", () => settle(devNodes(w).map((node) => phpPackages(w, node))));
   await ready(w, true);
 }
@@ -563,9 +575,24 @@ export function enginePins(source = readFileSync("crates/agent-database/src/serv
   if (pins.length !== 3) throw Error(`expected the pins of three database engines, found ${pins.length}`);
   return pins;
 }
-async function databaseImages(w: World) {
-  const pull = enginePins().map((pin) => `docker pull --quiet ${pin} >/dev/null`).join("\n");
-  await settle(databaseNodes(w).map((node) => execAsync(w, node, ["bash", "-ec", pull], "", 600)));
+// What the Metrics extension runs on the Node that takes it, by the digests it pins.
+export function metricsPins(sources = ["workload", "exporters"].map((name) => readFileSync(`crates/ext-metrics/src/${name}.rs`, "utf8"))) {
+  const pins = sources.flatMap((source) => [...source.matchAll(/"([\w./-]+@sha256:[0-9a-f]{64})"/g)].map((m) => m[1]));
+  if (new Set(pins).size !== 4) throw Error(`expected the pins of four metrics images, found ${pins.length}`);
+  return pins;
+}
+async function images(w: World) {
+  const { metrics } = spec(w);
+  const wanted = (node: Node) => [
+    ...(databaseNodes(w).includes(node) ? enginePins() : []),
+    ...(metrics?.includes(node) ? metricsPins() : []),
+  ];
+  await settle(
+    appNodes(w).flatMap((node) => {
+      const pull = wanted(node).map((pin) => `docker pull --quiet ${pin} >/dev/null`).join("\n");
+      return pull ? [execAsync(w, node, ["bash", "-ec", pull], "", 600)] : [];
+    }),
+  );
 }
 
 async function provision(w: World) {
@@ -710,6 +737,7 @@ export async function manage(action: string, path: string, topology?: Topology, 
     if (!image_fingerprint || !/^[0-9a-f]{64}$/.test(image_fingerprint))
       throw Error("missing or invalid proof image fingerprint");
     golden.checkHost();
+    natsServer();
     const machine_fingerprint = process.env.WORLD_MACHINE_FINGERPRINT;
     if (spec({ topology }).machines && !/^[0-9a-f]{64}$/.test(machine_fingerprint ?? ""))
       throw Error("missing or invalid proof machine fingerprint");
