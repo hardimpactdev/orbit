@@ -3,8 +3,11 @@ use orbit_proto::station::{HostStationOutcome, StationIdentity, StationPin};
 use std::os::unix::fs::symlink;
 
 const OLD: &str = "0.7.7-station-4ca9442a0171";
-const IDLE: &[&str] = &["env", "health", "shell", "stopped", "shell", "logout"];
+const IDLE: &[&str] = &["health", "env", "shell", "stopped", "shell", "logout"];
+/// What the restarted server answers.
 const READY: &[&str] = &["env", "health"];
+/// What an observation asks, and an order for the release that already runs.
+const RUNS: &[&str] = &["health"];
 
 struct Unit {
     fixture: Fixture,
@@ -391,7 +394,7 @@ fn host_station_cutover_verified_idle_swap_and_quiet_repeat() {
     .unwrap();
     let before = unit
         .fixture
-        .serve(READY, || unit.host().observe_station().unwrap());
+        .serve(RUNS, || unit.host().observe_station().unwrap());
     assert_eq!(before.active.as_deref(), Some(OLD));
     assert!(before.healthy);
     assert_eq!(unit.adopt(&pin, &[IDLE, READY].concat()), Ok(()));
@@ -415,11 +418,11 @@ fn host_station_cutover_verified_idle_swap_and_quiet_repeat() {
             .unwrap(),
         "[Service]\nEnvironmentFile=/fixture.env\n"
     );
-    assert_eq!(unit.adopt(&pin, READY), Ok(()));
+    assert_eq!(unit.adopt(&pin, RUNS), Ok(()));
     assert_eq!(*unit.calls.borrow(), ["try-restart"]);
     let after = unit
         .fixture
-        .serve(READY, || unit.host().observe_station().unwrap());
+        .serve(RUNS, || unit.host().observe_station().unwrap());
     assert_eq!(after.active, Some(pin.identity.sha256));
     assert!(after.healthy && after.outcome == HostStationOutcome::Ready);
 }
@@ -465,7 +468,7 @@ fn host_station_cutover_restores_exact_link_and_reverifies_even_a_failed_unit() 
         if failure != "rollback" {
             let report = unit
                 .fixture
-                .serve(READY, || unit.host().observe_station().unwrap());
+                .serve(RUNS, || unit.host().observe_station().unwrap());
             assert_eq!(report.active.as_deref(), Some(OLD));
             assert!(report.healthy && report.outcome == HostStationOutcome::Failed);
         }
@@ -499,7 +502,7 @@ fn host_station_start_waits_for_the_new_process_on_upgrade_and_rollback() {
     let steps = [IDLE, &["env", "unhealthy"], READY, READY].concat();
     assert_eq!(unit.adopt(&pin, &steps), Ok(()));
     assert_eq!(unit.calls.borrow().len(), 3);
-    assert_eq!(unit.adopt(&pin, READY), Ok(()));
+    assert_eq!(unit.adopt(&pin, RUNS), Ok(()));
     assert_eq!(unit.calls.borrow().len(), 3);
 }
 
@@ -685,14 +688,14 @@ fn host_station_safety_defers_archived_invalid_busy_and_stale_then_retries() {
         (&["refused"], CHECK_FAILED),
     ] {
         assert_eq!(
-            unit.adopt(&pin, &[READY, activity, &["logout"]].concat()),
+            unit.adopt(&pin, &[&["health", "env"], activity, &["logout"]].concat()),
             Err(problem)
         );
         unit.unchanged();
     }
     let report = unit
         .fixture
-        .serve(READY, || unit.host().observe_station().unwrap());
+        .serve(RUNS, || unit.host().observe_station().unwrap());
     assert_eq!(report.outcome, HostStationOutcome::Deferred);
     let pid = unit.pid.get();
     fs::write(unit.fixture.dir.path().join("replace"), "").unwrap();
@@ -973,10 +976,7 @@ fn host_station_safety_provider_archived_invalid_and_stale_then_idle() {
     );
     assert_eq!(f.restarts.get(), 0);
     fs::write(f.dir.path().join("refuse"), "").unwrap();
-    assert_eq!(
-        f.converge(&[], &["env"]).0["provider_cli_problem"],
-        UNAVAILABLE
-    );
+    assert_eq!(f.converge(&[], &[]).0["provider_cli_problem"], UNAVAILABLE);
     fs::remove_file(f.dir.path().join("refuse")).unwrap();
     assert_eq!(f.restarts.get(), 0);
     assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
@@ -990,9 +990,9 @@ fn host_station_safety_account_environment_and_cli_errors_fail_closed() {
     unit.failure.set("unreachable");
     assert_eq!(unit.adopt(&pin, &[]), Err(UNAVAILABLE));
     unit.failure.set("");
-    assert_eq!(unit.adopt(&pin, &["foreign"]), Err(UNAVAILABLE));
+    assert_eq!(unit.adopt(&pin, &["health", "foreign"]), Err(UNAVAILABLE));
     fs::write(unit.fixture.dir.path().join("refuse"), "").unwrap();
-    assert_eq!(unit.adopt(&pin, READY), Err(UNAVAILABLE));
+    assert_eq!(unit.adopt(&pin, RUNS), Err(UNAVAILABLE));
     let mut service = discover(&unit.fixture).unwrap().unwrap();
     service.station.account.uid += 1;
     assert!(matches!(
@@ -1036,9 +1036,7 @@ fn host_station_safety_failed_reload_repairs_without_a_swap_then_checks_idle_aga
     assert_eq!(repair["provider_cli_problem"], BUSY);
     assert_eq!(unit.fixture.reloads.get(), 2);
     unit.unchanged();
-    let ready = unit
-        .fixture
-        .serve(READY, || host.observe_station().unwrap());
+    let ready = unit.fixture.serve(RUNS, || host.observe_station().unwrap());
     assert!(ready.healthy && ready.outcome == HostStationOutcome::Ready);
     let done = unit.converge(
         Some(&pin),
@@ -1075,7 +1073,7 @@ fn host_station_cutover_combined_order_repairs_provider_files_before_idle_retry(
             fs::write(&config, "PATH=/shims").unwrap();
         }
         let converge = |steps: &[&str]| unit.converge(Some(&pin), steps);
-        let busy = converge(&["env", "health", "active", "logout"]);
+        let busy = converge(&["health", "env", "active", "logout"]);
         assert_eq!(busy["host_station_problem"], BUSY);
         assert!(busy["host_station_error"].is_null());
         assert_eq!(fs::read_to_string(&config).unwrap(), expected);
@@ -1195,7 +1193,7 @@ fn host_station_cutover_never_repairs_an_unverified_running_release_in_place() {
         fs::remove_file(&path).unwrap();
         let observed = unit
             .fixture
-            .serve(READY, || unit.host().observe_station().unwrap());
+            .serve(RUNS, || unit.host().observe_station().unwrap());
         assert_eq!(observed.active.as_ref(), Some(&pin.identity.sha256));
         assert!(observed.healthy);
         assert_eq!(observed.outcome, HostStationOutcome::Unverified);

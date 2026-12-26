@@ -33,7 +33,10 @@ use serde_json::Value;
 use crate::{
     cold_pack::{ColdPackLoc, ColdPackStore, ColdReadOutcome},
     lock,
-    tool_tiering::{ColdFieldPayload, hydrate_turn_item_field, tier_turn_item_payload},
+    tool_tiering::{
+        ColdFieldPayload, EMBEDDED_CARD_INLINE_CAP_BYTES, hydrate_turn_item_field,
+        tier_turn_item_payload,
+    },
 };
 
 /// Per-connection prepared statement cache capacity.
@@ -455,6 +458,71 @@ fn rename_stored_turns(conn: &Connection) -> Result<(), String> {
     tx.commit().map_err(failed)
 }
 
+/// Does the same to the outputs that were moved to the cold packs, once. A pack is only appended
+/// to, so a renamed output is a new frame in the pack of its own day, which its retention goes by,
+/// and its index row then points there. The version moves only when every output was looked at.
+fn rename_cold_outputs(conn: &Connection, cold: &ColdPackStore) -> Result<(), String> {
+    const CONTEXT: &str = "rename_cold_outputs";
+    const VERSION: i64 = 2;
+    let failed = |e: rusqlite::Error| store_err(CONTEXT, e);
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(failed)?;
+    if version >= VERSION {
+        return Ok(());
+    }
+    // Only an app's output has a key to rename, and it stays inline up to this size.
+    let outputs = conn
+        .prepare(
+            "SELECT thread_id, item_id, pack_day, offset, compressed_len, raw_len, sha256
+             FROM cold_output_refs WHERE field = 'output' AND raw_len > ?1",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([EMBEDDED_CARD_INLINE_CAP_BYTES as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    ColdPackLoc {
+                        pack_day: row.get(2)?,
+                        offset: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                        compressed_len: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                        raw_len: u32::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                        sha256: row.get(6)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(failed)?;
+    for (thread, item, loc) in outputs {
+        let ColdReadOutcome::Found(raw) = cold.read(&loc)? else {
+            continue;
+        };
+        let Some(renamed) = std::str::from_utf8(&raw)
+            .ok()
+            .and_then(conn_contract::stored_names::rename)
+        else {
+            continue;
+        };
+        let loc = cold.append(&loc.pack_day, renamed.as_bytes())?;
+        conn.execute(
+            "UPDATE cold_output_refs SET offset = ?3, compressed_len = ?4, raw_len = ?5, sha256 = ?6
+             WHERE thread_id = ?1 AND item_id = ?2 AND field = 'output'",
+            params![
+                thread,
+                item,
+                i64::try_from(loc.offset).unwrap_or(i64::MAX),
+                i64::from(loc.compressed_len),
+                i64::from(loc.raw_len),
+                loc.sha256,
+            ],
+        )
+        .map_err(failed)?;
+    }
+    conn.execute_batch(&format!("PRAGMA user_version = {VERSION}"))
+        .map_err(failed)
+}
+
 /// Whether any of `items` held a former name.
 fn rename_items(items: &mut [TurnItem]) -> bool {
     let mut renamed = false;
@@ -536,6 +604,12 @@ impl TurnStore {
             Some(dir) => Some(Arc::new(ColdPackStore::open(dir)?)),
             None => None,
         };
+        // Kept for the next open when it fails: a full disk must not keep the store shut.
+        if let Some(cold) = &cold
+            && let Err(error) = rename_cold_outputs(&conn, cold)
+        {
+            eprintln!("conn-engine: cold tool outputs keep their former names for now: {error}");
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             readers,
@@ -1721,10 +1795,6 @@ impl TurnStore {
             });
             let (mut turns, mut extracted_cold) =
                 extract_v2_thread_turns(&src, &thread_id, self.cold.is_some())?;
-            // The source is only read, so one from before its schema version 7 still holds them.
-            for turn in &mut turns {
-                rename_items(&mut turn.items);
-            }
             // A thread that expired here imports only what came after its boundary, numbered
             // from it, in its current generation. The legacy rows postdate the stub when the
             // stub confirmed it (cleaned or empty) or a cleanup ran since; otherwise only turns
@@ -2349,7 +2419,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }

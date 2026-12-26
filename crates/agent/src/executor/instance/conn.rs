@@ -727,7 +727,8 @@ pub fn start(
     // service is confirmed running from `<runtime_root>/conn-server/...`.
     cleanup_legacy_guest_install(&client, project, name, &roles::runtime::root(&s));
     publish(project, name, conn)?;
-    let environment = conn_guest::environment(conn.address())?.id;
+    conn_guest::answers(conn.address())?;
+    let environment = state_environment(&client, project, name, id)?;
     if let Some(src) = source.filter(|s| *s != id) {
         let src_dir = state_dir(src);
         let src_mark = started_mark(src);
@@ -1022,6 +1023,15 @@ pub(super) fn migrate_stopped_unit(
     let socket_activation = roles::runtime::active_conn_server(Path::new(&roles::runtime::root(s)))
         .map(|(_, path)| binary_supports_socket_activation(&path));
     migrate_unit_for_mode(&Local::default(), s, project, name, socket_activation)
+}
+
+/// The environment id in the state folder the Instance's unit names, which its server made at its first start.
+fn state_environment(client: &Local, project: &str, name: &str, id: u64) -> Result<String, String> {
+    let file = format!("{}/userdata/environment-id", state_dir(id));
+    read_unit_file(client, project, name, &file)
+        .map(|text| text.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "conn.unready: the state folder names no environment".into())
 }
 
 /// Reads the live executable path (`/proc/$MainPID/exe`) of `conn-server.service` inside a running
@@ -1365,6 +1375,11 @@ fn probe_active_turns(
         at,
         &|a| cli_with_exe(s, project, name, id, running_exe, a, None),
         |token| {
+            // The published port must lead to the server of this state folder: another one's idle threads say nothing.
+            let expected = state_environment(&Local::default(), project, name, id)?;
+            if conn_guest::session_environment(at, token)? != expected {
+                return Err("conn.environment_mismatch".into());
+            }
             Ok(match conn_guest::idle_for_adoption(at, token, started)? {
                 AdoptionCheck::Idle => TurnActivity::Idle,
                 AdoptionCheck::Active | AdoptionCheck::Inconclusive => TurnActivity::Active(1),
@@ -1588,7 +1603,7 @@ pub(super) fn reconcile_running_conn_server(
                 exec(project, name, 30, &["systemctl", "daemon-reload"])?;
                 exec(project, name, 65, &["systemctl", "start", "--", UNIT])?;
             }
-            conn_guest::environment(published(project, name)?)?;
+            conn_guest::answers(published(project, name)?)?;
             let (pid, current) = service_path(project, name, &runtime_root)?;
             if !current || process.is_some_and(|(old, _)| old == pid) {
                 return Err("conn.provider_path_pending".into());
@@ -1996,7 +2011,7 @@ pub(super) fn refresh_providers_if_needed(
         return Ok(false);
     };
     let at = published(project, name)?;
-    conn_guest::environment(at)?;
+    conn_guest::answers(at)?;
     conn_guest::with_provider_session(
         at,
         &|a| cli_with_exe(s, project, name, id, Some(&exe), a, None),
@@ -2170,8 +2185,8 @@ fn converge_inactive_conn_server(s: &roles::Settings, project: &str, name: &str)
     }
 }
 
-/// Reconciles a resumed Conn Server or starts an inactive one, then checks the published
-/// environment. The wake order already holds the Instance lock.
+/// Reconciles a resumed Conn Server or starts an inactive one, then checks that it answers on its
+/// published address. The wake order already holds the Instance lock.
 pub(super) fn ensure_ready(
     s: &roles::Settings,
     project: &str,
@@ -2189,7 +2204,7 @@ pub(super) fn ensure_ready(
         },
         || converge_inactive_conn_server(s, project, name),
         |argv| exec(project, name, 75, argv),
-        || conn_guest::environment(published(project, name)?).map(|_| ()),
+        || conn_guest::answers(published(project, name)?),
     )
 }
 

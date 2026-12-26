@@ -6,7 +6,7 @@ use orbit_proto::provider_cli::{ApprovedSet, Report, Rollout};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    io::{BufRead as _, BufReader, Read as _, Write as _},
+    io::{BufRead as _, BufReader, Write as _},
     net::{Ipv4Addr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt as _,
     path::PathBuf,
@@ -383,6 +383,75 @@ impl Manager for Fixture {
         Ok(())
     }
 }
+/// The text of a client's next frame, unmasked.
+fn read_frame(reader: &mut impl std::io::Read) -> Value {
+    let mut head = [0; 2];
+    reader.read_exact(&mut head).unwrap();
+    let mut len = usize::from(head[1] & 127);
+    if len == 126 {
+        let mut long = [0; 2];
+        reader.read_exact(&mut long).unwrap();
+        len = usize::from(u16::from_be_bytes(long));
+    }
+    let mut mask = [0; 4];
+    reader.read_exact(&mut mask).unwrap();
+    let mut data = vec![0; len];
+    reader.read_exact(&mut data).unwrap();
+    for (i, b) in data.iter_mut().enumerate() {
+        *b ^= mask[i % 4];
+    }
+    serde_json::from_slice(&data).unwrap()
+}
+
+fn send_frame(stream: &mut impl std::io::Write, text: &str) {
+    let mut frame = vec![0x81, 126];
+    frame.extend_from_slice(&u16::try_from(text.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(text.as_bytes());
+    stream.write_all(&frame).unwrap();
+}
+
+/// What the idle check's `call` gets at `step`.
+fn activity(step: &str, sequence: u64, call: &Value) -> Value {
+    if step == "unreadable" {
+        return json!({"kind":"snapshot","note":"synthetic-private"});
+    }
+    if matches!(step, "active" | "shell") {
+        assert_eq!(call["tag"], "orchestration.subscribeShell");
+        let status = if step == "active" { "running" } else { "idle" };
+        return json!({"kind":"snapshot","snapshot":{
+            "snapshotSequence":sequence,
+            "threads":[{"id":"mcp:launch:one","status":status}],
+            "archivedThreads":[]
+        }});
+    }
+    assert_eq!(call["tag"], "orchestration.subscribeThread");
+    assert_eq!(call["payload"]["threadId"], "mcp:launch:one");
+    let (session, run) = match step {
+        "queued" => ("stopped", "queued"),
+        "detached" => ("stopped", "completed"),
+        // The turn completed, and the server restarted before its session expired.
+        "restarted" => ("ready", "completed"),
+        step => (step, "completed"),
+    };
+    // An earlier server process wrote the row, or this one did.
+    let written = |own: bool| {
+        let year = if own { "2100" } else { "2020" };
+        format!("{year}-01-01T00:00:00.000Z")
+    };
+    json!({"kind":"snapshot","snapshotSequence":sequence,"projection":{
+        "thread":{"id":"mcp:launch:one","activeProviderThreadId":"native"},
+        "providerThreads":[{"id":"native","providerSessionId":"current"}],
+        "providerSessions":[
+            {"id":"replaced","status":"ready","createdAt":"2020-01-01T00:00:00.000Z",
+             "updatedAt":written(step == "detached")},
+            {"id":"current","status":session,"createdAt":"2020-01-02T00:00:00.000Z",
+             "updatedAt":written(step != "restarted")}
+        ],
+        "runs":[{"status":run}],
+        "subagents":[]
+    }})
+}
+
 fn respond(stream: TcpStream, step: &str) {
     // The same answer after an unrelated change moved the server's sequence.
     let (step, sequence) = match step.strip_suffix("-later") {
@@ -407,54 +476,26 @@ fn respond(stream: TcpStream, step: &str) {
             assert!(request.starts_with("POST /api/auth/logout"));
             json!({})
         }
-        "active" | "shell" => {
-            assert!(request.starts_with("GET /api/orchestration/shell "));
-            let status = if step == "active" { "running" } else { "idle" };
-            json!({
-                "snapshotSequence":sequence,
-                "threads":[{"id":"mcp:launch:one","status":status}],
-                "archivedThreads":[]
-            })
-        }
-        "running" | "stopped" | "queued" | "detached" | "restarted" => {
-            assert!(request.starts_with("GET /api/orchestration/threads/mcp%3Alaunch%3Aone "));
-            let (session, run) = match step {
-                "queued" => ("stopped", "queued"),
-                "detached" => ("stopped", "completed"),
-                // The turn completed, and the server restarted before its session expired.
-                "restarted" => ("ready", "completed"),
-                step => (step, "completed"),
-            };
-            // An earlier server process wrote the row, or this one did.
-            let written = |own: bool| {
-                let year = if own { "2100" } else { "2020" };
-                format!("{year}-01-01T00:00:00.000Z")
-            };
-            json!({"snapshotSequence":sequence,"projection":{
-                "thread":{"id":"mcp:launch:one","activeProviderThreadId":"native"},
-                "providerThreads":[{"id":"native","providerSessionId":"current"}],
-                "providerSessions":[
-                    {"id":"replaced","status":"ready","createdAt":"2020-01-01T00:00:00.000Z",
-                     "updatedAt":written(step == "detached")},
-                    {"id":"current","status":session,"createdAt":"2020-01-02T00:00:00.000Z",
-                     "updatedAt":written(step != "restarted")}
-                ],
-                "runs":[{"status":run}],
-                "subagents":[]
-            }})
-        }
-        "unreadable" => {
-            reader
-                .get_mut()
-                .write_all(b"HTTP/1.1 200 OK\r\n\r\nsynthetic-private")
-                .unwrap();
-            return;
-        }
         "refused" => {
             reader
                 .get_mut()
                 .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\nsynthetic-private")
                 .unwrap();
+            return;
+        }
+        "active" | "shell" | "running" | "stopped" | "queued" | "detached" | "restarted"
+        | "unreadable" => {
+            // The idle check only calls over the WebSocket, whose names no release changes.
+            assert!(request.starts_with("GET /ws?orchestrationProtocol=2 "));
+            assert!(!request.contains("Orchestration-Protocol"));
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .unwrap();
+            let call = read_frame(&mut reader);
+            let item = activity(step, sequence, &call);
+            let chunk = json!({"_tag":"Chunk","requestId":call["id"],"values":[item]});
+            send_frame(reader.get_mut(), &chunk.to_string());
             return;
         }
         "ws" | "stale" | "template" | "template-stale" => {
@@ -473,14 +514,7 @@ fn respond(stream: TcpStream, step: &str) {
                 orbit_agent::pins::CODEX_VERSION
             };
             for tag in tags {
-                let mut head = [0; 6];
-                reader.read_exact(&mut head).unwrap();
-                let mut data = vec![0; usize::from(head[1] & 127)];
-                reader.read_exact(&mut data).unwrap();
-                for (i, b) in data.iter_mut().enumerate() {
-                    *b ^= head[2 + i % 4]
-                }
-                let req: Value = serde_json::from_slice(&data).unwrap();
+                let req = read_frame(&mut reader);
                 assert_eq!(req["tag"], tag);
                 let mut providers = json!([{
                     "driver":"codex", "instanceId":"codex", "enabled":true,
@@ -495,10 +529,7 @@ fn respond(stream: TcpStream, step: &str) {
                     "exit":{"_tag":"Success","value":{"providers":providers,"settings":{"providerInstances":{"custom":{"config":{"binaryPath":"/private/claude"}}}}}}
                 })
                 .to_string();
-                let mut buf = vec![0x81, 126];
-                buf.extend_from_slice(&(reply.len() as u16).to_be_bytes());
-                buf.extend_from_slice(reply.as_bytes());
-                reader.get_mut().write_all(&buf).unwrap();
+                send_frame(reader.get_mut(), &reply);
             }
             return;
         }

@@ -52,6 +52,11 @@ update the exact dependency and lockfile in `helpers/sdk-host`, then run `npm ci
 Run the native provider tests and `tools/check.sh --group flows` from the server directory.
 The instance flow uses the installed SDK host with stub executables.
 
+After a change to the name Conn gives a provider (Codex's originator, `CLAUDE_CODE_ENTRYPOINT`, ACP's
+`clientInfo`), or to a CLI's major version, run `node tools/upkeep/client-identity.mjs --server <binary>`.
+It takes one short live turn per CLI in a temporary home and prints the name each received, its models and
+the model caches it keeps.
+
 ## When a check is red
 
 | Failed check | Usual cause | Fix |

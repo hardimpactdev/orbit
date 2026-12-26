@@ -518,18 +518,22 @@ async fn migrate_file(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             let _ = convert_rows_to_rowid(pool).await;
         }
         pool.execute(SCHEMA).await?;
-        // 7: history stored before Conn's names is not fetched again, so it is renamed here.
-        // Best-effort, as the conversion above: a full device keeps the rows as they are.
-        let _ = sqlx::query(sqlx::AssertSqlSafe(
+        // 7: history stored before Conn's names is not fetched again, so it is renamed here. A full
+        // device still opens with the rows as they are, and the file keeps its version, so the
+        // next open renames them.
+        if sqlx::query(sqlx::AssertSqlSafe(
             conn_contract::stored_names::rename_sql("rows", "body"),
         ))
         .execute(pool)
-        .await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "PRAGMA user_version = {SCHEMA_VERSION}"
-        )))
-        .execute(pool)
-        .await?;
+        .await
+        .is_ok()
+        {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "PRAGMA user_version = {SCHEMA_VERSION}"
+            )))
+            .execute(pool)
+            .await?;
+        }
         let _ = incremental_vacuum(pool).await;
     } else if convert_rows_to_rowid(pool).await.unwrap_or(false) {
         // Retry a deferred `ROWID` conversion based on the actual schema, not `user_version`.
@@ -1919,5 +1923,81 @@ mod tests {
                 r#"{"text":"t3McpApp stays"}"#,
             ]
         );
+    }
+
+    /// The rename of a long history can fail on a full device while a small write still fits. The
+    /// file must open and keep its version, so the next open with space renames it.
+    #[tokio::test]
+    async fn a_rename_that_failed_on_a_full_device_is_done_at_the_next_open() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("threads.sqlite3");
+        let open = || async {
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    SqliteConnectOptions::new()
+                        .filename(&path)
+                        .create_if_missing(true)
+                        .auto_vacuum(SqliteAutoVacuum::Incremental),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let state = |pool: SqlitePool| async move {
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            let former: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM rows WHERE instr(body, 't3-context://') > 0",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+            (version, former)
+        };
+        let pool = open().await;
+        pool.execute(SCHEMA).await.unwrap_or_else(|e| panic!("{e}"));
+        pool.execute(crate::outbox::SCHEMA)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        // One row fills a page, so each renamed row needs a page more.
+        let link = "[a](t3-context://v1/thread/thread_a) ".repeat(105);
+        for i in 0_u32..60 {
+            sqlx::query(
+                "INSERT INTO rows (env, thread, kind, id, ord, body)
+                 VALUES ('env', 't1', 'turnItems', ?, ?, ?)",
+            )
+            .bind(format!("i{i}"))
+            .bind(f64::from(i + 1))
+            .bind(serde_json::json!({"id": format!("i{i}"), "text": link}).to_string())
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        }
+        pool.execute("PRAGMA user_version = 6")
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let pages: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA max_page_count = {pages}"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+
+        migrate_file(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("a full device must not keep the cache shut: {e}"));
+        assert_eq!(state(pool.clone()).await, (6, 60));
+        pool.close().await;
+
+        let pool = open().await;
+        migrate_file(&pool).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(state(pool.clone()).await, (SCHEMA_VERSION, 0));
+        pool.close().await;
     }
 }

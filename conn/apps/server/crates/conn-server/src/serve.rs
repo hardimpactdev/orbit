@@ -309,9 +309,11 @@ pub async fn serve_with_instances(
         SqliteEngine::start(config).await,
         "cannot open the engine",
     ));
-    if !inert {
-        sqlite_engine.rename_repositories().await;
-    }
+    let repository_names = if inert {
+        None
+    } else {
+        sqlite_engine.rename_repositories().await
+    };
     let engine: Arc<dyn Engine> = sqlite_engine.clone();
     let features = or_exit(
         feature_services(
@@ -577,6 +579,7 @@ pub async fn serve_with_instances(
         quic_listener,
         settlement,
         retention_sweep,
+        repository_names,
         worktree_cleanup,
         host: &host,
         terminals: &terminals,
@@ -706,6 +709,7 @@ struct StopParts<'a> {
     quic_listener: Option<crate::quic::QuicListener>,
     settlement: Option<tokio::task::JoinHandle<()>>,
     retention_sweep: Option<tokio::task::JoinHandle<()>>,
+    repository_names: Option<tokio::task::JoinHandle<()>>,
     worktree_cleanup: Option<crate::worktree_cleanup::Running>,
     host: &'a Host,
     terminals: &'a conn_terminal::TerminalManager,
@@ -724,6 +728,7 @@ async fn stop_in_order(parts: StopParts<'_>) {
         quic_listener,
         settlement,
         retention_sweep,
+        repository_names,
         worktree_cleanup,
         host,
         terminals,
@@ -745,6 +750,12 @@ async fn stop_in_order(parts: StopParts<'_>) {
     if let Some(sweep) = retention_sweep {
         sweep.abort();
         let _ = sweep.await;
+    }
+    // Renaming a repository that came back writes into the engine. Each step can be cut short:
+    // the next start goes on from it.
+    if let Some(names) = repository_names {
+        names.abort();
+        let _ = names.await;
     }
     let hooks = host.hooks();
     if let Some(idle) = hooks.and_then(|h| h.idle_compaction.as_ref()) {

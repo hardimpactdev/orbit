@@ -17,15 +17,7 @@ fn verified(process: &Process, id: &str) -> bool {
 }
 
 fn reports_health(at: SocketAddrV4) -> bool {
-    conn_guest::http(at, "GET", "/health", None, None).is_ok_and(|(status, body)| {
-        status == 200
-            && serde_json::from_str::<serde_json::Value>(&body)
-                .is_ok_and(|v| v["status"] == "ok" && v["server"] == "conn-server")
-    })
-}
-
-fn healthy(at: SocketAddrV4, service: &Station) -> bool {
-    serves(at, service) && reports_health(at)
+    conn_guest::answers(at).is_ok()
 }
 
 fn replace_link(current: &Path, target: &Path) -> Result<(), &'static str> {
@@ -38,6 +30,12 @@ fn replace_link(current: &Path, target: &Path) -> Result<(), &'static str> {
 }
 
 impl Host<'_> {
+    /// Whether `process`, which runs the service's own program, holds the port and answers there as a healthy Conn
+    /// Server. This costs no session, so every observation can ask it.
+    fn healthy(&self, process: &Process, at: SocketAddrV4) -> bool {
+        self.listens(process) && reports_health(at)
+    }
+
     fn standalone(&self) -> Result<Option<Station>, &'static str> {
         if Target::native() != Some(Target::LinuxX64) {
             return Ok(None);
@@ -124,7 +122,7 @@ impl Host<'_> {
                     && !process.needs_reload
                     && self
                         .endpoint(&process)
-                        .is_ok_and(|at| healthy(at, &service))
+                        .is_ok_and(|at| self.healthy(&process, at))
                     && self.process(&service).ok().flatten().as_ref() == Some(&process)
                 {
                     report.healthy = true;
@@ -185,7 +183,7 @@ impl Host<'_> {
         let at = self.endpoint(&before)?;
         let id = &pin.identity.sha256;
         if old == *id {
-            return if healthy(at, &service) && self.process(&service)? == Some(before) {
+            return if self.healthy(&before, at) && self.process(&service)? == Some(before) {
                 Ok(())
             } else {
                 Err(HEALTH)
@@ -206,7 +204,7 @@ impl Host<'_> {
 
         // Take the idle snapshot after potentially slow staging. No catalog RPC
         // is needed on the old build. A new turn can race this snapshot.
-        if !healthy(at, &service) {
+        if !self.healthy(&before, at) || !serves(at, &service) {
             return Err(UNAVAILABLE);
         }
         self.idle(&service, &before, at)?;

@@ -522,3 +522,37 @@ async fn an_older_servers_refs_and_branch_config_are_renamed() {
         None
     );
 }
+
+/// Only the names the older server made are Conn's to change, and never onto a taken one.
+#[tokio::test]
+async fn only_an_older_servers_own_branches_are_renamed() {
+    let dir = TempDir::new("former-branches");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    for name in [
+        "t3/0a1b2c3d",
+        "t3/notes",
+        "t3/ffffffff",
+        "conn/ffffffff",
+        "t3code/pr-7/Fix",
+        "t3code/docs",
+        "t3code-pr-8-fix",
+        "t3code-pr-x-fix",
+    ] {
+        git(repo, &["branch", name]);
+    }
+    let renames = former_names::branches(repo).await.unwrap();
+    let pairs: Vec<_> = renames
+        .iter()
+        .map(|(name, renamed)| (name.as_str(), renamed.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("t3/0a1b2c3d", "conn/0a1b2c3d"),
+            ("t3code-pr-8-fix", "conn-pr-8-fix"),
+            ("t3code/pr-7/Fix", "conn/pr-7/fix"),
+        ]
+    );
+}

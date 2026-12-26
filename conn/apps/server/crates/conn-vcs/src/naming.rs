@@ -1,4 +1,8 @@
 //! Pure branch naming rules shared by checkout and commit actions.
+
+/// The local branch of pull request `number`'s own worktree: its head's name, or for a fork
+/// `conn/pr-<n>/<head>`, and `conn-pr-<n>-<head>` where another branch is in the way. A flat one
+/// that exists stays this pull request's, also once nothing is in the way any more.
 pub fn worktree_branch(number: i64, head: &str, cross: bool, branches: &[String]) -> String {
     if !cross {
         return head.into();
@@ -10,10 +14,10 @@ pub fn worktree_branch(number: i64, head: &str, cross: bool, branches: &[String]
             .any(|b| name.starts_with(&format!("{b}/")) || b.starts_with(&format!("{name}/")))
     };
     let preferred = format!("conn/pr-{number}/{suffix}");
-    if creatable(&preferred) {
+    let flat = format!("conn-pr-{number}-{}", suffix.replace('/', "-"));
+    if creatable(&preferred) && (branches.contains(&preferred) || !branches.contains(&flat)) {
         return preferred;
     }
-    let flat = format!("conn-pr-{number}-{}", suffix.replace('/', "-"));
     let mut name = flat.clone();
     for n in 2..=branches.len().saturating_add(2) {
         if creatable(&name) {

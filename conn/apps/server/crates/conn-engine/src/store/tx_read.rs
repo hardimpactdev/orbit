@@ -36,6 +36,19 @@ impl Tx<'_> {
         thread(&self.tx, thread_id)
     }
 
+    /// The branch of a deleted thread, which only the cleanup of its worktree still reads.
+    pub(crate) fn set_deleted_branch(&self, thread_id: &str, branch: &str) -> StoreResult<()> {
+        self.tx
+            .execute(
+                "UPDATE threads SET thread = json_set(thread, '$.branch', ?2),
+                   shell = json_set(shell, '$.branch', ?2)
+                 WHERE id = ?1 AND deleted = 1",
+                [thread_id, branch],
+            )
+            .map(drop)
+            .map_err(err)
+    }
+
     /// Where the checkpoint was captured, by the log: the `cwd` of the last
     /// `checkpoint-scope.created` before its last capture that did not mark it `stale`.
     pub(crate) fn checkpoint_capture_folder(

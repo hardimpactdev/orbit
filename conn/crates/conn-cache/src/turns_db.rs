@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS thread_meta (
 ";
 
 /// 1: turns stored before Conn's names (`conn_contract::stored_names`) are dropped. The server
-/// renamed its copies, and the cache fetches them again.
+/// renamed its copies, and the cache fetches them again. A full device keeps them, and the version,
+/// for the next open.
 const SCHEMA_VERSION: i64 = 1;
 
 async fn prepare(conn: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
@@ -63,11 +64,15 @@ async fn prepare(conn: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
         .fetch_one(&mut *conn)
         .await?;
     if version < SCHEMA_VERSION {
-        conn.execute(sqlx::AssertSqlSafe(format!(
-            "BEGIN IMMEDIATE; DELETE FROM turn_blobs; DELETE FROM thread_meta;
-             PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-        )))
-        .await?;
+        let dropped = conn
+            .execute(sqlx::AssertSqlSafe(format!(
+                "BEGIN IMMEDIATE; DELETE FROM turn_blobs; DELETE FROM thread_meta;
+                 PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            )))
+            .await;
+        if dropped.is_err() {
+            let _ = conn.execute("ROLLBACK").await;
+        }
     }
     Ok(())
 }

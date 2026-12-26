@@ -83,8 +83,6 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if path == '/ws':
             return self.websocket()
-        if path == '/api/orchestration/shell':
-            return self.answer(200, {'snapshotSequence': 1, 'threads': [], 'archivedThreads': []})
         return self.answer(404, {})
 
     def do_POST(self):
@@ -127,7 +125,13 @@ class Handler(BaseHTTPRequestHandler):
             if opcode != 0x1:
                 continue
             request = json.loads(payload)
-            known = {'server.getConfig': {'providers': providers(), 'settings': {}},
+            if request['tag'] == 'orchestration.subscribeShell':
+                snapshot = {'snapshotSequence': 1, 'threads': [], 'archivedThreads': []}
+                item = {'kind': 'snapshot', 'snapshot': snapshot}
+                self.send_text({'_tag': 'Chunk', 'requestId': request['id'], 'values': [item]})
+                continue
+            environment = {'environmentId': read('state/environment-id')}
+            known = {'server.getConfig': {'environment': environment, 'providers': providers(), 'settings': {}},
                      'server.refreshProviders': {'providers': providers()}}
             value = known.get(request['tag'])
             done = {'_tag': 'Success', 'value': value} if value else {'_tag': 'Failure'}
