@@ -261,6 +261,31 @@ for i in $(seq 1 24); do echo "$(cat visit-$i.code) $(cat visit-$i)"; done`,
         outcomes.push({ id: "visits", lane: "N", status: "200", code: "woken" });
       }
 
+      // Frozen as an Orbit Agent from before QUIC left it. An ordinary wake brings its idle Conn Server up to date.
+      async function upgraded() {
+        const { id, container: name } = instance.laravel;
+        const unit = "/etc/systemd/system/conn-server.service";
+        const device = (...args: string[]) => exec(w, node, ["incus", "--project", "orbit-instances", "config", "device", ...args]);
+        const quic = () =>
+          at(instance.laravel, `pid=$(systemctl show --property=MainPID --value conn-server.service)
+test "$pid" -gt 0
+if grep -zFxq CONN_QUIC=0 /proc/$pid/environ; then echo off; else echo on; fi`);
+        const listen = device("get", name, "conn", "listen");
+        at(instance.laravel, `sed -i '/^\\[Service\\]$/a Environment=CONN_QUIC=0' ${unit}
+systemctl daemon-reload
+systemctl restart conn-server.service`);
+        device("remove", name, "conn-udp");
+        expect(quic()).toBe("off");
+        await power(id, "sleep");
+        expect(container(name).status).toBe("Frozen");
+        await power(id, "wake");
+        expect(device("get", name, "conn-udp", "listen")).toBe(listen.replace("tcp:", "udp:"));
+        expect(device("get", name, "conn", "listen")).toBe(listen);
+        expect(at(instance.laravel, `grep -c CONN_QUIC ${unit} || true`)).toBe("0");
+        await until("the idle Conn Server to restart", 90, () => quic() === "on", true);
+        outcomes.push({ id: "upgraded", lane: "N", status: "200", code: "woken" });
+      }
+
       // A Node without a grant neither puts it to sleep nor wakes it.
       function strangers() {
         const { id } = instance.laravel;
@@ -269,7 +294,7 @@ for i in $(seq 1 24); do echo "$(cat visit-$i.code) $(cat visit-$i)"; done`,
         refuse(["sleep", "wake"].map((action) => [403, "node_access.required", "POST", `/instances/${id}/${action}`, undefined, { as }]), () => show(id).power);
       }
 
-      for (const part of [refusals, served, repaired, seeds, bridges, environments, mail, visits, strangers]) await section(observations, part.name, part);
+      for (const part of [refusals, served, repaired, seeds, bridges, environments, mail, visits, upgraded, strangers]) await section(observations, part.name, part);
     }),
   900000,
 );

@@ -2295,6 +2295,45 @@ pub(super) fn ensure_ready(
     )
 }
 
+/// Reconciles the Conn Server of a container that a wake resumed: `node.converge` skips a frozen one, so it still runs
+/// as it was before an update of the node. A busy Conn Server joins the background sweep.
+pub(super) fn reconcile_resumed(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    conn_servers: &conn_guest::DeferredConnServerSet,
+) -> Result<(), String> {
+    reconcile_recorded(conn_servers, (project, name), || {
+        let outcome = reconcile_running_conn_server(s, project, name, id, false);
+        (outcome, container_run(project, name))
+    })
+    .map(drop)
+}
+
+/// Runs `reconcile` and records its outcome for the background sweep and the node's report.
+pub(super) fn reconcile_recorded(
+    conn_servers: &conn_guest::DeferredConnServerSet,
+    (project, name): (&str, &str),
+    reconcile: impl FnOnce() -> (Result<ConnServerReconcileOutcome, String>, Option<String>),
+) -> Result<ConnServerReconcileOutcome, String> {
+    let (outcome, run) = reconcile();
+    record_conn_server_outcome(
+        conn_servers,
+        project,
+        name,
+        outcome.as_ref().map_err(String::as_str),
+        run,
+    );
+    outcome
+}
+
+/// Before a wake boots a stopped container: its current unit and its `conn-udp` device.
+pub(super) fn prepare_boot(s: &roles::Settings, project: &str, name: &str) -> Result<(), String> {
+    migrate_stopped_unit(s, project, name)?;
+    backfill_udp(project, name)
+}
+
 fn ensure_ready_with(
     conn_servers: &conn_guest::DeferredConnServerSet,
     (project, name): (&str, &str),
@@ -2315,14 +2354,7 @@ fn ensure_ready_with(
         None => true,
         Some(_) => {
             // A frozen process can outlive a change to the host's active Conn Server.
-            let (outcome, run) = reconcile();
-            record_conn_server_outcome(
-                conn_servers,
-                project,
-                name,
-                outcome.as_ref().map_err(String::as_str),
-                run,
-            );
+            let outcome = reconcile_recorded(conn_servers, (project, name), reconcile);
             match outcome.map_err(unready)? {
                 // The service stopped between the wake and reconciliation probes.
                 ConnServerReconcileOutcome::NotRunning => true,
@@ -2363,7 +2395,7 @@ fn published_address(read: &incus::ExpandedInstance) -> Option<SocketAddrV4> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use orbit_agent::conn_guest::session_id;
 
     use super::*;
@@ -3864,7 +3896,7 @@ mod tests {
     }
 
     /// Runs [`SERVICE_ENVIRONMENT_SCRIPT`] against a live process that holds `quic` in its environment.
-    fn live_environment_is_current(quic: Option<&str>) -> bool {
+    pub(in super::super) fn live_environment_is_current(quic: Option<&str>) -> bool {
         use std::os::unix::fs::PermissionsExt as _;
         let root = "/opt/orbit-runtime";
         let mut server = std::process::Command::new("/bin/sleep");
