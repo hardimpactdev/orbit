@@ -16,6 +16,14 @@ pub struct NodeRequest {
     pub reply: NodeReply,
 }
 
+/// The longest protocol line `nats-server` takes (its default `max_control_line`, which Orbit's brokers keep). It closes
+/// the connection a longer one arrives on, and the Gateway's is shared.
+const MAX_CONTROL_LINE: usize = 4096;
+
+fn direct_get_subject(stream: &str) -> String {
+    format!("$JS.API.DIRECT.GET.{stream}")
+}
+
 /// A single response to the validated inbox. Only this module can choose its destination, except for a direct get
 /// ([`NodeReply::direct_get_to`]).
 pub struct NodeReply {
@@ -32,9 +40,16 @@ impl NodeReply {
         &self.inbox
     }
 
+    /// Whether the line that publishes a direct get on `stream` for `target` stays within [`MAX_CONTROL_LINE`], whatever
+    /// the size of its payload.
+    pub fn direct_get_fits(target: &str, stream: &str) -> bool {
+        let subject = direct_get_subject(stream);
+        format!("PUB {subject} {target} {}\r\n", u64::MAX).len() <= MAX_CONTROL_LINE
+    }
+
     /// Has `nats-server` itself send `target` the stored messages of `stream` that the direct get `request` names. The
-    /// caller must have checked that the node may read them and that `target` is in its own inbox
-    /// ([`subject::own_inbox`]).
+    /// caller must have checked that the node may read them, that `target` is in its own inbox ([`subject::own_inbox`])
+    /// and that the request fits ([`Self::direct_get_fits`]).
     pub async fn direct_get_to(
         &self,
         target: &str,
@@ -44,7 +59,7 @@ impl NodeReply {
         Ok(self
             .client
             .publish_with_reply(
-                format!("$JS.API.DIRECT.GET.{stream}"),
+                direct_get_subject(stream),
                 target.to_owned(),
                 serde_json::to_vec(request)?.into(),
             )

@@ -15,7 +15,7 @@ pub mod screenshots;
 
 use std::time::Duration;
 
-use crate::node_requests::{NodeRequest, NodeRequests};
+use crate::node_requests::{NodeReply, NodeRequest, NodeRequests};
 use async_nats::HeaderMap;
 use async_nats::jetstream::{
     self,
@@ -710,11 +710,12 @@ pub async fn answer(
         return status(object::FAILED);
     };
     if let Some(batch) = request.batch {
+        let bucket = object::in_bucket(prefix, node);
+        let stream = format!("OBJ_{bucket}");
         let target = request.inbox.as_deref().unwrap_or(msg.reply.inbox());
-        if !subject::own_inbox(node, target) {
+        if !subject::own_inbox(node, target) || !NodeReply::direct_get_fits(target, &stream) {
             return status(object::FAILED);
         }
-        let bucket = object::in_bucket(prefix, node);
         let Ok(info) = own_object(nats, &bucket, &request.name).await else {
             return status(object::MISSING);
         };
@@ -722,9 +723,7 @@ pub async fn answer(
             return status(object::END);
         };
         let window = window(&bucket, &info.nuid, from, batch, request.max_bytes);
-        msg.reply
-            .direct_get_to(target, &format!("OBJ_{bucket}"), &window)
-            .await?;
+        msg.reply.direct_get_to(target, &stream, &window).await?;
         return Ok(None);
     }
     match read_chunk(nats, prefix, node, &request).await {
@@ -834,18 +833,35 @@ mod tests {
         assert!(!subject::own_inbox("a", "alt.agent.b.orders"));
     }
 
-    /// Window targets outside node `a`'s inbox, or no single subject in it.
-    const REFUSED_TARGETS: [&str; 9] = [
-        "_INBOX.b.x1",
-        "_INBOX.a",
-        "_INBOX.ab.x1",
-        "_INBOX.a.*",
-        "_INBOX.a.>",
-        "alt.agent.b.orders",
-        "$JS.API.STREAM.DELETE.OBJ_alt-in-a",
-        "_R_.x",
-        "",
-    ];
+    /// A subject of `len` bytes in node `a`'s inbox.
+    fn inbox_of(len: usize) -> String {
+        format!("{:x<len$}", "_INBOX.a.")
+    }
+
+    /// The longest target whose direct get stays within the 4096 bytes `nats-server` takes as one line, with room for a
+    /// payload size of 20 digits.
+    fn longest_target() -> usize {
+        4096 - "PUB $JS.API.DIRECT.GET.OBJ_alt-in-a  \r\n".len() - 20
+    }
+
+    /// Window targets outside node `a`'s inbox, no single subject in it, or too long for a direct get.
+    fn refused_targets() -> Vec<String> {
+        let mut targets = [
+            "_INBOX.b.x1",
+            "_INBOX.a",
+            "_INBOX.ab.x1",
+            "_INBOX.a.*",
+            "_INBOX.a.>",
+            "alt.agent.b.orders",
+            "$JS.API.STREAM.DELETE.OBJ_alt-in-a",
+            "_R_.x",
+            "",
+        ]
+        .map(String::from)
+        .to_vec();
+        targets.extend([inbox_of(longest_target() + 1), inbox_of(8 * 1024)]);
+        targets
+    }
 
     /// What [`answer`] refuses a window for `target` with, as the request's `inbox` and as its bare reply subject.
     async fn refusals(nats: &async_nats::Client, target: &str) -> [Option<String>; 2] {
@@ -868,9 +884,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_window_for_a_subject_outside_the_nodes_inbox_fails() {
+    async fn a_window_for_a_refused_target_fails() {
         let state = AppState::offline().await;
-        for target in REFUSED_TARGETS {
+        for target in &refused_targets() {
             let failed = Some(object::FAILED.to_owned());
             assert_eq!(
                 refusals(&state.nats, target).await,
@@ -1310,8 +1326,8 @@ mod tests {
         assert_eq!(relay.live.violations(), Vec::<String>::new());
     }
 
-    /// A window for a subject outside the node's inbox fails on the reply subject before any direct get, the relay's own
-    /// metadata read included.
+    /// A window for a subject outside the node's inbox, or for one too long for a direct get, fails on the reply subject
+    /// before any direct get, the relay's own metadata read included. The Gateway keeps its connection.
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
     async fn live_nats_a_window_for_a_refused_target_dispatches_no_direct_get() {
@@ -1321,7 +1337,14 @@ mod tests {
         let mut own = relay.a.subscribe("_INBOX.a.>").await.unwrap();
         let mut stolen = relay.b.subscribe("_INBOX.b.>").await.unwrap();
         relay.b.flush().await.unwrap();
-        for target in REFUSED_TARGETS {
+        let connects = || {
+            let statistics = relay.live.gateway.statistics();
+            statistics
+                .connects
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let connected = connects();
+        for target in &refused_targets() {
             relay
                 .ask(&sent_to("dump-0001", target), "_INBOX.a.reply")
                 .await;
@@ -1340,17 +1363,35 @@ mod tests {
                 "{target:?}"
             );
         }
+        // A reply subject the node's own request had room for, but a direct get has not.
+        let long = inbox_of(longest_target() + 1);
+        relay.ask(&read("dump-0001", Some(8), None), &long).await;
+        let answer = soon(&mut own).await.unwrap();
+        assert_eq!(answer.subject.as_str(), long);
+        assert_eq!(
+            header(&answer, object::STATUS_HEADER).as_deref(),
+            Some(object::FAILED)
+        );
         relay.live.gateway.flush().await.unwrap();
         assert!(soon(&mut relay.gets).await.is_none());
         assert!(soon(&mut own).await.is_none());
         assert!(soon(&mut stolen).await.is_none());
 
-        // The same watch sees the direct gets of a window the relay grants.
-        relay
-            .ask(&sent_to("dump-0001", "_INBOX.a.chunks"), "_INBOX.a.reply")
-            .await;
+        // Windows the relay grants next, the longest target included, arrive over the same connection.
+        for target in ["_INBOX.a.chunks", &inbox_of(longest_target())] {
+            relay
+                .ask(&sent_to("dump-0001", target), "_INBOX.a.reply")
+                .await;
+            let chunk = soon(&mut own).await.unwrap();
+            assert_eq!(chunk.subject.as_str(), target);
+            assert_eq!(&chunk.payload[..], b"SELECT 1;");
+            let end = soon(&mut own).await.unwrap();
+            assert_eq!(end.subject.as_str(), target);
+            assert_eq!(end.status.map(|s| s.as_u16()), Some(204));
+        }
+        assert_eq!(connects(), connected);
         let windows = relay.windows().await;
-        assert_eq!(windows.len(), 1);
+        assert_eq!(windows.len(), 2);
         assert_eq!(windows[0].1, "_INBOX.a.chunks");
     }
 }
