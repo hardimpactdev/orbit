@@ -272,13 +272,20 @@ fn init_host_command_tracing() {
         .init();
 }
 
+/// Whether the crate behind a log `target` never writes secrets, whatever `RUST_LOG` asks for. At trace level Bollard
+/// logs full container configuration and response bodies, and tungstenite logs handshakes with their bearer and every
+/// frame.
+#[cfg(target_os = "linux")]
+fn logs_no_secrets(target: &str) -> bool {
+    !target.starts_with("bollard") && !target.starts_with("tungstenite")
+}
+
 #[cfg(target_os = "linux")]
 fn init_service_tracing() {
     use tracing_subscriber::prelude::*;
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    // Bollard can log full container configuration and response bodies at trace level.
-    let safe = tracing_subscriber::filter::filter_fn(|meta| !meta.target().starts_with("bollard"));
+    let safe = tracing_subscriber::filter::filter_fn(|meta| logs_no_secrets(meta.target()));
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
@@ -838,6 +845,19 @@ mod tests {
             }, Duration::from_millis(20), Duration::from_millis(5)) => panic!("unexpected completion"),
         }
         assert_eq!(attempts, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn devices_wiring_service_logs_never_carry_a_relay_handshake() {
+        for target in [
+            "tungstenite::handshake::client",
+            "tungstenite::protocol",
+            "bollard::docker",
+        ] {
+            assert!(!super::logs_no_secrets(target), "{target}");
+        }
+        assert!(super::logs_no_secrets("orbit_ai_forwarder::devices"));
     }
 
     #[test]

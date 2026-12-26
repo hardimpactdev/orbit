@@ -424,6 +424,9 @@ async fn a_guarded_container_without_its_policy_is_refused_and_an_unrestricted_o
 #[path = "annotation_door_tests.rs"]
 mod annotation_door;
 
+#[path = "devices_door_tests.rs"]
+mod devices_door;
+
 #[tokio::test]
 async fn proxy_identity_refusal_logs_peer_claim_and_reason_without_credential() {
     use tracing_subscriber::fmt::writer::{MakeWriter as _, MakeWriterExt as _};

@@ -13,7 +13,8 @@ enum Permissions {
         )
     }
 
-    /// Whether the login session shows the lock screen.
+    /// Whether the login session shows the lock screen. Also true behind a sleeping display
+    /// that needs no password: see `ScreenLockReporter`.
     static func screenLocked() -> Bool {
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
         return (session["CGSSessionScreenIsLocked"] as? Bool) ?? false

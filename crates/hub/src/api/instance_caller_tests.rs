@@ -1160,3 +1160,257 @@ mod delivery {
         .await;
     }
 }
+
+const DEVICE_NODES: &str = "/api/v1/devices/nodes";
+
+fn token_of(node: &str, scope: &str) -> String {
+    format!("/api/v1/nodes/{node}/devices/token?scope={scope}")
+}
+
+/// An online Mac at `ip` with these device switches.
+async fn mac(name: &str, ip: &str, devices: Option<bool>, agents: Option<bool>) {
+    db::insert_node(name, ip, &[], Utc::now()).await.unwrap();
+    db::node_settings::set_platform(name, "macos")
+        .await
+        .unwrap();
+    db::access::set_address(name, Some(ip)).await.unwrap();
+    switches(name, devices, agents).await;
+    crate::presence::test_heartbeat(name, Utc::now())
+        .await
+        .unwrap();
+}
+
+async fn switches(name: &str, devices: Option<bool>, agents: Option<bool>) {
+    let settings = orbit_proto::RoleSettings {
+        devices,
+        devices_allow_agents: agents,
+        ..Default::default()
+    };
+    db::node_settings::set_settings(name, &settings)
+        .await
+        .unwrap();
+}
+
+/// [`vouching_fleet`] with `mini`, a Mac `sabre` has a grant to and whose devices agents may use.
+async fn device_fleet(app: &Application) -> Fleet {
+    let f = vouching_fleet(app).await;
+    mac("mini", "10.44.0.9", Some(true), Some(true)).await;
+    let now = Utc::now();
+    assert!(db::access::add_grant("sabre", "mini", now).await.unwrap());
+    f
+}
+
+/// The answer is the documented refusal `expected`, read as the host's door reads it.
+fn device_refused(answer: &(StatusCode, Value), expected: &orbit_hub_shared_operations::ErrorCode) {
+    use orbit_hub_operations::node_devices_token as token_op;
+    use orbit_hub_shared_operations::Reply;
+
+    let body = answer.1.to_string();
+    let Ok(Reply::Refusal(code, _)) = token_op::decode(answer.0.as_u16(), body.as_bytes()) else {
+        panic!("expected {}: {} {body}", expected.code, answer.0);
+    };
+    assert_eq!(code, expected, "{body}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn devices_vouch_discovery_names_only_the_macs_agents_may_use(app: Application) {
+    let f = device_fleet(&app).await;
+    let now = Utc::now();
+    for (name, ip, devices, agents) in [
+        ("agents-off", "10.44.0.61", Some(true), Some(false)),
+        ("agents-unset", "10.44.0.62", Some(true), None),
+        ("simulators-off", "10.44.0.63", Some(false), Some(true)),
+        ("offline", "10.44.0.64", Some(true), Some(true)),
+    ] {
+        mac(name, ip, devices, agents).await;
+        assert!(db::access::add_grant("sabre", name, now).await.unwrap());
+    }
+    mac("ungranted", "10.44.0.65", Some(true), Some(true)).await;
+    // Hub authority reaches every node as the host, and adds nothing for an Instance.
+    let serving = crate::api::tests::SERVING_NODE;
+    assert!(db::access::add_grant("sabre", serving, now).await.unwrap());
+    let state = app.resolve::<AppState>().await;
+    let report = serde_json::from_value(json!({
+        "node": "mini", "observed_at": now, "roles": {}, "tools": {}, "settings": "",
+        "reboot_required": false, "devices": {"ios": "ready", "android": "android_sdk_missing"},
+    }))
+    .unwrap();
+    assert!(state.node_states.record(report, now));
+    crate::presence::test_go_offline(&state, "offline", Utc::now()).await;
+
+    let (status, answer) = send(&app, Method::GET, DEVICE_NODES, f.vouched(f.shop)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer,
+        json!({"data": {"nodes": [
+            {"name": "mini", "platforms": {"ios": "ready", "android": "android_sdk_missing"}},
+            {"name": "offline", "platforms": {"ios": "offline", "android": "offline"}},
+        ]}})
+    );
+    // A caller that is no Instance gets no list here, whatever it may read elsewhere.
+    let host = send(&app, Method::GET, DEVICE_NODES, Call::default()).await;
+    assert_eq!(
+        code(&host),
+        (StatusCode::FORBIDDEN, "devices.agent_refused".into())
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn devices_vouch_signs_an_agent_token_for_the_host_address_only(app: Application) {
+    use orbit_proto::remote_control::{DeviceScope, verify_device};
+
+    let f = device_fleet(&app).await;
+    let uri = token_of("mini", "agent");
+    let (status, answer) = send(&app, Method::POST, &uri, f.vouched(f.shop)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["data"]["url"], "http://10.44.0.9:3790");
+    let public = app
+        .resolve::<AppState>()
+        .await
+        .nats_keys
+        .remote_control_public_key();
+    let token = answer["data"]["token"].as_str().unwrap();
+    let claims = verify_device(token, &public, "mini", Utc::now().timestamp()).unwrap();
+    assert_eq!(claims.scope, DeviceScope::Agent);
+    assert_eq!(
+        (claims.node.as_str(), claims.wireguard_ip.as_str()),
+        ("sabre", "10.44.0.10")
+    );
+    assert_eq!(claims.exp - claims.iat, 60);
+
+    // An Instance gets no scope of a person, and the host gets none of an agent.
+    for scope in ["read", "operate"] {
+        refused(
+            &send(
+                &app,
+                Method::POST,
+                &token_of("mini", scope),
+                f.vouched(f.shop),
+            )
+            .await,
+        );
+    }
+    let host = send(&app, Method::POST, &uri, Call::default()).await;
+    device_refused(
+        &host,
+        &orbit_hub_operations::node_devices_token::AGENT_REFUSED,
+    );
+    let operate = token_of("mini", "operate");
+    let host = send(&app, Method::POST, &operate, Call::default()).await;
+    assert_eq!(host.0, StatusCode::OK, "a person on the host keeps access");
+}
+
+/// Every operation asks again, so each change below ends access at the next one.
+#[laravel::test(app = crate::app::testing)]
+async fn devices_vouch_rechecks_the_grant_and_the_switches(app: Application) {
+    use orbit_hub_operations::node_devices_token as token_op;
+    use orbit_hub_shared_operations::NODE_ACCESS_REQUIRED;
+
+    let f = device_fleet(&app).await;
+    let ask = async |node: &str| {
+        send(
+            &app,
+            Method::POST,
+            &token_of(node, "agent"),
+            f.vouched(f.shop),
+        )
+        .await
+    };
+    assert_eq!(ask("mini").await.0, StatusCode::OK);
+    switches("mini", Some(true), Some(false)).await;
+    device_refused(&ask("mini").await, &token_op::AGENTS_NOT_ALLOWED);
+    switches("mini", Some(false), Some(true)).await;
+    device_refused(&ask("mini").await, &token_op::UNAVAILABLE);
+    switches("mini", Some(true), Some(true)).await;
+    assert_eq!(ask("mini").await.0, StatusCode::OK);
+
+    let now = Utc::now();
+    let serving = crate::api::tests::SERVING_NODE;
+    assert!(db::access::add_grant("sabre", serving, now).await.unwrap());
+    assert!(db::access::remove_grant("sabre", "mini").await.unwrap());
+    device_refused(&ask("mini").await, &NODE_ACCESS_REQUIRED);
+    // Hub authority admits the host, so only the Instance's own check stands here. It does not tell the two apart.
+    device_refused(&ask("no-such-mac").await, &NODE_ACCESS_REQUIRED);
+    assert!(db::access::add_grant("sabre", "mini", now).await.unwrap());
+
+    let state = app.resolve::<AppState>().await;
+    crate::presence::test_go_offline(&state, "mini", Utc::now()).await;
+    device_refused(&ask("mini").await, &token_op::OFFLINE);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn devices_vouch_refuses_an_instance_its_host_cannot_vouch_for(app: Application) {
+    use db::instances::{self, power, status};
+
+    let f = device_fleet(&app).await;
+    let token = token_of("mini", "agent");
+    let routes = [(Method::GET, DEVICE_NODES), (Method::POST, token.as_str())];
+    let forged =
+        orbit_ai_forwarder::node_proof(&nkeys::KeyPair::new_user(), &f.prefix, "sabre").unwrap();
+    for (method, uri) in &routes {
+        for proof in [None, Some(forged.clone())] {
+            let call = Call {
+                instance: Some(f.shop.to_string()),
+                proof,
+                ..Call::default()
+            };
+            refused(&send(&app, method.clone(), uri, call).await);
+        }
+        // `secret` runs on `shark`.
+        refused(&send(&app, method.clone(), uri, f.vouched(f.secret)).await);
+    }
+
+    // The Instance moves to another host, then back.
+    let place = async |node: &str| {
+        db::sql("UPDATE instances SET node = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(f.shop)
+            .bind(node)
+            .update()
+            .await
+            .unwrap();
+    };
+    place("shark").await;
+    for (method, uri) in &routes {
+        refused(&send(&app, method.clone(), uri, f.vouched(f.shop)).await);
+    }
+    place("sabre").await;
+    for (method, uri) in &routes {
+        let answer = send(&app, method.clone(), uri, f.vouched(f.shop)).await;
+        assert_eq!(answer.0, StatusCode::OK);
+    }
+    instances::set_power(f.shop, power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    for (method, uri) in &routes {
+        refused(&send(&app, method.clone(), uri, f.vouched(f.shop)).await);
+    }
+    instances::set_power(f.shop, power::AWAKE, Utc::now())
+        .await
+        .unwrap();
+    instances::set_status(f.shop, status::DESTROYING, Utc::now())
+        .await
+        .unwrap();
+    for (method, uri) in &routes {
+        refused(&send(&app, method.clone(), uri, f.vouched(f.shop)).await);
+    }
+}
+
+/// A Mac vouches for its VMs' annotations, not for devices. Its VMs do not use this route.
+#[laravel::test(app = crate::app::testing)]
+async fn devices_vouch_admits_a_linux_host_only(app: Application) {
+    let f = device_fleet(&app).await;
+    db::sql("DELETE FROM node_roles WHERE node = 'sabre'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    db::node_settings::set_platform("sabre", "macos")
+        .await
+        .unwrap();
+    let annotations = send(&app, Method::GET, T1, f.vouched(f.shop)).await;
+    assert_eq!(annotations.0, StatusCode::OK, "{}", annotations.1);
+    refused(&send(&app, Method::GET, DEVICE_NODES, f.vouched(f.shop)).await);
+    let token = token_of("mini", "agent");
+    refused(&send(&app, Method::POST, &token, f.vouched(f.shop)).await);
+}

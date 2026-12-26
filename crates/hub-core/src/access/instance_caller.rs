@@ -1,13 +1,13 @@
-//! Instance callers: annotation calls a host node vouches for one of its Instances.
+//! Instance callers: annotation and device calls a host node vouches for one of its Instances.
 //!
-//! The host's annotation door forwards a guest's call as the host node, with the node's forwarding proof
+//! The host's services door forwards a guest's call as the host node, with the node's forwarding proof
 //! ([`orbit_ai_forwarder::NODE_PROOF`]) and `X-Orbit-Instance: <id>`. Such a call is an Instance caller, admitted only
 //! when all hold, else `403 instance_caller.refused`:
 //!
 //! - exactly one well-formed header: a positive decimal without sign or leading zero;
 //! - the WireGuard caller node signed the forwarding proof, the same check the model relay makes ([`forwarder`]);
 //! - the Instance exists and runs on that node;
-//! - the route is an annotation route ([`ROUTES`]).
+//! - the route is an annotation route ([`ROUTES`]), or a device route ([`DEVICE_ROUTES`]) from a Linux host.
 //!
 //! The header only narrows. The call still acts as its node ([`super::Caller`]) under every access check that node
 //! meets, and the handlers narrow it further to the Instance ([`InstanceCaller`]). A header the Hub cannot vouch
@@ -37,6 +37,10 @@ pub const ROUTES: &[&str] = &[
     "annotation:screenshot:upload",
     "annotation:screenshot:download",
 ];
+
+/// The device operations an Instance caller on a Linux host may reach: discovery, and the token its host spends on the
+/// Mac for one operation. A macOS host vouches for no device call: its VMs use no other Mac's devices.
+pub const DEVICE_ROUTES: &[&str] = &["devices:node-list", "devices:node-token"];
 
 /// The Instance a call is narrowed to, set beside [`super::Caller`] for an admitted Instance caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,7 +126,8 @@ pub async fn vouch(
     let Some(node) = node else {
         return Err(refused());
     };
-    if !operation.is_some_and(|op| ROUTES.contains(&op)) {
+    let devices = operation.is_some_and(|op| DEVICE_ROUTES.contains(&op));
+    if !devices && !operation.is_some_and(|op| ROUTES.contains(&op)) {
         return Err(refused());
     }
     let proof = match headers
@@ -135,6 +140,10 @@ pub async fn vouch(
         _ => return Err(refused()),
     };
     if !forwarder(prefix, node, proof).await? {
+        return Err(refused());
+    }
+    // Only a Linux node holds the role, so it tells the two kinds of forwarder apart.
+    if devices && !db::access::has_active_role(node, "app-dev").await? {
         return Err(refused());
     }
     let Some(instance) = db::instances::get(instance_id).await? else {

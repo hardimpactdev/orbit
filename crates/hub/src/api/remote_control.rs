@@ -1,5 +1,6 @@
 //! Host tokens use `Scope::Node` admission and the target Mac’s explicit opt-in. `devices:node-token` issues the
-//! device relay's tokens the same way, for a Mac with Simulators on, whether Screen is on or off.
+//! device relay's tokens the same way, for a Mac with Simulators on, whether Screen is on or off. For a vouched Instance
+//! it issues `agent` tokens only, and `devices:node-list` names the Macs that Instance's agents may use.
 //!
 //! `POST /api/v1/instances/{instance}/remote-control/token` (`remote-control:token`): a short-lived Remote Control
 //! connect token for a macOS `VMPal` Instance ([`orbit_hub_core::remote_control`]).
@@ -18,20 +19,24 @@ use axum::{
 };
 use laravel::container::Inject;
 use orbit_hub_operations::{
-    DeviceToken, RemoteControlToken, node_devices_token as devices_op,
+    AgentDeviceNode, AgentDeviceNodes, DeviceToken, RemoteControlToken,
+    node_devices_list as devices_list_op, node_devices_token as devices_op,
     node_remote_control_token as node_op,
     remote_control_token::{
         self as token_op, LIFECYCLE_CONFLICT, UNAVAILABLE, UNSUPPORTED_PLATFORM,
     },
 };
 
-use orbit_hub_core::remote_control::Token;
+use orbit_hub_core::{converge, remote_control::Token};
 use orbit_proto::device_relay::DeviceScope;
 
 use super::{ApiError, ApiResult, defined_answer};
 use crate::{
     AppState,
-    access::Caller,
+    access::{
+        Caller,
+        instance_caller::{self, InstanceCaller},
+    },
     db::{self, instances as idb},
 };
 
@@ -43,6 +48,8 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.http_only(node_op::OPERATION.name);
     route.defined(&devices_op::OPERATION, issue_devices);
     route.http_only(devices_op::OPERATION.name);
+    route.defined(&devices_list_op::OPERATION, list_agent_devices);
+    route.http_only(devices_list_op::OPERATION.name);
 }
 
 async fn issue(
@@ -131,11 +138,22 @@ struct DeviceQuery {
     scope: String,
 }
 
-/// A device token for a granted viewer. An `agent` token is only for an authenticated Instance, and no route vouches
-/// for one here yet, so every caller is refused whatever the Mac's `devices_allow_agents` says.
+fn agent_refused(detail: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        devices_op::AGENT_REFUSED.code,
+        detail,
+    )
+}
+
+/// A device token for a granted viewer, or an `agent` token for a vouched Instance. Neither gets the other's scope.
+///
+/// The Instance's host asks before every device operation, so the answer rests on the grant and the switches as they
+/// are now. The token names the host and its address: the Instance never holds it.
 async fn issue_devices(
     state: Inject<AppState>,
     Extension(caller): Extension<Caller>,
+    instance: Option<Extension<InstanceCaller>>,
     Path(name): Path<String>,
     query: Result<Query<DeviceQuery>, QueryRejection>,
 ) -> ApiResult<Response> {
@@ -143,11 +161,21 @@ async fn issue_devices(
         .ok()
         .and_then(|Query(query)| DeviceScope::parse(&query.scope))
         .ok_or_else(|| ApiError::validation("scope", "Send one scope: read, operate or agent."))?;
-    if scope == DeviceScope::Agent {
+    let agent = scope == DeviceScope::Agent;
+    if agent != instance.is_some() {
+        return Err(if agent {
+            agent_refused("Only an authenticated Instance gets an agent token.")
+        } else {
+            instance_caller::refused()
+        });
+    }
+    // Admission also accepts Hub authority, which no Instance inherits. Checked before the target is read, so a node
+    // the host has no grant to answers like one that does not exist.
+    if agent && !db::access::has_grant(&caller.node, &name).await? {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            devices_op::AGENT_REFUSED.code,
-            "Only an authenticated Instance gets an agent token.",
+            "node_access.required",
+            "Node access is required.",
         ));
     }
     let target = db::get_node(&name)
@@ -166,6 +194,13 @@ async fn issue_devices(
             "The Mac needs Simulators enabled and a WireGuard address.",
         )
     })?;
+    if agent && !target.settings.offers_devices_to_agents() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            devices_op::AGENTS_NOT_ALLOWED.code,
+            "The Mac does not allow agents to use its devices.",
+        ));
+    }
     if !state.presence.is_online(&target.name) {
         return Err(ApiError::conflict(
             devices_op::OFFLINE.code,
@@ -189,6 +224,42 @@ async fn issue_devices(
         &devices_op::OPERATION,
         200,
         devices_op::to_body(&answer),
+    ))
+}
+
+/// The Macs whose devices a vouched Instance's agents may use. Everything else about the fleet stays out of the answer.
+async fn list_agent_devices(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    instance: Option<Extension<InstanceCaller>>,
+) -> ApiResult<Response> {
+    if instance.is_none() {
+        return Err(agent_refused(
+            "Only an authenticated Instance lists agent devices.",
+        ));
+    }
+    let (granted, _) = db::access::grants_of(&caller.node).await?;
+    let mut nodes = Vec::new();
+    for name in granted {
+        let Some(node) = db::get_node(&name).await? else {
+            continue;
+        };
+        if node.platform != "macos"
+            || node.wireguard_ip.is_none()
+            || !node.settings.offers_devices_to_agents()
+        {
+            continue;
+        }
+        let reported = state.node_states.reported(&name);
+        let platforms =
+            converge::device_platforms(&node, state.presence.of(&node), reported.as_ref())
+                .unwrap_or_default();
+        nodes.push(AgentDeviceNode { name, platforms });
+    }
+    Ok(defined_answer(
+        &devices_list_op::OPERATION,
+        200,
+        devices_list_op::to_body(&AgentDeviceNodes { nodes }),
     ))
 }
 

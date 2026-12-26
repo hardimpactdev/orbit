@@ -1105,25 +1105,59 @@ pub(crate) mod fake {
     /// A private, non-loopback IPv4 address of this host that stands in for the Orbit tunnel address, with its
     /// interface. Loopback cannot stand in: VMPal's forward holds `127.0.0.1` on the same port.
     ///
-    /// The tests prove a closed endpoint by its refusal, so the first private address that refuses a port nothing holds
-    /// is taken, whatever order the host lists its interfaces in. A host's own WireGuard tunnel address may drop such a
-    /// connection instead; only when every private address does is the first one taken.
+    /// The tests carry connections over the address and prove a closed endpoint by its refusal, so the first private
+    /// address that does both is taken, whatever order the host lists its interfaces in. A host's own WireGuard tunnel
+    /// address may drop a connection to a closed port, and a firewall may withhold connections to an open one. When no
+    /// address does both, one that refuses is taken, else the first, and the tests that need more fail: the message says
+    /// why.
     pub(crate) fn stand_in() -> Option<(String, Ipv4Addr)> {
         let private: Vec<_> = interfaces()
             .into_iter()
             .filter(|(_, addr)| addr.is_private())
             .collect();
-        let found = private
-            .iter()
-            .find(|(_, addr)| refuses_a_closed_port(*addr))
-            .or(private.first())
-            .cloned();
+        let refusing = || {
+            private
+                .iter()
+                .filter(|(_, addr)| refuses_a_closed_port(*addr))
+        };
+        if let Some(usable) = refusing().find(|(_, addr)| accepts(*addr)) {
+            return Some(usable.clone());
+        }
+        let found = refusing().next().or(private.first()).cloned();
         if found.is_none() {
             eprintln!(
                 "no private IPv4 address on this host: the route proof needs one and is skipped"
             );
+        } else {
+            eprintln!(
+                "none of this host's private addresses {private:?} both accepts a connection to this test binary and \
+                 refuses a closed port: check the host's firewall (macOS's Application Firewall withholds connections \
+                 to an unsigned binary)"
+            );
         }
         found
+    }
+
+    /// Whether a listener of this process on `addr` gets a connection made to it. A firewall can complete the handshake
+    /// and still withhold the connection from the listener, so only the accept counts.
+    pub(crate) fn accepts(addr: Ipv4Addr) -> bool {
+        let accepted = || -> std::io::Result<bool> {
+            let listener = TcpListener::bind((addr, 0))?;
+            listener.set_nonblocking(true)?;
+            let _client = TcpStream::connect_timeout(&listener.local_addr()?, FREE_WAIT)?;
+            let deadline = Instant::now() + FREE_WAIT;
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok(_) => return Ok(true),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(false)
+        };
+        accepted().unwrap_or(false)
     }
 
     /// Whether `addr` refuses a connection to a port that was just bound there and released.
@@ -2588,7 +2622,8 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
-        // Pick two distinct bindable IPv4 addresses separate from FakeGuest's 127.0.0.1.
+        // Pick two distinct bindable IPv4 addresses separate from FakeGuest's 127.0.0.1, those that accept connections
+        // first. An address a firewall filters is still used when there is no other: the test then fails, never skips.
         let pair = if StdListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).is_ok()
             && StdListener::bind((Ipv4Addr::new(127, 0, 0, 3), 0)).is_ok()
         {
@@ -2601,6 +2636,7 @@ mod tests {
                 .collect();
             addrs.sort();
             addrs.dedup();
+            addrs.sort_by_cached_key(|ip| !accepts(*ip));
             (addrs.len() >= 2).then(|| (addrs[0], addrs[1]))
         };
         let Some((addr_a, addr_b)) = pair else {

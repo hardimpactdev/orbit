@@ -62,9 +62,9 @@ fn hub_host_appears_beside_vm_and_closes_when_removed(cx: &mut TestAppContext) {
         .unwrap();
     cx.update(|cx| {
         panel.update(cx, |p, cx| {
-            assert_eq!(p.vm.selected.as_ref().unwrap().key(), "node:mini");
+            assert_eq!(p.vm.selected_key().unwrap(), "node:mini");
             p.set_screen_candidates(vec![vm_candidate(&rt)], cx);
-            assert!(p.vm.selected.is_none() && p.vm.stream.is_none());
+            assert!(p.vm.selected_key().is_none() && !p.has_active_stream());
         })
     });
 }

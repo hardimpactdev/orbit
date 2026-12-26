@@ -2,26 +2,44 @@ sequenceDiagram
   %% command: devices:node-token
   %% kind: devices.node_token
   autonumber
+  %% lane I icon=terminal pill=agent tone=gray
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
-  participant C as HTTP<br/>API
+  participant I as Linux Instance<br/>Conn Server
+  participant C as HTTP API<br/>viewer · Orbit-services door
   participant G as Hub<br/>orbit-hub
   participant D as Database<br/>Hub records
   participant T as Mac<br/>device relay
+  opt an agent in a Linux Instance
+    I->>C: Send one typed operation to its host's door<br/>POST http://<bridge>:8319/api/v1/devices/nodes/{node}
+    %%> Request:
+    %%> - one device relay frame: inventory, session, action, screenshot or close
+    %%> - the door authenticates the Instance's credential against the container that sent it and parses the frame (`400 devices.request_invalid`)
+    %%> - an operation on an open session waits until the ones before it are done
+    %%> - once its turn has come, the door checks the credential again and asks for an `agent` token, for every operation. Nothing waits between that permission and the Mac.
+  end
   C->>G: Request one device connection<br/>POST /api/v1/nodes/{node}/devices/token?scope=...
   %%> Request:
   %%> - HTTP only, with no body. No MCP tool receives a token.
-  %%> - `scope` is `read` (list devices, watch a running one), `operate` (also start and control them) or `agent`
-  Note over G: Authenticate the WireGuard peer and check node access
+  %%> - `scope` is `read` (list devices, watch a running one), `operate` (also start and control them) or `agent` (the same for a vouched Instance)
+  %%> - the door asks as the host node, with its node proof and `X-Orbit-Instance: <id>`, and forwards none of the guest's headers
+  Note over G: Authenticate the WireGuard peer, vouch for the Instance and check node access
   alt unknown peer, forbidden origin or missing grant
     G--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required
+  else an Instance its node cannot vouch for
+    G--xC: 403 instance_caller.refused
+    %%> - bad proof, a macOS host, or an Instance that is not active and awake on that host
   else missing or unknown scope
     G--xC: 422 validation.failed
-  else agent scope
+  else agent scope without an Instance
     G--xC: 403 devices.agent_refused
-    %%> - reserved for an authenticated Instance its node vouches for. No route vouches for one yet, so every caller is refused, whatever `devices_allow_agents` says.
-  else read or operate with a grant to the node or Hub authority
+  else read or operate for an Instance
+    G--xC: 403 instance_caller.refused
+  else agent scope without a direct grant from the host to the node
+    G--xC: 403 node_access.required
+    %%> - Hub authority on the host does not stand in, and an unknown node answers the same
+  else caller may ask for this scope
     G->>D: Read the target node and viewer address
     D-->>G: Node records
     alt unknown target with Hub authority
@@ -31,6 +49,8 @@ sequenceDiagram
     else Simulators off or no target WireGuard address
       G--xC: 409 devices.unavailable
       %%> - Remote Control on does not open devices, and Remote Control off does not close them.
+    else agent scope and devices_allow_agents off
+      G--xC: 403 devices.agents_not_allowed
     else Mac not online
       G--xC: 409 node.offline
     else viewer has no registered WireGuard address
@@ -40,13 +60,21 @@ sequenceDiagram
     else online Mac with Simulators on
       Note over G: Sign v2 claims with the Remote Control Ed25519 key
       %%> What it does:
-      %%> - Signs target_node, viewer node and wireguard_ip, the requested scope, iat, exp and a fresh single-use jti. The token lasts 60 seconds.
+      %%> - Signs target_node, viewer node and wireguard_ip, the requested scope, iat, exp and a fresh single-use jti. The token lasts 60 seconds. For an Instance the viewer is its host.
       %%> - A Remote Control verifier refuses these scopes and the device verifier refuses `control`, so neither token opens the other service.
       %%> - No Operation or node contact. The last platform report does not determine access.
       G-->>C: 200 no-store<br/>data.token · data.expires_at · data.url
       %%> Result:
       %%> - Connect to port 3790 on the target node's WireGuard address. The shared contract `device_relay` holds the path and the typed requests: inventory, session, action, screenshot and close. The relay forwards nothing else.
       C->>T: Open the relay with the token
+      %%> What the door does:
+      %%> - Spends a token to open a connection for `inventory` and `session`, from the host's WireGuard address. It keeps the connection of a session, and drops the token of an operation on an open session.
+      %%> - Accepts only port 3790 on the IPv4 address the Hub named
+      T-->>C: One typed reply
+      opt an agent in a Linux Instance
+        C-->>I: 200 the typed reply<br/>no token or address
+        %%> - The Instance gets the door's own session ID, which works for that Instance and Mac only.
+      end
       opt grant lost, identity changed or node removed
         G->>T: remote_control.drop_peer with the viewer's WireGuard address
         %%> - Sent whichever of Remote Control and Simulators is on. The Mac ends that peer's connections and refuses it for 70 seconds.
@@ -56,4 +84,8 @@ sequenceDiagram
         %%> - The Mac ends `agent` connections only. `read` and `operate` connections and a live Remote Control viewer stay.
       end
     end
+  end
+  opt the door was refused
+    C--xI: The Hub's status and code, without details
+    %%> - The Instance's open sessions on that Mac end at once, with every operation not sent yet, so nothing continues once access returns.
   end

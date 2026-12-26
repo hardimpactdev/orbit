@@ -151,6 +151,31 @@ async fn proxy_merge_model_forwarding_disabled_keeps_annotation_routes() {
 }
 
 #[tokio::test]
+async fn devices_wiring_services_door_serves_devices_with_model_forwarding_disabled() {
+    let pair = Pair::start(false).await;
+    let guest = send(
+        pair.services,
+        "GET /api/v1/devices/nodes HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer instance-7.original\r\nX-Orbit-Instance: 8\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (mut hub, request) = pair.upstream().await;
+    assert!(request.starts_with("GET /api/v1/devices/nodes HTTP/1.1"));
+    assert!(request.contains("x-orbit-instance: 7\r\n"));
+    assert!(request.contains("x-orbit-model-forwarder: signed\r\n"));
+    assert_eq!(request.matches("x-orbit-instance").count(), 1);
+    assert!(!request.contains("original"));
+    let body = r#"{"data":{"nodes":[{"name":"mini","platforms":{}}]}}"#;
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    hub.write_all(reply.as_bytes()).await.unwrap();
+    let answer = response(guest).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.contains(r#""name":"mini""#), "{answer}");
+}
+
+#[tokio::test]
 async fn proxy_merge_separate_dialers() {
     let pair = Pair::start(false).await;
     let hub = pair.hub.local_addr().unwrap();
