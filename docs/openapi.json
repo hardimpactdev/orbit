@@ -28257,7 +28257,7 @@
                     "value": {
                       "error": {
                         "code": "conn.revoke_failed",
-                        "message": "Revoking the held Conn sessions failed. Repeat the request to finish revocation, or force it (Gateway authority) when the server is gone."
+                        "message": "Revoking the held Conn sessions failed. Repeat the request to finish revocation, or force it (Hub authority) when the server is gone."
                       }
                     }
                   }

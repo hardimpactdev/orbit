@@ -39,7 +39,7 @@ def signature(raw):
 def restart_hub(run):
     done = run.fleet.sh('gateway', 'systemctl restart orbit-hub.service', timeout=60)
     if done.returncode:
-        return f'gateway restart failed: {done.stderr.strip()[-240:]}'
+        return f'Hub restart failed: {done.stderr.strip()[-240:]}'
     run.fleet.wait_hub_ready()
     return None
 

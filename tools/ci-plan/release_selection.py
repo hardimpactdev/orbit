@@ -1126,7 +1126,7 @@ def _workflow(root, path, base, result):
 
 
 def _conn(root, paths, result, graph, older, generated_unchanged, unknown):
-    """Station and Conn, plus the shared contracts crates, through Conn's Cargo graphs."""
+    """Conn Server and Conn, plus the shared contracts crates, through Conn's Cargo graphs."""
     includes = surfaces.included_by(root)
     test_only = surfaces.test_readers(root)
     exporter_inputs = []

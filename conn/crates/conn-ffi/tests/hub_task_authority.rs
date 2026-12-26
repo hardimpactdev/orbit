@@ -108,7 +108,7 @@ fn expected(actions: &[&str], approval: Option<&str>) -> Value {
     json!({
         "power": "Awake",
         "setup": "Ready",
-        "station": "Usable",
+        "conn_server": "Usable",
         "available_actions": actions,
         "review_approval_id": approval,
     })

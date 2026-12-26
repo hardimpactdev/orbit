@@ -170,7 +170,7 @@ async function stageCandidates(w: World, guests: readonly Guest[]) {
   );
 }
 
-// Where every Gateway looks for GitHub, so that none can reach the real one. Nothing listens
+// Where every Hub looks for GitHub, so that none can reach the real one. Nothing listens
 // there until a proof starts proofs/fixtures/outside.py or github_app.py. A managed Hub
 // also publishes its own downloads.
 const github = "ORBIT_GITHUB_API_URL=http://127.0.0.1:8099";

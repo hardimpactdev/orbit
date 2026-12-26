@@ -633,7 +633,7 @@ if command -v visudo >/dev/null 2>&1; then
   fi
 fi
 
-# The node's NATS credentials, from the Gateway on stdin. node.add issues a new key on every run.
+# The node's NATS credentials, from the Hub on stdin. node.add issues a new key on every run.
 opt_real_dir "/etc/$p"
 install -d -m 0755 "/etc/$p"
 creds="/etc/$p/nats.nkey"

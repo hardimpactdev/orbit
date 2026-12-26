@@ -3667,7 +3667,7 @@ mod tests {
     #[test]
     fn valid_orders_round_trip_and_validate() {
         let conn_server = conn_server_order();
-        conn_server.validate().expect("station order valid");
+        conn_server.validate().expect("Conn Server order valid");
         let wire = serde_json::to_value(&conn_server).expect("serialize");
         assert!(
             wire.get("signed_cef_runtime").is_none(),
@@ -4074,7 +4074,7 @@ mod tests {
         };
         receipt
             .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
-            .expect("station receipt validates");
+            .expect("Conn Server receipt validates");
         let wire = serde_json::to_value(&receipt).expect("serialize");
         assert!(
             wire.get("signed_cef_runtime").is_none(),
@@ -4137,11 +4137,11 @@ mod tests {
         };
         cmd_receipt
             .validate_against(&cmd_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
-            .expect("commander receipt validates");
-        let cmd_wire = serde_json::to_value(&cmd_receipt).expect("serialize commander receipt");
+            .expect("Conn receipt validates");
+        let cmd_wire = serde_json::to_value(&cmd_receipt).expect("serialize Conn receipt");
         let cmd_keys: BTreeSet<&str> = cmd_wire
             .as_object()
-            .expect("commander receipt object")
+            .expect("Conn receipt object")
             .keys()
             .map(String::as_str)
             .collect();
@@ -4153,7 +4153,7 @@ mod tests {
                 .collect::<BTreeSet<_>>()
         );
         let cmd_back: AppSignReceipt =
-            serde_json::from_value(cmd_wire).expect("deserialize commander receipt");
+            serde_json::from_value(cmd_wire).expect("deserialize Conn receipt");
         assert_eq!(cmd_back, cmd_receipt);
 
         // Nested CEF host receipts validate only against a nested order, never across layouts.

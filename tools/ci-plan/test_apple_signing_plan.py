@@ -212,7 +212,7 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
-                "technician with current_releases",
+                "Orbit Agent with current_releases",
                 [rs.AGENT_LINUX, rs.AGENT_DARWIN],
                 [rs.AGENT_LINUX, rs.AGENT_DARWIN],
                 {
@@ -226,7 +226,7 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
-                "technician without current_releases (workflow-only edit where release-agent-darwin skips)",
+                "Orbit Agent without current_releases (workflow-only edit where release-agent-darwin skips)",
                 [rs.AGENT_DARWIN],
                 [],
                 {
@@ -268,7 +268,7 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
-                "Conn.icns affects station and commander only",
+                "Conn.icns affects Conn Server and Conn only",
                 [rs.CONN_SERVER_DARWIN, rs.CONN_MACOS],
                 [],
                 {

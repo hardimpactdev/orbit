@@ -1136,7 +1136,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
 
     def test_server_builds_check_out_the_whole_tree(self):
         """Every checkout that builds the Conn Server (its checks, the musl build, both release
-        builds, the Station archive, the signing inputs) takes the whole tree. A sparse checkout
+        builds, the Conn Server archive, the signing inputs) takes the whole tree. A sparse checkout
         implies --filter=blob:none, whose promisor fetch at checkout time has no retry, and a
         partial tree would also have to list each path package the server resolves outside
         conn/apps/server."""

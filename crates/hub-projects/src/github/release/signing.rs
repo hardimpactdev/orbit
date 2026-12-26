@@ -3348,7 +3348,7 @@ mod tests {
             inspection.get_product(SigningProduct::ConnServer).clone()
         else {
             panic!(
-                "expected station candidate: {:?}",
+                "expected Conn Server candidate: {:?}",
                 inspection.get_product(SigningProduct::ConnServer)
             );
         };
@@ -3361,7 +3361,7 @@ mod tests {
             inspection.get_product(SigningProduct::DarwinAgent).clone()
         else {
             panic!(
-                "expected technician candidate: {:?}",
+                "expected Orbit Agent candidate: {:?}",
                 inspection.get_product(SigningProduct::DarwinAgent)
             );
         };
@@ -3691,7 +3691,7 @@ mod tests {
         let ProductDiscovery::Candidate(cand) =
             inspection.get_product(SigningProduct::ConnServer).clone()
         else {
-            panic!("expected verified station candidate");
+            panic!("expected verified Conn Server candidate");
         };
         assert_eq!(
             inspection.get_product(SigningProduct::DarwinAgent),
@@ -4274,7 +4274,7 @@ mod tests {
                 assert_eq!(tech.run_id, 8001);
                 assert_eq!(tech.artifact_id, 9101);
             }
-            other => panic!("expected Technician candidate from COMMIT_A, got {other:?}"),
+            other => panic!("expected Orbit Agent candidate from COMMIT_A, got {other:?}"),
         }
         match inspection.get_product(SigningProduct::ConnServer) {
             ProductDiscovery::Candidate(conn_server) => {
@@ -4282,7 +4282,7 @@ mod tests {
                 assert_eq!(conn_server.run_id, 8000);
                 assert_eq!(conn_server.artifact_id, 9100);
             }
-            other => panic!("expected Station candidate from older COMMIT_B, got {other:?}"),
+            other => panic!("expected Conn Server candidate from older COMMIT_B, got {other:?}"),
         }
     }
 
@@ -4746,7 +4746,7 @@ mod tests {
                 assert_eq!(cand.artifact_id, 9902);
             }
             other => {
-                panic!("expected fresh Technician rerun candidate on attempt 2, got {other:?}")
+                panic!("expected fresh Orbit Agent rerun candidate on attempt 2, got {other:?}")
             }
         }
         assert_eq!(
@@ -5092,7 +5092,7 @@ mod tests {
                     "apple-signing-verified-conn-darwin-arm64-9500-1"
                 );
             }
-            other => panic!("expected verified Commander candidate from COMMIT_B, got {other:?}"),
+            other => panic!("expected verified Conn candidate from COMMIT_B, got {other:?}"),
         }
 
         // 2. Separate Conn watermark stops Conn scanning while Conn Server watermark stops
@@ -5483,7 +5483,7 @@ mod tests {
         assert_eq!(
             unpinned_inspection.get_product(SigningProduct::ConnMac),
             &ProductDiscovery::None,
-            "clean unpinned-bootstrap Commander build on COMMIT_A must return None without falling back to older COMMIT_B"
+            "clean unpinned-bootstrap Conn build on COMMIT_A must return None without falling back to older COMMIT_B"
         );
     }
 

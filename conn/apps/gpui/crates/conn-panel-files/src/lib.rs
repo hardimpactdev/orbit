@@ -4215,7 +4215,7 @@ mod tests {
             cx,
             &files,
             serde_json::json!({"annotate": {"x": 300, "y": 120, "sx": 140, "sy": 260,
-                "step": {"index": 1, "label": "200 OK"}, "lane": {"title": "Gateway"}}}),
+                "step": {"index": 1, "label": "200 OK"}, "lane": {"title": "Hub"}}}),
         );
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);

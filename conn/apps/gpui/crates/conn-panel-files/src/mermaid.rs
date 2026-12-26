@@ -1103,7 +1103,7 @@ A-xB: fail
         let anchor = annotate(json!({
             "x": 412.5, "y": -30, "sx": 120, "sy": 240,
             "step": {"index": 1, "label": "  200   OK ", "detail": "tool id"},
-            "lane": {"title": "Gateway", "sub": "Laravel API"},
+            "lane": {"title": "Hub", "sub": "Laravel API"},
         }))
         .expect("a click on a step");
         assert_eq!(
@@ -1122,7 +1122,7 @@ A-xB: fail
 
         let anchor = annotate(
             json!({"x": 1, "y": 2, "sx": 3, "sy": 4, "step": {"index": -1},
-            "lane": {"title": "Gateway"}}),
+            "lane": {"title": "Hub"}}),
         )
         .expect("a click on a lane");
         assert_eq!(anchor.step, None);
@@ -1166,7 +1166,7 @@ A-xB: fail
         let chart = Chart::read("docs/flows/tool/sync.mmd", STEPS);
         let anchor = annotate(json!({"x": 300, "y": 180, "sx": 5, "sy": 6,
             "step": {"index": 1, "label": "200 OK", "detail": "tool id"},
-            "lane": {"title": "Gateway", "sub": "Laravel API"}}))
+            "lane": {"title": "Hub", "sub": "Laravel API"}}))
         .expect("an anchor");
         let capture = capture(
             "diagram-ann-1".into(),
@@ -1198,7 +1198,7 @@ A-xB: fail
                 "kind": "tool.sync", "command": "tool:sync",
                 "step": {"number": 2, "label": "200 OK", "detail": "tool id", "line": 12,
                          "source": "GW-->>CLI: 200 OK<br/>tool id"},
-                "lane": {"title": "Gateway", "sub": "Laravel API"},
+                "lane": {"title": "Hub", "sub": "Laravel API"},
             }})
         );
 

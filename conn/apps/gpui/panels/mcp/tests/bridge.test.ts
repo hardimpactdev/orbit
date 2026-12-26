@@ -2829,8 +2829,8 @@ describe("review 4361 invariants", () => {
     const req = await live.fake.next("agentConnect");
     // Native config resolved hidden-b to b, opened replacement, then returned 502.
     live.handlers.connect!({ action: "connect", projectKey: "default", serverId: "b" });
-    req.reply({ status: 502, body: { error: "gateway lost reply" } });
-    await expect(reconnect).rejects.toThrow("gateway lost reply");
+    req.reply({ status: 502, body: { error: "Hub lost reply" } });
+    await expect(reconnect).rejects.toThrow("Hub lost reply");
 
     for (const args of [
       { serverId: "b", tool: "deploy" },
@@ -3270,8 +3270,8 @@ describe("review 4361 invariants", () => {
     const failA = handleToolCall("connect_server", { serverId: "a" }, store);
     const rFailA = await fake.next("agentConnect");
     live.handlers.agentConnect!(rFailA.body); // host opened replacement for A
-    rFailA.reply({ status: 502, body: { error: "gateway lost reply" } });
-    await expect(failA).rejects.toThrow("gateway lost reply");
+    rFailA.reply({ status: 502, body: { error: "Hub lost reply" } });
+    await expect(failA).rejects.toThrow("Hub lost reply");
 
     // B still runs with gen 1 in /one!
     await handleToolCall(
@@ -3332,8 +3332,8 @@ describe("review 4370 invariants", () => {
       const fail = handleToolCall("connect_server", { server: "B" }, store);
       const failReq = await live.fake.next("agentConnect");
       live.handlers.agentConnect!(failReq.body);
-      failReq.reply({ status: 502, body: { error: "gateway lost reply" } });
-      await expect(fail).rejects.toThrow("gateway lost reply");
+      failReq.reply({ status: 502, body: { error: "Hub lost reply" } });
+      await expect(fail).rejects.toThrow("Hub lost reply");
       await expect(
         handleToolCall("call_tool", { server: "B", tool: "deploy" }, store),
       ).rejects.toThrow("Nothing ran.");
@@ -3665,8 +3665,8 @@ describe("review 4378 invariants", () => {
       const fail = handleToolCall("connect_server", { server: "A" }, store);
       const failReq = await live.fake.next("agentConnect");
       live.handlers.agentConnect!(failReq.body); // opens A on host
-      failReq.reply({ status: 502, body: { error: "gateway lost reply" } });
-      await expect(fail).rejects.toThrow("gateway lost reply");
+      failReq.reply({ status: 502, body: { error: "Hub lost reply" } });
+      await expect(fail).rejects.toThrow("Hub lost reply");
       // Automatic post-502 catalog reload is still outstanding!
       const autoReload = await live.fake.next("servers");
 

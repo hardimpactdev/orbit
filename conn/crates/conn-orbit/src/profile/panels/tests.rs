@@ -932,7 +932,7 @@ async fn claims_refuse_ineligible_or_superseded_rows_without_writing() {
     assert_eq!(store.0.lock().unwrap().calls, [Get, Get, Get, Get]);
 }
 
-/// A gateway whose first PATCH conflicts after another writer changed the section.
+/// A Hub whose first PATCH conflicts after another writer changed the section.
 struct Racing {
     inner: Arc<Hub>,
     race: Mutex<Option<String>>,

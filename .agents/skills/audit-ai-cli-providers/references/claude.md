@@ -40,7 +40,7 @@ dev/cargo.sh run --locked -p orbit-core-yaml --features provider-releases --bin 
 (
   cd conn/apps/server
   tools/upkeep/claude-proof.sh --self-test
-  tools/upkeep/claude-proof.sh --from-rerun "$dir/claude-code.json" "$dir/claude-agent-sdk.json" "$STATION"
+  tools/upkeep/claude-proof.sh --from-rerun "$dir/claude-code.json" "$dir/claude-agent-sdk.json" "${CONN_SERVER:?}"
 )
 ```
 

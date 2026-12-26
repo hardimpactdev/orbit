@@ -3969,7 +3969,7 @@ pub async fn verify_retained_conn_server_signing(
         message: message.to_owned(),
     };
     let input_sha256 = Sha256Hex::parse(input_sha256).ok_or_else(|| {
-        SignError::ValidationFailed("Station signing input must be a SHA-256 digest".into())
+        SignError::ValidationFailed("Conn Server signing input must be a SHA-256 digest".into())
     })?;
     if operation.status != Status::Succeeded
         || operation.error.is_some()

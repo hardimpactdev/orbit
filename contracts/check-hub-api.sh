@@ -409,7 +409,7 @@ echo "   ok  $ios_name"
 
 [ "$negative" = 1 ] || {
   say "negative proofs skipped (--no-negative): 5j-5o run on their own with contracts/check-hub-negative.sh --routes <--keep-routes FILE>"
-  say "gateway API contract checks passed"
+  say "Hub API contract checks passed"
   exit 0
 }
 
@@ -662,4 +662,4 @@ exactly_failed 5i "$work/5i.log" published_conn_me_schema_matches_the_rust_wire_
 say "5j-5o. the real catalogue and Conn's real callers (contracts/check-hub-negative.sh)"
 "$repo/contracts/check-hub-negative.sh" --routes "$routes"
 
-say "gateway API contract checks passed"
+say "Hub API contract checks passed"

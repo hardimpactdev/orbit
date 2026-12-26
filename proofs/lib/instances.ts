@@ -39,7 +39,7 @@ export function repository(w: World, name: string) {
   return repositoryUrl(w, name);
 }
 
-// The gateway's own records, read beside the running Hub.
+// The Hub's own records, read beside the running Hub.
 export const records = (w: World, sql: string) =>
   JSON.parse(exec(w, "gateway", ["sqlite3", "-readonly", "-json", "/var/lib/orbit/hub.db", sql]) || "[]") as any[];
 

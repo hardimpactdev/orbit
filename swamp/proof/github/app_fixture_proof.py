@@ -277,7 +277,7 @@ def main() -> int:
     db_path = env_value(args.env, "ORBIT_DB")
     api_url = env_value(args.env, "ORBIT_GITHUB_API_URL")
     fixture_url = f"http://127.0.0.1:{FIXTURE_PORT}"
-    check("gateway points at the fixture GitHub", api_url == fixture_url, api_url)
+    check("the Hub points at the fixture GitHub", api_url == fixture_url, api_url)
     if api_url != fixture_url:
         return 1
 
