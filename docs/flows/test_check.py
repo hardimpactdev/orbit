@@ -166,29 +166,28 @@ class Renderer(unittest.TestCase):
 
 
 class Proofs(unittest.TestCase):
-    def run_check(self, specs: dict[str, str], listed: str, charts: set[str]) -> list[str]:
+    def run_check(self, catalog: str, listed: str, charts: set[str]) -> list[str]:
         with tempfile.TemporaryDirectory() as root:
-            proofs = Path(root) / 'proof'
-            for name, chart in specs.items():
-                spec = proofs / name
-                spec.parent.mkdir(parents=True, exist_ok=True)
-                spec.write_text(f'command: a:b\nchart: {chart}\ntarget: gateway\n')
-            uncharted = Path(root) / 'uncharted.txt'
+            run, uncharted = Path(root) / 'run.ts', Path(root) / 'uncharted.txt'
+            run.write_text(catalog)
             uncharted.write_text(listed)
-            with mock.patch.object(check, 'PROOFS', proofs), mock.patch.object(check, 'UNCHARTED', uncharted):
+            with mock.patch.object(check, 'CATALOG', run), mock.patch.object(check, 'UNCHARTED', uncharted):
                 return check.check_proofs(charts)
 
-    def test_a_spec_names_an_existing_chart_or_is_listed(self):
-        specs = {'node/add.cases.yaml': 'node/add', 'vault/manage.cases.yaml': 'vault/manage'}
-        self.assertEqual(self.run_check(specs, '# no chart yet\nvault/manage.cases.yaml\n', {'node/add'}), [])
-        found = self.run_check(specs, '', {'node/add'})
-        self.assertEqual(len(found), 1, found)
-        self.assertIn('swamp/proof/vault/manage.cases.yaml: chart vault/manage does not exist', found[0])
+    def test_a_proof_names_existing_or_listed_charts(self):
+        catalog = '{ test: "node/a", chart: "node/add", covers: [\n  "node/list",\n  "vault/manage",\n], seconds: 1 },'
+        charts = {'node/add', 'node/list'}
+        self.assertEqual(self.run_check(catalog, '# no chart yet\nvault/manage\n', charts), [])
+        for missing in ('node/add', 'node/list'):
+            found = self.run_check(catalog, 'vault/manage\n', charts - {missing})
+            self.assertEqual(len(found), 1, found)
+            self.assertIn(f'proofs/run.ts: chart {missing} does not exist', found[0])
+        self.assertIn('no proof names a chart', self.run_check('', '', charts)[0])
 
     def test_the_list_only_shrinks(self):
-        specs = {'node/add.cases.yaml': 'node/add'}
-        self.assertIn('now has chart node/add; remove the line', self.run_check(specs, 'node/add.cases.yaml\n', {'node/add'})[0])
-        self.assertIn('is not a proof spec', self.run_check(specs, 'gone/spec.cases.yaml\n', {'node/add'})[0])
+        catalog = '{ test: "node/a", chart: "node/add", seconds: 1 },'
+        self.assertIn('chart node/add exists now; remove the line', self.run_check(catalog, 'node/add\n', {'node/add'})[0])
+        self.assertIn('no proof names gone/chart', self.run_check(catalog, 'gone/chart\n', {'node/add'})[0])
 
 
 class Data(unittest.TestCase):

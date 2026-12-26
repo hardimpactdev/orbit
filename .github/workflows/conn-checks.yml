@@ -164,14 +164,6 @@ jobs:
             conn/apps/server/crates/conn-hub-api -> target
           shared-key: conn-hub-api-v3
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The inventory (2b, api-drift) reads Swamp's cases with the proof runner's YAML loader.
-      - name: Ensure PyYAML is available
-        if: inputs.hub_api
-        run: |
-          if ! python3 -c 'import yaml' 2>/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends python3-yaml
-          fi
       # Steps 0-4 and the 2b join of the router's catalogue, which it keeps for the next step.
       # Negative proofs 5a-5f, 5h and 5i stay in the full local run (contracts/check-hub-api.sh
       # without --no-negative); 5g runs in the contracts job.

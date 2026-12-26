@@ -5,8 +5,11 @@
 //! account owns the console. The switch is apart from Screen's: neither reads or changes the other's state. The order
 //! ([`Supervisor::converge`]) only saves the intent and stops what it turned off. One supervisor
 //! ([`Supervisor::run`]) does the rest and keeps retrying, so a Mac recovers without another order.
+//!
+//! Both tools listen on loopback only. The [`relay`] is the one way to them from another node.
 mod host;
 mod job;
+mod relay;
 #[cfg(test)]
 mod tests;
 
@@ -16,13 +19,13 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use orbit_agent_tools::agent_install::launchd::Service;
 use orbit_proto::{
     ActionError, device_relay,
-    host_link::DevicesOrder,
+    host_link::{DevicesOrder, Identity},
     state::{DevicePlatformStatus as Status, NodeDevices},
 };
 use serde::{Deserialize, Serialize};
@@ -35,6 +38,7 @@ pub(super) use host::LiveHost;
 use host::{Host, Sdks, User};
 pub(crate) use job::user_main;
 use job::{Desired, Job, Missing, Tools};
+pub(super) use relay::Relay;
 
 /// How often the supervisor looks at the console, the services and their health.
 const INTERVAL: Duration = Duration::from_secs(5);
@@ -70,11 +74,14 @@ struct Running {
 
 /// The healthy services of this Mac, on loopback. For the Agent's own device relay only: never report, log or save it.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Endpoints {
-    pub(crate) engine: SocketAddrV4,
-    pub(crate) driver: SocketAddrV4,
+struct Endpoints {
+    engine: SocketAddrV4,
+    driver: SocketAddrV4,
     /// The driver's bearer.
-    pub(crate) driver_token: Zeroizing<String>,
+    driver_token: Zeroizing<String>,
+    /// The engine's and the driver's process. launchd starts a crashed one again on the same port, and what was open on
+    /// the earlier one ended with it.
+    processes: [u32; 2],
 }
 
 impl fmt::Debug for Endpoints {
@@ -83,6 +90,33 @@ impl fmt::Debug for Endpoints {
             .field("engine", &self.engine)
             .field("driver", &self.driver)
             .finish_non_exhaustive()
+    }
+}
+
+/// Whose tokens the device relay accepts, while Simulators are on. A connection lasts as long as the grant it was admitted
+/// under, and no token that may be older than a grant counts for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Access {
+    identity: Identity,
+    since: SystemTime,
+    /// Since when agents are allowed too.
+    agents_since: Option<SystemTime>,
+}
+
+impl Access {
+    /// What `order` grants, with the start of each grant that `before` already held.
+    fn of(order: &DevicesOrder, before: Option<&Self>) -> Option<Self> {
+        let identity = order.identity.clone().filter(|_| order.settings.enabled)?;
+        let before = before.filter(|before| before.identity == identity);
+        let now = SystemTime::now();
+        Some(Self {
+            identity,
+            since: before.map_or(now, |before| before.since),
+            agents_since: order
+                .settings
+                .allow_agents
+                .then(|| before.and_then(|before| before.agents_since).unwrap_or(now)),
+        })
     }
 }
 
@@ -135,6 +169,7 @@ pub(crate) struct Supervisor {
     progress: Mutex<Progress>,
     snapshot: watch::Sender<Snapshot>,
     endpoints: watch::Sender<Option<Endpoints>>,
+    access: watch::Sender<Option<Access>>,
     /// Publishes the node state.
     changed: Arc<Notify>,
     wake: Notify,
@@ -167,6 +202,7 @@ impl Supervisor {
             progress: Mutex::default(),
             snapshot: watch::Sender::default(),
             endpoints: watch::Sender::default(),
+            access: watch::Sender::default(),
             changed,
             wake: Notify::new(),
             sync,
@@ -205,12 +241,13 @@ impl Supervisor {
 
     /// The services' addresses and the driver's bearer while both are healthy. Gone as soon as they stop, restart or
     /// fail a probe.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the device relay (#1124) reads it")
-    )]
-    pub(crate) fn endpoints(&self) -> watch::Receiver<Option<Endpoints>> {
+    fn endpoints(&self) -> watch::Receiver<Option<Endpoints>> {
         self.endpoints.subscribe()
+    }
+
+    /// Whose tokens the relay accepts now. `None` while Simulators are off or the order is unusable.
+    fn access(&self) -> watch::Receiver<Option<Access>> {
+        self.access.subscribe()
     }
 
     /// Supervises until dropped.
@@ -429,6 +466,7 @@ impl Supervisor {
     }
 
     fn clear(&self) {
+        self.access.send_replace(None);
         self.endpoints.send_replace(None);
         self.update(|snapshot| *snapshot = Snapshot::default());
     }
@@ -483,6 +521,13 @@ impl Supervisor {
                 return unusable.map(|_| None);
             }
         };
+        // Before anything stops: the relay ends what the order no longer allows at once.
+        self.access.send_if_modified(|access| {
+            let next = Access::of(&saved.order, access.as_ref());
+            let changed = *access != next;
+            *access = next;
+            changed
+        });
         let enabled = saved.order.settings.enabled;
         let user = self.session(&saved.order);
         if saved.owner != user.as_ref().map(|user| user.uid) {
@@ -707,9 +752,9 @@ fn probe(
             .filter(|service| service.running())
             .and_then(|service| service.pid)
     });
-    if engine.is_none() || !answers(engine_port, "/readyz") {
+    let Some(engine) = engine.filter(|_| answers(engine_port, "/readyz")) else {
         return Err("waiting for the device engine to answer");
-    }
+    };
     let waiting = "waiting for the device driver to answer";
     // A file of an earlier process names another pid, so its port and bearer never pass for current.
     let daemon = job::daemon(&user.home, user.uid)
@@ -724,6 +769,7 @@ fn probe(
         engine: loopback(engine_port),
         driver: loopback(daemon.http_port),
         driver_token: daemon.token,
+        processes: [engine, daemon.pid],
     })
 }
 

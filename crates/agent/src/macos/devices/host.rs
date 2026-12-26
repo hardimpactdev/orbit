@@ -48,6 +48,8 @@ pub(super) trait Host: Send + Sync {
     /// The engine's and the driver's services, `None` for one launchd does not hold.
     fn services(&self, uid: u32) -> io::Result<[Option<Service>; 2]>;
     fn sdks(&self, user: &User) -> Sdks;
+    /// How many pixels of the simulator's screen one point spans.
+    fn ios_scale(&self, udid: &str) -> Option<f64>;
     /// What the Hub manages on this Mac now, asked for at this moment. `None` while the Hub does not answer: the cached
     /// inventory may predate a pin.
     fn policy(&self) -> Option<managed::Inventory>;
@@ -181,6 +183,17 @@ impl Host for LiveHost {
             .block_on(self.sync.sync_policy_from_hub(&hub))
             .inspect_err(|err| tracing::debug!(%err, "no policy for the postponed Node update"))
             .ok()
+    }
+
+    fn ios_scale(&self, udid: &str) -> Option<f64> {
+        let args = ["simctl", "getenv", udid, "SIMULATOR_MAINSCREEN_SCALE"];
+        host::user_command(self.user.as_deref(), "/usr/bin/xcrun", &args)
+            .and_then(host::run_probe_output)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+            .filter(|scale| (1.0..=8.0).contains(scale))
     }
 
     fn sdks(&self, user: &User) -> Sdks {

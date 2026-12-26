@@ -109,7 +109,6 @@ fn assert_implementer_policy(prompt: &str) {
         "contracts/check-hub-api.sh",
         "contracts/typescript/check.sh",
         "docs/flows/check.py",
-        "swamp/proof/runner/tests",
         "Never rerun a failed PR",
     ] {
         assert!(!prompt.contains(absent), "{absent}");

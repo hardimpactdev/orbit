@@ -1,9 +1,14 @@
 //! The device relay a Mac serves on its WireGuard address, for simulators and emulators.
 //!
-//! The Hub issues one short-lived token per connection (`devices:node-token`). The client opens a WebSocket at
-//! `http://<node wireguard_ip>:3790/v1/devices` with the token as its bearer. Each text frame from the client is one
-//! [`Request`] and gets one [`Reply`], in order. The relay runs these operations only and forwards nothing else to the
-//! engine behind it. A connection's [`DeviceScope`] decides which requests it may send ([`Request::allowed_for`]).
+//! The Hub issues one short-lived token per connection (`devices:node-token`), sent as its bearer. The Mac serves two
+//! kinds of connection at `http://<node wireguard_ip>:3790`:
+//!
+//! - A WebSocket at [`PATH`]. Each text frame from the client is one [`Request`] and gets one [`Reply`], in order. A
+//!   connection's [`DeviceScope`] decides which requests it may send ([`Request::allowed_for`]).
+//! - One request or stream below [`VENDOR_PATH`], for people only: the engine's own video, events and input of one named
+//!   device. Input WebSockets and stream tuning need [`DeviceScope::Operate`].
+//!
+//! The relay forwards nothing else to the tools behind it.
 
 use serde::{Deserialize, Serialize};
 
@@ -11,8 +16,11 @@ use serde::{Deserialize, Serialize};
 /// range (3800-3999); the Hub never reserves it for an Instance, whatever range it is configured with.
 pub const PORT: u16 = 3790;
 
-/// The relay's only path.
+/// The path of the typed connection.
 pub const PATH: &str = "/v1/devices";
+
+/// Where the engine's streams start: `serve-sim` for iOS and `serve-emu` for Android. An `agent` token never opens one.
+pub const VENDOR_PATH: &str = "/api/device-hub/vendor";
 
 /// What a device token lets its holder do. Remote Control's `control` is no device scope and no device scope is
 /// Remote Control's, so neither token works for the other.

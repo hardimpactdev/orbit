@@ -37,7 +37,7 @@ It also defines the optional `udp_v1` hello extension, one-time bind, video data
 
 ## Device relay
 
-[device_relay](hub-shared-operations/src/device_relay.rs) defines the relay a Mac with Simulators on serves on its WireGuard address: port 3790, one path, the `read`, `operate` and `agent` scopes, and the five typed requests (inventory, session, action, screenshot, close). It is no Hub route and forwards nothing else. Orbit reads it as `orbit_proto::device_relay` and Conn as `conn_hub_api::contract::device_relay`. The Hub signs its tokens (`devices:node-token`); `orbit_proto::remote_control::verify_device` checks them. An agent in a Linux Instance sends the same frames over HTTP to its host's services door, which holds the connection and the token: [Devices for agents](../docs/concepts/instance-devices.mdx).
+[device_relay](hub-shared-operations/src/device_relay.rs) defines the relay a Mac with Simulators on serves on its WireGuard address: port 3790, the `read`, `operate` and `agent` scopes, the path of the five typed requests (inventory, session, action, screenshot, close) and the path below which people reach the engine's listed streams. It is no Hub route and forwards nothing else. Orbit reads it as `orbit_proto::device_relay` and Conn as `conn_hub_api::contract::device_relay`. The Hub signs its tokens (`devices:node-token`); `orbit_proto::remote_control::verify_device` checks them. An agent in a Linux Instance sends the same frames over HTTP to its host's services door, which holds the connection and the token: [Devices for agents](../docs/concepts/instance-devices.mdx).
 
 ## Conn Server sidecar (`/api/orbit/*`)
 
@@ -335,8 +335,7 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
   step, `contracts/check-hub-negative.sh --routes "$RUNNER_TEMP/routes.json"` (5j to 5o),
   then `python3 monorepo/check.py api-drift --catalogue "$RUNNER_TEMP/routes.json"`. Before the
   negative step the job fetches just 5o's two previous consumers (`--depth=1`, by the revisions
-  `check-hub-negative.sh --list-previous` prints), not the whole history. The job makes sure
-  PyYAML is installed, which the inventory needs for Swamp's cases. Step 0 runs the exporter offline, so the contracts workspace's locked
+  `check-hub-negative.sh --list-previous` prints), not the whole history. Step 0 runs the exporter offline, so the contracts workspace's locked
   crates must be on the runner first. The script runs `cargo fetch --locked` unless
   `CARGO_NET_OFFLINE=true`. Steps 5a to 5f, 5h and 5i run only in the full local script.
 - **TypeScript bridge contract** for `typescript/`, `../docs/openapi.json` or

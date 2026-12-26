@@ -7,7 +7,7 @@ description: Turn a list of new AI CLI, SDK, model and AI Router releases (Claud
 
 Conn Server and Orbit run six vendor inputs: four CLIs, the Claude Agent SDK and the AI Router (CLIProxyAPI). Each vendor's official CLI, SDK or release is the authority on its own behavior. Conn's server, storage and wire are Conn's own design.
 
-Server paths and commands start in `conn/apps/server/`. Recipe, provider proof and Swamp commands start at the monorepo root. Follow [server safety](../../../conn/apps/server/AGENTS.md) and [Conn build safety](../../../conn/AGENTS.md#build-safety) before Cargo.
+Server paths and commands start in `conn/apps/server/`. Recipe and provider proof commands start at the monorepo root. Follow [server safety](../../../conn/apps/server/AGENTS.md) and [Conn build safety](../../../conn/AGENTS.md#build-safety) before Cargo.
 
 ## Choose the mode
 
@@ -90,7 +90,7 @@ Change only what passed. Each change keeps its URL and digest together.
 
 | Item | Edit |
 | --- | --- |
-| CLI | `packages.<cli>` in [core.yaml](../../../crates/core-yaml/core.yaml): `version` and both platform artifacts (Linux x64 and Darwin arm64), each with its URL and SHA-256. The version is also named in the `shipped_clis_require_exact_pairs` test (`crates/core-yaml/src/provider.rs`) and, for Claude Code and Codex, in the Swamp cases `swamp/proof/ai-router/setup.cases.yaml` and `swamp/proof/instance/create.cases.yaml`. The [managed CLI check](references/managed-cli.md) reads only `core.yaml`, so it does not catch an old version in those cases |
+| CLI | `packages.<cli>` in [core.yaml](../../../crates/core-yaml/core.yaml): `version` and both platform artifacts (Linux x64 and Darwin arm64), each with its URL and SHA-256. The version is also named in the `shipped_clis_require_exact_pairs` test (`crates/core-yaml/src/provider.rs`). The [managed CLI check](references/managed-cli.md) reads only `core.yaml`, so it does not catch an old version there |
 | Agent SDK | `helpers/sdk-host/package.json` and the exact module's `version`, `resolved` and `integrity` in its `package-lock.json` |
 | AI Router | `approved.ai-router`: `version`, `url` and `sha256` together |
 | Model | the line `approved.models.<provider>.<family>` and the model's list price in `approved.model-prices.<id>`. An update with only a new model changes just those, unless a check found something to repair |
