@@ -21,19 +21,19 @@ use std::{
 
 use orbit_agent_tools::agent_install::launchd::Service;
 use orbit_proto::{
-    device_relay,
+    ActionError, device_relay,
     host_link::DevicesOrder,
     state::{DevicePlatformStatus as Status, NodeDevices},
-    tool_pins::DeviceTool,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{Notify, watch};
 use zeroize::Zeroizing;
 
-use super::sync::MacSync;
-use host::{Host, LiveHost, Lookup, Sdks, User};
+use super::{nats::ToolOrderParams, sync::MacSync};
+use host::{Host, LiveHost, Sdks, User};
 pub(crate) use job::user_main;
-use job::{Job, Tools};
+use job::{Desired, Job, Missing, Tools};
 
 /// How often the supervisor looks at the console, the services and their health.
 const INTERVAL: Duration = Duration::from_secs(5);
@@ -50,6 +50,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Serialize, Deserialize)]
 struct Saved {
     order: DevicesOrder,
+    /// Saved with the first order and moved by the Hub's Tool orders only.
+    desired: Desired,
     /// The user whose session may hold the services. Saved before they start and cleared after they stopped.
     owner: Option<u32>,
     running: Option<Running>,
@@ -233,11 +235,57 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Stops the services and forgets the order, for a Mac that leaves its fleet.
+    /// Follows the versions of the Hub's Tool orders, so supervision never puts an earlier one back.
+    pub(super) fn follow<'a>(
+        &self,
+        tools: impl IntoIterator<Item = &'a ToolOrderParams>,
+    ) -> io::Result<()> {
+        let mut progress = self.progress();
+        let Some(mut saved) = self.load()? else {
+            return Ok(());
+        };
+        let before = saved.desired.clone();
+        for tool in tools {
+            let version = tool.desired_version.as_deref();
+            saved.desired.follow(&tool.manager, &tool.package, version);
+        }
+        if saved.desired != before {
+            self.save(&saved)?;
+            *progress = Progress::default();
+        }
+        Ok(())
+    }
+
+    /// Writes one Tool of the Hub's device order, or nothing while the `primary_user` may not run the device tools. The
+    /// supervisor installs it once they may. The caller holds the Mac's mutation lock.
+    pub(super) fn write(&self, tool: &ToolOrderParams) -> Option<Result<Value, ActionError>> {
+        self.may_write().then(|| self.host.write(tool))
+    }
+
+    /// Whether Simulators are on and the `primary_user` owns the console. Every install for the devices asks this first.
+    fn may_write(&self) -> bool {
+        let _progress = self.progress();
+        matches!(self.load(), Ok(Some(saved)) if self.session(&saved.order).is_some())
+    }
+
+    /// The `primary_user` while `order` turns Simulators on and that account owns the console.
+    fn session(&self, order: &DevicesOrder) -> Option<User> {
+        self.host
+            .primary()
+            .filter(|user| order.settings.enabled && self.host.console() == Some(user.uid))
+    }
+
+    /// Stops the services and forgets the order, for a Mac that leaves its fleet. After a failure the order stays, so the
+    /// supervisor keeps both services under control until the next try.
     pub(super) fn retire(&self) -> io::Result<()> {
         let _progress = self.progress();
         self.clear();
-        if let Some(owner) = self.load()?.and_then(|saved| saved.owner) {
+        let owner = match self.load() {
+            Ok(saved) => saved.and_then(|saved| saved.owner),
+            // Without a usable record the services may still run.
+            Err(_) => self.host.primary().map(|user| user.uid),
+        };
+        if let Some(owner) = owner {
             self.host.execute(owner, &Job::Stop)?;
         }
         match fs::remove_file(&self.path) {
@@ -326,7 +374,6 @@ impl Supervisor {
         progress: &mut Progress,
         order: Option<DevicesOrder>,
     ) -> io::Result<Option<(Saved, User)>> {
-        let user = self.host.primary();
         let mut saved = match (self.load(), order) {
             (Ok(Some(saved)), None) => saved,
             (Ok(Some(mut saved)), Some(order)) => {
@@ -341,7 +388,8 @@ impl Supervisor {
             (_, Some(order)) => {
                 let saved = Saved {
                     order,
-                    owner: user.as_ref().map(|user| user.uid),
+                    desired: Desired::default(),
+                    owner: self.host.primary().map(|user| user.uid),
                     running: None,
                 };
                 self.save(&saved)?;
@@ -355,7 +403,7 @@ impl Supervisor {
             }
         };
         let enabled = saved.order.settings.enabled;
-        let user = user.filter(|user| enabled && self.host.console() == Some(user.uid));
+        let user = self.session(&saved.order);
         if saved.owner != user.as_ref().map(|user| user.uid) {
             self.stop(&mut saved)?;
         }
@@ -394,16 +442,23 @@ impl Supervisor {
         loop {
             let tool = match self.step() {
                 Ok(None) => return,
-                Ok(Some(tool)) => tool,
+                Ok(Some(missing)) => missing,
                 Err(err) => {
                     tracing::warn!(%err, "could not supervise the device tools");
                     return;
                 }
             };
-            let result = if installed == Some(tool) {
+            let result = if installed.as_ref() == Some(&tool) {
                 Err("tool.installed_version_mismatch".to_owned())
             } else {
-                self.host.install(tool)
+                let writes = self.sync.mutation_lock();
+                let _writing = writes.blocking_lock();
+                // Another write may have held the lock for long.
+                match self.write(&tool.order()) {
+                    None => continue,
+                    // Only the code: a package manager's output can hold registry credentials.
+                    Some(result) => result.map_err(|err| err.code().to_owned()),
+                }
             };
             if let Err(code) = result {
                 tracing::warn!(package = tool.package, %code, "could not install a device tool");
@@ -417,14 +472,20 @@ impl Supervisor {
 
     /// Moves the services one step on, or answers the Tool to install first. The saved intent is read again on every
     /// step, so an order that arrives during an install takes effect right after it.
-    fn step(&self) -> io::Result<Option<&'static DeviceTool>> {
+    fn step(&self) -> io::Result<Option<Missing>> {
         let mut progress = self.progress();
         let Some((mut saved, user)) = self.settle(&mut progress, None)? else {
             return Ok(None);
         };
         let now = self.host.now();
-        let tools = match (self.host.tools(), &saved.running) {
-            (Lookup::Ready(tools), _) => {
+        // While another package write runs, what is on disk may be incomplete.
+        let writes = self.sync.mutation_lock();
+        let found = writes
+            .try_lock()
+            .ok()
+            .map(|_idle| self.host.tools(&saved.desired));
+        let tools = match (found, &saved.running) {
+            (Some(Ok(tools)), _) => {
                 // Without an owner the wait is for an install, which the Hub's own Tool order may have done meanwhile.
                 if saved.owner.is_none() {
                     progress.retry = None;
@@ -432,12 +493,12 @@ impl Supervisor {
                 tools
             }
             // Judge a running pair by its health until the write ended.
-            (Lookup::Busy, Some(running)) => running.tools.clone(),
-            (Lookup::Busy, None) => {
+            (None, Some(running)) => running.tools.clone(),
+            (None, None) => {
                 self.starting("waiting for another package install");
                 return Ok(None);
             }
-            (Lookup::Missing(tool), _) => {
+            (Some(Err(tool)), _) => {
                 // Nothing runs while its files are replaced.
                 self.stop(&mut saved)?;
                 if progress.waits(now) {

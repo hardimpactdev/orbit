@@ -5,7 +5,7 @@ use orbit_proto::{
     ActionResult, action,
     host_link::{DeviceSettings, Identity, Node},
     state::NodeState,
-    tool_pins::DEVICE_TOOLS,
+    tool_pins::{DEVICE_TOOLS, DeviceTool},
 };
 use serde_json::json;
 use std::{
@@ -72,11 +72,12 @@ impl Drop for Server {
 struct State {
     now: Instant,
     console: u32,
-    busy: bool,
     fail_install: bool,
     /// Gets an off order while the next install runs.
     switch_off: Option<Arc<Supervisor>>,
     fail_bootstrap: bool,
+    /// `launchctl` does not answer when asked to stop the engine.
+    stuck_engine: bool,
     xcode: bool,
     installs: Vec<String>,
     /// Successful `bootstrap` calls by label.
@@ -101,10 +102,10 @@ impl Mac {
             state: Mutex::new(State {
                 now: Instant::now(),
                 console: uid,
-                busy: false,
                 fail_install: false,
                 switch_off: None,
                 fail_bootstrap: false,
+                stuck_engine: false,
                 xcode: true,
                 installs: Vec::new(),
                 starts: Vec::new(),
@@ -207,13 +208,13 @@ impl Mac {
             .store(status, Ordering::Release);
     }
 
-    fn launchctl(&self, args: &[&str]) -> i32 {
+    fn launchctl(&self, args: &[&str]) -> io::Result<i32> {
         let mut state = self.state();
-        match args {
+        Ok(match args {
             ["bootstrap", domain, path] => {
                 assert_eq!(*domain, format!("gui/{}", self.uid));
                 if state.fail_bootstrap {
-                    return 5;
+                    return Ok(5);
                 }
                 let label = Path::new(path).file_stem().unwrap().to_str().unwrap();
                 let definition = self.definition(label);
@@ -241,6 +242,9 @@ impl Mac {
                 let label = service.rsplit('/').next().unwrap();
                 let loaded = state.services.contains_key(label);
                 match *verb {
+                    "bootout" if label == job::ENGINE && state.stuck_engine => {
+                        return Err(io::Error::other("launchctl did not answer"));
+                    }
                     "bootout" if loaded => {
                         state.services.remove(label);
                         0
@@ -252,7 +256,7 @@ impl Mac {
                 }
             }
             _ => panic!("unexpected launchctl {args:?}"),
-        }
+        })
     }
 }
 
@@ -272,24 +276,20 @@ impl Host for Arc<Mac> {
         Some(self.state().console)
     }
 
-    fn tools(&self) -> Lookup {
-        if self.state().busy {
-            return Lookup::Busy;
-        }
-        job::find(&self.node(), Some(&self.npm())).map_or_else(Lookup::Missing, Lookup::Ready)
+    fn tools(&self, desired: &Desired) -> Result<Tools, Missing> {
+        job::find(&self.node(), Some(&self.npm()), desired)
     }
 
-    fn install(&self, tool: &'static DeviceTool) -> Result<(), String> {
-        assert_eq!(self.state().console, self.uid);
-        assert!(
-            self.state().services.is_empty(),
-            "installed under a service"
-        );
+    fn write(&self, tool: &ToolOrderParams) -> Result<Value, ActionError> {
+        assert_eq!(self.state().console, self.uid, "wrote for an absent user");
+        // Only the supervisor's own writes stop the services first.
+        assert!(tool.id.is_some() || self.state().services.is_empty());
+        let version = tool.desired_version.as_deref();
         self.state().installs.push(format!(
             "{} {}@{}",
             tool.manager,
             tool.package,
-            tool.version.unwrap_or("any")
+            version.unwrap_or("any")
         ));
         let switch_off = self.state().switch_off.take();
         if let Some(supervisor) = switch_off {
@@ -297,13 +297,16 @@ impl Host for Arc<Mac> {
             assert_eq!(supervisor.digest(), Some(order(false).digest()));
         }
         if self.state().fail_install {
-            return Err("tool.write_failed".into());
+            return Err(ActionError::coded("tool.write_failed", SECRET));
         }
-        match tool.version {
+        match version {
             None => executable(&self.node()),
-            Some(version) => self.package(tool, version),
+            Some(version) => {
+                let wanted = |known: &&DeviceTool| known.package == tool.package;
+                self.package(DEVICE_TOOLS.iter().find(wanted).unwrap(), version);
+            }
         }
-        Ok(())
+        Ok(json!({"status": "installed", "id": tool.id, "installed_version": version}))
     }
 
     fn execute(&self, uid: u32, job: &Job) -> io::Result<()> {
@@ -313,7 +316,7 @@ impl Host for Arc<Mac> {
         assert!(!wire.contains(SECRET));
         serde_json::from_str::<Job>(&wire)
             .unwrap()
-            .apply(&self.home(), uid, |args| Ok(self.launchctl(args)))
+            .apply(&self.home(), uid, |args| self.launchctl(args))
     }
 
     fn services(&self, _: u32) -> io::Result<[Option<Service>; 2]> {
@@ -495,12 +498,13 @@ fn devices_lifecycle_updates_restart_and_failures_retry() {
 
     // While another package write runs, the files prove nothing: the healthy pair stays.
     mac.package(driver, "0.1.0");
-    mac.state().busy = true;
+    let writes = supervisor.sync.mutation_lock();
+    let writing = writes.blocking_lock();
     supervisor.supervise();
     assert_eq!(endpoints(&supervisor).as_ref(), Some(&before));
+    drop(writing);
 
     // A pin the disk does not hold stops both, and a failed update never leaves them ready.
-    mac.state().busy = false;
     mac.state().fail_install = true;
     supervisor.supervise();
     assert_eq!(endpoints(&supervisor), None);
@@ -616,13 +620,171 @@ fn devices_lifecycle_off_order_does_not_wait_for_an_install() {
     assert_eq!(supervisor.platforms(), None);
 }
 
+/// An Agent's context around `supervisor`, for the Hub's orders.
+fn agent(supervisor: &Arc<Supervisor>) -> nats::MacContext {
+    let mut ctx = nats::tests::ctx();
+    ctx.node = "mini".into();
+    ctx.devices = Arc::clone(supervisor);
+    ctx
+}
+
+/// The `tool.converge` a Hub sends for a Mac's devices, with its own version of the driver.
+fn tool_order(ctx: &nats::MacContext, driver_version: &str) -> Vec<Value> {
+    let [node, engine, driver] = &DEVICE_TOOLS;
+    let versions = [None, engine.version, Some(driver_version)];
+    let tools: Vec<_> = [node, engine, driver]
+        .into_iter()
+        .zip(versions)
+        .enumerate()
+        .map(|(id, (tool, version))| {
+            json!({"id": id, "manager": tool.manager, "package": tool.package, "desired_version": version})
+        })
+        .collect();
+    let params = json!({"repositories": [], "tools": tools, "devices": true});
+    let result = nats::dispatch_order(ctx, action::TOOL_CONVERGE, &params);
+    assert!(result.ok, "{:?}", result.error);
+    result.output["tools"].as_array().unwrap().clone()
+}
+
+#[test]
+fn devices_lifecycle_hub_orders_wait_for_the_console_user() {
+    let mac = Mac::new();
+    let supervisor = mac.supervisor();
+    let ctx = agent(&supervisor);
+    let pin = DEVICE_TOOLS[2].version.unwrap();
+    for other in [LOGIN_WINDOW, mac.uid + 1] {
+        mac.state().console = other;
+        let enabled = nats::dispatch_order(&ctx, action::DEVICES_CONVERGE, &json!(order(true)));
+        assert!(enabled.ok);
+        let results = tool_order(&ctx, pin);
+        for (id, result) in results.iter().enumerate() {
+            assert_eq!(
+                (&result["status"], &result["id"]),
+                (&json!("waiting"), &json!(id))
+            );
+        }
+        supervisor.supervise();
+        assert_eq!(mac.counts(), (0, 0));
+    }
+
+    // A caller's own Tool order does not wait. This one fails at its version, before any package manager runs.
+    let tool =
+        json!({"id": 1, "manager": "npm", "package": "agent-device", "desired_version": "^1"});
+    let refused = nats::dispatch_order(&ctx, action::TOOL_INSTALL, &tool);
+    assert_eq!(refused.error_code.as_deref(), Some("validation.failed"));
+    let refused = nats::dispatch_order(&ctx, action::TOOL_CONVERGE, &json!({"tools": [tool]}));
+    assert_eq!(
+        refused.output["tools"][0]["error_code"],
+        "validation.failed"
+    );
+
+    // After the login either order may come first. Both write under the same user.
+    mac.state().console = mac.uid;
+    supervisor.supervise();
+    assert_eq!(mac.counts(), (3, 2));
+    assert_eq!(statuses(&supervisor), Some((Status::Ready, Status::Ready)));
+    assert!(
+        tool_order(&ctx, pin)
+            .iter()
+            .all(|r| r["status"] == "installed")
+    );
+
+    // Simulators that went off meanwhile take no Tool either.
+    supervisor.converge(order(false)).unwrap();
+    assert!(
+        tool_order(&ctx, pin)
+            .iter()
+            .all(|r| r["status"] == "waiting")
+    );
+}
+
+#[test]
+fn devices_lifecycle_keeps_the_hubs_versions_over_this_builds_pins() {
+    let mac = Mac::new();
+    let supervisor = mac.ready();
+    let ctx = agent(&supervisor);
+    let before = endpoints(&supervisor).unwrap();
+    let manifest = mac.npm().join("agent-device/package.json");
+    let installed = || fs::read_to_string(&manifest).unwrap();
+
+    // The Hub updated first. Its version runs, across idle passes, a repeated order and an Agent restart.
+    tool_order(&ctx, "0.99.0");
+    let writes = mac.counts().0;
+    supervisor.supervise();
+    assert_ne!(endpoints(&supervisor).unwrap(), before);
+    supervisor.converge(order(true)).unwrap();
+    let restarted = mac.supervisor();
+    for current in [&supervisor, &restarted, &restarted] {
+        mac.pass(current, 5);
+        assert_eq!(statuses(current), Some((Status::Ready, Status::Ready)));
+    }
+    assert!(installed().contains("0.99.0"));
+    assert_eq!(mac.counts(), (writes, 4));
+
+    // A version whose install failed, or that came at the login window, is the one installed later.
+    let ctx = agent(&restarted);
+    mac.state().fail_install = true;
+    let failed = tool_order(&ctx, "0.99.1");
+    assert_eq!(failed[2]["error_code"], "tool.write_failed");
+    mac.state().fail_install = false;
+    mac.pass(&restarted, 5);
+    assert!(installed().contains("0.99.1"));
+    mac.state().console = LOGIN_WINDOW;
+    tool_order(&ctx, "0.99.2");
+    restarted.supervise();
+    assert!(installed().contains("0.99.1"));
+    mac.state().console = mac.uid;
+    restarted.supervise();
+    assert!(installed().contains("0.99.2"));
+    assert_eq!(statuses(&restarted), Some((Status::Ready, Status::Ready)));
+}
+
+#[test]
+fn devices_lifecycle_node_removal_waits_until_both_services_stopped() {
+    let mac = Mac::new();
+    let supervisor = mac.ready();
+    let ctx = agent(&supervisor);
+    let remove = || nats::dispatch_order(&ctx, action::NODE_REMOVE, &json!({}));
+    let running = || mac.state().services.keys().cloned().collect::<Vec<_>>();
+
+    // The engine's failure neither spares the driver nor lets this Agent leave.
+    mac.state().stuck_engine = true;
+    let refused = remove();
+    assert!(!refused.ok);
+    assert_eq!(refused.error_code.as_deref(), Some("devices.setup_failed"));
+    assert_eq!(running(), [job::ENGINE]);
+    assert_eq!(endpoints(&supervisor), None);
+
+    // It still supervises what is left, also as a new process: a console switch stops it.
+    mac.state().stuck_engine = false;
+    mac.state().console = LOGIN_WINDOW;
+    let restarted = mac.supervisor();
+    restarted.supervise();
+    assert!(running().is_empty());
+    mac.state().console = mac.uid;
+    supervisor.supervise();
+    assert_eq!(running().len(), 2);
+
+    let removed = remove();
+    assert!(removed.ok, "{:?}", removed.error);
+    assert!(running().is_empty());
+    assert!(!mac.dir.path().join("devices.json").exists());
+    supervisor.supervise();
+    assert!(running().is_empty());
+}
+
 /// The generated definitions against this Mac's launchd and the pinned packages. Needs a login session and
 /// `ORBIT_TEST_DEVICE_TOOLS`: a global npm folder that holds both packages.
 #[test]
 #[ignore = "needs launchd, Homebrew's Node and the pinned npm packages"]
 fn live_devices_run_the_pinned_tools_under_launchd() {
     let npm = PathBuf::from(std::env::var_os("ORBIT_TEST_DEVICE_TOOLS").unwrap());
-    let tools = job::find(Path::new("/opt/homebrew/opt/node/bin/node"), Some(&npm)).unwrap();
+    let tools = job::find(
+        Path::new("/opt/homebrew/opt/node/bin/node"),
+        Some(&npm),
+        &Desired::default(),
+    )
+    .unwrap();
     let mac = Mac::new();
     let user = mac.primary().unwrap();
     let run = |job: &Job| {

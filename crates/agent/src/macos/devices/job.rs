@@ -6,13 +6,15 @@ use std::{
         DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
     },
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use orbit_proto::tool_pins::{DEVICE_TOOLS, DeviceTool};
+use orbit_proto::tool_pins::DEVICE_TOOLS;
 use plist::{Dictionary, Value};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
+
+use super::super::nats::ToolOrderParams;
 
 /// The engine that serves simulators and emulators (`expo-device-hub`).
 pub(super) const ENGINE: &str = "dev.hardimpact.orbit.devices.engine";
@@ -28,9 +30,10 @@ const DRIVER_ENTRY: &str = "dist/src/internal/daemon.js";
 pub(super) const NO_DOMAIN: i32 = 112;
 pub(super) const NO_SERVICE: i32 = 113;
 
-/// launchd kills a job 20 seconds after it asked it to stop.
 const DRAIN_POLL: Duration = Duration::from_millis(200);
-const DRAIN_POLLS: usize = 150;
+/// launchd kills a job 20 seconds after it asked it to stop.
+const DRAIN_LIMIT: Duration = Duration::from_secs(24);
+const LAUNCHCTL_LIMIT: Duration = Duration::from_secs(10);
 
 /// Where the console user keeps the device tools' state: definitions, logs and the driver's `daemon.json`.
 ///
@@ -63,34 +66,98 @@ struct Package {
     entry: PathBuf,
 }
 
+/// The versions the Hub wants of the npm packages. This build's pins until a Tool order names another, so a Mac whose
+/// Agent is older than its Hub keeps what the Hub installed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Desired {
+    engine: String,
+    driver: String,
+}
+
+impl Default for Desired {
+    fn default() -> Self {
+        let [_, engine, driver] = DEVICE_TOOLS.map(|tool| tool.version.unwrap_or_default().into());
+        Self { engine, driver }
+    }
+}
+
+impl Desired {
+    /// Takes the version a Tool order names for a device package.
+    pub(super) fn follow(&mut self, manager: &str, package: &str, version: Option<&str>) {
+        let [_, engine, driver] = &DEVICE_TOOLS;
+        let Some(version) = version.filter(|v| orbit_proto::tool_pins::valid_exact_version(v))
+        else {
+            return;
+        };
+        for (tool, wanted) in [(engine, &mut self.engine), (driver, &mut self.driver)] {
+            if (tool.manager, tool.package) == (manager, package) {
+                *wanted = version.into();
+            }
+        }
+    }
+}
+
+/// A Tool to install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Missing {
+    pub(super) manager: &'static str,
+    pub(super) package: &'static str,
+    pub(super) version: Option<String>,
+}
+
+impl Missing {
+    /// The write that installs it, as the Hub would order it.
+    pub(super) fn order(&self) -> ToolOrderParams {
+        ToolOrderParams {
+            id: None,
+            manager: self.manager.into(),
+            package: self.package.into(),
+            desired_version: self.version.clone(),
+            package_owned: true,
+            release: None,
+        }
+    }
+}
+
 /// Finds the device tools from Homebrew's `node` and npm's global package folder, or the first one to install.
-pub(super) fn find(node: &Path, npm_root: Option<&Path>) -> Result<Tools, &'static DeviceTool> {
+pub(super) fn find(
+    node: &Path,
+    npm_root: Option<&Path>,
+    desired: &Desired,
+) -> Result<Tools, Missing> {
     let [node_tool, engine, driver] = &DEVICE_TOOLS;
     let node = node
         .canonicalize()
         .ok()
         .filter(|path| executable(path))
-        .ok_or(node_tool)?;
-    let package = |tool: &'static DeviceTool, entry: &str| {
+        .ok_or(Missing {
+            manager: node_tool.manager,
+            package: node_tool.package,
+            version: None,
+        })?;
+    let package = |tool: &orbit_proto::tool_pins::DeviceTool, wanted: &String, entry: &str| {
         #[derive(Deserialize)]
         struct Manifest {
             version: String,
         }
-        let root = npm_root.ok_or(tool)?.join(tool.package);
-        let manifest = fs::read(root.join("package.json")).map_err(|_| tool)?;
-        let version = serde_json::from_slice::<Manifest>(&manifest)
-            .map_err(|_| tool)?
-            .version;
-        let entry = root.join(entry);
-        if tool.version.is_some_and(|pin| pin != version) || !entry.is_file() {
-            return Err(tool);
-        }
-        Ok(Package { version, entry })
+        npm_root
+            .map(|root| root.join(tool.package))
+            .and_then(|root| {
+                let manifest = fs::read(root.join("package.json")).ok()?;
+                let Manifest { version } = serde_json::from_slice(&manifest).ok()?;
+                let entry = root.join(entry);
+                (version == *wanted && entry.is_file()).then_some(Package { version, entry })
+            })
+            .ok_or(Missing {
+                manager: tool.manager,
+                package: tool.package,
+                version: Some(wanted.clone()),
+            })
     };
     Ok(Tools {
         node,
-        engine: package(engine, ENGINE_ENTRY)?,
-        driver: package(driver, DRIVER_ENTRY)?,
+        engine: package(engine, &desired.engine, ENGINE_ENTRY)?,
+        driver: package(driver, &desired.driver, DRIVER_ENTRY)?,
     })
 }
 
@@ -136,31 +203,34 @@ impl Job {
     }
 }
 
+/// Asks both services to stop before it waits for either, and goes on with one when the other fails.
 fn stop(
     dir: &Path,
     uid: u32,
     launchctl: &mut impl FnMut(&[&str]) -> io::Result<i32>,
 ) -> io::Result<()> {
-    let mut stopped = Ok(());
-    for label in LABELS {
-        let service = format!("gui/{uid}/{label}");
-        // Its exit code does not tell a stopped job from one still stopping. Only `print` shows that it is gone.
-        launchctl(&["bootout", &service])?;
-        let mut polls = 0;
-        loop {
-            match launchctl(&["print", &service])? {
-                NO_DOMAIN | NO_SERVICE => break,
-                _ if polls == DRAIN_POLLS => {
-                    stopped = Err(io::Error::other("a device tool did not stop"));
-                    break;
-                }
-                _ => {
-                    polls += 1;
-                    std::thread::sleep(DRAIN_POLL);
-                }
+    let services = LABELS.map(|label| format!("gui/{uid}/{label}"));
+    // The exit code does not tell a stopped job from one still stopping. Only `print` shows that it is gone.
+    let asked = services
+        .each_ref()
+        .map(|service| launchctl(&["bootout", service]).map(|_| ()));
+    let deadline = Instant::now() + DRAIN_LIMIT;
+    let mut gone = |service: &str| loop {
+        match launchctl(&["print", service])? {
+            NO_DOMAIN | NO_SERVICE => return Ok(()),
+            _ if Instant::now() >= deadline => {
+                return Err(io::Error::other("a device tool did not stop"));
             }
+            _ => std::thread::sleep(DRAIN_POLL),
         }
-        remove(&dir.join(format!("{label}.plist")))?;
+    };
+    let mut stopped = Ok(());
+    for ((label, service), asked) in LABELS.iter().zip(&services).zip(asked) {
+        // One that was not asked is not waited for.
+        let ended = asked
+            .and_then(|()| gone(service))
+            .and_then(|()| remove(&dir.join(format!("{label}.plist"))));
+        stopped = stopped.and(ended);
     }
     stopped?;
     remove(&dir.join("daemon.json"))
@@ -305,7 +375,7 @@ pub(crate) fn user_main() -> anyhow::Result<std::process::ExitCode> {
 
 /// The exit code and output of one `launchctl` call.
 pub(super) fn launchctl(args: &[&str]) -> io::Result<(i32, String)> {
-    let mut command = orbit_command::BoundedCommand::new("/bin/launchctl", Duration::from_secs(30));
+    let mut command = orbit_command::BoundedCommand::new("/bin/launchctl", LAUNCHCTL_LIMIT);
     command.args(args).output_limit(1024 * 1024);
     let output = command
         .run()

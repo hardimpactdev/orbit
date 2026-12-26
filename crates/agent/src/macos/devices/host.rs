@@ -7,25 +7,19 @@ use std::{
 };
 
 use orbit_agent_tools::agent_install::launchd::{Service, parse_print};
-use orbit_proto::tool_pins::DeviceTool;
+use orbit_proto::ActionError;
+use serde_json::Value;
 use tokio::sync::Notify;
 
 use super::super::{host, host_remote_control, nats, sync::MacSync};
-use super::job::{self, Job, LABELS, NO_DOMAIN, NO_SERVICE, Tools};
+use super::job::{self, Desired, Job, LABELS, Missing, NO_DOMAIN, NO_SERVICE, Tools};
+use nats::ToolOrderParams;
 
 /// The account the device tools run under.
 #[derive(Clone, Debug)]
 pub(super) struct User {
     pub(super) uid: u32,
     pub(super) home: PathBuf,
-}
-
-pub(super) enum Lookup {
-    Ready(Tools),
-    /// The first Tool in install order that is absent or not at its pin.
-    Missing(&'static DeviceTool),
-    /// Another package write runs, so what is on disk may be incomplete.
-    Busy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,9 +36,10 @@ pub(super) trait Host: Send + Sync {
     fn primary(&self) -> Option<User>;
     /// The user who owns the console now.
     fn console(&self) -> Option<u32>;
-    fn tools(&self) -> Lookup;
-    /// Installs one Tool as the `primary_user`. An error is a stable code, never the package manager's output.
-    fn install(&self, tool: &'static DeviceTool) -> Result<(), String>;
+    /// The installed Tools, or the first one in install order that is absent or not at its version.
+    fn tools(&self, desired: &Desired) -> Result<Tools, Missing>;
+    /// Writes one Tool as the `primary_user`. The caller holds the Mac's mutation lock.
+    fn write(&self, tool: &ToolOrderParams) -> Result<Value, ActionError>;
     /// Runs `job` as `uid`.
     fn execute(&self, uid: u32, job: &Job) -> io::Result<()>;
     /// The engine's and the driver's services, `None` for one launchd does not hold.
@@ -107,12 +102,8 @@ impl Host for LiveHost {
         host::console_uid()
     }
 
-    fn tools(&self) -> Lookup {
+    fn tools(&self, desired: &Desired) -> Result<Tools, Missing> {
         let user = self.user.as_deref();
-        let writes = self.sync.mutation_lock();
-        let Ok(_idle) = writes.try_lock() else {
-            return Lookup::Busy;
-        };
         // The formula's own Node, whichever `node` comes first on the user's PATH.
         let node = host::find_program_for_user(user, "brew")
             .and_then(|brew| {
@@ -132,13 +123,12 @@ impl Host for LiveHost {
                 .map(|root| PathBuf::from(root.trim()))
                 .filter(|root| root.is_absolute());
         }
-        job::find(&node, root.as_deref()).map_or_else(Lookup::Missing, Lookup::Ready)
+        job::find(&node, root.as_deref(), desired)
     }
 
-    fn install(&self, tool: &'static DeviceTool) -> Result<(), String> {
-        let writes = self.sync.mutation_lock();
-        let _writing = writes.blocking_lock();
-        let result = nats::install_device_tool(&self.sync, self.user.as_deref(), tool);
+    fn write(&self, tool: &ToolOrderParams) -> Result<Value, ActionError> {
+        let result =
+            nats::apply_tool_write(&self.sync.permissions, self.user.as_deref(), tool, false);
         *self.npm_root.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.installed.notify_one();
         result

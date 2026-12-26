@@ -868,6 +868,21 @@ fn is_pending(tool: &Tool) -> bool {
     matches!(tool.status.as_str(), "installing" | "updating")
 }
 
+/// Takes back what this Operation's claim made pending of the Tools `waiting`.
+async fn release_waiting_tools(node: &str, waiting: &[i64]) -> Result<(), String> {
+    let claim = load_step(STEP_DEVICE_TOOLS).await?;
+    let Some(claim) = claim.and_then(|c| serde_json::from_value(c).ok()) else {
+        return Ok(());
+    };
+    db::transaction(async |_| {
+        let mut records = tdb::list(node).await?;
+        records.retain(|t| waiting.contains(&t.id));
+        release_device_tools(&claim, &records, Utc::now()).await
+    })
+    .await
+    .map_err(db_err)
+}
+
 /// Ends the writes of an interrupted `claim` that are still pending: a Tool goes back to what was installed before, and a
 /// record the claim added goes. A Mac that did install one is adopted from its report the next time.
 async fn release_device_tools(
@@ -911,6 +926,28 @@ pub async fn converge_tools(
     tools: &[Tool],
     order: String,
 ) -> JobResult {
+    send_converge(state, node, tools, order, false).await
+}
+
+/// As [`converge_tools`], for the Tools [`claim_device_tools`] answered. The Mac writes them only while its Orbit user
+/// owns the console. It answers `waiting` for the others and installs them itself after the login, so they keep no
+/// pending record: a converge adopts them once the Mac reports its devices.
+pub async fn converge_device_tools(
+    state: &AppState,
+    node: &str,
+    tools: &[Tool],
+    order: String,
+) -> JobResult {
+    send_converge(state, node, tools, order, true).await
+}
+
+async fn send_converge(
+    state: &AppState,
+    node: &str,
+    tools: &[Tool],
+    order: String,
+    devices: bool,
+) -> JobResult {
     if tools.is_empty() {
         return Ok(json!({"repositories": [], "tools": [], "changed": 0}));
     }
@@ -927,7 +964,10 @@ pub async fn converge_tools(
         },
         None => None,
     };
-    let params = converge_params(tools).await?;
+    let mut params = converge_params(tools).await?;
+    if devices {
+        params["devices"] = json!(true);
+    }
     for t in tools {
         tdb::set_status(
             t.id,
@@ -954,6 +994,7 @@ pub async fn converge_tools(
         }
     };
     let mut failures = Vec::new();
+    let mut waiting = Vec::new();
     let mut core_result = None;
     if let Some(repositories) = out["repositories"].as_array() {
         record_repository_outcomes(node, repositories, &mut failures).await?;
@@ -963,6 +1004,10 @@ pub async fn converge_tools(
             let Some(tool) = tools.iter().find(|t| result["id"] == json!(t.id)) else {
                 continue;
             };
+            if devices && result["status"] == "waiting" {
+                waiting.push(tool.id);
+                continue;
+            }
             let (settled, busy_reason) = if result["status"] == "failed" {
                 (
                     Err(JobError::coded(
@@ -1008,6 +1053,9 @@ pub async fn converge_tools(
                 core_result = Some((settled, busy_reason));
             }
         }
+    }
+    if !waiting.is_empty() {
+        release_waiting_tools(node, &waiting).await?;
     }
     if let Some(tool) = core {
         match core_result {

@@ -611,20 +611,20 @@ impl rpc::Handler for MacRpcHandler {
 }
 
 #[derive(Deserialize)]
-struct ToolOrderParams {
+pub(super) struct ToolOrderParams {
     #[serde(default)]
-    id: Option<i64>,
-    manager: String,
-    package: String,
+    pub(super) id: Option<i64>,
+    pub(super) manager: String,
+    pub(super) package: String,
     /// An exact version to install, for a manager that pins ([`tool_pins::macos_pins_exact_version`]).
     #[serde(default)]
-    desired_version: Option<String>,
+    pub(super) desired_version: Option<String>,
     /// Whether Orbit installed or adopted the package. An older Hub leaves it out for the Tools it owns.
     #[serde(default = "owned_when_unset")]
-    package_owned: bool,
+    pub(super) package_owned: bool,
     /// For the `agent` manager: the pinned tarball `{url, sha256, source}` ([`orbit_agent_tools::tarball`]).
     #[serde(default)]
-    release: Option<Value>,
+    pub(super) release: Option<Value>,
 }
 
 fn owned_when_unset() -> bool {
@@ -635,6 +635,9 @@ fn owned_when_unset() -> bool {
 struct ConvergeParams {
     #[serde(default)]
     tools: Vec<ToolOrderParams>,
+    /// The Hub orders these for the Mac's Simulators, not for a caller. They follow the console like the services do.
+    #[serde(default)]
+    devices: bool,
 }
 
 /// One package manager write at a time: Homebrew and the registry managers hold their own locks, and a concurrent write
@@ -748,7 +751,7 @@ fn write_outcome(
     })
 }
 
-fn apply_tool_write(
+pub(super) fn apply_tool_write(
     permissions: &AppPermissions,
     primary_user: Option<&str>,
     p: &ToolOrderParams,
@@ -794,31 +797,6 @@ fn apply_tool_write(
         out["id"] = json!(id);
     }
     Ok(out)
-}
-
-/// Installs a Tool this Mac's devices run on, on the path the Hub's `tool.converge` takes. An unpinned one that is
-/// installed stays as it is. Answers only the error's code: a package manager's output can hold registry credentials.
-pub(super) fn install_device_tool(
-    sync: &MacSync,
-    primary_user: Option<&str>,
-    tool: &tool_pins::DeviceTool,
-) -> Result<(), String> {
-    if tool.version.is_none()
-        && host::installed_tool_version(primary_user, tool.manager, tool.package).is_some()
-    {
-        return Ok(());
-    }
-    let params = ToolOrderParams {
-        id: None,
-        manager: tool.manager.into(),
-        package: tool.package.into(),
-        desired_version: tool.version.map(str::to_owned),
-        package_owned: true,
-        release: None,
-    };
-    apply_tool_write(&sync.permissions, primary_user, &params, false)
-        .map(|_| ())
-        .map_err(|err| err.code().to_owned())
 }
 
 /// Removes a Tool. A package Orbit does not own (`package_owned: false`) is only released: the user's software stays.
@@ -991,13 +969,10 @@ fn dispatch_order_with(
                     "validation.failed",
                     "invalid devices.converge params",
                 )),
-                Some(order) => ctx.devices.converge(order).map_err(|error| {
-                    tracing::warn!(%error, "could not apply the device settings");
-                    ActionError::coded(
-                        "devices.setup_failed",
-                        "could not apply the Mac's device settings",
-                    )
-                }),
+                Some(order) => ctx
+                    .devices
+                    .converge(order)
+                    .map_err(|error| device_setup_failure(&error)),
             };
             match applied {
                 Ok(()) => {
@@ -1062,6 +1037,12 @@ fn dispatch_order_with(
         },
         action::TOOL_CONVERGE => match serde_json::from_value::<ConvergeParams>(params.clone()) {
             Ok(p) => {
+                // Before the writes: the supervisor retries one that fails.
+                if p.devices
+                    && let Err(error) = ctx.devices.follow(&p.tools)
+                {
+                    return ActionResult::failure(run_id, device_setup_failure(&error));
+                }
                 let mut results = Vec::with_capacity(p.tools.len());
                 // The agent Tool comes last, so its swap, which starts after the answer, never cuts another Tool's
                 // write; a node has one agent Tool.
@@ -1077,6 +1058,8 @@ fn dispatch_order_with(
                             "tool.invalid",
                             "a node has one agent Tool; this converge names it twice",
                         ))
+                    } else if p.devices {
+                        device_write(ctx, tool)
                     } else {
                         tool_write(ctx, tool, false)
                     };
@@ -1134,14 +1117,19 @@ fn dispatch_order_with(
                 Err(err) => ActionResult::failure(run_id, err),
             }
         }
-        action::NODE_REMOVE => ActionResult::success(
-            run_id,
-            json!({
-                "launchd": host::is_root(),
-                "label": launchd::unit(),
-                "stopping": true,
-            }),
-        ),
+        // The device tools restart by themselves, so a Mac leaves only once both stopped. After a failure this agent
+        // stays and supervises them until the Hub asks again.
+        action::NODE_REMOVE => match ctx.devices.retire() {
+            Ok(()) => ActionResult::success(
+                run_id,
+                json!({
+                    "launchd": host::is_root(),
+                    "label": launchd::unit(),
+                    "stopping": true,
+                }),
+            ),
+            Err(error) => ActionResult::failure(run_id, device_setup_failure(&error)),
+        },
         action::NODE_WIREGUARD_LAN_PEERS => {
             match serde_json::from_value::<orbit_proto::lan_route::WireGuardLanPeers>(
                 params.clone(),
@@ -1393,13 +1381,45 @@ fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Val
             "non-agent macOS tool writes are deferred until orbit-agent runs from /opt/orbit-agent/live/bin/orbit-agent",
         ))
     } else {
-        apply_tool_write(
+        let written = apply_tool_write(
             &ctx.sync.permissions,
             ctx.primary_user.as_deref(),
             p,
             update,
-        )
+        )?;
+        // A caller's own version of a device Tool stays until the Hub orders its pin again.
+        if let Err(error) = ctx.devices.follow([p]) {
+            tracing::warn!(%error, "could not keep the version of a device tool");
+        }
+        Ok(written)
     }
+}
+
+/// One Tool of the Hub's device order. While the `primary_user` does not own the console it writes nothing and answers
+/// `waiting`: the device supervisor installs the Tool after the login.
+fn device_write(ctx: &MacContext, p: &ToolOrderParams) -> Result<Value, ActionError> {
+    if ctx.awaiting_fixed_path {
+        return tool_write(ctx, p, false);
+    }
+    ctx.devices.write(p).unwrap_or_else(|| {
+        let mut out = json!({
+            "status": "waiting",
+            "manager": p.manager,
+            "package": p.package,
+        });
+        if let Some(id) = p.id {
+            out["id"] = json!(id);
+        }
+        Ok(out)
+    })
+}
+
+fn device_setup_failure(error: &std::io::Error) -> ActionError {
+    tracing::warn!(%error, "could not set up or stop the device tools");
+    ActionError::coded(
+        "devices.setup_failed",
+        "could not set up or stop the Mac's device tools",
+    )
 }
 
 /// Builds the host environment for `macos.app_install` from `ctx`.
@@ -2417,10 +2437,6 @@ impl OrderHandler for MacOrderHandler {
         // Also on a journal answer: an earlier delivery may have run `node.remove` and lost its receipt.
         if should_stop_self(&order.kind, result) {
             let _ = self.client.flush().await;
-            let devices = Arc::clone(&self.ctx.devices);
-            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || devices.retire()).await {
-                tracing::warn!(%err, "could not stop the device tools");
-            }
             cleanup_and_stop(&self.ctx.state_dir);
             self.shutdown.notify_one();
         }

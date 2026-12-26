@@ -3,8 +3,9 @@
 # version or a changed intent still reinstalls. After rollout, force an unchanged converge to a Mac
 # host during a session (bypassing the Hub's digest skip) and confirm the viewer stays connected.
 #
-# A managed Mac's macos::devices tests prove devices.converge: install order, console ownership, restart, retry,
-# opt-out and each platform's report. live_devices_run_the_pinned_tools_under_launchd runs the pinned packages. After
+# A managed Mac's macos::devices tests prove devices.converge: install order, console ownership (also of the Hub's own
+# device Tool order), the Hub's versions over an older Agent's pins, restart, retry, opt-out, node removal and each
+# platform's report. live_devices_run_the_pinned_tools_under_launchd runs the pinned packages. After
 # rollout, turn on Simulators alone on a Mac host. Confirm the exact Tools, a stop at logout and a start at login, a
 # restart after an update, one missing SDK marking only its platform, and that turning them off leaves Screen as it is.
 command: node:converge
