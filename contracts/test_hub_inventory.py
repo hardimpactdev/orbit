@@ -68,11 +68,6 @@ CATALOGUE = {"schema": "orbit-hub-routes/1", "routes": [
 ]}
 
 
-def fake_swamp(root, ops, problems):
-    return {"declared": {o["id"]: "swamp/proof/x.cases.yaml" for o in ops},
-            "exercised": {o["id"]: ["swamp/proof/x.cases.yaml"] for o in ops}}
-
-
 class Tree:
     """A synthetic repository with every input the inventory reads."""
 
@@ -109,7 +104,7 @@ class Tree:
     def build(self, catalogue=True, require_callers=False):
         self.write()
         return inv.build(self.root, self.root / "docs/openapi.json",
-                         self.root / "catalogue.json" if catalogue else None, require_callers, swamp=fake_swamp)
+                         self.root / "catalogue.json" if catalogue else None, require_callers)
 
 
 class Inventory(unittest.TestCase):
@@ -408,38 +403,33 @@ class Inventory(unittest.TestCase):
     def test_cli_exit_codes_and_report(self):
         self.tree.write()
         root = str(self.tree.root)
-        build = inv.build
-        inv.build = lambda *a: build(*a, swamp=fake_swamp)
-        try:
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                self.assertEqual(inv.main(["check", "--root", root, "--catalogue", f"{root}/catalogue.json"]), 0)
-            self.assertIn("inventory: 5 documented operations over 5 paths (4 API, 1 non-API), 1 from extensions",
-                          out.getvalue())
-            report = Path(root) / "report.json"
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(inv.main(["report", "--root", root, "--catalogue", f"{root}/catalogue.json",
-                                           "--json", str(report)]), 0)
-            self.assertEqual(json.loads(report.read_text())["schema"], inv.INVENTORY_SCHEMA)
-            catalogue = json.loads((Path(root) / "catalogue.json").read_text())
-            catalogue["routes"] = [r for r in catalogue["routes"] if r["id"] != "conn-me"]
-            (Path(root) / "catalogue.json").write_text(json.dumps(catalogue))
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                self.assertEqual(inv.main(["check", "--root", root, "--catalogue", f"{root}/catalogue.json"]), 1)
-            self.assertEqual([line for line in out.getvalue().splitlines() if line.startswith("FAIL")],
-                             ["FAIL documented but not registered: GET /api/v1/conn/me (conn-me)"])
-            (Path(root) / "catalogue.json").write_text("{")
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(inv.main(["check", "--root", root, "--catalogue", f"{root}/catalogue.json"]), 2)
-            self.assertIn("ERROR cannot read", err.getvalue())
-        finally:
-            inv.build = build
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(inv.main(["check", "--root", root, "--catalogue", f"{root}/catalogue.json"]), 0)
+        self.assertIn("inventory: 5 documented operations over 5 paths (4 API, 1 non-API), 1 from extensions",
+                      out.getvalue())
+        report = Path(root) / "report.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(inv.main(["report", "--root", root, "--catalogue", f"{root}/catalogue.json",
+                                       "--json", str(report)]), 0)
+        self.assertEqual(json.loads(report.read_text())["schema"], inv.INVENTORY_SCHEMA)
+        catalogue = json.loads((Path(root) / "catalogue.json").read_text())
+        catalogue["routes"] = [r for r in catalogue["routes"] if r["id"] != "conn-me"]
+        (Path(root) / "catalogue.json").write_text(json.dumps(catalogue))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(inv.main(["check", "--root", root, "--catalogue", f"{root}/catalogue.json"]), 1)
+        self.assertEqual([line for line in out.getvalue().splitlines() if line.startswith("FAIL")],
+                         ["FAIL documented but not registered: GET /api/v1/conn/me (conn-me)"])
+        (Path(root) / "catalogue.json").write_text("{")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(inv.main(["check", "--root", root, "--catalogue", f"{root}/catalogue.json"]), 2)
+        self.assertIn("ERROR cannot read", err.getvalue())
 
 
 class RealTree(unittest.TestCase):
-    """This checkout, statically: the document, the registering source, Swamp and the historical fixture agree."""
+    """This checkout, statically: the document, the registering source and the historical fixture agree."""
 
     @classmethod
     def setUpClass(cls):
@@ -462,8 +452,6 @@ class RealTree(unittest.TestCase):
                 self.assertNotIn("conn-hub-api:contract", o["contract"]["consumers"], o["id"])
         # Release 2214 is a frozen fixture of 46 historical ids.
         self.assertEqual(c["historical"], 46)
-        # Every documented operation is exercised by a Swamp proof.
-        self.assertEqual(c["swamp_exercised"], c["documented"])
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
         # 2D-7 removed Conn Server's thread title upload, the last caller of an unserved id.
         self.assertEqual(gaps, [])

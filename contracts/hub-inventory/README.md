@@ -2,7 +2,7 @@
 
 One joined list of every Hub operation: method, path and operationId, the crate and line that
 registers it, core or extension, MCP tool or HTTP only, access scope, admission, audit,
-idempotency, contract owner, Swamp and fixture evidence, Conn callers, and the release 2214 history
+idempotency, contract owner, fixture evidence, Conn callers, and the release 2214 history
 with each gap's retirement owner. `../hub_inventory.py` builds it. No route is written down
 here: each fact is read from the file that owns it.
 
@@ -14,7 +14,6 @@ Phase 7 retirements and historical data dispositions: [ADR 0281](../../docs/deci
 | Registered method, path, name, MCP tool, extension switch, peer, audit, access scope, admission, idempotency | The real router's catalogue, written by `orbit-hub`'s test `api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency` to `$ORBIT_ROUTE_EXPORT` (`--catalogue`) |
 | Registering crate and line | The `crates/*/src` route call that names the operation (inline test modules excluded) |
 | Contract owner and consumers | `contracts/hub-shared-operations` and `contracts/hub-operations` (defined in Rust), `conn-hub-api/operations.txt`, the TypeScript bridge's `ELIGIBLE` |
-| Swamp evidence | `swamp/proof/*/*.cases.yaml`, through the proof runner's own loader; its `validate` counts must agree |
 | Callers (Conn and Orbit's own clients) | `callers.py` and `callers.json` here, owned by the callers' inventory (`validate(root, document)`, and `inventory(root, document)` for the classified non-calls) |
 | Release 2214's 46 ids | `conn/apps/server/crates/conn-hub-api/tests/release-2214.txt`, a frozen fixture, never counted as coverage |
 
@@ -58,7 +57,7 @@ Each served operation gets a `use` summary: `in_tree` (`shipped`, `declared` for
 or a Conn generated or contract consumer without a call site, `test-only`, or `none`), the
 products, scopes and clients that ship a call, and `outside_tree`, how a client this tree does not
 hold reaches it: HTTP by a peer the router admits (or without a peer, with the reason), MCP when
-it is a tool, a panel through the bridge. `exercised_by` is Swamp proof evidence, not use.
+it is a tool, a panel through the bridge.
 `runtime` says plainly that nothing here is measured from traffic. An operation with `in_tree`
 `none` has no client in this repository; its use by operators' tools is unknown, not absent.
 
@@ -67,7 +66,7 @@ it is a tool, a panel through the bridge. `exercised_by` is Swamp proof evidence
 From the repository root:
 
 ```sh
-python3 -I contracts/hub_inventory.py check                 # the document, source, Swamp, fixtures, history, callers
+python3 -I contracts/hub_inventory.py check                 # the document, source, fixtures, history, callers
 python3 -I contracts/hub_inventory.py counts                # the summary only
 python3 -I contracts/hub_inventory.py report --json out.json # the whole inventory as JSON (`-` for stdout)
 python3 -I monorepo/check.py api-drift                          # Conn's list and pin, then the same summary
@@ -84,13 +83,11 @@ python3 -I monorepo/check.py api-drift --catalogue /tmp/routes.json
 ```
 
 `--root DIR` reads another checkout; `--document FILE` another document. `--require-callers`
-fails when `callers.py` is missing (without it, the summary says `callers: not joined`). The
-script needs PyYAML for the Swamp loader; the API job in `conn-checks.yml` makes sure it is
-installed.
+fails when `callers.py` is missing (without it, the summary says `callers: not joined`).
 
 Exit codes: `0` no problem; `1` problems, one `FAIL <problem>` line each; `2` an input that cannot
-be read (`ERROR ...` on stderr): a malformed catalogue, a route without its 13 keys, `callers.py`
-that cannot load or raises, or no Swamp runner.
+be read (`ERROR ...` on stderr): a malformed catalogue, a route without its 13 keys, or `callers.py`
+that cannot load or raises.
 
 **Deleted-route proof.** Copy the exported catalogue, remove the route whose `id` is `conn-me`,
 and run `check --catalogue <copy>`. It exits `1` with exactly one line:

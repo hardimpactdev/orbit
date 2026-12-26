@@ -1,61 +1,105 @@
 ---
 name: optimize-orbit-operation
-description: Use when asked to reduce or reassess end-to-end latency of a public Orbit operation, including a new operation before release. Compare verified outcomes on isolated fleets and retain only reproducible improvements.
+description: Use when asked to make a public Orbit operation faster or simpler, or to reassess its duration or step count, including a new operation before release. Keeps the outcome proof frozen, compares old and new builds in alternating pairs on one golden world, and keeps only proven gains.
 ---
 
 # Optimize one Orbit operation
 
-Start at the repository root with `AGENTS.md` and the Hard Invariants in `docs/design/architecture-charter.md`. Find previous trials by command, operation kind and shared code path in Git history and linked evidence. Reuse a hypothesis only where its dependencies still match. For a new operation, first establish a working, proven implementation as the control.
+There are two goals: a shorter duration and fewer steps. **Fewer steps with the proven outcome unchanged is a win on its own**, even when the time gained is small.
 
-## Establish the contract and freeze the workload
+Start at the repository root with `AGENTS.md`, the Hard Invariants in `docs/design/architecture-charter.md` and [proofs/README.md](../../../proofs/README.md). Look for earlier trials of the operation in Git history and its reports. Take the most used, highest-impact operation first. A new operation first needs a working, proven implementation as the control.
 
-1. Map the caller's HTTP endpoint (method and route) in `docs/openapi.json` or public MCP tool to its handler, operation kind, Hub job and agent action. Search with `rg -F '<kind>' crates docs/flows swamp/proof`. One command can start several kinds. Select the exact request within a named case and variant in `swamp/proof/<family>/<command>.cases.yaml` (and the matching Bun test in `proofs/` when one exists). Follow its `chart:` to `docs/flows/<chart>.mmd`. Distinguish prerequisite state from the target under test, such as a ready default instance as setup and a fresh sleeping feature instance as the target.
-2. Derive expected effects from the contract independently of the implementation. For each affected branch, map chart steps to actual assertions, including what must remain unchanged. Check terminal result, durable state and live effects through a separate observation that would catch a false success. Assert stored state before any live read that can reconcile it. Probe the actual effect independently where feasible. Inspect failure, contention, retry and recovery paths. Case names, `covers` and route counts alone establish none of this. Challenge even a passing reference against the contract.
-3. Resolve discrepancies before timing. Follow Orbit's discussion and chart-first stages for behavior changes. Fill gaps with permanent Swamp assertions and focused fault tests. Show that the same assertion rejects a plausible wrong result and accepts a valid control. Where order matters, put a disqualifying result after an apparent success. Run `python3 swamp/proof/runner/runner.py validate` and the full command via [proof-verify](../../../swamp/workflows/workflow-proof-verify.yaml) on a fan-out clone. Check for guarded setup steps first (see below). Require a passing control.
-4. Pin the control SHA, case file digest, expanded inputs, setup, assertions, runner and observation method for both arms. Never weaken or edit the frozen workload to favor a candidate. If coverage changes, reprove and restart both arms.
+## Freeze the outcome
 
-## Choose the proof path
+1. Map the endpoint in `docs/openapi.json` or the MCP tool to its handler, operation kind, Hub job and Agent action: `rg -F '<kind>' crates docs/flows proofs`. One request can start several kinds.
+2. Find its proof in the `catalog` of [proofs/run.ts](../../../proofs/run.ts): `chart` names the proof's own chart, `covers` the others it proves. The chart is `docs/flows/<family>/<command>.mmd`, the proof `proofs/<test>.test.ts`. Refusals, retries, lost replies and races are often Rust tests beside the handler.
+3. Compare each chart step with an assertion that would catch a false success, including what must stay unchanged. Fill a gap first, in a commit of its own that both builds contain. Show that the new assertion fails on a plausible wrong result.
+4. **From here the proof is frozen.** Never weaken, remove or edit an assertion, a fixture or a time limit to gain speed or to make a candidate pass. If the proof must change, the behavior changed, and that is no longer optimization: settle the behavior, correct the chart, and start both builds again.
 
-Use the [fan-out guide](../../../dev/fanout/README.md) on an authorized host. Verify exclusive disposable clone identity, inner targets and health before mutation. Never target the serving fleet, shared base or host firewall.
+This must print nothing at every comparison and at merge:
 
-- **Reset-backed proof.** Keep `no_reset=false`. The [runner](../../../swamp/proof/runner/runner.py) restores the fixed `base` snapshot of inner guests and attached instance pools before each batch. Cases within a batch can share state. After every restore, compare the running Hub and agent executable hashes (`/proc/<pid>/exe` for current service PIDs) with the intended artifacts. Bind mounts can survive a restore or expose a different inode than the running process. Stop on mismatch, failed reset or uncertain isolation.
-- **Diagnostic only.** `--no-reset` skips restores. Setup and mutations still run and history carries over. Verify starting state, cleanup and absence of pending work between batches. Disclose carryover and keep these results separate from reset-backed proof.
-- **Prepared prerequisites.** For repeated isolated measurements with identical inputs, `runner.py job --snapshot <name>` can restore a prepared prerequisite. Skip reuse when testing its creation. `proof-verify` and `slice5` use `base`. Prepared runs cannot replace full proof. Restore guests and attached pool volumes together. Verify the seed, active roles and running hashes, check that prior effects are absent and create a fresh target each time. Plan cleanup for both arms before freezing. In a reused Project, remove only what the case created and preserve the Project and its prerequisite. [`project_fixture`](../../../swamp/proof/runner/steps.py) registers whole-Project cleanup only on creation (HTTP 201). Include preparation, verification and cleanup in any net savings.
-- **Check what ran.** Record the actual case and batch file paths and digests (`--file`, `--batches` when supplied) and expanded inputs. A clean checkout can hide an untracked fixture with the same case ID. Compare the verdict's `file`, `snapshot` and `scope` with the intended run. Match selected cases and variants to executed `cases`, receipt `steps` and observations on the named target. Report setup failures (`unrun`) as unverified and executed assertion failures (`failed`, cause `assertion`) separately. A focused pass covers only what ran.
-- **Guarded setup.** Ordinary `proof-verify` invokes `job`, which cannot authorize [`firewall_drift`](../../../swamp/proof/runner/step_ops/slice5.py) even on an `orbit-s5-proof-*` clone. Follow the [Slice 5 runbook](../../../swamp/proof/README.md#sharded-multi-host-runs-slice5). Resolve assignments with `slice5 --host <host> --plan`, then use the documented disposable clone and wrapper on the assigned host. Use `--suite family:command` only for a focused rerun. Never bypass guards. Preserve both verdicts and receipts. Report a guard refusal as blocked infrastructure, separate from an executed assertion failure. Neither counts as a pass.
+```sh
+git diff --stat <control> <candidate> -- proofs/
+```
 
-## Trace and compare
+## Know what a proof cannot show
 
-- For independent timing samples, restore and replay setup or demonstrate equivalent starting state. Compare actual stored and live fixtures across arms, including rule contents, order, drift state and pending work. Discard mismatched pairs.
-- Treat wall time after a recorded timestamp as an interval that can include scheduling, persistence and observation delays. Attribute cost only with correlated monotonic spans around the stage itself.
-- For live attribution, emit concise `tracing::info!` summaries or structured receipt `phases`. Production `orbit-agent` defaults to `INFO` with `RUST_LOG` unset (`beast`, `shark`, `nick`, 19 Dec 2026). `tracing::debug!` is invisible there.
-- Match build profile, toolchain, resources, topology, caller, data volume, concurrency, cache policy, warmups and instrumentation. Separate cold, warm, changed, repeat and failure distributions. Use fresh idempotency keys for independent starts where supported. Reserve key reuse for replay tests.
-- Time with a monotonic clock from public submission through verified completion. Correlate by operation ID. Record acceptance, terminal outcome and required independent verification separately. Separate operation latency from proof preparation and reset, readiness, observation and cleanup costs. Follow `docs/guides/follow-an-operation.mdx` for client polling. Bound observer lag with a deadline and short fallback interval for missed events. Measure actual lag and verification overhead separately. Treat differences within observation noise as unresolved. Use correlated internal spans to diagnose smaller differences. Never claim a win from earlier 202, deferred work or faster polling.
-- Overlay each branch's trace on the Mermaid sequence diagram. Mark dispatch, queue waits, locks, durable writes, receipts, readbacks and joins. Check which outputs each successor consumes. Compare observed order and overlap with arrows and `par` branches using causal IDs and local durations across hosts. Investigate unexpected serialization and missing barriers. Count overlapping time once on the longest dependent path. `docs/flows/check.py` checks structure and generated data only. It cannot establish runtime ordering.
-- Change one measured bottleneck at a time. Before changing ordering, correct the chart, run `python3 docs/flows/build.py && python3 docs/flows/check.py` and agree the dependencies. Parallelize only independent effects with explicit failure handling and a join before dependent work. Preserve admission, per-target exclusion, atomicity, error codes, durable recovery and deduplication after lost replies or redelivery. Check same-key replay and changed-input conflict against `crates/hub/src/api/idempotency.rs`.
+- **Debug builds.** `proofs/build.ts` builds Cargo's debug profile. Absolute durations are not production numbers. Report only the difference between two builds, and expect work that is mostly computation to look slower than it is.
+- **Disk sync is off.** The pools use `nobarrier`, the virtual machines `io.cache=unsafe`, and a ZFS pool for proofs `sync=disabled`. The cost of disk writes and `fsync` is invisible, so a change that adds or removes them needs its own measurement elsewhere.
+- **No shared host.** Another slot, a CI job or a build changes the times. Time one proof in one slot with nothing else running.
+- **The request travels through `incus exec`.** Its cost is in `admission_ms` and `terminal_ms` of both builds.
 
-## Check the diff
+## Compare old and new in alternating pairs
 
-Always scope checks with `python3 monorepo/check.py plan --worktree`. Never edit `tools/ci-plan/surfaces.py` or `monorepo/test_check.py` unless explicitly in scope. For changes to `docs/flows/*.mmd`, run:
+Work on the proof machine, never on a host or fleet that serves. Its settings are in `/etc/orbit-proof/runner.env`, with `ORBIT_PROOF_GOLDEN=1`. A run accepts only a build of its own `HEAD`, so keep two clean checkouts, `control` and `candidate`, each with its build in a `WORLD_BIN` folder. `bun proofs/build.ts` writes `orbit-hub`, `orbit-hub-b`, `orbit-agent`, `orbit-dns` and `proof-build.json` to `${CARGO_TARGET_DIR:-target}/debug`. A proof with `conn: true` in the catalog also needs `proof-conn-server/`, which `bun proofs/lib/conn-server.ts` writes to `${CARGO_TARGET_DIR:-target}`.
+
+Both builds must clone **the same golden world**. If the change touches a file in `inputs` of [proofs/lib/golden.ts](../../../proofs/lib/golden.ts), each build bakes its own world and removes the other's. Then no time gain can be claimed from pairs, only fewer steps. Run each build once before you count, so nothing is baked during a pair.
+
+```sh
+pgrep -af 'Runner.Worker|proofs/run.ts'   # must print nothing: no CI job, no other run
+set -a; . /etc/orbit-proof/runner.env; set +a
+proof=instance/deploy                     # the full name: --only takes every proof that contains it
+for pair in 1 2 3 4 5; do
+  for build in control candidate; do
+    (cd "$build" && WORLD_BIN="$HOME/$build-bin" bun proofs/run.ts --only "$proof" --slot 0 --world-slots 1 --out "$HOME/pairs/$pair-$build") || exit 1
+  done
+done
+```
+
+- Always alternate: control, candidate, control, candidate. Never run all of one build first, because the host drifts.
+- Measure the noise the same way, with the control in both places. **A gain within that noise does not count.** More pairs can settle it, a better-looking subset cannot.
+- Set the metric, the smallest useful gain and the number of pairs before the first one. Keep every run, also the slow ones. Drop a pair only when a run failed or the host was shared, and say so.
+- A failed run is no timing. A failure of the candidate is a wrong result until you know better.
+- Check that both runs cloned the same world: `grep -ho '"golden":"[0-9a-f]*"' <out>/<lane>.log | sort -u` prints one equal key for both. The lane is the topology's name, such as `app`. A `bake` under `lanes[].up` in `summary.json` means the run made its world first, so it does not count.
+
+## Read the receipts
+
+The receipts are the only store. Add no other store, index or service. `<out>/<test, with - for />-receipt.json` holds the proof, `<out>/summary.json` the run (`passed`, `total_ms`, `lanes`, `leaked`). [proofs/lib/api.ts](../../../proofs/lib/api.ts) records every operation without any code in the proof:
+
+| Key | Meaning |
+| --- | --- |
+| `operations[]` | the operations the proof asked for, in that order: `id`, `kind`, `node`, `status` and the three below |
+| `admission_ms` | from the start of the request to the Hub's `202` |
+| `terminal_ms` | from the start of the request to the Hub's own `finished_at`; `null` if the proof never read the end |
+| `steps` | the phases the operation reported about itself; `null`, not zero, when its kind reports none |
+| `automatic[]` | operations the Hub started by itself: the same keys without `admission_ms`, with `terminal_ms` counted from their creation |
+| `facts[].progress[]` | `phase`, `state` and `seconds` of each phase, where the proof recorded the operation |
+| `facts[].section`, `facts[].ms` | the length of a part of the proof, setup and checks included |
+| `passed`, `build_sha`, `duration_ms` | whether it counts, which build it was, and the whole proof's length |
+
+Compare one kind over a pair:
+
+```sh
+jq -rs --arg kind instance.deploy '
+  map([.operations[] | select(.kind == $kind)]) | transpose[]
+  | [.[0].status, .[1].status, .[0].admission_ms, .[1].admission_ms, .[0].terminal_ms, .[1].terminal_ms, .[0].steps, .[1].steps] | @tsv
+' ~/pairs/1-control/instance-deploy-receipt.json ~/pairs/1-candidate/instance-deploy-receipt.json
+```
+
+The rows match by position, so the statuses must be equal. A proof may ask for the same kind in several situations: compare each row with its own partner and never average them. Where `steps` is `null`, count the steps in the chart before and after.
+
+## Change one thing at a time
+
+- Start with the longest phase, then with steps that repeat, wait or read back what an earlier step already proved. Speed comes mostly from independent steps of one operation that run in parallel.
+- **Correct the chart before you change an order or remove a step**, then the code. Run steps in parallel only when neither needs the other's result, with a join before the next dependent step and a defined outcome when one of them fails.
+- Keep admission, exclusion per target, atomicity, error codes, recovery after a restart, and one effect for a repeated order or a lost reply. Check a repeated key and a changed input against `crates/hub/src/api/idempotency.rs`.
+- An earlier `202`, work moved behind the terminal status, or a faster poll is no gain.
+- Attribute time inside a phase only with spans around the stage itself. Production `orbit-agent` logs at `INFO`, where `tracing::debug!` is invisible.
+
+## Finish
+
+At merge the code must match the operation's sequence diagram. The check covers the drawing, not the order at run time, so also read the chart beside the code: every arrow, `par` branch, join and refusal.
 
 ```sh
 python3 docs/flows/build.py
 python3 docs/flows/check.py
 python3 -m unittest discover -s docs/flows
-node --test docs/flows/render_test.mjs tools/sequence-diagram/test/conn-site.test.mjs
-python3 swamp/proof/runner/runner.py validate
+bun test ./proofs/offline/
+python3 monorepo/check.py plan --diff <control>..<candidate>   # the other checks this diff needs
 ```
 
-Run Rust benchmarks on Shark with `CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0`. Use `CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0` on 12 GiB feature instances. Run multi-test `orbit-hub` suites with `RUST_TEST_THREADS=2`. Four unrelated `linux_placement::*` tests stalled at default concurrency. If `schedules/tests.rs` fails in the full `orbit-agent` binary suite on a feature instance, reproduce in a clean login shell first. Profiles can prepend Cargo or Orbit paths to `PATH`.
+Then compare current `main` with the control. If the code, the proof or the chart changed there, rebase both and repeat the pairs. Never pool runs of different commits.
 
-## Decide and hand back
+Keep the change if the frozen proof passes and it has fewer steps or a gain beyond the noise. Revert it if anything regressed. Stop at the agreed number of pairs, also without a winner.
 
-Set the primary metric, minimum useful gain, tail and error limits, sample and time budget, and consecutive inconclusive trials that end the search before testing. Estimate noise with interleaved control/control runs. Alternate matched control/candidate pairs in balanced AB/BA order. Keep raw durations, order, errors and timeouts. Report counts, p50, p95 and paired differences with uncertainty per case. Treat sparse tails or gains within noise as inconclusive. Confirm a winner with a fresh run against the original control.
-
-Reject correctness failures and regressions. A better median cannot override a breached tail limit. Revert only the trial's changes, restore the last proven binaries and fixture, and verify recovery. Stop at budget or plateau even without a winner. Before landing, compare current main with the pinned base for changes to code, proofs, chart, dependencies and fleet. On relevant drift, repeat coverage review, proofs and paired measurements against the updated control. Never pool revisions.
-
-Ship winning code with focused tests, permanent proofs, accurate chart and generated data, corresponding docs and sanitized reproducible evidence. Coordinate Mintlify edits with the docs owner. Run targeted `dev/cargo.sh` checks per Orbit instructions and repeat full `proof-verify`. Record revisions, fixture, commands, trace comparison, distributions, proof results and rollback. Keep secrets out of arguments and artifacts.
-
-For wins and rejected trials, link evidence to the mechanism, affected path, conditions, counterexample or cost, and what would justify retesting. Treat a result on one fleet or branch as a scoped hypothesis elsewhere.
-
-After each merged optimization PR or completed measurement cycle, update the matching report in Orbit Documents under `reports/` before starting the next cycle. Update this skill at the same time only if a durable lesson or rule changed.
+Report the two commits, the proof, the pairs in order with every raw value, the noise, the steps before and after, and the limits above. Record rejected trials too, with what would justify another try. After each merged change, update the operation's report in Orbit Documents under `reports/`. Change this skill only when a lasting lesson or rule changed.
