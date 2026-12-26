@@ -79,7 +79,7 @@ Paths in this section are relative to the repository root. Station paths start a
 - **Owner:** Conn Server (`conn-server`, `peers.rs`).
 - **Definition sites:** `…/conn-server/src/peers.rs:5` (the module rule: an old `peer-links.json` and the secret-store entry it names are neither read nor changed). No shipped code opens the file. Its path appears only in tests (`peers.rs` test module, `t3_carry.rs:627`, `console/mod.rs:272`).
 - **Surviving callers:** none. `peerLinks.list` and the MCP tool `conn_environment_links` list environments from Orbit, not from the file.
-- **Replacement proof:** Orbit authorizes every outbound call through the held session (`GET /api/v1/conn/environments/{environment}/session`, `swamp/proof/conn/environment-session.cases.yaml`). `peers::tests::an_old_peer_links_file_is_ignored` proves a listing shows none of the file and leaves it and its secret unchanged.
+- **Replacement proof:** Orbit authorizes every outbound call through the held session (`GET /api/v1/conn/environments/{environment}/session`, `proofs/conn/session-events.test.ts`). `peers::tests::an_old_peer_links_file_is_ignored` proves a listing shows none of the file and leaves it and its secret unchanged.
 - **Known losses:** links created before `2B-7` no longer authorize anything.
 - **Stored data and rollback:** the file and its secret-store entry may hold a peer bearer. A rollback to a release before `2B-7` would read it again.
 - **Disposition:** **retain** the file and its secret unread and unchanged. The tests that guard the rule stay.
@@ -109,7 +109,7 @@ Paths in this section are relative to the repository root. Station paths start a
 - **Owner:** Conn Server engine (`conn-engine`) and the Conn contract (`conn-contract`).
 - **Definition sites:** `…/conn-engine/src/reads.rs:527-537` (`getOlderSettledThreads` accepts `orbitProjectIds` and ignores the ids) and `…/conn-contract/src/generated.rs:8316` (the optional field).
 - **Surviving callers:** Commanders released before `3H-5b` send the field.
-- **Replacement proof:** filings are read from the Hub (`conn-thread-filing-list`, `swamp/proof/conn/thread-filing.cases.yaml`). `cargo test -p conn-engine older_settled_threads_page_and_trim` covers requests with `[85]`, `[]` and no list.
+- **Replacement proof:** filings are read from the Hub (`conn-thread-filing-list`, `proofs/conn/session-events.test.ts`). `cargo test -p conn-engine older_settled_threads_page_and_trim` covers requests with `[85]`, `[]` and no list.
 - **Known losses:** none. Removing the field would give an older Commander blank pages.
 - **Stored data and rollback:** none stored.
 - **Disposition:** the code is **eligible for later deletion** once no supported Commander sends the field. No data is involved.

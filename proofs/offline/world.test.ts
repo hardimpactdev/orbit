@@ -692,7 +692,7 @@ test("the orchestrator covers every live proof and reports only its own leaks", 
     for (const { test: file, chart, covers = [], seconds } of proofs) {
       expect(readFileSync(`proofs/${file}.test.ts`, "utf8")).toContain(`record("${topology}", "${chart}"`);
       for (const name of [chart, ...covers])
-        expect([name, existsSync(`docs/flows/${name}.mmd`) || uncharted.includes(name + ".cases.yaml")]).toEqual([name, true]);
+        expect([name, existsSync(`docs/flows/${name}.mmd`) || uncharted.includes(name)]).toEqual([name, true]);
       expect(seconds).toBeGreaterThan(0);
     }
   const inventory = () => JSON.stringify([{ name: w.id + "-gateway" }, { name: "opffffffffffff" }]);

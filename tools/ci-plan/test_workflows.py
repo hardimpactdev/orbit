@@ -703,15 +703,14 @@ class WorkflowTests(unittest.TestCase):
         for name in ("Install actionlint", "Lint every workflow", "Monorepo checks"):
             for value, runs in (("true", True), ("false", False), ("", False)):
                 self.assertEqual(evaluate(steps[name]["if"], {"needs.plan.outputs.tooling_checks": value}), runs, name)
-        yaml_step = steps["Ensure PyYAML is available for the provider checks and the Hub inventory"]
+        yaml_step = steps["Ensure PyYAML is available for the provider checks"]
         inventory = steps["Hub inventory, callers and gate test names (static)"]
         names = list(steps)
-        self.assertLess(names.index(yaml_step["name"]), names.index(inventory["name"]))
         provider = steps["Provider package check tests"]
         self.assertLess(names.index(yaml_step["name"]), names.index(provider["name"]))
         for value, runs in (("true", True), ("false", False), ("", False)):
             on = {"needs.plan.outputs.hub_inventory": value, "needs.plan.outputs.provider_proofs": "false"}
-            self.assertEqual((evaluate(yaml_step["if"], on), evaluate(inventory["if"], on)), (runs, runs))
+            self.assertEqual((evaluate(yaml_step["if"], on), evaluate(inventory["if"], on)), (False, runs))
             on = {"needs.plan.outputs.hub_inventory": "false", "needs.plan.outputs.provider_proofs": value}
             self.assertEqual((evaluate(yaml_step["if"], on), evaluate(provider["if"], on)), (runs, runs))
         run = inventory["run"]

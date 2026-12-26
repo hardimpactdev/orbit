@@ -268,25 +268,20 @@ class PlannerTests(unittest.TestCase):
         result = plan(self.workspace, None, {"dev/fanout/proof.sh"})
         self.assertTrue(result.proof)
         self.assertEqual(result.packages, [PROOF])
-        result = plan(self.workspace, None, {"swamp/proof/hub/status.cases.yaml"})
-        self.assertTrue(result.swamp)
-        self.assertEqual(result.packages, [])
-        self.assertEqual(result.releases, [])
-        result = plan(self.workspace, None, {"docs/openapi.json"})
-        self.assertTrue(result.swamp)
-        # The fixtures the Swamp steps load from outside swamp/. The Agent's own is a test file: it releases nothing.
+        # A fixture of the live proofs reaches no crate. The Agent's own is a test file: it releases nothing.
         result = plan(self.workspace, None, {"proofs/fixtures/php-bridge/laravel-app/composer.lock"})
-        self.assertEqual((result.swamp, result.packages, result.releases), (True, [], []))
+        self.assertEqual((result.packages, result.releases, result.docs), ([], [], False))
+        # The chart check reads which charts the proofs name.
+        result = plan(self.workspace, None, {"proofs/run.ts"})
+        self.assertEqual((result.packages, result.releases, result.docs), ([], [], True))
         result = plan(self.workspace, None, {"crates/agent/tests/fixtures/rollout_conn_server.py"})
-        self.assertTrue(result.swamp)
         self.assertIn("orbit-agent", result.packages)
         self.assertEqual(result.releases, [])
-        self.assertFalse(plan(self.workspace, None, {"proofs/world.ts"}).swamp)
 
     def test_full_runs_every_orbit_check_without_releasing(self):
         result = plan(self.workspace, None, set(), full=True)
         self.assertEqual(set(result.packages), NAMES.keys() - {PROOF})
-        self.assertTrue(result.docs and result.swamp)
+        self.assertTrue(result.docs)
         self.assertEqual(result.releases, [])
 
     def test_contract_checkers_and_crates_release_nothing(self):
@@ -296,15 +291,14 @@ class PlannerTests(unittest.TestCase):
                 result = plan(self.workspace, None, {path})
                 self.assertEqual(result.packages, [])
                 self.assertEqual(result.releases, [])
-                self.assertTrue(result.swamp)
 
     def test_the_typescript_contract_plans_no_orbit_check(self):
         for path in ("contracts/typescript/src/bridge.ts", "contracts/typescript/README.md"):
             with self.subTest(path):
                 result = plan(self.workspace, None, {path})
-                self.assertEqual((result.packages, result.releases, result.swamp, result.docs), ([], [], False, False))
+                self.assertEqual((result.packages, result.releases, result.docs), ([], [], False))
 
-    def test_contract_prose_plans_swamp_only(self):
+    def test_contract_prose_plans_no_orbit_check(self):
         # orbit-hub-shared-operations is a root member under contracts/; its provenance tests and
         # releases nothing, as the contracts README does not.
         crate = self.root / "head/contracts/hub-shared-operations"
@@ -316,7 +310,6 @@ class PlannerTests(unittest.TestCase):
             with self.subTest(path):
                 result = plan(self.workspace, None, {path})
                 self.assertEqual((result.packages, result.releases, result.docs), ([], [], False))
-                self.assertTrue(result.swamp)
         result = plan(self.workspace, None, {"contracts/hub-shared-operations/src/lib.rs"})
         self.assertIn("orbit-hub", result.releases)
 

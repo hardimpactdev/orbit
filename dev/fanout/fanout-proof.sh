@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Run one proof in an Orbit fan-out clone, in the foreground, from the Mac (or the clone's host).
 #
-#   dev/fanout/fanout-proof.sh --host beast orbit-beast-1 proof-mcp -- python3 swamp/proof/runner/runner.py job mcp:tools
 #   dev/fanout/fanout-proof.sh --host beast orbit-beast-1 node-bootstrap -- cargo test --locked -p orbit-hub node_add_bootstraps_over_ssh
 #   dev/fanout/fanout-proof.sh --host shark --reset orbit-shark-1 hub-api -- cargo test --locked -p orbit-hub
 #
@@ -34,7 +33,7 @@ OUT="${FANOUT_PROOF_DIR:-$HOME/orbit-proofs}"
 RESET=0
 ALLOW_STALE=0
 
-usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; cat <<EOF
+usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; cat <<EOF
 
 Usage: $PROG [--host <host>] [--reset] [--allow-stale] [--out <dir>] <clone> <label> -- <command> [args...]
 EOF

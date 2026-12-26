@@ -335,8 +335,7 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
   step, `contracts/check-hub-negative.sh --routes "$RUNNER_TEMP/routes.json"` (5j to 5o),
   then `python3 monorepo/check.py api-drift --catalogue "$RUNNER_TEMP/routes.json"`. Before the
   negative step the job fetches just 5o's two previous consumers (`--depth=1`, by the revisions
-  `check-hub-negative.sh --list-previous` prints), not the whole history. The job makes sure
-  PyYAML is installed, which the inventory needs for Swamp's cases. Step 0 runs the exporter offline, so the contracts workspace's locked
+  `check-hub-negative.sh --list-previous` prints), not the whole history. Step 0 runs the exporter offline, so the contracts workspace's locked
   crates must be on the runner first. The script runs `cargo fetch --locked` unless
   `CARGO_NET_OFFLINE=true`. Steps 5a to 5f, 5h and 5i run only in the full local script.
 - **TypeScript bridge contract** for `typescript/`, `../docs/openapi.json` or

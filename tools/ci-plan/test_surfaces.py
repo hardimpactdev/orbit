@@ -103,9 +103,8 @@ class SelectorTests(unittest.TestCase):
             with self.subTest(path):
                 result = self.select(path)
                 # The agent's sources hold Hub callers (the caller scan) and every crate's src/
-                # can register a route; Swamp's proofs are the inventory's evidence. Only the light
-                # inventory step, in tooling.
-                inventory = path.startswith(("crates/", "swamp/proof/"))
+                # can register a route. Only the light inventory step, in tooling.
+                inventory = path.startswith("crates/")
                 self.assertEqual(result.jobs(), {"tooling"} if inventory else set())
                 self.assertEqual(result.hub_inventory, inventory)
                 self.assertEqual(result.orbit_paths, {path})
@@ -400,11 +399,10 @@ class SelectorTests(unittest.TestCase):
                          (alone.jobs(), alone.hub_api, alone.hub_inventory))
         # The inventory's other inputs select the light step: the document, the registering crates'
         # sources, the definitions, Conn's operation lists, release 2214's fixture, the TypeScript
-        # allowlist, Swamp's proofs.
+        # allowlist.
         for path in ("docs/openapi.json", "crates/hub/src/api/mod.rs", "crates/ext-conn/src/new_routes.rs",
                      "contracts/hub-shared-operations/src/conn_me.rs", f"{API}/operations.txt",
-                     f"{API}/tests/release-2214.txt", "contracts/typescript/export.mjs",
-                     "swamp/proof/conn/conn.cases.yaml"):
+                     f"{API}/tests/release-2214.txt", "contracts/typescript/export.mjs"):
             with self.subTest(path):
                 self.assertTrue(self.select(path).hub_inventory, path)
         # The gate name check resolves names in a `.rs` file below its crates' src/ and tests/, so a new
@@ -523,10 +521,6 @@ class SelectorTests(unittest.TestCase):
             "crates/hub/src/operations/converge.rs",
             "crates/hub/tests/support/metrics.rs",
             "crates/proto/src/kv.rs",
-            "swamp/proof/node/show-restart.cases.yaml",
-            "swamp/proof/node/show.cases.yaml",
-            "swamp/proof/runner/runner.py",
-            "swamp/proof/slice5.txt",
         )
         for paths in (
             ("crates/proto/src/kv.rs",),
@@ -736,7 +730,7 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(mixed.jobs(), {"macos-ipc", "tooling"})
         everything = surfaces.everything(self.root, "all")
         self.assertTrue(everything.macos_ipc and everything.static_php)
-        self.assertEqual(everything.jobs(), set(surfaces.CHECK_JOBS) - {"lint", "rust", "rust-clippy", "nats", "macos-agent", "docs", "swamp", "station-linux"})
+        self.assertEqual(everything.jobs(), set(surfaces.CHECK_JOBS) - {"lint", "rust", "rust-clippy", "nats", "macos-agent", "docs", "station-linux"})
         self.assertFalse(self.select("apps/other/x.txt").macos_ipc)
 
     def test_every_workflow_file_runs_the_release_tool_suite(self):
@@ -959,7 +953,7 @@ class SelectorTests(unittest.TestCase):
 
     def test_everything_selects_every_conn_job(self):
         jobs = everything(self.root, "").jobs()
-        self.assertEqual(jobs, set(surfaces.CHECK_JOBS) - {"lint", "rust", "rust-clippy", "nats", "macos-agent", "docs", "swamp", "station-linux"})
+        self.assertEqual(jobs, set(surfaces.CHECK_JOBS) - {"lint", "rust", "rust-clippy", "nats", "macos-agent", "docs", "station-linux"})
 
     def test_ios_swift_only_skips_rust_bindings_while_rust_or_project_edits_run_them(self):
         for path in ("conn/apps/ios/Conn/ThreadView.swift",
