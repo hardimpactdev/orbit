@@ -19,7 +19,7 @@ cases:
       that is no Mac. A forged Instance header changes nothing, and a wrong key is refused.
     setup:
       - project_fixture: {as: proj, slug: proof-devices}
-      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: devices-door}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
     act:
       - api: {method: GET, path: devices/nodes, expect: {status: 403, code: devices.agent_refused, request: none}}
     expect:
@@ -42,8 +42,8 @@ cases:
                 -o /dev/null -w "$label=%{http_code}\n" "$@"
             }
             ask list "$key" "$door/api/v1/devices/nodes"
-            ask forged "$key" -H 'X-Orbit-Instance: 1' "$door/api/v1/devices/nodes"
-            ask wrong instance-1.wrong "$door/api/v1/devices/nodes"
+            ask forged "$key" -H 'X-Orbit-Instance: 424242' "$door/api/v1/devices/nodes"
+            ask wrong "instance-${inst.id}.wrong" "$door/api/v1/devices/nodes"
             ask nodes "$key" "$door/api/v1/nodes"
             ask operate "$key" -d '{"op":"inventory"}' "$door/api/v1/devices/nodes/app-dev"
           contains: [list=200, forged=200, wrong=401, nodes=404, operate=403]

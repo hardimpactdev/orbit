@@ -10,7 +10,9 @@
 //! No answer to the Instance holds a token or an address.
 //!
 //! A session lives on the connection that opened it, so the door keeps that connection and gives the Instance an ID of
-//! its own for it. A refusal by the Hub ends the Instance's sessions on that Mac.
+//! its own for it. Operations on a session take turns, and permission is asked for only once an operation's turn has
+//! come: the Mac cannot tell that an Instance was stopped, so nothing may wait between the permission and the Mac. A
+//! refusal by the Hub ends the Instance's sessions on that Mac at once.
 
 use std::{
     collections::HashMap,
@@ -37,7 +39,7 @@ use orbit_hub_operations::{
 use orbit_hub_shared_operations::Reply as HubReply;
 use tokio::{
     net::TcpStream,
-    sync::{mpsc, oneshot},
+    sync::{OwnedMutexGuard, mpsc, oneshot},
     time::Instant,
 };
 use tokio_tungstenite::{
@@ -110,6 +112,13 @@ pub(crate) struct Caller {
     pub(crate) proof: HeaderValue,
 }
 
+/// One operation whose turn has come, not yet permitted. Dropping it passes the turn on.
+pub(crate) struct Turn {
+    request: Request,
+    /// The turn on the open session the request names, when there is one.
+    held: Option<OwnedMutexGuard<()>>,
+}
+
 /// The device routes' state: the sessions Instances hold open.
 pub(crate) struct Devices {
     hub: Client<HttpConnector, Full<Bytes>>,
@@ -152,14 +161,37 @@ impl Devices {
         }
     }
 
-    /// Runs the one operation in `body` on `node`.
-    pub(crate) async fn operate(
+    /// Reads the one operation in `body` and, for an open session, waits until the operations before it are done.
+    ///
+    /// The wait can outlast any permission, so the caller authenticates the Instance again before [`Self::run`].
+    pub(crate) async fn turn(
         &self,
         caller: &Caller,
         node: &str,
         body: &[u8],
-    ) -> Result<Vec<u8>, Refused> {
+    ) -> Result<Turn, Refused> {
         let request: Request = serde_json::from_slice(body).map_err(|_| INVALID)?;
+        let held = match &request {
+            Request::Inventory {} | Request::Session { .. } => None,
+            Request::Action { session_id, .. }
+            | Request::Screenshot { session_id }
+            | Request::Close { session_id } => {
+                match self.sessions.line(caller.instance, node, session_id) {
+                    Some(line) => Some(line.lock_owned().await),
+                    None => None,
+                }
+            }
+        };
+        Ok(Turn { request, held })
+    }
+
+    /// Runs the operation whose turn it is on `node`, with the Hub's permission as it is now.
+    pub(crate) async fn run(
+        &self,
+        caller: &Caller,
+        node: &str,
+        turn: Turn,
+    ) -> Result<Vec<u8>, Refused> {
         let grant = match self.grant(caller, node).await {
             Ok(grant) => grant,
             Err(GrantError::Refused(refused)) => {
@@ -174,31 +206,22 @@ impl Devices {
             }
             Err(GrantError::Unavailable) => return Err(HUB),
         };
-        let reply = match &request {
+        let key = Key {
+            instance: caller.instance,
+            node: node.to_owned(),
+            endpoint: grant.endpoint,
+        };
+        let Turn { request, held } = turn;
+        let reply = match request {
             Request::Inventory {} => {
                 let mut relay = Relay::connect(&grant).await?;
                 let reply = relay.ask(&request).await?;
                 relay.close().await;
                 reply
             }
-            Request::Session { .. } => {
-                let key = Key {
-                    instance: caller.instance,
-                    node: node.to_owned(),
-                    endpoint: grant.endpoint,
-                };
-                self.open(key, &grant, &request).await?
-            }
-            Request::Action { session_id, .. }
-            | Request::Screenshot { session_id }
-            | Request::Close { session_id } => {
-                let session_id = session_id.clone();
-                let key = Key {
-                    instance: caller.instance,
-                    node: node.to_owned(),
-                    endpoint: grant.endpoint,
-                };
-                self.on_session(&key, &session_id, request).await?
+            Request::Session { .. } => self.open(key, &grant, &request).await?,
+            Request::Action { .. } | Request::Screenshot { .. } | Request::Close { .. } => {
+                self.on_session(&key, request, held).await?
             }
         };
         serde_json::to_vec(&reply).map_err(|_| RELAY)
@@ -223,29 +246,30 @@ impl Devices {
         }
     }
 
+    /// Hands a permitted operation to its session, which is free: `held` is its turn. Nothing waits between the Hub's
+    /// permission and here.
     async fn on_session(
         &self,
         key: &Key,
-        session_id: &str,
-        mut request: Request,
+        request: Request,
+        held: Option<OwnedMutexGuard<()>>,
     ) -> Result<Reply, Refused> {
         let missing = Reply::Error {
             error: RelayError::SessionNotFound,
         };
-        let Some((relay_id, commands)) = self.sessions.find(key, session_id) else {
+        let Some(turn) = held else {
             return Ok(missing);
         };
-        if let Request::Action { session_id, .. }
-        | Request::Screenshot { session_id }
-        | Request::Close { session_id } = &mut request
-        {
-            *session_id = relay_id;
-        }
         let (reply, answered) = oneshot::channel();
-        if commands.send(Command { request, reply }).await.is_err() {
-            return Ok(missing);
-        }
-        // A session that ends first drops the command unanswered.
+        self.sessions.dispatch(
+            key,
+            Command {
+                request,
+                reply,
+                turn,
+            },
+        );
+        // A session that has ended, or ends first, drops the command unanswered.
         answered.await.unwrap_or(Ok(missing))
     }
 
@@ -419,12 +443,17 @@ struct Session {
     key: Key,
     /// The relay's name for the session, unique on its own connection only.
     relay_id: String,
+    /// Held by the operation that is being permitted or runs. Others wait here in order.
+    line: Arc<tokio::sync::Mutex<()>>,
+    /// The only sender, so removing the session closes the channel.
     commands: mpsc::Sender<Command>,
 }
 
 struct Command {
     request: Request,
     reply: oneshot::Sender<Result<Reply, Refused>>,
+    /// Kept until the Mac has answered, even when the Instance stopped waiting.
+    turn: OwnedMutexGuard<()>,
 }
 
 /// The open sessions by the ID their Instance holds. Removing one ends its connection.
@@ -455,6 +484,7 @@ impl Sessions {
                 Session {
                     key,
                     relay_id,
+                    line: Arc::default(),
                     commands,
                 },
             );
@@ -467,14 +497,31 @@ impl Sessions {
         Ok(id)
     }
 
-    fn find(&self, key: &Key, id: &str) -> Option<(String, mpsc::Sender<Command>)> {
+    /// Where operations on session `id` wait for their turn.
+    fn line(&self, instance: i64, node: &str, id: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {
         self.lock()
             .get(id)
-            .filter(|session| session.key == *key)
-            .map(|session| (session.relay_id.clone(), session.commands.clone()))
+            .filter(|session| session.key.instance == instance && session.key.node == node)
+            .map(|session| Arc::clone(&session.line))
     }
 
-    /// Ends every session of `instance` on `node`.
+    /// Gives `command` to the session it names if `key` still holds it, and drops it otherwise.
+    fn dispatch(&self, key: &Key, mut command: Command) {
+        let (Request::Action { session_id, .. }
+        | Request::Screenshot { session_id }
+        | Request::Close { session_id }) = &mut command.request
+        else {
+            return;
+        };
+        let open = self.lock();
+        if let Some(session) = open.get(session_id).filter(|session| session.key == *key) {
+            session_id.clone_from(&session.relay_id);
+            // Its turn has come, so the channel is empty. It is closed only when the session is ending.
+            let _ = session.commands.try_send(command);
+        }
+    }
+
+    /// Ends every session of `instance` on `node`, with whatever it has not sent yet.
     fn end(&self, instance: i64, node: &str) {
         self.lock()
             .retain(|_, session| session.key.instance != instance || session.key.node != node);
@@ -488,7 +535,7 @@ fn room(open: &HashMap<String, Session>, instance: i64) -> bool {
         < MAX_SESSIONS
 }
 
-/// Runs a session's operations in order until it is closed, refused, idle or its connection ends. It reads the
+/// Runs a session's operations one at a time until it is closed, refused, idle or its connection ends. It reads the
 /// connection between operations too, so a Mac that ends it is noticed and its pings are answered.
 async fn serve(mut relay: Relay, mut commands: mpsc::Receiver<Command>) {
     let mut idle = Instant::now() + IDLE;
@@ -501,16 +548,28 @@ async fn serve(mut relay: Relay, mut commands: mpsc::Receiver<Command>) {
             },
             () = tokio::time::sleep_until(idle) => None,
         };
-        let Some(Command { request, reply }) = command else {
+        let Some(Command {
+            request,
+            reply,
+            turn,
+        }) = command
+        else {
             break;
         };
-        let answer = relay.ask(&request).await;
+        // No other command comes while this one holds the turn, so the channel only ever closes here: the session was
+        // ended. Asked first, that also stops a command not sent yet.
+        let answer = tokio::select! {
+            biased;
+            _ = commands.recv() => break,
+            answer = relay.ask(&request) => answer,
+        };
         let ended = answer.is_err()
             || matches!(
                 (&request, &answer),
                 (Request::Close { .. }, Ok(Reply::Done {}))
             );
         let _ = reply.send(answer);
+        drop(turn);
         if ended {
             break;
         }

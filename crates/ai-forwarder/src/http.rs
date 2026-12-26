@@ -577,6 +577,8 @@ impl Forwarder {
         &self,
         devices: &Devices,
         route: DeviceRoute,
+        headers: &HeaderMap,
+        peer: IpAddr,
         body: Incoming,
         caller: Caller,
     ) -> Response<Body> {
@@ -584,12 +586,22 @@ impl Forwarder {
             DeviceRoute::Nodes => devices.nodes(&caller).await,
             DeviceRoute::Operate(node) => {
                 let read = Limited::new(body, devices::MAX_REQUEST).collect();
-                match tokio::time::timeout(self.body_read_timeout, read).await {
-                    Ok(Ok(body)) => devices.operate(&caller, &node, &body.to_bytes()).await,
+                let body = match tokio::time::timeout(self.body_read_timeout, read).await {
+                    Ok(Ok(body)) => body.to_bytes(),
                     Ok(Err(_)) => {
                         return refusal(StatusCode::BAD_REQUEST, "devices.request_invalid");
                     }
                     Err(_) => return refusal(StatusCode::REQUEST_TIMEOUT, "request_body_timeout"),
+                };
+                match devices.turn(&caller, &node, &body).await {
+                    Ok(turn) => {
+                        // The body and the turn can take a while. The credential must still hold now.
+                        if let Err(refused) = self.authenticate(headers, peer).await {
+                            return refused;
+                        }
+                        devices.run(&caller, &node, turn).await
+                    }
+                    Err(refused) => Err(refused),
                 }
             }
         };
@@ -733,7 +745,10 @@ impl Forwarder {
                 proof,
             };
             return match device {
-                Some((devices, route)) => self.forward_device(devices, route, body, caller).await,
+                Some((devices, route)) => {
+                    self.forward_device(devices, route, &parts.headers, peer, body, caller)
+                        .await
+                }
                 None => self.forward_annotation(parts, body, caller).await,
             };
         }

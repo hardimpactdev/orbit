@@ -33,6 +33,8 @@ struct Mac {
     frames: Mutex<Vec<Frame>>,
     spent: Mutex<HashSet<String>>,
     connections: std::sync::atomic::AtomicUsize,
+    /// While true, no screenshot gets its answer.
+    slow: watch::Sender<bool>,
     /// Answers any frame with `done`, whatever it asked.
     confused: std::sync::atomic::AtomicBool,
 }
@@ -129,10 +131,17 @@ impl Mac {
             };
             let frame: Frame = serde_json::from_str(text.as_str()).unwrap();
             let reply = serde_json::to_string(&self.answer(&frame)).unwrap();
+            let screenshot = matches!(frame, Frame::Screenshot { .. });
             self.frames.lock().unwrap().push(frame);
+            if screenshot {
+                let mut slow = self.slow.subscribe();
+                slow.wait_for(|slow| !slow).await.unwrap();
+            }
             // The door answers pings between operations and never mistakes one for a reply.
-            socket.send(Message::Ping(Bytes::new())).await.unwrap();
-            socket.send(Message::text(reply)).await.unwrap();
+            let ping = socket.send(Message::Ping(Bytes::new())).await;
+            if ping.is_err() || socket.send(Message::text(reply)).await.is_err() {
+                break;
+            }
         }
         self.connections.fetch_sub(1, Ordering::Relaxed);
     }
@@ -260,6 +269,49 @@ impl Fleet {
 
     fn asked(&self) -> usize {
         self.policy.seen.lock().unwrap().len()
+    }
+}
+
+/// A session with a screenshot the Mac has not answered yet and a tap waiting behind it.
+struct Busy {
+    fleet: Arc<Fleet>,
+    session: String,
+    screenshot: JoinHandle<(u16, Value)>,
+    tap: JoinHandle<(u16, Value)>,
+}
+
+impl Busy {
+    async fn start(fleet: &Arc<Fleet>) -> Self {
+        let session = fleet.open().await;
+        fleet.mac.slow.send_replace(true);
+        let sent = fleet.mac.frames.lock().unwrap().len();
+        let operate = |frame: Value| {
+            let fleet = Arc::clone(fleet);
+            tokio::spawn(async move { fleet.operate(frame).await })
+        };
+        let screenshot = operate(json!({"op": "screenshot", "session_id": session}));
+        while fleet.mac.frames.lock().unwrap().len() == sent {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let asked = fleet.asked();
+        let tap = operate(tap(&session));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fleet.asked(), asked, "a waiting tap holds no permission");
+        Self {
+            fleet: Arc::clone(fleet),
+            session,
+            screenshot,
+            tap,
+        }
+    }
+
+    fn answer_screenshot(&self) {
+        self.fleet.mac.slow.send_replace(false);
+    }
+
+    fn no_input_ran(&self) {
+        let frames = self.fleet.mac.frames.lock().unwrap();
+        assert!(!frames.iter().any(|f| matches!(f, Frame::Action { .. })));
     }
 }
 
@@ -462,4 +514,82 @@ async fn devices_forwarder_passes_typed_frames_to_the_approved_relay_only() {
     let answer = f.operate(json!({"op": "inventory"})).await;
     assert_eq!(answer, (502, error("devices.hub_unavailable")));
     assert_eq!(f.mac.frames.lock().unwrap().len(), ran);
+}
+
+/// Input behind a slow operation is permitted when its turn comes, not when it was sent.
+#[tokio::test]
+async fn devices_forwarder_permits_waiting_input_only_when_its_turn_comes() {
+    // The Instance went to sleep or is being removed, then the same with its credential revoked.
+    for revoked in [false, true] {
+        let f = Arc::new(Fleet::start().await);
+        let busy = Busy::start(&f).await;
+        let expected = if revoked {
+            f.records.revoke(SIBLING_A);
+            (401, error("model_key_revoked"))
+        } else {
+            f.refuse(Some((403, "instance_caller.refused")));
+            (403, error("instance_caller.refused"))
+        };
+        busy.answer_screenshot();
+        busy.no_input_ran();
+        assert_eq!(busy.tap.await.unwrap(), expected);
+        assert_eq!(busy.screenshot.await.unwrap().1["type"], "screenshot");
+        let frames = f.mac.frames.lock().unwrap();
+        assert!(!frames.iter().any(|f| matches!(f, Frame::Action { .. })));
+    }
+
+    // With access unchanged the same tap runs, after the screenshot.
+    let f = Arc::new(Fleet::start().await);
+    let busy = Busy::start(&f).await;
+    busy.answer_screenshot();
+    assert_eq!(busy.tap.await.unwrap(), (200, json!({"type": "done"})));
+    let frames = f.mac.frames.lock().unwrap();
+    assert!(matches!(
+        frames.as_slice(),
+        [
+            Frame::Session { .. },
+            Frame::Screenshot { .. },
+            Frame::Action { .. }
+        ]
+    ));
+}
+
+/// A refusal ends the session under a running operation, and what waits for it never runs, also once access is back.
+#[tokio::test]
+async fn devices_forwarder_cancels_waiting_input_on_a_refusal() {
+    let f = Arc::new(Fleet::start().await);
+    let busy = Busy::start(&f).await;
+    f.refuse(Some((403, "devices.agents_not_allowed")));
+    let refused = f.operate(json!({"op": "inventory"})).await;
+    assert_eq!(refused, (403, error("devices.agents_not_allowed")));
+    f.refuse(None);
+    busy.no_input_ran();
+    // Neither waits for the Mac, which has still not answered.
+    let session = busy.session.clone();
+    assert_eq!(busy.screenshot.await.unwrap(), missing_session());
+    let tapped = busy.tap.await.unwrap();
+    assert!(tapped == missing_session() || tapped.0 == 403, "{tapped:?}");
+    assert_eq!(f.operate(tap(&session)).await, missing_session());
+    f.mac.slow.send_replace(false);
+    f.mac.holds(0).await;
+    let frames = f.mac.frames.lock().unwrap();
+    assert!(!frames.iter().any(|f| matches!(f, Frame::Action { .. })));
+}
+
+/// An Instance that stops waiting for an operation does not free its session early.
+#[tokio::test]
+async fn devices_forwarder_keeps_the_turn_of_an_abandoned_operation() {
+    let f = Arc::new(Fleet::start().await);
+    let busy = Busy::start(&f).await;
+    busy.screenshot.abort();
+    let asked = f.asked();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.asked(), asked, "the tap still waits for its turn");
+    f.refuse(Some((403, "instance_caller.refused")));
+    busy.answer_screenshot();
+    busy.no_input_ran();
+    let refused = (403, error("instance_caller.refused"));
+    assert_eq!(busy.tap.await.unwrap(), refused);
+    let frames = f.mac.frames.lock().unwrap();
+    assert!(!frames.iter().any(|f| matches!(f, Frame::Action { .. })));
 }

@@ -15,7 +15,9 @@ sequenceDiagram
     I->>C: Send one typed operation to its host's door<br/>POST http://<bridge>:8319/api/v1/devices/nodes/{node}
     %%> Request:
     %%> - one device relay frame: inventory, session, action, screenshot or close
-    %%> - the door authenticates the Instance's credential against the container that sent it, parses the frame (`400 devices.request_invalid`) and then asks for an `agent` token, for every operation
+    %%> - the door authenticates the Instance's credential against the container that sent it and parses the frame (`400 devices.request_invalid`)
+    %%> - an operation on an open session waits until the ones before it are done
+    %%> - once its turn has come, the door checks the credential again and asks for an `agent` token, for every operation. Nothing waits between that permission and the Mac.
   end
   C->>G: Request one device connection<br/>POST /api/v1/nodes/{node}/devices/token?scope=...
   %%> Request:
@@ -85,5 +87,5 @@ sequenceDiagram
   end
   opt the door was refused
     C--xI: The Hub's status and code, without details
-    %%> - The Instance's open sessions on that Mac end, so nothing continues once access returns.
+    %%> - The Instance's open sessions on that Mac end at once, with every operation not sent yet, so nothing continues once access returns.
   end

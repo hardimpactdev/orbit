@@ -9,7 +9,7 @@ An agent in a Linux [Instance](/concepts/projects-and-instances) can use the iOS
 
 ## What must be on
 
-Each condition is checked again before every operation, so changing one ends access at the next operation:
+Each condition is checked again before every operation, when its turn comes, so changing one also stops operations that are still waiting:
 
 - The Mac has `devices` and `devices_allow_agents` on in its [settings](/api/node/update). Both are off by default. `remote_control` plays no part.
 - The Instance's host holds a direct [grant](/api/node/access-add) to the Mac. Hub authority on the host does not replace the grant.
@@ -71,9 +71,9 @@ An `action` is one of these. Coordinates are pixels from the top left corner of 
 
 - A session ID works only for the Instance and Mac it was opened for.
 - An Instance holds at most 8 open sessions. One without an operation for 30 minutes ends.
-- A refusal from the Hub ends the Instance's sessions on that Mac. They do not come back when access does.
+- A refusal from the Hub ends the Instance's sessions on that Mac at once. Operations not sent yet never run, and one already on the Mac answers `session_not_found`. The sessions do not come back when access does.
 - A session also ends when the Mac ends its connection or the door restarts. The next operation answers `session_not_found`. Open a new one.
-- Operations on one session run in order. The door waits up to 5 minutes for a session to open and 60 seconds for any other reply.
+- Operations on one session run in order, each permitted when its turn comes. The door waits up to 5 minutes for a session to open and 60 seconds for any other reply.
 
 ## Errors
 
