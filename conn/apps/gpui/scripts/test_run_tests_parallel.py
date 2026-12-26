@@ -74,8 +74,7 @@ class FailureRecapTests(unittest.TestCase):
             "FAILED conn-cef-host :: live_cef (test) (exit -6)",
             "  starting",
             "  host did not exit",
-            "==> 5 test target(s) failed in 9.0s: conn-app (bin), conn-ui (lib), conn-web :: ipc (test), "
-            "conn-cli :: args (test), conn-cef-host :: live_cef (test)",
+            "==> 5 test target(s) failed in 9.0s",
         ])
 
     def test_the_recap_is_bounded_and_still_names_what_does_not_fit(self):
@@ -90,29 +89,43 @@ class FailureRecapTests(unittest.TestCase):
                 self.assertIn("panicked at src/suite.rs:10:5:", section)
                 self.assertIn("not shown in full (", section)
 
-    def test_many_failed_targets_stay_within_the_bound(self):
+    def test_every_failed_target_is_named_within_the_bound_however_much_each_prints(self):
         crash = "dyld: Library not loaded: @rpath/libsynthetic.dylib\n  Referenced from: test binary\n"
-        for targets in (9, 20, 80, 400):
-            failed = [(f"conn-crate-{i} :: multi_process (test)", -6, crash) for i in range(targets)]
-            recap = MOD.failure_recap(failed, 123.4)
+        long = cargo_output(*(f"suite::case_{i}" for i in range(40)), message="assertion failed: " + "why " * 400)
+        # The workspace has fewer than 50 targets, with labels as long as the second kind.
+        for label, counts in (("crate-{} (lib)", (1, 9, 20, 50, 80)), ("conn-web-{} :: host_session (test)", (9, 50))):
+            for out, first in ((crash, "  dyld: Library not loaded"), (long, "  thread 'suite::case_0' (77) panicked at")):
+                for targets in counts:
+                    with self.subTest(label=label, first=first, targets=targets):
+                        labels = [label.format(i) for i in range(targets)]
+                        recap = MOD.failure_recap([(name, 101, out) for name in labels], 123.4)
+                        self.assertLessEqual(logged_bytes(recap), MOD.RECAP_BYTES)
+                        lines = recap.split("\n")
+                        self.assertEqual(lines[-1], f"==> {targets} test target(s) failed in 123.4s")
+                        named = [line[len("FAILED "):-len(" (exit 101)")] for line in lines if line.startswith("FAILED ")]
+                        # The room the names leave still shows why the first targets failed.
+                        self.assertGreaterEqual(len(named), min(targets, 3))
+                        self.assertEqual(sum(line.startswith(first) for line in lines), len(named))
+                        if len(named) < targets:
+                            prefix = f"also FAILED ({targets - len(named)}): "
+                            self.assertTrue(lines[-2].startswith(prefix), lines[-2])
+                            named += lines[-2][len(prefix):].split(", ")
+                        self.assertEqual(named, labels)
+
+    def test_names_that_pass_the_bound_are_counted_and_one_failure_is_still_shown(self):
+        for label, targets in (("conn-crate-{} :: multi_process (test)", 400), ("c" * 200 + "-{}", 80)):
+            labels = [label.format(i) for i in range(targets)]
+            recap = MOD.failure_recap([(name, 101, cargo_output("vm::opens")) for name in labels], 1.0)
             self.assertLessEqual(logged_bytes(recap), MOD.RECAP_BYTES)
+            self.assertGreater(logged_bytes(recap), MOD.RECAP_BYTES - 300)
             lines = recap.split("\n")
-            self.assertEqual(lines[1:4], [
-                "FAILED conn-crate-0 :: multi_process (test) (exit -6)",
-                "  dyld: Library not loaded: @rpath/libsynthetic.dylib",
-                "    Referenced from: test binary",
-            ])
-            shown = recap.count("\nFAILED ")
-            self.assertGreaterEqual(shown, 8)
-            if targets > 9:
-                self.assertTrue(lines[-2].startswith(
-                    f"also FAILED ({targets - shown}): conn-crate-{shown} :: multi_process (test), "
-                ))
-            self.assertTrue(lines[-1].startswith(f"==> {targets} test target(s) failed in 123.4s: conn-crate-0 ::"))
-            self.assertTrue(lines[-1].endswith(" more"))
-        # Long labels and long failures together keep to the bound too.
-        failed = [("c" * 230 + str(i), 101, cargo_output(*(f"t::{n}" for n in range(9)))) for i in range(80)]
-        self.assertLessEqual(logged_bytes(MOD.failure_recap(failed, 1.0)), MOD.RECAP_BYTES)
+            self.assertEqual(lines[1], f"FAILED {labels[0]} (exit 101)")
+            self.assertIn("panicked at src/vm.rs:10:5:", lines[2])
+            self.assertEqual(lines[-1], f"==> {targets} test target(s) failed in 1.0s")
+            others, more = lines[-2].rsplit(" and ", 1)
+            listed = others.removeprefix(f"also FAILED ({targets - 1}): ").split(", ")
+            self.assertEqual(listed, labels[1 : 1 + len(listed)])
+            self.assertEqual(more, f"{targets - 1 - len(listed)} more")
 
     def test_a_shortened_quoted_credential_cannot_expose_the_next_one(self):
         # crates/hub-projects/src/github/actions/tests.rs reads this same output and recap as the Hub does.
@@ -127,7 +140,7 @@ class FailureRecapTests(unittest.TestCase):
             "  thread 'config::matches' panicked at src/config.rs:1:2:",
             "  assertion failed: TOKEN=[REDACTED]",
             "  TOKEN=[REDACTED]",
-            "==> 1 test target(s) failed in 9.0s: conn-app (bin)",
+            "==> 1 test target(s) failed in 9.0s",
         ])
 
     def test_no_part_of_a_credential_with_spaces_or_line_ends_is_kept(self):

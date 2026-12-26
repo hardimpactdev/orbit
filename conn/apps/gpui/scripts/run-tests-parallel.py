@@ -61,9 +61,8 @@ ALONE: frozenset[tuple[str, str]] = frozenset({("conn-cef-host", "live-cef")})
 RECAP_BYTES = 3000
 RECAP_LINE_BYTES = 240
 TIMESTAMP_BYTES = 29
-# A target gets its own lines when at least this much of them fits. The others are only named, on one line.
+# A target gets its own lines when at least this much of them fits beside the names of all the others.
 RECAP_TARGET_BYTES = 300
-RECAP_REST_BYTES = 700
 
 ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 # Credentials that hold spaces or line ends: the key before a quoted value, and a PEM block. The keys are
@@ -409,25 +408,33 @@ def _fit(names: list[str], entries: list[tuple[str | None, list[str]]], budget: 
 def failure_recap(failed: list[tuple[str, int, str]], seconds: float) -> str:
     """The failed targets with their failed tests and panics, then the target count: at most `RECAP_BYTES` of log.
 
-    When too many targets fail for that, the first ones are shown and the others named as far as they fit.
+    Naming every target comes before showing why each failed: the first ones are shown as far as the names of
+    all the others leave room. Only when the names alone pass the bound are some left out, and counted.
     """
     title = "==> failure recap (full output above)"
     names = [label for label, _, _ in failed]
-    count = _name_list(f"==> {len(failed)} test target(s) failed in {seconds:.1f}s", names, RECAP_LINE_BYTES)
+    count = f"==> {len(failed)} test target(s) failed in {seconds:.1f}s"
     labels = [_clip(f"FAILED {label} (exit {rc})") for label, rc, _ in failed]
     targets = []
     for i, (_, _, out) in enumerate(failed):
         tests, failures = _failures(_mask(out))
         entries = _entries(failures)
         targets.append((_logged([line for _, lines in entries for line in lines]), i, tests, entries))
+    # What each target's own lines take at least, its label included.
+    least = [
+        max(_logged([label]), min(_logged([label]) + size, RECAP_TARGET_BYTES))
+        for label, (size, *_) in zip(labels, targets)
+    ]
     for shown in range(len(failed), -1, -1):
         rest = names[shown:]
-        others = [_name_list(f"also FAILED ({len(rest)})", rest, RECAP_REST_BYTES)] if rest else []
-        budget = RECAP_BYTES - _logged([title, *labels[:shown], *others, count])
-        if budget >= sum(
-            min(size, max(0, RECAP_TARGET_BYTES - _logged([label]))) for label, (size, *_) in zip(labels[:shown], targets)
-        ):
+        others = [f"also FAILED ({len(rest)}): {', '.join(rest)}"] if rest else []
+        if _logged([title, *others, count]) + sum(least[:shown]) <= RECAP_BYTES:
             break
+    else:
+        shown, rest = 1, names[1:]
+        room = RECAP_BYTES - _logged([title, count]) - least[0] - 1 - TIMESTAMP_BYTES
+        others = [_name_list(f"also FAILED ({len(rest)})", rest, room)]
+    budget = RECAP_BYTES - _logged([title, *labels[:shown], *others, count])
     # The smallest first, so what they leave goes to the targets that need more than an equal share.
     details: dict[int, list[str]] = {}
     ordered = sorted(targets[:shown], key=lambda target: target[:2])

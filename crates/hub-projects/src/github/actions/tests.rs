@@ -984,7 +984,7 @@ fn a_gpui_recap_exposes_no_quoted_credential() {
                  thread 'config::matches' panicked at src/config.rs:1:2:\n  \
                  assertion failed: TOKEN=[REDACTED]\n  \
                  TOKEN=[REDACTED]\n\
-                 ==> 1 test target(s) failed in 9.0s: conn-app (bin)\n";
+                 ==> 1 test target(s) failed in 9.0s\n";
     for later in [0, 8 * 1024] {
         let excerpt = brief_excerpt(&format!(
             "{output}{}{recap}##[error]Process completed with exit code 1.\n",
