@@ -34,7 +34,8 @@ use super::{config, host, metrics, sync::MacSync};
 use crate::credentials;
 use crate::journal::Journal;
 use crate::orders::{
-    ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler, should_stop_self,
+    ACK_WAIT, ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler,
+    should_stop_self,
 };
 use orbit_agent::conn_guest::host::{ConnServerCli, HostSystem, LiveHost};
 use orbit_agent::conn_guest::{GuestInstances, IssueParams};
@@ -2391,7 +2392,7 @@ pub async fn run_orders(
             in_flight,
         },
     });
-    consumer.run(&js, &prefix).await
+    consumer.run(&js, &prefix, ACK_WAIT).await
 }
 
 /// Leaves the node after `node.remove` answered: stops the Orbit-managed node exporter and the active WireGuard
@@ -2429,8 +2430,6 @@ mod annotation_tests;
 
 #[cfg(test)]
 pub(super) mod tests {
-    use orbit_proto::jetstream::receipt_headers;
-
     use crate::journal::answer;
 
     use super::*;
@@ -2596,10 +2595,9 @@ pub(super) mod tests {
         );
     }
 
-    /// The first answer to an order carries its id as `Nats-Msg-Id`. A resent order is answered from the journal
-    /// without one, so JetStream's duplicate window never drops it, and the action does not run again.
+    /// A resent order is answered from the journal, and the action does not run again.
     #[tokio::test]
-    async fn a_resent_order_is_answered_from_the_journal_without_a_message_id() {
+    async fn a_resent_order_is_answered_from_the_journal() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::open(dir.path()).unwrap();
         let key = SealKey::generate();
@@ -2625,11 +2623,6 @@ pub(super) mod tests {
             .await
             .unwrap();
         assert!(first.fresh && first.result.ok);
-        let headers = receipt_headers(&order.id, first.fresh).unwrap();
-        assert_eq!(
-            headers.get("Nats-Msg-Id").map(|value| value.as_str()),
-            Some(order.id.as_str())
-        );
 
         let recall = journal.recall(&order.id, &order.kind).unwrap();
         let resent = answer(&journal, "mac", &key, &order, recall, run)
@@ -2637,7 +2630,6 @@ pub(super) mod tests {
             .unwrap();
         assert!(!resent.fresh);
         assert_eq!(resent.result, first.result);
-        assert!(receipt_headers(&order.id, resent.fresh).is_none());
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 

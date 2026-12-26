@@ -21,16 +21,13 @@ use std::time::Duration;
 use async_nats::jetstream::{self, consumer, stream as js_stream};
 use futures::StreamExt as _;
 use orbit_proto::jetstream::{
-    Acknowledge, ConsumerPullStream, PullBackoff, Verdict, settle as settle_delivery,
+    ACK_WAIT, Acknowledge, ConsumerPullStream, PullBackoff, Verdict, settle as settle_delivery,
 };
 use orbit_proto::{ActionResult, Order, Receipt, rpc, stream, subject};
 use tokio::sync::{oneshot, watch};
 
 /// How long the stream keeps an order no agent pulled.
 const ORDER_AGE: Duration = Duration::from_secs(24 * 3600);
-/// How long a pulled order may go without an acknowledgement or a progress acknowledgement
-/// before JetStream sends it again.
-pub(crate) const ACK_WAIT: Duration = Duration::from_secs(30);
 /// How long a move of the receipts waits for JetStream to confirm the last acknowledgement.
 const CONFIRM_WAIT: Duration = Duration::from_secs(5);
 /// How soon a send tries again to store an order NATS did not take.
@@ -1596,8 +1593,7 @@ mod tests {
     }
 
     /// The agent's order loop on a real JetStream, cut to what dedup touches: a results journal,
-    /// a first receipt with the order id as its message id, an answer from the journal without
-    /// one, and the order acknowledged after its receipt is stored.
+    /// a receipt without a message id for each delivery, and the order acknowledged after its receipt is stored.
     async fn journal_agent(
         client: async_nats::Client,
         prefix: &str,
@@ -1628,14 +1624,11 @@ mod tests {
             };
             let body = serde_json::to_vec(&receipt).unwrap();
             let subject = subject::receipts(prefix, node);
-            let published = if fresh {
-                let mut headers = async_nats::HeaderMap::new();
-                headers.insert("Nats-Msg-Id", order.id.as_str());
-                js.publish_with_headers(subject, headers, body.into()).await
-            } else {
-                js.publish(subject, body.into()).await
-            };
-            published.unwrap().await.unwrap();
+            js.publish(subject, body.into())
+                .await
+                .unwrap()
+                .await
+                .unwrap();
             message.double_ack().await.unwrap();
         }
     }
@@ -1721,6 +1714,85 @@ mod tests {
         .unwrap()
         .await
         .unwrap();
+    }
+
+    /// Another node uses an order's id as its `Nats-Msg-Id` first, and the agent's own receipt is stored twice, as after
+    /// a lost store confirmation. The waiting job gets the agent's result once. The repeat finds no waiter: it stays
+    /// while the Operation runs, leaves the stream once it ended, and never ends the router.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_repeated_receipt_is_taken_once_and_a_forged_message_id_suppresses_none() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let nats = Nats::start().await;
+        let js = jetstream::new(nats.connect().await);
+        let bus = std::sync::Arc::new(Bus::new(nats.connect().await, "orbit"));
+        let consumer = bus.setup().await.unwrap();
+        let mut result = bus.wait_for("beast", "op.0");
+
+        let forged = Receipt {
+            order: "op.0".into(),
+            result: ActionResult::success(uuid::Uuid::nil(), json!({"ran": "forged"})),
+        };
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("Nats-Msg-Id", "op.0");
+        js.publish_with_headers(
+            subject::receipts("orbit", "other"),
+            headers,
+            serde_json::to_vec(&forged).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            store_receipt(&js, "op.0").await;
+        }
+        let stored = async || {
+            let mut receipts = js.get_stream(stream::receipts("orbit")).await.unwrap();
+            receipts.info().await.unwrap().state.messages
+        };
+        assert_eq!(stored().await, 3);
+
+        let (ended, asked) = (
+            std::sync::Arc::new(AtomicBool::new(false)),
+            std::sync::Arc::new(AtomicUsize::new(0)),
+        );
+        let router = std::sync::Arc::clone(&bus);
+        let (over, count) = (std::sync::Arc::clone(&ended), std::sync::Arc::clone(&asked));
+        let routing = tokio::spawn(async move {
+            router
+                .route_receipts(consumer, |order| {
+                    assert_eq!(order, "op.0");
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let fate = if over.load(Ordering::SeqCst) {
+                        ReceiptFate::Drop
+                    } else {
+                        ReceiptFate::Keep
+                    };
+                    async move { fate }
+                })
+                .await
+        });
+        let taken = tokio::time::timeout(Duration::from_secs(10), &mut result)
+            .await
+            .expect("the agent's receipt arrives")
+            .unwrap();
+        assert_eq!(taken.output, json!({"ran": "op.0"}));
+        let until = async |done: &dyn Fn(u64) -> bool| {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !done(stored().await) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the receipts settle");
+        };
+        until(&|left| left == 1 && asked.load(Ordering::SeqCst) > 0).await;
+        ended.store(true, Ordering::SeqCst);
+        until(&|left| left == 0).await;
+        assert!(!routing.is_finished());
+        routing.abort();
     }
 
     /// The rename of the receipts consumer, on a fleet whose former Hub left one receipt delivered but unsettled and one

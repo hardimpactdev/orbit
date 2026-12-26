@@ -15,6 +15,8 @@
 pub use orbit_broker_handoff as broker_handoff;
 pub mod conn_guest;
 pub mod conn_relay;
+#[cfg(test)]
+mod test_nats;
 
 pub mod dependencies;
 pub mod lan_controller;

@@ -11,11 +11,15 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use async_nats::HeaderMap;
+use async_nats::StatusCode;
 use async_nats::jetstream::consumer::{self, PullConsumer, pull};
-use async_nats::jetstream::{AckKind, Message};
+use async_nats::jetstream::{AckKind, Context as JetStream, Message};
+use bytes::Bytes;
 use futures::StreamExt as _;
 
+/// How long a pulled order may go without an acknowledgement or a progress acknowledgement before JetStream sends it
+/// again. The Gateway makes each node's consumer with it, and the agent paces its progress acknowledgements by it.
+pub const ACK_WAIT: Duration = Duration::from_secs(30);
 /// The longest gap between two progress acknowledgements.
 pub const PROGRESS_MAX: Duration = Duration::from_secs(10);
 /// The shortest gap between two progress acknowledgements.
@@ -23,6 +27,9 @@ const PROGRESS_MIN: Duration = Duration::from_millis(100);
 /// How long one on-demand pull request waits on JetStream before returning empty so the caller can
 /// re-check its concurrency slots and open gate.
 pub const PULL_EXPIRES: Duration = Duration::from_secs(5);
+/// How long after a pull request expired its answer may still arrive. Past it the request counts as lost, as when the
+/// connection dropped, and the caller pulls again.
+const PULL_GRACE: Duration = Duration::from_secs(5);
 /// Initial retry delay after a transient JetStream pull or stream error.
 pub const PULL_RETRY_INITIAL: Duration = Duration::from_millis(200);
 /// Upper bound on retry delay after repeated transient JetStream pull or stream errors.
@@ -111,29 +118,17 @@ pub async fn with_progress_ack<F: Future>(
     }
 }
 
-/// The headers of a receipt for `order`. Only the first answer to an order (`fresh`) carries the order id as its
-/// `Nats-Msg-Id`. A later answer, from a journal or to a resent order, has none: JetStream would otherwise drop it as a
-/// duplicate inside the stream's duplicate window, and the Gateway would wait for a receipt it never gets.
-pub fn receipt_headers(order: &str, fresh: bool) -> Option<HeaderMap> {
-    fresh.then(|| {
-        let mut headers = HeaderMap::new();
-        headers.insert("Nats-Msg-Id", order);
-        headers
-    })
-}
-
-/// Publishes `body` on `subject` with `headers`, and answers whether JetStream stored it.
+/// Publishes `body` on `subject`, and answers whether JetStream stored it.
+///
+/// The message carries no `Nats-Msg-Id`. JetStream drops a repeated id across the whole stream, whichever node sent the
+/// first one, so another node could suppress this message by using its id first. A retry may store the message twice;
+/// its reader handles the second one as a repeat.
 pub async fn publish_stored(
     js: &async_nats::jetstream::Context,
     subject: String,
-    headers: Option<HeaderMap>,
     body: Vec<u8>,
 ) -> bool {
-    let published = match headers {
-        Some(headers) => js.publish_with_headers(subject, headers, body.into()).await,
-        None => js.publish(subject, body.into()).await,
-    };
-    match published {
+    match js.publish(subject, body.into()).await {
         Ok(ack) => ack.await.is_ok(),
         Err(_) => false,
     }
@@ -262,19 +257,6 @@ pub fn classify_stream_error(error: &consumer::StreamError) -> PullFailure {
     }
 }
 
-/// Classifies an error returned when starting an on-demand pull batch.
-pub fn classify_batch_error(error: &pull::BatchError) -> PullFailure {
-    use pull::BatchErrorKind;
-
-    match error.kind() {
-        BatchErrorKind::Flush => PullFailure::Transient,
-        BatchErrorKind::Pull => classify_status_text(&error.to_string()),
-        BatchErrorKind::Subscribe | BatchErrorKind::Serialize | BatchErrorKind::PinnedClient => {
-            PullFailure::Fatal
-        }
-    }
-}
-
 /// Outcome of one on-demand pull attempt.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PullStep<M, E> {
@@ -297,71 +279,98 @@ pub trait PullSource {
     fn pull_one(&mut self) -> impl Future<Output = PullStep<Self::Message, Self::Error>> + Send;
 }
 
-/// On-demand single-message puller over a JetStream [`PullConsumer`].
+/// On-demand single-message puller that binds to a durable consumer by its name alone.
 ///
-/// Uses `consumer.batch().max_messages(1).expires(...)` (`no_wait: false`) rather than
-/// `consumer.stream()` so `async-nats` never spawns a background task that prefetches messages
-/// while all slots are busy or the consumer gate is closed (e.g. during agent self-update drain),
-/// and rather than `consumer.fetch()` (which sets `no_wait: true` and immediately returns 404 on an
-/// empty stream).
-pub struct ConsumerPull {
-    consumer: PullConsumer,
+/// Each pull subscribes to a fresh inbox and publishes one request on
+/// `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`. It never asks for `CONSUMER.INFO` or `STREAM.INFO`, which a
+/// `nats-server` answers itself in an account without JetStream. A consumer that does not exist yet answers no
+/// responders (`503`), a transient failure the pull loop retries.
+///
+/// The request waits on the server (no `no_wait`), and nothing is prefetched while all slots are busy or the consumer
+/// gate is closed.
+pub struct DirectPull {
+    js: JetStream,
+    subject: String,
+    request: Bytes,
     expires: Duration,
 }
 
-impl ConsumerPull {
-    /// Creates an on-demand puller using [`PULL_EXPIRES`] (clamped to the consumer's `max_expires`
-    /// when configured).
-    pub fn new(consumer: PullConsumer) -> Self {
-        Self::with_expires(consumer, PULL_EXPIRES)
+impl DirectPull {
+    /// Creates a puller of `consumer` on `stream` that waits at most [`PULL_EXPIRES`] per request.
+    pub fn new(js: JetStream, stream: &str, consumer: &str) -> Self {
+        Self::with_expires(js, stream, consumer, PULL_EXPIRES)
     }
 
-    /// Creates an on-demand puller waiting at most `expires` per request.
-    pub fn with_expires(consumer: PullConsumer, expires: Duration) -> Self {
-        let max_expires = consumer.cached_info().config.max_expires;
-        let expires = if !max_expires.is_zero() && max_expires < expires {
-            max_expires
-        } else {
-            expires
-        };
-        Self { consumer, expires }
+    /// Creates a puller of `consumer` on `stream` that waits at most `expires` per request.
+    pub fn with_expires(js: JetStream, stream: &str, consumer: &str, expires: Duration) -> Self {
+        let request = serde_json::json!({
+            "batch": 1,
+            "expires": u64::try_from(expires.as_nanos()).unwrap_or(u64::MAX),
+        });
+        Self {
+            js,
+            subject: format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"),
+            request: request.to_string().into(),
+            expires,
+        }
     }
 }
 
-impl PullSource for ConsumerPull {
+impl PullSource for DirectPull {
     type Message = Message;
     type Error = String;
 
     async fn pull_one(&mut self) -> PullStep<Self::Message, Self::Error> {
-        let mut batch = match self
-            .consumer
-            .batch()
-            .max_messages(1)
-            .expires(self.expires)
-            .messages()
+        let client = self.js.client();
+        let inbox = client.new_inbox();
+        // Both fail only for a closed client or a subject that can never work.
+        let mut frames = match client.subscribe(inbox.clone()).await {
+            Ok(frames) => frames,
+            Err(error) => return PullStep::Fatal(format!("subscribe to the pull inbox: {error}")),
+        };
+        if let Err(error) = client
+            .publish_with_reply(self.subject.clone(), inbox, self.request.clone())
             .await
         {
-            Ok(batch) => batch,
-            Err(error) => {
-                let message = error.to_string();
-                return match classify_batch_error(&error) {
-                    PullFailure::Transient => PullStep::Transient(message),
-                    PullFailure::Fatal => PullStep::Fatal(message),
-                };
-            }
-        };
-        match batch.next().await {
-            Some(Ok(message)) => PullStep::Message(message),
-            Some(Err(error)) => {
-                let message = error.to_string();
-                match classify_status_text(&message) {
-                    PullFailure::Transient => PullStep::Transient(message),
-                    PullFailure::Fatal => PullStep::Fatal(message),
-                }
-            }
-            None => PullStep::Empty,
+            return PullStep::Fatal(format!("send the pull request: {error}"));
+        }
+        match tokio::time::timeout(
+            self.expires.saturating_add(PULL_GRACE),
+            pull_answer(&mut frames),
+        )
+        .await
+        {
+            Ok(PullStep::Message(message)) => PullStep::Message(Message {
+                context: self.js.clone(),
+                message,
+            }),
+            Ok(PullStep::Empty) | Err(_) => PullStep::Empty,
+            Ok(PullStep::Transient(error)) => PullStep::Transient(error),
+            Ok(PullStep::Fatal(error)) => PullStep::Fatal(error),
         }
     }
+}
+
+/// Reads the answer to one pull request from its inbox: the message, or the status that ended the request. Idle
+/// heartbeats (`100`) are skipped, and `404` and `408` say that no message was waiting.
+async fn pull_answer(
+    frames: &mut (impl futures::Stream<Item = async_nats::Message> + Unpin),
+) -> PullStep<async_nats::Message, String> {
+    while let Some(frame) = frames.next().await {
+        match frame.status.unwrap_or(StatusCode::OK) {
+            StatusCode::OK => return PullStep::Message(frame),
+            StatusCode::IDLE_HEARTBEAT => {}
+            StatusCode::NOT_FOUND | StatusCode::TIMEOUT => return PullStep::Empty,
+            status => {
+                let error = format!("pull request answered {status}, {:?}", frame.description);
+                return match classify_status_text(&error) {
+                    PullFailure::Transient => PullStep::Transient(error),
+                    PullFailure::Fatal => PullStep::Fatal(error),
+                };
+            }
+        }
+    }
+    PullStep::Transient("pull inbox closed before an answer".into())
 }
 
 /// Pulls messages one at a time on demand and runs each `handle` on its own task, keeping at most
@@ -415,11 +424,13 @@ where
     HFut: Future<Output = ()> + Send + 'static,
 {
     let slots = Arc::new(tokio::sync::Semaphore::new(slots.max(1)));
+    let mut failing = None;
     while let Ok(permit) = Arc::clone(&slots).acquire_owned().await {
         wait_open().await;
         match source.pull_one().await {
             PullStep::Message(message) => {
                 backoff.reset();
+                failing = None;
                 let work = handle(message);
                 tokio::spawn(async move {
                     work.await;
@@ -428,12 +439,20 @@ where
             }
             PullStep::Empty => {
                 backoff.reset();
+                failing = None;
                 drop(permit);
             }
             PullStep::Transient(error) => {
                 drop(permit);
                 let delay = backoff.next_delay();
-                tracing::warn!(%error, ?delay, "JetStream pull failed transiently; retrying");
+                // A consumer the Gateway has not made yet fails every pull alike: warn once.
+                let error = error.to_string();
+                if failing.as_ref() == Some(&error) {
+                    tracing::debug!(%error, ?delay, "JetStream pull still fails; retrying");
+                } else {
+                    tracing::warn!(%error, ?delay, "JetStream pull failed transiently; retrying");
+                    failing = Some(error);
+                }
                 tokio::time::sleep(delay).await;
             }
             PullStep::Fatal(error) => return Err(error),
@@ -802,16 +821,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_fresh_receipt_carries_the_order_id_as_its_message_id() {
-        let fresh = receipt_headers("op-1.ping.0", true).unwrap();
-        assert_eq!(
-            fresh.get("Nats-Msg-Id").map(|value| value.as_str()),
-            Some("op-1.ping.0")
-        );
-        assert!(receipt_headers("op-1.ping.0", false).is_none());
-    }
-
-    #[test]
     fn pull_backoff_doubles_caps_and_resets() {
         let mut backoff = PullBackoff::new(Duration::from_millis(100), Duration::from_millis(350));
         assert_eq!(backoff.next_delay(), Duration::from_millis(100));
@@ -852,19 +861,6 @@ mod tests {
             )),
             PullFailure::Transient
         );
-        assert_eq!(
-            classify_batch_error(&pull::BatchError::new(pull::BatchErrorKind::Flush)),
-            PullFailure::Transient
-        );
-        assert_eq!(
-            classify_batch_error(&pull::BatchError::new(pull::BatchErrorKind::Subscribe)),
-            PullFailure::Fatal
-        );
-        assert_eq!(
-            classify_batch_error(&pull::BatchError::new(pull::BatchErrorKind::Serialize)),
-            PullFailure::Fatal
-        );
-
         for transient in [
             "error while processing messages from the stream: 503, None",
             "error while processing messages from the stream: 409, Some(\"Leadership Change\")",
@@ -888,6 +884,216 @@ mod tests {
         ] {
             assert_eq!(classify_status_text(fatal), PullFailure::Fatal, "{fatal}");
         }
+    }
+
+    fn frame(status: Option<StatusCode>, description: Option<&str>) -> async_nats::Message {
+        async_nats::Message {
+            subject: "_INBOX.test".into(),
+            reply: None,
+            payload: Bytes::from_static(b"order"),
+            headers: None,
+            status,
+            description: description.map(str::to_owned),
+            length: 0,
+        }
+    }
+
+    /// A pull's heartbeats are skipped, `404` and `408` say nothing waits, and another status ends the pull as
+    /// [`classify_status_text`] says: a missing consumer's `503` is tried again, a deleted one's `409` is not.
+    #[tokio::test]
+    async fn a_pull_reads_each_status_frame() {
+        let answer = async |status, description| {
+            let heartbeat = frame(Some(StatusCode::IDLE_HEARTBEAT), Some("Idle Heartbeat"));
+            let mut frames = futures::stream::iter([heartbeat, frame(status, description)]);
+            pull_answer(&mut frames).await
+        };
+        assert!(matches!(
+            answer(None, None).await,
+            PullStep::Message(message) if message.payload.as_ref() == b"order"
+        ));
+        for empty in [StatusCode::NOT_FOUND, StatusCode::TIMEOUT] {
+            assert!(matches!(answer(Some(empty), None).await, PullStep::Empty));
+        }
+        let ended = StatusCode::REQUEST_TERMINATED;
+        for (status, description) in [
+            (StatusCode::NO_RESPONDERS, None),
+            (ended, Some("Leadership Change")),
+            (ended, Some("Server Shutdown")),
+        ] {
+            assert!(matches!(
+                answer(Some(status), description).await,
+                PullStep::Transient(_)
+            ));
+        }
+        for description in ["Consumer Deleted", "Consumer is push based"] {
+            assert!(matches!(
+                answer(Some(ended), Some(description)).await,
+                PullStep::Fatal(_)
+            ));
+        }
+        assert!(matches!(
+            pull_answer(&mut futures::stream::empty()).await,
+            PullStep::Transient(_)
+        ));
+    }
+
+    /// A `nats-server -js` for one test, stopped when dropped.
+    struct Nats {
+        server: std::process::Child,
+        dir: std::path::PathBuf,
+        url: String,
+    }
+
+    impl Nats {
+        async fn start(config: &str) -> Self {
+            let binary = std::env::var("ORBIT_TEST_NATS_SERVER")
+                .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
+            let dir = std::env::temp_dir().join(format!("orbit-pull-{}", uuid::Uuid::new_v4()));
+            let ports = dir.join("ports");
+            std::fs::create_dir_all(&ports).unwrap();
+            std::fs::write(dir.join("nats.conf"), config).unwrap();
+            let server = std::process::Command::new(binary)
+                .arg("-c")
+                .arg(dir.join("nats.conf"))
+                .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
+                .arg(dir.join("js"))
+                .arg("--ports_file_dir")
+                .arg(&ports)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut nats = Self {
+                server,
+                dir,
+                url: String::new(),
+            };
+            for _ in 0..100 {
+                let found = std::fs::read_dir(&ports)
+                    .unwrap()
+                    .flatten()
+                    .find_map(|entry| {
+                        let ports: serde_json::Value =
+                            serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
+                        ports["nats"][0].as_str().map(str::to_owned)
+                    });
+                if let Some(url) = found {
+                    nats.url = url;
+                    return nats;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("nats-server wrote no ports file");
+        }
+    }
+
+    impl Drop for Nats {
+        fn drop(&mut self) {
+            let _ = self.server.kill();
+            let _ = self.server.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A user that may not ask for consumer or stream information pulls, acknowledges and pulls again after a
+    /// reconnect, without one refused request. Before its consumer exists, a pull fails as one to try again.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_direct_pull_needs_no_consumer_or_stream_info() {
+        let nats = Nats::start(
+            r#"authorization { users: [
+                { user: hub, password: hub }
+                { user: agent, password: agent, permissions: { publish: {
+                    allow: ">", deny: ["$JS.API.CONSUMER.INFO.>", "$JS.API.STREAM.INFO.>"] } } }
+            ] }"#,
+        )
+        .await;
+        let hub = async_nats::ConnectOptions::with_user_and_password("hub".into(), "hub".into())
+            .connect(&nats.url)
+            .await
+            .unwrap();
+        let hub = async_nats::jetstream::new(hub);
+        let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let agent =
+            async_nats::ConnectOptions::with_user_and_password("agent".into(), "agent".into())
+                .event_callback(move |event| {
+                    let _ = events.send(event);
+                    async {}
+                })
+                .connect(&nats.url)
+                .await
+                .unwrap();
+        let js = async_nats::jetstream::new(agent.clone());
+        let mut source =
+            DirectPull::with_expires(js.clone(), "ORDERS", "node-a", Duration::from_millis(300));
+
+        assert!(
+            matches!(source.pull_one().await, PullStep::Transient(error) if error.contains("503"))
+        );
+
+        let mut consumer = hub
+            .create_stream(async_nats::jetstream::stream::Config {
+                name: "ORDERS".into(),
+                subjects: vec!["orders.a".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .create_consumer(pull::Config {
+                durable_name: Some("node-a".into()),
+                ack_policy: consumer::AckPolicy::Explicit,
+                ack_wait: ACK_WAIT,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(source.pull_one().await, PullStep::Empty));
+
+        for (body, verdict) in [("first", Verdict::DoubleAck), ("second", Verdict::Ack)] {
+            let stored = hub.publish("orders.a", body.into()).await.unwrap();
+            stored.await.unwrap();
+            let PullStep::Message(message) = source.pull_one().await else {
+                panic!("{body} is not delivered");
+            };
+            assert_eq!(message.payload.as_ref(), body.as_bytes());
+            assert_eq!(message.info().unwrap().delivered, 1);
+            settle(&message, verdict).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while consumer.info().await.unwrap().num_ack_pending != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the acknowledgement arrives");
+            if body == "first" {
+                while seen.try_recv().is_ok() {}
+                agent.force_reconnect().await.unwrap();
+                let connected = async {
+                    while !matches!(seen.recv().await, Some(async_nats::Event::Connected)) {}
+                };
+                tokio::time::timeout(Duration::from_secs(5), connected)
+                    .await
+                    .expect("the agent reconnects");
+            }
+        }
+        agent.flush().await.unwrap();
+        while let Ok(event) = seen.try_recv() {
+            assert!(
+                !matches!(event, async_nats::Event::ServerError(_)),
+                "{event}"
+            );
+        }
+
+        // The same user is refused the request the pull does without.
+        agent
+            .publish("$JS.API.CONSUMER.INFO.ORDERS.node-a", Bytes::new())
+            .await
+            .unwrap();
+        let refused = tokio::time::timeout(Duration::from_secs(5), seen.recv()).await;
+        assert!(matches!(
+            refused,
+            Ok(Some(async_nats::Event::ServerError(_)))
+        ));
     }
 
     struct ScriptedPull {
