@@ -86,7 +86,7 @@ use super::ui::{
 };
 use super::vm_capture::{Capture, PERMISSION_LABEL, place_viewport};
 use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
-use super::vm_paste::{CLIPBOARD_WRITE_ERRORS, PasteKey, Write};
+use super::vm_paste::{CLIPBOARD_READ_REFUSED, CLIPBOARD_WRITE_ERRORS, PasteKey, Write};
 use super::vm_session::{
     MAX_PARKED_REMOTE_SESSIONS, ParkTimer, RemoteControlSession, SessionId, StreamTasks, TargetKey,
 };
@@ -567,10 +567,9 @@ impl DevicePanel {
             .flatten();
         if self.vm.shown != next {
             self.vm_park_shown(cx);
-            if next.is_none() {
-                // The viewport may have another size when it is laid out again.
-                self.vm.viewport.set(None);
-            }
+            // Another thread's panel, or this one shown again, may have another size: the first
+            // layout with the new session on screen says which.
+            self.vm.viewport.set(None);
             self.vm.shown = next;
         }
         if let Some(session) = self.vm.shown_session_mut()
@@ -579,8 +578,8 @@ impl DevicePanel {
         {
             if session.stream.is_none() {
                 self.vm_connect(cx);
-            } else if session.resume() {
-                self.vm_viewport_resized(cx);
+            } else {
+                session.resume();
             }
         }
         // After the resume, so the target coming back is never the one evicted.
@@ -840,9 +839,10 @@ impl DevicePanel {
                     self.vm.capture.forget_held();
                 }
             }
-            // Only the answer to this session's pending Copy; anything else is ignored.
+            // Only the answer to the Copy still waiting; one to a cancelled or older read, or to
+            // none, is ignored.
             VmEvent::Clipboard(text) => {
-                if session.copy_pending.take().is_some() {
+                if session.copy_answered() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
@@ -865,6 +865,9 @@ impl DevicePanel {
             VmEvent::VideoIssue(message) => session.note = Some(message),
             VmEvent::ServerError { code, message } => {
                 session.note = Some(format!("{message} ({code})"));
+                if code == CLIPBOARD_READ_REFUSED {
+                    session.copy_refused();
+                }
                 // The oldest write failed: its paste with it, and the next may be written.
                 if CLIPBOARD_WRITE_ERRORS.contains(&code.as_str())
                     && let Some(write) = session.pastes.fail()
@@ -1089,10 +1092,7 @@ impl DevicePanel {
         if !session.send(ScreenClientMessage::GetClipboard) {
             return;
         }
-        // A late answer to an older Copy is ignored.
-        session.clipboard_nonce = session.clipboard_nonce.wrapping_add(1);
-        let nonce = session.clipboard_nonce;
-        session.copy_pending = Some(nonce);
+        let nonce = session.copy_sent();
         let id = id.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -1155,7 +1155,7 @@ impl DevicePanel {
 
     /// The viewport changed size. In Dynamic, once it keeps a size for [`RESIZE_DEBOUNCE`]
     /// that is far enough from the last one asked for, the Mac's display follows it. The
-    /// socket's first size goes at once, and so does the first one after a resume: nothing on
+    /// socket's first size goes at once, and so does the first layout after a resume: nothing on
     /// screen is being resized yet, and the helper waits for it before it starts capturing.
     pub(super) fn vm_viewport_resized(&mut self, cx: &mut Context<'_, Self>) {
         let Some(size) = self.vm_viewport_size() else {

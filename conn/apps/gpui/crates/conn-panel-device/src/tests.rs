@@ -991,7 +991,7 @@ fn only_a_pending_copy_reaches_the_host_clipboard(cx: &mut TestAppContext) {
     deliver(cx, "unsolicited");
     assert_eq!(clipboard(cx), None, "a reply nobody asked for is dropped");
 
-    cx.update(|cx| panel.update(cx, |p, _| p.vm_session_mut().copy_pending = Some(1)));
+    cx.update(|cx| panel.update(cx, |p, _| p.vm_session_mut().copy_sent()));
     deliver(cx, "asked");
     assert_eq!(
         clipboard(cx).as_deref(),
@@ -1008,7 +1008,7 @@ fn only_a_pending_copy_reaches_the_host_clipboard(cx: &mut TestAppContext) {
     // A disconnect forgets the pending Copy, and so does closing the screen.
     cx.update(|cx| {
         panel.update(cx, |p, cx| {
-            p.vm_session_mut().copy_pending = Some(2);
+            p.vm_session_mut().copy_sent();
             p.vm_shown_event(VmEvent::Status(VmStatus::Connecting(None)), cx);
         })
     });
@@ -1020,7 +1020,7 @@ fn only_a_pending_copy_reaches_the_host_clipboard(cx: &mut TestAppContext) {
     );
     cx.update(|cx| {
         panel.update(cx, |p, cx| {
-            p.vm_session_mut().copy_pending = Some(3);
+            p.vm_session_mut().copy_sent();
             p.vm_close(cx);
             assert_eq!(p.vm_session().copy_pending, None, "closing forgets it");
         })

@@ -4,7 +4,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use conn_client::screen::ScreenDisplayMode;
 use conn_state::PanelOwner;
 
 use super::super::vm_session::{DropProbe, MAX_PARKED_REMOTE_SESSIONS, SessionId};
@@ -108,16 +107,6 @@ fn generation(cx: &TestAppContext, panel: &Entity<DevicePanel>, key: &str) -> u6
 const PARKED: [ScreenClientMessage; 2] =
     [ScreenClientMessage::ReleaseAll, ScreenClientMessage::Pause];
 
-fn configures(messages: &[ScreenClientMessage]) -> Vec<Option<ScreenDisplayMode>> {
-    messages
-        .iter()
-        .filter_map(|message| match message {
-            ScreenClientMessage::Configure { mode, .. } => Some(*mode),
-            _ => None,
-        })
-        .collect()
-}
-
 #[gpui_kit::test]
 fn vm_pool_two_threads_share_a_targets_live_session(cx: &mut TestAppContext) {
     let rt = idle_runtime();
@@ -213,18 +202,137 @@ fn vm_pool_switching_parks_each_target_on_its_own_timer(cx: &mut TestAppContext)
     assert_eq!(pool(cx, &panel), [running("1", true), running("2", false)]);
 }
 
+/// The panel at the width the shell gives it, as the right panel's saved widths do.
+struct Shell {
+    panel: Entity<DevicePanel>,
+    width: f32,
+}
+
+impl gpui_kit::Render for Shell {
+    fn render(
+        &mut self,
+        _window: &mut gpui_kit::Window,
+        _cx: &mut gpui_kit::Context<'_, Self>,
+    ) -> impl gpui_kit::IntoElement {
+        use gpui_kit::prelude::*;
+        gpui_kit::div()
+            .h_full()
+            .w(px(self.width))
+            .child(self.panel.clone())
+    }
+}
+
+/// [`pool_panel`] in a [`Shell`] `width` points wide.
+fn shell_panel(
+    cx: &mut TestAppContext,
+    rt: &tokio::runtime::Runtime,
+    width: f32,
+) -> (AnyWindowHandle, Entity<Shell>, Entity<DevicePanel>) {
+    let (window, shell) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        let theme = conn_theme::theme_by_id("dark-ocean").expect("built-in theme");
+        let tokens = Tokens::derive(&theme);
+        apply_kit_theme(&tokens, cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Point::default(),
+                size(px(1400.0), px(900.0)),
+            ))),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, |window, cx| {
+            window.activate_window();
+            let panel = cx.new(|cx| DevicePanel::new(tokens, None, window, cx));
+            cx.new(|_| Shell { panel, width })
+        })
+        .expect("window opens")
+    });
+    let panel = cx.read(|cx| shell.read(cx).panel.clone());
+    let list = vec![candidate(rt, 1), candidate(rt, 2)];
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_screen_candidates(list, cx)));
+    view(cx, &panel, owner("env-a", "a"), true, true);
+    (window, shell, panel)
+}
+
+/// The logical widths of the Dynamic `configure`s in `messages`; `None` for a Fit one.
+fn widths(messages: &[ScreenClientMessage]) -> Vec<Option<u32>> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            ScreenClientMessage::Configure { logical_width, .. } => Some(*logical_width),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Two threads with panels of different widths, each on its own Mac: a direct switch resumes
+/// the incoming Mac at its own panel's width, never at the one left behind.
+#[gpui_kit::test]
+fn vm_pool_a_thread_switch_sizes_the_resumed_mac_to_its_own_panel(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, shell, panel) = shell_panel(cx, &rt, 700.);
+    let (a, b) = (owner("env-a", "a"), owner("env-a", "b"));
+    // The shell changes thread and width in one step, before anything is laid out.
+    let go = |cx: &mut TestAppContext, owner: &Option<PanelOwner>, width: f32| {
+        cx.update(|cx| {
+            shell.update(cx, |shell, cx| {
+                shell.width = width;
+                cx.notify();
+            });
+            panel.update(cx, |p, cx| {
+                let view = crate::DeviceView {
+                    owner: owner.clone(),
+                    shown: true,
+                    uncovered: true,
+                };
+                p.set_view(view, cx);
+            });
+        });
+        render(cx, window);
+    };
+    let one = open(cx, window, &panel, &rt, 1);
+    go(cx, &b, 1000.);
+    let two = open(cx, window, &panel, &rt, 2);
+    one.take();
+    let asked = |cx: &TestAppContext, key: &str| {
+        cx.read(|cx| panel.read(cx).vm.sessions[key].requested_size.map(|s| s.0))
+    };
+    assert_eq!((asked(cx, "1"), asked(cx, "2")), (Some(700), Some(1000)));
+
+    // Back to each panel at the width it had: no `configure` at all, now or later.
+    go(cx, &a, 700.);
+    wait(cx, Duration::from_secs(1));
+    assert_eq!(one.take(), [ScreenClientMessage::Resume]);
+    two.take();
+    go(cx, &b, 1000.);
+    wait(cx, Duration::from_secs(1));
+    assert_eq!(two.take(), [ScreenClientMessage::Resume]);
+    one.take();
+
+    // Thread A's panel is 800 points wide now: one `configure`, for that, with no debounce.
+    go(cx, &a, 800.);
+    let resumed = one.take();
+    assert_eq!(resumed[0], ScreenClientMessage::Resume);
+    assert_eq!(widths(&resumed), [Some(800)], "before any time passes");
+    // Only the layout that follows the resume skips the debounce.
+    go(cx, &a, 900.);
+    assert!(one.take().is_empty(), "a later resize waits");
+    wait(cx, Duration::from_secs(1));
+    assert_eq!(widths(&one.take()), [Some(900)]);
+}
+
 #[gpui_kit::test]
 fn vm_pool_resume_keeps_the_mode_and_sizes_only_dynamic(cx: &mut TestAppContext) {
     let rt = idle_runtime();
-    let (window, panel) = pool_panel(cx, &rt, 3);
-    let widen = |cx: &mut TestAppContext| {
+    let (window, shell, panel) = shell_panel(cx, &rt, 700.);
+    let resize = |cx: &mut TestAppContext, width: f32| {
         cx.update(|cx| {
-            panel.update(cx, |p, _| {
-                let mut bounds = p.vm.viewport.get().expect("viewport");
-                bounds.size.width += px(100.);
-                p.vm.viewport.set(Some(bounds));
+            shell.update(cx, |shell, cx| {
+                shell.width = width;
+                cx.notify();
             })
         });
+        render(cx, window);
     };
     let dynamic = open(cx, window, &panel, &rt, 1);
     let fit = open(cx, window, &panel, &rt, 2);
@@ -232,46 +340,96 @@ fn vm_pool_resume_keeps_the_mode_and_sizes_only_dynamic(cx: &mut TestAppContext)
     dynamic.take();
     fit.take();
 
-    widen(cx);
+    // The panel grew while the Dynamic target was parked.
+    resize(cx, 800.);
     switch(cx, window, &panel, "1");
+    render(cx, window);
     let resumed = dynamic.take();
     assert_eq!(resumed[0], ScreenClientMessage::Resume);
-    assert_eq!(
-        configures(&resumed),
-        [Some(ScreenDisplayMode::Dynamic)],
-        "the new size goes with the resume, without the debounce"
-    );
-    widen(cx);
+    assert_eq!(widths(&resumed), [Some(800)], "without the debounce");
+    fit.take();
+    resize(cx, 900.);
     switch(cx, window, &panel, "2");
+    render(cx, window);
     assert_eq!(
         cx.read(|cx| panel.read(cx).vm_session().mode),
         VmDisplayMode::Fit,
         "each target keeps its mode"
     );
     wait(cx, Duration::from_secs(1));
-    let resumed = fit.take();
-    assert!(resumed.contains(&ScreenClientMessage::Resume));
-    assert!(configures(&resumed).is_empty(), "Fit asks for no size");
+    assert_eq!(
+        fit.take(),
+        [ScreenClientMessage::Resume],
+        "Fit asks for no size"
+    );
 
-    // Hidden, the panel may be laid out at another size: the first layout sends it at once.
+    // Resized while the panel is hidden.
     switch(cx, window, &panel, "1");
+    render(cx, window);
     view(cx, &panel, owner("env-a", "a"), false, true);
     dynamic.take();
-    cx.update(|cx| {
-        panel.update(cx, |p, _| {
-            assert!(p.vm.viewport.get().is_none(), "no stale size");
-            p.vm_session_mut().requested_size = Some((2000, 2000));
-        })
-    });
+    resize(cx, 1000.);
     view(cx, &panel, owner("env-a", "a"), true, true);
     render(cx, window);
     let resumed = dynamic.take();
     assert_eq!(resumed[0], ScreenClientMessage::Resume);
-    assert_eq!(
-        configures(&resumed),
-        [Some(ScreenDisplayMode::Dynamic)],
-        "no debounce"
+    assert_eq!(widths(&resumed), [Some(1000)]);
+}
+
+/// A clipboard read sent before a park is still answered after the resume, on the same socket.
+/// Its reply is the cancelled Copy's, never the next one's.
+#[gpui_kit::test]
+fn vm_pool_a_cancelled_copys_late_reply_never_reaches_the_clipboard(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = pool_panel(cx, &rt, 2);
+    let log = open(cx, window, &panel, &rt, 1);
+    let id = cx.read(|cx| panel.read(cx).vm.sessions["1"].id());
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("local".into())));
+    let clipboard = |cx: &mut TestAppContext| {
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .expect("text")
+    };
+    let copy = |cx: &mut TestAppContext| {
+        cx.update(|cx| panel.update(cx, |p, cx| p.vm_schedule_copy(cx)));
+        wait(cx, Duration::from_millis(300));
+        assert!(log.take().contains(&ScreenClientMessage::GetClipboard));
+    };
+    let deliver = |cx: &mut TestAppContext, event: VmEvent| {
+        cx.update(|cx| panel.update(cx, |p, cx| assert!(p.vm_session_event(&id, event, cx))));
+    };
+    let reply = |text: &str| VmEvent::Clipboard(text.to_owned());
+
+    copy(cx);
+    switch(cx, window, &panel, "2");
+    switch(cx, window, &panel, "1");
+    log.take();
+    copy(cx);
+    deliver(cx, reply("cancelled"));
+    assert_eq!(clipboard(cx), "local", "the parked Copy's reply");
+    deliver(cx, reply("second"));
+    assert_eq!(clipboard(cx), "second", "the Copy made since");
+
+    // A read that timed out keeps its place the same way.
+    copy(cx);
+    wait(cx, Duration::from_secs(4));
+    copy(cx);
+    deliver(cx, reply("timed out"));
+    assert_eq!(clipboard(cx), "second");
+    deliver(cx, reply("fourth"));
+    assert_eq!(clipboard(cx), "fourth");
+
+    // One the server turned away gets no reply, so it keeps no place.
+    copy(cx);
+    deliver(
+        cx,
+        VmEvent::ServerError {
+            code: "clipboard_busy".to_owned(),
+            message: "busy".to_owned(),
+        },
     );
+    copy(cx);
+    deliver(cx, reply("sixth"));
+    assert_eq!(clipboard(cx), "sixth");
 }
 
 #[gpui_kit::test]
@@ -427,9 +585,9 @@ fn vm_pool_stale_callbacks_change_nothing(cx: &mut TestAppContext) {
     assert!(!deliver(cx, &first, gone()), "after it reopened");
     cx.update(|cx| {
         panel.update(cx, |p, cx| {
-            p.vm_session_mut().copy_pending = Some(1);
+            let read = p.vm_session_mut().copy_sent();
             assert!(!p.vm_session_event(&first, VmEvent::Clipboard("late".into()), cx));
-            assert_eq!(p.vm_session().copy_pending, Some(1));
+            assert_eq!(p.vm_session().copy_pending, Some(read));
             p.vm_session_mut().frame_epoch = None;
             p.vm_painted(&first, 1, 0, cx);
             assert_eq!(p.vm_epoch(), None, "an older connection's paint");

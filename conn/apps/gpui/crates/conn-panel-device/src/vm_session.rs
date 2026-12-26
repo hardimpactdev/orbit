@@ -9,6 +9,7 @@
 //! - **ended**: no `stream`, `Disconnected`. Only the user connects to it again.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -96,12 +97,15 @@ pub(super) struct RemoteControlSession {
     pub(super) note: Option<String>,
     pub(super) held_keys: HeldKeys,
     pub(super) held_buttons: Vec<ScreenButton>,
-    pub(super) clipboard_nonce: u64,
+    clipboard_nonce: u64,
     /// Pastes of both input paths, in step with this socket's clipboard writes.
     pub(super) pastes: PasteQueue,
     pub(super) copy_delay: Option<Task<()>>,
-    /// The Copy waiting for the VM's clipboard. A reply with none pending is dropped.
+    /// The Copy waiting for the VM's clipboard. A reply to any other read is dropped.
     pub(super) copy_pending: Option<u64>,
+    /// The clipboard reads this socket has not answered, oldest first. The VM answers them in
+    /// order and a pause drops none, so a cancelled read keeps its place for its late reply.
+    copy_reads: VecDeque<u64>,
     /// Text macOS is still composing (a dead key's accent, an input method's draft). It is
     /// sent only once composed.
     pub(super) marked: String,
@@ -141,6 +145,7 @@ impl RemoteControlSession {
             pastes: PasteQueue::default(),
             copy_delay: None,
             copy_pending: None,
+            copy_reads: VecDeque::new(),
             marked: String::new(),
         }
     }
@@ -201,11 +206,34 @@ impl RemoteControlSession {
         self.copy_pending = None;
     }
 
+    /// A clipboard read went out for a new Copy, which replaces the one waiting.
+    pub(super) fn copy_sent(&mut self) -> u64 {
+        self.clipboard_nonce = self.clipboard_nonce.wrapping_add(1);
+        self.copy_reads.push_back(self.clipboard_nonce);
+        self.copy_pending = Some(self.clipboard_nonce);
+        self.clipboard_nonce
+    }
+
+    /// The oldest read was answered. Whether the Copy still waits for it.
+    pub(super) fn copy_answered(&mut self) -> bool {
+        self.copy_reads
+            .pop_front()
+            .is_some_and(|read| self.copy_pending.take_if(|copy| *copy == read).is_some())
+    }
+
+    /// The server turned the newest read away: no reply comes for it.
+    pub(super) fn copy_refused(&mut self) {
+        if let Some(read) = self.copy_reads.pop_back() {
+            self.copy_pending.take_if(|copy| *copy == read);
+        }
+    }
+
     /// The socket is gone: the next one starts with nothing held or asked for, and numbers its
     /// epochs afresh. Its picture goes too: it is not of the desktop the next socket shows.
     pub(super) fn forget_socket(&mut self) {
         self.reset_input();
         self.pastes.reset();
+        self.copy_reads.clear();
         self.note = None;
         self.configured = false;
         self.requested_size = None;
@@ -269,13 +297,13 @@ impl RemoteControlSession {
 
     /// Resumes a parked session: `resume` to a helper that reports it, else a keyframe request,
     /// so the decoder starts again from a fresh picture. A helper without Screen Recording
-    /// sends no video, so nothing asks it for a keyframe. False when it was not parked.
-    pub(super) fn resume(&mut self) -> bool {
+    /// sends no video, so nothing asks it for a keyframe. Does nothing when it is not parked.
+    pub(super) fn resume(&mut self) {
         if self.park_timer.take().is_none() {
-            return false;
+            return;
         }
         let Some(stream) = self.stream.as_ref() else {
-            return false;
+            return;
         };
         stream.resume();
         let pause = self.hello.is_some_and(|hello| hello.pause);
@@ -291,6 +319,5 @@ impl RemoteControlSession {
         }
         self.forget_shown();
         self.size_due = true;
-        true
     }
 }
