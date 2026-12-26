@@ -1653,6 +1653,13 @@ async fn linux_queue_ignores_non_task_node_convergence_and_full_capacity_wakes(a
         "spurious tasks.provision ops were created while full or on non-task node convergence"
     );
 
+    // A free slot outside this Project cannot serve its queue entry.
+    let queued_at = queued_at_col(&queued_task).await.unwrap();
+    patch_task_settings(&s, "unopted", json!(true), json!(1)).await;
+    settle_linux_wakeups(&app).await;
+    assert_eq!(count_provisions().await, before, "unrelated free slot");
+    assert_eq!(queued_at_col(&queued_task).await, Some(queued_at));
+
     // Free beast's single slot -> queued_task now provisions cleanly onto beast.
     let (st, body) = call(
         &s,

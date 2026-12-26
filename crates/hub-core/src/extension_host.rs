@@ -450,6 +450,8 @@ pub trait Resources: Send + Sync + 'static {
         review: orbit_extension::ReviewedPullRequest,
     ) -> BoxFuture<'_, HostResult<orbit_extension::PublishedPullRequest>>;
 
+    fn check_linux_task_placement(&self, project: i64) -> BoxFuture<'_, HostResult<()>>;
+
     fn instance_clone(
         &self,
         clone: RestrictedClone,
@@ -1244,6 +1246,10 @@ impl<S: Resources> Host for HubHost<S> {
                 .map_err(db_error)?;
             Ok(restricted.then_some(instance.id))
         })
+    }
+
+    fn check_linux_task_placement(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {
+        self.resources.check_linux_task_placement(project)
     }
 
     fn instance_clone(

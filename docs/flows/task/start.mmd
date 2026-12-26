@@ -258,7 +258,15 @@ sequenceDiagram
             G->>D: Drain waiting Linux starts in FIFO order<br/>queued_at ASC · task_id ASC · no head-of-line blocking
             %%> What it does:
             %%> - one `tokio::sync::Notify` worker drains queued Linux starts sequentially across admission so FIFO order holds without waiting on container builds; a task whose Project still hits `instance.task_capacity_reached` or `instance.default_seed_in_flight` keeps its `queued_at` and lets later tasks for other Projects admit in the same pass
-            G->>I: Clone again<br/>new tasks.provision · same reserved name · stored policy
+            opt unreserved start still targeting Linux
+              G->>I: Check this Project's placement under the task lock<br/>read only · no slot claimed
+            end
+            alt same capacity wait and start still valid
+              Note over G: Keep the FIFO entry without a new Operation<br/>continue to the next task
+            else placement may proceed, reserved copy or other outcome
+              G->>I: Retry admission<br/>new tasks.provision · same reserved name · stored policy
+              %%> - Core checks fresh placement again in the clone transaction. Reserved copies still go through recovery. Explicit starts still return their Operation.
+            end
           end
         else clone admitted
           I-->>G: Instance ID · instance.create Operation

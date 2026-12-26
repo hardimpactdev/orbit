@@ -585,6 +585,18 @@ struct ReadyTaskCandidate {
     is_default: bool,
 }
 
+/// A capacity signal can concern a different Project. This snapshot reserves nothing.
+pub async fn check_linux_task_placement(state: &AppState, project: i64) -> ApiResult<()> {
+    let p = pdb::get_project_by_id(project)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Project"))?;
+    let kind = p
+        .kind
+        .parse()
+        .map_err(|error| ApiError::validation("type", error))?;
+    linux_task_node(state, &p, kind).await.map(|_| ())
+}
+
 /// Atomically derives eligible Linux task nodes for a fresh restricted clone inside
 /// [`create_instance`]'s SQLite write transaction and picks the deterministic load-spreading
 /// winner across the Project's default node and ready/verified same-cluster replicas.
@@ -594,6 +606,22 @@ async fn select_linux_task_placement(
     kind: ProjectType,
     c: &Create,
 ) -> ApiResult<(Create, db::Node, Instance, bool)> {
+    let (selected, seed, nested) = linux_task_node(state, p, kind).await?;
+    let placed = Create {
+        node: selected.name.clone(),
+        root: seed.root.clone(),
+        php_version: seed.php_version.clone(),
+        bun_version: seed.bun_version.clone(),
+        ..c.clone()
+    };
+    Ok((placed, selected, seed, nested))
+}
+
+async fn linux_task_node(
+    state: &AppState,
+    p: &Project,
+    kind: ProjectType,
+) -> ApiResult<(db::Node, Instance, bool)> {
     let seed = idb::by_name(p.id, DEFAULT).await?.ok_or_else(|| {
         ApiError::conflict(
             "instance.default_missing",
@@ -759,14 +787,7 @@ async fn select_linux_task_placement(
         ready.into_iter().next().expect("non-empty").node
     };
 
-    let placed = Create {
-        node: selected.name.clone(),
-        root: seed.root.clone(),
-        php_version: seed.php_version.clone(),
-        bun_version: seed.bun_version.clone(),
-        ..c.clone()
-    };
-    Ok((placed, selected, seed, nested))
+    Ok((selected, seed, nested))
 }
 
 /// Enforces live readiness and `task_slots` capacity (awake task Instances) on the pinned node before retrying a

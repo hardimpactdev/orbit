@@ -967,22 +967,35 @@ pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostRes
     if dependencies::held(host, id).await? {
         return Ok(());
     }
-    let binding = store::start_record(id).await?;
-    let todo = match store::get(id).await? {
-        Some(task) => tasks::status_of(&task)? == TaskStatus::Todo,
-        None => false,
+    let Some(task) = store::get(id).await? else {
+        return Ok(());
     };
-    let waiting = todo
-        && binding.as_ref().is_some_and(|binding| {
-            binding.requested
-                && binding.instance_id.is_none()
-                && binding.host.is_none()
-                && binding
-                    .waiting
-                    .as_ref()
-                    .is_some_and(|wait| wait.code == INSTANCE_TASK_CAPACITY_REACHED)
-        });
-    if !waiting {
+    let Some(binding) = store::start_record(id).await? else {
+        return Ok(());
+    };
+    if tasks::status_of(&task)? != TaskStatus::Todo
+        || !binding.requested
+        || binding.instance_id.is_some()
+        || binding.host.is_some()
+        || binding
+            .waiting
+            .as_ref()
+            .is_none_or(|wait| wait.code != INSTANCE_TASK_CAPACITY_REACHED)
+    {
+        return Ok(());
+    }
+    // A free slot elsewhere cannot advance this wait. Leave the durable entry in place.
+    // Reserved copies, a changed runner and other refusals need the normal attempt.
+    if !binding.reserved
+        && matches!(target(&**host, &task).await, Ok(Target::Linux { .. }))
+        && let Err(error) = host.check_linux_task_placement(task.project_id).await
+        && error.code == INSTANCE_TASK_CAPACITY_REACHED
+        && check_start(&task, None).await.is_ok()
+        && matches!(
+            dependencies::gate(id, task.project_id).await,
+            Ok(dependencies::Gate::Clear)
+        )
+    {
         return Ok(());
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
