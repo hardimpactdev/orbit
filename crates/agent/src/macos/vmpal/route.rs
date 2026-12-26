@@ -24,8 +24,9 @@
 //!   listens on the same private address at the Instance's Remote Control port and copies bytes to VMPal's forward of
 //!   that port, which reaches the guest's Remote Control on 3780. It opens, closes and recovers with the Conn route. The
 //!   guest's Remote Control accepts connections only from the VM's gateway, the host, and checks each viewer's token.
-//! - UDP uses the same Remote Control endpoint and peer rules. Each viewer gets its own bridge socket to the
-//!   verified guest, bypassing VMPal's TCP-only forward. Failure of this optional path leaves TCP running.
+//! - Each route carries UDP on the same endpoint, for Conn Server's QUIC and Remote Control's video. Each client gets
+//!   its own bridge socket to the verified guest, bypassing VMPal's TCP-only forward. A Conn route that cannot bind its
+//!   UDP port is refused; a Remote Control route keeps TCP. Remote Control's peer rules cover its UDP flows too.
 //! - A Remote Control route records each connection's peer (its WireGuard address) with a cancel handle of its own.
 //!   [`Routes::drop_peer`] (`remote_control.drop_peer`, sent when the Hub revokes a grant or an identity) closes one
 //!   peer's connections on one Instance or on all of them, and refuses that peer's new connections there until a
@@ -322,7 +323,7 @@ impl Routes {
         }
     }
 
-    /// Enables Remote Control datagrams with independent guest and host address evidence.
+    /// Enables both services' datagrams with independent guest and host address evidence.
     pub(crate) fn with_udp(
         mut self,
         links: Arc<super::Links>,
@@ -390,11 +391,7 @@ impl Routes {
         self.check(key, at)?;
         self.close_key(key);
         let socket = bind(at)?;
-        let udp = if key.service == Service::RemoteControl && self.udp.is_some() {
-            udp::bind(at, key.instance)
-        } else {
-            None
-        };
+        let udp = self.bind_udp(key, at)?;
         let mut state = self.state();
         conflict(&state, key, at)?;
         let generation = state.alloc_generation();
@@ -407,6 +404,21 @@ impl Routes {
             },
         );
         Ok(generation)
+    }
+
+    /// The route's UDP socket, when datagrams are enabled. Only Remote Control does without one it cannot bind.
+    fn bind_udp(&self, key: Key, at: SocketAddrV4) -> Result<Option<std::net::UdpSocket>, String> {
+        if self.udp.is_none() {
+            return Ok(None);
+        }
+        match (std::net::UdpSocket::bind(at), key.service) {
+            (Ok(socket), _) => Ok(Some(socket)),
+            (Err(error), Service::Conn) => Err(listen_error(format_args!("UDP {at}"), &error)),
+            (Err(error), Service::RemoteControl) => {
+                tracing::warn!(instance = key.instance, %error, "Remote Control UDP unavailable");
+                Ok(None)
+            }
+        }
     }
 
     /// Rechecks tunnel admission and starts forwarding the endpoint Instance `instance` holds to VMPal's forward at
@@ -451,6 +463,18 @@ impl Routes {
             return Ok(());
         };
         let at = route.at;
+        // The held socket may have queued datagrams before activation. Only a
+        // new bind after the final admission check may carry client traffic.
+        let udp = match held_udp {
+            Some(held) => {
+                drop(held);
+                self.bind_udp(key, at)?
+            }
+            None => None,
+        };
+        let relay = self.udp.as_ref().zip(udp).map(|(config, socket)| {
+            config.relay(socket, key, udp::Profile::new(key.service, &self.peers))
+        });
         let listener = {
             let _entered = runtime.enter();
             // Linux checks TIME_WAIT again at listen, so restore reuse when the hold ends.
@@ -468,15 +492,7 @@ impl Routes {
             Service::Conn => None,
             Service::RemoteControl => Some((Arc::clone(&self.peers), key.instance)),
         };
-        // The held socket may have queued datagrams before activation. Only a
-        // new bind after the final admission check may carry viewer traffic.
-        let udp = held_udp.and_then(|held| {
-            drop(held);
-            let config = self.udp.as_ref()?;
-            let socket = udp::bind(at, key.instance)?;
-            Some(config.relay(socket, key.instance, Arc::clone(&self.peers)))
-        });
-        let task = runtime.spawn(serve_route(listener, forward, stop.clone(), track, udp));
+        let task = runtime.spawn(serve_route(listener, forward, stop.clone(), track, relay));
         let generation = state.alloc_generation();
         state.open.insert(
             key,
@@ -706,14 +722,7 @@ pub(crate) fn same_environment(at: SocketAddrV4, expected: &str) -> Result<(), S
 /// the port, so a wildcard socket of either family refuses the route first. A socket on exactly `at` refuses the bind
 /// itself.
 fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
-    let refuse = |e: std::io::Error| {
-        let code = if e.kind() == std::io::ErrorKind::AddrInUse {
-            "conn.listen_conflict"
-        } else {
-            "conn.listen_unavailable"
-        };
-        format!("{code}: cannot listen on {at}: {e}")
-    };
+    let refuse = |e: std::io::Error| listen_error(at, &e);
     // A test hands over the socket it has held on `at` since it chose the port, so no other socket can take the
     // endpoint first (`fake::claim`). It carries `SO_REUSEADDR` again, as a fresh socket would, so the probe passes it by.
     #[cfg(test)]
@@ -740,6 +749,16 @@ fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
     #[cfg(all(test, target_os = "linux"))]
     socket.set_reuseaddr(false).map_err(refuse)?;
     Ok(socket)
+}
+
+/// Why `endpoint` cannot be bound: another socket holds it, or this host cannot listen there.
+fn listen_error(endpoint: impl std::fmt::Display, error: &std::io::Error) -> String {
+    let code = if error.kind() == std::io::ErrorKind::AddrInUse {
+        "conn.listen_conflict"
+    } else {
+        "conn.listen_unavailable"
+    };
+    format!("{code}: cannot listen on {endpoint}: {error}")
 }
 
 /// Refuses a port a wildcard socket holds: a probe binds each wildcard with `SO_REUSEADDR`, which only an exact holder
@@ -1655,6 +1674,8 @@ mod tests {
     const OTHER_VM: Ipv4Addr = Ipv4Addr::new(192, 168, 64, 10);
     const LOCAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
     const LIMIT: Duration = Duration::from_secs(10);
+    const RC_IDLE: Duration = Duration::from_secs(60);
+    const RC_MAX_FLOWS: usize = 32;
 
     fn datagrams() -> UdpSocket {
         let socket = UdpSocket::bind(LOCAL).unwrap();
@@ -1735,34 +1756,51 @@ mod tests {
             }
         }
 
+        /// The next matching progress of the Instance's Remote Control relay.
         fn wait(&self, instance: u64, done: impl Fn(&udp::Progress) -> bool) -> udp::Progress {
+            self.wait_for(Key::remote_control(instance), done)
+        }
+
+        fn wait_for(&self, key: Key, done: impl Fn(&udp::Progress) -> bool) -> udp::Progress {
             let deadline = Instant::now() + LIMIT;
             loop {
                 let p = self
                     .progress
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     .unwrap();
-                if p.instance == instance && done(&p) {
+                if p.key == key && done(&p) {
                     return p;
                 }
             }
         }
 
         fn hold(&self, instance: u64) -> SocketAddrV4 {
+            self.hold_key(Key::remote_control(instance))
+        }
+
+        fn hold_key(&self, key: Key) -> SocketAddrV4 {
             let (probe, claim) = claimed_datagrams();
             drop(probe);
-            self.routes
-                .hold(Key::remote_control(instance), claim.at)
-                .unwrap();
+            self.routes.hold(key, claim.at).unwrap();
             claim.at
         }
 
         fn open(&self, instance: u64, ip: Ipv4Addr) -> SocketAddrV4 {
             self.links.report(instance, Some(ip), true);
-            let at = self.hold(instance);
-            self.routes.activate(Key::remote_control(instance)).unwrap();
-            let p = self.wait(instance, |p| p.checks == 1);
-            assert_eq!(p.target, Some(SocketAddrV4::new(ip, 3780)));
+            self.activated(Key::remote_control(instance), ip, 3780)
+        }
+
+        /// Opens the Conn route of a guest whose Remote Control is not ready.
+        fn open_conn(&self, instance: u64, ip: Ipv4Addr) -> SocketAddrV4 {
+            self.links.report(instance, Some(ip), false);
+            self.activated(instance.into(), ip, 3773)
+        }
+
+        fn activated(&self, key: Key, ip: Ipv4Addr, port: u16) -> SocketAddrV4 {
+            let at = self.hold_key(key);
+            self.routes.activate(key).unwrap();
+            let p = self.wait_for(key, |p| p.checks == 1);
+            assert_eq!(p.target, Some(SocketAddrV4::new(ip, port)));
             at
         }
 
@@ -2096,7 +2134,7 @@ mod tests {
             let peers = Arc::new(Peers::new(Box::new(Instant::now)));
             let tracked = peers.admit(7, PEER_A).unwrap();
             let (_link, ready) = tokio::sync::watch::channel(Some(VM));
-            udp::send(&tracked, &ready, || {
+            udp::send(Some(&tracked), &ready, || {
                 assert!(
                     peers.state.try_lock().is_ok(),
                     "a send holds the host-wide peer lock"
@@ -2111,7 +2149,7 @@ mod tests {
                     (Arc::clone(&revoked), Arc::clone(&sent), Arc::clone(&late));
                 std::thread::spawn(move || {
                     while !tracked.cancel.is_cancelled() || sent.load(Ordering::Relaxed) == 0 {
-                        udp::send(&tracked, &ready, || {
+                        udp::send(Some(&tracked), &ready, || {
                             if revoked.load(Ordering::SeqCst) {
                                 late.fetch_add(1, Ordering::SeqCst);
                             }
@@ -2122,7 +2160,7 @@ mod tests {
                     }
                     // Sends after the drop are suppressed, not errors.
                     for _ in 0..10 {
-                        udp::send(&tracked, &ready, || {
+                        udp::send(Some(&tracked), &ready, || {
                             late.fetch_add(1, Ordering::SeqCst);
                             Ok(1)
                         })
@@ -2148,13 +2186,13 @@ mod tests {
     fn check_flow_limit() {
         let test = UdpTest::new();
         let at = test.open(7, VM);
-        let viewers: Vec<_> = (0..udp::MAX_FLOWS).map(|_| datagrams()).collect();
+        let viewers: Vec<_> = (0..RC_MAX_FLOWS).map(|_| datagrams()).collect();
         for viewer in &viewers {
             test.request(viewer, at, b"bind");
         }
         datagrams().send_to(b"overflow", at).unwrap();
-        let full = test.wait(7, |p| p.packets > udp::MAX_FLOWS);
-        assert_eq!(full.flows, udp::MAX_FLOWS);
+        let full = test.wait(7, |p| p.packets > RC_MAX_FLOWS);
+        assert_eq!(full.flows, RC_MAX_FLOWS);
         test.request(&viewers[0], at, b"still live");
         test.routes.close(7);
     }
@@ -2182,7 +2220,16 @@ mod tests {
         let (_link, ready) = tokio::sync::watch::channel(Some(VM));
         let client = viewer.local_addr().unwrap();
         let mut flow = tokio::spawn(async move {
-            udp::carry(upstream, &listener, client, rx, tracked, ready).await
+            udp::carry(
+                upstream,
+                &listener,
+                client,
+                rx,
+                Some(tracked),
+                ready,
+                RC_IDLE,
+            )
+            .await
         });
 
         // spawn_blocking inhibits Tokio's clock auto-advance while the kernel
@@ -2194,7 +2241,7 @@ mod tests {
         })
         .await
         .unwrap();
-        tokio::time::advance(udp::IDLE / 2).await;
+        tokio::time::advance(RC_IDLE / 2).await;
         spawn_blocking(move || {
             guest.send_to(&[2], from).unwrap();
             assert_eq!(receive(&viewer, &[2]), at);
@@ -2204,11 +2251,11 @@ mod tests {
 
         // Video extends the flow past the original deadline, then silence expires it.
         assert!(
-            timeout(udp::IDLE / 2 + Duration::from_secs(1), &mut flow)
+            timeout(RC_IDLE / 2 + Duration::from_secs(1), &mut flow)
                 .await
                 .is_err()
         );
-        timeout(udp::IDLE / 2, flow)
+        timeout(RC_IDLE / 2, flow)
             .await
             .expect("idle flow expired")
             .unwrap()
@@ -2242,7 +2289,16 @@ mod tests {
         let (_link, ready) = tokio::sync::watch::channel(Some(VM));
         let client = datagrams().local_addr().unwrap();
         let mut flow = tokio::spawn(async move {
-            udp::carry(upstream, &listener, client, rx, tracked, ready).await
+            udp::carry(
+                upstream,
+                &listener,
+                client,
+                rx,
+                Some(tracked),
+                ready,
+                RC_IDLE,
+            )
+            .await
         });
 
         let bind = vec![7; 28];
@@ -2264,7 +2320,7 @@ mod tests {
 
         // The viewer is gone: no more keepalives, and the flow ends 60 s after the last one.
         assert!(
-            timeout(udp::IDLE - KEEPALIVE - Duration::from_secs(1), &mut flow)
+            timeout(RC_IDLE - KEEPALIVE - Duration::from_secs(1), &mut flow)
                 .await
                 .is_err()
         );
@@ -2305,7 +2361,15 @@ mod tests {
                 (
                     guest,
                     tx,
-                    udp::carry(upstream, listener, viewer, rx, tracked, ready),
+                    udp::carry(
+                        upstream,
+                        listener,
+                        viewer,
+                        rx,
+                        Some(tracked),
+                        ready,
+                        RC_IDLE,
+                    ),
                 )
             }
         };
@@ -2340,17 +2404,137 @@ mod tests {
         let (probe, conn) = claimed_datagrams();
         // Only Remote Control starts with its UDP port occupied.
         drop(probe);
+        test.links.report(7, Some(VM), true);
         test.routes.open(7, conn.at).unwrap();
         test.routes.open(Key::remote_control(7), rc.at).unwrap();
         for at in [conn.at, rc.at] {
             let mut stream = open_stream(at, TOKEN);
             assert_eq!(echo(&mut stream, b"TCP"), b"TCP");
         }
-        UdpSocket::bind(conn.at)
-            .expect("Conn has no UDP listener")
-            .send_to(b"holder", rc.at)
-            .unwrap();
+        let viewer = datagrams();
+        viewer.send_to(b"holder", rc.at).unwrap();
         receive(&occupied, b"holder");
+        test.wait_for(7.into(), |p| p.target.is_some());
+        test.request(&viewer, conn.at, b"QUIC");
+        test.routes.close(7);
+    }
+
+    #[test]
+    fn udp_relay_profiles_bound_each_service() {
+        let peers = Arc::new(Peers::new(Box::new(Instant::now)));
+        let conn = udp::Profile::new(Service::Conn, &peers);
+        assert_eq!((conn.guest_port, conn.max_flows), (3773, 64));
+        assert_eq!(conn.queue_capacity, 256);
+        assert_eq!(conn.idle_timeout, Duration::from_secs(130));
+        assert!(conn.peers.is_none());
+        let rc = udp::Profile::new(Service::RemoteControl, &peers);
+        assert_eq!((rc.guest_port, rc.max_flows), (3780, RC_MAX_FLOWS));
+        assert_eq!((rc.queue_capacity, rc.idle_timeout), (4, RC_IDLE));
+        assert!(rc.peers.is_some_and(|own| Arc::ptr_eq(&own, &peers)));
+    }
+
+    #[test]
+    fn udp_relay_conn_carries_bursts_both_ways_and_close_releases_its_socket() {
+        isolated_udp_test(check_conn_burst);
+    }
+
+    fn check_conn_burst() {
+        const BURST: u8 = 64;
+        let test = UdpTest::new();
+        let at = test.open_conn(7, VM);
+        let client = datagrams();
+        let upstream = test.request(&client, at, b"initial");
+        for n in 0..BURST {
+            client.send_to(&[n], at).unwrap();
+        }
+        for n in 0..BURST {
+            assert_eq!(receive(&test.guest, &[n]), upstream);
+        }
+        for n in 0..BURST {
+            test.guest.send_to(&[n], upstream).unwrap();
+        }
+        for n in 0..BURST {
+            assert_eq!(receive(&client, &[n]), at.into());
+        }
+        // Remote Control coming up or going away leaves Conn's flow and its upstream socket alone.
+        for ready in [true, false] {
+            test.links.report(7, Some(VM), ready);
+            assert_eq!(test.request(&client, at, b"same flow"), upstream);
+        }
+        test.routes.close(7);
+        UdpSocket::bind(upstream).expect("upstream closed");
+        UdpSocket::bind(at).expect("private UDP endpoint released");
+    }
+
+    /// The burst waits in the flow's own queue here: the flow is not polled until all of it has arrived.
+    #[test]
+    fn udp_relay_conn_queue_holds_a_burst_that_overflows_remote_control() {
+        let peers = Arc::new(Peers::new(Box::new(Instant::now)));
+        let accepted = |service| {
+            let (tx, _rx) = tokio::sync::mpsc::channel::<Vec<u8>>(
+                udp::Profile::new(service, &peers).queue_capacity,
+            );
+            (0..64).filter(|n| tx.try_send(vec![*n]).is_ok()).count()
+        };
+        assert_eq!(accepted(Service::Conn), 64);
+        assert_eq!(accepted(Service::RemoteControl), 4);
+    }
+
+    #[test]
+    fn udp_relay_drop_peer_never_touches_conn_flows() {
+        isolated_udp_test(check_drop_peer_spares_conn);
+    }
+
+    fn check_drop_peer_spares_conn() {
+        let test = UdpTest::new();
+        let rc = test.open(7, VM);
+        let conn = test.activated(7.into(), VM, 3773);
+        let client = datagrams();
+        test.request(&client, rc, b"video");
+        let upstream = test.request(&client, conn, b"QUIC");
+        for instance in [Some(7), None] {
+            test.routes.drop_peer(instance, PEER_A);
+            assert_eq!(test.request(&client, conn, b"still QUIC"), upstream);
+            // A new flow of the refused peer opens too.
+            test.request(&datagrams(), conn, b"new QUIC");
+        }
+        // The same drop ended and refuses this peer's Remote Control flow.
+        client.send_to(b"refused", rc).unwrap();
+        test.wait(7, |p| p.packets == 2 && p.flows == 0);
+        empty(&test.guest);
+        test.routes.close(7);
+    }
+
+    #[test]
+    fn udp_relay_occupied_port_refuses_the_conn_route() {
+        isolated_udp_test(check_occupied_conn_port);
+    }
+
+    fn check_occupied_conn_port() {
+        let test = UdpTest::new();
+        let (occupied, claim) = claimed_datagrams();
+        let error = test.routes.open(7, claim.at).unwrap_err();
+        assert!(error.starts_with("conn.listen_conflict: "), "{error}");
+        assert!(error.contains("UDP"), "{error}");
+        assert_eq!(test.routes.at(7), None);
+        assert!(refused(claim.at), "no TCP listener without UDP");
+        drop(occupied);
+
+        // The port is lost between the hold and the activation.
+        let at = test.hold_key(7.into());
+        let occupied = {
+            let mut state = test.routes.state();
+            let Stage::Held(_, held) = &mut state.open.get_mut(&7.into()).unwrap().stage else {
+                unreachable!()
+            };
+            held.as_ref().unwrap().try_clone().unwrap()
+        };
+        let error = test.routes.activate(7).unwrap_err();
+        assert!(error.starts_with("conn.listen_conflict: "), "{error}");
+        assert_eq!(test.routes.at(7), None);
+        assert!(refused(at), "no TCP listener without UDP");
+        drop(occupied);
+        test.routes.open(7, at).unwrap();
         test.routes.close(7);
     }
 
