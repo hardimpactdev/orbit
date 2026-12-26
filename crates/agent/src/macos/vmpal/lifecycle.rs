@@ -2370,7 +2370,7 @@ mod tests {
         let ready = commands.iter().find(|c| c[2].contains("curl")).unwrap();
         assert_eq!(
             ready[4..],
-            ["http://127.0.0.1:3773/.well-known/t3/environment", "45"]
+            ["http://127.0.0.1:3773/.well-known/conn/environment", "45"]
         );
     }
 

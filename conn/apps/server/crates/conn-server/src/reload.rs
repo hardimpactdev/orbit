@@ -8,7 +8,7 @@
 //! - `SIGHUP`, so Orbit can ask for a reload after it writes;
 //! - a poll every [`POLL`], for the hostname and hosts without inotify.
 //!
-//! A changed descriptor reaches `/.well-known/t3/environment`, `/mcp` and every open
+//! A changed descriptor reaches `/.well-known/conn/environment`, `/mcp` and every open
 //! `subscribeServerConfig` stream (a new `snapshot`). Sockets and sessions stay as they are.
 
 use std::{sync::Arc, time::Duration};

@@ -739,13 +739,13 @@ async fn pr_base(
     remote_name: Option<&str>,
 ) -> String {
     let cwd = github.ctx.cwd;
-    if let Some(configured) = config(cwd, &format!("branch.{branch}.t3-merge-base-ref")).await
+    if let Some(configured) = config(cwd, &format!("branch.{branch}.conn-merge-base-ref")).await
         && (configured.starts_with("refs/heads/") || configured.starts_with("refs/remotes/"))
         && let Some(base) = branch_name(cwd, &configured).await
     {
         return base;
     }
-    let configured = match config(cwd, &format!("branch.{branch}.t3-merge-base")).await {
+    let configured = match config(cwd, &format!("branch.{branch}.conn-merge-base")).await {
         Some(base) => Some(base),
         None => config(cwd, &format!("branch.{branch}.gh-merge-base")).await,
     };

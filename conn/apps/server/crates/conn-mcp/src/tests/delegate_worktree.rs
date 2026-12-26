@@ -143,7 +143,7 @@ fn commit_all(root: &std::path::Path, message: &str) {
 fn branches(root: &std::path::Path) -> String {
     git(
         root,
-        &["branch", "--list", "t3/*", "--format=%(refname:short)"],
+        &["branch", "--list", "conn/*", "--format=%(refname:short)"],
     )
 }
 
@@ -158,7 +158,7 @@ async fn child_thread(f: &Fixture, child: &str) -> Value {
         .clone()
 }
 
-/// The child's thread is bound to a new worktree on its own `t3/<hex>` branch at the parent's
+/// The child's thread is bound to a new worktree on its own `conn/<hex>` branch at the parent's
 /// commit, so the parent's uncommitted edits stay out; a retry keeps that one checkout.
 #[tokio::test(flavor = "current_thread")]
 async fn a_worktree_child_gets_its_own_checkout_from_the_parent_commit() {
@@ -181,7 +181,10 @@ async fn a_worktree_child_gets_its_own_checkout_from_the_parent_commit() {
     let thread = child_thread(&f, &child).await;
     let path = PathBuf::from(thread["worktreePath"].as_str().unwrap());
     let branch = thread["branch"].as_str().unwrap().to_owned();
-    assert!(branch.starts_with("t3/") && branch.len() == 11, "{branch}");
+    assert!(
+        branch.starts_with("conn/") && branch.len() == 13,
+        "{branch}"
+    );
     assert!(path.starts_with(&host.worktrees), "{}", path.display());
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
     assert_eq!(git(&path, &["branch", "--show-current"]), branch);

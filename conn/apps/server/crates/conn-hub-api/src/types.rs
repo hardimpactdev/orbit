@@ -7,7 +7,7 @@
 pub struct ConnEnvironmentRegisterRequest {
     ///Bearer token of an Orbit Gateway CLI admin session on this host Conn Server.
     pub admin_session: ::std::string::String,
-    ///Environment ID from /.well-known/t3/environment.
+    ///Environment ID from /.well-known/conn/environment.
     pub environment_id: ::std::string::String,
     ///Optional flag marking this host Node as the primary agent entry point. Making a node the primary agent requires Gateway authority (`403 node_access.required`).
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]

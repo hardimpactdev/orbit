@@ -29,7 +29,7 @@ cases:
           as: conn_stub
           on: gateway
           routes:
-            "GET /.well-known/t3/environment":
+            "GET /.well-known/conn/environment":
               status: 200
               body: {environmentId: env-proof-host-1, label: Proof Host Conn}
             "GET /api/auth/session":

@@ -405,7 +405,7 @@ async fn a_peer_links_work_stays_within_its_link() {
         json!({"threadId": started["threadId"], "message": "x", "mode": "queue"}),
     )
     .await;
-    // A linked agent's send names its thread there (`T3-Sender-Thread`), as `linkedSender`.
+    // A linked agent's send names its thread there (`Conn-Sender-Thread`), as `linkedSender`.
     let sender = PeerSender {
         environment_id: "env-peer".into(),
         thread_id: "thread-there".into(),

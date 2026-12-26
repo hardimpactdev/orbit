@@ -40,6 +40,7 @@ mod guard;
 mod handoff;
 mod mcp_apps;
 mod merge_back;
+mod repository_names;
 mod thread_locks;
 
 pub(crate) use conn_support::lock;

@@ -1,6 +1,6 @@
 //! Optional QUIC (`quinn`) transport over WireGuard with 3 prioritized bidirectional streams
 //! (`0: Urgent RPC`, `1: Realtime LiveFrame`, `2: Bulk`) and pure-Rust `rcgen` self-signed
-//! certificates pinned by SHA-256 fingerprint in `/.well-known/t3/environment`.
+//! certificates pinned by SHA-256 fingerprint in `/.well-known/conn/environment`.
 
 use std::{
     fs, io,
@@ -168,7 +168,7 @@ impl QuicListener {
         })
     }
 
-    /// Endpoint discovery payload published under `"quic"` in `/.well-known/t3/environment`.
+    /// Endpoint discovery payload published under `"quic"` in `/.well-known/conn/environment`.
     #[must_use]
     pub fn endpoint_info(&self) -> QuicEndpointInfo {
         self.info.clone()

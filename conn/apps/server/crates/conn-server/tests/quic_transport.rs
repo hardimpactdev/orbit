@@ -531,14 +531,14 @@ async fn quic_sleep_wake_reconnect_with_session_resumption_and_ip_port_migration
     let server = start_quic_and_http_server("migrate", table).await;
     let quic_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.quic_info.port);
 
-    // Verify /.well-known/t3/environment advertises quic discovery metadata.
+    // Verify /.well-known/conn/environment advertises quic discovery metadata.
     let mut raw_http = tokio::net::TcpStream::connect(server.http_addr)
         .await
         .expect("connect http");
     tokio::io::AsyncWriteExt::write_all(
         &mut raw_http,
         format!(
-            "GET /.well-known/t3/environment HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            "GET /.well-known/conn/environment HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
             server.http_addr
         )
         .as_bytes(),

@@ -372,7 +372,7 @@ impl Links {
             {
                 conn_vcs::repo::config_get(
                     Path::new(&cwd),
-                    &format!("branch.{branch}.t3-pull-request"),
+                    &format!("branch.{branch}.conn-pull-request"),
                 )
                 .await
                 .ok()
@@ -467,9 +467,9 @@ fn head_context(
     }
 }
 
-/// `isPullRequestWorktreeLocalBranchName`: `t3code/pr-<n>/…` or `t3code-pr-<n>-…`.
+/// `isPullRequestWorktreeLocalBranchName`: `conn/pr-<n>/…` or `conn-pr-<n>-…`.
 fn is_pull_request_branch(branch: &str) -> bool {
-    let Some(rest) = branch.strip_prefix("t3code") else {
+    let Some(rest) = branch.strip_prefix("conn") else {
         return false;
     };
     let Some(rest) = rest
@@ -550,7 +550,7 @@ pub(super) async fn head_of(project: &Project, cwd: &Path, branch: &str) -> Opti
     if name == branch || tracks_fork_head {
         return found(head);
     }
-    let base = match config(format!("branch.{branch}.t3-merge-base")).await {
+    let base = match config(format!("branch.{branch}.conn-merge-base")).await {
         Some(base) => Some(base),
         None => config(format!("branch.{branch}.gh-merge-base")).await,
     };

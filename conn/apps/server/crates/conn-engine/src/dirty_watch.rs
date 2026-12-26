@@ -149,9 +149,9 @@ fn read_head_fingerprint(workspace: &Path) -> Option<Vec<u8>> {
 fn is_internal_checkpoint_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
     s.contains("conn-checkpoint-index-")
-        || s.contains("/.git/refs/t3")
+        || s.contains("/.git/refs/conn")
         || s.contains("\\.git\\refs\\t3")
-        || s.contains("/.git/logs/refs/t3")
+        || s.contains("/.git/logs/refs/conn")
         || s.contains("\\.git\\logs\\refs\\t3")
         || s.contains("/.git/objects")
         || s.contains("\\.git\\objects")
@@ -419,20 +419,20 @@ mod tests {
         let tracker = WorkspaceDirtyTracker::default();
 
         // Initially unknown -> conservatively dirty.
-        assert!(!tracker.baseline_is_clean(&root, "refs/t3/ordinal/1"));
+        assert!(!tracker.baseline_is_clean(&root, "refs/conn/ordinal/1"));
 
         // Attach watcher and record clean after capture.
         let token = tracker.begin_capture(&root).await;
         assert!(token.is_some());
-        tracker.record_clean(&root, "refs/t3/ordinal/1", token);
-        assert!(tracker.baseline_is_clean(&root, "refs/t3/ordinal/1"));
-        assert!(!tracker.baseline_is_clean(&root, "refs/t3/ordinal/2"));
+        tracker.record_clean(&root, "refs/conn/ordinal/1", token);
+        assert!(tracker.baseline_is_clean(&root, "refs/conn/ordinal/1"));
+        assert!(!tracker.baseline_is_clean(&root, "refs/conn/ordinal/2"));
 
         // Mutating a working tree file marks dirty via OS watcher.
         std::fs::write(root.join("README.md"), "modified\n").unwrap();
         let mut saw_dirty = false;
         for _ in 0..40 {
-            if !tracker.baseline_is_clean(&root, "refs/t3/ordinal/1") {
+            if !tracker.baseline_is_clean(&root, "refs/conn/ordinal/1") {
                 saw_dirty = true;
                 break;
             }
@@ -458,8 +458,8 @@ mod tests {
 
         let token = tracker.begin_capture(&root).await;
         assert!(token.is_some());
-        tracker.record_clean(&root, "refs/t3/ordinal/2", token);
-        assert!(tracker.baseline_is_clean(&root, "refs/t3/ordinal/2"));
+        tracker.record_clean(&root, "refs/conn/ordinal/2", token);
+        assert!(tracker.baseline_is_clean(&root, "refs/conn/ordinal/2"));
 
         let status = Command::new("git")
             .args([
@@ -479,7 +479,7 @@ mod tests {
             .unwrap();
         assert!(status.success());
         assert!(
-            !tracker.baseline_is_clean(&root, "refs/t3/ordinal/2"),
+            !tracker.baseline_is_clean(&root, "refs/conn/ordinal/2"),
             "external git commit must invalidate clean state immediately via HEAD fingerprint"
         );
 
@@ -501,8 +501,8 @@ mod tests {
 
         let token = tracker.begin_capture(&root).await;
         assert!(token.is_some());
-        tracker.record_clean(&root, "refs/t3/ordinal/1", token);
-        assert!(tracker.baseline_is_clean(&root, "refs/t3/ordinal/1"));
+        tracker.record_clean(&root, "refs/conn/ordinal/1", token);
+        assert!(tracker.baseline_is_clean(&root, "refs/conn/ordinal/1"));
 
         // Simulate a watcher callback bumping generation concurrently with or after record_clean.
         let canon = WorkspaceDirtyTracker::canonical(&root);
@@ -512,14 +512,14 @@ mod tests {
         };
         gen_arc.fetch_add(1, Ordering::AcqRel);
         assert!(
-            !tracker.baseline_is_clean(&root, "refs/t3/ordinal/1"),
+            !tracker.baseline_is_clean(&root, "refs/conn/ordinal/1"),
             "generation mismatch must always invalidate clean state"
         );
 
         // Stale capture token cannot overwrite the bumped generation back to clean.
-        tracker.record_clean(&root, "refs/t3/ordinal/1", token);
+        tracker.record_clean(&root, "refs/conn/ordinal/1", token);
         assert!(
-            !tracker.baseline_is_clean(&root, "refs/t3/ordinal/1"),
+            !tracker.baseline_is_clean(&root, "refs/conn/ordinal/1"),
             "stale capture token must be rejected after generation bump"
         );
 
@@ -556,7 +556,7 @@ mod tests {
     #[test]
     fn internal_checkpoint_paths_are_filtered() {
         assert!(is_internal_checkpoint_path(Path::new(
-            "/repo/.git/refs/t3/orchestration-v2/checkpoints/abc/ordinal/1"
+            "/repo/.git/refs/conn/orchestration-v2/checkpoints/abc/ordinal/1"
         )));
         assert!(is_internal_checkpoint_path(Path::new(
             "/repo/.git/conn-checkpoint-index-1234"

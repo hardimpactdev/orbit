@@ -1207,7 +1207,7 @@ async fn start_fake_host_conn(
         .insert(environment_id.to_owned(), Arc::clone(&state));
     let app = Router::new()
         .route(
-            "/.well-known/t3/environment",
+            "/.well-known/conn/environment",
             get(|State(st): State<HostConn>| async move {
                 let id = st.lock().unwrap().environment_id.clone();
                 Json(json!({ "environmentId": id, "label": "fake-host" }))

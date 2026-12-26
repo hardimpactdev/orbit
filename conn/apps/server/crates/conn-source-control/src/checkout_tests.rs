@@ -101,20 +101,20 @@ async fn resolves_numbers_and_urls_and_reports_no_login() {
 fn fork_branch_names_avoid_parent_and_child_conflicts() {
     assert_eq!(
         worktree_branch(42, "Feature/Fix", true, &[]),
-        "t3code/pr-42/feature/fix"
+        "conn/pr-42/feature/fix"
     );
     assert_eq!(
-        worktree_branch(42, "fix", true, &["t3code".into()]),
-        "t3code-pr-42-fix"
+        worktree_branch(42, "fix", true, &["conn".into()]),
+        "conn-pr-42-fix"
     );
     assert_eq!(
         worktree_branch(
             42,
             "fix",
             true,
-            &["t3code".into(), "t3code-pr-42-fix/child".into()]
+            &["conn".into(), "conn-pr-42-fix/child".into()]
         ),
-        "t3code-pr-42-fix-2"
+        "conn-pr-42-fix-2"
     );
 }
 
@@ -247,7 +247,7 @@ async fn worktrees_reuse_refresh_and_preserve_edits_local_commits_and_rewritten_
     assert_eq!(git(&path, &["rev-parse", "@{upstream}"]), first);
     assert_eq!(git(&work, &["branch", "--show-current"]), "main");
     assert_eq!(
-        git(&path, &["config", "branch.feature.t3-pull-request"]),
+        git(&path, &["config", "branch.feature.conn-pull-request"]),
         "https://github.com/acme/web/pull/42"
     );
     std::fs::write(path.join("file"), "uncommitted").unwrap();
@@ -282,7 +282,7 @@ async fn worktrees_reuse_refresh_and_preserve_edits_local_commits_and_rewritten_
     assert!(setup);
     assert_eq!(updated.is_on_pull_request_head, Some(true));
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), rewritten);
-    assert_eq!(git(&path, &["rev-parse", "refs/t3code/pre-refresh"]), first);
+    assert_eq!(git(&path, &["rev-parse", "refs/conn/pre-refresh"]), first);
     git(&bare, &["update-ref", "-d", "refs/pull/42/head"]);
     let (unchanged, setup) = prepare(ctx, &input, &root.join("worktrees")).await.unwrap();
     assert_eq!(unchanged.is_on_pull_request_head, Some(true));

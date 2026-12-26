@@ -1,4 +1,4 @@
-//! System endpoints: `GET /`, `GET /health`, `GET /.well-known/t3/environment`.
+//! System endpoints: `GET /`, `GET /health`, `GET /.well-known/conn/environment`.
 
 use axum::{
     Json,

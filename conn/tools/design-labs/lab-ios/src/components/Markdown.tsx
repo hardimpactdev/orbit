@@ -9,7 +9,7 @@ import "./Markdown.css";
 export const threadLinkProjects = new Map<string, string>();
 
 function threadLinkKey(href: string | undefined) {
-  return href?.match(/^(?:t3-thread:\/\/v2|conn:\/\/thread)\/[^/]+\/([^/?#]+)/)?.[1];
+  return href?.match(/^conn:\/\/thread\/[^/]+\/([^/?#]+)/)?.[1];
 }
 
 /** The markdown as plain lines, syntax dropped (apps/mobile markdownPreview.ts). */

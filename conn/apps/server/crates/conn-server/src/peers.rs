@@ -339,10 +339,10 @@ impl PeerLinks {
                 PeerLinkError::new("unreachable", format!("{origin} was not probed."))
             })?;
         let timeout = probe_timeout(origin);
-        let url = format!("{origin}/.well-known/t3/environment");
+        let url = format!("{origin}/.well-known/conn/environment");
         let once = || async {
             match send_peer(HttpRequest::new(Method::GET, url.clone()).timeout(timeout)).await {
-                Ok(response) => descriptor_of(&response).ok_or(Probed::NotT3),
+                Ok(response) => descriptor_of(&response).ok_or(Probed::NotConn),
                 Err(error) => Err(Probed::Http(error)),
             }
         };
@@ -378,8 +378,8 @@ impl PeerLinks {
             Ok(Err(Probed::Http(HttpError::InvalidUrl))) => {
                 Err(unreachable(format!("{origin} did not answer.")))
             }
-            Ok(Err(Probed::NotT3)) => Err(PeerLinkError::new(
-                "not_a_t3_environment",
+            Ok(Err(Probed::NotConn)) => Err(PeerLinkError::new(
+                "not_a_conn_environment",
                 format!(
                     "{origin} answered, but not as a Conn environment this version understands."
                 ),
@@ -859,7 +859,7 @@ impl PeerLinks {
             return Err(Attempt::Unauthorized);
         }
         let limit = (
-            "t3-mode-limit",
+            "conn-mode-limit",
             format!(
                 "{}/{}",
                 call.limits.runtime_mode, call.limits.interaction_mode
@@ -869,7 +869,7 @@ impl PeerLinks {
         if let Some(sender) = &call.sender {
             let title: String = sender.title.chars().take(SENDER_TITLE_MAX_CHARS).collect();
             headers.push((
-                "t3-sender-thread",
+                "conn-sender-thread",
                 [
                     sender.environment_id.as_str(),
                     sender.thread_id.as_str(),
@@ -1022,7 +1022,7 @@ impl PeerLinks {
 /// Why one descriptor request did not answer as a T3 environment.
 enum Probed {
     Http(HttpError),
-    NotT3,
+    NotConn,
 }
 
 impl Probed {
@@ -1335,7 +1335,7 @@ mod tests {
         })
     }
 
-    /// A loopback peer: `GET /.well-known/t3/environment` answers the next of `descriptors`
+    /// A loopback peer: `GET /.well-known/conn/environment` answers the next of `descriptors`
     /// (the last one repeats) and counts the requests; `POST /mcp` opens a session and answers
     /// `tools/call` with `tool_text` as its one text part.
     async fn fake_peer(
@@ -1500,14 +1500,17 @@ mod tests {
             descriptor.as_object_mut().unwrap().remove(missing);
             let (url, _) = fake_peer(vec![(200, descriptor.to_string())], "{}").await;
             let refused = peers.probe(&url).await.unwrap_err();
-            assert_eq!(refused.reason, "not_a_t3_environment", "without {missing}");
+            assert_eq!(
+                refused.reason, "not_a_conn_environment",
+                "without {missing}"
+            );
         }
         let mut descriptor = good_descriptor();
         descriptor["platform"]["os"] = json!("plan9");
         let (url, _) = fake_peer(vec![(200, descriptor.to_string())], "{}").await;
         assert_eq!(
             peers.probe(&url).await.unwrap_err().reason,
-            "not_a_t3_environment"
+            "not_a_conn_environment"
         );
     }
 
@@ -3005,7 +3008,7 @@ mod tests {
     type McpReply = (u16, &'static str, &'static str, String);
     type McpHandler = Arc<dyn Fn(&str, &str) -> McpReply + Send + Sync>;
 
-    /// A loopback peer answering `GET /.well-known/t3/environment` as `environment:peer` and
+    /// A loopback peer answering `GET /.well-known/conn/environment` as `environment:peer` and
     /// delegating `POST /mcp` to `handler(bearer, method)`.
     async fn custom_mcp_peer(handler: McpHandler) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

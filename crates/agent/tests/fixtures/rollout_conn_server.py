@@ -77,7 +77,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split('?', 1)[0]
         if path == '/health':
             return self.answer(200, {'status': 'ok', 'server': 'conn-server'})
-        if path == '/.well-known/t3/environment':
+        if path == '/.well-known/conn/environment':
             return self.answer(200, {'environmentId': read('state/environment-id')})
         if not self.authorized():
             return None

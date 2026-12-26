@@ -9,11 +9,11 @@ pub fn worktree_branch(number: i64, head: &str, cross: bool, branches: &[String]
             .iter()
             .any(|b| name.starts_with(&format!("{b}/")) || b.starts_with(&format!("{name}/")))
     };
-    let preferred = format!("t3code/pr-{number}/{suffix}");
+    let preferred = format!("conn/pr-{number}/{suffix}");
     if creatable(&preferred) {
         return preferred;
     }
-    let flat = format!("t3code-pr-{number}-{}", suffix.replace('/', "-"));
+    let flat = format!("conn-pr-{number}-{}", suffix.replace('/', "-"));
     let mut name = flat.clone();
     for n in 2..=branches.len().saturating_add(2) {
         if creatable(&name) {

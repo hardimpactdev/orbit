@@ -806,7 +806,7 @@ async fn swamp_drives_a_thread_from_outside() {
         rest["items"].as_array().unwrap().len() + 1,
         read["items"].as_array().unwrap().len()
     );
-    // A thread chip's id (`t3-context://v1/thread/thread_<id>`) names the same thread.
+    // A thread chip's id (`conn-context://v1/thread/thread_<id>`) names the same thread.
     let chip = format!("thread_{thread}");
     let by_chip = c
         .ok(
@@ -1466,7 +1466,10 @@ impl conn_engine::EngineHost for WorktreeHost {
         &self,
         request: conn_engine::WorktreeRequest,
     ) -> conn_engine::BoxFuture<'_, Result<conn_engine::ProvisionedWorktree, String>> {
-        let branch = request.branch.clone().unwrap_or_else(|| "t3/abc123".into());
+        let branch = request
+            .branch
+            .clone()
+            .unwrap_or_else(|| "conn/abc123".into());
         let made = conn_engine::ProvisionedWorktree {
             path: format!("/tmp/conn-mcp-worktrees/{}", branch.replace('/', "-")),
             branch,

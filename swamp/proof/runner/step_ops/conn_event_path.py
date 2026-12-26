@@ -207,7 +207,7 @@ try:
         found = rpc(text).get('result') or {}
         print(json.dumps({'is_error': bool(found.get('isError')), 'result': found.get('structuredContent')}))
     else:
-        _, text = http('GET', '/api/orchestration/threads/' + req['thread'], headers={'X-T3-Orchestration-Protocol': '2'})
+        _, text = http('GET', '/api/orchestration/threads/' + req['thread'], headers={'X-Conn-Orchestration-Protocol': '2'})
         projection = json.loads(text).get('projection') or {}
         thread = projection.get('thread') or {}
         requests = [{'id': r.get('id'), 'kind': r.get('kind'), 'status': r.get('status')}

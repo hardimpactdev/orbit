@@ -2,9 +2,9 @@
 //! `packages/shared/src/composerContextReferences.ts`).
 //!
 //! A user message names its chips as links, such as
-//! `[Title](t3-context://v1/thread/thread_<id>)`, and carries one record per chip in
+//! `[Title](conn-context://v1/thread/thread_<id>)`, and carries one record per chip in
 //! `context.records`. The provider reads each link as a marker (`[Thread: Title; ref=...]`),
-//! and every referenced record once, in a `<t3_context>` envelope after the text.
+//! and every referenced record once, in a `<conn_context>` envelope after the text.
 //!
 //! Records decode as the contract's `ComposerContextRecord` does: a record that does not
 //! decode is dropped, so its references read as unavailable. Not checked here: the per-field
@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::citations::{self, Citation, non_negative_int, units};
 
-const HREF_PREFIX: &str = "t3-context://v1/";
+const HREF_PREFIX: &str = "conn-context://v1/";
 const MAX_LINK_LABEL: usize = 512;
 const MAX_HREF_REST: usize = 200;
 const LABEL_MAX: usize = 200;
@@ -133,7 +133,7 @@ fn parse_href(href: &str) -> Option<(&str, &str)> {
 /// `collectComposerContextReferences`.
 fn collect(text: &str) -> Vec<Occurrence<'_>> {
     let mut occurrences = Vec::new();
-    if !text.contains("](t3-context:") {
+    if !text.contains("](conn-context:") {
         return occurrences;
     }
     let mut at = 0;
@@ -173,7 +173,7 @@ fn escape_payload(text: &str) -> String {
         out.push_str(before);
         let after = from.get(1..).unwrap_or("");
         let name = after.strip_prefix('/').unwrap_or(after);
-        let tag = ["t3_context", "context"].iter().any(|tag| {
+        let tag = ["conn_context", "context"].iter().any(|tag| {
             name.get(..tag.len())
                 .is_some_and(|n| n.eq_ignore_ascii_case(tag))
                 && !name
@@ -623,7 +623,7 @@ pub(crate) fn project_for_provider(text: &str, records: &[Value]) -> (String, In
         });
     }
     let envelope = format!(
-        "\n\n<t3_context version=\"1\">\n{}\n</t3_context>",
+        "\n\n<conn_context version=\"1\">\n{}\n</conn_context>",
         entries.join("\n")
     );
     let injected = InjectedText {

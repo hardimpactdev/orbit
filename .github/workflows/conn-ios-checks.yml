@@ -394,7 +394,7 @@ jobs:
         run: find Conn ConnTests ConnUITests ConnCore -name '*.swift' -print0 | xargs -0 xcrun swiftc -parse -swift-version 6
 
       # Conn/ThreadLink.swift needs only Foundation: build it with a small driver for this Mac and
-      # run the orbit://, conn:// and t3-thread://v2 cases and the malformed links it refuses.
+      # run the conn:// and orbit:// cases and the malformed links it refuses.
       - name: Thread link parser
         run: |
           set -euo pipefail

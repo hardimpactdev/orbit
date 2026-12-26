@@ -585,7 +585,7 @@ async fn worktrees_are_created_listed_and_removed() {
     let created = worktree::create_worktree(&CreateWorktree {
         cwd: fx.work.clone(),
         ref_name: "origin/main".into(),
-        new_ref_name: Some("t3/abcd1234".into()),
+        new_ref_name: Some("conn/abcd1234".into()),
         base_ref_name: Some("main".into()),
         worktrees_dir: dir.clone(),
     })
@@ -594,10 +594,14 @@ async fn worktrees_are_created_listed_and_removed() {
     let path = created.path.clone();
     assert!(path.starts_with(dir.join("work")));
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
-    assert!(name.starts_with("t3-abcd1234-"), "{name}");
+    assert!(name.starts_with("conn-abcd1234-"), "{name}");
     assert!(path.join("README.md").exists());
     assert_eq!(
-        git(&fx.work, &["config", "branch.t3/abcd1234.t3-merge-base"]).trim(),
+        git(
+            &fx.work,
+            &["config", "branch.conn/abcd1234.conn-merge-base"]
+        )
+        .trim(),
         "main"
     );
     // Started from a remote branch: it tracks it.
@@ -611,14 +615,14 @@ async fn worktrees_are_created_listed_and_removed() {
     let real = std::fs::canonicalize(&path).unwrap();
     assert!(list.iter().any(
         |w| std::fs::canonicalize(&w.path).ok() == Some(real.clone())
-            && w.ref_name.as_deref() == Some("t3/abcd1234")
+            && w.ref_name.as_deref() == Some("conn/abcd1234")
     ));
 
     // The same branch twice is refused, and the refused one leaves no branch behind.
     let again = worktree::create_worktree(&CreateWorktree {
         cwd: fx.work.clone(),
         ref_name: "main".into(),
-        new_ref_name: Some("t3/abcd1234".into()),
+        new_ref_name: Some("conn/abcd1234".into()),
         base_ref_name: None,
         worktrees_dir: dir.clone(),
     })
@@ -641,7 +645,7 @@ async fn worktrees_are_created_listed_and_removed() {
     worktree::remove_worktree(&fx.work, &ghost, Removal::Force)
         .await
         .unwrap();
-    worktree::delete_branch(&fx.work, "t3/abcd1234", Removal::Force)
+    worktree::delete_branch(&fx.work, "conn/abcd1234", Removal::Force)
         .await
         .unwrap();
 }
@@ -1418,7 +1422,7 @@ async fn a_plain_recorded_base_compares_with_the_remote_it_tracks() {
         &fx.work,
         &[
             "config",
-            "branch.feature/from-local-main.t3-merge-base",
+            "branch.feature/from-local-main.conn-merge-base",
             "main",
         ],
     );
@@ -1618,7 +1622,7 @@ async fn provision_creates_a_worktree_and_waits_for_a_blocking_setup_script() {
     exit.send(Some(0)).unwrap();
     let done = launch.await.unwrap().unwrap();
     assert!(
-        done.branch.starts_with("t3/") && done.branch.len() == 11,
+        done.branch.starts_with("conn/") && done.branch.len() == 13,
         "{}",
         done.branch
     );
@@ -2173,7 +2177,7 @@ async fn cancelling_while_the_setup_terminal_opens_closes_it() {
         "{result:?}"
     );
     assert_eq!(*runner.discarded.lock().unwrap(), ["opening:setup-s1"]);
-    assert_eq!(git(&fx.work, &["branch", "--list", "t3/*"]).trim(), "");
+    assert_eq!(git(&fx.work, &["branch", "--list", "conn/*"]).trim(), "");
 }
 
 #[tokio::test]
@@ -2957,7 +2961,7 @@ async fn a_missing_worktree_is_restored_from_its_surviving_tip() {
         } else {
             assert_eq!(config("merge"), "", "{scenario}");
         }
-        assert_eq!(config("t3-merge-base"), base, "{scenario}");
+        assert_eq!(config("conn-merge-base"), base, "{scenario}");
     }
     // A checkout that is there, or a folder with other files, is left alone.
     assert!(

@@ -91,14 +91,14 @@ const FULL_ACCESS_REQUIRED: &str = "Changing projects or environment settings ne
 const DEFAULT_WAIT_TIMEOUT_MS: i64 = 30_000;
 const MAX_WAIT_TIMEOUT_MS: i64 = 45_000;
 
-/// The limits a forwarded call carries (`T3-Mode-Limit`): the calling agent's modes here.
+/// The limits a forwarded call carries (`Conn-Mode-Limit`): the calling agent's modes here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerLimits {
     pub runtime_mode: String,
     pub interaction_mode: String,
 }
 
-/// The thread here a forwarded call is made for (`T3-Sender-Thread`).
+/// The thread here a forwarded call is made for (`Conn-Sender-Thread`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerSender {
     pub environment_id: String,

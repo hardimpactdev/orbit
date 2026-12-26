@@ -516,7 +516,7 @@ struct MessageActions {
 
     enum LinkOutcome: Equatable { case handled, system, discarded }
 
-    /// Thread links (`orbit://thread/…`, `t3-thread://v2/…`, `conn://thread/…`) open in the app,
+    /// Thread links (`conn://thread/…`, `orbit://thread/…`) open in the app,
     /// other links go to the system, and an inert message's links go nowhere.
     func route(_ url: URL) -> LinkOutcome {
         guard let openLink else { return .discarded }

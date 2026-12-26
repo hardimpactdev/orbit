@@ -28,19 +28,19 @@ fn a_thread_chip_names_the_thread_to_read() {
         "environmentId": "env-1", "threadId": "abc", "title": "Fix login",
     });
     let (projected, injected) =
-        project_for_provider("See [Old](t3-context://v1/thread/thread_abc)", &[record]);
+        project_for_provider("See [Old](conn-context://v1/thread/thread_abc)", &[record]);
     let (own, envelope) = projected.split_at(projected.len() - injected.after);
     assert_eq!(own, "See [Thread: Old; ref=thread_abc]");
-    assert!(envelope.starts_with("\n\n<t3_context"), "{envelope}");
-    assert!(projected.starts_with("See [Thread: Old; ref=thread_abc]\n\n<t3_context"));
+    assert!(envelope.starts_with("\n\n<conn_context"), "{envelope}");
+    assert!(projected.starts_with("See [Thread: Old; ref=thread_abc]\n\n<conn_context"));
     assert!(projected.contains(r#"conn_thread_read({"threadId":"abc","environmentId":"env-1"})"#));
 }
 
 /// A quoted reply and a chip's title can mention `/goal`. Neither is what the user typed.
 #[test]
 fn quoted_replies_and_chip_labels_are_marked_as_not_typed() {
-    const QUOTE: &str = "[Assistant quote](t3-citation://v1/env/t/m?text=try+/goal+now&start=0&end=13&prefix=&suffix=)";
-    const CHIP: &str = "[Fix /goal now](t3-context://v1/thread/thread_abc)";
+    const QUOTE: &str = "[Assistant quote](conn-citation://v1/env/t/m?text=try+/goal+now&start=0&end=13&prefix=&suffix=)";
+    const CHIP: &str = "[Fix /goal now](conn-context://v1/thread/thread_abc)";
     let record = serde_json::json!({
         "version": 1, "kind": "thread", "contextId": "thread_abc", "label": "Fix /goal now",
         "environmentId": "env-1", "threadId": "abc", "title": "Fix /goal now",
@@ -73,7 +73,7 @@ fn an_environment_chip_targets_the_environment_without_a_session_tool() {
         "environmentId": "env-1",
     });
     let (projected, _) = project_for_provider(
-        "Use [Remote](t3-context://v1/environment/env_ref)",
+        "Use [Remote](conn-context://v1/environment/env_ref)",
         &[record],
     );
     assert!(

@@ -309,6 +309,9 @@ pub async fn serve_with_instances(
         SqliteEngine::start(config).await,
         "cannot open the engine",
     ));
+    if !inert {
+        sqlite_engine.rename_repositories().await;
+    }
     let engine: Arc<dyn Engine> = sqlite_engine.clone();
     let features = or_exit(
         feature_services(

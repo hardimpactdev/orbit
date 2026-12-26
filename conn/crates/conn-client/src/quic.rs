@@ -65,7 +65,7 @@ impl std::fmt::Display for QuicConnectError {
 impl std::error::Error for QuicConnectError {}
 
 /// Pure-Rust cert-pinned TLS server verifier matching the exact leaf X.509 SHA-256 fingerprint
-/// discovered from the server's `/.well-known/t3/environment` descriptor.
+/// discovered from the server's `/.well-known/conn/environment` descriptor.
 #[derive(Debug)]
 struct PinnedCertVerifier {
     expected_sha256: [u8; 32],
@@ -315,7 +315,7 @@ impl Drop for QuicTransport {
 }
 
 impl QuicTransport {
-    /// Connects to a `conn-server` QUIC endpoint discovered via `/.well-known/t3/environment`,
+    /// Connects to a `conn-server` QUIC endpoint discovered via `/.well-known/conn/environment`,
     /// verifies its pinned leaf cert SHA-256, authenticates Stream 0 with `bearer_token`, and
     /// opens all 3 prioritized bidirectional streams (`Urgent`, `Realtime`, `Bulk`).
     pub async fn connect(

@@ -523,6 +523,22 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
         tx.execute_batch("PRAGMA user_version = 6").map_err(err)?;
         tx.commit().map_err(err)?;
     }
+    if version < 7 {
+        // 7: links, MCP app references and checkpoint refs take Conn's names. The refs
+        // themselves move with `SqliteEngine::rename_repositories`.
+        let tx = conn.unchecked_transaction().map_err(err)?;
+        for (table, column) in [
+            ("events", "event"),
+            ("entities", "body"),
+            ("threads", "thread"),
+            ("threads", "shell"),
+        ] {
+            tx.execute_batch(&conn_contract::stored_names::rename_sql(table, column))
+                .map_err(err)?;
+        }
+        tx.execute_batch("PRAGMA user_version = 7").map_err(err)?;
+        tx.commit().map_err(err)?;
+    }
     // A receipt's own time, which its expiry reads (`maintenance.rs`): its sequence is the
     // answer, often an older event of a quiet thread. Receipts from before count from the
     // upgrade: the column's default is the time it was added, so adding it rewrites no row.

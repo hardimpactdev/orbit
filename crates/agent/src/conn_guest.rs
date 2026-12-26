@@ -43,7 +43,7 @@ pub fn session_deadline() -> Instant {
 /// The server's port inside the guest.
 pub const PORT: u16 = 3773;
 /// The server's environment document, which names its environment id.
-pub const ENVIRONMENT_PATH: &str = "/.well-known/t3/environment";
+pub const ENVIRONMENT_PATH: &str = "/.well-known/conn/environment";
 /// The default answer limit. Full orchestration snapshots include thread history.
 pub const MAX_ANSWER: u64 = 1024 * 1024;
 /// The limit of one answer about the server's threads.
@@ -377,7 +377,7 @@ pub enum TurnActivity {
 }
 
 /// Probes a running Conn Server at `at` over `GET /api/orchestration/shell` (with
-/// `X-T3-Orchestration-Protocol: 2` and a short-lived `orchestration:read` bearer token) to
+/// `X-Conn-Orchestration-Protocol: 2` and a short-lived `orchestration:read` bearer token) to
 /// determine whether any turn is active. Callers MUST treat any `Err` as fail-closed (defer
 /// restart).
 ///
@@ -390,7 +390,7 @@ pub fn active_turns(at: SocketAddrV4, bearer: &str) -> Result<TurnActivity, Stri
         "GET",
         ORCHESTRATION_SHELL_PATH,
         Some(bearer),
-        &[("X-T3-Orchestration-Protocol", "2")],
+        &[("X-Conn-Orchestration-Protocol", "2")],
         None,
     )
     .map_err(|e| format!("conn.turn_probe: {e}"))?;
@@ -670,7 +670,7 @@ pub fn idle_for_adoption(
             "GET",
             path,
             Some(bearer),
-            &[("X-T3-Orchestration-Protocol", "2")],
+            &[("X-Conn-Orchestration-Protocol", "2")],
             None,
             Some(deadline),
         )
@@ -2081,7 +2081,7 @@ mod tests {
         });
         assert_eq!(environment(at).unwrap().id, "env-1");
         let request = served.join().unwrap();
-        assert!(request.starts_with("GET /.well-known/t3/environment HTTP/1.0\r\n"));
+        assert!(request.starts_with("GET /.well-known/conn/environment HTTP/1.0\r\n"));
         assert!(!request.contains("Authorization"));
     }
 
@@ -2939,7 +2939,7 @@ mod tests {
             "{request}"
         );
         assert!(request.contains("Authorization: Bearer secret-probe-tok\r\n"));
-        assert!(request.contains("X-T3-Orchestration-Protocol: 2\r\n"));
+        assert!(request.contains("X-Conn-Orchestration-Protocol: 2\r\n"));
 
         let (at, _) = serve_once("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n");
         let err = active_turns(at, "secret-probe-tok").unwrap_err();

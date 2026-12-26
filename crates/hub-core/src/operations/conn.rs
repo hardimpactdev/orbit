@@ -94,7 +94,7 @@ pub async fn verify_host_registration(
     let client = host_http_client().map_err(|e| JobError::coded("conn.host_unreachable", e))?;
 
     let env_resp = client
-        .get(host_url(url, "/.well-known/t3/environment"))
+        .get(host_url(url, "/.well-known/conn/environment"))
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await

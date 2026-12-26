@@ -500,7 +500,7 @@ function verifyClaudeIdentity(claudeProc, expected) {
   assert.equal(claudeProc.exe, expected.cliPath, "wrong CLI mapped executable path");
   assert.equal(claudeProc.exeSha256, expected.cliBinSha256, "wrong CLI mapped executable SHA-256");
   assert.equal(claudeProc.claudeAgentSdkVersion, expected.sdkVersion, "wrong CLAUDE_AGENT_SDK_VERSION");
-  assert.equal(claudeProc.claudeCodeEntrypoint, "t3-code", "wrong CLAUDE_CODE_ENTRYPOINT");
+  assert.equal(claudeProc.claudeCodeEntrypoint, "conn", "wrong CLAUDE_CODE_ENTRYPOINT");
   assert.match(claudeProc.uidLine, /^60001\s+60001\s+60001\s+60001$/, "unexpected CLI uid");
   assert.equal(claudeProc.capLine, "0000000000000000", "unexpected CLI CapEff");
   assert.equal(claudeProc.noNewPrivs, "1", "CLI missing NoNewPrivs");
@@ -1151,7 +1151,7 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     assert.equal(await digestFile(`/proc/${proc.pid}/exe`, "sha256", "hex"), stationHash, "Station binary digest changed");
     let ready = false;
     for (let i = 0; i < 100 && !ready; i++) {
-      ready = await fetch(`${origin}/.well-known/t3/environment`).then((r) => r.ok, () => false);
+      ready = await fetch(`${origin}/.well-known/conn/environment`).then((r) => r.ok, () => false);
       if (!ready) await sleep(150);
     }
     assert.ok(ready, "Station did not become ready");
@@ -1789,7 +1789,7 @@ async function runSelfTest() {
   activeContext.scenario = "findings-classification";
   const goodProc = {
     exe: "/tmp/cli/claude", exeSha256: "b".repeat(64),
-    claudeAgentSdkVersion: "0.3.346", claudeCodeEntrypoint: "t3-code",
+    claudeAgentSdkVersion: "0.3.346", claudeCodeEntrypoint: "conn",
     uidLine: "60001\t60001\t60001\t60001", capLine: "0000000000000000", noNewPrivs: "1", hasResumeFlag: true,
   };
   verifyClaudeIdentity(goodProc, { cliPath: "/tmp/cli/claude", cliBinSha256: "b".repeat(64), sdkVersion: "0.3.346" });

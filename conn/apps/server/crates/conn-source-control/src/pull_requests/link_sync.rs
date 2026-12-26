@@ -1336,8 +1336,8 @@ mod tests {
         let found =
             branch_pull_request(&nodes, &head("fix", "fix", "O/R"), Some("main")).expect("found");
         assert_eq!(found["number"], 2);
-        // A checkout of a fork's pull request: local `t3code/pr-4/fix`, published `fix`.
-        let fork = head("t3code/pr-4/fix", "fix", "fork/r");
+        // A checkout of a fork's pull request: local `conn/pr-4/fix`, published `fix`.
+        let fork = head("conn/pr-4/fix", "fix", "fork/r");
         let found = branch_pull_request(&nodes, &fork, Some("main")).expect("the fork's");
         assert_eq!(found["number"], 4);
         // On the default branch only an open pull request counts.

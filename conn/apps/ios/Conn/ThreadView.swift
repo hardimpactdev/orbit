@@ -9,7 +9,7 @@ struct ThreadView: View {
     let initialBranch: String?
     let initialSettled: Bool
     let onOpenThread: (String, String?) -> Void
-    /// Opens a thread link from a message (`orbit://`, `conn://` or `t3-thread://`), with the
+    /// Opens a thread link from a message (`conn://` or `orbit://`), with the
     /// task agent's identity it names; the workspace asks Hub first for a task agent's link.
     let onOpenLink: (ThreadLink) -> Void
     let onTemplate: (String) -> Void
@@ -316,7 +316,7 @@ struct ThreadView: View {
         let _ = BodyCount.tick("ThreadView.feed")
         var rows: [FeedRow] = []
         let linkProject: @MainActor (String) -> String? = { [store] in store.linkProjectTitle(threadId: $0) }
-        // Thread links in messages (`orbit://thread/…`, `t3-thread://v2/…`, `conn://thread/…`)
+        // Thread links in messages (`conn://thread/…`, `orbit://thread/…`)
         // open in the app; other links go to the system.
         let openURL = MessageActions(openLink: onOpenLink).openURL
         // What a row draws from, beyond its id: the feed re-measures and redraws a row only when

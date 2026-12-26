@@ -4472,7 +4472,7 @@ pub(crate) mod tests {
                     }
                     let req_str = String::from_utf8_lossy(&raw);
                     let (status_line, body) =
-                        if req_str.starts_with("GET /.well-known/t3/environment") {
+                        if req_str.starts_with("GET /.well-known/conn/environment") {
                             (
                                 "HTTP/1.1 200 OK",
                                 json!({"environmentId":environment}).to_string(),
@@ -5383,7 +5383,7 @@ pub(crate) mod tests {
             while let Ok((mut tcp, _)) = listener.accept().await {
                 let mut buf = [0u8; 4096];
                 let n = tcp.read(&mut buf).await.unwrap_or(0);
-                if buf[..n].starts_with(b"GET /.well-known/t3/environment") {
+                if buf[..n].starts_with(b"GET /.well-known/conn/environment") {
                     let body = r#"{"environmentId":"node-agent"}"#;
                     let reply = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

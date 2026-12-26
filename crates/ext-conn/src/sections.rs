@@ -831,15 +831,50 @@ pub(crate) fn drop_builtin_panels(
     if items.len() == before {
         return false;
     }
+    advance(section_meta, PANELS, now);
+    true
+}
+
+/// Gives the `light` and `dark` theme slots of one stored profile that name Conn's stock theme `t3-code` its current ID,
+/// `conn`. When it changes one, the `appearance` section moves to its next version as in [`drop_builtin_panels`]; every
+/// other slot, field and section stays as it was.
+pub(crate) fn rename_stock_theme(
+    settings: &mut Map<String, Value>,
+    section_meta: &mut Map<String, Value>,
+    now: &str,
+) -> bool {
+    let Some(themes) = settings
+        .get_mut(APPEARANCE)
+        .and_then(|a| a.get_mut("themes"))
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    let mut renamed = false;
+    for slot in ["light", "dark"] {
+        if let Some(id) = themes.get_mut(slot).and_then(|s| s.get_mut("id"))
+            && id == "t3-code"
+        {
+            *id = json!("conn");
+            renamed = true;
+        }
+    }
+    if renamed {
+        advance(section_meta, APPEARANCE, now);
+    }
+    renamed
+}
+
+/// Moves a section a migration changed to its next version at `now`. No node wrote it, so its writer is null.
+fn advance(section_meta: &mut Map<String, Value>, section: &str, now: &str) {
     let read = section_meta
-        .get(PANELS)
+        .get(section)
         .and_then(|m| m["version"].as_i64())
         .unwrap_or(0);
     section_meta.insert(
-        PANELS.to_owned(),
+        section.to_owned(),
         json!({"version": read + 1, "updated_at": now, "updated_by": null}),
     );
-    true
 }
 
 /// The enabled Orbit panel `panel_id` in a stored settings document, with the Project binding its row holds now. A

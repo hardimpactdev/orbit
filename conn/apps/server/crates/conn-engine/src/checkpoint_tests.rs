@@ -214,7 +214,7 @@ async fn each_turn_is_captured_as_the_t3_server_captures_it() {
         one["ref"]
             .as_str()
             .unwrap()
-            .starts_with("refs/t3/orchestration-v2/checkpoints/"),
+            .starts_with("refs/conn/orchestration-v2/checkpoints/"),
         "{one}"
     );
     assert!(
@@ -2606,4 +2606,78 @@ async fn an_imported_scope_still_refuses_a_file_rewind_across_a_move() {
     .await;
     let p = until(&engine, |p| p["runs"][2]["status"] == "rolled_back").await;
     assert!(p["thread"]["rollbackFailure"].is_null(), "{}", p["thread"]);
+}
+
+/// A store and repository an older server wrote under T3's names keep their history: the links
+/// read as Conn's, and a turn from before still has its checkpoint and diff.
+#[tokio::test(flavor = "current_thread")]
+async fn a_store_from_before_version_7_keeps_its_links_checkpoints_and_diffs() {
+    let db = TempDb::new("former-names");
+    let repo = Repo::new("former-names");
+    let (engine, _) = open_repo(&db, &repo);
+    dispatch(&engine, create_in(&repo, "t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    turn(&engine, &mut thread, "c2", "write a.txt one").await;
+    turn(
+        &engine,
+        &mut thread,
+        "c3",
+        "write b.txt [Old](conn-context://v1/thread/thread_x)",
+    )
+    .await;
+    drop(thread);
+    drop(engine);
+    for line in repo
+        .git(&[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/conn",
+        ])
+        .lines()
+    {
+        let (name, object) = line.split_once(' ').unwrap();
+        repo.git(&[
+            "update-ref",
+            &name.replace("refs/conn/", "refs/t3/"),
+            object,
+        ]);
+        repo.git(&["update-ref", "-d", name]);
+    }
+    {
+        let conn = rusqlite::Connection::open(db.path()).unwrap();
+        for (table, column) in [("events", "event"), ("entities", "body")] {
+            conn.execute_batch(&format!(
+                "UPDATE {table} SET {column} = replace(replace({column},
+                   'conn-context://', 't3-context://'), '\"refs/conn/', '\"refs/t3/')"
+            ))
+            .unwrap();
+        }
+        conn.execute_batch(
+            "DELETE FROM meta WHERE key = 'repositories_renamed_v1'; PRAGMA user_version = 6;",
+        )
+        .unwrap();
+    }
+
+    let (engine, _) = open_repo(&db, &repo);
+    engine.rename_repositories().await;
+    assert_eq!(repo.git(&["for-each-ref", "refs/t3"]), "");
+    let projection = projection(&engine, "t1").await;
+    let stored = projection.to_string();
+    assert!(
+        stored.contains("](conn-context://v1/thread/thread_x)"),
+        "{stored}"
+    );
+    assert!(!stored.contains("t3-context") && !stored.contains("refs/t3"));
+    let diff = call(
+        &engine,
+        "orchestration.getTurnDiff",
+        json!({"threadId": "t1", "fromTurnCount": 1, "toTurnCount": 2}),
+    )
+    .await
+    .unwrap();
+    assert!(diff["diff"].as_str().unwrap().contains("b/b.txt"), "{diff}");
 }

@@ -196,7 +196,7 @@ impl EngineConfig {
 }
 
 pub struct SqliteEngine {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
     /// The store's lock ([`lock_store`]): one engine per store. The engine holds it while it
     /// lives, and a task that changes the workspace holds it too ([`Inner::store_lock`]).
     _lock: Arc<std::fs::File>,

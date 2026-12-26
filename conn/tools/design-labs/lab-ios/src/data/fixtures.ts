@@ -234,7 +234,7 @@ export const FEED_THREAD: LabThread = {
     {
       kind: "assistant",
       minutesAgo: 16,
-      text: "The ingress thread sent a full report. Summary:\n\n1. **Three threads are stalled**: workers, ingress and one idle thread\n2. **Two threads are still working**, so I left them alone\n3. **Next steps**\n   - approve PR #4812\n   - settle the delivery-speed thread\n\nThe workers thread is [Plan a greeting in main.rs](t3-thread://v2/node-2/greeting); its CI run is on the [checks page](https://example.com/checks/4812).\n\nI'm starting one more task to check the icons work.",
+      text: "The ingress thread sent a full report. Summary:\n\n1. **Three threads are stalled**: workers, ingress and one idle thread\n2. **Two threads are still working**, so I left them alone\n3. **Next steps**\n   - approve PR #4812\n   - settle the delivery-speed thread\n\nThe workers thread is [Plan a greeting in main.rs](conn://thread/node-2/greeting); its CI run is on the [checks page](https://example.com/checks/4812).\n\nI'm starting one more task to check the icons work.",
     },
     {
       kind: "user",

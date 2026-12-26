@@ -641,7 +641,7 @@ async fn a_populated_version_3_cache_upgrades_in_place() {
     let version: i64 = ok(sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&outbox.pool)
         .await);
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     let rows_sql: String = ok(sqlx::query_scalar(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rows'",
     )

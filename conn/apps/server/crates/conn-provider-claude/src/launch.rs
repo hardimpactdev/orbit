@@ -801,7 +801,7 @@ pub fn query_env(
     settings_entrypoint: Option<String>,
 ) -> Map<String, Value> {
     let mut env: Map<String, Value> = host.into_iter().map(|(k, v)| (k, json!(v))).collect();
-    env.insert("CLAUDE_CODE_ENTRYPOINT".into(), json!("t3-code"));
+    env.insert("CLAUDE_CODE_ENTRYPOINT".into(), json!("conn"));
     for key in REMOVED_ENV {
         env.remove(*key);
     }
@@ -1390,7 +1390,7 @@ mod tests {
             ("NODE_OPTIONS".to_string(), "--x".to_string()),
         ];
         let env = query_env(&config, "thread-1", true, host.clone(), None);
-        assert_eq!(env["CLAUDE_CODE_ENTRYPOINT"], "t3-code");
+        assert_eq!(env["CLAUDE_CODE_ENTRYPOINT"], "conn");
         assert_eq!(env["CLAUDE_CONFIG_DIR"], "/claude-home");
         assert_eq!(env["MCP_CONNECTION_NONBLOCKING"], "0");
         assert_eq!(env[AGENT_THREAD_ENV], "thread-1");

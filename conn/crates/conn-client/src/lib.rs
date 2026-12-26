@@ -270,7 +270,7 @@ pub struct StreamId(u64);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProtocolPreference {
     /// Automatic negotiation: respects `CONN_PROTO_V3` / `CONN_QUIC` overrides, uses
-    /// `/.well-known/t3/environment` capability discovery when checked, and falls back
+    /// `/.well-known/conn/environment` capability discovery when checked, and falls back
     /// automatically (`QUIC -> Binary WS v3 -> JSON WS v2`).
     #[default]
     Auto,
@@ -2482,7 +2482,7 @@ mod redirect_tests {
         assert_eq!(start_calls, 1 + 5 * 4 * 2);
     }
 
-    /// Minimal HTTP + WebSocket test fixture serving `/.well-known/t3/environment` and upgrading
+    /// Minimal HTTP + WebSocket test fixture serving `/.well-known/conn/environment` and upgrading
     /// `/ws` (either binary v3 or JSON v2) on an already-bound TCP listener.
     async fn spawn_discovery_and_ws_fixture_on(
         listener: tokio::net::TcpListener,
@@ -2526,7 +2526,7 @@ mod redirect_tests {
                         return;
                     };
                     let head = String::from_utf8_lossy(&peek_buf[..n]);
-                    if head.contains("/.well-known/t3/environment") {
+                    if head.contains("/.well-known/conn/environment") {
                         let mut drain = Vec::new();
                         let mut chunk = [0u8; 1024];
                         while !drain.windows(4).any(|w| w == b"\r\n\r\n") {

@@ -16,7 +16,7 @@ use crate::rows::{self, Row};
 
 /// Bumped when the tables change; an older file is dropped and refetched (`open`), except a
 /// version [`open_file`] upgrades in place.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS rows (
@@ -501,13 +501,13 @@ async fn migrate_file(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         .fetch_one(pool)
         .await?;
     if version != SCHEMA_VERSION {
-        // Versions 1 through 5 upgrade in place. Keep existing rows and convert `rows` from
+        // Versions 1 through 6 upgrade in place. Keep existing rows and convert `rows` from
         // `WITHOUT ROWID` to a standard `ROWID` table so the six secondary indexes store 8-byte
         // rowids instead of duplicating the composite text key and cramming large JSON bodies
         // into the primary key B-tree. Conversion is best-effort because copying `rows` temporarily
         // requires extra disk space; a nearly full device or busy lock must keep legacy access
         // working, and later opens retry based on the actual table schema.
-        if !matches!(version, 1..=5) {
+        if !matches!(version, 1..=6) {
             pool.execute(
                 "DROP TABLE IF EXISTS history_ranges; DROP TABLE IF EXISTS rows; DROP TABLE IF EXISTS threads;
              DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS thread_views;
@@ -518,6 +518,13 @@ async fn migrate_file(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             let _ = convert_rows_to_rowid(pool).await;
         }
         pool.execute(SCHEMA).await?;
+        // 7: history stored before Conn's names is not fetched again, so it is renamed here.
+        // Best-effort, as the conversion above: a full device keeps the rows as they are.
+        let _ = sqlx::query(sqlx::AssertSqlSafe(
+            conn_contract::stored_names::rename_sql("rows", "body"),
+        ))
+        .execute(pool)
+        .await;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA user_version = {SCHEMA_VERSION}"
         )))
@@ -1655,10 +1662,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(
-            version, SCHEMA_VERSION,
-            "schema version should advance to v6"
-        );
+        assert_eq!(version, SCHEMA_VERSION, "schema version should advance");
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rows")
             .fetch_one(&pool)
             .await
@@ -1682,7 +1686,7 @@ mod tests {
         );
         pool.close().await;
 
-        // Reopen with normal page capacity while `user_version` is already 6: conversion retries
+        // Reopen with normal page capacity while `user_version` is already 7: conversion retries
         // based on the actual `WITHOUT ROWID` table schema and rebuilds all secondary indexes.
         let reopened = open(&path).await.unwrap_or_else(|e| panic!("{e}"));
         assert!(
@@ -1741,7 +1745,7 @@ mod tests {
              INSERT INTO rows (env, thread, kind, id, ord, body)
                VALUES ('env', 't1', 'turnItems', 'i1', 1.0, '{\"id\":\"i1\",\"type\":\"assistant_message\",\"text\":\"one\"}'),
                       ('env', 't1', 'turnItems', 'i2', 2.0, '{\"id\":\"i2\",\"type\":\"assistant_message\",\"text\":\"two\"}');
-             PRAGMA user_version = 6;",
+             PRAGMA user_version = 7;",
         )
         .await
         .unwrap_or_else(|e| panic!("{e}"));
@@ -1883,5 +1887,37 @@ mod tests {
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(indexes, 6, "all six secondary indexes rebuilt on retry");
         reopened.close().await;
+    }
+
+    /// History is not fetched again, so rows stored before version 7 are renamed in place.
+    #[tokio::test]
+    async fn a_file_from_before_version_7_has_its_rows_renamed() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().in_memory(true))
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        pool.execute(SCHEMA).await.unwrap_or_else(|e| panic!("{e}"));
+        pool.execute(
+            r#"INSERT INTO rows (env, thread, kind, id, ord, body) VALUES
+                 ('env', 't1', 'turnItems', 'i1', 1.0,
+                  '{"text":"[a](t3-context://v1/thread/thread_a)","output":{"t3McpApp":{}}}'),
+                 ('env', 't1', 'turnItems', 'i2', 2.0, '{"text":"t3McpApp stays"}');
+               PRAGMA user_version = 6;"#,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        migrate_file(&pool).await.unwrap_or_else(|e| panic!("{e}"));
+        let bodies: Vec<String> = sqlx::query_scalar("SELECT body FROM rows ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            bodies,
+            [
+                r#"{"text":"[a](conn-context://v1/thread/thread_a)","output":{"connMcpApp":{}}}"#,
+                r#"{"text":"t3McpApp stays"}"#,
+            ]
+        );
     }
 }

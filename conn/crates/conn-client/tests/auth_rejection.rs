@@ -144,7 +144,7 @@ async fn server_named(env: &'static str) -> (url::Url, std::sync::Arc<AtomicBool
             if head.contains("\r\nauthorization:") {
                 seen.store(true, Ordering::SeqCst);
             }
-            let reply = if head.starts_with("get /.well-known/t3/environment") {
+            let reply = if head.starts_with("get /.well-known/conn/environment") {
                 let body = format!(r#"{{"environmentId":"{env}"}}"#);
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

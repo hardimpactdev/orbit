@@ -50,7 +50,7 @@ async fn conn_server(status: StatusCode, body: Value) -> (u16, Arc<AtomicUsize>)
     };
     let router = Router::new()
         .route(
-            "/.well-known/t3/environment",
+            "/.well-known/conn/environment",
             get(|| async { Json(json!({"environmentId":"env-1"})) }),
         )
         .route("/api/orbit/annotations/deliver", post(respond));

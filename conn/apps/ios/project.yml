@@ -44,8 +44,8 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
-        # orbit://thread/<environment>/<thread> opens a thread, as do the older
-        # conn://thread/... links (ThreadLink.swift also reads t3-thread://v2/...).
+        # conn://thread/<environment>/<thread> opens a thread, as do the older
+        # orbit://thread/... links (ThreadLink.swift).
         CFBundleURLTypes:
           - CFBundleURLName: com.nckrtl.conn.ios
             CFBundleURLSchemes: [orbit, conn]

@@ -730,7 +730,7 @@ cases:
                 def do_GET(self):
                     if self.path == '/health':
                         data = dict(status='ok',server='conn-server')
-                    elif self.path == '/.well-known/t3/environment':
+                    elif self.path == '/.well-known/conn/environment':
                         data = dict(environmentId=pathlib.Path('state/environment-id').read_text().strip())
                     else:
                         assert self.headers.get('Authorization') == 'Bearer fixture-only'

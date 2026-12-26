@@ -195,7 +195,7 @@ let fastSock = null;
 try {
   let ready = false;
   for (let i = 0; i < 40 && !ready; i++) {
-    ready = await fetch(`${origin}/.well-known/t3/environment`, { signal: AbortSignal.timeout(1000) })
+    ready = await fetch(`${origin}/.well-known/conn/environment`, { signal: AbortSignal.timeout(1000) })
       .then((r) => r.ok)
       .catch(() => false);
     if (!ready) await sleep(250);

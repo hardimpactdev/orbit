@@ -2,9 +2,9 @@
 //! `CheckpointService.ts`, `checkpointing/Diffs.ts`).
 //!
 //! A checkpoint is a commit of the whole working tree (tracked and untracked files, not ignored
-//! ones) under `refs/t3/orchestration-v2/checkpoints/<scope key>/ordinal/<n>` in the workspace's
+//! ones) under `refs/conn/orchestration-v2/checkpoints/<scope key>/ordinal/<n>` in the workspace's
 //! own repository. The commit's first parent is `HEAD` (none on an unborn branch), its author
-//! and committer are "T3 Code", its message is `t3 checkpoint ref=<ref>`. It is built in a
+//! and committer are "Conn", its message is `conn checkpoint ref=<ref>`. It is built in a
 //! scratch index next to the repository's (`<common dir>/conn-checkpoint-index-<uuid>`), so the
 //! user's index and working tree are never touched. Git stores the objects; an unchanged tree
 //! reuses every blob and tree, and costs one commit object.
@@ -29,15 +29,16 @@ use crate::{
 };
 
 /// `CHECKPOINT_REFS_PREFIX` in `CheckpointService.ts`.
-pub const REFS_PREFIX: &str = "refs/t3/orchestration-v2/checkpoints";
+pub const REFS_PREFIX: &str = "refs/conn/orchestration-v2/checkpoints";
 /// `CHECKPOINT_DIFF_MAX_OUTPUT_BYTES` in `VcsDriver.ts`.
 pub const DIFF_MAX_OUTPUT_BYTES: usize = 10_000_000;
 /// `CHECKPOINT_DIFF_TRUNCATED_MARKER` in `contracts/checkpointDiff.ts`.
 pub const TRUNCATED_MARKER: &str = "\n\n[truncated]";
 /// A whole-tree `add -A` on a large repository takes longer than a status read.
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(120);
-const AUTHOR: &str = "T3 Code";
-const EMAIL: &str = "t3code@users.noreply.github.com";
+const AUTHOR: &str = "Conn";
+/// No address at a real host, so a pushed checkpoint is never credited to someone's account.
+const EMAIL: &str = "conn@localhost";
 /// `REF_MOVE_REFLOG_SUBJECT`: reflog subjects that move a ref without making a commit.
 fn is_ref_move(subject: &str) -> bool {
     let lower = subject.to_ascii_lowercase();
@@ -413,7 +414,7 @@ async fn capture_with_index(
             "git write-tree returned an empty tree oid.",
         ));
     }
-    let message = format!("t3 checkpoint ref={reference}");
+    let message = format!("conn checkpoint ref={reference}");
     let mut commit_args: Vec<String> = durable_write().into_iter().map(str::to_owned).collect();
     commit_args.extend(["commit-tree".to_owned(), tree]);
     if let Some(head) = &repo.head {

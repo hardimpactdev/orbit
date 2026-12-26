@@ -15,7 +15,7 @@ All real-time communication between Conn clients (`crates/conn-client` used by D
 
 ## Binary WS v3 & QUIC transport (`orchestrationProtocol=3`)
 
-In `ProtocolPreference::Auto` mode, `conn-client` discovers server capabilities via `/.well-known/t3/environment` and negotiates the fastest supported transport:
+In `ProtocolPreference::Auto` mode, `conn-client` discovers server capabilities via `/.well-known/conn/environment` and negotiates the fastest supported transport:
 
 - **Binary framing (`conn-proto`):** Serializes canonical `Turn`, `TurnItem`, `LiveFrame`, and RPC envelopes with `postcard` and `lz4_flex` compression (for payloads > 4 KiB) over `/ws?orchestrationProtocol=3` or QUIC.
 - **3-stream QUIC multiplexing (`quinn`):** Separates traffic onto three prioritized streams — `0: Urgent RPC` (Send/Stop/Ack), `1: Realtime LiveFrame` (16 ms streaming deltas), and `2: Bulk` (large snapshots, diffs, PTY floods) — eliminating TCP head-of-line blocking over WireGuard.

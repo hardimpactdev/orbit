@@ -108,7 +108,7 @@ fn read_receipt(thread: &str, name: &str, output: &Value, depth: u8) -> Option<F
             .take(16)
             .find_map(|b| read_receipt(thread, name, b.get("text")?, depth + 1));
     }
-    if let Some(app) = output.get("t3McpApp") {
+    if let Some(app) = output.get("connMcpApp") {
         let server = app["server"].as_str()?;
         let tool = app["tool"].as_str()?;
         if (name == format!("{server}.{tool}") || name == format!("mcp__{server}__{tool}"))
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn embedded_cards_require_matching_tool_and_asset() {
-        let app = json!({"t3McpApp":{"attachmentId":"stored","server":"orbit","tool":"queue","resourceUri":"ui://queue"}});
+        let app = json!({"connMcpApp":{"attachmentId":"stored","server":"orbit","tool":"queue","resourceUri":"ui://queue"}});
         assert!(matches!(
             read_receipt("source-thread", "orbit.queue", &app, 0),
             Some(FeedDetail::Mcp { thread, .. }) if thread == "source-thread"

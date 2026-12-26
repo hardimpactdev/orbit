@@ -30,7 +30,7 @@ Hand-written Rust inside `crates/conn-ffi` remains free of `unsafe` (only UniFFI
 
 - **Project generation (`apps/ios/project.yml`):** `Conn.xcodeproj` is generated via XcodeGen (`xcodegen generate --spec apps/ios/project.yml`); both `project.yml` and `Conn.xcodeproj` are committed together.
 - **Design system:** Self-contained SwiftUI components and hand-owned custom SF Symbols in `Conn/ConnSymbols.xcassets` + `Conn/ConnSymbolNames.swift` (no external `DesignKit` package; `check_project.py` enforces this).
-- **Deep linking (`orbit://`):** Registers the `orbit` URL scheme used by universal thread handoffs, and `conn`, whose `conn://thread/<environment>/<thread>` form Copy Thread Link writes. It still reads older `orbit://thread/…` and `t3-thread://v2/…` links.
+- **Deep linking (`orbit://`):** Registers the `orbit` URL scheme used by universal thread handoffs, and `conn`, whose `conn://thread/<environment>/<thread>` form Copy Thread Link writes. It still reads older `orbit://thread/…` links.
 - **Sessions & Keychain (`KeychainStore`):** Stores the Factory sessions Orbit's Hub issues securely in the iOS Keychain (`Security.framework`). The iPhone connects only through `OrbitConnectView` and the Hub's held sessions when it is on the Orbit WireGuard tailnet; it has no pairing links. A session saved by the removed manual pairing still decodes, and is discarded at launch.
 - **Orbit TLS trust:** `conn-orbit` uses `rustls-platform-verifier`, trusting the Orbit Root CA installed as an iOS configuration profile directly through `Security.framework` for both HTTPS and NATS WebSockets.
 - **Voice dictation:** Requests `NSMicrophoneUsageDescription` and `NSSpeechRecognitionUsageDescription` for on-device voice-to-text composer input.

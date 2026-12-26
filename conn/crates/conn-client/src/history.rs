@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::{ClientError, Connection};
 
-const ORCHESTRATION_PROTOCOL_HEADER: &str = "x-t3-orchestration-protocol";
+const ORCHESTRATION_PROTOCOL_HEADER: &str = "x-conn-orchestration-protocol";
 const UNSUPPORTED_ANCHOR: &str = "server does not support history anchors";
 const HISTORY_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const TAG_GET_TURN_ITEM: &str = "orchestration.getTurnItem";
@@ -518,7 +518,7 @@ mod tests {
             "request must include bearer auth header, got:\n{first_req}"
         );
         assert!(
-            first_lower.contains("x-t3-orchestration-protocol: 2"),
+            first_lower.contains("x-conn-orchestration-protocol: 2"),
             "request must include orchestration protocol header, got:\n{first_req}"
         );
         Ok(())

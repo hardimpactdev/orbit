@@ -40,7 +40,7 @@ impl ConnCore {
             )
             .await?;
         let call = &result["item"];
-        let app = &call["output"]["t3McpApp"];
+        let app = &call["output"]["connMcpApp"];
         if call["type"] != "dynamic_tool"
             || call["id"] != item
             || call["threadId"] != thread

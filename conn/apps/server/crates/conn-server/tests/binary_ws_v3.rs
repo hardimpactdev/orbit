@@ -315,14 +315,14 @@ async fn binary_ws_v3_serves_rpcs_live_previews_and_side_by_side_v2_on_isolated_
 
     let server = start_server("side-by-side", table).await;
 
-    // Verify /.well-known/t3/environment keeps orchestrationProtocolVersion == 2 and adds binaryProtocolVersion == 3.
+    // Verify /.well-known/conn/environment keeps orchestrationProtocolVersion == 2 and adds binaryProtocolVersion == 3.
     let mut raw_http = tokio::net::TcpStream::connect(server.addr)
         .await
         .expect("connect http");
     tokio::io::AsyncWriteExt::write_all(
         &mut raw_http,
         format!(
-            "GET /.well-known/t3/environment HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            "GET /.well-known/conn/environment HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
             server.addr
         )
         .as_bytes(),

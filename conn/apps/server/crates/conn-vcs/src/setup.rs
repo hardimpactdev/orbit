@@ -386,7 +386,7 @@ pub struct ProvisionRequest {
     pub project_root: PathBuf,
     /// The ref to start from, such as `main` or `origin/main`.
     pub base_ref: String,
-    /// The branch to create. `None` creates a temporary `t3/<8 hex>` branch.
+    /// The branch to create. `None` creates a temporary `conn/<8 hex>` branch.
     pub branch: Option<String>,
     /// Fetch the base from its remote first, as `startFromOrigin` does.
     pub start_from_origin: bool,
@@ -444,11 +444,11 @@ pub enum ProvisionError {
     SetupScript(String),
 }
 
-/// `t3/<8 hex>`, the name of a branch the user did not choose.
+/// `conn/<8 hex>`, the name of a branch the user did not choose.
 pub fn temporary_branch_name() -> String {
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u128(conn_support::time::now_ms() as u128);
-    format!("t3/{:08x}", hasher.finish() as u32)
+    format!("conn/{:08x}", hasher.finish() as u32)
 }
 
 async fn cancellable<T>(

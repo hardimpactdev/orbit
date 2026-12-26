@@ -36,9 +36,9 @@ why the CLI and not `gix` or `git2`, with numbers.
 ## Checkpoints
 
 A checkpoint is a commit of the whole working tree under
-`refs/t3/orchestration-v2/checkpoints/<base64url(sha256(scope id)[:32 hex])>/ordinal/<n>` in the
+`refs/conn/orchestration-v2/checkpoints/<base64url(sha256(scope id)[:32 hex])>/ordinal/<n>` in the
 workspace's repository, built in a scratch index (`<common dir>/conn-checkpoint-index-<uuid>`)
-with `HEAD` as first parent, author "T3 Code", message `t3 checkpoint ref=<ref>`, and git's
+with `HEAD` as first parent, author "Conn", message `conn checkpoint ref=<ref>`, and git's
 `fsync` settings as T3 sets them. The user's index and working tree are not touched. Git
 dedupes the objects: an unchanged tree costs one commit object. `src/checkpoint.rs` lists what
 is not ported (branch-switch second parent, hand-flagged index entries, sparse checkouts,

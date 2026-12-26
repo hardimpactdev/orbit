@@ -53,6 +53,25 @@ CREATE TABLE IF NOT EXISTS thread_meta (
 ) WITHOUT ROWID;
 ";
 
+/// 1: turns stored before Conn's names (`conn_contract::stored_names`) are dropped. The server
+/// renamed its copies, and the cache fetches them again.
+const SCHEMA_VERSION: i64 = 1;
+
+async fn prepare(conn: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
+    conn.execute(SCHEMA).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *conn)
+        .await?;
+    if version < SCHEMA_VERSION {
+        conn.execute(sqlx::AssertSqlSafe(format!(
+            "BEGIN IMMEDIATE; DELETE FROM turn_blobs; DELETE FROM thread_meta;
+             PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+        )))
+        .await?;
+    }
+    Ok(())
+}
+
 /// Bound WAL size on `turns.sqlite` (4 MiB).
 const JOURNAL_SIZE_LIMIT_BYTES: &str = "4194304";
 /// Dedicated reader pool size for non-blocking cold opens.
@@ -186,12 +205,7 @@ impl TurnBlobCache {
         if cfg!(target_os = "ios") {
             let writer = SqlitePoolOptions::new()
                 .max_connections(1)
-                .after_connect(|conn, _| {
-                    Box::pin(async move {
-                        conn.execute(SCHEMA).await?;
-                        Ok(())
-                    })
-                })
+                .after_connect(|conn, _| Box::pin(prepare(conn)))
                 .connect_lazy_with(writer_opts);
             return Ok(Self {
                 reader: writer.clone(),
@@ -208,7 +222,7 @@ impl TurnBlobCache {
             .max_lifetime(None)
             .connect_with(writer_opts)
             .await?;
-        writer.execute(SCHEMA).await?;
+        prepare(&mut *writer.acquire().await?).await?;
 
         let reader_opts = SqliteConnectOptions::new()
             .filename(&resolved)

@@ -2798,7 +2798,7 @@ async fn the_link_sweep_writes_link_snapshots_and_the_branch_pull_request() {
 
 /// Branches of several threads share one GitHub document (T3 batches its background head
 /// lookups), and a checkout of a fork's pull request is looked up by the head it pushes to:
-/// local `t3code/pr-7/feature`, upstream `fork`'s `feature`, in `forker/b`.
+/// local `conn/pr-7/feature`, upstream `fork`'s `feature`, in `forker/b`.
 #[tokio::test]
 async fn a_fork_checkout_is_looked_up_by_its_published_head_in_one_batch() {
     let dir = TestDir::new();
@@ -2813,10 +2813,10 @@ async fn a_fork_checkout_is_looked_up_by_its_published_head_in_one_batch() {
         assert!(status.success(), "git {args:?}");
     };
     git(&["init", "-q"]);
-    git(&["config", "branch.t3code/pr-7/feature.remote", "fork"]);
+    git(&["config", "branch.conn/pr-7/feature.remote", "fork"]);
     git(&[
         "config",
-        "branch.t3code/pr-7/feature.merge",
+        "branch.conn/pr-7/feature.merge",
         "refs/heads/feature",
     ]);
     git(&[
@@ -2828,7 +2828,7 @@ async fn a_fork_checkout_is_looked_up_by_its_published_head_in_one_batch() {
     let stub = HeadStub::new("forker/b");
     let (base, task) = head_api(stub.clone()).await;
     shell.snapshot.lock().expect("snapshot")["threads"] = json!([
-        branch_thread("t1", "t3code/pr-7/feature"),
+        branch_thread("t1", "conn/pr-7/feature"),
         branch_thread("t2", "other"),
     ]);
     let panel = panel(shell.clone(), &dir, &base);
@@ -3536,7 +3536,7 @@ async fn a_guide_is_written_from_a_temporary_checkout_and_a_second_request_joins
             1
         );
         assert_eq!(
-            git_in(&work, &["for-each-ref", "refs/t3"]),
+            git_in(&work, &["for-each-ref", "refs/conn"]),
             "",
             "the base ref is dropped"
         );

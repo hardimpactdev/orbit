@@ -74,7 +74,7 @@ async fn station(status: StatusCode, body: Value) -> Station {
         (status, Json(answer))
     };
     let router = Router::new()
-        .route("/.well-known/t3/environment", get(environment))
+        .route("/.well-known/conn/environment", get(environment))
         .route("/api/orbit/annotations/deliver", post(respond));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -287,7 +287,7 @@ async fn catalog_server(status: StatusCode, body: Value) -> Station {
     let count = posts.clone();
     let router = Router::new()
         .route(
-            "/.well-known/t3/environment",
+            "/.well-known/conn/environment",
             get(|headers: HeaderMap| async move {
                 assert!(!headers.contains_key("authorization"));
                 Json(json!({"environmentId":"env-1"}))

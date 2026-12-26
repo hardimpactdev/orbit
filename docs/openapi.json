@@ -28039,7 +28039,7 @@
                 "properties": {
                   "environment_id": {
                     "type": "string",
-                    "description": "Environment ID from /.well-known/t3/environment."
+                    "description": "Environment ID from /.well-known/conn/environment."
                   },
                   "label": {
                     "type": "string",

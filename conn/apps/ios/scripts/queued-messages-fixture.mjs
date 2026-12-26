@@ -318,7 +318,7 @@ const server = Bun.serve({
     if (path.endsWith("/outline")) return Response.json({ snapshotSequence: 1, markers: [] });
     if (path === "/api/auth/session") return Response.json({ authenticated: true });
     if (path === "/oauth/token") return Response.json({ access_token: "fixture" });
-    if (path === "/.well-known/t3/environment") return Response.json({ environmentId: "primary" });
+    if (path === "/.well-known/conn/environment") return Response.json({ environmentId: "primary" });
     if (path === "/api/v1/conn/me") return Response.json({ data: { id: 1, name: "phone", wireguard_ip: "127.0.0.1" } });
     if (path === "/api/v1/conn/environments") return Response.json({ data: [] });
     console.log("404", path);

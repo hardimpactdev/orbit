@@ -2,7 +2,7 @@
 //!
 //! A comment reaches the client in one of two forms:
 //! - a `review-comment` record in the message's `context.records`, with its place in the text
-//!   marked by `[label](t3-context://v1/review-comment/<id>)`;
+//!   marked by `[label](conn-context://v1/review-comment/<id>)`;
 //! - a legacy `<review_comment ...>` block inside the text itself, as
 //!   `packages/shared/src/composerContextLegacy.ts` (`upgradeLegacyContextMessage`) reads it.
 //!
@@ -10,7 +10,7 @@
 
 use conn_contract::OrchestrationMessageContext;
 
-const LINK_HREF: &str = "(t3-context://v1/review-comment/";
+const LINK_HREF: &str = "(conn-context://v1/review-comment/";
 const LEGACY_OPEN: &str = "<review_comment";
 const LEGACY_CLOSE: &str = "</review_comment>";
 /// Context blocks that own their payload: a review-shaped text inside one is not a comment.
@@ -111,7 +111,7 @@ pub(crate) fn review_comments_for_message(
 }
 
 /// `text` without the places its review comments sat: the inline
-/// `[label](t3-context://v1/review-comment/<id>)` links and the legacy `<review_comment>` blocks.
+/// `[label](conn-context://v1/review-comment/<id>)` links and the legacy `<review_comment>` blocks.
 /// What is left is the message's own prose, trimmed.
 #[must_use]
 pub fn text_without_review_comments(text: &str) -> String {
@@ -443,16 +443,16 @@ mod tests {
     fn inline_links_leave_the_prose() {
         assert_eq!(
             text_without_review_comments(
-                "See [a.rs L1](t3-context://v1/review-comment/r1) and more"
+                "See [a.rs L1](conn-context://v1/review-comment/r1) and more"
             ),
             "See  and more"
         );
         assert_eq!(
-            text_without_review_comments("[keep](t3-context://v1/mention/m1) text"),
-            "[keep](t3-context://v1/mention/m1) text"
+            text_without_review_comments("[keep](conn-context://v1/mention/m1) text"),
+            "[keep](conn-context://v1/mention/m1) text"
         );
         assert_eq!(
-            text_without_review_comments("[a.rs L1](t3-context://v1/review-comment/r1)"),
+            text_without_review_comments("[a.rs L1](conn-context://v1/review-comment/r1)"),
             "",
             "a message of one link has no prose"
         );

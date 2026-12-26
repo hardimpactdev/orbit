@@ -4,7 +4,7 @@ use serde::Deserialize;
 use url::{Url, form_urlencoded};
 
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
-const SUBJECT_TOKEN_TYPE: &str = "urn:t3:params:oauth:token-type:environment-bootstrap";
+const SUBJECT_TOKEN_TYPE: &str = "urn:conn:params:oauth:token-type:environment-bootstrap";
 const REQUESTED_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 const CLIENT_LABEL: &str = "conn-gpui";
 const CLIENT_DEVICE_TYPE: &str = "desktop";

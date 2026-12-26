@@ -4,9 +4,9 @@ use axum::http::StatusCode;
 use laravel::http::{IntoResponse as _, Json, Next, Request, Response, middleware};
 use serde_json::json;
 
-const ORCHESTRATION_PROTOCOL_HEADER: &str = "x-t3-orchestration-protocol";
+const ORCHESTRATION_PROTOCOL_HEADER: &str = "x-conn-orchestration-protocol";
 
-/// Requires `x-t3-orchestration-protocol: 2` before bearer authentication runs.
+/// Requires `x-conn-orchestration-protocol: 2` before bearer authentication runs.
 #[middleware]
 pub async fn require_orchestration_protocol(request: Request, next: Next) -> Response {
     if request

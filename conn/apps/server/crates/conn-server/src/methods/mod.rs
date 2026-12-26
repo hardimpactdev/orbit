@@ -87,7 +87,7 @@ pub struct Deps {
     pub provider_auth: provider_auth::AuthFlows,
     /// Embedded `laravel-rust` application backed by `<state-dir>/app.sqlite`.
     pub laravel_app: Option<crate::laravel_app::AppHandle>,
-    /// Optional QUIC listener discovery metadata advertised in `/.well-known/t3/environment`.
+    /// Optional QUIC listener discovery metadata advertised in `/.well-known/conn/environment`.
     pub quic: Option<conn_proto::QuicEndpointInfo>,
     /// M2.3 serialized `ThreadActor` + 4-table turn-blob SQLite hub (`turns-v3.sqlite`).
     pub turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,

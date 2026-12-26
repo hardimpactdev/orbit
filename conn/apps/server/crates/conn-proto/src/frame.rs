@@ -45,7 +45,7 @@ impl TransportKind {
     }
 }
 
-/// QUIC endpoint discovery record published under `"quic"` in `/.well-known/t3/environment`.
+/// QUIC endpoint discovery record published under `"quic"` in `/.well-known/conn/environment`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuicEndpointInfo {

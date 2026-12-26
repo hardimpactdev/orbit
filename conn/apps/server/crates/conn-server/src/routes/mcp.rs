@@ -4,7 +4,7 @@
 //! Credentials, in order:
 //! - an agent token `McpService::issue_thread_credential` issued for a thread;
 //! - an MCP OAuth client session (`crate::oauth`) of an outside agent, at the access it was
-//!   approved with, narrowed by `T3-Mode-Limit`. A stored peer link's session is refused;
+//!   approved with, narrowed by `Conn-Mode-Limit`. A stored peer link's session is refused;
 //! - an environment bearer session (the desktop, `t3 auth session issue`, a session the Orbit
 //!   Gateway holds) with `orchestration:read`. With `orchestration:operate` it may start
 //!   threads in any runtime mode, as it already may over `/ws`; without, it is read-only. A
@@ -117,10 +117,10 @@ fn settings_port(environment: Arc<crate::environment::Environment>) -> conn_mcp:
     }
 }
 
-/// `T3-Mode-Limit: <runtimeMode>/<interactionMode>`: `Some(None)` when absent, `None` when
+/// `Conn-Mode-Limit: <runtimeMode>/<interactionMode>`: `Some(None)` when absent, `None` when
 /// malformed.
 fn mode_limit(headers: &HeaderMap) -> Option<Option<(&'static str, &'static str)>> {
-    let Some(value) = headers.get("t3-mode-limit") else {
+    let Some(value) = headers.get("conn-mode-limit") else {
         return Some(None);
     };
     let text = value.to_str().ok()?.trim();
@@ -143,10 +143,10 @@ fn mode_limit(headers: &HeaderMap) -> Option<Option<(&'static str, &'static str)
     Some(Some((runtime, interaction)))
 }
 
-/// `withSenderThread`: `T3-Sender-Thread: <environmentId>/<threadId>/<title>`, each
+/// `withSenderThread`: `Conn-Sender-Thread: <environmentId>/<threadId>/<title>`, each
 /// URI-encoded, from a linked client. A malformed header only loses the name.
 fn sender_thread(headers: &HeaderMap) -> Option<PeerSender> {
-    let text = headers.get("t3-sender-thread")?.to_str().ok()?.trim();
+    let text = headers.get("conn-sender-thread")?.to_str().ok()?.trim();
     let mut parts = text.split('/');
     let (environment, thread, title) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() {
@@ -243,7 +243,7 @@ async fn mcp(
                 return json_refusal(
                     StatusCode::BAD_REQUEST,
                     "invalid_mode_limit",
-                    "T3-Mode-Limit must be <runtimeMode>/<interactionMode>, e.g. auto/default.",
+                    "Conn-Mode-Limit must be <runtimeMode>/<interactionMode>, e.g. auto/default.",
                 );
             };
             client.narrowed = limit;
@@ -489,7 +489,7 @@ mod tests {
 
     fn parse(value: &str) -> Option<PeerSender> {
         let mut headers = HeaderMap::new();
-        headers.insert("t3-sender-thread", HeaderValue::from_str(value).unwrap());
+        headers.insert("conn-sender-thread", HeaderValue::from_str(value).unwrap());
         sender_thread(&headers)
     }
 
@@ -531,7 +531,7 @@ mod tests {
         let auth = crate::auth::AuthStore::open(dir.join("auth.json")).unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
-            "t3-sender-thread",
+            "conn-sender-thread",
             HeaderValue::from_static("env-a/thread-1/Planner"),
         );
         let link = auth
@@ -563,7 +563,7 @@ mod tests {
         let auth = crate::auth::AuthStore::open(dir.join("auth.json")).unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
-            "t3-sender-thread",
+            "conn-sender-thread",
             HeaderValue::from_static("env-a/thread-1/Planner"),
         );
         let scopes: Vec<String> = ["orchestration:read", "orchestration:operate"]

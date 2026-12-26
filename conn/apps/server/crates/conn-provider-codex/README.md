@@ -55,7 +55,7 @@ dies, open turns end as failed, and the next call starts a new process and resum
 - **argv:** `app-server -c thread_unload_delay_secs=0`, then `CONN_CODEX_LAUNCH_ARGS` (the
   instance's environment over the server's, as `resolveCodexLaunchArgs` reads the merged
   environment) or `CodexConfig.launch_args`.
-- **Environment:** inherited whole. Added: `CODEX_INTERNAL_ORIGINATOR_OVERRIDE=T3 Code` (a host
+- **Environment:** inherited whole. Added: `CODEX_INTERNAL_ORIGINATOR_OVERRIDE=Conn` (a host
   or instance value wins, as in TS), the instance's own entries, and `CODEX_HOME` when a home
   path is set.
 - **`initialize`:** `clientInfo.version` is the pinned `apps/server` version

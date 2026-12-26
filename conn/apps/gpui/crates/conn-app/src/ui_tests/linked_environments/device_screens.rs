@@ -44,7 +44,7 @@ impl Server {
                     continue;
                 }
                 let _ = tcp.read(&mut buf).await;
-                let body = if head.starts_with("get /.well-known/t3/environment ") {
+                let body = if head.starts_with("get /.well-known/conn/environment ") {
                     json!({"environmentId":env})
                 } else {
                     json!({})
