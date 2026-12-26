@@ -570,6 +570,7 @@ mod tests {
             runtime_version: None,
             awaiting_fixed_path: false,
             remote_control: Default::default(),
+            devices: crate::macos::devices::Supervisor::unused(),
             routes: std::sync::Arc::new(crate::macos::vmpal::Routes::new(Box::new(|_| {
                 Err("no routes".into())
             }))),

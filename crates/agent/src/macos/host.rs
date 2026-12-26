@@ -517,7 +517,7 @@ fn run_scan_allow_nonzero(
 }
 
 /// Runs a fast read-only host probe (`sw_vers`, `sysctl`, `df`, `vm_stat`, `ps`, `scutil`).
-fn run_probe_output(cmd: Command) -> Result<String, String> {
+pub(super) fn run_probe_output(cmd: Command) -> Result<String, String> {
     format_output_result(run_bounded_with(
         cmd,
         HOST_PROBE_TIMEOUT,

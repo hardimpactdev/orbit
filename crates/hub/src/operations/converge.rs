@@ -981,7 +981,7 @@ async fn converge_devices(
     let sent = if tools.send.is_empty() {
         None
     } else {
-        Some(tools::converge_tools(state, &node.name, &tools.send, tools_order).await?)
+        Some(tools::converge_device_tools(state, &node.name, &tools.send, tools_order).await?)
     };
     Ok((pending, sent))
 }

@@ -69,7 +69,7 @@ macOS nodes skip the OS `apt` phase (`os_status: "skipped"`).
 
 ### Per-tool `pinned` opt-out
 
-After the OS phase, maintenance runs an update for every registered Tool on the node that is owned by Orbit, not core, not being removed, and not pinned. Tools that Orbit recorded only for a Mac's Simulators are left out while Simulators are off.
+After the OS phase, maintenance runs an update for every registered Tool on the node that is owned by Orbit, not core, not being removed, and not pinned. Tools that Orbit recorded only for a Mac's Simulators are left out while Simulators are off. While they are on, the Mac updates those Tools only when its Orbit user is logged in at the console. Otherwise the receipt shows `waiting_for_login` and the Mac runs the update after the login. A Tool you installed, updated or adopted yourself never waits.
 
 Set `pinned: true` on a Tool to opt it out of nightly and on-demand maintenance updates. You can set `pinned` when calling [`tool:install`](/api/tool/install), [`tool:adopt`](/api/tool/adopt), or [`tool:update`](/api/tool/update), or change it on its own with [`tool:pin`](/api/tool/pin) (`PATCH /api/v1/tools/{tool}`). Pinned Tools appear in the maintenance receipt with `status: "skipped_pinned"`.
 
@@ -79,7 +79,7 @@ Every maintenance run persists a structured receipt in the Hub database, readabl
 
 - `id`, `node_id`, `started_at`, `completed_at`, and overall `status` (`succeeded` or `failed`)
 - `os_status` (`succeeded`, `failed`, or `skipped`)
-- `items`: per-Tool entries with `manager`, `package`, `old_version`, `new_version`, `status` (`updated`, `unchanged`, `blocked_by_constraint`, `skipped_pinned`, `skipped_core`, `skipped_removing`, or `failed`), and `error_code`
+- `items`: per-Tool entries with `manager`, `package`, `old_version`, `new_version`, `status` (`updated`, `unchanged`, `blocked_by_constraint`, `skipped_pinned`, `skipped_core`, `skipped_removing`, `waiting_for_login`, or `failed`), and `error_code`
 - `doctor_status` (`succeeded`, `failed`, or `skipped`)
 - `kernel` when the post-pass report includes a [kernel observation](#kernel-status)
 - `reboot_required` (`true`, `false`, or `null` if the agent could not confirm it)

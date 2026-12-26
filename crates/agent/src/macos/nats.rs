@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use orbit_agent_tools::agent_install::{self, launchd, swap};
+use orbit_proto::host_link::DevicesOrder;
 use orbit_proto::jetstream::with_progress_ack;
 use orbit_proto::rpc::{self, ManagerScan, ScanState, ToolScanReply};
 use orbit_proto::seal::SealKey;
@@ -55,6 +56,8 @@ pub struct MacContext {
     /// The private routes that publish the clones' Conn Servers on the node's Orbit address.
     pub(crate) routes: Arc<vmpal::Routes>,
     pub(crate) remote_control: Arc<super::host_remote_control::Supervisor>,
+    /// The simulator and emulator tools in the console user's session.
+    pub(crate) devices: Arc<super::devices::Supervisor>,
     /// The clones' state links: whether each VM runs, its address and its Remote Control status.
     pub(crate) links: Arc<vmpal::Links>,
     /// Host-wide native macOS CI Scale Set runner (disabled by default; explicit opt-in on `nick` only).
@@ -81,6 +84,19 @@ impl MacContext {
 }
 
 impl MacContext {
+    /// What this Mac's policy files allow, and the device order. An agent not yet at its fixed path installs no Tools, so
+    /// it takes no device order either.
+    fn local_capabilities(&self) -> super::policy_config::LocalNodeCapabilities {
+        let mut local =
+            super::policy_config::discover_local_capabilities(Path::new(&self.state_dir));
+        if !self.awaiting_fixed_path {
+            local
+                .capabilities
+                .push(orbit_proto::DEVICES_CONVERGE_CAPABILITY.to_owned());
+        }
+        local
+    }
+
     pub fn build_node_state(&self) -> NodeState {
         let user = self.primary_user.as_deref();
         let scan = if self.awaiting_fixed_path {
@@ -100,8 +116,7 @@ impl MacContext {
         if let Some(version) = &self.runtime_version {
             orbit_tools.insert(agent_install::PACKAGE.into(), version.clone());
         }
-        let mut local_caps =
-            super::policy_config::discover_local_capabilities(Path::new(&self.state_dir));
+        let mut local_caps = self.local_capabilities();
         if !self.awaiting_fixed_path {
             for (pkg, version) in
                 super::app_scan::scan_installed_orbit_apps(Path::new(&self.state_dir), user)
@@ -161,8 +176,8 @@ impl MacContext {
             instance_power: BTreeMap::new(),
             remote_control: self.remote_control.status(),
             vm_observations: self.links.observations(),
-            devices: None,
-            device_settings: None,
+            devices: self.devices.platforms(),
+            device_settings: self.devices.digest(),
             vm_templates,
             vm_template_clis,
             lan_addresses: lan_peers::current_lan_addresses(),
@@ -207,6 +222,8 @@ impl MacContext {
         report.observed_at = Utc::now();
         report.remote_control = self.remote_control.status();
         report.role_settings = self.remote_control.digest();
+        report.devices = self.devices.platforms();
+        report.device_settings = self.devices.digest();
         report.lan_addresses = lan_peers::current_lan_addresses();
         report.wireguard = self.wireguard.observe();
         if !self.awaiting_fixed_path
@@ -255,8 +272,7 @@ impl MacContext {
             let agent_entry = BTreeMap::from([(agent_install::PACKAGE.into(), version.clone())]);
             tools.insert(agent_install::ORBIT_MANAGER.into(), agent_entry);
         }
-        let local_caps =
-            super::policy_config::discover_local_capabilities(Path::new(&self.state_dir));
+        let local_caps = self.local_capabilities();
         NodeState {
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
@@ -290,8 +306,8 @@ impl MacContext {
             instance_power: BTreeMap::new(),
             remote_control: self.remote_control.status(),
             vm_observations: self.links.observations(),
-            devices: None,
-            device_settings: None,
+            devices: self.devices.platforms(),
+            device_settings: self.devices.digest(),
             vm_templates: Vec::new(),
             // Not read yet, which must not look like a Mac that holds no template.
             vm_template_clis: None,
@@ -595,20 +611,23 @@ impl rpc::Handler for MacRpcHandler {
 }
 
 #[derive(Deserialize)]
-struct ToolOrderParams {
+pub(super) struct ToolOrderParams {
     #[serde(default)]
-    id: Option<i64>,
-    manager: String,
-    package: String,
+    pub(super) id: Option<i64>,
+    pub(super) manager: String,
+    pub(super) package: String,
     /// An exact version to install, for a manager that pins ([`tool_pins::macos_pins_exact_version`]).
     #[serde(default)]
-    desired_version: Option<String>,
+    pub(super) desired_version: Option<String>,
     /// Whether Orbit installed or adopted the package. An older Hub leaves it out for the Tools it owns.
     #[serde(default = "owned_when_unset")]
-    package_owned: bool,
+    pub(super) package_owned: bool,
     /// For the `agent` manager: the pinned tarball `{url, sha256, source}` ([`orbit_agent_tools::tarball`]).
     #[serde(default)]
-    release: Option<Value>,
+    pub(super) release: Option<Value>,
+    /// The Hub writes it only for the Mac's Simulators, not for a caller. It follows the console like the services do.
+    #[serde(default)]
+    pub(super) devices: bool,
 }
 
 fn owned_when_unset() -> bool {
@@ -732,7 +751,7 @@ fn write_outcome(
     })
 }
 
-fn apply_tool_write(
+pub(super) fn apply_tool_write(
     permissions: &AppPermissions,
     primary_user: Option<&str>,
     p: &ToolOrderParams,
@@ -941,6 +960,27 @@ fn dispatch_order_with(
                 }
             }
         }
+        action::DEVICES_CONVERGE => {
+            let order = serde_json::from_value::<DevicesOrder>(params.clone())
+                .ok()
+                .filter(|order| order.is_for(&ctx.node));
+            let applied = match order {
+                None => Err(ActionError::coded(
+                    "validation.failed",
+                    "invalid devices.converge params",
+                )),
+                Some(order) => ctx
+                    .devices
+                    .converge(order)
+                    .map_err(|error| device_setup_failure(&error)),
+            };
+            match applied {
+                Ok(()) => {
+                    ActionResult::success(run_id, json!({"state": ctx.fast_baseline_node_state()}))
+                }
+                Err(err) => ActionResult::failure(run_id, err),
+            }
+        }
         action::PING => ActionResult::success(
             run_id,
             json!({
@@ -1069,14 +1109,19 @@ fn dispatch_order_with(
                 Err(err) => ActionResult::failure(run_id, err),
             }
         }
-        action::NODE_REMOVE => ActionResult::success(
-            run_id,
-            json!({
-                "launchd": host::is_root(),
-                "label": launchd::unit(),
-                "stopping": true,
-            }),
-        ),
+        // The device tools restart by themselves, so a Mac leaves only once both stopped. After a failure this agent
+        // stays and supervises them until the Hub asks again.
+        action::NODE_REMOVE => match ctx.devices.retire() {
+            Ok(()) => ActionResult::success(
+                run_id,
+                json!({
+                    "launchd": host::is_root(),
+                    "label": launchd::unit(),
+                    "stopping": true,
+                }),
+            ),
+            Err(error) => ActionResult::failure(run_id, device_setup_failure(&error)),
+        },
         action::NODE_WIREGUARD_LAN_PEERS => {
             match serde_json::from_value::<orbit_proto::lan_route::WireGuardLanPeers>(
                 params.clone(),
@@ -1322,19 +1367,60 @@ fn converge_receipt(
 fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Value, ActionError> {
     if is_agent_tool_order(p) {
         agent_write(ctx, p)
+    } else if p.devices && !ctx.awaiting_fixed_path {
+        device_write(ctx, p, update)
     } else if ctx.awaiting_fixed_path {
         Err(ActionError::coded(
             "tool.agent_migration_pending",
             "non-agent macOS tool writes are deferred until orbit-agent runs from /opt/orbit-agent/live/bin/orbit-agent",
         ))
     } else {
-        apply_tool_write(
+        let written = apply_tool_write(
             &ctx.sync.permissions,
             ctx.primary_user.as_deref(),
             p,
             update,
-        )
+        )?;
+        // A caller's own version of a device Tool stays until the Hub orders its pin again.
+        if let Err(error) = ctx.devices.follow([p]) {
+            tracing::warn!(%error, "could not keep the version of a device tool");
+        }
+        Ok(written)
     }
+}
+
+/// A Tool the Hub writes only for the Mac's Simulators. While the `primary_user` does not own the console it writes
+/// nothing and answers `waiting`: the device supervisor installs or updates the Tool after the login.
+fn device_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Value, ActionError> {
+    // Before the write: the supervisor retries one that fails.
+    ctx.devices
+        .follow([p])
+        .map_err(|error| device_setup_failure(&error))?;
+    if let Some(written) = ctx.devices.write(p) {
+        return written;
+    }
+    if update {
+        ctx.devices
+            .postpone_update(p)
+            .map_err(|error| device_setup_failure(&error))?;
+    }
+    let mut out = json!({
+        "status": "waiting",
+        "manager": p.manager,
+        "package": p.package,
+    });
+    if let Some(id) = p.id {
+        out["id"] = json!(id);
+    }
+    Ok(out)
+}
+
+fn device_setup_failure(error: &std::io::Error) -> ActionError {
+    tracing::warn!(%error, "could not set up or stop the device tools");
+    ActionError::coded(
+        "devices.setup_failed",
+        "could not set up or stop the Mac's device tools",
+    )
 }
 
 /// Builds the host environment for `macos.app_install` from `ctx`.
@@ -2452,6 +2538,7 @@ pub(super) mod tests {
             runtime_version: None,
             awaiting_fixed_path: false,
             remote_control: Default::default(),
+            devices: crate::macos::devices::Supervisor::unused(),
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
             links: Arc::new(vmpal::Links::unused()),
             scaleset,
@@ -3467,6 +3554,7 @@ pub(super) mod tests {
             runtime_version: None,
             awaiting_fixed_path: false,
             remote_control: Default::default(),
+            devices: crate::macos::devices::Supervisor::unused(),
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
             links: Arc::new(vmpal::Links::unused()),
             scaleset,

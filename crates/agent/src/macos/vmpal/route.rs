@@ -716,6 +716,12 @@ fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
     // endpoint first (`fake::claim`). It carries `SO_REUSEADDR` again, as a fresh socket would, so the probe passes it by.
     #[cfg(test)]
     let claimed = fake::take_claim(at);
+    #[cfg(test)]
+    let unclaimed_wildcard = if claimed.is_some() {
+        fake::settled_wildcard
+    } else {
+        unclaimed_wildcard
+    };
     unclaimed_wildcard(at.port())?;
     #[cfg(test)]
     if let Some(socket) = claimed {
@@ -1485,6 +1491,24 @@ pub(crate) mod fake {
     /// transiently duplicates the descriptor before calling `execve()` or `_exit()`.
     const SOCKET_RELEASE_WAIT: Duration = Duration::from_secs(10);
     const SOCKET_RELEASE_POLL: Duration = Duration::from_millis(10);
+
+    /// The route's wildcard check for a port the test claimed. [`claimed`] probed the same wildcards just before, and a
+    /// child that another test thread starts meanwhile inherits that closed probe until its `execve()`. The check would
+    /// take it for another holder, so it runs again until the probe is gone. A holder that stays is still refused.
+    pub(super) fn settled_wildcard(port: u16) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + SOCKET_RELEASE_WAIT;
+        loop {
+            match unclaimed_wildcard(port) {
+                Err(e)
+                    if e.starts_with("conn.listen_conflict")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(SOCKET_RELEASE_POLL);
+                }
+                checked => return checked,
+            }
+        }
+    }
 
     /// Binds `at` after the route or fake guest that held it has been closed, polling briefly on
     /// `AddrInUse` while any concurrent `fork()` child finishes `execve()` or `_exit()`.
@@ -2530,6 +2554,32 @@ mod tests {
                 .is_err()
         );
         assert_eq!(routes.at(7), None);
+    }
+
+    /// Another test thread's child can hold the claim's own closed probe for a moment. The route waits for it.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_claimed_endpoint_opens_after_an_inherited_probe_is_gone() {
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        let (_guest, claim) = claimed_guest(listen, "env-7", &[TOKEN]);
+        let at = claim.at;
+        let inherited = TcpSocket::new_v4().unwrap();
+        inherited.set_reuseaddr(true).unwrap();
+        // The claim's own probe may linger here too.
+        let wildcard = SocketAddr::from((Ipv4Addr::UNSPECIFIED, at.port()));
+        while inherited.bind(wildcard).is_err() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(unclaimed_wildcard(at.port()).is_err());
+        let child = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(inherited);
+        });
+        let routes = routes_for(listen);
+        routes.hold(7, at).unwrap();
+        child.join().unwrap();
     }
 
     #[test]

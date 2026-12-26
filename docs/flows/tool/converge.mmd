@@ -31,6 +31,7 @@ sequenceDiagram
     GW->>A: Publish tool.converge order<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - checks the node is online (`tool.node_offline`), marks each Tool `installing` or `updating`, and sends every chosen Tool whatever the node reports
+    %%> - a Tool that is there only for a Mac's Simulators waits while the Mac's Orbit user is not logged in: its result is `waiting` and its record gets its earlier status back
     %%> - each repository the Tools use goes first, with its login and owned packages, and each Tool carries its dependent Processes in the sealed order
     A->>N: Publish repositories, then each Tool<br/>agent Tool last
     %%> On macOS, a Tool whose app App Management keeps the agent from changing fails with `tool.app_management_denied`, as in `tool:install`.
