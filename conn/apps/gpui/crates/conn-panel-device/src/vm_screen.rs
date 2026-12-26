@@ -95,6 +95,8 @@ const CLIPBOARD_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
 const COPY_DELAY: Duration = Duration::from_millis(250);
 /// How long Copy waits for the VM's clipboard before a late reply is ignored.
 const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+/// The lock notice. The target is a VM or a host Mac.
+pub(super) const SCREEN_LOCKED: &str = "The remote Mac's screen is locked.";
 
 /// The Virtual Machines list and the open VM screen, kept on [`DevicePanel`].
 pub(super) struct VmState {
@@ -1679,8 +1681,9 @@ impl DevicePanel {
         let notice = match (&self.vm.status, self.vm.hello, self.vm.note.as_ref()) {
             (VmStatus::TccRequired(detail), _, _) => Some((detail.clone(), true)),
             (VmStatus::Disconnected(detail), _, _) => Some((detail.clone(), true)),
-            (_, Some(hello), _) if hello.screen_locked => {
-                Some(("The VM's screen is locked.".to_owned(), false))
+            // While a socket connects, `hello` is the last one's: its lock state may be over.
+            (VmStatus::Connected, Some(hello), _) if hello.screen_locked => {
+                Some((SCREEN_LOCKED.to_owned(), false))
             }
             (_, Some(hello), _) if hello.secure_input => Some((
                 "A secure text field on the VM is blocking typed input.".to_owned(),

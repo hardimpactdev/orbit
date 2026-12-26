@@ -102,8 +102,12 @@ one viewer always controls: its `hello` carries `control_granted: true`, which i
 the service accepts a legacy `claim_control` as a no-op.
 
 - The service dials the helper for a viewer and hangs up when the viewer leaves, so the helper captures only while
-  someone watches. A second viewer takes over the same helper connection: it gets the cached `hello`, `config` and
+  someone watches. A second viewer takes over the same helper connection: it gets the newest `hello`, `config` and
   decoder record, and the helper is asked for a keyframe.
+- The helper sends `hello` again when the Mac locks or unlocks. The service passes each one on and keeps it for a viewer
+  that takes over, so both know the current `screen_locked`. Installed viewers read a repeated `hello` as an update. A
+  helper that predates this sends one `hello`, with the state at the start. See
+  [Display and lock state](macos/README.md#display-and-lock-state).
 - Every new viewer first makes the helper release all held keys and buttons.
 - When the viewer's queue fills, delta frames are dropped until the next keyframe and one is requested. Keyframe
   requests are coalesced while one is unanswered.

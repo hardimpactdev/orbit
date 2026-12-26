@@ -1175,6 +1175,50 @@ async fn a_second_viewer_replaces_the_first_and_reconnects_work() {
     );
 }
 
+/// The helper says `hello` again on each lock and unlock. The viewer hears it amid the video,
+/// and a viewer that takes over gets the newest state, not the one the session started with.
+#[tokio::test(flavor = "current_thread")]
+async fn lock_changes_reach_the_viewer_and_the_one_that_takes_over() {
+    let server = start(READY).await;
+    let mut helper = FakeHelper::listen(&server.socket_path());
+    let lock = |locked: bool| {
+        let mut hello = pausable_hello();
+        if let ScreenServerMessage::Hello { screen_locked, .. } = &mut hello {
+            *screen_locked = locked;
+        }
+        json_frame(&hello)
+    };
+    let locked = |message: ScreenServerMessage| match message {
+        ScreenServerMessage::Hello {
+            screen_locked,
+            control_granted: true,
+            ..
+        } => screen_locked,
+        other => panic!("expected a hello that grants control, got {other:?}"),
+    };
+    let mut first = server.viewer().await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
+    expect_start(&mut first).await;
+
+    helper.send(lock(true));
+    helper.send(video_frame(ScreenTag::DeltaFrame, b"d"));
+    assert!(locked(next_json(&mut first).await), "locked mid-session");
+    assert_eq!(next_binary(&mut first).await, b"\x03d", "video goes on");
+    assert!(helper.quiet().await, "the helper is asked for nothing");
+
+    let mut second = server.viewer().await;
+    assert_eq!(close_code(&mut first).await, CLOSE_REPLACED);
+    assert!(locked(next_json(&mut second).await), "the current state");
+    assert_eq!(next_json(&mut second).await, config(1));
+    assert_eq!(next_binary(&mut second).await, b"\x01avcc-1");
+    helper.send(lock(false));
+    assert!(!locked(next_json(&mut second).await), "unlocked");
+
+    let mut third = server.viewer().await;
+    assert_eq!(close_code(&mut second).await, CLOSE_REPLACED);
+    assert!(!locked(next_json(&mut third).await), "the current state");
+}
+
 /// `pause` and `resume` reach only a helper whose `hello` reports `pause`; while paused the
 /// hub asks it for no keyframe.
 #[tokio::test(flavor = "current_thread")]

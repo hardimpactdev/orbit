@@ -98,6 +98,24 @@ one, with one `config` for it. If a capture update fails, the helper reports `ca
 and starts a fresh stream at the encoder's size, so frames are never resampled to the size the
 old stream was stuck at.
 
+## Display and lock state
+
+The helper wakes a sleeping display when a viewer connects (`IOPMAssertionDeclareUserActivity`) and keeps it from idle
+sleep while the viewer watches (`PreventUserIdleDisplaySleep`). It releases both on `pause`, disconnect, takeover by a new
+connection, failed video and `SIGTERM`, or when it lacks Screen Recording, and takes them again on `resume`. Then the Mac's
+own display timer applies. macOS drops them if the helper dies. The helper changes no saved setting and takes no assertion
+against system sleep, but macOS itself does not idle-sleep while a display is kept on. With the lid open, the physical
+display lights up while someone watches.
+
+A sleeping display shows macOS's lock shield, which sets `CGSSessionScreenIsLocked` even when no password is required. The
+shield clears shortly after the wake. So when the Mac looks locked, the helper holds `hello` back until it unlocks, at most
+2 s; if it is still locked then, `hello` says `screen_locked: true`. Video starts after `hello`. The helper never unlocks a
+Mac.
+
+During the session it listens for `com.apple.screenIsLocked` and `com.apple.screenIsUnlocked`, reads the state again and
+sends a new `hello` when it changed. A lock while paused is reported only if it outlasts the wake of `resume` by the same
+2 s, since the display may just have slept. An unlock is always reported at once.
+
 ## Display modes
 
 `configure` picks one of two modes. Both stream at the display's full pixel size, 2x on a

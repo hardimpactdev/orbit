@@ -89,7 +89,9 @@ pub enum ScreenServerMessage {
         protocol_version: u32,
         /// The privacy grants the helper holds.
         tcc: ScreenTccStatus,
-        /// The login window or lock screen is up.
+        /// The lock screen is up and stayed up after the helper woke the display. A helper that
+        /// wakes the display sends `hello` again when this changes; an older one reports it
+        /// once, as it was when the session started.
         screen_locked: bool,
         /// Secure Event Input is on, so typed keys may not arrive.
         secure_input: bool,
