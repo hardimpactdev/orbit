@@ -13,6 +13,7 @@ mod lifecycle;
 mod quota;
 mod runtime;
 mod snapshot;
+pub mod store;
 mod task_guard;
 pub use catalog::{resolve_model_family, task_model_family};
 pub use credentials::InstanceCredentials;

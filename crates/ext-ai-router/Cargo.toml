@@ -33,5 +33,9 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tracing.workspace = true
 url = "2"
 
+[dev-dependencies]
+laravel-database.workspace = true
+orbit-hub-core = { path = "../hub-core", features = ["test-fixtures"] }
+
 [lints]
 workspace = true

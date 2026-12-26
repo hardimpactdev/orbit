@@ -1422,6 +1422,7 @@ mod tests {
             "DROP TABLE annotations".to_owned(),
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE ai_router_guarded_instances".to_owned(),
+            "DROP TABLE ai_router_documents".to_owned(),
             "DROP TABLE ai_router_instance_credentials".to_owned(),
             "DROP TABLE ai_router_setups".to_owned(),
             "DROP TABLE task_checks".to_owned(),

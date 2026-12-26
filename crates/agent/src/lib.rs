@@ -13,12 +13,14 @@
 
 #[cfg(target_os = "linux")]
 pub use orbit_broker_handoff as broker_handoff;
+pub mod bus_orders;
 pub mod conn_guest;
 pub mod conn_relay;
 #[cfg(test)]
 mod test_nats;
 
 pub mod dependencies;
+pub mod journal;
 pub mod lan_controller;
 pub mod lane;
 pub mod pins;

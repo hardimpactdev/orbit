@@ -8,6 +8,7 @@ license.workspace = true
 orbit-proto = { path = "../proto", features = ["egress", "macos-signing-plist"] }
 orbit-atomic-file = { path = "../atomic-file" }
 orbit-bulk = { path = "../bulk" }
+orbit-bus-proto = { workspace = true, features = ["authority"] }
 orbit-command = { path = "../command" }
 orbit-git = { path = "../git" }
 orbit-redact = { path = "../redact" }

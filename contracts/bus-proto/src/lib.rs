@@ -13,7 +13,7 @@
 //! - The bus opens a stream to a client that serves a subject, for each call or log ([`stream::Incoming`]).
 //!
 //! What may be said is decided by the directory the Hub gives the bus ([`directory`]). A person's app proves itself with
-//! a ticket the Hub signed ([`ticket`]).
+//! a ticket the Hub signed ([`ticket`]). A node acts only on orders the Hub signed ([`order`]).
 
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -22,6 +22,7 @@ pub mod control;
 pub mod directory;
 pub mod endpoint;
 pub mod inspect;
+pub mod order;
 pub mod principal;
 pub mod stream;
 pub mod subject;
@@ -226,6 +227,12 @@ pub mod code {
     pub const DIRECTORY_STALE: &str = "bus.directory_stale";
     /// The directory has the version the bus holds and another content, or not the content its stamp names.
     pub const DIRECTORY_CONFLICT: &str = "bus.directory_conflict";
+    /// The order is not one the Hub signed as such.
+    pub const ORDER_INVALID: &str = "order.invalid";
+    /// The order is for another node.
+    pub const ORDER_WRONG_NODE: &str = "order.wrong_node";
+    /// The order's time is over.
+    pub const ORDER_EXPIRED: &str = "order.expired";
     /// The bus could not do its own work.
     pub const INTERNAL: &str = "bus.internal";
 }

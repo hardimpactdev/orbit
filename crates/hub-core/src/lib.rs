@@ -44,6 +44,7 @@ pub mod broker_probe;
 pub mod bulk;
 pub mod bus;
 pub mod bus_enrollment;
+pub mod bus_orders;
 pub mod conn_relay;
 pub mod converge;
 pub mod db;

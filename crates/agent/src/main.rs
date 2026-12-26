@@ -26,8 +26,6 @@ mod github_credentials;
 mod host_maintenance;
 #[cfg(target_os = "linux")]
 mod hub_switch;
-#[cfg(unix)]
-mod journal;
 #[cfg(target_os = "linux")]
 mod lan_peers;
 #[cfg(target_os = "macos")]
@@ -49,6 +47,9 @@ mod schedule_reports;
 mod site_metrics;
 #[cfg(all(test, unix))]
 mod test_nats;
+// The library's `bus_orders` shares it.
+#[cfg(unix)]
+use orbit_agent::journal;
 // The macOS model forwarder's registry and wiring are plain logic too.
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/ai_forwarder.rs"]
