@@ -311,3 +311,73 @@ async fn detach_waits_for_the_app_lock(app: Application) {
     let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
 }
+
+/// The previous release reserved `gateway` alone, so a fleet may have Orbit's row and an attached Project app called
+/// `hub`. After the upgrade the Project app works as before, and the reserved one stays refused under its own name.
+#[laravel::test(app = serving)]
+async fn a_project_app_called_hub_survives_the_reserved_name(app: Application) {
+    let s = state(&app).await;
+    runtime(Some(&s.bus.agent().unwrap().seal_key("ws"))).await;
+    for name in ["gateway", "hub"] {
+        wdb::create(name, name, name, "secret", Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let project = wdb::get("hub").await.unwrap().unwrap();
+    let id =
+        crate::api::tests::instance_on("ws", "shop", "laravel-app", db::instances::status::ACTIVE)
+            .await;
+    wdb::set_target(id, project.id, Utc::now()).await.unwrap();
+
+    let (mut names, mut page) = (Vec::new(), String::new());
+    loop {
+        let uri = format!("/api/v1/websocket-apps?limit=1{page}");
+        let (status, body) = call(&s, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        names.push(body["data"][0]["name"].as_str().unwrap().to_owned());
+        let Some(cursor) = body["meta"]["next_cursor"].as_str() else {
+            break;
+        };
+        page = format!("&cursor={cursor}");
+    }
+    assert_eq!(names, ["gateway", "hub"]);
+
+    let done = run(&s, Method::POST, "/api/v1/websocket-apps/hub/rotate", None).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(
+        wdb::target(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .credential_generation,
+        2
+    );
+    let (status, body) = call(&s, Method::DELETE, "/api/v1/websocket-apps/hub", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "websocket.app_in_use");
+    for (method, uri) in [
+        (
+            Method::POST,
+            "/api/v1/websocket-apps/gateway/rotate".to_owned(),
+        ),
+        (Method::DELETE, "/api/v1/websocket-apps/gateway".to_owned()),
+        (
+            Method::PUT,
+            format!("/api/v1/instances/{id}/websocket-apps/gateway"),
+        ),
+    ] {
+        let (status, body) = call(&s, method, &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {body}");
+        assert_eq!(body["error"]["code"], "websocket.app_reserved", "{uri}");
+    }
+
+    let detach = format!("/api/v1/instances/{id}/websocket-apps/hub");
+    let done = run(&s, Method::DELETE, &detach, None).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let done = run(&s, Method::DELETE, "/api/v1/websocket-apps/hub", None).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    // The name is free now, so it is Orbit's.
+    let hub = wdb::get("hub").await.unwrap().unwrap();
+    assert!(hub.reserved && hub.app_id == "gateway");
+}

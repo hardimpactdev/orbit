@@ -21,7 +21,7 @@ Each websocket app has its own generated credentials stored in the Gateway:
 
 Reverb isolates channels per app. Clients connect with an app's public `key` and can only subscribe to that app's channels, while backend broadcast requests must be signed with that app's `secret`.
 
-- **Reserved `hub` app:** The `hub` app belongs to Orbit itself, and its former name `gateway` stays reserved too; its secret never leaves the Hub, and it cannot be attached to an Instance (`409 websocket.app_reserved`) or destroyed.
+- **Reserved `hub` app:** The `hub` app belongs to Orbit itself, and its former name `gateway` stays reserved too; its secret never leaves the Hub, and it cannot be attached to an Instance (`409 websocket.app_reserved`) or destroyed. A Project app that was already called `hub` before the name was reserved keeps it and works as before; Orbit's app is then listed as `gateway`.
 - **Registry limit:** The registry holds up to 10,000 apps (`409 websocket.app_limit`).
 - **Apps outlive the role:** Removing or relocating the `websocket` role keeps every app record and its credentials intact.
 

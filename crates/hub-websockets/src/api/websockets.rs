@@ -221,7 +221,7 @@ async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult
     if app.reserved {
         return Err(ApiError::conflict(
             "websocket.app_reserved",
-            "the hub app cannot be removed",
+            format!("the {name} app belongs to the Hub and cannot be removed"),
         ));
     }
     if !wdb::attached_instance_ids(app.id).await?.is_empty() {
@@ -263,7 +263,7 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
     if app.reserved {
         return Err(ApiError::conflict(
             "websocket.app_reserved",
-            "the gateway app is reserved",
+            format!("the {name} app belongs to the Hub and cannot be rotated"),
         ));
     }
     let nodes = targets(&state).await?;
