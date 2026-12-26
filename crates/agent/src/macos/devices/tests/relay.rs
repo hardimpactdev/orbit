@@ -46,6 +46,8 @@ struct Tools {
     bodies: Mutex<Vec<String>>,
     /// The running emulators: which virtual device each serial stands for now.
     running: Mutex<BTreeMap<String, &'static str>>,
+    /// The virtual device that takes [`EMU`]'s serial during the next capture.
+    replaced_by: Mutex<Option<&'static str>>,
     /// The driver's commands, as JSON.
     commands: Mutex<Vec<Value>>,
     /// Frames the engine's sockets got.
@@ -63,6 +65,7 @@ impl Default for Tools {
             seen: Mutex::default(),
             bodies: Mutex::default(),
             running: Mutex::new([(EMU.to_owned(), "Pixel_8")].into()),
+            replaced_by: Mutex::default(),
             commands: Mutex::default(),
             input: Mutex::default(),
             live: AtomicUsize::new(0),
@@ -204,6 +207,9 @@ impl Tools {
                 answer(200, "", json!({"ok": true}).to_string())
             }
             ("POST", "/vendor/serve-sim/api/screenshot" | "/vendor/serve-emu/api/screenshot") => {
+                if let Some(avd) = self.replaced_by.lock().unwrap().take() {
+                    self.running.lock().unwrap().insert(EMU.into(), avd);
+                }
                 answer(200, "image/png", png())
             }
             ("GET", path) if path.contains("stream.") || path.ends_with("/events") => {
@@ -259,6 +265,12 @@ impl Tools {
         }
         commands.retain(|command| command["command"] != "close");
         commands
+    }
+
+    /// The engine requests since the last call.
+    fn take_asked(&self) -> Vec<String> {
+        let seen = std::mem::take(&mut *self.seen.lock().unwrap());
+        seen.into_iter().map(|(asked, _)| asked).collect()
     }
 
     async fn until_live(&self, count: usize) {
@@ -925,14 +937,19 @@ async fn devices_relay_runs_typed_operations_on_the_selected_device() {
     assert_eq!(agent.act(&ios, button("back")).await, failure("failed"));
     assert!(rig.tools.take_commands().is_empty());
 
+    for (_, headers) in rig.tools.seen.lock().unwrap().iter() {
+        assert!(!headers.contains_key("authorization"));
+    }
+    rig.tools.take_asked();
     let shot = agent
         .ask(json!({"op": "screenshot", "session_id": android}))
         .await;
     let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png());
     assert_eq!(shot, json!({"type": "screenshot", "png": encoded}));
+    // One picture, of the selected device, between two looks at which one has its serial.
+    let listed = "GET /api/devices";
     let shown = "POST /vendor/serve-emu/api/screenshot?device=emulator-5556";
-    let seen = rig.tools.seen.lock().unwrap().clone();
-    assert!(seen.iter().any(|(asked, _)| asked == shown));
+    assert_eq!(rig.tools.take_asked(), [listed, shown, listed]);
 
     // Another connection cannot use this one's sessions, whoever holds it.
     let before = rig.tools.reached();
@@ -1173,14 +1190,19 @@ async fn devices_relay_never_uses_another_emulator_on_a_reused_serial() {
     assert_eq!(typed.hear(WAIT).await, stopped);
     assert_eq!(rig.tools.presses.load(Ordering::SeqCst), 1);
     rig.tools.take_commands();
-    // Neither a picture nor any other action of the old session reaches the new emulator.
+    // Neither a capture nor any other action of the old session reaches the new emulator.
+    rig.tools.take_asked();
     assert_eq!(typed.ask(shot(&session)).await, stopped);
+    assert_eq!(rig.tools.take_asked(), ["GET /api/devices"]);
     let launch = json!({"type": "launch", "app_id": "com.example.app"});
     assert_eq!(typed.act(&session, launch.clone()).await, stopped);
     assert!(rig.tools.take_commands().is_empty());
     let chosen = typed.session(EMU, false).await;
     let done = json!({"type": "done"});
     assert_eq!(typed.act(&chosen, launch).await, done);
+    // One that takes the serial during a capture stays out of the reply.
+    *rig.tools.replaced_by.lock().unwrap() = Some("Pixel_8");
+    assert_eq!(typed.ask(shot(&chosen)).await, stopped);
     // A serial without a name identifies nothing.
     rig.tools.running.lock().unwrap().insert(EMU.into(), EMU);
     let open = json!({"op": "session", "device_id": EMU});

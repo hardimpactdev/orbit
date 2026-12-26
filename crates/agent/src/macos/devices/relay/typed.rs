@@ -71,8 +71,10 @@ impl Target {
         runs.then_some(()).ok_or(RelayError::DeviceStopped)
     }
 
-    /// The screen of the selected device. Checked after the picture: whatever replaced the device before it still runs.
+    /// The screen of the selected device. Checked before the capture, so that it never touches another device, and again
+    /// after it, for one that was replaced meanwhile.
     async fn screen(&self, engine: &Engine) -> Result<Screen, RelayError> {
+        self.verify(engine).await?;
         let screen = engine.screenshot(self.platform, &self.device).await?;
         self.verify(engine).await?;
         Ok(screen)
