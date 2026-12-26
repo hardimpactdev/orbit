@@ -94,8 +94,8 @@ sequenceDiagram
           %%> - a queue read with a changed head, missing fields or errors stops admission. A queue error never triggers a squash merge
           %%> - if the base branch has a queue, Tasks sends the reviewed head as `expectedHeadOid` and leaves an already queued pull request alone
           %%> - only if the base has no queue, Tasks requests one squash merge with the reviewed head as `sha`, without updating the branch. GitHub applies branch protection and supplies the default squash title and body
-          %%> - a 409 means the head changed. The next read checks the new head. A 409, server error or network failure records no refusal and leaves no hold
-          %%> - for any other 4xx, Tasks records `tasks.pr_merge.direct_merge_refused` once as `last_admission_refusal` on `task:show`. Until a new head or a reopened pull request clears the hold, automatic admission starts no Operation and manual attempts make no merge call. `problem` shows it at once
+          %%> - A direct merge that returns 409 (head changed), a server error or a network failure fails the Operation with `tasks.pr_merge.github`. It sets no admission hold. The next event or tick checks the live head again.
+          %%> - For any other direct merge 4xx, Tasks records `tasks.pr_merge.direct_merge_refused` once as `last_admission_refusal` on `task:show`. Until a new head or a reopened pull request clears the hold, automatic admission starts no Operation and manual attempts make no merge call. `problem` shows it at once
         end
       end
     end
@@ -208,7 +208,7 @@ sequenceDiagram
     %%> - it merged into the Project's default branch: a pull request whose base was retargeted to another branch records nothing, and the task stays as it was, with its pull request shown; a Project with no recorded default branch is not checked
     %%> - who merged it does not matter: Orbit's merge step, GitHub's merge queue or a person
     %%> - its merged head can differ from the publication. Even with publish_failed, Orbit records the merge and stops publication. Active work can hold cleanup as shown below
-    %%> - The internal tasks.complete Operation takes the task lock. Repeated events respect the cleanup retry budget.
+    %%> - Take the task lock before scheduling cleanup. Repeated events respect the cleanup retry budget.
     %%> - a running safety wake owns the end. A queued completion that can now finish parked drops the wake request and releases any claimed slot. Once the task ends, later deliveries change nothing.
     G->>D: Record merged_at · merge_commit_sha<br/>nothing more is published to the branch
     %%> What it does:
@@ -223,6 +223,12 @@ sequenceDiagram
       %%> - the flag stays shown while the agents work: a finished turn never clears it, and when another flag (an agent's question) is cleared, it shows again
       Note over G,D: Resume cleanup at waiting_for_review or on task:complete
     end
+    opt bound Instance needs a safety wake before automatic completion
+      G->>D: Record the pending end and spend one wake under the task lock
+      G-)I: Request tasks.wake or join the running wake
+      %%> - No tasks.complete Operation starts while the wake is pending. A failed wake holds unknown work. On success resume under the task lock.
+    end
+    Note over G: Start tasks.complete under the task lock and recheck the Instance
     alt parked without a running wake, except a Mac with Project teardown steps
       G->>D: Keep the last park capture<br/>skip the task wake, slot claim and work read
     else awake, busy or a Mac with teardown steps

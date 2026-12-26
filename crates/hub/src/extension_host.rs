@@ -461,6 +461,12 @@ impl Resources for HubResources {
         })
     }
 
+    fn check_linux_task_placement(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            Ok(api::instances::check_linux_task_placement(&self.state, project).await?)
+        })
+    }
+
     fn instance_clone(
         &self,
         clone: RestrictedClone,

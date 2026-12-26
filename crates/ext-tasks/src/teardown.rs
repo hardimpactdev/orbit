@@ -322,6 +322,42 @@ async fn parked_completion(task: &Row, facts: &InstanceFacts) -> HostResult<bool
     Ok(facts.vm_template.is_none() || !store::has_teardown_steps(task.project_id).await?)
 }
 
+async fn request_wake(task: i64, end: End) -> HostResult<bool> {
+    let requested = tasks::transaction(async {
+        Ok(store::request_safety_wake(task, end.word(), Utc::now()).await?)
+    })
+    .await?;
+    if requested {
+        wake::start(task).await;
+    }
+    Ok(requested)
+}
+
+/// Under the task lock, let the safety wake own automatic completion until it can read work.
+/// Keep the wake conditions in sync with [`guard`], which rechecks before removal.
+pub(crate) async fn defer_completion(host: &dyn Host, task: &Row) -> HostResult<bool> {
+    let Some(instance) = store::task_instance(task.id)
+        .await?
+        .and_then(|b| b.instance_id)
+    else {
+        return Ok(false);
+    };
+    let Some(facts) = host.instance(instance).await? else {
+        return Ok(false);
+    };
+    if facts.status != "active"
+        || (facts.power == "awake" && !facts.busy)
+        || (parked_completion(task, &facts).await? && wake::running(host, task.id).await?.is_none())
+    {
+        return Ok(false);
+    }
+    // Fence the start and stop its check before a wake can resume teardown. Both steps are
+    // idempotent if request_wake returns false and close repeats them.
+    tasks::transaction(async { Ok(store::invalidate_attempt(task.id).await?) }).await?;
+    crate::check::cancel(host, task.id).await?;
+    request_wake(task.id, End::Complete).await
+}
+
 /// A queued end can outlive a Hub restart. Check before either admitting its wake or deferring its merge.
 pub(crate) async fn queued_parked_completion(host: &dyn Host, task: i64) -> HostResult<bool> {
     if store::teardown(task).await?.as_deref() != Some("complete")
@@ -381,6 +417,7 @@ async fn read_work(
 /// Whether task instance `instance` of `task` may be removed by `end`. Called with the task lock. `Ok` when its work is
 /// known to be safe; otherwise the end is held (`tasks.unsaved_work`, flagged) or waits for its one safety wake
 /// (`tasks.instance_waking`), which this starts without the task lock.
+/// Keep the wake conditions in sync with [`defer_completion`].
 pub(crate) async fn guard(
     host: &Arc<dyn Host>,
     task: &Row,
@@ -429,12 +466,7 @@ pub(crate) async fn guard(
     if store::teardown(task.id).await?.is_some() {
         return Err(waking());
     }
-    let requested = tasks::transaction(async {
-        Ok(store::request_safety_wake(task.id, end.word(), Utc::now()).await?)
-    })
-    .await?;
-    if requested {
-        wake::start(task.id).await;
+    if request_wake(task.id, end).await? {
         return Err(waking());
     }
     // The one safety wake for this end ran already: a retry or a later merge never wakes the task instance again.

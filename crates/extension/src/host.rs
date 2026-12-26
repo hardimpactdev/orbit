@@ -993,6 +993,8 @@ pub trait Host: Transactions {
         project: i64,
         name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<i64>>>;
+    /// Read-only placement check for a fresh Linux task copy. Only the clone can claim a slot.
+    fn check_linux_task_placement(&self, project: i64) -> BoxFuture<'_, HostResult<()>>;
     /// Uses core Instance admission to clone a Project's development seed on the same node.
     fn instance_clone(
         &self,

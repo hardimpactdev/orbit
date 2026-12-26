@@ -1028,6 +1028,10 @@ impl Host for Fake {
         unreachable!("restricted_instance")
     }
 
+    fn check_linux_task_placement(&self, _project: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn instance_clone(
         &self,
         clone: RestrictedClone,
