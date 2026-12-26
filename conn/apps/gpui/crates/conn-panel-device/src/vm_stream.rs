@@ -107,6 +107,11 @@ pub(super) const HOST_FIT_SIZE: (u32, u32) = (6144, 5120);
 pub(super) const PARK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Why a parked session ended without a terminal close: it does not reconnect while hidden.
 pub(super) const PARKED_CLOSE: &str = "The connection closed while the screen was hidden.";
+/// Whether a session that ended with `detail` ended for the Mac's absence alone: its socket closed while hidden, or the Hub
+/// had no ready Screen to grant.
+pub(super) fn ends_with_presence(detail: &str) -> bool {
+    detail == PARKED_CLOSE || detail == RemoteControlError::Unavailable.to_string()
+}
 /// How long a socket may go after `hello` without presenting a frame before it reconnects.
 pub(super) const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// Why a socket ended that presented no frame within [`FIRST_FRAME_TIMEOUT`] of `hello`.

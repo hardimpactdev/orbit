@@ -31,6 +31,10 @@ const PRESS_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first command on an iOS runtime builds and starts the driver's test runner.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(240);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a device may take to stop once the engine was told, and how often to look.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+const STOP_CHECK: Duration = Duration::from_secs(1);
 const MAX_JSON: usize = 4 * 1024 * 1024;
 const MAX_IMAGE: usize = 20 * 1024 * 1024;
 
@@ -160,6 +164,46 @@ impl Engine {
             .ok
             .then(|| booted.serial.unwrap_or_else(|| device.id.clone()))
             .ok_or(RelayError::Failed)
+    }
+
+    /// Powers a running device off and answers once the engine no longer lists it as running.
+    ///
+    /// The engine refuses a simulator that is already off, so what it lists afterwards decides, not its answer.
+    pub(super) async fn shutdown(
+        &self,
+        platform: DevicePlatform,
+        device: &str,
+    ) -> Result<(), RelayError> {
+        let (path, body) = match platform {
+            // Ends the engine's capture of the simulator first.
+            DevicePlatform::Ios => (
+                "/vendor/serve-sim/grid/api/shutdown",
+                json!({"udid": device}),
+            ),
+            DevicePlatform::Android => (
+                "/api/devices/shutdown",
+                json!({"platform": platform, "id": device}),
+            ),
+        };
+        let told: Result<Outcome, RelayError> = self
+            .json(Method::POST, path, Some(&body), SHUTDOWN_TIMEOUT)
+            .await;
+        let told = told.is_ok_and(|outcome| outcome.ok);
+        let stopped = async {
+            loop {
+                let runs = self.list().await?.into_iter().any(|listed| {
+                    listed.platform == platform && listed.booted && listed.id == device
+                });
+                match (runs, told) {
+                    (false, _) => return Ok(()),
+                    (true, false) => return Err(RelayError::Failed),
+                    (true, true) => tokio::time::sleep(STOP_CHECK).await,
+                }
+            }
+        };
+        tokio::time::timeout(STOP_TIMEOUT, stopped)
+            .await
+            .map_err(|_| RelayError::Failed)?
     }
 
     /// Prepares a running simulator's streams. An emulator's need nothing.

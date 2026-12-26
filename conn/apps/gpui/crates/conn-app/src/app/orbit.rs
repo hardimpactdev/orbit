@@ -226,6 +226,7 @@ impl ConnMacApp {
         self.orbit.fleet_generation += 1;
         let generation = self.orbit.fleet_generation;
         let local_node = self.orbit.node.as_ref().map(|n| n.name.clone());
+        self.refresh_orbit_nodes(client.clone(), generation, cx);
         cx.spawn(async move |this, cx| {
             let task = crate::live::RT
                 .spawn(async move { client.list_fleet(local_node.as_deref()).await });
@@ -239,6 +240,29 @@ impl ConnMacApp {
                     app.sync_linked_environments(cx);
                     app.refresh_settings_orbit_info(cx);
                     cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Reads the node registry by itself, for the Macs Devices shows: an outage of the Instance or Project registries says
+    /// nothing about a Mac and must not hold back what the nodes report.
+    fn refresh_orbit_nodes(
+        &self,
+        client: conn_desktop::orbit::OrbitFleetClient,
+        generation: u64,
+        cx: &mut Context<'_, Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let task = crate::live::RT.spawn(async move { client.list_nodes(None).await });
+            if let Ok(Ok(nodes)) = task.await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.orbit.fleet_generation != generation {
+                        return;
+                    }
+                    app.orbit.apply_nodes(nodes.registry_nodes);
+                    app.sync_device_fleet(cx);
                 });
             }
         })

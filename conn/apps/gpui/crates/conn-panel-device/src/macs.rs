@@ -3,7 +3,7 @@
 //! The Hub is the only source. A switch shows the setting the Hub holds; the status beside it shows what the Mac last
 //! reported it applied.
 
-use conn_client::device_hub::DevicePlatform;
+use conn_client::device_hub::{DevicePlatform, RelayDevice};
 use conn_orbit::fleet::{DevicePlatformStatus, OrbitFleetClient, OrbitFleetNode, OrbitNodeTool};
 
 use super::ScreenCandidate;
@@ -268,19 +268,30 @@ pub(super) fn mac_status(mac: &OrbitFleetNode, tools: Option<&[OrbitNodeTool]>) 
     .unwrap_or(status(Tone::Muted, "Off"))
 }
 
-/// Whether "Turn on a Mac" shows: no Mac is on, or each one that is only sets itself up. As soon as one serves something,
-/// waits for a person or is away, the list has something to say about it.
+/// Whether "Turn on a Mac" shows: there are Macs, and every switch of every one is off.
 pub(super) fn is_first_run(macs: &[OrbitFleetNode]) -> bool {
-    let sets_up = |mac: &OrbitFleetNode| {
-        [
-            mac.remote_control_enabled.then(|| screen_status(mac)),
-            mac.devices_enabled.then(|| simulators_status(mac, None)),
-        ]
-        .into_iter()
-        .flatten()
-        .all(|status| status.tone == Tone::Progress)
-    };
-    !macs.is_empty() && macs.iter().all(sets_up)
+    !macs.is_empty() && !macs.iter().any(is_enabled)
+}
+
+/// The device of `devices` that is the running `name`, last seen as `id`, or `None` when none or several can be.
+///
+/// A simulator is its UDID: two runtimes can have the same model name. An emulator is its virtual device's name: its ID
+/// is a port, which the next emulator can get. One that goes by its serial has no name the Mac could read.
+pub(super) fn running_as<'a>(
+    devices: &'a [RelayDevice],
+    platform: DevicePlatform,
+    id: &str,
+    name: &str,
+) -> Option<&'a RelayDevice> {
+    let mut same = devices.iter().filter(|device| {
+        device.running
+            && device.platform == platform
+            && match platform {
+                DevicePlatform::Ios => device.id == id,
+                DevicePlatform::Android => device.name == name && device.name != device.id,
+            }
+    });
+    same.next().filter(|_| same.next().is_none())
 }
 
 /// The versions the Mac runs, for the tools that have one of their own.
@@ -398,7 +409,6 @@ mod tests {
             assert_eq!(mac_status(&mac, None), status(Tone::Warning, label));
             assert!(serves(&mac, serving) && !serves(&mac, waiting));
             assert!(screen_ready(&mac));
-            assert!(!is_first_run(&[mac]), "the list keeps what works");
         }
     }
 
@@ -436,22 +446,61 @@ mod tests {
     }
 
     #[test]
-    fn devices_first_run_ends_once_a_mac_serves_waits_or_is_away() {
+    fn devices_first_run_needs_every_switch_off() {
         let off = || mac(false, false, "ready", json!({}));
-        let starting = json!({"ios": "starting", "android": "starting"});
         assert!(!is_first_run(&[]), "without a Mac there is none to turn on");
-        assert!(is_first_run(&[off()]));
-        assert!(is_first_run(&[
-            off(),
-            mac(true, true, "not_running", starting.clone())
+        assert!(is_first_run(&[off(), off()]));
+        let starting = json!({"ios": "starting", "android": "starting"});
+        for (screen, simulators) in [(true, false), (false, true)] {
+            let on = mac(screen, simulators, "not_running", starting.clone());
+            assert!(!is_first_run(&[off(), on]), "also while it only starts");
+        }
+    }
+
+    #[test]
+    fn devices_are_the_same_by_udid_or_by_virtual_device() {
+        use DevicePlatform::{Android, Ios};
+        let list = |devices: serde_json::Value| -> Vec<RelayDevice> {
+            serde_json::from_value(devices).expect("devices")
+        };
+        let device = |id: &str, name: &str, platform: &str| json!({"id": id, "name": name, "platform": platform, "running": true});
+        // Pixel B took Pixel A's port, and A runs on another one.
+        let swapped = list(json!([
+            device("emulator-5554", "Pixel_B", "android"),
+            device("emulator-5556", "Pixel_A", "android"),
         ]));
-        assert!(!is_first_run(&[
-            off(),
-            mac(true, true, "ready", starting.clone())
+        let found = running_as(&swapped, Android, "emulator-5554", "Pixel_A");
+        assert_eq!(found.expect("Pixel_A").id, "emulator-5556");
+        assert_eq!(
+            running_as(&swapped[..1], Android, "emulator-5554", "Pixel_A"),
+            None
+        );
+        // Two of one name, or one the Mac could not name, are nobody.
+        let twice = list(json!([
+            device("emulator-5554", "Pixel_A", "android"),
+            device("emulator-5556", "Pixel_A", "android"),
         ]));
-        let mut away = mac(false, true, "ready", starting);
-        away.online = false;
-        assert!(!is_first_run(&[off(), away]));
+        assert_eq!(
+            running_as(&twice, Android, "emulator-5554", "Pixel_A"),
+            None
+        );
+        let unnamed = list(json!([device("emulator-5554", "emulator-5554", "android")]));
+        assert_eq!(
+            running_as(&unnamed, Android, "emulator-5554", "emulator-5554"),
+            None
+        );
+        // The same model on two runtimes.
+        let phones = list(json!([
+            device("UDID-27", "iPhone 16", "ios"),
+            device("UDID-26", "iPhone 16", "ios"),
+        ]));
+        assert_eq!(
+            running_as(&phones, Ios, "UDID-26", "iPhone 16")
+                .expect("phone")
+                .id,
+            "UDID-26"
+        );
+        assert_eq!(running_as(&phones[..1], Ios, "UDID-26", "iPhone 16"), None);
     }
 
     #[test]

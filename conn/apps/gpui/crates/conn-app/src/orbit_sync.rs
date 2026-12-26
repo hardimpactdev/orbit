@@ -866,6 +866,12 @@ impl OrbitSyncState {
         self.fleet_reads += 1;
     }
 
+    /// Applies the node registry alone. The connection targets and Instances stay as the last whole read had them.
+    pub(crate) fn apply_nodes(&mut self, nodes: Vec<conn_desktop::orbit::fleet::OrbitFleetNode>) {
+        self.fleet.registry_nodes = nodes;
+        self.fleet_reads += 1;
+    }
+
     /// Applies a completed fetch from the Orbit Hub and returns optional UI adopt effects.
     pub(crate) fn apply_fetch(
         &mut self,

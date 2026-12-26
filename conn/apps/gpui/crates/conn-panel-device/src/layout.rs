@@ -124,8 +124,10 @@ pub(super) fn note(palette: &Palette, text: impl Into<SharedString>) -> Div {
 pub(super) enum Look {
     Plain,
     Primary,
-    /// Inside a group, which draws the pill.
+    /// Inside the toolbar's group, which draws the pill.
     Grouped,
+    /// Inside a row's group ([`row_group`]).
+    Joined,
 }
 
 /// What a button says and to whom: its element id, the label read aloud, its glyph and its text.
@@ -160,7 +162,7 @@ pub(super) fn button(
             let (fill, text) = (to_hsla(palette.primary), to_hsla(palette.primary_text));
             (fill, fill, text, text)
         }
-        Look::Grouped => (
+        Look::Grouped | Look::Joined => (
             gpui_kit::transparent_black(),
             gpui_kit::transparent_black(),
             to_hsla(palette.text),
@@ -170,23 +172,33 @@ pub(super) fn button(
     let hover = match look {
         Look::Plain => to_hsla(palette.control_hover),
         Look::Primary => chrome::alpha(palette.primary, 0.90),
-        Look::Grouped => to_hsla(palette.highlight),
+        Look::Grouped | Look::Joined => to_hsla(palette.highlight),
     };
-    let grouped = look == Look::Grouped;
+    let grouped = matches!(look, Look::Grouped | Look::Joined);
+    let large = look == Look::Grouped;
+    let height = match look {
+        Look::Plain | Look::Primary => 28.0,
+        Look::Grouped => 24.0,
+        Look::Joined => ROW_GROUP_BUTTON_PX,
+    };
     let button = h_flex()
         .id(label.id.clone())
         .a11y_button(format!("panel.{}", label.id), label.spoken)
         .flex_shrink_0()
-        .h(px(if grouped { 24.0 } else { 28.0 }))
-        .px(px(if grouped { 9.0 } else { 10.0 }))
+        .h(px(height))
+        .px(px(match look {
+            Look::Joined => 8.0,
+            Look::Grouped => 9.0,
+            Look::Plain | Look::Primary => 10.0,
+        }))
         .gap(px(6.0))
         .items_center()
         .justify_center()
         .rounded(px(PILL_RADIUS_PX))
         .when(!grouped, |el| el.border_1().border_color(border))
         .bg(fill)
-        .text_size(px(if grouped { UI_TEXT_PX } else { XS_TEXT_PX }))
-        .line_height(px(if grouped {
+        .text_size(px(if large { UI_TEXT_PX } else { XS_TEXT_PX }))
+        .line_height(px(if large {
             UI_LINE_HEIGHT_PX
         } else {
             XS_LINE_HEIGHT_PX
@@ -203,6 +215,23 @@ pub(super) fn button(
             .on_click(on_click)
     };
     button.test_support().into_any_element()
+}
+
+/// The height of a button in a [`row_group`], 2 px inside its hairline.
+pub(super) const ROW_GROUP_BUTTON_PX: f32 = 22.0;
+
+/// The 28 px pill that joins the actions of one row.
+pub(super) fn row_group(palette: &Palette) -> Div {
+    h_flex()
+        .flex_shrink_0()
+        .h(px(28.0))
+        .px(px(2.0))
+        .gap(px(2.0))
+        .items_center()
+        .rounded(px(PILL_RADIUS_PX))
+        .border_1()
+        .border_color(to_hsla(palette.control_border))
+        .bg(to_hsla(palette.control))
 }
 
 /// The pill switch. It shows `checked` until the caller draws it again.

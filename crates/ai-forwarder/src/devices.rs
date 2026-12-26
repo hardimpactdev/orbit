@@ -172,6 +172,8 @@ impl Devices {
     ) -> Result<Turn, Refused> {
         let request: Request = serde_json::from_slice(body).map_err(|_| INVALID)?;
         let held = match &request {
+            // For people only, whatever the Mac would answer an agent.
+            Request::Shutdown { .. } => return Err(INVALID),
             Request::Inventory {} | Request::Session { .. } => None,
             Request::Action { session_id, .. }
             | Request::Screenshot { session_id }
@@ -223,6 +225,7 @@ impl Devices {
             Request::Action { .. } | Request::Screenshot { .. } | Request::Close { .. } => {
                 self.on_session(&key, request, held).await?
             }
+            Request::Shutdown { .. } => return Err(INVALID),
         };
         serde_json::to_vec(&reply).map_err(|_| RELAY)
     }

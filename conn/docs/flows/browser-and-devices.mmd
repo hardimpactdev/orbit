@@ -51,10 +51,11 @@ sequenceDiagram
     end
     Desktop->>Hub: Ask for one connection<br/>POST /api/v1/nodes/{node}/devices/token?scope=...
     %%> Scopes:
-    %%> - `read` for the device list, video, events and screenshots; `operate` for input, starting a device and launching an app
+    %%> - `read` for the device list, video, events and screenshots; `operate` for input, starting and powering off a device and launching an app
     %%> - One token opens one connection. A stream that reconnects asks for another one, and a refusal ends it.
     Hub-->>Desktop: Token and the Mac's WireGuard address
-    Desktop->>DeviceHost: List, start, watch and control<br/>port 3790 · /v1/devices · /api/device-hub/vendor/...
+    Desktop->>DeviceHost: List, start, watch, control and power off<br/>port 3790 · /v1/devices · /api/device-hub/vendor/...
+    %%> - An emulator is known by its virtual device, not by its port: before input or a screenshot goes to it, the Mac's list has to show that device under that ID
     %%> - Works with "Allow agents to use devices" off
     %%> - When the Mac goes offline its stream ends at once, and the thread's device streams again once the Mac is back
   end

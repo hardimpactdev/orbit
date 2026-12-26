@@ -797,6 +797,37 @@ fn the_open_vm_closes_when_its_target_leaves_or_changes(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn find_vms_with_zero_candidates_shows_no_mac_vms_found(cx: &mut TestAppContext) {
+    let (window, panel) = mount(cx);
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_visible(true, cx)));
+
+    // Before clicking Find VMs with zero candidates, the page offers Find VMs and no empty
+    // card clutters the panel.
+    let before = labels(cx, window);
+    assert!(
+        before.iter().any(|l| l == "Find VMs"),
+        "the page shows Find VMs: {before:?}"
+    );
+    assert!(
+        !before.iter().any(|l| l == "No Mac VMs found on your nodes"),
+        "empty notice stays hidden until Find VMs runs: {before:?}"
+    );
+
+    // Clicking Find VMs with zero candidates ends in the visible empty state.
+    cx.update_window(window, |_, window, cx| window.click("vm-find", cx))
+        .expect("window");
+    let after = labels(cx, window);
+    assert!(
+        after.iter().any(|l| l == "Virtual Machines"),
+        "section stays visible after Find VMs: {after:?}"
+    );
+    assert!(
+        after.iter().any(|l| l == "No Mac VMs found on your nodes"),
+        "shows empty state after Find VMs: {after:?}"
+    );
+}
+
+#[gpui_kit::test]
 fn a_displaced_viewer_stays_disconnected_when_the_panel_reopens(cx: &mut TestAppContext) {
     // The session never runs: a worker thread that drops it after the abort would close its
     // event channel and wake the panel from another thread.

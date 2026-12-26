@@ -128,7 +128,7 @@ fn devices_first_run_offers_both_switches_of_every_mac(cx: &mut TestAppContext) 
         assert_eq!(switch(cx, window, label), Some(false), "{label}");
     }
     assert!(!rows.iter().any(|row| row.contains("beast")), "Macs only");
-    assert!(!has(&rows, "Manage device nodes"), "the page is complete");
+    assert!(has(&rows, "Find VMs"), "VMs can be looked for here too");
 
     registry(
         cx,
@@ -169,11 +169,9 @@ fn devices_enabling_follows_the_tools_the_hub_records(cx: &mut TestAppContext) {
             })
         });
     };
-    assert!(
-        has(&labels(cx, window), "Turn on a Mac"),
-        "still the first run"
-    );
-    assert_eq!(switch(cx, window, "Simulators on node-2"), Some(true));
+    let rows = labels(cx, window);
+    assert!(!has(&rows, "Turn on a Mac"), "one is on, though not ready");
+    assert!(has(&rows, "Manage device nodes") && has(&rows, "Enable node-3"));
     for (status, line) in [
         ("installing", "Simulators · Installing device tools…"),
         ("installed", "Simulators · Starting device tools…"),
@@ -182,6 +180,7 @@ fn devices_enabling_follows_the_tools_the_hub_records(cx: &mut TestAppContext) {
         tools(cx, status);
         let rows = labels(cx, window);
         assert!(has(&rows, line), "{line}: {rows:?}");
+        assert!(has(&rows, "Manage device nodes"), "{status}: {rows:?}");
     }
     // The Screen of the same Mac is ready first: it is usable while the tools still install.
     tools(cx, "installing");
@@ -513,6 +512,7 @@ fn devices_a_refused_switch_stays_where_the_hub_has_it(cx: &mut TestAppContext) 
     cx.update(|cx| panel.update(cx, |p, cx| p.set_fleet(cached.clone(), cx)));
     click(cx, window, "device-switch-screen-node-2");
     wait_until(cx, settled);
+    click(cx, window, "device-manage");
     assert_eq!(switch(cx, window, "Screen on node-2"), Some(true));
     // A thread switch hands over the read from before the change again.
     cached.current_node = Some("node-2".to_owned());

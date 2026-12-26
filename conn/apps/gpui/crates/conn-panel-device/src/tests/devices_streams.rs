@@ -23,6 +23,8 @@ use crate::stream::{
 #[derive(Default)]
 struct Mac {
     state: Mutex<State>,
+    /// Ends the open input sockets.
+    dropped: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -36,8 +38,10 @@ struct State {
     refuses_input: bool,
     /// Video ends after its first picture.
     drops_video: bool,
-    /// The emulator that starts under a new ID.
-    pixel_runs: bool,
+    /// Video connections open and stay silent.
+    silent: bool,
+    /// What the Mac lists: ID, name, platform and whether it runs.
+    devices: Vec<(String, &'static str, &'static str, bool)>,
     /// Each admitted connection: its scope and its path with query.
     served: Vec<(String, String)>,
     refused: usize,
@@ -88,6 +92,10 @@ impl Mac {
     /// Starts the relay and answers how to reach the Mac through it.
     async fn start() -> (Arc<Self>, DeviceSource) {
         let mac = Arc::new(Self::default());
+        mac.lists(&[
+            ("UDID-1", "iPhone 16", "ios", true),
+            ("emulator-5554", "Pixel_9", "android", true),
+        ]);
         let relay = mac.clone().relay().await;
         let source = DeviceSource {
             node: "mini".to_owned(),
@@ -96,6 +104,13 @@ impl Mac {
             relay: Some(relay),
         };
         (mac, source)
+    }
+
+    fn lists(&self, devices: &[(&str, &'static str, &'static str, bool)]) {
+        let own = |(id, name, platform, runs): &(&str, _, _, _)| {
+            ((*id).to_owned(), *name, *platform, *runs)
+        };
+        self.state.lock().unwrap().devices = devices.iter().map(own).collect();
     }
 
     async fn relay(self: Arc<Self>) -> url::Url {
@@ -160,6 +175,12 @@ impl Mac {
             };
         }
         let _ = tcp.read(&mut [0; 8192]).await;
+        if target.contains("/stream.") && self.state.lock().unwrap().silent {
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: video/x\r\nConnection: close\r\n\r\n";
+            let _ = tcp.write_all(head.as_bytes()).await;
+            let _ = tcp.read(&mut [0; 16]).await;
+            return;
+        }
         let (kind, body) = if target.contains("stream.avcc") {
             let picture = jpeg();
             let mut envelope = u32::try_from(picture.len() + 1)
@@ -201,16 +222,40 @@ impl Mac {
             let request: serde_json::Value = serde_json::from_str(&text).unwrap();
             let reply = match request["op"].as_str().unwrap() {
                 "inventory" => {
-                    let runs = self.state.lock().unwrap().pixel_runs;
-                    let pixel = if runs { "emulator-5554" } else { "Pixel_9" };
-                    json!({"type": "inventory", "devices": [
-                        {"id": "UDID-1", "name": "iPhone 16", "platform": "ios", "running": true},
-                        {"id": pixel, "name": "Pixel 9", "platform": "android", "running": runs}
-                    ]})
+                    let devices: Vec<_> = self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .devices
+                        .iter()
+                        .map(|(id, name, platform, runs)| {
+                            json!({"id": id, "name": name, "platform": platform, "running": runs})
+                        })
+                        .collect();
+                    json!({"type": "inventory", "devices": devices})
                 }
                 "session" => {
-                    self.state.lock().unwrap().pixel_runs |= request["start"] == true;
+                    let mut state = self.state.lock().unwrap();
+                    for device in &mut state.devices {
+                        if request["start"] == true && request["device_id"] == device.0.as_str() {
+                            device.3 = true;
+                            device.0 = "emulator-5558".to_owned();
+                        }
+                    }
                     json!({"type": "session", "session_id": "s1", "width": 8, "height": 16})
+                }
+                "shutdown" => {
+                    let mut state = self.state.lock().unwrap();
+                    let meant = state.devices.iter_mut().find(|device| {
+                        request["device_id"] == device.0.as_str() && request["name"] == device.1
+                    });
+                    match meant {
+                        Some(device) => {
+                            device.3 = false;
+                            json!({"type": "done"})
+                        }
+                        None => json!({"type": "error", "error": "device_not_found"}),
+                    }
                 }
                 _ => json!({"type": "done"}),
             };
@@ -226,7 +271,12 @@ impl Mac {
                 ))
                 .await;
         }
-        while let Some(Ok(message)) = socket.next().await {
+        loop {
+            let next = tokio::select! {
+                next = socket.next() => next,
+                () = self.dropped.notified() => return,
+            };
+            let Some(Ok(message)) = next else { return };
             if message.is_binary() || message.is_text() {
                 let data = message.into_data().to_vec();
                 self.state.lock().unwrap().input.push(data);
@@ -245,13 +295,14 @@ impl Mac {
 }
 
 fn key(platform: DevicePlatform) -> DeviceKey {
-    let device_id = match platform {
-        DevicePlatform::Ios => "UDID-1",
-        DevicePlatform::Android => "emulator-5554",
+    let (device_id, name) = match platform {
+        DevicePlatform::Ios => ("UDID-1", "iPhone 16"),
+        DevicePlatform::Android => ("emulator-5554", "Pixel_9"),
     };
     DeviceKey {
         node: "mini".to_owned(),
         device_id: device_id.to_owned(),
+        name: name.to_owned(),
         platform,
     }
 }
@@ -335,11 +386,12 @@ async fn devices_android_streams_and_types_over_one_operate_socket() {
     })
     .await;
     let served = mac.state.lock().unwrap().served.clone();
-    assert_eq!(served.len(), 1, "{served:?}");
-    assert_eq!(served[0].0, "operate");
+    let socket = "/api/device-hub/vendor/serve-emu/ws?device=emulator-5554&frame-meta=1";
+    let expected = [("read", "/v1/devices"), ("operate", socket)];
     assert_eq!(
-        served[0].1,
-        "/api/device-hub/vendor/serve-emu/ws?device=emulator-5554&frame-meta=1"
+        served,
+        expected.map(|(scope, path)| (scope.to_owned(), path.to_owned())),
+        "it is checked to be the emulator meant, then opened"
     );
     drop(handle);
     while receivers.events_rx.recv().await.is_some() {}
@@ -396,14 +448,101 @@ async fn devices_refused_input_leaves_the_video_watchable() {
 #[tokio::test]
 async fn devices_a_started_emulator_is_found_under_its_new_id() {
     let (mac, source) = Mac::start().await;
+    mac.lists(&[
+        ("emulator-5554", "Pixel_8", "android", true),
+        ("Pixel_9", "Pixel_9", "android", false),
+    ]);
     let stopped = serde_json::from_value(json!({
-        "id": "Pixel_9", "name": "Pixel 9", "platform": "android", "running": false,
+        "id": "Pixel_9", "name": "Pixel_9", "platform": "android", "running": false,
     }))
     .unwrap();
     let running = crate::fleet::start_device(&source, &stopped).await.unwrap();
     assert!(running.running);
-    assert_eq!(running.id, "emulator-5554");
+    assert_eq!(running.id, "emulator-5558");
     assert_eq!(mac.served("/v1/devices"), ["operate", "read"]);
+}
+
+/// The last status of a stream whose task ended, after everything it still had queued.
+async fn last_status(mut receivers: crate::stream::StreamSessionReceivers) -> StreamStatus {
+    let mut last = None;
+    let drain = async {
+        while let Some(event) = receivers.events_rx.recv().await {
+            if let StreamUiEvent::Status(status) = event {
+                last = Some(status);
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(12), drain)
+        .await
+        .expect("the stream ends");
+    last.expect("a status")
+}
+
+/// A helper that takes the connection and sends nothing ends in an error the user can act on, on both platforms.
+#[tokio::test]
+async fn devices_a_silent_stream_ends_with_a_reason() {
+    for platform in [DevicePlatform::Ios, DevicePlatform::Android] {
+        let (mac, source) = Mac::start().await;
+        mac.state.lock().unwrap().silent = true;
+        let (handle, mut receivers) = start_stream_session(source, key(platform));
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let error = loop {
+            assert!(Instant::now() < deadline, "{platform:?} connects for ever");
+            let event = tokio::time::timeout(Duration::from_secs(12), receivers.events_rx.recv());
+            if let StreamUiEvent::Status(StreamStatus::Error(error)) =
+                event.await.expect("in time").expect("a status")
+            {
+                break error;
+            }
+        };
+        assert_eq!(
+            error,
+            "No video received from the device. Reconnect to try again."
+        );
+        if platform == DevicePlatform::Ios {
+            assert_eq!(mac.served("stream.avcc").len(), 1);
+            assert!(!mac.served("stream.mjpeg").is_empty());
+        }
+        drop(handle);
+    }
+}
+
+/// A refusal stays the last word, also with the decoder still working off its queue.
+#[tokio::test]
+async fn devices_a_denied_android_stream_keeps_its_reason() {
+    for connected_first in [false, true] {
+        let (mac, source) = Mac::start().await;
+        let denied = Some((403, "node_access.required"));
+        if !connected_first {
+            mac.state.lock().unwrap().denies = denied;
+        }
+        let (_handle, receivers) = start_stream_session(source, key(DevicePlatform::Android));
+        if connected_first {
+            until("the socket", || !mac.served("/serve-emu/ws").is_empty()).await;
+            mac.state.lock().unwrap().denies = denied;
+            mac.dropped.notify_waiters();
+        }
+        let reason = StreamStatus::Error("This device has no access to mini.".to_owned());
+        assert_eq!(last_status(receivers).await, reason);
+    }
+}
+
+/// Another emulator took the port: its screen is not shown and it gets no input.
+#[tokio::test]
+async fn devices_a_reused_port_opens_no_socket() {
+    let (mac, source) = Mac::start().await;
+    mac.lists(&[
+        ("emulator-5554", "Pixel_8", "android", true),
+        ("emulator-5556", "Pixel_9", "android", true),
+    ]);
+    let (handle, receivers) = start_stream_session(source, key(DevicePlatform::Android));
+    handle.send_input(DeviceInputCommand::AndroidText("secret".to_owned()));
+    assert!(matches!(
+        last_status(receivers).await,
+        StreamStatus::Moved(_)
+    ));
+    assert!(mac.served("/serve-emu/").is_empty());
+    assert!(mac.state.lock().unwrap().input.is_empty());
 }
 
 #[tokio::test]
@@ -418,13 +557,29 @@ async fn devices_event_log_reads_with_a_token_of_its_own() {
     assert_eq!(mac.served("/event-log/events"), ["read"]);
 }
 
-/// The Mac goes away and comes back, with agents off throughout: the thread keeps its device, and it streams again.
-#[gpui_kit::test]
-fn devices_the_open_device_disconnects_with_its_mac_and_returns(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    let (mac, source) = conn_ui::RT.block_on(Mac::start());
-    let (window, panel) = mount(cx);
-    let registry = |cx: &mut TestAppContext, online: bool| {
+/// A panel on `mini`, whose Simulators are on and agents off.
+struct Panel {
+    mac: Arc<Mac>,
+    source: DeviceSource,
+    window: AnyWindowHandle,
+    panel: Entity<DevicePanel>,
+}
+
+impl Panel {
+    fn open(cx: &mut TestAppContext) -> Self {
+        cx.executor().allow_parking();
+        let (mac, source) = conn_ui::RT.block_on(Mac::start());
+        let (window, panel) = mount(cx);
+        Self {
+            mac,
+            source,
+            window,
+            panel,
+        }
+    }
+
+    /// Hands over a registry with `mini` online or not.
+    fn registry(&self, cx: &mut TestAppContext, online: bool) {
         let status = if online { "ready" } else { "offline" };
         let node = serde_json::from_value(json!({
             "name": "mini", "host": "mini", "platform": "macos", "online": online,
@@ -435,57 +590,178 @@ fn devices_the_open_device_disconnects_with_its_mac_and_returns(cx: &mut TestApp
         let fleet = DeviceFleet {
             read: next_read(),
             nodes: Some(vec![node]),
-            hub: Some(source.hub.clone()),
+            hub: Some(self.source.hub.clone()),
             ..DeviceFleet::default()
         };
         cx.update(|cx| {
-            panel.update(cx, |p, cx| {
-                p.hub.relay = source.relay.clone();
+            self.panel.update(cx, |p, cx| {
+                p.hub.relay = self.source.relay.clone();
                 p.set_fleet(fleet, cx);
             });
         });
-    };
-    let wait = |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&DevicePanel) -> bool| {
+    }
+
+    fn wait(&self, cx: &mut TestAppContext, what: &str, done: impl Fn(&DevicePanel) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             cx.run_until_parked();
-            if cx.read(|cx| done(panel.read(cx))) {
+            if cx.read(|cx| done(self.panel.read(cx))) {
                 return;
             }
             assert!(Instant::now() < deadline, "{what}");
             std::thread::sleep(Duration::from_millis(5));
         }
-    };
-    registry(cx, true);
-    show(cx, &panel, true);
-    let open = "Open iPhone 16 on mini";
-    wait(cx, "the list", &|p| {
-        p.hub.inventories["mini"].devices.is_some()
-    });
-    assert!(labels(cx, window).iter().any(|label| label == open));
-    cx.update_window(window, |_, window, cx| {
-        window.click("device-open-mini-UDID-1", cx)
-    })
-    .expect("window");
-    wait(cx, "input", &|p| p.input_connected);
+    }
 
-    registry(cx, false);
+    /// Waits until the Mac's list is read and nothing more is on its way.
+    fn listed(&self, cx: &mut TestAppContext) {
+        self.wait(cx, "the list", |p| {
+            let known = p.hub.inventories.get("mini");
+            known.is_some_and(|known| known.devices.is_some() && !known.loading)
+        });
+    }
+
+    fn click(&self, cx: &mut TestAppContext, id: &'static str) {
+        cx.update_window(self.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .expect("window");
+    }
+
+    fn shows(&self, cx: &mut TestAppContext, label: &str) -> bool {
+        labels(cx, self.window).iter().any(|shown| shown == label)
+    }
+
+    fn open_id(&self, cx: &TestAppContext) -> Option<String> {
+        cx.read(|cx| {
+            let open = self.panel.read(cx).open_device()?;
+            open.confirmed.then(|| open.device.id.clone())
+        })
+    }
+}
+
+/// The thread follows its emulator to another port while the panel is hidden, and leaves once it cannot tell which is it.
+#[gpui_kit::test]
+fn devices_a_thread_follows_its_emulator_and_never_another_on_its_port(cx: &mut TestAppContext) {
+    let on = Panel::open(cx);
+    on.registry(cx, true);
+    show(cx, &on.panel, true);
+    on.listed(cx);
+    on.click(cx, "device-open-mini-emulator-5554");
+    on.wait(cx, "input", |p| p.input_connected);
+
+    show(cx, &on.panel, false);
+    on.mac.lists(&[
+        ("emulator-5554", "Pixel_8", "android", true),
+        ("emulator-5556", "Pixel_9", "android", true),
+    ]);
+    on.mac.state.lock().unwrap().served.clear();
+    show(cx, &on.panel, true);
+    on.wait(cx, "input again", |p| p.input_connected);
+    assert_eq!(on.open_id(cx).as_deref(), Some("emulator-5556"));
+    let state = on.mac.state.lock().unwrap();
+    let to_other = |(_, target): &&(String, String)| target.contains("device=emulator-5554");
+    assert_eq!(state.served.iter().find(to_other), None);
+    drop(state);
+
+    show(cx, &on.panel, false);
+    on.mac.lists(&[
+        ("emulator-5554", "Pixel_9", "android", true),
+        ("emulator-5556", "Pixel_9", "android", true),
+    ]);
+    show(cx, &on.panel, true);
+    on.wait(cx, "back on the list", |p| p.open_device().is_none());
+    assert!(on.shows(cx, "Pixel_9 is not running on mini any more."));
+}
+
+/// Two simulators of one model: the thread's own stops, and the other one is not taken for it.
+#[gpui_kit::test]
+fn devices_same_name_simulators_stay_apart(cx: &mut TestAppContext) {
+    let on = Panel::open(cx);
+    on.mac.lists(&[
+        ("UDID-1", "iPhone 16", "ios", true),
+        ("UDID-2", "iPhone 16", "ios", true),
+    ]);
+    on.registry(cx, true);
+    show(cx, &on.panel, true);
+    on.listed(cx);
+    on.click(cx, "device-open-mini-UDID-1");
+    assert_eq!(on.open_id(cx).as_deref(), Some("UDID-1"));
+    show(cx, &on.panel, false);
+    on.mac.lists(&[
+        ("UDID-1", "iPhone 16", "ios", false),
+        ("UDID-2", "iPhone 16", "ios", true),
+    ]);
+    show(cx, &on.panel, true);
+    on.wait(cx, "back on the list", |p| p.open_device().is_none());
+}
+
+/// Power off stops the device the row names, from the list and from its open screen, and the row follows.
+#[gpui_kit::test]
+fn devices_power_off_stops_the_selected_device(cx: &mut TestAppContext) {
+    let on = Panel::open(cx);
+    on.registry(cx, true);
+    show(cx, &on.panel, true);
+    on.listed(cx);
+    assert!(on.shows(cx, "Power off iPhone 16 on mini"));
+    on.mac.state.lock().unwrap().served.clear();
+    on.click(cx, "device-power-off-mini-emulator-5554");
+    on.wait(cx, "powered off", |p| p.hub.stopping.is_empty());
+    on.listed(cx);
+    assert!(on.shows(cx, "Start Pixel_9 on mini"));
+    assert!(
+        on.shows(cx, "Open iPhone 16 on mini"),
+        "the other one still runs"
+    );
+    assert_eq!(on.mac.served("/v1/devices"), ["operate", "read"]);
+
+    on.click(cx, "device-open-mini-UDID-1");
+    on.click(cx, "device-rail-power-off");
+    on.wait(cx, "powered off", |p| p.hub.stopping.is_empty());
+    on.listed(cx);
+    assert!(on.shows(cx, "Start iPhone 16 on mini"));
+
+    // The row is from before another emulator took the port: that one keeps running, and the panel says why.
+    on.mac
+        .lists(&[("emulator-5554", "Pixel_9", "android", true)]);
+    on.click(cx, "device-refresh");
+    on.wait(cx, "the emulator again", |p| {
+        let known = p.hub.inventories["mini"].devices.as_deref();
+        known.is_some_and(|known| known.iter().any(|device| device.running))
+    });
+    on.mac
+        .lists(&[("emulator-5554", "Pixel_8", "android", true)]);
+    on.click(cx, "device-power-off-mini-emulator-5554");
+    on.wait(cx, "refused", |p| p.notice().is_some());
+    assert!(on.mac.state.lock().unwrap().devices[0].3, "Pixel_8 runs on");
+}
+
+/// The Mac goes away and comes back, with agents off throughout: the thread keeps its device, and it streams again.
+#[gpui_kit::test]
+fn devices_the_open_device_disconnects_with_its_mac_and_returns(cx: &mut TestAppContext) {
+    let on = Panel::open(cx);
+    on.registry(cx, true);
+    show(cx, &on.panel, true);
+    on.listed(cx);
+    on.click(cx, "device-open-mini-UDID-1");
+    on.wait(cx, "input", |p| p.input_connected);
+
+    on.registry(cx, false);
     cx.read(|cx| {
-        let panel = panel.read(cx);
+        let panel = on.panel.read(cx);
         assert!(panel.stream_session.is_none() && !panel.has_active_stream());
         assert!(panel.open_device().is_some(), "the thread keeps its device");
     });
-    let rows = labels(cx, window);
-    let away = "mini is offline. It reconnects when the Mac returns.";
-    assert!(rows.iter().any(|label| label == away), "{rows:?}");
+    assert!(on.shows(cx, "mini is offline. It reconnects when the Mac returns."));
 
-    let before = mac.served("/helper/ws").len();
-    registry(cx, true);
-    wait(cx, "input again", &|p| p.input_connected);
-    assert!(mac.served("/helper/ws").len() > before);
-    assert_eq!(mac.state.lock().unwrap().refused, 0);
+    let before = on.mac.served("/helper/ws").len();
+    on.registry(cx, true);
+    on.wait(cx, "input again", |p| p.input_connected);
+    assert!(on.mac.served("/helper/ws").len() > before);
+    assert_eq!(on.mac.state.lock().unwrap().refused, 0);
 
     // Hiding the panel ends it: nothing decodes out of sight.
-    show(cx, &panel, false);
-    assert!(!cx.read(|cx| panel.read(cx).has_active_stream()));
+    show(cx, &on.panel, false);
+    assert!(!cx.read(|cx| on.panel.read(cx).has_active_stream()));
 }

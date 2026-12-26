@@ -328,7 +328,8 @@ fn device_never_probes_the_primary_server_even_when_it_is_a_node(cx: &mut TestAp
     }
 }
 
-/// A Hub with one Mac that comes and goes, and Simulators on without an SDK, so its relay lists nothing.
+/// A Hub with one Mac that comes and goes, and Simulators on without an SDK, so its relay lists nothing. Its Instance
+/// registry is down throughout, which says nothing about the Mac.
 struct OneMac(std::sync::atomic::AtomicBool);
 
 impl HubTransport for OneMac {
@@ -351,9 +352,14 @@ impl HubTransport for OneMac {
             ]),
             _ => json!([]),
         };
+        let status = if request.path == "/instances" {
+            503
+        } else {
+            200
+        };
         Box::pin(async move {
             Ok(HubResponse {
-                status: 200,
+                status,
                 body: json!({"data": data}).to_string(),
             })
         })

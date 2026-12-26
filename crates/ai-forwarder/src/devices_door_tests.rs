@@ -104,6 +104,7 @@ impl Mac {
             }
             Frame::Screenshot { .. } => json!({"type": "screenshot", "png": "iVBORw0KGgo="}),
             Frame::Action { .. } | Frame::Close { .. } => json!({"type": "done"}),
+            Frame::Shutdown { .. } => panic!("an agent powered a device off"),
         };
         serde_json::from_value(reply).unwrap()
     }
@@ -492,6 +493,7 @@ async fn devices_forwarder_passes_typed_frames_to_the_approved_relay_only() {
         r#"{"op":"proxy","path":"/"}"#,
         r#"{"op":"inventory","url":"http://127.0.0.1"}"#,
         r#"{"op":"session","device_id":"a","scope":"operate"}"#,
+        r#"{"op":"shutdown","device_id":"a","name":"A"}"#,
         "",
         &long,
     ] {

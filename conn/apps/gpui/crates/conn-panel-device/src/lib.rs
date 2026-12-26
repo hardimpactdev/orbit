@@ -289,9 +289,8 @@ impl DevicePanel {
         }
         self.vm_set_view(view.owner, view.shown, cx);
         if appears {
-            if self.hub.macs.is_none() {
-                self.read_macs(cx);
-            }
+            // The app's last read can be old: an update may have failed while nobody looked.
+            self.read_macs(cx);
             self.load_inventories(true, cx);
             self.load_tools(cx);
         }
@@ -448,7 +447,10 @@ impl DevicePanel {
                             cx.defer(move |cx| cx.drop_image(old, None));
                         }
                         panel.stream_frame_size = Some(dims);
-                        panel.stream_status = StreamStatus::Streaming;
+                        // A picture decoded before the stream ended does not hide why it did.
+                        if !panel.stream_status.is_final() {
+                            panel.stream_status = StreamStatus::Streaming;
+                        }
                         cx.notify();
                         true
                     })
@@ -470,7 +472,11 @@ impl DevicePanel {
                         }
                         match event {
                             StreamUiEvent::Status(status) => {
+                                let moved = matches!(status, StreamStatus::Moved(_));
                                 panel.stream_status = status;
+                                if moved {
+                                    panel.open_device_moved(cx);
+                                }
                             }
                             StreamUiEvent::InputConnected { connected, detail } => {
                                 panel.input_connected = connected;

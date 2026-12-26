@@ -8,11 +8,11 @@
 //! A Mac's devices come from its relay, once a platform there is ready. When the Mac goes away its list and stream go at
 //! once. The device a thread has open stays remembered, and streams again when the Mac is back and still runs it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use conn_client::device_hub::{
     DevicePlatform, HttpClient, RelayDevice, launch_app, list_devices, open_device,
-    relay_http_client,
+    relay_http_client, shutdown_device,
 };
 use conn_orbit::ProfileError;
 use conn_orbit::fleet::{DeviceAccess, NodeSwitches, OrbitFleetNode, OrbitNodeTool};
@@ -68,6 +68,7 @@ impl OpenDevice {
         DeviceKey {
             node: self.node.clone(),
             device_id: self.device.id.clone(),
+            name: self.device.name.clone(),
             platform: self.device.platform,
         }
     }
@@ -101,6 +102,8 @@ pub(super) struct FleetState {
     pub(super) open: HashMap<Owner, OpenDevice>,
     /// The device a thread is starting.
     pub(super) starting: HashMap<Owner, OpenDevice>,
+    /// Devices that are being powered off, by Mac and ID.
+    pub(super) stopping: HashSet<(String, String)>,
     /// Why a thread's last device is not open.
     pub(super) notices: HashMap<Owner, String>,
     #[cfg(test)]
@@ -127,6 +130,7 @@ impl Default for FleetState {
             refused: HashMap::new(),
             open: HashMap::new(),
             starting: HashMap::new(),
+            stopping: HashSet::new(),
             notices: HashMap::new(),
             #[cfg(test)]
             relay: None,
@@ -227,7 +231,7 @@ impl DevicePanel {
             self.apply_nodes(nodes, cx);
         } else {
             self.sync_screens(cx);
-            if self.visible && self.hub.macs.is_none() {
+            if self.visible && self.hub.macs.is_none() && !self.hub.reading {
                 self.read_macs(cx);
             }
         }
@@ -284,10 +288,24 @@ impl DevicePanel {
         self.sync_event_log_stream(cx);
     }
 
-    /// The screens to open: every ready Mac but this one, and the VMs.
+    /// The screens to open: every ready Mac but this one, and the VMs. A Mac whose Screen is on and away for now, asleep
+    /// or restarting, is not one to open, and a thread that has it open keeps it.
     fn sync_screens(&mut self, cx: &mut Context<'_, Self>) {
         let hub = &self.hub;
         let mut screens: Vec<ScreenTarget> = Vec::new();
+        let away = hub
+            .macs()
+            .iter()
+            .filter(|mac| mac.remote_control_enabled && !macs::screen_ready(mac))
+            .map(|mac| {
+                let why = if mac.online {
+                    format!("waiting for {}", mac.name)
+                } else {
+                    format!("{} is offline", mac.name)
+                };
+                (format!("node:{}", mac.name), why)
+            })
+            .collect();
         if let Some(client) = &hub.fleet.hub {
             let current = hub.fleet.current_node.as_deref();
             let runtime = conn_ui::RT.handle();
@@ -299,7 +317,7 @@ impl DevicePanel {
             );
         }
         screens.extend(hub.fleet.vms.iter().cloned().map(ScreenTarget::from));
-        self.set_screen_candidates(screens, cx);
+        self.set_screens(screens, &away, cx);
     }
 
     /// Reads the node registry, which needs neither a connected server nor a VM.
@@ -399,8 +417,8 @@ impl DevicePanel {
         .detach();
     }
 
-    /// Holds the open devices of `node` against its new list. An emulator can come back under another ID, so a running
-    /// device of the same name counts as the same one.
+    /// Holds the open devices of `node` against its new list. Only the same device stays open ([`macs::running_as`]): an
+    /// emulator under the ID it has now, and neither another one on its port nor another simulator of its model.
     fn confirm_open_devices(&mut self, node: &str, cx: &mut Context<'_, Self>) {
         let hub = &mut self.hub;
         let Some(devices) = hub
@@ -415,14 +433,8 @@ impl DevicePanel {
             if open.node != node {
                 return true;
             }
-            let running = |same: &dyn Fn(&RelayDevice) -> bool| {
-                devices.iter().find(|device| {
-                    device.running && device.platform == open.device.platform && same(device)
-                })
-            };
-            let found = running(&|device| device.id == open.device.id)
-                .or_else(|| running(&|device| device.name == open.device.name))
-                .cloned();
+            let known = &open.device;
+            let found = macs::running_as(devices, known.platform, &known.id, &known.name).cloned();
             if let Some(device) = found {
                 open.device = device;
                 open.confirmed = true;
@@ -437,6 +449,23 @@ impl DevicePanel {
         hub.notices.extend(closed);
         self.sync_stream_session(cx);
         self.sync_event_log_stream(cx);
+    }
+
+    /// The open device's stream found it gone from its ID: the Mac's list says where it is now, or that it stopped.
+    pub(super) fn open_device_moved(&mut self, cx: &mut Context<'_, Self>) {
+        let owner = self.owner();
+        if let Some(open) = self.hub.open.get_mut(&owner) {
+            open.confirmed = false;
+            let node = open.node.clone();
+            self.reload_inventory(&node, cx);
+        }
+    }
+
+    /// Reads `node`'s devices again now. An older read on its way is not waited for: it may know less.
+    fn reload_inventory(&mut self, node: &str, cx: &mut Context<'_, Self>) {
+        if let Some(platforms) = self.hub.mac(node).map(served).filter(|_| self.visible) {
+            self.load_inventory(node.to_owned(), platforms, cx);
+        }
     }
 
     /// Reads the Hub's Tool records of the Macs whose setup or versions show.
@@ -571,6 +600,16 @@ impl DevicePanel {
         let owner = self.owner();
         self.hub.notices.remove(&owner);
         self.hub.menu = None;
+        if device.platform == DevicePlatform::Android && device.running && device.name == device.id
+        {
+            let notice = format!(
+                "{node} could not read which emulator {} is, so it is not opened.",
+                device.id
+            );
+            self.hub.notices.insert(owner, notice);
+            cx.notify();
+            return;
+        }
         let open = OpenDevice {
             node: node.to_owned(),
             confirmed: device.running,
@@ -604,8 +643,9 @@ impl DevicePanel {
                             confirmed: true,
                             ..open
                         };
+                        let node = open.node.clone();
                         panel.hub.open.insert(owner, open);
-                        panel.load_inventories(true, cx);
+                        panel.reload_inventory(&node, cx);
                         panel.sync_stream_session(cx);
                     }
                     Ok(Err(failure)) => {
@@ -616,6 +656,55 @@ impl DevicePanel {
                     }
                     Err(_) => {}
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Powers `device` off on its Mac. It goes for everyone who uses it, so a thread that has it open returns to the list.
+    pub(super) fn power_off(
+        &mut self,
+        node: &str,
+        device: &RelayDevice,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(source) = self.source(node) else {
+            return;
+        };
+        let stopping = (node.to_owned(), device.id.clone());
+        if !self.hub.stopping.insert(stopping.clone()) {
+            return;
+        }
+        let owner = self.owner();
+        self.hub.notices.remove(&owner);
+        if self
+            .open_device()
+            .is_some_and(|open| open.node == node && open.device.id == device.id)
+        {
+            self.return_to_list(cx);
+        }
+        cx.notify();
+        let (id, name) = (device.id.clone(), device.name.clone());
+        let stopped = conn_ui::RT.spawn(async move {
+            let access = source.access(DeviceAccess::Operate).await?;
+            shutdown_device(access, &id, &name)
+                .await
+                .map_err(Failure::from)
+        });
+        let name = device.name.clone();
+        cx.spawn(async move |this, cx| {
+            let stopped = stopped.await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.hub.stopping.remove(&stopping);
+                let node = &stopping.0;
+                if let Ok(Err(failure)) = stopped {
+                    let text = failure.into_text();
+                    let notice = format!("Could not power off {name} on {node}: {text}");
+                    panel.hub.notices.insert(owner, notice);
+                }
+                // What runs now, also when the answer was lost.
+                panel.reload_inventory(node, cx);
                 cx.notify();
             });
         })
@@ -646,10 +735,11 @@ impl DevicePanel {
         self.launching = true;
         self.launch_error = None;
         cx.notify();
-        let id = open.device.id.clone();
+        let key = open.key();
         let launched = conn_ui::RT.spawn(async move {
+            source.verify(&key).await?;
             let access = source.access(DeviceAccess::Operate).await?;
-            launch_app(access, &id, &app_id)
+            launch_app(access, &key.device_id, &app_id)
                 .await
                 .map_err(Failure::from)
         });
@@ -741,10 +831,7 @@ pub(super) async fn start_device(
 ) -> Result<RelayDevice, Failure> {
     let access = source.access(DeviceAccess::Operate).await?;
     open_device(access, &device.id, true).await?;
-    let running = inventory_of(source).await?.into_iter().find(|now| {
-        now.running
-            && now.platform == device.platform
-            && (now.id == device.id || now.name == device.name)
-    });
+    let devices = inventory_of(source).await?;
+    let running = macs::running_as(&devices, device.platform, &device.id, &device.name).cloned();
     running.ok_or_else(|| Failure::Stop("The Mac does not list it as running.".to_owned()))
 }

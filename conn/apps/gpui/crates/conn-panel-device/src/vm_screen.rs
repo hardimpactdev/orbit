@@ -116,6 +116,8 @@ const SWITCHER_HEIGHT_PX: f32 = 24.0;
 /// The Virtual Machines list and the window's Remote Control sessions, kept on [`DevicePanel`].
 pub(super) struct VmState {
     entries: Vec<ScreenTarget>,
+    /// The user looked for VMs, so an empty result shows "No Mac VMs found on your nodes" instead of nothing.
+    pub(super) searched: bool,
 
     /// The last generation handed out. It only grows, so none ever repeats.
     next_gen: u64,
@@ -216,6 +218,7 @@ impl VmState {
         });
         Self {
             entries: Vec::new(),
+            searched: false,
             next_gen: 0,
             sessions: HashMap::new(),
             shown: None,
@@ -374,25 +377,54 @@ const fn screen_button(button: MouseButton, raw_input: bool) -> Option<ScreenBut
 
 impl DevicePanel {
     /// Replace the list of ready Hub screens and close the sessions whose target disappeared.
+    #[cfg(test)]
     pub(super) fn set_screen_candidates(
         &mut self,
         candidates: Vec<impl Into<ScreenTarget>>,
         cx: &mut Context<'_, Self>,
     ) {
-        let candidates: Vec<ScreenTarget> = candidates.into_iter().map(Into::into).collect();
+        let candidates = candidates.into_iter().map(Into::into).collect();
+        self.set_screens(candidates, &HashMap::new(), cx);
+    }
+
+    /// Replaces the list of ready screens. A session whose target is `away`, with the reason, disconnects and stays the
+    /// thread's: it connects again once the target is listed. Any other session without a listed target is over.
+    pub(super) fn set_screens(
+        &mut self,
+        candidates: Vec<ScreenTarget>,
+        away: &HashMap<TargetKey, String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let leaves = |key: &TargetKey| away.contains_key(key);
+        if self.vm.shown.as_ref().is_some_and(leaves) {
+            // The keyboard comes back to this Mac until the screen does.
+            self.vm_capture_leave();
+        }
         let vm = &mut self.vm;
         vm.sessions.retain(|key, session| {
-            candidates
-                .iter()
-                .find(|c| c.key() == *key)
-                .map(|updated| session.target = updated.clone())
-                .is_some()
+            if let Some(listed) = candidates.iter().find(|c| c.key() == *key) {
+                session.target = listed.clone();
+                session.come_back();
+                return true;
+            }
+            let Some(why) = away.get(key) else {
+                return false;
+            };
+            session.go_away(why);
+            true
         });
         vm.selected_by_thread
             .retain(|_, key| vm.sessions.contains_key(key));
         vm.entries = candidates;
         vm.sort_entries();
         self.vm_follow_selection(cx);
+        cx.notify();
+    }
+
+    /// Looks for Mac VMs. An empty result says so.
+    pub(crate) fn vm_find(&mut self, cx: &mut Context<'_, Self>) {
+        self.vm.searched = true;
+        cx.emit(super::RefreshVirtualMachines);
         cx.notify();
     }
 
@@ -412,6 +444,9 @@ impl DevicePanel {
         // on another environment.
         self.vm_dismiss_switcher(cx);
         self.vm.owner = owner;
+        if self.screen_visible && !shown {
+            self.vm.searched = false;
+        }
         self.screen_visible = shown;
         self.vm_follow_selection(cx);
     }
@@ -568,7 +603,9 @@ impl DevicePanel {
             // Hiding and showing a displaced viewer must never take the session back.
             && !session.ended()
         {
-            if session.stream.is_none() {
+            if session.away {
+                // Connects once the Mac is listed again.
+            } else if session.stream.is_none() {
                 self.vm_connect(cx);
             } else {
                 session.resume();
@@ -1440,8 +1477,9 @@ impl DevicePanel {
         cx.stop_propagation();
     }
 
-    /// The Mac VMs that accept viewers, or `None` without one. They have no switches: a running one shares its screen.
-    pub(super) fn render_vm_section(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
+    /// The Mac VMs that accept viewers, with a refresh, or a way to look for some. They have no switches: a running one
+    /// shares its screen.
+    pub(super) fn render_vm_section(&self, cx: &mut Context<'_, Self>) -> AnyElement {
         let palette = Palette::of(&self.tokens);
         let mut card = Card::new(&palette);
         for target in &self.vm.entries {
@@ -1480,12 +1518,38 @@ impl DevicePanel {
                     .child(open),
             );
         }
+        let find = |label: Label, cx: &mut Context<'_, Self>| {
+            let look = cx.listener(|panel, _, _, cx| panel.vm_find(cx));
+            button(&palette, Look::Plain, label, &self.tokens, false, look)
+        };
+        if card.is_empty() && !self.vm.searched {
+            let label = Label {
+                id: "vm-find".into(),
+                spoken: "Find VMs".into(),
+                icon: Some("superhero/desktop.svg"),
+                text: "Find VMs",
+            };
+            return h_flex()
+                .w_full()
+                .justify_center()
+                .child(find(label, cx))
+                .into_any_element();
+        }
         if card.is_empty() {
-            return None;
+            let text = "No Mac VMs found on your nodes";
+            card = card.row(row("vm-empty-state", text, true).child(note(&palette, text)));
         }
         let title = "Virtual Machines";
-        let header = section_header(&palette, Some("superhero/desktop.svg"), title);
-        Some(section("vm-section", title, header, card))
+        let refresh = Label {
+            id: "vm-refresh-list".into(),
+            spoken: "Refresh VMs".into(),
+            icon: Some("superhero/refresh.svg"),
+            text: "Refresh",
+        };
+        let header = section_header(&palette, Some("superhero/desktop.svg"), title)
+            .child(div().flex_1())
+            .child(find(refresh, cx));
+        section("vm-section", title, header, card)
     }
 
     /// Whether the Hub lists the screen `key` as ready to open.

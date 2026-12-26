@@ -14,6 +14,8 @@ pub use conn_hub_api::contract::device_relay::Device as RelayDevice;
 const LIST_TIMEOUT: Duration = Duration::from_secs(45);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(300);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(60);
+/// The Mac waits up to 30 seconds for the device to stop, after the inputs before it.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The Mac's simulators and emulators, on every platform that is ready. `read` is enough.
 ///
@@ -62,6 +64,27 @@ pub async fn launch_app(
         },
     };
     match call(&mut socket, &launch, ACTION_TIMEOUT).await? {
+        Reply::Done {} => Ok(()),
+        _ => Err(unexpected()),
+    }
+}
+
+/// Powers the running `device_id` off, for everyone who uses it, and returns once it stopped. `name` is the device meant:
+/// the Mac refuses when the ID stands for another one by now. Needs `operate`.
+///
+/// # Errors
+///
+/// Returns why the device still runs, or that the Mac did not say.
+pub async fn shutdown_device(
+    access: DeviceHubAccess,
+    device_id: &str,
+    name: &str,
+) -> Result<(), DeviceHubError> {
+    let request = Request::Shutdown {
+        device_id: device_id.to_owned(),
+        name: name.to_owned(),
+    };
+    match call(&mut connect(access).await?, &request, SHUTDOWN_TIMEOUT).await? {
         Reply::Done {} => Ok(()),
         _ => Err(unexpected()),
     }

@@ -31,7 +31,7 @@ pub enum DeviceScope {
     Read,
     /// [`Self::Read`], and start and control devices.
     Operate,
-    /// [`Self::Operate`] for an agent in a vouched Instance. The Mac ends these connections alone when its
+    /// [`Self::Operate`] for an agent in a vouched Instance, except [`Request::Shutdown`]. The Mac ends these connections alone when its
     /// `devices_allow_agents` setting goes off.
     Agent,
 }
@@ -98,6 +98,14 @@ pub enum Request {
         /// The session to end.
         session_id: String,
     },
+    /// Power a running device off, for everyone who uses it. Answers [`Reply::Done`] once it stopped. People only.
+    Shutdown {
+        /// The [`Device::id`].
+        device_id: String,
+        /// The [`Device::name`] the caller means. An Android serial is only a port, which another virtual device can
+        /// have by now: that one is [`RelayError::DeviceNotFound`].
+        name: String,
+    },
 }
 
 impl Request {
@@ -105,10 +113,11 @@ impl Request {
     #[must_use]
     pub const fn allowed_for(&self, scope: DeviceScope) -> bool {
         match scope {
-            DeviceScope::Operate | DeviceScope::Agent => true,
+            DeviceScope::Operate => true,
+            DeviceScope::Agent => !matches!(self, Self::Shutdown { .. }),
             DeviceScope::Read => !matches!(
                 self,
-                Self::Action { .. } | Self::Session { start: true, .. }
+                Self::Action { .. } | Self::Session { start: true, .. } | Self::Shutdown { .. }
             ),
         }
     }
@@ -262,6 +271,16 @@ mod tests {
             assert!(refused.allowed_for(DeviceScope::Operate));
             assert!(refused.allowed_for(DeviceScope::Agent));
         }
+    }
+
+    #[test]
+    fn devices_only_people_who_operate_power_a_device_off() {
+        let off = request(json!({"op": "shutdown", "device_id": "a", "name": "A"}));
+        assert!(off.allowed_for(DeviceScope::Operate));
+        assert!(!off.allowed_for(DeviceScope::Read));
+        assert!(!off.allowed_for(DeviceScope::Agent));
+        let unnamed = json!({"op": "shutdown", "device_id": "a"});
+        assert!(serde_json::from_value::<Request>(unnamed).is_err());
     }
 
     #[test]

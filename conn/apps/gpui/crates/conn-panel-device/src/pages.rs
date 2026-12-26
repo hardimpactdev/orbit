@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use conn_client::device_hub::{DevicePlatform, RelayDevice};
 use conn_orbit::fleet::{DevicePlatformStatus, NodeSwitches, OrbitFleetNode};
 use conn_ui::a11y::ConnA11yExt as _;
-use conn_ui::chrome::{self, UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX};
+use conn_ui::chrome::{
+    self, ConnTooltipExt as _, UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+};
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
 use conn_ui::theme::MONO_FONT;
@@ -20,9 +22,9 @@ use gpui_kit::{AnyElement, Context, Div, FontWeight, MouseButton, SharedString, 
 use super::DevicePanel;
 use super::fleet::Page;
 use super::layout::{
-    APPLE, Card, Label, Look, Palette, TEXT_X_PX, button, copy, large_tile, note, page,
-    platform_icon, progress_bar, row, row_title, section, section_header, status_label,
-    status_line, switch, tile, title, toolbar,
+    APPLE, Card, Label, Look, Palette, ROW_GROUP_BUTTON_PX, TEXT_X_PX, button, copy, large_tile,
+    note, page, platform_icon, progress_bar, row, row_group, row_title, section, section_header,
+    status_label, status_line, switch, tile, title, toolbar,
 };
 use super::macs::{self, Need, Setup, Status, Tone};
 use super::ui::{DeviceMenuEntry, DeviceMenuRow, MenuAnchor, device_dropdown_menu};
@@ -136,7 +138,7 @@ impl DevicePanel {
             );
         }
         let mut sections = vec![card.into_any_element()];
-        sections.extend(self.render_vm_section(cx));
+        sections.push(self.render_vm_section(cx));
         self.render_page(
             toolbar(palette, div().child(title(palette, "Devices"))),
             page("device-list", "Device list", false, sections),
@@ -287,7 +289,7 @@ impl DevicePanel {
         )
     }
 
-    /// "Turn on a Mac": both switches of every Mac, and the setup of the ones just turned on.
+    /// "Turn on a Mac": both switches of every Mac, while all of them are off.
     fn render_first_run(&self, palette: &Palette, cx: &mut Context<'_, Self>) -> AnyElement {
         let mut card = Card::new(palette);
         for mac in self.hub.macs() {
@@ -317,12 +319,6 @@ impl DevicePanel {
             );
             if let Some(status) = self.write_status(palette, mac) {
                 card = card.row(status);
-            }
-            if mac.remote_control_enabled && !macs::screen_ready(mac) {
-                card = card.row(screen_wait_row(palette, mac));
-            }
-            if let Some(setup) = macs::setup(mac, self.hub.tools(&mac.name)) {
-                card = card.row(self.setup_row(palette, mac, &setup));
             }
         }
         let hero = v_flex()
@@ -364,7 +360,7 @@ impl DevicePanel {
             )
             .test_support();
         let mut sections = vec![hero.into_any_element()];
-        sections.extend(self.render_vm_section(cx));
+        sections.push(self.render_vm_section(cx));
         page("device-list", "Device list", true, sections).into_any_element()
     }
 
@@ -444,8 +440,7 @@ impl DevicePanel {
         if !off.is_empty() {
             sections.push(off.into_any_element());
         }
-        let vms = self.render_vm_section(cx);
-        if macs.is_empty() && vms.is_none() {
+        if macs.is_empty() {
             let text = "No Macs in your Orbit fleet. Add one in Orbit to use its screen and simulators here.";
             sections.push(
                 Card::new(palette)
@@ -457,7 +452,7 @@ impl DevicePanel {
                     .into_any_element(),
             );
         }
-        sections.extend(vms);
+        sections.push(self.render_vm_section(cx));
         self.render_page(bar, page("device-list", "Device list", false, sections))
     }
 
@@ -701,11 +696,21 @@ impl DevicePanel {
             ("Start", "superhero/play.svg")
         };
         let id = format!("{node}-{}", device.id);
+        let stopping = self
+            .hub
+            .stopping
+            .contains(&(node.to_owned(), device.id.clone()));
+        let state = if stopping { "Powering off…" } else { state };
         let open = {
             let (node, device) = (node.to_owned(), device.clone());
+            let look = if device.running {
+                Look::Joined
+            } else {
+                Look::Plain
+            };
             button(
                 palette,
-                Look::Plain,
+                look,
                 Label {
                     id: format!("device-open-{id}").into(),
                     spoken: format!("{text} {} on {node}", device.name).into(),
@@ -713,9 +718,27 @@ impl DevicePanel {
                     text,
                 },
                 &self.tokens,
-                false,
+                stopping,
                 cx.listener(move |panel, _, _, cx| panel.select_device(&node, device.clone(), cx)),
             )
+        };
+        let actions = if device.running {
+            let label = format!("Power off {} on {node}", device.name);
+            let (node, device) = (node.to_owned(), device.clone());
+            let off = chrome::icon_button(
+                SharedString::from(format!("device-power-off-{id}")),
+                "superhero/power.svg",
+                &self.tokens,
+                stopping,
+                cx.listener(move |panel, _, _, cx| panel.power_off(&node, &device, cx)),
+            )
+            .size(px(ROW_GROUP_BUTTON_PX))
+            .aria_label(label)
+            .conn_tooltip("Power off device", &self.tokens)
+            .test_support();
+            row_group(palette).child(off).child(open).into_any_element()
+        } else {
+            open
         };
         row(
             format!("device-row-{id}"),
@@ -727,7 +750,7 @@ impl DevicePanel {
             copy(palette, device.name.clone())
                 .child(note(palette, format!("{kind} · {state}")).truncate()),
         )
-        .child(open)
+        .child(actions)
         .into_any_element()
     }
 
@@ -1202,17 +1225,4 @@ fn presence_label(palette: &Palette, tone: Tone, text: String) -> Div {
         .text_color(color)
         .child(div().flex_shrink_0().size(px(6.0)).rounded_full().bg(color))
         .child(div().min_w_0().truncate().child(text))
-}
-
-/// A Screen that was turned on and is not there yet.
-fn screen_wait_row(palette: &Palette, mac: &OrbitFleetNode) -> impl IntoElement + use<> {
-    let id = format!("device-screen-setup-{}", mac.name);
-    let text = "Screen · Starting screen sharing…";
-    row(format!("{id}-row"), "Screen setup", true).child(status_line(
-        palette,
-        id,
-        Tone::Progress,
-        SPINNER,
-        text,
-    ))
 }

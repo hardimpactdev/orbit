@@ -290,7 +290,7 @@ fn render_device_stream(
             StreamStatus::Connecting(None) | StreamStatus::Streaming => {
                 ("Connecting video…".to_owned(), false)
             }
-            StreamStatus::Offline(detail) => (detail.clone(), false),
+            StreamStatus::Offline(detail) | StreamStatus::Moved(detail) => (detail.clone(), false),
             StreamStatus::Error(detail) => (detail.clone(), true),
         };
         let reconnect_action = is_error.then(|| {
@@ -487,6 +487,24 @@ fn render_controls_rail(
         )
         .aria_label("Switch device")
         .conn_tooltip("Switch device", tokens)
+        .test_support(),
+    );
+
+    pill = pill.child(
+        rail_icon_button(
+            "device-rail-power-off",
+            "superhero/power.svg",
+            tokens,
+            false,
+            !open.confirmed,
+            {
+                let entity = entity.clone();
+                let (node, device) = (open.node.clone(), open.device.clone());
+                move |_, _, cx| entity.update(cx, |p, cx| p.power_off(&node, &device, cx))
+            },
+        )
+        .aria_label("Power off device")
+        .conn_tooltip("Power off device", tokens)
         .test_support(),
     );
 

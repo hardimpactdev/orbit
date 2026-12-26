@@ -29,7 +29,7 @@ pub use self::input::{
     hid_usage_for_key, prime_ios_helper, raw_ios_point, run_device_input_ws,
 };
 pub use self::mjpeg::{MjpegParser, mjpeg_stream_url, stream_mjpeg_frames};
-pub use self::relay::{RelayDevice, launch_app, list_devices, open_device};
+pub use self::relay::{RelayDevice, launch_app, list_devices, open_device, shutdown_device};
 pub use self::sse::{
     DEVICE_EVENT_LOG_LIMIT, DeviceEventLogEntry, DeviceForegroundInfo, SseEvent, SseParser,
     append_device_event_log, capture_device_screenshot, stream_device_event_log,
