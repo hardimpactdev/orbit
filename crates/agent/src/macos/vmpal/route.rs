@@ -2572,7 +2572,8 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
-        // Pick two distinct IPv4 addresses that accept connections, separate from FakeGuest's 127.0.0.1.
+        // Pick two distinct bindable IPv4 addresses separate from FakeGuest's 127.0.0.1, those that accept connections
+        // first. An address a firewall filters is still used when there is no other: the test then fails, never skips.
         let pair = if StdListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).is_ok()
             && StdListener::bind((Ipv4Addr::new(127, 0, 0, 3), 0)).is_ok()
         {
@@ -2581,16 +2582,14 @@ mod tests {
             let mut addrs: Vec<Ipv4Addr> = interfaces()
                 .into_iter()
                 .map(|(_, ip)| ip)
-                .filter(|ip| ip.is_private() && accepts(*ip))
+                .filter(|ip| ip.is_private())
                 .collect();
             addrs.sort();
             addrs.dedup();
+            addrs.sort_by_cached_key(|ip| !accepts(*ip));
             (addrs.len() >= 2).then(|| (addrs[0], addrs[1]))
         };
         let Some((addr_a, addr_b)) = pair else {
-            eprintln!(
-                "the selective revalidation proof needs two addresses that accept connections and is skipped"
-            );
             return;
         };
 
