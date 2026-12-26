@@ -2608,6 +2608,15 @@ async fn an_imported_scope_still_refuses_a_file_rewind_across_a_move() {
     assert!(p["thread"]["rollbackFailure"].is_null(), "{}", p["thread"]);
 }
 
+/// A server with nothing saved outside its store.
+struct Unsaved;
+
+impl crate::BranchReferences for Unsaved {
+    fn rename(&self, _: crate::BranchRename) -> crate::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// Puts T3's names back into a closed store and its repository, as an older server left them.
 fn as_an_older_server_left_it(db: &TempDb, repo: &Repo) {
     for line in repo
@@ -2669,7 +2678,7 @@ async fn a_store_from_before_version_7_keeps_its_links_checkpoints_and_diffs() {
     as_an_older_server_left_it(&db, &repo);
 
     let (engine, _) = open_repo(&db, &repo);
-    assert!(engine.rename_repositories().await.is_none(), "all done");
+    assert!(!engine.rename_repositories(&Unsaved).await, "all done");
     assert_eq!(repo.git(&["for-each-ref", "refs/t3"]), "");
     let stored = projection(&engine, "t1").await.to_string();
     assert!(
@@ -2705,8 +2714,8 @@ async fn a_repository_away_at_the_upgrade_is_renamed_when_it_is_back() {
             std::fs::create_dir(&repo.0).unwrap();
         }
         let (engine, _) = open_repo(&db, &repo);
-        let retry = engine.rename_repositories().await;
-        retry.expect("goes on until the folder is back").abort();
+        let left = engine.rename_repositories(&Unsaved).await;
+        assert!(left, "goes on until the folder is back");
         assert_eq!(
             projection(&engine, "t1").await["thread"]["branch"],
             "t3/0a1b2c3d"
@@ -2717,7 +2726,7 @@ async fn a_repository_away_at_the_upgrade_is_renamed_when_it_is_back() {
     std::fs::rename(&away, &repo.0).unwrap();
 
     let (engine, _) = open_repo(&db, &repo);
-    assert!(engine.rename_repositories().await.is_none(), "all done");
+    assert!(!engine.rename_repositories(&Unsaved).await, "all done");
     let diff = second_turn_diff(&engine).await.unwrap();
     assert!(diff["diff"].as_str().unwrap().contains("b/b.txt"), "{diff}");
     assert_eq!(
@@ -2729,4 +2738,45 @@ async fn a_repository_away_at_the_upgrade_is_renamed_when_it_is_back() {
         "conn/0a1b2c3d"
     );
     assert_eq!(repo.git(&["for-each-ref", "refs/t3", "refs/heads/t3"]), "");
+}
+
+/// A worktree made from another generated branch that was never pushed: once both have their new
+/// names, its Changes still leave out the commit of the branch it was made from.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stacked_worktree_keeps_its_base_when_the_base_branch_is_renamed() {
+    let db = TempDb::new("former-stacked");
+    let repo = Repo::new("former-stacked");
+    let commit = |dir: &Path, file: &str| {
+        std::fs::write(dir.join(file), "one\ntwo\n").unwrap();
+        git_at(dir, &["add", "."]);
+        git_at(dir, &["commit", "-qm", file]);
+    };
+    let main = repo.git(&["branch", "--show-current"]).trim().to_owned();
+    repo.git(&["checkout", "-q", "-b", "t3/0a1b2c3d"]);
+    commit(&repo.0, "parent.txt");
+    repo.git(&["checkout", "-q", &main]);
+    let child = db.0.join("child");
+    let path = child.to_str().unwrap();
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "t3/11111111",
+        path,
+        "t3/0a1b2c3d",
+    ]);
+    repo.git(&["config", "branch.t3/11111111.t3-merge-base", "t3/0a1b2c3d"]);
+    commit(&child, "child.txt");
+    let (engine, _) = open_repo(&db, &repo);
+    drop(engine);
+    as_an_older_server_left_it(&db, &repo);
+
+    let (engine, _) = open_repo(&db, &repo);
+    assert!(!engine.rename_repositories(&Unsaved).await, "all done");
+    let status = conn_vcs::status::local_status(&child).await.unwrap();
+    assert_eq!(status.ref_name.as_deref(), Some("conn/11111111"));
+    let changes = to_json(&status.branch_changes);
+    assert_eq!(changes["baseRef"], "conn/0a1b2c3d", "{changes}");
+    assert_eq!(changes["insertions"], 2, "the child's own lines: {changes}");
 }

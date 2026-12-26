@@ -556,3 +556,88 @@ async fn only_an_older_servers_own_branches_are_renamed() {
         ]
     );
 }
+
+/// What other branches record of a renamed one follows it, a remote's branch of the same name does
+/// not, and a rename Git refuses leaves everything as it was.
+#[tokio::test]
+async fn config_that_names_a_renamed_branch_follows_it_and_remote_bases_stay() {
+    let dir = TempDir::new("former-references");
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let (name, renamed) = ("t3/0a1b2c3d", "conn/0a1b2c3d");
+    for branch in [name, "local", "tracking", "remote", "conn/taken"] {
+        git(repo, &["branch", branch]);
+    }
+    git(
+        repo,
+        &["remote", "add", "origin", "https://example.com/x.git"],
+    );
+    git(
+        repo,
+        &["update-ref", "refs/remotes/origin/t3/0a1b2c3d", "HEAD"],
+    );
+    git(repo, &["config", "branch.local.conn-merge-base", name]);
+    git(
+        repo,
+        &[
+            "branch",
+            "-q",
+            &format!("--set-upstream-to={name}"),
+            "tracking",
+        ],
+    );
+    git(repo, &["config", "branch.remote.conn-merge-base", name]);
+    let remote_ref = "refs/remotes/origin/t3/0a1b2c3d";
+    git(
+        repo,
+        &["config", "branch.remote.conn-merge-base-ref", remote_ref],
+    );
+    let read = |key: &str| git(repo, &["config", key]).trim().to_owned();
+
+    assert!(
+        former_names::rename_branch(repo, name, "conn/taken")
+            .await
+            .is_err()
+    );
+    assert_eq!(read("branch.local.conn-merge-base"), name);
+    assert_eq!(read("branch.tracking.merge"), format!("refs/heads/{name}"));
+
+    former_names::rename_branch(repo, name, renamed)
+        .await
+        .unwrap();
+    assert_eq!(read("branch.local.conn-merge-base"), renamed);
+    assert_eq!(
+        read("branch.tracking.merge"),
+        format!("refs/heads/{renamed}")
+    );
+    assert_eq!(read("branch.remote.conn-merge-base"), name);
+    assert_eq!(read("branch.remote.conn-merge-base-ref"), remote_ref);
+    // It was pushed under its own name, which the remote keeps.
+    assert_eq!(read(&format!("branch.{renamed}.remote")), "origin");
+    assert_eq!(
+        read(&format!("branch.{renamed}.merge")),
+        format!("refs/heads/{name}")
+    );
+}
+
+#[test]
+fn a_revision_follows_only_the_branch_it_names() {
+    let renamed = |text| former_names::renamed_revision(text, "t3/0a1b2c3d", "conn/0a1b2c3d");
+    for (text, now) in [
+        ("t3/0a1b2c3d", "conn/0a1b2c3d"),
+        ("refs/heads/t3/0a1b2c3d", "refs/heads/conn/0a1b2c3d"),
+        ("t3/0a1b2c3d~2", "conn/0a1b2c3d~2"),
+        ("t3/0a1b2c3d^{commit}", "conn/0a1b2c3d^{commit}"),
+    ] {
+        assert_eq!(renamed(text).as_deref(), Some(now));
+    }
+    for other in [
+        "origin/t3/0a1b2c3d",
+        "refs/remotes/origin/t3/0a1b2c3d",
+        "t3/0a1b2c3d-2",
+        "main",
+    ] {
+        assert_eq!(renamed(other), None, "{other}");
+    }
+}

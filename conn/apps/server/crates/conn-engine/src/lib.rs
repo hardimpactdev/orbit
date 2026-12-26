@@ -107,6 +107,7 @@ pub use fold::{SearchField, field_holds_words, fold, fold_field, fold_search_que
 pub use guard::{
     CommitDecision, CommitGate, DispatchGuard, GuardRule, OwnedMessage, is_frozen_message,
 };
+pub use repository_names::{BranchReferences, BranchRename};
 pub use restart::RestartPolicy;
 pub use retention::{
     CompactionReport, DEFAULT_RETENTION_DAYS, RETENTION_DAYS_ENV, RetentionReport,

@@ -13,7 +13,7 @@ use crate::{
     VcsResult,
     naming::worktree_branch,
     process::OnLimit,
-    repo::{git, optional_text},
+    repo::{Remotes, config_get, git, optional_text, ref_exists, remote_tracking_remote},
 };
 
 const OPERATION: &str = "FormerNames.rename";
@@ -198,11 +198,130 @@ fn renamed_branch(name: &str, names: &[String]) -> Option<String> {
     })
 }
 
-/// Renames the branch, its reflog and config, and the `HEAD` of each worktree that has it checked
-/// out. No file in a worktree changes.
+/// Renames the branch, its reflog and config, the `HEAD` of each worktree that has it checked out,
+/// and the config of other branches that names it. No file in a worktree changes. When Git refuses,
+/// everything names the former branch again.
 pub async fn rename_branch(cwd: &Path, name: &str, renamed: &str) -> VcsResult<()> {
-    git(OPERATION, cwd, ["branch", "-m", "--", name, renamed])
-        .run()
-        .await?;
+    let done = async {
+        keep_published(cwd, name).await?;
+        repoint(cwd, name, renamed).await?;
+        git(OPERATION, cwd, ["branch", "-m", "--", name, renamed])
+            .run()
+            .await?;
+        Ok(())
+    };
+    let done: VcsResult<()> = done.await;
+    if done.is_err() {
+        repoint(cwd, renamed, name).await?;
+    }
+    done
+}
+
+/// A branch pushed under its own name is found, pushed and fetched by that name while it has no
+/// upstream, or only the base it was made from. The remote branch is not renamed, so it becomes the
+/// upstream, which goes along with the renamed branch. Any other upstream was chosen and stays.
+async fn keep_published(cwd: &Path, name: &str) -> VcsResult<()> {
+    let config = |key: &str| {
+        let key = format!("branch.{name}.{key}");
+        async move { config_get(cwd, &key).await }
+    };
+    let preferred = config("remote").await?;
+    if let Some(merge) = config("merge").await? {
+        let upstream = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
+        let base = [
+            config("conn-merge-base").await?,
+            config("gh-merge-base").await?,
+            Remotes::load(cwd).await?.primary_default,
+        ];
+        if !base.iter().flatten().any(|base| base == upstream) {
+            return Ok(());
+        }
+    }
+    let published = remote_tracking_remote(cwd, name, preferred.as_deref()).await?;
+    if let Some(remote) = published {
+        let upstream = format!("--set-upstream-to=refs/remotes/{remote}/{name}");
+        git(OPERATION, cwd, ["branch", &upstream, "--", name])
+            .run()
+            .await?;
+    }
     Ok(())
+}
+
+/// Has the config of every branch that names the local branch `name` name it `renamed`: the base
+/// recorded for a branch made from it, and an upstream in this repository. `git branch -m` changes
+/// neither. A base with a `conn-merge-base-ref`, or one a remote's branch answers to, is a remote's
+/// branch of that name and stays.
+async fn repoint(cwd: &Path, name: &str, renamed: &str) -> VcsResult<()> {
+    let listed = git(
+        OPERATION,
+        cwd,
+        [
+            "config",
+            "--local",
+            "--null",
+            "--get-regexp",
+            r"^branch\..*\.(conn-merge-base|conn-merge-base-ref|remote|merge)$",
+        ],
+    )
+    .allow_exit(&[1])
+    .max_stdout(MAX_LISTING, OnLimit::Fail)
+    .text()
+    .await?;
+    let entries: Vec<(&str, &str)> = listed
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\n'))
+        .collect();
+    let has = |key: String, value: Option<&str>| {
+        entries
+            .iter()
+            .any(|(k, v)| *k == key && value.is_none_or(|value| *v == value))
+    };
+    let full = format!("refs/heads/{name}");
+    let remote_owns = ref_exists(cwd, &format!("refs/remotes/{name}")).await?;
+    for (key, value) in &entries {
+        let local = if let Some(branch) = key.strip_suffix(".conn-merge-base") {
+            !has(format!("{branch}.conn-merge-base-ref"), None)
+                && (*value == full || (*value == name && !remote_owns))
+        } else if let Some(branch) = key.strip_suffix(".merge") {
+            *value == full && has(format!("{branch}.remote"), Some("."))
+        } else {
+            false
+        };
+        if local {
+            let now = if *value == full {
+                format!("refs/heads/{renamed}")
+            } else {
+                renamed.to_owned()
+            };
+            git(
+                OPERATION,
+                cwd,
+                [
+                    "config",
+                    "--local",
+                    "--fixed-value",
+                    "--replace-all",
+                    key,
+                    &now,
+                    value,
+                ],
+            )
+            .run()
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The revision `text` once the local branch `name` is `renamed`, or `None` when it names another
+/// one: `t3/x`, `refs/heads/t3/x`, and either with a suffix such as `~1` or `^{commit}`.
+#[must_use]
+pub fn renamed_revision(text: &str, name: &str, renamed: &str) -> Option<String> {
+    let (prefix, rest) = ["refs/heads/", "heads/"]
+        .iter()
+        .find_map(|prefix| Some((*prefix, text.strip_prefix(prefix)?)))
+        .unwrap_or(("", text));
+    let suffix = rest.strip_prefix(name)?;
+    (suffix.is_empty() || suffix.starts_with(['~', '^', '@']))
+        .then(|| format!("{prefix}{renamed}{suffix}"))
 }

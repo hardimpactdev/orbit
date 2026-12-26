@@ -309,11 +309,19 @@ pub async fn serve_with_instances(
         SqliteEngine::start(config).await,
         "cannot open the engine",
     ));
-    let repository_names = if inert {
-        None
-    } else {
-        sqlite_engine.rename_repositories().await
-    };
+    // Before the task timer starts: a run must not begin from a base that is being renamed.
+    let saved_branches = Arc::new(
+        crate::services::scheduled::SavedBranches::open(
+            laravel_app.clone(),
+            &state_dir,
+            i64::try_from(conn_support::time::now_ms()).unwrap_or(i64::MAX),
+        )
+        .await,
+    );
+    let repositories_left = !inert
+        && sqlite_engine
+            .rename_repositories(saved_branches.as_ref())
+            .await;
     let engine: Arc<dyn Engine> = sqlite_engine.clone();
     let features = or_exit(
         feature_services(
@@ -327,6 +335,11 @@ pub async fn serve_with_instances(
         .await,
         "cannot start feature services",
     );
+    if let Some(tasks) = &features.scheduled_tasks {
+        saved_branches.attach(tasks.clone());
+    }
+    let repository_names =
+        repositories_left.then(|| sqlite_engine.retry_repositories(saved_branches));
     // Peer links reach every environment the Orbit Hub lists for this Node.
     let orbit = if inert {
         None

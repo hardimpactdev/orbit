@@ -54,8 +54,9 @@ The instance flow uses the installed SDK host with stub executables.
 
 After a change to the name Conn gives a provider (Codex's originator, `CLAUDE_CODE_ENTRYPOINT`, ACP's
 `clientInfo`), or to a CLI's major version, run `node tools/upkeep/client-identity.mjs --server <binary>`.
-It takes one short live turn per CLI in a temporary home and prints the name each received, its models and
-the model caches it keeps.
+It takes one short live turn per CLI in a temporary home and prints the name each received, how it answered,
+its models and which model cache it uses. Commit the change first, then its output as
+[client-identity.json](client-identity.json): `commit` and `cratesTree` name the code it ran.
 
 ## When a check is red
 
