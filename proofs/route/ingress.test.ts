@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
 import { request } from "../lib/api";
 import { protect, withCleanup } from "../lib/diagnostics";
-import { record } from "../lib/evidence";
+import { record, section } from "../lib/evidence";
 import { fixture, serve } from "../lib/fixture";
 import { startPeer } from "../lib/https";
 import { exec, script, settle, until, type Guest } from "../lib/incus";
@@ -139,7 +139,7 @@ test(
       const zone = () => ok("GET", "/vpn").data.zone_digest;
 
       async function router() {
-        cluster = "/clusters/" + ok("POST", "/clusters", { name: "proof-edge" }, { status: 201 }).data.id;
+        cluster = "/clusters/" + ok("POST", "/clusters", { name: "proof-edge", tld: "proof-edge" }, { status: 201 }).data.id;
         refuse([conflict("cluster.router_node_invalid", "PUT", `${cluster}/router/${hub}`)], shown);
         for (const name of [hub, owner]) ok("PUT", `${cluster}/nodes/${name}`);
         refuse(
@@ -164,6 +164,7 @@ test(
         await routing("activate", "POST", "/activate");
         const id = await create({ domain: "trial." + fleet, node: owner, upstream: "http://127.0.0.1:18080" });
         await until("the trial name", 30, () => visit(owner, "trial." + fleet, { at: vpn(hub) }).body === "blue");
+        await section(observations, "members", () => members("trial." + fleet));
         const before = { zone: zone(), shown: shown() };
         // No client-facing listener, no Router: the old one keeps the name and its answer.
         await routing("router_set", "PUT", "/router/" + owner, undefined, { status: "failed", code: "route.probe_failed" });
@@ -173,8 +174,40 @@ test(
         outcomes.push({ id: "bad-listener", lane: "N", status: "failed", code: "route.probe_failed" });
         await change("destroy", "DELETE", "/routes/" + id);
         await routing("deactivate", "POST", "/deactivate");
+        quiet(() => expect(ok("PATCH", cluster, { tld: null }).data.tld).toBeNull());
         await settings(null);
         await routing("activate", "POST", "/activate");
+      }
+
+      async function members(name: string) {
+        const { updated_at, ...original } = shown();
+        expect(original).toMatchObject({ state: "active", tld: "proof-edge", router: hub, router_status: "active", nodes: [hub, owner] });
+        const config = () => JSON.parse(exec(w, hub, ["curl", "-qfsS", "--unix-socket", "/run/orbit-caddy/admin.sock", "http://localhost/config/"]));
+        const before = config();
+        expect(JSON.stringify(before)).toContain(name);
+        expect(JSON.stringify(before)).toContain(`${w.ips[owner]}:8444`);
+        const peer = startPeer(w, name, [hub], ["/"], 1, facts, { from: client, address: vpn, pause: 0.01 });
+        let trace: ReturnType<typeof peer.samples> = [];
+        await withCleanup(async () => {
+          expect(peer.broken()).toMatchObject({ exit: 7, status: 0 });
+          await until("the Router before membership changes", 15, () => peer.samples().length >= 8);
+          const added = await routing("node_add", "PUT", "/nodes/node-c", undefined, { node: hub });
+          expect(added.result).toEqual({ cluster_id: original.id, node: "node-c", router: hub });
+          expect(shown()).toMatchObject({ ...original, nodes: [...original.nodes, "node-c"] });
+          // A member without Routes keeps the same Router sites and access rules.
+          expect(config()).toEqual(before);
+          expect(visit(client, name)).toEqual({ body: "blue", exit: 0 });
+          const removed = await routing("node_remove", "DELETE", "/nodes/node-c", { force: true }, { node: hub });
+          expect(removed.result).toEqual({ cluster_id: original.id, node: "node-c", router: hub });
+          expect(shown()).toMatchObject(original);
+          expect(config()).toEqual(before);
+          refuse([conflict("cluster.active_router_required", "DELETE", cluster + "/router", { force: true })], shown);
+          expect(visit(client, name)).toEqual({ body: "blue", exit: 0 });
+          expect(visit(client, "ghost.proof-edge", { at: vpn(hub) })).toEqual({ body: "", exit: 35 });
+        }, () => (trace = peer.stop()));
+        expect(trace.length).toBeGreaterThanOrEqual(8);
+        for (const sample of trace) expect([sample.exit, sample.status, sample.body_sha256]).toEqual([0, 200, digest("blue")]);
+        outcomes.push({ id: "active-cluster-membership", lane: "N", status: "succeeded", code: "no-request-lost" });
       }
 
       let id = 0;
