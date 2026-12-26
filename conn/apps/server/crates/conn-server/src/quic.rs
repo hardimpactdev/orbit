@@ -842,7 +842,7 @@ mod tests {
         assert_eq!(parse(None).unwrap(), None);
         let ip: IpAddr = "192.0.2.1".parse().unwrap();
         assert_eq!(parse(Some(" 192.0.2.1 ")).unwrap(), Some(ip));
-        for invalid in ["", "gateway.example", "192.0.2.1:3773", "192.0.2.0/24"] {
+        for invalid in ["", "host.example", "192.0.2.1:3773", "192.0.2.0/24"] {
             let error = parse(Some(invalid)).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{invalid:?}");
             assert!(error.to_string().contains(QUIC_ALLOW_PEER_ENV), "{error}");

@@ -1206,7 +1206,7 @@ mod quic_startup_tests {
 
         for (env, reason) in [
             (vec![], "cannot bind udp"),
-            (vec![("CONN_QUIC_HOST", "gateway")], "CONN_QUIC_HOST"),
+            (vec![("CONN_QUIC_HOST", "host.example")], "CONN_QUIC_HOST"),
             (
                 vec![("CONN_QUIC_ALLOW_PEER", "192.0.2.0/24")],
                 "CONN_QUIC_ALLOW_PEER",
