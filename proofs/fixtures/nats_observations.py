@@ -3,8 +3,8 @@
 It runs on a world's `gateway` guest and prints one JSON document:
 
 - `observations INSTANCE`: what the stream `<PREFIX>_CONN_OBSERVATIONS` holds of one Instance: the first and last
-  sequence and, oldest first, `{seq, event_id, type, thread_id, request_id, run_id}`. Each observation is stored once
-  per event ID: the Orbit Agent publishes it with the `Nats-Msg-Id` `<subject>:<instance>:<event ID>`.
+  sequence and, oldest first, `{seq, event_id, type, thread_id, request_id, run_id}`. The Orbit Agent relays each
+  event ID once while it runs, without a `Nats-Msg-Id`; a retry after a lost store confirmation can store one twice.
 - `store`: every stream, key-value buckets included, with its settings and a digest of each message.
 - `fill COUNT`: makes the stream `PROOF_HANDOFF` and the bucket `proof_handoff` and writes COUNT messages to each.
 - `keys BUCKET`: the keys the Hub's bucket `<prefix>_BUCKET` holds, without the ones whose last entry deletes them.

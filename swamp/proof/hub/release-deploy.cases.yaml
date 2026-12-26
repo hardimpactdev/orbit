@@ -144,7 +144,7 @@ cases:
               on: gateway
               cmd: 'cat /etc/nats/nats-auth.conf'
               contains:
-                - '$SYS.ACCOUNT.ORBIT.CONNECT'
+                - '$SYS.ACCOUNT.*.CONNECT'
                 - 'ping_interval: 20s'
               lacks:
                 - 'stale-broker-config-marker'
@@ -173,7 +173,7 @@ cases:
               on: gateway
               cmd: 'cat /etc/nats/nats-auth.conf'
               contains:
-                - '$SYS.ACCOUNT.ORBIT.CONNECT'
+                - '$SYS.ACCOUNT.*.CONNECT'
                 - 'ping_interval: 20s'
           - api:
               method: GET

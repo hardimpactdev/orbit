@@ -627,12 +627,11 @@ struct Publisher {
 }
 
 impl Publisher {
+    /// Publishes `observation` until JetStream stored it. It carries no `Nats-Msg-Id`: JetStream drops a repeated id
+    /// across the whole stream, so another node could suppress this observation by using its id first. A retry may store
+    /// it twice; the extensions know a repeat by its content.
     async fn store(&self, observation: &Observation) {
         let payload = serde_json::to_vec(observation).expect("Conn observations serialize to JSON");
-        let message_id = format!(
-            "{}:{}:{}",
-            self.subject, observation.instance_id, observation.event_id
-        );
         let mut connection = self.connection.clone();
         loop {
             if connection.wait_for(|(_, online)| *online).await.is_err() {
@@ -640,12 +639,7 @@ impl Publisher {
             }
             let stored = async {
                 self.js
-                    .send_publish(
-                        self.subject.clone(),
-                        jetstream::message::PublishMessage::build()
-                            .payload(payload.clone().into())
-                            .message_id(&message_id),
-                    )
+                    .publish(self.subject.clone(), payload.clone().into())
                     .await?
                     .await?;
                 Ok::<_, jetstream::context::PublishError>(())
@@ -2263,6 +2257,65 @@ mod tests {
             relay.task_work(TaskWork { instance_id: 7 }).await,
             Err("conn.unavailable: the Instance is not running".into())
         );
+    }
+
+    /// Another node stores the ID this node's observation used to carry as `Nats-Msg-Id` first. JetStream still stores
+    /// the observation, which carries none.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_forged_message_id_suppresses_no_observation() {
+        let nats = crate::test_nats::Nats::start().await;
+        let js = jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+        let observations = js
+            .create_stream(jetstream::stream::Config {
+                name: orbit_proto::stream::conn_observations("orbit"),
+                subjects: vec![conn::observation_subject("orbit", "*")],
+                duplicate_window: Duration::from_secs(15 * 60),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let observation = Observation {
+            instance_id: 7,
+            event_id: "event-1".into(),
+            thread_id: "thread".into(),
+            project_id: "project".into(),
+            delegated: false,
+            occurred_at: Utc::now(),
+            initial: false,
+            event: Event::TurnFinished {
+                run_id: "run-1".into(),
+            },
+        };
+        let subject = conn::observation_subject("orbit", "node-1");
+        let mut forged = async_nats::HeaderMap::new();
+        forged.insert("Nats-Msg-Id", format!("{subject}:7:event-1"));
+        js.publish_with_headers(
+            conn::observation_subject("orbit", "node-2"),
+            forged,
+            "forged".into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+
+        let (_connected, connection) = watch::channel((1, true));
+        let publisher = Publisher {
+            js,
+            subject: subject.clone(),
+            connection,
+        };
+        tokio::time::timeout(Duration::from_secs(10), publisher.store(&observation))
+            .await
+            .expect("the observation is stored");
+        let stored = observations
+            .get_last_raw_message_by_subject(&subject)
+            .await
+            .expect("the observation was suppressed");
+        let stored_observation: Observation = serde_json::from_slice(&stored.payload).unwrap();
+        assert_eq!(stored_observation.event_id, "event-1");
+        assert!(stored.headers.get("Nats-Msg-Id").is_none());
     }
 
     #[test]

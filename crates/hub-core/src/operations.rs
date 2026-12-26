@@ -30,7 +30,7 @@ use crate::{
 pub const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long the Hub waits for `conn.session_issue` and `conn.session_revoke`: covers one full
-/// JetStream [`crate::bus::ACK_WAIT`] redelivery (30 s) if `orbit-agent` restarts right after
+/// JetStream [`orbit_proto::jetstream::ACK_WAIT`] redelivery (30 s) if `orbit-agent` restarts right after
 /// pulling the order during a swap, plus normal execution margin.
 pub const CONN_SESSION_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -1984,7 +1984,7 @@ mod tests {
             CONN_SESSION_ACTION_TIMEOUT
         );
         assert!(
-            CONN_SESSION_ACTION_TIMEOUT > crate::bus::ACK_WAIT,
+            CONN_SESSION_ACTION_TIMEOUT > orbit_proto::jetstream::ACK_WAIT,
             "conn session actions must survive a mid-swap ACK_WAIT redelivery"
         );
     }

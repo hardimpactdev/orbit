@@ -36,7 +36,8 @@ sequenceDiagram
   %%> - retries publishing until the action deadline if NATS is briefly unreachable; waits if the node is down until the agent returns or the order expires; after Hub downtime, a resumed job resends the same order ID and the agent answers from its journal
   NATS->>Agent: Pull Order<br/>durable consumer node-{node}
   %%> What it does:
-  %%> - `orbit-agent` pulls one order per free worker slot from its durable consumer
+  %%> - `orbit-agent` pulls one order per free worker slot from its durable consumer, which it names itself: it asks the broker for no consumer or stream information
+  %%> - a pull while the Hub has not made the consumer yet is tried again, at most 2 s later
   %%> - refuses expired orders and checks its results journal first (matching both order ID and action kind; a kind mismatch is refused) so a resent order answers without running twice
   Note over Agent: Run whole action<br/>progress acks · journal result
   %%> What it does:
@@ -45,10 +46,12 @@ sequenceDiagram
   Agent->>NATS: Publish Receipt & ack Order<br/>orbit.agent.{node}.receipts
   %%> What it does:
   %%> - publishes a `Receipt` (`order`, `result`) to the `ORBIT_RECEIPTS` work-queue stream
-  %%> - acknowledges the order only after JetStream stores the receipt
+  %%> - sends no `Nats-Msg-Id`: JetStream compares it across all nodes, so another node could suppress the receipt by using its ID first
+  %%> - acknowledges the order only after JetStream stores the receipt; a receipt whose store was not confirmed may be stored twice
   NATS->>Hub: Deliver Receipt<br/>consumer hub-receipts
   %%> What it does:
   %%> - the Hub's receipt router reads receipts from `hub-receipts`, verifies the node matches the order, and hands the receipt to the waiting Operation job
+  %%> - a second receipt of the same order finds no waiting job, changes nothing, and is dropped once its Operation ended
   %%> - the consumer was called `gateway-receipts`. A Hub that finds it keeps reading it until no release can switch back, then settles the receipt at hand, deletes it and reads the rest from `hub-receipts`: a work queue takes one of the two at a time, and an unsettled receipt stays in the stream
   alt action succeeds
     Hub->>DB: Save state and finish<br/>status: succeeded

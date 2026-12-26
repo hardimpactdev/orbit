@@ -357,12 +357,12 @@ mod tests {
         testing,
     };
     use chrono::Utc;
-    use orbit_proto::{
-        nats::{CONNECT_ADVISORY, DISCONNECT_ADVISORY},
-        rpc::kind,
-    };
+    use orbit_proto::rpc::kind;
     use serde_json::{Value, json};
     use tokio::sync::mpsc;
+
+    const CONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.CONNECT";
+    const DISCONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.DISCONNECT";
 
     fn fixture(case: &str) -> Value {
         let cases: Value =

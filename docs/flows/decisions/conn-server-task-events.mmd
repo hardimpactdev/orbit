@@ -38,7 +38,12 @@ sequenceDiagram
   %%> - `approval`: agent requested approval
   %%> - `cleared`: pending question or approval resolved in Conn
   Agent->>NATS: Publish observation<br/>event
+  %%> What it does:
+  %%> - sends no `Nats-Msg-Id`: JetStream compares it across all nodes, so another node could suppress the observation by using its ID first
   NATS->>GW: Consume observation<br/>Hub task driver
+  %%> What it does:
+  %%> - delivers the observations of one node about one Instance in order; another node's observations never hold them up, and are ignored unless the Instance is on that node
+  %%> - a repeated observation changes nothing: a request, a run's end and a settle each advance the task once
   %% deviation: after a run ends, orbit-agent asks Conn Server to report when the agent's work is settled instead of reading the receipt at turn end — ADR 0279
   Agent->>Conn: Hold conn_thread_wait<br/>untilDelegatedWorkSettled · one per thread
   %%> What it does:

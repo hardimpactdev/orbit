@@ -2186,7 +2186,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Issues an active, managed Linux node that has checked in with a recorded NATS key verifier a new NATS nkey and forgets its seal key. Holds the per-node Operation lock (`409 operation.target_busy`) and refuses ineligible nodes (`409 node.agent_rekey_ineligible`). The previous nkey is refused at its next authorization, within an hour. The node's next heartbeat records the seal key its agent holds.",
+        "description": "Issues an active, managed Linux node that has checked in with a recorded NATS key verifier a new NATS nkey and forgets its seal key. Holds the per-node Operation lock (`409 operation.target_busy`) and refuses ineligible nodes (`409 node.agent_rekey_ineligible`). The previous nkey is refused at its next authorization, within 65 minutes. The node's next heartbeat records the seal key its agent holds.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"

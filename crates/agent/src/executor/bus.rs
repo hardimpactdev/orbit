@@ -44,7 +44,8 @@ use super::{
     Context, cancellation, dispatch, dispatch_owned, journal::Journal, node_remove, progress,
 };
 use crate::orders::{
-    ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler, should_stop_self,
+    ACK_WAIT, ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler,
+    should_stop_self,
 };
 
 /// How long a started swap may take to restart this agent. Must be at least as long as the swap's
@@ -539,11 +540,16 @@ impl OrderHandler for LinuxOrderHandler {
 
 /// Pulls and runs orders until the connection ends.
 pub async fn run(bus: Bus, ctx: Arc<Context>) -> anyhow::Result<()> {
-    run_with(bus, ctx, dispatch).await
+    run_with(bus, ctx, dispatch, ACK_WAIT).await
 }
 
-/// [`run`] with `runner` carrying out each order.
-pub async fn run_with(bus: Bus, ctx: Arc<Context>, runner: Runner) -> anyhow::Result<()> {
+/// [`run`] with `runner` carrying out each order, on a consumer whose acknowledgement wait is `ack_wait`.
+pub async fn run_with(
+    bus: Bus,
+    ctx: Arc<Context>,
+    runner: Runner,
+    ack_wait: Duration,
+) -> anyhow::Result<()> {
     let js = jetstream::new(bus.client.clone());
     let prefix = bus.prefix.clone();
     let consumer = Arc::new(OrderConsumer {
@@ -553,7 +559,7 @@ pub async fn run_with(bus: Bus, ctx: Arc<Context>, runner: Runner) -> anyhow::Re
         receipts: JetStreamReceipts::new(js.clone(), prefix.clone(), bus.node.clone()),
         handler: LinuxOrderHandler { bus, ctx, runner },
     });
-    consumer.run(&js, &prefix).await
+    consumer.run(&js, &prefix, ack_wait).await
 }
 
 /// Gives up a swap whose order's receipt was never stored: the running version stays, the install
@@ -825,53 +831,7 @@ mod tests {
     use orbit_proto::{Receipt, action, stream};
 
     use super::*;
-
-    /// A `nats-server -js` from `ORBIT_TEST_NATS_SERVER` on a port of its own choosing, stopped when dropped.
-    struct Nats {
-        _server: tokio::process::Child,
-        url: String,
-        _dir: tempfile::TempDir,
-    }
-
-    impl Nats {
-        async fn start() -> Self {
-            let binary = std::env::var("ORBIT_TEST_NATS_SERVER")
-                .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
-            let dir = tempfile::tempdir().unwrap();
-            let ports = dir.path().join("ports");
-            std::fs::create_dir(&ports).unwrap();
-            let server = tokio::process::Command::new(binary)
-                .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
-                .arg(dir.path().join("js"))
-                .arg("--ports_file_dir")
-                .arg(&ports)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
-            for _ in 0..100 {
-                let found = std::fs::read_dir(&ports)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .find_map(|entry| {
-                        let ports: serde_json::Value =
-                            serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
-                        ports["nats"][0].as_str().map(str::to_owned)
-                    });
-                if let Some(url) = found {
-                    return Self {
-                        _server: server,
-                        url,
-                        _dir: dir,
-                    };
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            panic!("nats-server wrote no ports file");
-        }
-    }
+    use crate::test_nats::Nats;
 
     static IMPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1025,7 +985,8 @@ mod tests {
         let (prefix, node) = ("orbit", "n1");
         let client = async_nats::connect(&nats.url).await.unwrap();
         let js = jetstream::new(client.clone());
-        node_queue(&js, prefix, node, Duration::from_millis(1500)).await;
+        let ack_wait = Duration::from_millis(1500);
+        node_queue(&js, prefix, node, ack_wait).await;
         let mut receipts = client
             .subscribe(subject::receipts(prefix, node))
             .await
@@ -1042,7 +1003,7 @@ mod tests {
             seal: Arc::clone(&seal),
         };
         let ctx = Arc::new(crate::executor::tests::ctx());
-        tokio::spawn(run_with(bus, ctx, slow_import));
+        tokio::spawn(run_with(bus, ctx, slow_import, ack_wait));
         let send = async |id: &str, kind: &str| {
             let order = Order::sealed(
                 id.into(),

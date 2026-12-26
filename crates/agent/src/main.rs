@@ -47,6 +47,8 @@ mod proxy_cli;
 mod schedule_reports;
 #[cfg(target_os = "linux")]
 mod site_metrics;
+#[cfg(all(test, unix))]
+mod test_nats;
 // The macOS model forwarder's registry and wiring are plain logic too.
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/ai_forwarder.rs"]

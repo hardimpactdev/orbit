@@ -2,10 +2,11 @@
 //! ([`orbit_proto::kv::node_state_bucket`]).
 //!
 //! A node is online while it has at least one live **main** agent connection on NATS, tracked from
-//! `$SYS.ACCOUNT.ORBIT.CONNECT` / `$SYS.ACCOUNT.ORBIT.DISCONNECT` advisories and seeded via
-//! `$SYS.REQ.ACCOUNT.ORBIT.CONNZ` on startup and every Hub NATS reconnect. When a node's last main
-//! connection closes, a one-shot [`DISCONNECT_GRACE`] deadline starts; the node goes offline only
-//! if no main connection arrives first.
+//! `$SYS.ACCOUNT.<account>.CONNECT` / `$SYS.ACCOUNT.<account>.DISCONNECT` advisories and seeded via
+//! `$SYS.REQ.SERVER.<server_id>.CONNZ` on startup and every Hub NATS reconnect, in whichever NATS
+//! account the node connects. When a node's last main connection closes, a one-shot
+//! [`DISCONNECT_GRACE`] deadline starts; the node goes offline only if no main connection arrives
+//! first.
 //!
 //! Transitions between online and offline persist `nodes.offline_since` in SQLite (cleared while
 //! online), emit `node.updated`, and run the online-transition hooks. Agent facts (version,
@@ -40,7 +41,7 @@ use crate::{
 /// Covers agent swaps and the hourly JWT expiry reconnect without flapping.
 pub const DISCONNECT_GRACE: Duration = Duration::from_secs(10);
 
-/// Page size for `$SYS.REQ.ACCOUNT.ORBIT.CONNZ` snapshots.
+/// Page size for `$SYS.REQ.SERVER.<server_id>.CONNZ` snapshots.
 const CONNZ_PAGE_LIMIT: usize = 1024;
 
 /// Identifies one live NATS client connection on one broker server.
@@ -721,7 +722,7 @@ struct AdvisoryClient {
 }
 
 #[derive(Serialize)]
-struct AccountConnzQuery {
+struct ConnzQuery {
     auth: bool,
     offset: usize,
     limit: usize,
@@ -729,8 +730,6 @@ struct AccountConnzQuery {
 
 #[derive(Deserialize)]
 struct SystemReply<T> {
-    #[serde(default)]
-    server: Option<AdvisoryServer>,
     data: Option<T>,
     error: Option<SystemError>,
 }
@@ -744,8 +743,6 @@ struct SystemError {
 #[derive(Deserialize)]
 struct ConnzData {
     #[serde(default)]
-    server_id: String,
-    #[serde(default)]
     total: usize,
     #[serde(default)]
     connections: Vec<ConnzConnection>,
@@ -756,6 +753,9 @@ struct ConnzConnection {
     cid: u64,
     #[serde(default)]
     name: Option<String>,
+    /// The account the connection was admitted to; none while it waits for the auth callout.
+    #[serde(default)]
+    account: Option<String>,
     #[serde(default)]
     authorized_user: Option<String>,
     #[serde(default)]
@@ -771,21 +771,30 @@ impl ConnzConnection {
     }
 }
 
-/// Fetches every live connection in account `ORBIT` from `$SYS.REQ.ACCOUNT.ORBIT.CONNZ`: its ID, its user and its client
-/// name, empty for a client that gave none.
-async fn fetch_connz(nats: &async_nats::Client) -> anyhow::Result<Vec<(ConnId, String, String)>> {
+/// Fetches every admitted connection of the broker, in every account, from `$SYS.REQ.SERVER.<server_id>.CONNZ` in pages of
+/// `page` (at least 2): its ID, its user and its client name, empty for a client that gave none.
+///
+/// The server ID is the one Hub is connected to now: a restarted broker has another.
+pub(crate) async fn fetch_connz(
+    nats: &async_nats::Client,
+    page: usize,
+) -> anyhow::Result<Vec<(ConnId, String, String)>> {
+    let server_id = nats.server_info().server_id;
+    anyhow::ensure!(!server_id.is_empty(), "NATS server is not connected");
+    let subject = format!("{}.{server_id}.CONNZ", nats_proto::SERVER_REQUEST);
     let mut out = Vec::new();
     let mut offset = 0usize;
+    let mut last_cid = None;
     loop {
-        let payload = serde_json::to_vec(&AccountConnzQuery {
+        let payload = serde_json::to_vec(&ConnzQuery {
             auth: true,
             offset,
-            limit: CONNZ_PAGE_LIMIT,
+            limit: page,
         })?;
         let response = nats
-            .request(nats_proto::ACCOUNT_CONNZ, payload.into())
+            .request(subject.clone(), payload.into())
             .await
-            .map_err(|e| anyhow::anyhow!("request {}: {e}", nats_proto::ACCOUNT_CONNZ))?;
+            .map_err(|e| anyhow::anyhow!("request {subject}: {e}"))?;
         let reply: SystemReply<ConnzData> = serde_json::from_slice(&response.payload)?;
         if let Some(error) = reply.error {
             anyhow::bail!("NATS CONNZ failed ({}): {}", error.code, error.description);
@@ -793,16 +802,22 @@ async fn fetch_connz(nats: &async_nats::Client) -> anyhow::Result<Vec<(ConnId, S
         let Some(data) = reply.data else {
             anyhow::bail!("NATS CONNZ reply carried no data");
         };
-        let server_id = if !data.server_id.is_empty() {
-            data.server_id
-        } else {
-            reply
-                .server
-                .map(|s| s.id)
-                .unwrap_or_else(|| nats.server_info().server_id)
-        };
-        let fetched = data.connections.len();
-        for conn in data.connections {
+        // Connections come sorted by ID, and each page starts with the last one of the page before. When it does not, a
+        // connection closed in between and moved the ones after it, so this page may have skipped one: start over.
+        if last_cid.is_some() && data.connections.first().map(|conn| conn.cid) != last_cid {
+            out.clear();
+            offset = 0;
+            last_cid = None;
+            continue;
+        }
+        let end = offset + data.connections.len();
+        let repeated = usize::from(last_cid.is_some());
+        last_cid = data.connections.last().map(|conn| conn.cid);
+        for conn in data.connections.into_iter().skip(repeated) {
+            // Before the auth callout admits a connection, its nkey is only a claim.
+            if conn.account.as_deref().is_none_or(str::is_empty) {
+                continue;
+            }
             let Some(nkey) = conn.nkey() else {
                 continue;
             };
@@ -812,10 +827,10 @@ async fn fetch_connz(nats: &async_nats::Client) -> anyhow::Result<Vec<(ConnId, S
                 conn.name.clone().unwrap_or_default(),
             ));
         }
-        offset += fetched;
-        if fetched == 0 || offset >= data.total {
+        if last_cid.is_none() || end >= data.total {
             break;
         }
+        offset = end - 1;
     }
     Ok(out)
 }
@@ -863,9 +878,12 @@ pub async fn agent_connected(
 ) -> anyhow::Result<bool> {
     // The callout names an admitted agent after the node its nkey belongs to.
     let user = format!("node-{node}");
-    Ok(fetch_connz(nats).await?.iter().any(|(_, admitted, name)| {
-        (*admitted == user || admitted == nats_key) && is_main_agent_connection(node, name)
-    }))
+    Ok(fetch_connz(nats, CONNZ_PAGE_LIMIT)
+        .await?
+        .iter()
+        .any(|(_, admitted, name)| {
+            (*admitted == user || admitted == nats_key) && is_main_agent_connection(node, name)
+        }))
 }
 
 /// The client names of the live connections admitted as the user `nkey`, `(unnamed)` for a client that gave none.
@@ -873,7 +891,7 @@ pub async fn agent_connected(
 /// # Errors
 /// Fails when the broker does not answer.
 pub async fn connected_as(nats: &async_nats::Client, nkey: &str) -> anyhow::Result<Vec<String>> {
-    Ok(fetch_connz(nats)
+    Ok(fetch_connz(nats, CONNZ_PAGE_LIMIT)
         .await?
         .into_iter()
         .filter(|(_, user, _)| user == nkey)
@@ -973,17 +991,29 @@ pub(crate) async fn apply_connz(
     }
 }
 
-/// Handles one `$SYS.ACCOUNT.ORBIT.CONNECT` or `$SYS.ACCOUNT.ORBIT.DISCONNECT` advisory message.
+/// Whether `subject` is exactly `$SYS.ACCOUNT.<account>.CONNECT` (`true`) or
+/// `$SYS.ACCOUNT.<account>.DISCONNECT` (`false`); `None` for any other subject.
+fn advisory_connects(subject: &str) -> Option<bool> {
+    let (account, event) = subject.strip_prefix("$SYS.ACCOUNT.")?.split_once('.')?;
+    if !orbit_proto::is_subject_token(account) {
+        return None;
+    }
+    match event {
+        "CONNECT" => Some(true),
+        "DISCONNECT" => Some(false),
+        _ => None,
+    }
+}
+
+/// Handles one connect or disconnect advisory message of any account.
 pub(crate) async fn apply_advisory(
     state: &AppState,
     subject: &str,
     payload: &[u8],
     grace: Duration,
 ) {
-    let is_connect = match subject {
-        nats_proto::CONNECT_ADVISORY => true,
-        nats_proto::DISCONNECT_ADVISORY => false,
-        _ => return,
+    let Some(is_connect) = advisory_connects(subject) else {
+        return;
     };
     let advisory: Advisory = match serde_json::from_slice(payload) {
         Ok(a) => a,
@@ -1064,6 +1094,7 @@ struct Follower {
     state: AppState,
     node_states: Store,
     grace: Duration,
+    connz_page: usize,
 }
 
 /// Records `observed`, the state report of `node` stored at `at`. A report that shows the node's
@@ -1400,7 +1431,7 @@ impl Follower {
             .await?;
         self.state.nats.flush().await?;
 
-        let raw = fetch_connz(&self.state.nats).await?;
+        let raw = fetch_connz(&self.state.nats, self.connz_page).await?;
         let mut live: HashMap<String, HashSet<ConnId>> = HashMap::new();
         for (conn, user, client_name) in raw {
             if let Some(node) = resolve_main_node(&user, &client_name, true).await {
@@ -1603,16 +1634,17 @@ pub(crate) async fn wait_retry(
 /// `/health` and the release rolls back. After startup succeeds, re-subscribes and re-seeds on
 /// every Hub NATS reconnect or stream interruption using the same short backoff.
 pub async fn start(state: &AppState) -> anyhow::Result<()> {
-    start_with_grace(state, DISCONNECT_GRACE).await
+    start_with(state, DISCONNECT_GRACE, CONNZ_PAGE_LIMIT).await
 }
 
-async fn start_with_grace(state: &AppState, grace: Duration) -> anyhow::Result<()> {
+async fn start_with(state: &AppState, grace: Duration, connz_page: usize) -> anyhow::Result<()> {
     let node_states = bucket(&state.nats, &state.subject_prefix).await?;
     let mut nats_connection = state.nats_connection.subscribe();
     let mut follower = Follower {
         state: state.clone(),
         node_states,
         grace,
+        connz_page,
     };
     let initial = {
         let deadline = tokio::time::Instant::now() + STARTUP_SEED_TIMEOUT;
@@ -1753,6 +1785,37 @@ mod tests {
             .collect();
         assert_eq!(got, vec![500, 1000, 2000, 4000, 8000, 8000, 8000]);
         assert!(STARTUP_SEED_TIMEOUT <= Duration::from_secs(20));
+    }
+
+    #[test]
+    fn advisories_of_any_account_have_exactly_four_tokens() {
+        for account in ["ORBIT", "NODE_a"] {
+            for (event, connects) in [("CONNECT", true), ("DISCONNECT", false)] {
+                assert_eq!(
+                    advisory_connects(&format!("$SYS.ACCOUNT.{account}.{event}")),
+                    Some(connects)
+                );
+            }
+        }
+        for malformed in [
+            "",
+            "$SYS.ACCOUNT",
+            "$SYS.ACCOUNT.CONNECT",
+            "$SYS.ACCOUNT..CONNECT",
+            "$SYS.ACCOUNT.*.CONNECT",
+            "$SYS.ACCOUNT.>.CONNECT",
+            "$SYS.ACCOUNT.NODE a.CONNECT",
+            "$SYS.ACCOUNT.NODE_a.",
+            "$SYS.ACCOUNT.NODE_a.CONNECT.",
+            "$SYS.ACCOUNT.NODE_a.CONNECT.x",
+            "$SYS.ACCOUNT.NODE_a.x.CONNECT",
+            "$SYS.ACCOUNT.NODE_a.CONNS",
+            "$SYS.ACCOUNT.NODE_a.connect",
+            "$SYS.SERVER.NODE_a.CONNECT",
+            "x.$SYS.ACCOUNT.NODE_a.CONNECT",
+        ] {
+            assert_eq!(advisory_connects(malformed), None, "{malformed:?}");
+        }
     }
 
     #[test]
@@ -2093,7 +2156,7 @@ mod tests {
         // Connect -> online, offline_since null.
         apply_advisory(
             &state,
-            nats_proto::CONNECT_ADVISORY,
+            "$SYS.ACCOUNT.NODE_n1.CONNECT",
             &connect_payload,
             Duration::from_millis(20),
         )
@@ -2107,7 +2170,7 @@ mod tests {
         // Disconnect -> grace expires -> offline and persisted in SQLite.
         apply_advisory(
             &state,
-            nats_proto::DISCONNECT_ADVISORY,
+            "$SYS.ACCOUNT.NODE_n1.DISCONNECT",
             &disconnect_payload,
             Duration::from_millis(20),
         )
@@ -2137,7 +2200,7 @@ mod tests {
         // Reconnect clears offline_since in SQLite and memory.
         apply_advisory(
             &state,
-            nats_proto::CONNECT_ADVISORY,
+            "$SYS.ACCOUNT.NODE_n1.CONNECT",
             &connect_payload,
             Duration::from_millis(20),
         )
@@ -2180,14 +2243,14 @@ mod tests {
         // Duplicate connect on already-online edge and connect on non-ingress "other" do not trigger.
         apply_advisory(
             &state,
-            nats_proto::CONNECT_ADVISORY,
+            "$SYS.ACCOUNT.NODE_edge.CONNECT",
             &advisory("edge", 1),
             grace,
         )
         .await;
         apply_advisory(
             &state,
-            nats_proto::CONNECT_ADVISORY,
+            "$SYS.ACCOUNT.NODE_edge.CONNECT",
             &advisory("other", 2),
             grace,
         )
@@ -2196,7 +2259,7 @@ mod tests {
         // Disconnect edge and wait past grace -> offline.
         apply_advisory(
             &state,
-            nats_proto::DISCONNECT_ADVISORY,
+            "$SYS.ACCOUNT.NODE_edge.DISCONNECT",
             &advisory("edge", 1),
             grace,
         )
@@ -2206,14 +2269,14 @@ mod tests {
         // Reconnect edge -> triggers once; a second connection while online does not trigger again.
         apply_advisory(
             &state,
-            nats_proto::CONNECT_ADVISORY,
+            "$SYS.ACCOUNT.NODE_edge.CONNECT",
             &advisory("edge", 3),
             grace,
         )
         .await;
         apply_advisory(
             &state,
-            nats_proto::CONNECT_ADVISORY,
+            "$SYS.ACCOUNT.NODE_edge.CONNECT",
             &advisory("edge", 4),
             grace,
         )
@@ -2677,7 +2740,9 @@ mod tests {
             let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
             let live = Live::start(&[("a", &a), ("b", &b)]).await;
             let s = hub(&app, &live, &[("a", &a), ("b", &b)]).await;
-            start_with_grace(&s, Duration::from_secs(2)).await.unwrap();
+            start_with(&s, Duration::from_secs(2), CONNZ_PAGE_LIMIT)
+                .await
+                .unwrap();
             node_updates(&s).await;
 
             // A secondary connection for `a` never brings `a` online.
@@ -2741,7 +2806,7 @@ mod tests {
             let mut again = s.clone();
             again.presence = Presence::default();
             again.node_states = crate::converge::NodeStates::default();
-            start_with_grace(&again, Duration::from_secs(2))
+            start_with(&again, Duration::from_secs(2), CONNZ_PAGE_LIMIT)
                 .await
                 .unwrap();
             assert!(again.presence.is_online("b"));
@@ -2752,18 +2817,167 @@ mod tests {
             );
         }
 
-        fn pre_pr_authorization(keys: &crate::nats_auth::Keys) -> String {
+        /// Whether Hub tracks exactly one connection of `node`, on the broker `server_id`.
+        fn tracked_on(p: &Presence, node: &str, server_id: &str) -> bool {
+            p.nodes.read().unwrap().get(node).is_some_and(|seen| {
+                seen.online
+                    && seen.connections.len() == 1
+                    && seen.connections.iter().all(|c| c.server_id == server_id)
+            })
+        }
+
+        /// Hub seeds, follows and awaits a node in its own account as it does one in `ORBIT`, with their connections past
+        /// the first `CONNZ` page, and seeds from the restarted broker's own ID after a reconnect.
+        #[laravel::test(app = crate::testing::testing)]
+        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+        async fn live_nats_hub_tracks_nodes_in_every_account(app: Application) {
+            const PAGE: usize = 2;
+            let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
+            let (mut live, authorization) =
+                Live::start_in_accounts(&[("a", &a, "NODE_a"), ("b", &b, nats_proto::ACCOUNT)])
+                    .await;
+            let s = hub(&app, &live, &[("a", &a), ("b", &b)]).await;
+
+            // The Hub's own connections and a secondary one of each node fill the first pages.
+            let _hub = (live.hub_again().await, live.hub_again().await);
+            let _secondary = (
+                connect_secondary(&live, "a", &a).await,
+                connect_secondary(&live, "b", &b).await,
+            );
+            let mut main_a = connect_main(&live, "a", &a).await;
+            let main_b = connect_main(&live, "b", &b).await;
+            let paged = fetch_connz(&live.hub, PAGE).await.unwrap();
+            assert_eq!(paged.len(), 7, "{paged:?}");
+            assert_eq!(
+                paged,
+                fetch_connz(&live.hub, CONNZ_PAGE_LIMIT).await.unwrap()
+            );
+
+            start_with(&s, Duration::from_secs(1), PAGE).await.unwrap();
+            let server = live.hub.server_info().server_id;
+            for node in ["a", "b"] {
+                assert!(tracked_on(&s.presence, node, &server), "{node} is seeded");
+            }
+            assert_eq!(s.presence.nodes.read().unwrap().len(), 2);
+
+            // The advisories follow each node through a disconnect and a connect, and leave the other alone.
+            drop(main_a);
+            until(&s.presence, Duration::from_secs(5), |p| !p.is_online("a")).await;
+            assert!(s.presence.is_online("b"));
+            let key = a.public_key();
+            let absent = await_agent(&live.hub, "a", &key, Duration::from_millis(300)).await;
+            assert!(absent.is_err());
+            let connected;
+            (connected, main_a) = tokio::join!(
+                await_agent(&live.hub, "a", &key, Duration::from_secs(10)),
+                connect_main(&live, "a", &a)
+            );
+            connected.unwrap();
+            until(&s.presence, Duration::from_secs(5), |p| p.is_online("a")).await;
+            drop(main_b);
+            until(&s.presence, Duration::from_secs(5), |p| !p.is_online("b")).await;
+            assert!(s.presence.is_online("a"));
+            let _main_b = connect_main(&live, "b", &b).await;
+            until(&s.presence, Duration::from_secs(5), |p| p.is_online("b")).await;
+
+            live.restart(&authorization).await;
+            let restarted = live.hub.server_info().server_id;
+            assert_ne!(restarted, server);
+            for (node, key) in [("a", &a), ("b", &b)] {
+                await_agent(&live.hub, node, &key.public_key(), Duration::from_secs(20))
+                    .await
+                    .unwrap();
+            }
+            // As the Hub's own client reports its reconnect.
+            s.nats_connection.send_replace((1, true));
+            until(&s.presence, Duration::from_secs(10), |p| {
+                ["a", "b"]
+                    .iter()
+                    .all(|node| tracked_on(p, node, &restarted))
+            })
+            .await;
+            drop(main_a);
+        }
+
+        /// A connection that claims a node's nkey is not that node's Agent until the auth callout admits it.
+        #[tokio::test]
+        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+        async fn live_nats_a_connection_waiting_for_the_callout_is_not_live() {
+            let a = KeyPair::new_user();
+            let live = Live::boot().await;
+            // Takes the callout's requests and answers none.
+            let mut requests = crate::nats_auth::subscribe(&live.hub).await.unwrap();
+            let connecting = async_nats::ConnectOptions::with_nkey(a.seed().unwrap())
+                .name("orbit-agent a")
+                .connect(&live.url);
+            let read = async {
+                requests.next().await.unwrap();
+                fetch_connz(&live.hub, CONNZ_PAGE_LIMIT).await.unwrap()
+            };
+            let connections = tokio::select! {
+                connections = read => connections,
+                _ = connecting => panic!("the connection was answered without the callout"),
+            };
+            assert_eq!(connections.len(), 1, "{connections:?}");
+            assert_ne!(connections[0].1, a.public_key());
+        }
+
+        /// A Hub rolled back to a release that knows only `ORBIT` gets each of its advisories once and none of another
+        /// account, and still reads `ORBIT`'s connections.
+        #[tokio::test]
+        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+        async fn live_nats_an_orbit_only_hub_gets_each_advisory_once() {
+            let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
+            let (live, _) =
+                Live::start_in_accounts(&[("a", &a, "NODE_a"), ("b", &b, nats_proto::ACCOUNT)])
+                    .await;
+            let mut every = live
+                .hub
+                .subscribe(nats_proto::ACCOUNT_ADVISORY_WILDCARD)
+                .await
+                .unwrap();
+            let mut orbit = live.hub.subscribe("$SYS.ACCOUNT.ORBIT.*").await.unwrap();
+            // The broker answers after it has taken the subscriptions sent before.
+            let connz = live
+                .hub
+                .request(nats_proto::ACCOUNT_CONNZ, "{}".into())
+                .await
+                .unwrap();
+            let connz: SystemReply<ConnzData> = serde_json::from_slice(&connz.payload).unwrap();
+            assert!(!connz.data.unwrap().connections.is_empty());
+
+            drop(connect_main(&live, "b", &b).await);
+            drop(connect_main(&live, "a", &a).await);
+            let subjects = async |messages: &mut async_nats::Subscriber| {
+                let mut subjects = Vec::new();
+                while let Ok(Some(message)) =
+                    tokio::time::timeout(Duration::from_secs(1), messages.next()).await
+                {
+                    subjects.push(message.subject.to_string());
+                }
+                subjects.sort();
+                subjects
+            };
+            let of = |account: &str| {
+                ["CONNECT", "DISCONNECT"].map(|event| format!("$SYS.ACCOUNT.{account}.{event}"))
+            };
+            assert_eq!(subjects(&mut orbit).await, of("ORBIT"));
+            assert_eq!(
+                subjects(&mut every).await,
+                [of("NODE_a"), of("ORBIT")].concat()
+            );
+        }
+
+        fn authorization_without_connz(keys: &crate::nats_auth::Keys) -> String {
             let auth = keys.authorization();
             format!(
                 "system_account: SYS\n\
                  accounts {{\n\
                    SYS {{ exports: [\n\
-                     {{ service: \"$SYS.REQ.SERVER.*.CONNZ\", accounts: [ORBIT] }}\n\
                      {{ service: \"$SYS.REQ.SERVER.*.KICK\", accounts: [ORBIT] }}\n\
                    ] }}\n\
                    ORBIT {{ jetstream: enabled, users: [ {{ nkey: {}, allowed_connection_types: [ STANDARD ] }} ]\n\
                      imports: [\n\
-                       {{ service: {{ account: SYS, subject: \"$SYS.REQ.SERVER.*.CONNZ\" }} }}\n\
                        {{ service: {{ account: SYS, subject: \"$SYS.REQ.SERVER.*.KICK\" }} }}\n\
                      ]\n\
                    }}\n\
@@ -2775,17 +2989,17 @@ mod tests {
             )
         }
 
-        /// Starting Hub against a broker still running the pre-PR authorization (without
-        /// `$SYS.REQ.ACCOUNT.ORBIT.CONNZ` or `$SYS.ACCOUNT.ORBIT.*` exports) retries briefly and
+        /// Starting Hub against a broker whose authorization exports no `CONNZ` retries briefly and
         /// returns an error within ~20 s so `/health` fails and the release rolls back to the
         /// previous Hub instead of booting with every node offline.
         #[laravel::test(app = crate::testing::testing)]
         #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-        async fn live_nats_hub_start_fails_within_budget_on_pre_pr_broker(app: Application) {
+        async fn live_nats_hub_start_fails_within_budget_without_connz(app: Application) {
             let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
             let keys = crate::nats_auth::tests::keys();
-            let pre_pr_auth = pre_pr_authorization(&keys);
-            let live = Live::start_with_authorization(&[("a", &a), ("b", &b)], &pre_pr_auth).await;
+            let without_connz = authorization_without_connz(&keys);
+            let live =
+                Live::start_with_authorization(&[("a", &a), ("b", &b)], &without_connz).await;
             let s = hub(&app, &live, &[("a", &a), ("b", &b)]).await;
 
             let _main_b = connect_main(&live, "b", &b).await;
@@ -2805,7 +3019,7 @@ mod tests {
             );
         }
 
-        /// When `$SYS.REQ.ACCOUNT.ORBIT.CONNZ` becomes available after a short delay during
+        /// When `$SYS.REQ.SERVER.<server_id>.CONNZ` becomes available after a short delay during
         /// startup (e.g. a concurrent broker reload), `presence::start` retries, returns `Ok(())`,
         /// seeds already-connected nodes from CONNZ, and receives subsequent connect advisories.
         #[laravel::test(app = crate::testing::testing)]
@@ -2813,8 +3027,9 @@ mod tests {
         async fn live_nats_hub_start_retries_and_seeds_when_connz_recovers(app: Application) {
             let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
             let keys = crate::nats_auth::tests::keys();
-            let pre_pr_auth = pre_pr_authorization(&keys);
-            let live = Live::start_with_authorization(&[("a", &a), ("b", &b)], &pre_pr_auth).await;
+            let without_connz = authorization_without_connz(&keys);
+            let live =
+                Live::start_with_authorization(&[("a", &a), ("b", &b)], &without_connz).await;
             let s = hub(&app, &live, &[("a", &a), ("b", &b)]).await;
 
             // Connect `b` before Hub starts so CONNZ seeding after the reload picks it up.

@@ -636,7 +636,12 @@ struct Held {
     until: tokio::time::Instant,
 }
 
-/// One Instance's observations in stream order.
+/// Whose observations a [`Lane`] holds: the node that published them, from the subject NATS lets only that node publish
+/// on, and the Instance they name. A node may name any Instance, so another node's observations never hold up, or stand
+/// in for, those of the node the Instance is on.
+type LaneKey = (String, u64);
+
+/// One Instance's observations from one node, in stream order.
 struct Lane<M> {
     /// An observation of this Instance is being delivered.
     applying: bool,
@@ -662,22 +667,29 @@ impl<M> Lane<M> {
 }
 
 struct PendingObservation<M> {
+    node: String,
     sequence: u64,
     deliveries: i64,
     message: M,
     observation: conn::Observation,
 }
 
-fn next_hold_deadline<M>(lanes: &HashMap<u64, Lane<M>>) -> Option<tokio::time::Instant> {
+impl<M> PendingObservation<M> {
+    fn lane(&self) -> LaneKey {
+        (self.node.clone(), self.observation.instance_id)
+    }
+}
+
+fn next_hold_deadline<M>(lanes: &HashMap<LaneKey, Lane<M>>) -> Option<tokio::time::Instant> {
     lanes
         .values()
         .filter_map(|lane| lane.held.map(|held| held.until))
         .min()
 }
 
-/// Reads `messages` until the stream ends or returns a fatal pull error. Each Instance's
+/// Reads `messages` until the stream ends or returns a fatal pull error. Each [`LaneKey`]'s
 /// observations are delivered one at a time in stream order; an observation that must come back
-/// holds back later observations of its Instance up to `held_timeout` so an evicted sequence can
+/// holds back later observations of its lane up to `held_timeout` so an evicted sequence can
 /// never deadlock the lane. `settled` is called after each observation was answered.
 async fn relay_with<M, E, C, D, F>(
     mut messages: impl futures::Stream<Item = Result<M, E>> + Unpin,
@@ -694,16 +706,16 @@ where
     F: Future<Output = anyhow::Result<bool>>,
 {
     let mut applying = FuturesUnordered::new();
-    let mut lanes = HashMap::<u64, Lane<M>>::new();
+    let mut lanes = HashMap::<LaneKey, Lane<M>>::new();
     let mut started = HashSet::new();
     let apply = |pending| apply_observation(pending, &deliver);
     loop {
         let next_expiry = next_hold_deadline(&lanes);
         tokio::select! {
-            Some((instance, sequence, outcome)) = applying.next() => {
+            Some((key, sequence, outcome)) = applying.next() => {
                 settled();
                 started.remove(&sequence);
-                let Entry::Occupied(mut lane) = lanes.entry(instance) else { continue };
+                let Entry::Occupied(mut lane) = lanes.entry(key) else { continue };
                 let lane_state = lane.get_mut();
                 lane_state.applying = false;
                 if outcome == Settle::Redeliver {
@@ -727,19 +739,21 @@ where
                 }
             } => {
                 let now = tokio::time::Instant::now();
-                let expired: Vec<u64> = lanes
+                let expired: Vec<LaneKey> = lanes
                     .iter()
-                    .filter_map(|(instance, lane)| {
+                    .filter_map(|(key, lane)| {
                         lane.held
                             .filter(|held| held.until <= now)
-                            .map(|_| *instance)
+                            .map(|_| key.clone())
                     })
                     .collect();
-                for instance in expired {
-                    let Entry::Occupied(mut lane) = lanes.entry(instance) else { continue };
+                for key in expired {
+                    let (node, instance) = key.clone();
+                    let Entry::Occupied(mut lane) = lanes.entry(key) else { continue };
                     let lane_state = lane.get_mut();
                     if let Some(held) = lane_state.held.take() {
                         tracing::warn!(
+                            %node,
                             instance,
                             sequence = held.sequence,
                             "held Conn observation missed redelivery window; releasing lane"
@@ -777,7 +791,7 @@ where
                 if started.contains(&pending.sequence) {
                     continue;
                 }
-                let lane = lanes.entry(pending.observation.instance_id).or_default();
+                let lane = lanes.entry(pending.lane()).or_default();
                 if lane.held.is_some_and(|held| held.sequence == pending.sequence) {
                     lane.held = None;
                 } else if let Some(queued) = lane.queue.iter_mut().find(|queued| queued.sequence == pending.sequence) {
@@ -806,8 +820,14 @@ async fn pending_observation<M: Delivery>(message: M) -> Option<PendingObservati
             return None;
         }
     };
+    let Some(node) = message.subject().split('.').nth(2).map(str::to_owned) else {
+        tracing::warn!("Conn observation on a subject without a node terminated");
+        settle_logged(&message, Verdict::Term).await;
+        return None;
+    };
     match message.position() {
         Ok((sequence, deliveries)) => Some(PendingObservation {
+            node,
             sequence,
             deliveries,
             message,
@@ -821,18 +841,20 @@ async fn pending_observation<M: Delivery>(message: M) -> Option<PendingObservati
     }
 }
 
-/// Delivers one observation to the extensions while keeping it alive, and settles it. Answers its Instance, its
+/// Delivers one observation to the extensions while keeping it alive, and settles it. Answers its lane, its
 /// sequence and how it was settled.
 async fn apply_observation<M, D, F>(
     pending: PendingObservation<M>,
     deliver: &D,
-) -> (u64, u64, Settle)
+) -> (LaneKey, u64, Settle)
 where
     M: Delivery,
     D: Fn(String, conn::Observation) -> F,
     F: Future<Output = anyhow::Result<bool>>,
 {
+    let key = pending.lane();
     let PendingObservation {
+        node,
         sequence,
         deliveries,
         message,
@@ -840,24 +862,19 @@ where
     } = pending;
     let instance = observation.instance_id;
     let event = observation.event_id.clone();
-    let taken = match message.subject().split('.').nth(2).map(str::to_owned) {
-        Some(node) => {
-            let delivered =
-                with_progress_ack(&message, OBSERVATION_ACK_WAIT, deliver(node, observation)).await;
-            delivered.unwrap_or_else(|error| {
-                tracing::warn!(%error, instance, %event, "Conn observation delivery failed");
-                false
-            })
-        }
-        None => true,
-    };
+    let delivered =
+        with_progress_ack(&message, OBSERVATION_ACK_WAIT, deliver(node, observation)).await;
+    let taken = delivered.unwrap_or_else(|error| {
+        tracing::warn!(%error, instance, %event, "Conn observation delivery failed");
+        false
+    });
     let settled = settle(taken, deliveries);
     let verdict = match settled {
         Settle::Acknowledge => Verdict::Ack,
         Settle::Redeliver => Verdict::Nak(REDELIVER_AFTER),
     };
     settle_logged(&message, verdict).await;
-    (instance, sequence, settled)
+    (key, sequence, settled)
 }
 
 /// What the relay does with an observation after the extensions saw it.
@@ -1067,9 +1084,18 @@ mod tests {
 
     /// The `deliveries`th delivery of stream message `sequence`, and the acknowledgements sent for it.
     fn delivery(sequence: u64, deliveries: i64, payload: Vec<u8>) -> (Fake, Recorder) {
+        delivery_from("node-1", sequence, deliveries, payload)
+    }
+
+    fn delivery_from(
+        node: &str,
+        sequence: u64,
+        deliveries: i64,
+        payload: Vec<u8>,
+    ) -> (Fake, Recorder) {
         let acks = Recorder::default();
         let fake = Fake {
-            subject: "orbit.conn.node-1.observation".into(),
+            subject: conn::observation_subject("orbit", node),
             payload,
             sequence,
             deliveries,
@@ -1112,8 +1138,7 @@ mod tests {
             receive,
             held_timeout,
             |err: &String| jetstream::classify_status_text(err),
-            move |node, observation| {
-                assert_eq!(node, "node-1");
+            move |_, observation| {
                 let log = Arc::clone(&log);
                 let answers = Arc::clone(&answers);
                 async move {
@@ -1184,6 +1209,34 @@ mod tests {
             .expect("the relay ends with its subscription")
             .unwrap()
             .unwrap();
+    }
+
+    /// Two nodes that name the same Instance have a lane each: one node's refused observation holds back its own later
+    /// one, never the other node's.
+    #[tokio::test]
+    async fn two_nodes_naming_one_instance_have_a_lane_each() {
+        let (send, seen, relay) = relay_with(|event, _| Ok(event != "refused"));
+        let from = |node, sequence, event: &str| {
+            let payload = serde_json::to_vec(&observation(7, event)).unwrap();
+            delivery_from(node, sequence, 1, payload)
+        };
+        let (refused, refused_acks) = from("node-2", 1, "refused");
+        let (held, held_acks) = from("node-2", 2, "held");
+        let (real, real_acks) = from("node-1", 3, "real");
+        send.unbounded_send(Ok(refused)).unwrap();
+        until("node-2's observation is refused", || {
+            refused_acks.sent() == [Sent::Nak(Some(REDELIVER_AFTER))]
+        })
+        .await;
+        send.unbounded_send(Ok(held)).unwrap();
+        send.unbounded_send(Ok(real)).unwrap();
+        until("node-1's observation is delivered", || {
+            real_acks.sent() == [Sent::Ack]
+        })
+        .await;
+        assert!(held_acks.sent().is_empty());
+        assert_eq!(*seen.lock().unwrap(), ["refused", "real"]);
+        relay.abort();
     }
 
     /// A database or NATS failure while delivering one observation sends it back later; it never ends the relay. A

@@ -4,8 +4,8 @@ The `conn_events` step (`step_ops/conn_event_path.py`) runs this file as `python
 inner `gateway` guest of a fan-out clone. It reads nothing but the stream `<PREFIX>_CONN_OBSERVATIONS`, the
 limits-retained stream every Orbit Agent publishes its observations to and Hub's tasks extension consumes, and prints one
 JSON document: the stream's first and last sequence and, oldest first, each observation of the Instance as
-`{seq, event_id, type, thread_id, request_id, run_id}`. Each observation is stored once per event ID: the Orbit Agent
-publishes it with the `Nats-Msg-Id` `<subject>:<instance>:<event ID>`.
+`{seq, event_id, type, thread_id, request_id, run_id}`. The Orbit Agent relays each event ID once while it runs,
+without a `Nats-Msg-Id`; a retry after a lost store confirmation can store one twice.
 
 Read only: `$JS.API.STREAM.INFO` and `$JS.API.STREAM.MSG.GET` leave the stream and Hub's consumer as they are.
 

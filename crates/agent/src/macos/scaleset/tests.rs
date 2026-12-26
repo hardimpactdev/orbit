@@ -6732,7 +6732,7 @@ async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap
         }
     }
     impl ReceiptSink for MemReceipts {
-        async fn publish_receipt(&self, receipt: &Receipt, _fresh: bool) -> bool {
+        async fn publish_receipt(&self, receipt: &Receipt) -> bool {
             self.0.lock().unwrap().push(receipt.clone());
             true
         }

@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_nats::jetstream;
+pub use orbit_proto::jetstream::ACK_WAIT;
 use orbit_proto::jetstream::{
-    Acknowledge, ConsumerPull, PullBackoff, PullSource, Verdict, publish_stored,
-    pull_on_demand_with_backoff, receipt_headers, settle,
+    Acknowledge, DirectPull, PULL_RETRY_INITIAL, PullBackoff, PullSource, Verdict, publish_stored,
+    pull_on_demand_with_backoff, settle,
 };
 use orbit_proto::seal::SealKey;
 use orbit_proto::{
@@ -22,7 +23,8 @@ use orbit_proto::{
 
 use crate::journal::{Answered, Journal, Recall, answer};
 
-/// How long the agent waits before looking for its durable consumer again; the Hub creates it.
+/// The longest wait before the agent pulls from its durable consumer again after a failed pull, such as while the Hub
+/// has not made the consumer yet.
 const CONSUMER_WAIT: Duration = Duration::from_secs(2);
 /// Orders running concurrently per node.
 pub const ORDER_SLOTS: usize = stream::ORDER_SLOTS;
@@ -83,7 +85,7 @@ impl OrderDelivery for jetstream::Message {
 
 /// Stores a finished order's receipt durably (JetStream in production, a recording stub in tests).
 pub trait ReceiptSink: Send + Sync {
-    fn publish_receipt(&self, receipt: &Receipt, fresh: bool) -> impl Future<Output = bool> + Send;
+    fn publish_receipt(&self, receipt: &Receipt) -> impl Future<Output = bool> + Send;
 }
 
 /// Publishes receipts onto `<prefix>.agent.<node>.receipts` in JetStream.
@@ -101,18 +103,12 @@ impl JetStreamReceipts {
 }
 
 impl ReceiptSink for JetStreamReceipts {
-    async fn publish_receipt(&self, receipt: &Receipt, fresh: bool) -> bool {
+    async fn publish_receipt(&self, receipt: &Receipt) -> bool {
         let Ok(body) = serde_json::to_vec(receipt) else {
             return false;
         };
         let subject = subject::receipts(&self.prefix, &self.node);
-        publish_stored(
-            &self.js,
-            subject,
-            receipt_headers(&receipt.order, fresh),
-            body,
-        )
-        .await
+        publish_stored(&self.js, subject, body).await
     }
 }
 
@@ -270,7 +266,7 @@ where
         let receipt_tries = self.handler.receipt_tries(after.as_ref()).max(1);
         let retry_wait = self.handler.retry_wait();
         if !retry(receipt_tries, retry_wait, || {
-            self.receipts.publish_receipt(&receipt, fresh)
+            self.receipts.publish_receipt(&receipt)
         })
         .await
         {
@@ -329,36 +325,26 @@ where
 }
 
 impl<H: OrderHandler> OrderConsumer<H, JetStreamReceipts> {
-    /// Waits for this node's durable JetStream orders consumer and pulls orders on demand until
-    /// a fatal consumer or connection error ends the loop.
-    pub async fn run(self: Arc<Self>, js: &jetstream::Context, prefix: &str) -> anyhow::Result<()> {
-        let consumer_name = stream::node_consumer(&self.node);
-        let orders_stream = stream::orders(prefix);
-        let mut waited = false;
-        let mut consumer: jetstream::consumer::PullConsumer = loop {
-            match js
-                .get_consumer_from_stream(&consumer_name, &orders_stream)
-                .await
-            {
-                Ok(consumer) => break consumer,
-                Err(err) => {
-                    if !waited {
-                        tracing::info!(
-                            %err,
-                            consumer = %consumer_name,
-                            "waiting for the Hub to make this node's consumer"
-                        );
-                        waited = true;
-                    }
-                    tokio::time::sleep(CONSUMER_WAIT).await;
-                }
-            }
-        };
-        let ack_wait = consumer.info().await?.config.ack_wait;
-        tracing::info!(consumer = %consumer_name, ?ack_wait, "pulling orders");
-        let mut source = ConsumerPull::new(consumer);
-        self.run_source(&mut source, ack_wait, PullBackoff::default_pull())
-            .await
+    /// Pulls orders on demand from this node's durable JetStream consumer until a fatal consumer or connection error
+    /// ends the loop. The Hub makes the consumer; until it has, each pull fails and is tried again.
+    ///
+    /// `ack_wait` is the consumer's acknowledgement wait: [`ACK_WAIT`] on every consumer the Hub makes, so the agent
+    /// does not ask the server for it.
+    pub async fn run(
+        self: Arc<Self>,
+        js: &jetstream::Context,
+        prefix: &str,
+        ack_wait: Duration,
+    ) -> anyhow::Result<()> {
+        let consumer = stream::node_consumer(&self.node);
+        tracing::info!(%consumer, ?ack_wait, "pulling orders");
+        let mut source = DirectPull::new(js.clone(), &stream::orders(prefix), &consumer);
+        self.run_source(
+            &mut source,
+            ack_wait,
+            PullBackoff::new(PULL_RETRY_INITIAL, CONSUMER_WAIT),
+        )
+        .await
     }
 }
 
@@ -397,6 +383,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::test_nats::Nats;
 
     #[test]
     fn finalized_instance_check_redacts_project_and_deliverable_output() {
@@ -463,7 +450,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeReceipts {
         succeed: Arc<AtomicBool>,
-        published: Arc<Mutex<Vec<(Receipt, bool)>>>,
+        published: Arc<Mutex<Vec<Receipt>>>,
     }
 
     impl FakeReceipts {
@@ -476,11 +463,8 @@ mod tests {
     }
 
     impl ReceiptSink for FakeReceipts {
-        async fn publish_receipt(&self, receipt: &Receipt, fresh: bool) -> bool {
-            self.published
-                .lock()
-                .unwrap()
-                .push((receipt.clone(), fresh));
+        async fn publish_receipt(&self, receipt: &Receipt) -> bool {
+            self.published.lock().unwrap().push(receipt.clone());
             self.succeed.load(Ordering::SeqCst)
         }
     }
@@ -706,132 +690,144 @@ mod tests {
         assert!(!should_stop_self(action::PING, &ok));
     }
 
+    /// The order loop of an agent that may not ask for consumer or stream information, as in an account without
+    /// JetStream. It starts before the Hub made its consumer, handles one order, reconnects and handles another,
+    /// without one refused request. Another node used each order's id as its `Nats-Msg-Id` first; the receipts are
+    /// stored all the same.
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_on_demand_order_consumer_handles_and_double_acks() {
-        use futures::StreamExt as _;
-
-        struct KillOnDrop(std::process::Child);
-        impl Drop for KillOnDrop {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-
-        let binary = std::env::var("ORBIT_TEST_NATS_SERVER")
-            .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
-        let dir = tempfile::tempdir().unwrap();
-        let ports = dir.path().join("ports");
-        std::fs::create_dir(&ports).unwrap();
-        let _server = KillOnDrop(
-            std::process::Command::new(binary)
-                .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
-                .arg(dir.path().join("js"))
-                .arg("--ports_file_dir")
-                .arg(&ports)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        let mut url = None;
-        for _ in 0..100 {
-            url = std::fs::read_dir(&ports)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .find_map(|entry| {
-                    let ports: serde_json::Value =
-                        serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
-                    ports["nats"][0].as_str().map(str::to_owned)
-                });
-            if url.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let url = url.expect("nats-server wrote no ports file");
-
+    async fn live_nats_the_order_loop_needs_no_consumer_info_and_no_message_id_suppresses_a_receipt()
+     {
+        let nats = Nats::start_with(
+            r#"authorization { users: [
+                { user: hub, password: hub }
+                { user: agent, password: agent, permissions: { publish: {
+                    allow: ">", deny: ["$JS.API.CONSUMER.INFO.>", "$JS.API.STREAM.INFO.>"] } } }
+            ] }"#,
+        )
+        .await;
+        let as_user = |name: &str| {
+            async_nats::ConnectOptions::with_user_and_password(name.into(), name.into())
+        };
         let (prefix, node) = ("orbit", "n1");
-        let client = async_nats::connect(&url).await.unwrap();
-        let js = jetstream::new(client.clone());
+        let js = jetstream::new(as_user("hub").connect(&nats.url).await.unwrap());
+        let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let agent = as_user("agent")
+            .event_callback(move |event| {
+                let _ = events.send(event);
+                async {}
+            })
+            .connect(&nats.url)
+            .await
+            .unwrap();
+
+        let journal_dir = tempfile::tempdir().unwrap();
+        let key = Arc::new(SealKey::generate());
+        let agent_js = jetstream::new(agent.clone());
+        let consumer = Arc::new(OrderConsumer {
+            node: node.into(),
+            journal: Journal::open(journal_dir.path()).unwrap(),
+            seal: Arc::clone(&key),
+            receipts: JetStreamReceipts::new(agent_js.clone(), prefix.into(), node.into()),
+            handler: TestHandler::default(),
+        });
+        let runner = tokio::spawn({
+            let consumer = Arc::clone(&consumer);
+            async move { consumer.run(&agent_js, prefix, ACK_WAIT).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!runner.is_finished(), "a missing consumer ends no loop");
+
         let queue = |name: String, subject: String| jetstream::stream::Config {
             name,
             subjects: vec![subject],
             retention: jetstream::stream::RetentionPolicy::WorkQueue,
             ..Default::default()
         };
-        let orders_stream = js
+        let orders = js
             .create_stream(queue(stream::orders(prefix), subject::orders_all(prefix)))
             .await
             .unwrap();
-        js.create_stream(queue(
-            stream::receipts(prefix),
-            subject::receipts_all(prefix),
-        ))
-        .await
-        .unwrap();
-        orders_stream
+        let receipts = js
+            .create_stream(queue(
+                stream::receipts(prefix),
+                subject::receipts_all(prefix),
+            ))
+            .await
+            .unwrap();
+        let mut pulled = orders
             .create_consumer(jetstream::consumer::pull::Config {
                 durable_name: Some(stream::node_consumer(node)),
                 filter_subject: subject::orders(prefix, node),
                 ack_policy: jetstream::consumer::AckPolicy::Explicit,
-                ack_wait: Duration::from_secs(5),
+                ack_wait: ACK_WAIT,
                 max_ack_pending: stream::ORDER_ACK_PENDING,
                 ..Default::default()
             })
             .await
             .unwrap();
-        let mut receipts = client
-            .subscribe(subject::receipts(prefix, node))
+
+        for id in ["op.live.0", "op.live.1"] {
+            let mut forged = async_nats::HeaderMap::new();
+            forged.insert("Nats-Msg-Id", id);
+            js.publish_with_headers(subject::receipts(prefix, "n2"), forged, "forged".into())
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            js.publish(
+                subject::orders(prefix, node),
+                sealed_payload(id, action::PING, &key).into(),
+            )
+            .await
+            .unwrap()
             .await
             .unwrap();
-        client.flush().await.unwrap();
-
-        let journal_dir = tempfile::tempdir().unwrap();
-        let key = Arc::new(SealKey::generate());
-        let consumer = Arc::new(OrderConsumer {
-            node: node.into(),
-            journal: Journal::open(journal_dir.path()).unwrap(),
-            seal: Arc::clone(&key),
-            receipts: JetStreamReceipts::new(js.clone(), prefix.into(), node.into()),
-            handler: TestHandler::default(),
-        });
-        let runner = tokio::spawn({
-            let consumer = Arc::clone(&consumer);
-            let js = js.clone();
-            async move { consumer.run(&js, prefix).await }
-        });
-
-        js.publish(
-            subject::orders(prefix, node),
-            sealed_payload("op.live.0", action::PING, &key).into(),
-        )
-        .await
-        .unwrap()
-        .await
-        .unwrap();
-
-        let msg = tokio::time::timeout(Duration::from_secs(10), receipts.next())
-            .await
-            .expect("receipt arrives")
-            .unwrap();
-        let receipt: Receipt = serde_json::from_slice(&msg.payload).unwrap();
-        assert_eq!(receipt.order, "op.live.0");
-        assert!(receipt.result.ok);
-
-        let mut pull_consumer: jetstream::consumer::PullConsumer = js
-            .get_consumer_from_stream(stream::node_consumer(node), stream::orders(prefix))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while pull_consumer.info().await.unwrap().num_ack_pending != 0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            let settled = async {
+                loop {
+                    let info = pulled.info().await.unwrap();
+                    if (info.num_pending, info.num_ack_pending) == (0, 0) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), settled)
+                .await
+                .expect("the order is acknowledged");
+            let stored = receipts
+                .get_last_raw_message_by_subject(&subject::receipts(prefix, node))
+                .await
+                .unwrap();
+            let receipt: Receipt = serde_json::from_slice(&stored.payload).unwrap();
+            assert_eq!(receipt.order, id, "the receipt was suppressed");
+            assert!(receipt.result.ok);
+            assert!(stored.headers.get("Nats-Msg-Id").is_none());
+            if id == "op.live.0" {
+                while seen.try_recv().is_ok_and(|event| {
+                    assert!(
+                        !matches!(event, async_nats::Event::ServerError(_)),
+                        "{event}"
+                    );
+                    true
+                }) {}
+                agent.force_reconnect().await.unwrap();
+                let connected = async {
+                    while !matches!(seen.recv().await, Some(async_nats::Event::Connected)) {}
+                };
+                tokio::time::timeout(Duration::from_secs(5), connected)
+                    .await
+                    .expect("the agent reconnects");
             }
-        })
-        .await
-        .expect("order was double-acked");
+        }
+        agent.flush().await.unwrap();
+        while let Ok(event) = seen.try_recv() {
+            assert!(
+                !matches!(event, async_nats::Event::ServerError(_)),
+                "{event}"
+            );
+        }
+        assert_eq!(consumer.handler.runs.load(Ordering::SeqCst), 2);
         runner.abort();
     }
 }

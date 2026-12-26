@@ -1,7 +1,7 @@
 //! NATS authentication (Orbit's ADR 0271 auth callout, with per-node nkeys instead of the
 //! WireGuard address). `nats-server` admits only the Hub's own nkey user directly and hands
 //! every other connection to the Hub's auth callout. A node signs the server's nonce with
-//! its nkey and receives a user JWT scoped to that node's subjects for an hour.
+//! its nkey and receives a user JWT scoped to that node's subjects for about an hour.
 //!
 //! WebSocket clients present a peer-bound grant from `POST /api/v1/realtime/auth` and may only
 //! subscribe to fleet events and, for a profile grant, their profile's events. Replay grants also
@@ -32,9 +32,13 @@ pub const ACCOUNT: &str = orbit_proto::nats::ACCOUNT;
 const AUTH_SUBJECT: &str = "$SYS.REQ.USER.AUTH";
 const SERVER_REQUEST: &str = orbit_proto::nats::SERVER_REQUEST;
 
-/// How long a node's user JWT lasts. The server then disconnects it and its reconnect asks the
-/// callout again, so a removed node or a rotated key loses the bus within this time.
+/// How long a node's user JWT lasts, give or take [`LIFETIME_JITTER_SECS`]. The server then disconnects it and its
+/// reconnect asks the callout again, so a removed node or a rotated key loses the bus within this time.
 pub const LIFETIME_SECS: i64 = 3600;
+
+/// The most a node's user JWT lasts longer or shorter than [`LIFETIME_SECS`]. A broker restart makes every node
+/// authenticate at once; without the spread they would all expire and reconnect together every hour after it.
+const LIFETIME_JITTER_SECS: i64 = 5 * 60;
 
 const REALTIME_GRANT_SECS: i64 = 15 * 60;
 
@@ -345,6 +349,13 @@ fn signed(nkey: &str, sig: &str, nonce: &str) -> bool {
     key.key_pair_type() == KeyPairType::User && key.verify(nonce.as_bytes(), &sig).is_ok()
 }
 
+/// How long the next node's user JWT lasts, in seconds: evenly random within [`LIFETIME_JITTER_SECS`] of
+/// [`LIFETIME_SECS`].
+fn node_lifetime() -> i64 {
+    let random = getrandom::u32().expect("the OS provides randomness");
+    LIFETIME_SECS - LIFETIME_JITTER_SECS + i64::from(random) % (2 * LIFETIME_JITTER_SECS + 1)
+}
+
 fn base64url_json(value: &Value) -> String {
     URL_SAFE_NO_PAD.encode(value.to_string())
 }
@@ -367,14 +378,22 @@ fn jwt(issuer: &KeyPair, mut claims: Value) -> String {
 }
 
 impl Keys {
-    /// A user JWT for the connection `user_nkey` in [`ACCOUNT`] with the permissions of who it proved to be.
-    fn user_jwt(&self, user_nkey: &str, prefix: &str, who: &Admitted, now: i64) -> String {
+    /// A user JWT for the connection `user_nkey` in [`ACCOUNT`] with the permissions of who it proved to be. A node's
+    /// lasts `node_lifetime` seconds; a realtime one ends with its grant.
+    fn user_jwt(
+        &self,
+        user_nkey: &str,
+        prefix: &str,
+        who: &Admitted,
+        now: i64,
+        node_lifetime: i64,
+    ) -> String {
         let (name, (publish, subscribe), responses, expires_at) = match who {
             Admitted::Node(node, websocket) => (
                 format!("node-{node}"),
                 node_permissions(prefix, node, *websocket),
                 Some(NODE_RESPONSES),
-                now + LIFETIME_SECS,
+                now + node_lifetime,
             ),
             Admitted::Realtime {
                 node,
@@ -447,6 +466,7 @@ impl Keys {
             prefix,
             &request(req.as_bytes()).expect("readable auth request"),
             chrono::Utc::now().timestamp(),
+            node_lifetime(),
             async |key: String| {
                 db::node_by_nats_key(&key)
                     .await
@@ -523,12 +543,14 @@ where
         .ok_or("nats.node_unknown")
 }
 
-/// The callout's signed answer to a parsed authorization request.
+/// The callout's signed answer to a parsed authorization request. An admitted node's user JWT lasts `node_lifetime`
+/// seconds from `now`.
 async fn authorize<F, Fut>(
     keys: &Keys,
     prefix: &str,
     req: &Request,
     now: i64,
+    node_lifetime: i64,
     node_for: F,
     realtime_allowed: impl AsyncFnOnce(&RealtimeGrant) -> bool,
 ) -> String
@@ -539,7 +561,7 @@ where
     let answer = match identify(req, keys, prefix, now, node_for, realtime_allowed).await {
         Ok(who) => {
             tracing::debug!(?who, "NATS connection admitted");
-            Ok(keys.user_jwt(&req.user_nkey, prefix, &who, now))
+            Ok(keys.user_jwt(&req.user_nkey, prefix, &who, now, node_lifetime))
         }
         Err(error) => {
             tracing::warn!(error, "NATS connection refused");
@@ -627,7 +649,6 @@ struct SystemError {
 
 #[derive(Serialize)]
 struct ConnectionQuery<'a> {
-    acc: &'a str,
     auth: bool,
     user: &'a str,
     limit: usize,
@@ -703,7 +724,7 @@ async fn disconnect(state: &AppState, users: &[String]) -> anyhow::Result<()> {
     drop(claim_realtime_admission(state).await);
     let mut errors = Vec::new();
     for user in users {
-        if let Err(error) = disconnect_user(state, user).await {
+        if let Err(error) = disconnect_user(state, user, KICK_PAGE).await {
             errors.push(format!("{user}: {error}"));
         }
     }
@@ -711,16 +732,20 @@ async fn disconnect(state: &AppState, users: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn disconnect_user(state: &AppState, username: &str) -> anyhow::Result<()> {
+/// How many connections one `CONNZ` request of a revocation lists.
+const KICK_PAGE: usize = 128;
+
+/// Ends every connection of `username`, whichever account it is in, listing them `page` at a time.
+async fn disconnect_user(state: &AppState, username: &str, page: usize) -> anyhow::Result<()> {
     let server = state.nats.server_info().server_id;
     anyhow::ensure!(!server.is_empty(), "NATS server is not connected");
     let server_subject = format!("{SERVER_REQUEST}.{server}");
     kick_connections(
+        page,
         |limit| {
             let subject = format!("{server_subject}.CONNZ");
             async move {
                 let query = ConnectionQuery {
-                    acc: ACCOUNT,
                     auth: true,
                     user: username,
                     limit,
@@ -754,6 +779,7 @@ async fn disconnect_user(state: &AppState, username: &str) -> anyhow::Result<()>
 }
 
 async fn kick_connections<List, KickResult>(
+    page: usize,
     connections: impl Fn(usize) -> List,
     kick: impl Fn(u64) -> KickResult,
 ) -> anyhow::Result<()>
@@ -765,7 +791,7 @@ where
     loop {
         // Fetch from the start each time. Connections may disappear between queries, including
         // a failed request whose kick took effect. Expand past any failures still on the list.
-        let limit = 128 + failures.len();
+        let limit = page + failures.len();
         let connections = connections(limit).await?;
         let last_page = connections.len() < limit;
         let pending = connections
@@ -884,6 +910,7 @@ pub async fn serve(state: AppState, mut requests: async_nats::Subscriber) -> any
             &state.subject_prefix,
             &req,
             now,
+            node_lifetime(),
             node_for,
             async |grant| {
                 realtime_allowed(&state, grant).await.unwrap_or_else(|err| {
@@ -944,6 +971,25 @@ pub mod tests {
         Keys::from_seed(SEED).expect("fixture seed creates NATS keys")
     }
 
+    /// A node the test callout admits: its name, whether it has a websocket role, and the account it joins.
+    #[derive(Clone)]
+    struct Known {
+        node: String,
+        websocket: bool,
+        account: String,
+    }
+
+    /// The callout's signed `answer`, with the admitted user in `account`.
+    fn placed(answer: &str, account: &str) -> String {
+        let mut response = claims(answer.as_bytes()).expect("the callout's answer is a JWT");
+        if let Some(user) = response["nats"]["jwt"].as_str() {
+            let mut user = claims(user.as_bytes()).expect("the callout's user is a JWT");
+            user["aud"] = json!(account);
+            response["nats"]["jwt"] = json!(jwt(&keys().issuer, user));
+        }
+        jwt(&keys().issuer, response)
+    }
+
     /// A `nats-server` with JetStream and the Hub's auth callout, which admits the nodes in `nodes` (public key,
     /// node). Its log is in `log`. Runs only when `ORBIT_TEST_NATS_SERVER` names a `nats-server` binary.
     pub struct Live {
@@ -954,6 +1000,7 @@ pub mod tests {
         pub log: std::path::PathBuf,
         conf: std::path::PathBuf,
         ports: std::path::PathBuf,
+        known: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Known>>>,
         _dir: tempfile::TempDir,
     }
 
@@ -985,13 +1032,63 @@ pub mod tests {
             nodes: &[(&str, &KeyPair, bool)],
             authorization: &str,
         ) -> Self {
+            let known = nodes.iter().map(|(node, key, websocket)| {
+                let known = Known {
+                    node: (*node).to_owned(),
+                    websocket: *websocket,
+                    account: ACCOUNT.to_owned(),
+                };
+                (key.public_key(), known)
+            });
+            Self::with_known(known.collect(), authorization).await
+        }
+
+        /// [`Self::start`] with each node (name, key, account) in the account it names, and the authorization it runs.
+        pub async fn start_in_accounts(nodes: &[(&str, &KeyPair, &str)]) -> (Self, String) {
+            let accounts = nodes
+                .iter()
+                .map(|(_, _, account)| *account)
+                .filter(|account| *account != ACCOUNT)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|account| format!("{account} {{}}\n"))
+                .collect::<String>();
+            let authorization = keys().server_config().replacen(
+                "accounts {\n",
+                &format!("accounts {{\n{accounts}"),
+                1,
+            );
+            let known = nodes.iter().map(|(node, key, account)| {
+                let known = Known {
+                    node: (*node).to_owned(),
+                    websocket: false,
+                    account: (*account).to_owned(),
+                };
+                (key.public_key(), known)
+            });
+            let live = Self::with_known(known.collect(), &authorization).await;
+            (live, authorization)
+        }
+
+        /// The callout refuses `key` from now on, as after its rotation. Its connections stay.
+        pub fn forget(&self, key: &KeyPair) {
+            let removed = self
+                .known
+                .lock()
+                .expect("known nodes lock")
+                .remove(&key.public_key());
+            assert!(removed.is_some(), "the callout did not know this key");
+        }
+
+        async fn with_known(
+            nodes: std::collections::HashMap<String, Known>,
+            authorization: &str,
+        ) -> Self {
             let live =
                 Self::boot_with_authorization(std::net::Ipv4Addr::LOCALHOST.into(), authorization)
                     .await;
-            let known: std::collections::HashMap<_, _> = nodes
-                .iter()
-                .map(|(node, key, websocket)| (key.public_key(), ((*node).to_owned(), *websocket)))
-                .collect();
+            *live.known.lock().expect("known nodes lock") = nodes;
+            let known = std::sync::Arc::clone(&live.known);
             let mut requests = subscribe(&live.hub)
                 .await
                 .expect("subscribe the test auth callout");
@@ -1003,15 +1100,24 @@ pub mod tests {
                         continue;
                     };
                     let now = chrono::Utc::now().timestamp();
-                    let answer = authorize(
+                    let found = req
+                        .nkey
+                        .as_ref()
+                        .and_then(|key| known.lock().expect("known nodes lock").get(key).cloned());
+                    let account = found.as_ref().map(|known| known.account.clone());
+                    let mut answer = authorize(
                         &keys(),
                         "alt",
                         &req,
                         now,
-                        async |k| known.get(&k).cloned(),
+                        node_lifetime(),
+                        async |_| found.map(|known| (known.node, known.websocket)),
                         async |_| true,
                     )
                     .await;
+                    if let Some(account) = account.filter(|account| account != ACCOUNT) {
+                        answer = placed(&answer, &account);
+                    }
                     let _ = answers.publish(reply, answer.into()).await;
                 }
             });
@@ -1095,12 +1201,13 @@ pub mod tests {
                 log,
                 conf,
                 ports,
+                known: Default::default(),
                 _dir: dir,
             }
         }
 
-        /// Rewrites `nats.conf` with `authorization` (keeping the bound listeners) and sends SIGHUP.
-        pub fn reload_authorization(&self, authorization: &str) {
+        /// Rewrites `nats.conf` with `authorization`, keeping the bound listeners.
+        fn rewrite_conf(&self, authorization: &str) {
             let quoted = |p: &std::path::Path| Value::from(p.to_string_lossy()).to_string();
             let listen = self
                 .url
@@ -1121,6 +1228,37 @@ pub mod tests {
                 ),
             )
             .expect("rewrite NATS fixture configuration");
+        }
+
+        /// Stops the broker and starts another on the same listeners and store, which has another server ID. Its clients
+        /// reconnect on their own; this waits for the Hub's.
+        pub async fn restart(&mut self, authorization: &str) {
+            let before = self.hub.server_info().server_id;
+            self.rewrite_conf(authorization);
+            self._server
+                .kill()
+                .await
+                .expect("stop the test NATS server");
+            let binary = std::env::var("ORBIT_TEST_NATS_SERVER")
+                .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
+            self._server = tokio::process::Command::new(binary)
+                .arg("-c")
+                .arg(&self.conf)
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn the test NATS server again");
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while self.hub.server_info().server_id == before {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the Hub reconnects to the restarted nats-server");
+        }
+
+        /// Rewrites `nats.conf` with `authorization` (keeping the bound listeners) and sends SIGHUP.
+        pub fn reload_authorization(&self, authorization: &str) {
+            self.rewrite_conf(authorization);
             let pid = self._server.id().expect("test NATS server has a PID");
             let status = std::process::Command::new("kill")
                 .args(["-HUP", &pid.to_string()])
@@ -1207,6 +1345,7 @@ mod unit_tests {
         let connections =
             std::sync::Mutex::new((1..=130).collect::<std::collections::BTreeSet<_>>());
         let error = kick_connections(
+            KICK_PAGE,
             |limit| {
                 std::future::ready(Ok(connections
                     .lock()
@@ -1236,6 +1375,62 @@ mod unit_tests {
             connections.into_inner().unwrap().is_empty(),
             "some connections were skipped"
         );
+    }
+
+    /// Through a real `nats-server`: revoking node `a` ends all its connections, in `ORBIT` and in its own account and
+    /// past the first page, and leaves node `b`'s and the Hub's, which sit in the same accounts.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_revocation_ends_every_connection_of_the_node_in_every_account() {
+        use crate::presence::fetch_connz;
+        const PAGE: usize = 2;
+        let new = KeyPair::new_user;
+        let (a, a_own, b, b_own) = (new(), new(), new(), new());
+        let (live, _) = Live::start_in_accounts(&[
+            ("a", &a, ACCOUNT),
+            ("a", &a_own, "NODE_a"),
+            ("b", &b, ACCOUNT),
+            ("b", &b_own, "NODE_a"),
+        ])
+        .await;
+        let mut state = crate::AppState::offline().await;
+        state.nats = live.hub.clone();
+        let users = async || {
+            let mut kept = Vec::new();
+            let mut revoked = 0;
+            for (conn, user, _) in fetch_connz(&live.hub, PAGE).await.unwrap() {
+                if user == "node-a" {
+                    revoked += 1;
+                } else {
+                    kept.push((conn.cid, user));
+                }
+            }
+            (revoked, kept)
+        };
+
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            for (node, key) in [("b", &b), ("a", &a), ("a", &a_own), ("b", &b_own)] {
+                clients.push(live.node(node, key).await);
+            }
+        }
+        let (revoked, kept) = users().await;
+        assert_eq!((revoked, kept.len()), (6, 7), "{kept:?}");
+
+        // A rotated key is refused before its connections end, so none of them comes back.
+        live.forget(&a);
+        live.forget(&a_own);
+        disconnect_user(&state, &node_user("a"), PAGE)
+            .await
+            .unwrap();
+        assert_eq!(users().await, (0, kept.clone()));
+
+        live.forget(&b);
+        live.forget(&b_own);
+        disconnect_node(&state, "b").await.unwrap();
+        let (_, left) = users().await;
+        assert_eq!(left, kept[..1], "only the Hub's connection stays");
+        assert!(!left[0].1.starts_with("node-"));
     }
 
     /// Makes `bucket` as the Hub does.
@@ -1418,6 +1613,7 @@ mod unit_tests {
             after: 0,
             batch: Some(8),
             max_bytes: None,
+            inbox: None,
         })
         .unwrap();
         client
@@ -1756,6 +1952,7 @@ mod unit_tests {
             "alt",
             &request(payload).expect("a readable request"),
             1000,
+            node_lifetime(),
             async |key: String| (key == public).then(|| ("a".to_owned(), false)),
             async |_| true,
         )
@@ -1824,7 +2021,7 @@ mod unit_tests {
         let user = verified(&keys().issuer, response["nats"]["jwt"].as_str().unwrap());
         assert_eq!(user["aud"], ACCOUNT);
         assert_eq!(user["sub"], "UCONNECTION");
-        assert_eq!(user["exp"], 1000 + LIFETIME_SECS);
+        assert!((1000 + 3300..=1000 + 3900).contains(&user["exp"].as_i64().unwrap()));
         let publish = user["nats"]["pub"]["allow"].as_array().unwrap();
         let subscribe = user["nats"]["sub"]["allow"].as_array().unwrap();
         assert!(publish.contains(&json!("$JS.API.CONSUMER.MSG.NEXT.ALT_ORDERS.node-a")));
@@ -1872,6 +2069,38 @@ mod unit_tests {
                 .iter()
                 .any(|s| s.as_str().unwrap().starts_with("_INBOX"))
         );
+    }
+
+    /// Nodes that authenticate in the same second expire spread out, each within five minutes of an hour. A realtime
+    /// session still ends exactly with its grant.
+    #[tokio::test]
+    async fn node_sessions_expire_spread_within_five_minutes_of_an_hour() {
+        let node = KeyPair::new_user();
+        let payload = auth_request(signed_by(&node, "n0nce"), "n0nce");
+        let user = async |payload: &[u8]| {
+            let response = answer(payload, &node).await;
+            verified(&keys().issuer, response["nats"]["jwt"].as_str().unwrap())
+        };
+        let mut expiries = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            let user = user(&payload).await;
+            assert_eq!(user["iat"], 1000);
+            expiries.insert(user["exp"].as_i64().unwrap());
+        }
+        let bounds = 1000 + LIFETIME_SECS - 300..=1000 + LIFETIME_SECS + 300;
+        assert!(expiries.iter().all(|exp| bounds.contains(exp)));
+        // 200 even draws from 601 seconds: about 170 differ, on both sides of the hour.
+        assert!(expiries.len() > 100, "{expiries:?}");
+        assert!(expiries.first() < Some(&(1000 + LIFETIME_SECS)));
+        assert!(expiries.last() > Some(&(1000 + LIFETIME_SECS)));
+
+        let peer = "10.0.0.2".parse().unwrap();
+        let (token, expires_at) =
+            keys().mint_realtime_grant("laptop", peer, "alt", 900, None, None);
+        let realtime = realtime_request(json!({"auth_token": token}), "10.0.0.2");
+        for _ in 0..20 {
+            assert_eq!(user(&realtime).await["exp"], expires_at);
+        }
     }
 
     #[test]
@@ -2100,14 +2329,14 @@ mod unit_tests {
                 let Some(req) = request(&msg.payload) else {
                     continue;
                 };
-                // A JWT lives LIFETIME_SECS from `now`: backdate it so this one expires `lifetime` from now.
-                let now = chrono::Utc::now().timestamp() - LIFETIME_SECS + lifetime;
-                exp.store(now + LIFETIME_SECS, Ordering::SeqCst);
+                let now = chrono::Utc::now().timestamp();
+                exp.store(now + lifetime, Ordering::SeqCst);
                 let answer = authorize(
                     &keys(),
                     "alt",
                     &req,
                     now,
+                    lifetime,
                     async |k| (k == known).then(|| (node.clone(), false)),
                     async |_| true,
                 )

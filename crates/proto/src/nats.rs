@@ -20,17 +20,23 @@ pub const ACCOUNT: &str = "ORBIT";
 /// The prefix of the `nats-server` system requests the Hub may call through its account.
 pub const SERVER_REQUEST: &str = "$SYS.REQ.SERVER";
 
-/// The account-scoped `CONNZ` system request the Hub calls to seed live node connections.
+/// The `CONNZ` system request scoped to [`ACCOUNT`]. The Hub reads every account through [`SERVER_REQUEST`]; the broker
+/// keeps this one for a Hub rolled back to a release that seeds its live node connections from it.
 pub const ACCOUNT_CONNZ: &str = "$SYS.REQ.ACCOUNT.ORBIT.CONNZ";
 
-/// The system advisory published whenever a client connects to [`ACCOUNT`].
-pub const CONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.CONNECT";
+/// Matches the system advisory published whenever a client connects to any account.
+pub const CONNECT_ADVISORY: &str = "$SYS.ACCOUNT.*.CONNECT";
 
-/// The system advisory published whenever a client disconnects from [`ACCOUNT`].
-pub const DISCONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.DISCONNECT";
+/// Matches the system advisory published whenever a client disconnects from any account.
+pub const DISCONNECT_ADVISORY: &str = "$SYS.ACCOUNT.*.DISCONNECT";
 
-/// Wildcard matching [`CONNECT_ADVISORY`] and [`DISCONNECT_ADVISORY`] on one ordered subscription.
-pub const ACCOUNT_ADVISORY_WILDCARD: &str = "$SYS.ACCOUNT.ORBIT.*";
+/// Matches what [`CONNECT_ADVISORY`] and [`DISCONNECT_ADVISORY`] match, on one ordered subscription.
+pub const ACCOUNT_ADVISORY_WILDCARD: &str = "$SYS.ACCOUNT.*.*";
+
+/// The JetStream limits of [`ACCOUNT`]. The memory cap keeps the account's streams from growing to the server's default,
+/// 75% of the host's RAM; a server whose own memory limit is lower refuses to start. Files keep no account cap
+/// (`-1`), so the server's own limit, 75% of the disk space free at start, still bounds them.
+const ACCOUNT_JETSTREAM: &str = "{ max_mem: 512M, max_file: -1 }";
 
 /// Where the managed broker keeps its JetStream store.
 pub const STORE_DIR: &str = "/var/lib/nats";
@@ -197,7 +203,7 @@ pub fn authorization(keys: &Authorization) -> String {
              {{ stream: \"{CONNECT_ADVISORY}\", accounts: [{ACCOUNT}] }}\n\
              {{ stream: \"{DISCONNECT_ADVISORY}\", accounts: [{ACCOUNT}] }}\n\
            ] }}\n\
-           {ACCOUNT} {{ jetstream: enabled, users: [ {users} ]\n\
+           {ACCOUNT} {{ jetstream: {ACCOUNT_JETSTREAM}, users: [ {users} ]\n\
              imports: [\n\
                {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.CONNZ\" }} }}\n\
                {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.KICK\" }} }}\n\
@@ -290,8 +296,20 @@ mod tests {
         assert!(text.contains("{ nkey: UGATEWAY, allowed_connection_types: [ STANDARD ] }"));
         assert!(text.contains("{ service: \"$SYS.REQ.SERVER.*.KICK\", accounts: [ORBIT] }"));
         assert!(text.contains("{ service: \"$SYS.REQ.ACCOUNT.ORBIT.CONNZ\", accounts: [ORBIT] }"));
-        assert!(text.contains("{ stream: \"$SYS.ACCOUNT.ORBIT.CONNECT\", accounts: [ORBIT] }"));
-        assert!(text.contains("{ stream: \"$SYS.ACCOUNT.ORBIT.DISCONNECT\", accounts: [ORBIT] }"));
+        assert!(
+            text.contains(
+                "{ service: { account: SYS, subject: \"$SYS.REQ.ACCOUNT.ORBIT.CONNZ\" } }"
+            )
+        );
+        for event in ["CONNECT", "DISCONNECT"] {
+            let subject = format!("$SYS.ACCOUNT.*.{event}");
+            assert!(text.contains(&format!("{{ stream: \"{subject}\", accounts: [ORBIT] }}")));
+            assert!(text.contains(&format!(
+                "{{ stream: {{ account: SYS, subject: \"{subject}\" }} }}"
+            )));
+        }
+        // An `ORBIT` export beside the wildcard would deliver its advisories twice.
+        assert!(!text.contains("$SYS.ACCOUNT.ORBIT."), "{text}");
     }
 
     #[test]
@@ -327,6 +345,23 @@ mod tests {
             "websocket {\n  listen: \"10.44.0.9:4223\"\n  tls { cert_file: \"/etc/nats/ws.pem\", key_file: \"/etc/nats/ws.pem\" }\n}\n"
         ));
         assert!(!wss.contains("BEGIN"));
+    }
+
+    /// The account's cap sits beside the one top-level `jetstream` block, which names only the store: a
+    /// `max_file_store` there would replace the server's own disk limit.
+    #[test]
+    fn caps_the_accounts_jetstream_memory_and_leaves_files_to_the_server() {
+        for websocket in [false, true] {
+            let text = config(websocket).render("/etc/nats/ws.pem");
+            assert!(text.contains("ORBIT { jetstream: { max_mem: 512M, max_file: -1 }, users: ["));
+            assert!(text.contains("ping_interval: 20s\nping_max: 2\n"));
+            assert_eq!(text.matches("jetstream").count(), 2, "{text}");
+            let top = |line: &&str| line.starts_with("jetstream");
+            assert_eq!(text.lines().filter(top).count(), 1, "{text}");
+            assert!(!text.contains("max_file_store"), "{text}");
+        }
+        let include = with_websocket(&keys(), "10.44.0.9:4223", "/etc/nats/ws.pem");
+        assert_eq!(include.matches("jetstream").count(), 1, "{include}");
     }
 
     #[test]
