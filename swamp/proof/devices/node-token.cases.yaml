@@ -5,6 +5,10 @@
 # starts by itself and installs Node, expo-device-hub and agent-device, in that order.
 # Expect devices.ios to go from starting to ready while remote_control stays off.
 # Ask for a token as a node without a grant: 403. With one: 200 and port 3790.
+# From a Linux Instance whose host has a grant, with devices_allow_agents on, send inventory,
+# session, action, screenshot and close to POST $ORBIT_SERVICES_URL/api/v1/devices/nodes/<mac>.
+# Turn devices_allow_agents off: the next action answers 403 devices.agents_not_allowed. Turn it
+# on, open a session and remove the grant: the next action answers 403 node_access.required.
 command: devices:node-token
 chart: devices/node-token
 target: app-dev

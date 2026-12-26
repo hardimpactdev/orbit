@@ -1,5 +1,6 @@
-//! Bridge-side model and annotation forwarding and the Hub's typed guard protocol.
+//! Bridge-side model, annotation and device forwarding and the Hub's typed guard protocol.
 
+mod devices;
 mod files;
 mod http;
 #[cfg(feature = "guard-store")]

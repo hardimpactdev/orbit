@@ -391,7 +391,9 @@ fn derived_schemas_agree_with_the_wire_types() {
             "NodeRemoteControlStatus",
             "NodeDevices",
             "DevicePlatformStatus",
-            "DeviceToken"
+            "DeviceToken",
+            "AgentDeviceNodes",
+            "AgentDeviceNode"
         ]
     );
     // A required field the Hub writes as null keeps null in its type.

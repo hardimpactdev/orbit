@@ -7,13 +7,14 @@
 //! this crate, so a Hub-only contract change builds and tests no Conn client.
 //!
 //! The routes: [`instance_resolve`], [`project_destination_resolve`], [`remote_control_token`],
-//! [`node_remote_control_token`] and [`node_devices_token`].
+//! [`node_remote_control_token`], [`node_devices_token`] and [`node_devices_list`].
 //! The task read's Hub facts are in [`task`]; the Node observations the agent reports and the
 //! Hub publishes are re-exported at the root.
 
 pub mod instance_resolve;
 mod kernel;
 mod network;
+pub mod node_devices_list;
 pub mod node_devices_token;
 pub mod node_remote_control_token;
 pub mod project_destination_resolve;
@@ -37,8 +38,8 @@ pub use time::{
     DnsObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint, TimeObservation, TimeSourceKind,
 };
 pub use wire::{
-    DevicePlatformStatus, DeviceToken, InstanceResolution, NodeDevices, NodeRemoteControlStatus,
-    ProjectDestination, RemoteControlToken,
+    AgentDeviceNode, AgentDeviceNodes, DevicePlatformStatus, DeviceToken, InstanceResolution,
+    NodeDevices, NodeRemoteControlStatus, ProjectDestination, RemoteControlToken,
 };
 
 /// Every operation defined here, in the order the exporter places them, after
@@ -49,6 +50,7 @@ pub const OPERATIONS: &[&Operation] = &[
     &remote_control_token::OPERATION,
     &node_remote_control_token::OPERATION,
     &node_devices_token::OPERATION,
+    &node_devices_list::OPERATION,
 ];
 
 #[cfg(test)]
@@ -120,7 +122,8 @@ mod tests {
                 "project-destination-resolve",
                 "remote-control-token",
                 "remote-control-node-token",
-                "devices-node-token"
+                "devices-node-token",
+                "devices-node-list"
             ]
         );
     }
