@@ -789,6 +789,9 @@ pub fn ready(driver: Driver, address: SocketAddr) -> Result<(), String> {
     Ok(())
 }
 
+/// A `StartupMessage` of protocol 3.0 for the user `postgres`, after its own length of 23 bytes.
+const PGSQL_STARTUP: &[u8] = b"\0\0\0\x17\0\x03\0\0user\0postgres\0\0";
+
 /// Whether `driver` answers its wire protocol at `address`.
 fn answers(driver: Driver, address: &SocketAddr) -> bool {
     match driver {
@@ -798,7 +801,8 @@ fn answers(driver: Driver, address: &SocketAddr) -> bool {
     }
 }
 
-/// PostgreSQL answers an `SSLRequest` with one byte, `S` or `N`.
+/// PostgreSQL answers a login with `R`, its request for authentication. While it starts up it refuses with an error,
+/// although it does answer an `SSLRequest` then.
 fn answers_pgsql(address: &SocketAddr) -> bool {
     use std::io::{Read, Write};
     let Ok(mut stream) = std::net::TcpStream::connect_timeout(address, Duration::from_secs(1))
@@ -806,11 +810,10 @@ fn answers_pgsql(address: &SocketAddr) -> bool {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let request = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
     let mut reply = [0u8; 1];
-    stream.write_all(&request).is_ok()
+    stream.write_all(PGSQL_STARTUP).is_ok()
         && stream.read_exact(&mut reply).is_ok()
-        && matches!(reply[0], b'S' | b'N')
+        && reply[0] == b'R'
 }
 
 /// MySQL sends an initial handshake packet immediately on connect: 3-byte length, sequence `0`,
@@ -900,16 +903,19 @@ mod tests {
         assert!(!answers(Driver::Mysql, &addr));
         assert!(!answers(Driver::Redis, &addr));
 
-        // PostgreSQL SSLRequest -> 'N'
+        // PostgreSQL StartupMessage -> an error while it starts up, then a request for authentication
         let pg = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let pg_addr = pg.local_addr().unwrap();
         std::thread::spawn(move || {
-            let (mut s, _) = pg.accept().unwrap();
-            let mut req = [0u8; 8];
-            s.read_exact(&mut req).unwrap();
-            assert_eq!(req, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
-            s.write_all(b"N").unwrap();
+            for reply in [b"E", b"R"] {
+                let (mut s, _) = pg.accept().unwrap();
+                let mut req = [0u8; 23];
+                s.read_exact(&mut req).unwrap();
+                assert_eq!(&req, PGSQL_STARTUP);
+                s.write_all(reply).unwrap();
+            }
         });
+        assert!(!answers(Driver::Pgsql, &pg_addr));
         assert!(answers(Driver::Pgsql, &pg_addr));
 
         // MySQL initial handshake packet: length 12, seq 0, protocol 10
