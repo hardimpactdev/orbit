@@ -3,15 +3,11 @@
 use std::{collections::BTreeMap, process::Command};
 
 use anyhow::{Context, Result, ensure};
-use orbit_core_yaml::{Artifact, Package};
+use orbit_core_yaml::{Artifact, Package, github::Release as GitHubRelease};
 use semver::Version;
 use serde::Deserialize;
 
 use super::github::output;
-
-#[path = "asset.rs"]
-mod asset;
-use asset::GitHubRelease;
 
 #[derive(Deserialize)]
 struct NodeRelease {

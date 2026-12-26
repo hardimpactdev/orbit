@@ -1,0 +1,21 @@
+[package]
+name = "orbit-provider-releases"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+orbit-core-yaml = { path = "../core-yaml" }
+orbit-http = { path = "../http" }
+reqwest.workspace = true
+semver = { version = "1", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

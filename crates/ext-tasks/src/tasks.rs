@@ -32,7 +32,7 @@ use crate::trim_text;
 use crate::validation::Errors;
 
 pub(crate) const TITLE_MAX: usize = 160;
-pub(crate) const BRIEF_MAX: usize = 8000;
+pub(crate) use orbit_extension::task_groups::BRIEF_MAX;
 /// Default and largest page of `task:list`.
 pub(crate) const PAGE_DEFAULT: usize = 50;
 pub(crate) const PAGE_MAX: usize = 200;

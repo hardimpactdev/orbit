@@ -340,7 +340,7 @@ jobs:
         if: needs.plan.outputs.core_yaml_nightly == 'true'
         run: |
           set -euo pipefail
-          cargo clippy --locked -p orbit-core-yaml --features nightly,provider-releases --bin core-yaml-nightly --bin provider-releases --tests -- -D warnings
+          cargo clippy --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly --tests -- -D warnings
 
   rust:
     name: Rust tests (${{ matrix.shard.id }})
@@ -403,12 +403,12 @@ jobs:
             for package in "${packages[@]}"; do affected+=(-p "$package"); done
             cargo test --locked "${affected[@]}" --doc
           fi
-      # Exercise both feature-gated binaries with offline fixtures. Never run discovery or publication.
+      # Exercise the feature-gated binary with offline fixtures. Never run discovery or publication.
       - name: Core YAML nightly updater tests
         if: matrix.shard.nightly == true
         run: |
           set -euo pipefail
-          cargo test --locked -p orbit-core-yaml --features nightly,provider-releases --bin core-yaml-nightly --bin provider-releases
+          cargo test --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly
 
   nats:
     name: NATS integration (${{ matrix.shard.id }})

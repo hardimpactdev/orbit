@@ -82,6 +82,7 @@
       "proofs/process/egress.ts": {"gateway": 13},
       "swamp/proof/egress/update.cases.yaml": {"gateway": 2},
       "swamp/proof/process/egress_fixture.py": {"GATEWAY": 3},
+      "swamp/proof/provider/check.cases.yaml": {"gateway": 4},
       "swamp/proof/remote-control/node-token.cases.yaml": {"gateway": 1},
       "swamp/proof/remote-control/token.cases.yaml": {"gateway": 1},
       "swamp/proof/runner/step_ops/process_egress.py": {"gateway": 1}
@@ -353,6 +354,7 @@
       "swamp/proof/runner/step_ops/conn_event_path.py": {"gateway": 7},
       "swamp/proof/runner/step_ops/github_fixture.py": {"gateway": 5},
       "swamp/proof/runner/step_ops/nats_observations.py": {"gateway": 3},
+      "swamp/proof/runner/step_ops/provider_feeds.py": {"gateway": 3},
       "swamp/proof/runner/step_ops/scripted_model.py": {"gateway": 1},
       "swamp/proof/runner/step_ops/slice4.py": {"gateway": 1},
       "swamp/proof/runner/step_ops/slice5.py": {"gateway": 8, "gateway-release": 1, "gateway_sha": 2, "s5-gateway-build": 5, "s5-gateway-candidate": 4, "s5-gateway-unhealthy": 1},

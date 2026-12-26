@@ -1,0 +1,178 @@
+# Swamp proof cases for `provider:check`, against stand-in vendor feeds (`provider_feeds`) and a stand-in AI Router.
+#
+# The Hub tests in crates/hub/src/provider_check/tests.rs prove what one fleet run cannot: a nightly and two manual
+# starts by different callers at the same moment, a failed task whose items stay out, an item included again, a feed that
+# fails beside others, and a caller without Hub access refused like `task:create` refuses it.
+command: provider:check
+chart: provider/check
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+fixtures:
+  # Tasks, Orbit's own Project, and a router whose models are older than the approved ones.
+  hub:
+    steps:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: orbit, slug: proof-provider-check, repository_url: "https://github.com/hardimpactdev/orbit.git"}
+      - http_stub:
+          as: known
+          on: gateway
+          routes:
+            "GET /v8/management/credentials":
+              status: 200
+              body: {files: [{name: proof.json, provider: codex, label: synthetic-account}]}
+            "GET /v8/management/credentials/models?name=proof.json":
+              status: 200
+              body: {models: [{id: gpt-5.9-astra}, {id: gpt-5.9-astra-high}, {id: gpt-image-99}]}
+            "GET /v8/management/routing/model-definitions/codex":
+              status: 200
+              body: {channel: codex, models: []}
+            "*": {status: 200, body: {}}
+      - http_stub:
+          as: renewed
+          on: gateway
+          routes:
+            "GET /v8/management/credentials":
+              status: 200
+              body: {files: [{name: proof.json, provider: codex, label: synthetic-account}]}
+            "GET /v8/management/credentials/models?name=proof.json":
+              status: 200
+              body: {models: [{id: gpt-5.9-astra}, {id: gpt-99-astra}, {id: gpt-99-astra-high}, {id: gpt-image-99}]}
+            "GET /v8/management/routing/model-definitions/codex":
+              status: 200
+              body: {channel: codex, models: []}
+            "*": {status: 200, body: {}}
+  collect:
+    params: {router: null, models: null}
+    steps:
+      - api:
+          method: POST
+          path: ai-router
+          body: {cliproxy_url: "${router}", cliproxy_management_key: proof-management-key}
+          expect: {status: 200, request: none}
+      - api:
+          method: GET
+          path: ai-router/models
+          until_seconds: 60
+          expect:
+            status: 200
+            json:
+              - {path: data, len: "${models}"}
+
+cases:
+  - id: nothing-new-then-one-task-for-several-updates
+    batch: fresh-fleet
+    exclusive: true
+    timeout: 600
+    covers: [main, succeeded, conflict]
+    summary: >-
+      POST /api/v1/providers/check against feeds that offer the approved versions ends with nothing_new and creates no
+      task. With a newer Codex, Grok and AI Router and a new model it creates one task for all four, and a second check
+      while that task is open creates none.
+    setup:
+      - use: hub
+      - provider_feeds: {as: quiet}
+      - use: {fixture: collect, router: "${known.url}", models: 3}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: providers/check
+              operation_seconds: 120
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: provider.check}
+                  - {path: data.node, equals: "*"}
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.outcome, equals: nothing_new}
+                  - {path: result.new, equals: []}
+                  - {path: result.unknown, equals: []}
+                  - {path: result.task_id, is_null: true}
+        expect:
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${orbit.id}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, len: 0}
+      - act:
+          - provider_feeds: {as: updates, newer: [codex, grok, ai-router]}
+          - use: {fixture: collect, router: "${renewed.url}", models: 4}
+          - api:
+              method: POST
+              path: providers/check
+              operation_seconds: 120
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.outcome, equals: task_created}
+                  - {path: result.new, len: 4}
+                  - {path: result.new.0.id, equals: "${updates.codex}"}
+                  - {path: result.new.1.id, equals: "${updates.grok}"}
+                  - {path: result.new.2.id, equals: "${updates.ai_router}"}
+                  - {path: result.new.3.id, equals: gpt-99-astra}
+                  - {path: result.unknown, equals: []}
+          - api:
+              method: POST
+              path: providers/check
+              operation_seconds: 120
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.outcome, equals: nothing_new}
+                  - {path: result.remembered, len: 4}
+        expect:
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${orbit.id}"}
+              save: {data.0.id: update_task}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, len: 1}
+                  - {path: data.0.title, equals: Check and approve 4 provider updates}
+          - api:
+              method: POST
+              path: "tasks/${update_task}/cancel"
+              operation_seconds: 120
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api: {method: DELETE, path: ai-router, expect: {status: 200, request: none}}
+
+  - id: refused-without-tasks-project-or-a-known-item
+    batch: fresh-fleet
+    exclusive: true
+    covers: [refused, conflict, validation]
+    summary: Without Tasks, without Orbit's Project, or with an item no check handed out, the check starts no Operation.
+    act:
+      - api:
+          method: POST
+          path: providers/check
+          expect: {status: 409, code: extension.disabled, request: none}
+      - api:
+          method: POST
+          path: providers/check
+          body: {include: ["codex@0.0.1"]}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - api:
+          method: POST
+          path: providers/check
+          expect: {status: 409, code: provider.check_project_missing, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

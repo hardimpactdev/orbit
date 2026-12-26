@@ -1472,24 +1472,19 @@ class SelectorOnRealGraphs(unittest.TestCase):
             missing = check.Step(suite.group, suite.label, suite.cwd, ["node-missing-for-check-py", "--test", str(failing)])
             self.assertEqual(StrictRun.run_steps(self, [missing])[2], [("release tools", "failed")])
 
-    def test_provider_reporter_inputs_select_offline_checks_without_changing_releases(self):
+    def test_the_sdk_lock_builds_and_releases_the_hub_that_carries_its_version(self):
+        """orbit-provider-releases embeds the SDK version Conn Server locks, so the deployed Hub follows it."""
         sdk = "conn/apps/server/helpers/sdk-host/package-lock.json"
-        for path, releases in ((sdk, []), ("crates/http/src/lib.rs", ["orbit-hub", "orbit-agent"])):
-            with self.subTest(path=path):
-                orbit, selection = check.ci_plan.plan_paths(ROOT, {path})
-                out = check.ci_plan.outputs(orbit, selection)
-                self.assertFalse(out["full"])
-                self.assertTrue(out["core_yaml_nightly"])
-                self.assertTrue({"rust", "rust-clippy"} <= set(json.loads(out["selected"])))
-                self.assertEqual([s["id"] for s in json.loads(out["rust_shards"]) if s["nightly"]], ["crates"])
-                self.assertEqual(json.loads(out["releases"]), releases)
-                self.assertEqual(check.ci_plan.releases_only(ROOT, {path}), releases)
-                if path == sdk:
-                    self.assertEqual(orbit.packages, [])
-                    self.assertTrue({"conn-server-checks", "conn-server-ci"} <= set(json.loads(out["selected"])))
-                    self.assertTrue(out["conn_server_release"])
-                steps, _ = check.plan([path], graphs=GRAPHS, workspace=WORKSPACE)
-                self.assertEqual([s.label for s in steps if "provider-releases" in s.argv], ["clippy", "test"])
+        orbit, selection = check.ci_plan.plan_paths(ROOT, {sdk})
+        out = check.ci_plan.outputs(orbit, selection)
+        self.assertFalse(out["full"])
+        self.assertFalse(out["core_yaml_nightly"])
+        self.assertTrue({"orbit-provider-releases", "orbit-hub"} <= set(orbit.packages))
+        self.assertNotIn("orbit-agent", orbit.packages)
+        self.assertTrue({"rust", "rust-clippy", "conn-server-checks", "conn-server-ci"} <= set(json.loads(out["selected"])))
+        self.assertEqual(json.loads(out["releases"]), ["orbit-hub"])
+        self.assertEqual(check.ci_plan.releases_only(ROOT, {sdk}), ["orbit-hub"])
+        self.assertTrue(out["conn_server_release"])
 
     def test_provider_proofs_plan_every_suite_in_their_folder(self):
         suites = {p.parent.name for p in (ROOT / "tools/provider-proofs").glob("*/test_check.py")}
@@ -1522,7 +1517,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                          {("orbit-core-yaml-nightly", "clippy"), ("orbit-core-yaml-nightly", "test"),
                           ("remote-control", "fmt"), ("remote-control", "clippy"), ("remote-control", "test")})
         steps = [s for s in steps if s.group == "orbit-core-yaml-nightly"]
-        self.assertTrue(all({"--features", "nightly,provider-releases", "core-yaml-nightly", "provider-releases"}
+        self.assertTrue(all({"--features", "nightly", "core-yaml-nightly"}
                             <= set(s.argv) and "run" not in s.argv for s in steps))
         orbit, selection = check.ci_plan.plan_paths(ROOT, {"crates/core-yaml/src/bin/nightly/main.rs"})
         out = check.ci_plan.outputs(orbit, selection)
@@ -2300,7 +2295,6 @@ esac
             ("dev/fanout/orbit-runtime-refresh", ["orbit-agent", "orbit-slice6-proof"]),
             ("contracts/hub-shared-operations/PROVENANCE.md", []),
             ("crates/core-yaml/src/bin/nightly/main.rs", []),
-            ("crates/core-yaml/src/bin/provider-releases/feeds.rs", []),
         ):
             with self.subTest(path=path):
                 _, info = self.cli_steps(proto, path)

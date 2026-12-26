@@ -32,13 +32,13 @@ printf 'outside\n' > "$stage/canary"
 input=$stage/input
 /usr/bin/mkdir "$input"
 
-fetch_from_observations() {
-  local parsed_file=$stage/observations.tsv
+fetch_releases() {
+  local parsed_file=$stage/releases.tsv
   local conn_server_bin=$1
   shift
   [[ -f $conn_server_bin && ! -L $conn_server_bin ]] || { echo "Expected regular Conn Server binary" >&2; exit 2; }
   /usr/bin/env -i HOME=/nonexistent PATH=/bin /opt/orbit-runtime/bin/node \
-    "$server/tools/upkeep/claude-proof.mjs" --parse-observations "$@" > "$parsed_file"
+    "$server/tools/upkeep/claude-proof.mjs" --parse-releases "$@" > "$parsed_file"
 
   local downloads=$stage/downloads
   /usr/bin/mkdir "$downloads"
@@ -46,7 +46,7 @@ fetch_from_observations() {
   local -a parsed_args=(./conn-server)
   local role ver integrity url dest
   while IFS=$'\t' read -r role ver integrity url; do
-    [[ -n $role && -n $ver && -n $integrity && -n $url ]] || { echo "Malformed observation entry" >&2; exit 2; }
+    [[ -n $role && -n $ver && -n $integrity && -n $url ]] || { echo "Malformed release entry" >&2; exit 2; }
     dest="$downloads/$role.tgz"
     if [[ -n ${downloaded[$url]-} ]]; then
       /usr/bin/install -m 600 -- "${downloaded[$url]}" "$input/$role.tgz"
@@ -58,7 +58,7 @@ fetch_from_observations() {
     fi
     parsed_args+=("$ver" "$integrity" "$role.tgz")
   done < "$parsed_file"
-  [[ ${#parsed_args[@]} == 13 ]] || { echo "Expected 4 observation entries" >&2; exit 2; }
+  [[ ${#parsed_args[@]} == 13 ]] || { echo "Expected 4 release entries" >&2; exit 2; }
   /usr/bin/install -m 700 -- "$conn_server_bin" "$input/conn-server"
   args=("${parsed_args[@]}")
 }
@@ -67,15 +67,8 @@ mode=()
 args=()
 if [[ ${1-} == --self-test && $# == 1 ]]; then
   mode=(--self-test)
-elif [[ ${1-} == --from-state && $# == 3 ]]; then
-  [[ -f $2 && ! -L $2 ]] || { echo "Expected regular provider-releases state file" >&2; exit 2; }
-  /usr/bin/install -m 600 -- "$2" "$stage/state.json"
-  fetch_from_observations "$3" --state "$stage/state.json"
-elif [[ ${1-} == --from-rerun && $# == 4 ]]; then
-  [[ -r $2 && -r $3 ]] || { echo "Expected readable rerun JSON inputs" >&2; exit 2; }
-  /bin/cat -- "$2" > "$stage/rerun-cli.json"
-  /bin/cat -- "$3" > "$stage/rerun-sdk.json"
-  fetch_from_observations "$4" --rerun "$stage/rerun-cli.json" "$stage/rerun-sdk.json"
+elif [[ ${1-} == --download && $# == 10 ]]; then
+  fetch_releases "${@:2}"
 elif [[ ${1-} == --model && ${3-} == --efforts && ${5-} == --default-effort && $# == 13 ]]; then
   for file in "$7" "${10}" "${13}"; do
     [[ -f $file && ! -L $file ]] || { echo "Expected regular input files" >&2; exit 2; }

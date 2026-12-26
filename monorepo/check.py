@@ -294,9 +294,8 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         if "orbit-agent" in orbit.packages:
             steps.append(Step("orbit", "macOS agent tests", ".", ["cargo", "test", "--locked", "--package", "orbit-agent", "--bin", "orbit-agent", "macos::"], needs="" if IS_MAC else "macos", kind="platform"))
     if orbit.nightly:
-        # Match CI's offline checks for the two feature-gated Core YAML binaries.
-        nightly = ["-p", "orbit-core-yaml", "--features", "nightly,provider-releases",
-                   "--bin", "core-yaml-nightly", "--bin", "provider-releases"]
+        # Match CI's offline checks for the feature-gated Core YAML binary.
+        nightly = ["-p", "orbit-core-yaml", "--features", "nightly", "--bin", "core-yaml-nightly"]
         steps += [
             Step("orbit-core-yaml-nightly", "clippy", ".", [*orbit_cargo(), "clippy", "--locked", *nightly, "--tests", "--", "-D", "warnings"], {"CARGO_INCREMENTAL": "0"}),
             Step("orbit-core-yaml-nightly", "test", ".", [*orbit_cargo(), "test", "--locked", *nightly], {"CARGO_INCREMENTAL": "0"}),

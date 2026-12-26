@@ -2107,6 +2107,70 @@
         }
       }
     },
+    "/api/v1/providers/check": {
+      "post": {
+        "operationId": "provider-check",
+        "summary": "Check for new models, provider CLIs and AI Router versions",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Starts a `provider.check` Operation on node `*`. It compares the vendors' newest Claude Code, Codex, Antigravity, Grok, Claude Agent SDK and AI Router releases, and the models the AI Router offers, with what this Hub's build approves. Everything new goes into one task, which starts at once. The Operation's `result` holds `outcome` (`task_created`, `task_open`, `nothing_new` or `unknown`), `new`, `remembered`, `not_offered`, `waiting`, `unknown` and `task_id`. It contacts no machine. The Hub also starts it nightly at `ORBIT_NODE_MAINTENANCE_UTC`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "include": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Items an earlier check already handed to a task, to hand out again. Use their `id`, such as `codex@0.181.0` or a model ID."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The provider check Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "Tasks is off (`extension.disabled`), no Project can hold the task (`provider.check_project_missing`), a check is already running (`provider.check_running`, with its `operation_id` in `details`), or the idempotency key is in use.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/nodes/{node}/settings": {
       "patch": {
         "operationId": "node-settings",

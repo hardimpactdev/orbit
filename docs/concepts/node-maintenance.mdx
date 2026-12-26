@@ -87,6 +87,20 @@ Every maintenance run persists a structured receipt in the Hub database, readabl
 
 If the Hub stops while a maintenance Operation is running, startup recovery closes the open receipt as `failed` with `phase: "interrupted"` and `code: "operation.interrupted"`.
 
+## Provider check
+
+The Hub looks for new models, provider CLIs and AI Router versions every night, so nobody has to watch the vendors. The check runs at `ORBIT_NODE_MAINTENANCE_UTC`, the window of Track B, as one `provider.check` Operation on node `*`. Start it yourself with [`provider:check`](/api/provider/check).
+
+- **Something new:** the Hub creates one task in Orbit's own Project and starts it. The task covers everything the check found and follows the `audit-ai-cli-providers` skill in the repository. After its pull request merges, the [provider rollout](#provider-rollout) brings the approved versions to the fleet.
+- **Nothing new:** the Operation ends and creates nothing.
+- **A source does not answer:** the result lists it as unknown. The other sources still count.
+
+Only one update task is open at a time. What a vendor releases meanwhile waits for the next check after that task ends. The Hub remembers each item it gave to a task and never gives it to another one, unless you [ask for it](/api/provider/check#include-an-item-again).
+
+The check holds no node, sends no order and downloads no release. It starts only when Tasks is on and a Project reads Orbit's release repository through the GitHub App. Otherwise the nightly window skips it.
+
+Set `ORBIT_PROVIDER_FEEDS_URL` only in a test fleet. The Hub then reads every vendor feed from that server, at `<URL>/<vendor host>/<path>`.
+
 ## Provider rollout
 
 After a merge changes the approved AI Router, provider CLI or model versions in `core.yaml`, the Hub that carries them rolls them out by itself. `core.yaml` is the only place that names these versions. The rollout is one `provider.rollout` Operation on node `*`. Follow it with [`operation:show`](/api/operation/show) and stop it with [`operation:cancel`](/api/operation/cancel).

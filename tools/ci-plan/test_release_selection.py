@@ -126,8 +126,7 @@ class RemoteControlTests(unittest.TestCase):
                 result = select(path)
                 self.assertEqual(set(result["artifacts"]), {rs.REMOTE_CONTROL})
                 self.assertEqual(result["uncertainties"], [])
-        for path in ("docs/index.mdx", "crates/core-yaml/src/bin/nightly/main.rs",
-                     "crates/core-yaml/src/bin/provider-releases/feeds.rs"):
+        for path in ("docs/index.mdx", "crates/core-yaml/src/bin/nightly/main.rs"):
             with self.subTest(path=path):
                 self.assertEqual(select(path)["artifacts"], {})
 
