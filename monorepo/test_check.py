@@ -471,7 +471,9 @@ class ProseOnlyChanges(unittest.TestCase):
 
     # Exempt prose by pattern that no tree has: the check's deleted-file branch, whatever the real
     # docs are. The tracked prose, if any, is checked too, so a real delete or rename is fine.
-    FIXTURES = ["conn/apps/ios/ZZ-TEST-FIXTURE-ABSENT.md", "conn/apps/ios/docs/zz-test-fixture-absent.md"]
+    FIXTURES = ["conn/apps/ios/ZZ-TEST-FIXTURE-ABSENT.md", "conn/apps/ios/docs/zz-test-fixture-absent.md",
+                ".agents/skills/zz-test-fixture-absent/SKILL.md",
+                ".agents/skills/zz-test-fixture-absent/references/zz.md"]
 
     def setUp(self):
         for path in self.FIXTURES:
@@ -515,11 +517,15 @@ class ProseOnlyChanges(unittest.TestCase):
                       ["conn/apps/ios/README.md", "conn/apps/server/README.md"],
                       ["conn/apps/ios/README.md", "apps/macos/Sources/x.swift"],
                       ["conn/apps/ios/README.md", "conn/apps/ios/project.yml"],
-                      ["conn/apps/ios/docs/sub/x.md"], ["conn/apps/ios/Conn/README.md"]):
+                      ["conn/apps/ios/docs/sub/x.md"], ["conn/apps/ios/Conn/README.md"],
+                      [".agents/skills/x/scripts/x.py"], [".agents/skills/x/agents/openai.yaml"],
+                      [".agents/skills/x/SKILL.md", ".agents/skills/x/scripts/x.py"]):
             with self.subTest(paths=paths):
                 steps, _ = check.plan(paths)
                 self.assertNotIn("prose", {s.group for s in steps})
-        for paths in (["AGENTS.md"], ["conn/AGENTS.md"], ["monorepo/README.md", "CLAUDE.md"]):
+        for paths in (["AGENTS.md"], ["conn/AGENTS.md"], ["monorepo/README.md", "CLAUDE.md"],
+                      [".agents/skills/x/scripts/x.py"], [".agents/skills/x/agents/openai.yaml"],
+                      [".agents/skills/x/SKILL.md", ".agents/skills/x/scripts/x.py"]):
             with self.subTest(paths=paths):
                 code, out, _ = StrictRun.run_steps(self, check.plan(paths)[0])
                 self.assertEqual(code, 2, out)
@@ -571,6 +577,41 @@ class ProseOnlyChanges(unittest.TestCase):
                 self.assertEqual(check.cmd_prose(["conn/apps/ios/docs/features.md"]), 1)
                 (ios / "docs/features.md").write_text("<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n")
                 self.assertEqual(check.cmd_prose(["conn/apps/ios/docs/features.md"]), 1)
+
+    def test_a_skill_is_checked_when_edited_and_when_deleted(self):
+        import tempfile
+        from unittest.mock import patch
+        skill = ".agents/skills/demo/SKILL.md"
+        reference = ".agents/skills/demo/references/more.md"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / reference).parent.mkdir(parents=True)
+            (root / skill).write_text("[more](references/more.md) [guide](../../../README.md)\n")
+            (root / reference).write_text("[up](../SKILL.md#steps)\n")
+            readme = root / "README.md"
+            readme.write_text("Run the `demo` skill.\n")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+
+            def prose(*paths):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    return check.cmd_prose(list(paths)), out.getvalue()
+
+            with patch.object(check, "ROOT", root):
+                self.assertEqual(prose(skill, reference)[0], 0)
+                (root / skill).write_text("[more](references/none.md)\n")
+                code, out = prose(skill)
+                self.assertEqual(code, 1)
+                self.assertIn(f"{skill}: broken link references/none.md", out)
+                # The whole skill is deleted and nothing links to it: a mention in code is no link.
+                (root / skill).unlink()
+                (root / reference).unlink()
+                self.assertEqual(prose(skill, reference)[0], 0)
+                # A tracked Markdown file still links to it.
+                readme.write_text(f"[demo]({skill})\n")
+                code, out = prose(skill, reference)
+                self.assertEqual(code, 1)
+                self.assertIn(f"README.md: links to deleted {skill}", out)
 
 
 class StubInventory:
@@ -1556,9 +1597,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertIn("conn-state", select("conn/t3.json").core)
 
     def test_the_prose_exemptions_are_no_checks_input(self):
-        """monorepo/README.md and the iPhone app's standalone prose select nothing, so nothing may
-        read them: no Xcode target or project file, no compile-time include, no CI definition or
-        check script, and neither docs site."""
+        """monorepo/README.md, the iPhone app's standalone prose and the skills' Markdown select
+        nothing, so nothing may read them: no Xcode target or project file, no compile-time include,
+        no CI definition or check script, and neither docs site."""
         # Every tracked file the patterns match, whatever they are now; none at all is fine.
         prose = sorted(p for p in tracked() if surfaces.is_prose(p))
         ios = ROOT / "conn/apps/ios"
