@@ -83,7 +83,8 @@ async fn vault(s: &TestState) -> (Value, i64) {
     let project = body["data"]["id"].as_i64().unwrap();
     // A retired scope setting remains in SQLite across conversion.
     sql(
-        "INSERT INTO task_project_settings VALUES (?1,'per_subtask','per_task_group','t')",
+        "INSERT INTO task_project_settings (project_id, implementer_agent, reviewer_agent, updated_at)
+         VALUES (?1,'per_subtask','per_task_group','t')",
         project,
     )
     .await;

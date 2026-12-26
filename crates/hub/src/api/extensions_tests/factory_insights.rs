@@ -850,7 +850,7 @@ async fn factory_insights_count_deploys_and_distinct_project_maintenance(app: Ap
 
     // Only integer IDs in the task's own Project count, even in a finished round.
     db::sql(
-        "INSERT INTO factory_maintenance_rounds (project_id, week, task_ids, finished_at)
+        "INSERT INTO task_maintenance_rounds (project_id, week, task_ids, finished_at)
          VALUES (?1, '2026-W01', ?2, ?3), (?4, '2026-W02', ?5, NULL)",
     )
     .unwrap()

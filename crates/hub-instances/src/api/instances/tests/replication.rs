@@ -1712,11 +1712,11 @@ async fn replica_refresh_and_retry_defer_during_gateway_release_and_node_converg
     let first = set(&s, id, "remote", true).await;
     assert_eq!(done(&s, &first).await["status"], "succeeded");
 
-    // 1. While a `gateway.release` is running, automatic refresh and retry defer instead of
+    // 1. While a `hub.release` is running, automatic refresh and retry defer instead of
     //    starting a transfer that the Gateway restart would kill with `operation.interrupted`.
     let mut gw_release = crate::operations::record(
         "dev",
-        crate::operations::kinds::GATEWAY_RELEASE,
+        crate::operations::kinds::HUB_RELEASE,
         json!({"commit": "1".repeat(40), "trigger": "deploy", "restore_database": false}),
     )
     .await
@@ -1730,10 +1730,10 @@ async fn replica_refresh_and_retry_defer_during_gateway_release_and_node_converg
     assert_eq!(
         row(&s, id, "remote").await["operation_id"],
         first["id"],
-        "automatic replica refresh must defer while gateway.release is open"
+        "automatic replica refresh must defer while hub.release is open"
     );
 
-    // Settling the `gateway.release` wakes deferred replicas automatically via `retry_all_replicas`.
+    // Settling the `hub.release` wakes deferred replicas automatically via `retry_all_replicas`.
     gw_release.status = db::Status::Succeeded;
     gw_release.finished_at = Some(Utc::now());
     db::finish_operation(&gw_release).await.unwrap();
@@ -1780,7 +1780,7 @@ async fn deferred_wakeup_and_gateway_release_settlement_respect_non_readiness_an
     let (id, cluster) = fixture(&s).await;
 
     // 1. Non-readiness errors on the current seed (`instance.replica_capacity`, `instance.replica_lan`)
-    //    must NOT be retried by `retry_deferred` or by `gateway.release` settlement.
+    //    must NOT be retried by `retry_deferred` or by `hub.release` settlement.
     for code in ["instance.replica_capacity", "instance.replica_lan"] {
         let failed_id = ended_refresh(id, "remote", cluster, code).await;
         retry_deferred(&s).await.unwrap();
@@ -1792,7 +1792,7 @@ async fn deferred_wakeup_and_gateway_release_settlement_respect_non_readiness_an
 
         let mut gw_release = crate::operations::record(
             "dev",
-            crate::operations::kinds::GATEWAY_RELEASE,
+            crate::operations::kinds::HUB_RELEASE,
             json!({"commit": "2".repeat(40), "trigger": "deploy", "restore_database": false}),
         )
         .await
@@ -1804,12 +1804,12 @@ async fn deferred_wakeup_and_gateway_release_settlement_respect_non_readiness_an
         assert_eq!(
             row(&s, id, "remote").await["operation_id"],
             failed_id,
-            "gateway.release settlement must not retry permanent error {code}"
+            "hub.release settlement must not retry permanent error {code}"
         );
     }
 
     // 2. A repeated node-retried timeout (`retry: "node"` + `operation.timed_out`) must ALSO not
-    //    be retried by `retry_deferred` or `gateway.release` settlement, while Gateway boot
+    //    be retried by `retry_deferred` or `hub.release` settlement, while Gateway boot
     //    (`retry(&s, None)`) still retries it.
     let timed_out_again = ended_refresh(id, "remote", cluster, "operation.timed_out").await;
     db::sql("UPDATE operations SET params = json_set(params, '$.retry', 'node') WHERE id = ?1")

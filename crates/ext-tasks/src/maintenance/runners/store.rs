@@ -38,7 +38,7 @@ fn row(row: &Row) -> laravel::Result<Place> {
 
 pub(super) async fn list(db: &Connection, node: Option<&str>) -> HostResult<Vec<Place>> {
     db.query(
-        "SELECT node, place, project_id, repository, runner, proof_copy, retiring FROM factory_ci_places
+        "SELECT node, place, project_id, repository, runner, proof_copy, retiring FROM task_ci_places
          WHERE (?1 IS NULL OR node = ?1) ORDER BY node, place",
     )
     .bind(node)
@@ -51,7 +51,7 @@ pub(super) async fn list(db: &Connection, node: Option<&str>) -> HostResult<Vec<
 pub(super) async fn insert(db: &Connection, place: &Place) -> HostResult<()> {
     let runner = place.runner.as_ref();
     db.query(
-        "INSERT INTO factory_ci_places (node, place, project_id, repository, runner)
+        "INSERT INTO task_ci_places (node, place, project_id, repository, runner)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )
     .bind(&place.node)
@@ -66,7 +66,7 @@ pub(super) async fn insert(db: &Connection, place: &Place) -> HostResult<()> {
 }
 
 pub(super) async fn retire(db: &Connection, place: &Place) -> HostResult<()> {
-    db.query("UPDATE factory_ci_places SET retiring = 1 WHERE node = ?1 AND place = ?2")
+    db.query("UPDATE task_ci_places SET retiring = 1 WHERE node = ?1 AND place = ?2")
         .bind(&place.node)
         .bind(place.number)
         .statement()
@@ -76,7 +76,7 @@ pub(super) async fn retire(db: &Connection, place: &Place) -> HostResult<()> {
 }
 
 pub(super) async fn delete(db: &Connection, place: &Place) -> HostResult<()> {
-    db.query("DELETE FROM factory_ci_places WHERE node = ?1 AND place = ?2")
+    db.query("DELETE FROM task_ci_places WHERE node = ?1 AND place = ?2")
         .bind(&place.node)
         .bind(place.number)
         .statement()
@@ -90,7 +90,7 @@ pub(super) async fn set_claim(
     place: &Place,
     copy: Option<Uuid>,
 ) -> HostResult<()> {
-    db.query("UPDATE factory_ci_places SET proof_copy = ?3 WHERE node = ?1 AND place = ?2")
+    db.query("UPDATE task_ci_places SET proof_copy = ?3 WHERE node = ?1 AND place = ?2")
         .bind(&place.node)
         .bind(place.number)
         .bind(copy)
@@ -101,7 +101,7 @@ pub(super) async fn set_claim(
 }
 
 pub(crate) async fn project_has_runners(db: &Connection, project: i64) -> HostResult<bool> {
-    db.query("SELECT EXISTS (SELECT 1 FROM factory_ci_places WHERE project_id = ?1)")
+    db.query("SELECT EXISTS (SELECT 1 FROM task_ci_places WHERE project_id = ?1)")
         .bind(project)
         .scalar::<bool>()
         .await

@@ -5873,8 +5873,8 @@ async fn guarded_cleanup_guards_authorization_idempotency_concurrency_drift_and_
                 ),
                 (
                     "technician_not_verified",
-                    "UPDATE ci_scaleset_proofs SET technician_cleanup_verified = 0 WHERE operation_id = ?1",
-                    "UPDATE ci_scaleset_proofs SET technician_cleanup_verified = 1 WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET agent_cleanup_verified = 0 WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET agent_cleanup_verified = 1 WHERE operation_id = ?1",
                 ),
                 (
                     "hub_already_verified_while_quarantined",

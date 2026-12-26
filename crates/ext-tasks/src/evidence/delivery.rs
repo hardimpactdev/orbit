@@ -471,7 +471,7 @@ mod tests {
             merge_commit_sha: merge_commit.map(str::to_owned),
             deployed_at: (outcome == Some("verified")).then(Utc::now),
             deploy_commit: outcome.map(|_| "m".repeat(40)),
-            deploy_release_id: outcome.map(|_| "gateway_release:1".into()),
+            deploy_release_id: outcome.map(|_| "hub_release:1".into()),
             deploy_outcome: outcome.map(str::to_owned),
             ..auto()
         }
@@ -534,7 +534,7 @@ mod tests {
             None,
         );
         assert_eq!(s.deployment.state, State::Passed);
-        assert_eq!(s.deployment.detail.as_deref(), Some("gateway_release:1"));
+        assert_eq!(s.deployment.detail.as_deref(), Some("hub_release:1"));
         assert_eq!(s.verification.state, State::Passed);
         assert!(s.verification.at.is_some());
         for outcome in ["failed", "rolled_back"] {

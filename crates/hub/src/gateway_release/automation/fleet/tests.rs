@@ -2382,7 +2382,7 @@ async fn fleet_of_three(gateway: &AppState) {
 async fn three_outdated_agents(gateway: &AppState) {
     record_serving().await;
     change(Change::Enable).await.unwrap();
-    db::sql("UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = ?1 WHERE id = 1")
+    db::sql("UPDATE hub_fleet_rollout SET last_rolled_out_hub_sha = ?1 WHERE id = 1")
         .unwrap()
         .bind(GATEWAY)
         .update()
@@ -2774,7 +2774,7 @@ async fn a_rollout_stored_before_retries_still_reads(_app: Application) {
         "nodes": ["prod1"], "started_at": Utc::now(), "finished_at": Utc::now(),
         "error_code": "tool.agent_health_check_failed", "message": "failed",
     });
-    db::sql("UPDATE gateway_fleet_rollout SET latest = ?1 WHERE id = 1")
+    db::sql("UPDATE hub_fleet_rollout SET latest = ?1 WHERE id = 1")
         .unwrap()
         .bind(stored.to_string())
         .update()
@@ -3353,7 +3353,7 @@ async fn active_replica_source_is_deprioritized_behind_idle_same_tier_canary(app
 
     record_serving().await;
     change(Change::Enable).await.unwrap();
-    db::sql("UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = ?1 WHERE id = 1")
+    db::sql("UPDATE hub_fleet_rollout SET last_rolled_out_hub_sha = ?1 WHERE id = 1")
         .unwrap()
         .bind(GATEWAY)
         .update()
@@ -3880,7 +3880,7 @@ async fn fleet_macos_update_queues_in_fifo_behind_shared_reader_and_defers_pin_u
     let gateway = scripted(&base, &scripts);
     record_serving().await;
     change(Change::Enable).await.unwrap();
-    db::sql("UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = ?1 WHERE id = 1")
+    db::sql("UPDATE hub_fleet_rollout SET last_rolled_out_hub_sha = ?1 WHERE id = 1")
         .unwrap()
         .bind(GATEWAY)
         .update()
@@ -4023,7 +4023,7 @@ async fn fleet_wait_until_available_wakes_when_exclusive_clears_and_queues_behin
     let gateway = scripted(&base, &scripts);
     record_serving().await;
     change(Change::Enable).await.unwrap();
-    db::sql("UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = ?1 WHERE id = 1")
+    db::sql("UPDATE hub_fleet_rollout SET last_rolled_out_hub_sha = ?1 WHERE id = 1")
         .unwrap()
         .bind(GATEWAY)
         .update()

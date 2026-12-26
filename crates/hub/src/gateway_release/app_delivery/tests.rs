@@ -1219,7 +1219,7 @@ async fn rollout_pause() -> Option<(String, Option<String>, Option<String>)> {
     let row = db::sql(
         "SELECT json_extract(pause, '$.reason'), json_extract(pause, '$.node'),
                 json_extract(pause, '$.error_code')
-         FROM gateway_release_automation WHERE id = 1 AND pause IS NOT NULL",
+         FROM hub_release_automation WHERE id = 1 AND pause IS NOT NULL",
     )
     .unwrap()
     .select_one()
@@ -1320,7 +1320,7 @@ async fn a_terminal_station_install_failure_stops_station_delivery_to_every_mac_
     assert_eq!(rollout_pause().await.unwrap().0, "mac_install_failed");
 
     // Only an operator resume reopens delivery; the unresolved failure pauses again first.
-    db::sql("UPDATE gateway_release_automation SET pause = NULL WHERE id = 1")
+    db::sql("UPDATE hub_release_automation SET pause = NULL WHERE id = 1")
         .unwrap()
         .update()
         .await

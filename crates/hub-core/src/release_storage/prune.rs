@@ -700,10 +700,10 @@ pub(crate) async fn collect_protected_pins(
         Err(err) => errors.push(format!("prepare tools prune query: {err}")),
     }
 
-    // 4. Gateway fleet rollout state (`gateway_fleet_rollout`).
+    // 4. Gateway fleet rollout state (`hub_fleet_rollout`).
     match db::sql(
-        "SELECT last_rolled_out_gateway_sha, last_rolled_out_agent_sha, latest
-         FROM gateway_fleet_rollout
+        "SELECT last_rolled_out_hub_sha, last_rolled_out_agent_sha, latest
+         FROM hub_fleet_rollout
          WHERE id = 1",
     ) {
         Ok(q) => match q.select_one().await {
@@ -715,17 +715,17 @@ pub(crate) async fn collect_protected_pins(
                 }
             }
             Ok(None) => {}
-            Err(err) => errors.push(format!("read gateway_fleet_rollout for prune pins: {err}")),
+            Err(err) => errors.push(format!("read hub_fleet_rollout for prune pins: {err}")),
         },
-        Err(err) => errors.push(format!("prepare gateway_fleet_rollout prune query: {err}")),
+        Err(err) => errors.push(format!("prepare hub_fleet_rollout prune query: {err}")),
     }
 
     // 5. Gateway releases (active or most recent verified + its rollback `previous`).
     match db::sql(
         "SELECT sha, previous
-         FROM gateway_releases
+         FROM hub_releases
          WHERE outcome IN ('queued', 'running')
-            OR id = (SELECT id FROM gateway_releases WHERE outcome = 'verified' ORDER BY id DESC LIMIT 1)",
+            OR id = (SELECT id FROM hub_releases WHERE outcome = 'verified' ORDER BY id DESC LIMIT 1)",
     ) {
         Ok(q) => match q.select().await {
             Ok(rows) => {
@@ -737,9 +737,9 @@ pub(crate) async fn collect_protected_pins(
                     }
                 }
             }
-            Err(err) => errors.push(format!("read gateway_releases for prune pins: {err}")),
+            Err(err) => errors.push(format!("read hub_releases for prune pins: {err}")),
         },
-        Err(err) => errors.push(format!("prepare gateway_releases prune query: {err}")),
+        Err(err) => errors.push(format!("prepare hub_releases prune query: {err}")),
     }
 
     // 6. Unified Orbit-delivered app Tool records (`manager = 'orbit' AND package != 'orbit-agent'`).

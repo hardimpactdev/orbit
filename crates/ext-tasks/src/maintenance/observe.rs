@@ -115,9 +115,9 @@ impl<'a> Observation<'a> {
         let changed = default_connection()
             .map_err(database_error)?
             .query(
-                "INSERT INTO factory_project_observations
+                "INSERT INTO task_project_observations
                     (project_id, repository, branch, commit_sha, inventory, pending_updates, pending_advisories)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 FROM factory_project_settings
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 FROM task_project_settings
                  WHERE project_id = ?1 AND maintenance = 'on'
                  ON CONFLICT (project_id) DO UPDATE SET
                     repository = excluded.repository,

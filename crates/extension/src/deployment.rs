@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DeploymentSource {
-    /// A `gateway.release` of the Gateway's own release repository swapped (or failed to swap) the live Gateway.
+    /// A `hub.release` of the Gateway's own release repository swapped (or failed to swap) the live Gateway.
     GatewayRelease,
     /// A deploy or rollback of a Project's live Instance: a production Instance, or the default when the Project has
     /// no production Instance. Feature and task Instances never send it.
@@ -45,7 +45,7 @@ pub struct DeploymentSettled {
     /// The Project an [`DeploymentSource::InstanceDeploy`] is about; `None` for a Gateway release, whose Projects are
     /// those on the Gateway's configured release repository ([`crate::Host::gateway_release_projects`]).
     pub project_id: Option<i64>,
-    /// The release's stable identity: `gateway_release:<id>` or `deployment:<id>`.
+    /// The release's stable identity: `hub_release:<id>` or `deployment:<id>`.
     pub release_id: String,
     /// How it settled.
     pub outcome: DeploymentOutcome,

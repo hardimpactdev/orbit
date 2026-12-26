@@ -130,8 +130,8 @@ fn swap_retry_delays(reason: &str) -> Option<&'static [Duration]> {
 const CONVERGE_HELD: &str = "node.converge_held";
 
 /// The caller and scope of each busy-swap retry's `Idempotency-Key`.
-const RETRY_CALLER: &str = "gateway";
-const RETRY_SCOPE: &str = "gateway.release-automation.fleet-retry";
+const RETRY_CALLER: &str = "hub";
+const RETRY_SCOPE: &str = "hub.release-automation.fleet-retry";
 
 /// Audit path recorded alongside [`MACOS_FIXED_PATH_AUDIT_COMMAND`].
 const MIGRATION_AUDIT_PATH: &str = "/api/v1/hub/release-automation";
@@ -400,8 +400,8 @@ fn is_busy_swap_attempt(attempt: &Attempt) -> bool {
 
 pub(super) async fn state() -> Result<State> {
     let row = db::sql(
-        "SELECT last_rolled_out_gateway_sha, last_rolled_out_agent_sha, latest
-                        FROM gateway_fleet_rollout WHERE id = 1",
+        "SELECT last_rolled_out_hub_sha, last_rolled_out_agent_sha, latest
+                        FROM hub_fleet_rollout WHERE id = 1",
     )?
     .select_one()
     .await?
@@ -415,8 +415,8 @@ pub(super) async fn state() -> Result<State> {
 
 async fn save(rollout: &Rollout) -> Result<()> {
     db::sql(
-        "UPDATE gateway_fleet_rollout SET latest = ?1,
-        last_rolled_out_gateway_sha = CASE WHEN ?2 THEN ?3 ELSE last_rolled_out_gateway_sha END,
+        "UPDATE hub_fleet_rollout SET latest = ?1,
+        last_rolled_out_hub_sha = CASE WHEN ?2 THEN ?3 ELSE last_rolled_out_hub_sha END,
         last_rolled_out_agent_sha = CASE WHEN ?2 THEN ?4 ELSE last_rolled_out_agent_sha END
         WHERE id = 1",
     )?
@@ -1047,7 +1047,7 @@ pub(super) async fn has_completed_fixed_path_migration(node: &str) -> Result<boo
         "SELECT 1
          FROM activities a
          JOIN operations o ON o.id = a.operation_id
-         WHERE a.command IN (?1, 'gateway:' || substr(?1, 5))
+         WHERE a.command = ?1
            AND a.target_type = 'macos_agent_migration'
            AND a.target_node = ?2
            AND json_extract(a.properties, '$.outcome') = 'migrated'
@@ -1065,7 +1065,7 @@ async fn has_migrated_audit(node: &str, sha: &str, op_id: Uuid) -> Result<bool> 
     let found: Option<i64> = db::sql(
         "SELECT 1
          FROM activities
-         WHERE command IN (?1, 'gateway:' || substr(?1, 5))
+         WHERE command = ?1
            AND target_type = 'macos_agent_migration'
            AND target_node = ?2
            AND target_id = ?3

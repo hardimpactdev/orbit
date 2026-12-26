@@ -429,7 +429,7 @@ pub(crate) async fn restore_with(
         "restored backup {} taken {} by orbit-hub {} to {}",
         manifest.generation,
         manifest.created_at.to_rfc3339(),
-        manifest.gateway_version,
+        manifest.hub_version,
         target.database.display()
     );
     match &change {

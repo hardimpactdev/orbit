@@ -1,6 +1,6 @@
 sequenceDiagram
   %% command: hub:release:deploy
-  %% kind: gateway.release
+  %% kind: hub.release
   autonumber
   participant C as Caller
   participant G as Hub
@@ -29,7 +29,7 @@ sequenceDiagram
       %% outcome: already-current | G | 409 | hub.release_already_current | The requested commit is serving.
       G--xC: 409 hub.release_in_progress · hub.release_not_adopted · hub.release_already_current
     else Rollback lacks the previous release or requested backup
-      %% outcome: not-prepared | G | 409 | hub.release_not_prepared | The previous release or backup is unavailable.
+      %% outcome: not-prepared | G | 409 | hub.release_not_prepared | The previous release or backup is unavailable, or the release cannot read the current database.
       G--xC: 409 hub.release_not_prepared
     else Deploy without a staged pair or retained version
       G->>H: Look up both uploads for this SHA on builds-main
@@ -135,6 +135,8 @@ sequenceDiagram
     %%> - the running binary's path selects the serving layout; a staged pair or retained version selects its own, and a download installs into the serving one
     %%> - a manual deploy or a rollback may start a Hub from before the rename, which reads receipts from the durable consumer `gateway-receipts` and cannot start while `hub-receipts` holds the work queue. The launching Hub moves the receipts back there first, and fails the release as `hub.release_prepare_failed` when it cannot
     %%> - a backup holds the database as `hub.db`. It restores from `hub.db` or `gateway.db`, and never when it holds both
+    %%> - a restored backup keeps the names its release knows: `gateway_releases`, `gateway_release_automation`, `gateway_fleet_rollout` and the kind `gateway.release` in one from before the rename, the `hub_*` names and `hub.release` since. The live release history, automation settings and fleet rollout are copied into it under those names
+    %%> - a release from before the rename does not find the `hub_*` and `task_*` tables. Preparation reads from the target's binary whether it knows them, and fails before switching when it does not and `restore_database` gives it no backup from before the rename
     alt Preparation or journal failure
       %% outcome: prepare-failed | G | failed | hub.release_prepare_failed | Preparation failed before switching.
       %% outcome: invalid-journal | G | failed | hub.release_journal_invalid | The release journal is invalid.
@@ -149,6 +151,11 @@ sequenceDiagram
       %%> - a retained launching release may verify the target without handing that place over. The target then takes it before the release settles as verified; when it cannot, it withdraws the result and recovers the previous Hub
       %%> - after a database restore, the target holds the exact database the previous Hub stopped on before it answers `/health`, and refuses to start when it cannot. It drops that database only once the release settles, so every switch back keeps the writes from after the backup
       %%> - a Hub refuses to start when `gateway.db` and `hub.db` compete in the folder of `ORBIT_DB`, also when the configured one does not exist yet
+      %%> - a target that renames records its predecessor reads (`hub_*`, `task_*`) leaves the live database alone while the updater decides. It stands by: it does the whole upgrade on a copy beside the database and undoes it there, reaches NATS JetStream, answers `/health` and refuses every other request with `503 hub.starting`. It ends without having answered when the rehearsal or the broker fails
+      %%> - the installed binary tells such a target that the open release is its own. One whose build stamp is not the release's commit, or any other binary, ends before it changes the database
+      %%> - for such a target the updater's verdict is provisional. It then upgrades the database and starts in full, and the release settles as verified only once it serves `/health` for 3 s. When the start fails or takes longer than 90 s, `/health` does not follow within 30 s, or it stops before that, it undoes the upgrade, withdraws the verdict and recovers the previous Hub, also when it only finds this out on its next start
+      %%> - every switch back therefore leaves the previous Hub a database it knows, with its own release records, IDs, pause, last check and audit commands, and with every write since. It settles the release as switched back and pauses
+      %%> - rendering the broker config makes a missing Fleet Root CA without upgrading the database
       alt Healthy
         %% outcome: manual-deploy | U | succeeded | verified | The requested commit serves after restart.
         %% outcome: explicit-rollback | U | succeeded | verified | The retained Hub serves after rollback.

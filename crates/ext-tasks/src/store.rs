@@ -135,7 +135,7 @@ pub(crate) struct Deploy {
     pub deployed_at: Option<DateTime<Utc>>,
     /// The release commit the outcome is about.
     pub commit: Option<String>,
-    /// `gateway_release:<id>` or `deployment:<id>`.
+    /// `hub_release:<id>` or `deployment:<id>`.
     pub release_id: Option<String>,
     /// `verified`, `failed` or `rolled_back`.
     pub outcome: Option<String>,

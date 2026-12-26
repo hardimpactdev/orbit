@@ -289,7 +289,7 @@ macro_rules! instance_columns {
 /// The live release Operation `operation` of kind `kind` settled as, once its record was filled in: `None` for any
 /// other Operation, a release of a non-live Instance, or a run that changed nothing that serves.
 pub async fn settled(kind: &str, operation: &str) -> Result<Option<DeploymentSettled>> {
-    use crate::operations::kinds::{GATEWAY_RELEASE, INSTANCE_ROLLBACK, instances::DEPLOY};
+    use crate::operations::kinds::{HUB_RELEASE, INSTANCE_ROLLBACK, instances::DEPLOY};
     match kind {
         DEPLOY | INSTANCE_ROLLBACK => sql(concat!(
             instance_columns!(),
@@ -302,8 +302,8 @@ pub async fn settled(kind: &str, operation: &str) -> Result<Option<DeploymentSet
         .map(|r| instance_settled(&r))
         .transpose()
         .map(Option::flatten),
-        GATEWAY_RELEASE => sql("SELECT id, sha, trigger, previous, outcome, updated_at
-                                FROM gateway_releases WHERE operation_id = ?1")?
+        HUB_RELEASE => sql("SELECT id, sha, trigger, previous, outcome, updated_at
+                                FROM hub_releases WHERE operation_id = ?1")?
         .bind(operation)
         .select_one()
         .await?
@@ -323,12 +323,12 @@ pub async fn recent_settled() -> Result<Vec<DeploymentSettled>> {
     let mut out = Vec::new();
     let releases = sql(
         "WITH verified AS (
-             SELECT COALESCE(MAX(id), 0) AS id FROM gateway_releases WHERE trigger = 'deploy' AND outcome = 'verified')
-         SELECT g.id, g.sha, g.trigger, g.previous, g.outcome, g.updated_at FROM gateway_releases g, verified v
+             SELECT COALESCE(MAX(id), 0) AS id FROM hub_releases WHERE trigger = 'deploy' AND outcome = 'verified')
+         SELECT g.id, g.sha, g.trigger, g.previous, g.outcome, g.updated_at FROM hub_releases g, verified v
          WHERE g.id = v.id
             OR (g.id > v.id AND ((g.trigger = 'deploy' AND g.outcome = 'switched_back')
                                  OR (g.trigger = 'rollback' AND g.outcome = 'verified')))
-            OR g.id = (SELECT MAX(f.id) FROM gateway_releases f
+            OR g.id = (SELECT MAX(f.id) FROM hub_releases f
                        WHERE f.trigger = 'deploy' AND f.outcome = 'failed' AND f.id > v.id)
          ORDER BY g.id",
     )?
@@ -406,7 +406,7 @@ fn release_settled(r: &Row) -> Result<Option<DeploymentSettled>> {
     Ok(Some(DeploymentSettled {
         source: DeploymentSource::GatewayRelease,
         project_id: None,
-        release_id: format!("gateway_release:{id}"),
+        release_id: format!("hub_release:{id}"),
         outcome,
         target_commit: Some(target),
         displaced_commit: Some(displaced),
@@ -604,7 +604,7 @@ mod tests {
 
     #[laravel::test(app = crate::testing::testing)]
     async fn a_gateway_release_settles_as_its_outcome() {
-        use crate::operations::kinds::GATEWAY_RELEASE;
+        use crate::operations::kinds::HUB_RELEASE;
         let (sha, previous) = ("a".repeat(40), "b".repeat(40));
         crate::db::insert_node("n1", "h", &[], Utc::now())
             .await
@@ -617,10 +617,10 @@ mod tests {
             ("rollback", "verified"),
             ("rollback", "failed"),
         ] {
-            let op = crate::operations::record("n1", GATEWAY_RELEASE, json!({}))
+            let op = crate::operations::record("n1", HUB_RELEASE, json!({}))
                 .await
                 .unwrap();
-            sql("INSERT INTO gateway_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
+            sql("INSERT INTO hub_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)")
             .unwrap()
             .bind(op.id.to_string())
@@ -632,7 +632,7 @@ mod tests {
             .statement()
             .await
             .unwrap();
-            events.push(settled(GATEWAY_RELEASE, &op.id.to_string()).await.unwrap());
+            events.push(settled(HUB_RELEASE, &op.id.to_string()).await.unwrap());
         }
         let shape = |e: &Option<DeploymentSettled>| {
             e.as_ref().map(|e| {
@@ -695,11 +695,10 @@ mod tests {
 
     /// Records a settled Gateway release of `sha` over `previous`; answers its `release_id`.
     async fn release(trigger: &str, outcome: &str, sha: &str, previous: &str) -> String {
-        let op =
-            crate::operations::record("n1", crate::operations::kinds::GATEWAY_RELEASE, json!({}))
-                .await
-                .unwrap();
-        let id: i64 = sql("INSERT INTO gateway_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
+        let op = crate::operations::record("n1", crate::operations::kinds::HUB_RELEASE, json!({}))
+            .await
+            .unwrap();
+        let id: i64 = sql("INSERT INTO hub_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) RETURNING id")
         .unwrap()
         .bind(op.id.to_string())
@@ -712,7 +711,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        format!("gateway_release:{id}")
+        format!("hub_release:{id}")
     }
 
     /// `A` verified, `B` verified, `R` rolled `B` back to `A`, then `C` failed: the replay keeps the rollback, so a
