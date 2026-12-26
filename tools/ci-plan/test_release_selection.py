@@ -321,7 +321,7 @@ class EmbedDeclarationTests(unittest.TestCase):
     def test_the_real_filters_take_what_rust_embed_8_11_embeds(self):
         # Counts from rust-embed 8.11.0 itself (include-exclude on), run over these folders and attributes.
         expected = {"assets/fonts/jetbrains-mono": 2, "assets/icons/superhero/16/solid": 264,
-                    "assets/icons/brand": 13, "assets/icons/files": 130}
+                    "assets/icons/brand": 15, "assets/icons/files": 130}
         package = "conn/apps/gpui/crates/conn-assets"
         for source in ("fonts.rs", "superhero.rs"):
             for _, folder, includes, excludes in rs.embed_declarations((ROOT / package / "src" / source).read_text()):
@@ -479,13 +479,13 @@ class ScenarioTests(unittest.TestCase):
     def test_every_tracked_embedded_asset_selects_only_the_mac_client_and_the_rest_says_why_not(self):
         assets = subprocess.run(["git", "ls-files", ASSETS], cwd=ROOT, capture_output=True, text=True,
                                 check=True).stdout.split()
-        self.assertEqual(len(assets), 417)
+        self.assertEqual(len(assets), 419)
         result = select(*assets)
         self.assertSelects(result, {CONN_MACOS})
         named = {r.split(": ", 1)[0] for r in result["artifacts"][CONN_MACOS]}
-        # 409 files rust-embed takes (2 fonts, 264 drawings, 13 brand marks, 130 file icons) and the
+        # 411 files rust-embed takes (2 fonts, 264 drawings, 15 brand marks, 130 file icons) and the
         # manifest superhero.rs includes; the 7 licence and provenance texts are excluded, each with why.
-        self.assertEqual(len(named), 410)
+        self.assertEqual(len(named), 412)
         self.assertEqual(set(assets) - named, set(UNEMBEDDED))
         self.assertEqual({p for p in result["excluded"] if p in UNEMBEDDED}, set(UNEMBEDDED))
         font = [r for r in result["artifacts"][CONN_MACOS] if r.startswith(FONT + ": ")]

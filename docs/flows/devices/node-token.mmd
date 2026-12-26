@@ -14,7 +14,7 @@ sequenceDiagram
   opt an agent in a Linux Instance
     I->>C: Send one typed operation to its host's door<br/>POST http://<bridge>:8319/api/v1/devices/nodes/{node}
     %%> Request:
-    %%> - one device relay frame: inventory, session, action, screenshot or close
+    %%> - one device relay frame: inventory, session, action, screenshot or close. The door takes no `shutdown`.
     %%> - the door authenticates the Instance's credential against the container that sent it and parses the frame (`400 devices.request_invalid`)
     %%> - an operation on an open session waits until the ones before it are done
     %%> - once its turn has come, the door checks the credential again and asks for an `agent` token, for every operation. Nothing waits between that permission and the Mac.
@@ -22,7 +22,7 @@ sequenceDiagram
   C->>G: Request one device connection<br/>POST /api/v1/nodes/{node}/devices/token?scope=...
   %%> Request:
   %%> - HTTP only, with no body. No MCP tool receives a token.
-  %%> - `scope` is `read` (list devices, watch a running one), `operate` (also start and control them) or `agent` (the same for a vouched Instance)
+  %%> - `scope` is `read` (list devices, watch a running one), `operate` (also start, control and power them off) or `agent` (for a vouched Instance: the same without powering off)
   %%> - the door asks as the host node, with its node proof and `X-Orbit-Instance: <id>`, and forwards none of the guest's headers
   Note over G: Authenticate the WireGuard peer, vouch for the Instance and check node access
   alt unknown peer, forbidden origin or missing grant
@@ -65,7 +65,7 @@ sequenceDiagram
       %%> - No Operation or node contact. The last platform report does not determine access.
       G-->>C: 200 no-store<br/>data.token · data.expires_at · data.url
       %%> Result:
-      %%> - Connect to port 3790 on the target node's WireGuard address. The shared contract `device_relay` holds the paths and the typed requests: inventory, session, action, screenshot and close.
+      %%> - Connect to port 3790 on the target node's WireGuard address. The shared contract `device_relay` holds the paths and the typed requests: inventory, session, action, screenshot, close and shutdown.
       C->>T: Open one connection with the token<br/>/v1/devices · /api/device-hub/vendor/...
       %%> What the door does:
       %%> - Spends a token to open a connection for `inventory` and `session`, from the host's WireGuard address. It keeps the connection of a session, and drops the token of an operation on an open session.
@@ -88,6 +88,7 @@ sequenceDiagram
         %%> What the relay does:
         %%> - `/v1/devices` is a WebSocket of typed requests, for every scope. Sessions belong to their connection. `read` lists devices and reads the screen of a running one.
         %%> - `/api/device-hub/vendor/{serve-sim,serve-emu}/...` passes one request or stream to the engine, for `read` and `operate` only: listed video, event, screenshot and settings paths. Input WebSockets and stream tuning need `operate`. Each request names one simulator or emulator, never a phone on a cable. The relay writes the engine's request from the fields and settings it knows and drops everything else a client sends.
+        %%> - `shutdown` powers off one running simulator or emulator, for `operate` only, and answers once the engine lists it as stopped. It names the device by ID and name, so an emulator that took over another one's serial is `device_not_found`. It waits behind the inputs before it.
         %%> - WebRTC is not passed, because its media would flow outside the connection that a revocation ends
         %%> - Typed inputs run one at a time per device and hold it no longer than that. One that still waits when its client leaves never runs. An Android session stays with the virtual device it selected: once another one runs under the same serial, it answers `device_stopped`.
         %%> - The caller's headers, address and token never reach the tools, and the driver's bearer never leaves the Mac. `502 devices.engine_unavailable` means the engine did not answer.

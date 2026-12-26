@@ -31,6 +31,15 @@ Agents never see passwords or TOTP secrets in tool responses or chat history:
 
 Users can drop numbered pins (`#1`, `#2`, …) on UI elements in the Browser or Device panel capturing element selectors, component `file:line`, page URL, and screenshots. Agents work through them via `annotations_list`, `annotations_claim`, `annotations_complete`, and `annotations_release` (with `question: true` to bounce an ambiguous pin back to the user).
 
+## Devices panel
+
+Conn Desktop's Devices panel shows the physical Macs of your Orbit fleet, whichever thread is open. Each Mac has two independent switches, both off by default:
+
+- **Screen** lets you see and control the Mac's desktop.
+- **Simulators** lists its iOS simulators and Android emulators. iOS needs Xcode on that Mac and Android its SDK; each works without the other.
+
+**Allow agents to use devices** is a separate permission per Mac, also off by default. Your own use does not depend on it. Only a device with Hub access can change these settings, and the panel shows what the Hub holds. The panel connects to each Mac directly over WireGuard with a new Hub token per connection. Phones on a cable are not offered.
+
 ## Devices for agents (`conn-devices`)
 
 An agent in a **Linux Orbit Instance** uses the simulators and emulators of the Macs whose "Allow agents to use devices" setting is on in Orbit. Conn Server sends each operation through the Instance's host, and the Hub decides it again every time. No setting in Conn grants or withholds access, and nothing is installed in the Instance.
@@ -43,7 +52,7 @@ An agent in a **Linux Orbit Instance** uses the simulators and emulators of the 
 
 The command also ends when the device is opened again, when the user turns access off, when the agent session or the thread ends, settling included, and when Conn Server restarts.
 
-The Device panel keeps its own hosts, this machine and Macs over SSH. It does not show the devices agents open.
+The Devices panel does not show the devices agents open.
 
 ## Web-panel add-ons and `conn-panel-proto`
 

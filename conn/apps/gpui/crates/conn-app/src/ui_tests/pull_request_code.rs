@@ -290,7 +290,7 @@ fn open_pull_request_code_opens_with_no_thread_or_workspace(cx: &mut TestAppCont
     cx.update(|cx| {
         panel.update(cx, |panel, cx| {
             // No project, workspace or thread for the panel, as on a fresh window.
-            panel.set_context(None, None, None, None, None, cx);
+            panel.set_context(None, None, None, None, cx);
             panel.set_environment("nick".to_owned(), cx);
             panel.set_pull_request_loader_for_test(Some(conn_server.loader()));
             panel.set_tab(RightPanelTab::PullRequests, cx);

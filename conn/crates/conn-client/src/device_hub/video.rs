@@ -1,11 +1,10 @@
-//! H.264 video stream demuxing for iOS/Simlock AVCC (`stream.avcc`) and Android `serve-emu`
+//! H.264 video stream demuxing for iOS AVCC (`stream.avcc`) and Android `serve-emu`
 //! SEMU + Annex-B packets, matching Conn's `device/stream.ts`.
 
-use thiserror::Error;
 use url::Url;
 
 use crate::ClientError;
-use crate::device_hub::{DeviceHubAccess, DeviceHubVendor};
+use crate::device_hub::{DeviceHubAccess, DeviceHubError, DeviceHubVendor};
 
 /// Maximum single AVCC envelope payload (16 MiB).
 const MAX_AVCC_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -30,21 +29,6 @@ pub enum AvccChunk {
     Delta(Vec<u8>),
     /// Tag `4`: JPEG still seed frame painted while waiting for the first H.264 keyframe.
     Seed(Vec<u8>),
-}
-
-/// Errors returned while reading the `serve-sim` AVCC HTTP stream.
-#[derive(Debug, Error)]
-pub enum AvccStreamError {
-    #[error("invalid avcc stream url: {0}")]
-    InvalidUrl(#[from] ClientError),
-    #[error("avcc stream unauthorized")]
-    Unauthorized,
-    #[error("device hub requires WebRTC streaming")]
-    TransportLockedWebRtc,
-    #[error("avcc stream returned HTTP {0}")]
-    HttpStatus(u16),
-    #[error("avcc stream network error: {0}")]
-    Network(String),
 }
 
 /// Incremental length-prefixed AVCC envelope demuxer (`AvccDemuxer` in Conn's `stream.ts`).
@@ -388,7 +372,7 @@ pub fn annex_b_to_avcc(buf: &[u8]) -> ParsedAnnexBAccessUnit {
     }
 }
 
-/// Builds the authenticated AVCC H.264 stream URL for a `serve-sim` (iOS or Simlock) device.
+/// Builds the authenticated AVCC H.264 stream URL for a `serve-sim` device.
 ///
 /// # Errors
 ///
@@ -407,47 +391,37 @@ pub fn avcc_stream_url(access: &DeviceHubAccess, device_id: &str) -> Result<Url,
 ///
 /// # Errors
 ///
-/// Returns [`AvccStreamError::Unauthorized`] on HTTP 401/403,
-/// [`AvccStreamError::TransportLockedWebRtc`] on HTTP 409 (`stream_transport_locked`),
-/// [`AvccStreamError::HttpStatus`] on other non-2xx responses, or [`AvccStreamError::Network`] on
+/// Returns [`DeviceHubError::Unauthorized`] on HTTP 401, [`DeviceHubError::Forbidden`] on 403,
+/// [`DeviceHubError::TransportLocked`] on HTTP 409 (`stream_transport_locked`),
+/// [`DeviceHubError::HttpStatus`] on other non-2xx responses, or [`DeviceHubError::Network`] on
 /// transport errors.
 pub async fn stream_avcc_chunks<F>(
     http: &reqwest::Client,
-    access: &DeviceHubAccess,
+    access: DeviceHubAccess,
     device_id: &str,
     mut on_chunk: F,
-) -> Result<(), AvccStreamError>
+) -> Result<(), DeviceHubError>
 where
     F: FnMut(AvccChunk) -> bool,
 {
-    let url = avcc_stream_url(access, device_id)?;
-    let mut request = http.get(url);
-    for (name, value) in access.http_headers() {
-        request = request.header(name, value);
-    }
-
-    let mut response = request
+    let url = avcc_stream_url(&access, device_id)?;
+    let mut response = http
+        .get(url)
+        .headers(access.headers())
         .send()
         .await
-        .map_err(|err| AvccStreamError::Network(err.to_string()))?;
+        .map_err(DeviceHubError::network)?;
 
     let status = response.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(AvccStreamError::Unauthorized);
-    }
     if status == reqwest::StatusCode::CONFLICT {
-        return Err(AvccStreamError::TransportLockedWebRtc);
+        return Err(DeviceHubError::TransportLocked);
     }
-    if !status.is_success() {
-        return Err(AvccStreamError::HttpStatus(status.as_u16()));
+    if let Some(refused) = DeviceHubError::of_status(status.as_u16()) {
+        return Err(refused);
     }
 
     let mut demuxer = AvccDemuxer::new();
-    while let Some(bytes) = response
-        .chunk()
-        .await
-        .map_err(|err| AvccStreamError::Network(err.to_string()))?
-    {
+    while let Some(bytes) = response.chunk().await.map_err(DeviceHubError::network)? {
         for chunk in demuxer.push(&bytes) {
             if !on_chunk(chunk) {
                 return Ok(());
@@ -464,6 +438,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::device_hub::test_support::access;
 
     fn envelope(tag: u8, payload: &[u8]) -> Vec<u8> {
         let len = (1 + payload.len()) as u32;
@@ -627,19 +602,16 @@ mod tests {
             let _ = socket.shutdown().await;
         });
 
-        let access = DeviceHubAccess::from_ticket(
-            &Url::parse(&format!("http://{addr}"))?,
-            "/api/device-hub",
-            "t-avcc".to_owned(),
-            None,
-            None,
-            None,
-        )?;
         let mut got = Vec::new();
-        stream_avcc_chunks(&reqwest::Client::new(), &access, "UDID-1", |chunk| {
-            got.push(chunk);
-            true
-        })
+        stream_avcc_chunks(
+            &reqwest::Client::new(),
+            access(addr, "t-avcc"),
+            "UDID-1",
+            |chunk| {
+                got.push(chunk);
+                true
+            },
+        )
         .await?;
         assert_eq!(
             got,

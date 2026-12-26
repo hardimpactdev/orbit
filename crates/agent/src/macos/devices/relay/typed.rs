@@ -57,6 +57,20 @@ struct Target {
 }
 
 impl Target {
+    /// The running `device` the engine lists as `name`.
+    fn of(platform: DevicePlatform, device: String, name: String) -> Result<Self, RelayError> {
+        // An emulator whose name the engine could not read goes by its serial, which identifies nothing.
+        let avd = (platform == DevicePlatform::Android).then_some(name);
+        if !is_virtual(platform, &device) || avd.as_ref() == Some(&device) {
+            return Err(RelayError::Failed);
+        }
+        Ok(Self {
+            platform,
+            device,
+            avd,
+        })
+    }
+
     /// Refuses once another virtual device runs under the selected one's serial, or none does.
     async fn verify(&self, engine: &Engine) -> Result<(), RelayError> {
         let Some(avd) = &self.avd else { return Ok(()) };
@@ -90,6 +104,8 @@ enum Work {
     },
     /// The engine presses a simulator's hardware button.
     Press(&'static str),
+    /// The engine powers the device off.
+    Shutdown,
 }
 
 struct Connection {
@@ -276,6 +292,10 @@ impl Connection {
                     .ok_or(RelayError::SessionNotFound)?;
                 Ok(Reply::Done {})
             }
+            Operation::Shutdown { device_id, name } => {
+                self.shutdown(&device_id, name).await?;
+                Ok(Reply::Done {})
+            }
         }
     }
 
@@ -286,6 +306,21 @@ impl Connection {
     fn platform(&self, platform: DevicePlatform) -> Result<(), RelayError> {
         let ready = self.admitted.relay.ready(platform);
         ready.then_some(()).ok_or(RelayError::PlatformUnavailable)
+    }
+
+    /// Powers off the running simulator or emulator that has both `device_id` and `name`, after the inputs before it.
+    async fn shutdown(&self, device_id: &str, name: String) -> Result<(), RelayError> {
+        let listed = self.engine.list().await?;
+        let listed = listed
+            .into_iter()
+            .find(|device| device.id == device_id && device.name == name)
+            .ok_or(RelayError::DeviceNotFound)?;
+        self.platform(listed.platform)?;
+        if !listed.booted {
+            return Err(RelayError::DeviceStopped);
+        }
+        let target = Target::of(listed.platform, listed.id, name)?;
+        self.work(&target, Work::Shutdown).await
     }
 
     async fn open(&mut self, device_id: &str, start: bool) -> Result<Reply, RelayError> {
@@ -303,16 +338,7 @@ impl Connection {
             (false, true) => self.engine.boot(&listed).await?,
             (false, false) => return Err(RelayError::DeviceStopped),
         };
-        // An emulator whose name the engine could not read goes by its serial, which identifies nothing.
-        let avd = (platform == DevicePlatform::Android).then_some(listed.name);
-        if !is_virtual(platform, &device) || avd.as_ref() == Some(&device) {
-            return Err(RelayError::Failed);
-        }
-        let target = Target {
-            platform,
-            device,
-            avd,
-        };
+        let target = Target::of(platform, device, listed.name)?;
         let mut scale = 1.0;
         if platform == DevicePlatform::Ios {
             self.engine.attach(&target.device).await?;
@@ -381,6 +407,8 @@ impl Connection {
                     () = cut.cancelled() => Err(RelayError::Failed),
                     pressed = engine.press(&target.device, button) => pressed,
                 },
+                // Told to stop, the device stops whether the client stays or not.
+                Work::Shutdown => engine.shutdown(target.platform, &target.device).await,
             }
         })
         .await

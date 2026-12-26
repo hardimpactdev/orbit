@@ -57,7 +57,7 @@ A platform is `starting`, `ready`, `xcode_missing`, `android_sdk_missing` or `of
 | Read the screen | `{"op": "screenshot", "session_id": "..."}` | `{"type": "screenshot", "png"}`, standard base64 |
 | Close the session | `{"op": "close", "session_id": "..."}` | `{"type": "done"}` |
 
-`start` boots a stopped device and defaults to `false`. Closing a session leaves the device running. An unknown field or operation is refused.
+`start` boots a stopped device and defaults to `false`. Closing a session leaves the device running, and agents cannot power one off: other people and agents may use it. An unknown field or operation is refused.
 
 An `action` is one of these. Coordinates are pixels from the top left corner of the session's screen.
 

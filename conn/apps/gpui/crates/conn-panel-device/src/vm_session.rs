@@ -19,7 +19,7 @@ use gpui_kit::Task;
 use super::vm_paste::PasteQueue;
 use super::vm_stream::{
     HeldKeys, ScreenTarget, VmConfig, VmDisplayMode, VmFrame, VmHello, VmStatus, VmStreamHandle,
-    diagnostic, is_resize,
+    diagnostic, ends_with_presence, is_resize,
 };
 use super::vm_stream_stats::VmStreamStats;
 
@@ -74,6 +74,8 @@ pub(super) struct RemoteControlSession {
     /// Set while the session is parked.
     pub(super) park_timer: Option<ParkTimer>,
     pub(super) status: VmStatus,
+    /// The Mac is away for now and its Screen still on: nothing connects until it is ready again.
+    pub(super) away: bool,
     /// The newest decoded frame: the decoder's own pixel buffer, painted as it is.
     pub(super) frame: Option<VmFrame>,
     pub(super) stats: Rc<RefCell<VmStreamStats>>,
@@ -127,6 +129,7 @@ impl RemoteControlSession {
             stream_gen: 0,
             park_timer: None,
             status: VmStatus::Connecting(None),
+            away: false,
             frame: None,
             stats: Rc::new(RefCell::new(VmStreamStats::new(Instant::now(), "none"))),
             frame_epoch: None,
@@ -256,6 +259,26 @@ impl RemoteControlSession {
         self.forget_socket();
         self.hello = None;
         if !self.ended() {
+            self.status = VmStatus::Connecting(None);
+        }
+    }
+
+    /// The Mac went to sleep, restarts or lost its network, and `why` says so. A session that ended only because of that
+    /// comes back with it. One the user, another viewer or a lost grant ended stays ended.
+    pub(super) fn go_away(&mut self, why: &str) {
+        if matches!(&self.status, VmStatus::Disconnected(detail) if ends_with_presence(detail)) {
+            self.status = VmStatus::Connecting(None);
+        }
+        self.close();
+        self.away = true;
+        if !self.ended() {
+            self.status = VmStatus::Connecting(Some(why.to_owned()));
+        }
+    }
+
+    /// The Mac's Screen is ready again. Showing the target connects with a grant of its own.
+    pub(super) fn come_back(&mut self) {
+        if std::mem::take(&mut self.away) && !self.ended() {
             self.status = VmStatus::Connecting(None);
         }
     }

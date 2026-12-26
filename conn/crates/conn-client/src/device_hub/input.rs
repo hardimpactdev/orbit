@@ -3,19 +3,17 @@
 
 use std::time::Duration;
 
-use conn_contract::{DeviceOrientation, DevicePlatform};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
 use url::Url;
 
 use crate::ClientError;
-use crate::device_hub::{DeviceHubAccess, DeviceHubVendor, mjpeg_stream_url};
+use crate::device_hub::{
+    DeviceHubAccess, DeviceHubError, DeviceHubVendor, DevicePlatform, mjpeg_stream_url,
+};
 
 /// Outgoing `serve-sim` binary packet tag: touch event (`{ type, x, y }`).
 pub const IOS_MSG_TOUCH: u8 = 0x03;
@@ -95,6 +93,16 @@ pub enum HardwareButton {
     Recents,
     Power,
     AppSwitcher,
+}
+
+/// How a simulator is turned, as `serve-sim` writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceOrientation {
+    Portrait,
+    LandscapeLeft,
+    PortraitUpsideDown,
+    LandscapeRight,
 }
 
 /// Screen configuration pushed by `serve-sim` (`IOS_TAG_SCREEN_CONFIG = 0x82`).
@@ -188,17 +196,6 @@ pub enum DeviceInputEvent {
     AndroidVideoPacket(Vec<u8>),
 }
 
-/// Errors returned by [`run_device_input_ws`] or [`prime_ios_helper`].
-#[derive(Debug, Error)]
-pub enum InputWsError {
-    #[error("invalid input websocket url: {0}")]
-    InvalidUrl(#[from] ClientError),
-    #[error("device hub input unauthorized")]
-    Unauthorized,
-    #[error("input websocket error: {0}")]
-    Connection(String),
-}
-
 /// Encodes a `serve-sim` tagged JSON binary packet: `[tag, ...utf8(json)]`.
 #[must_use]
 pub fn encode_tagged_json(tag: u8, payload: &Value) -> Vec<u8> {
@@ -247,15 +244,13 @@ pub fn encode_ios_touch(phase: TouchPhase, raw_x: f64, raw_y: f64) -> Vec<u8> {
     )
 }
 
-/// Encodes an iOS / Simlock `serve-sim` button packet (`0x04`), returning `None` if unsupported on
-/// `platform`.
+/// Encodes an iOS `serve-sim` button packet (`0x04`), or `None` for a button iOS has not.
 #[must_use]
-pub fn encode_ios_button(platform: DevicePlatform, button: HardwareButton) -> Option<Vec<u8>> {
+pub fn encode_ios_button(button: HardwareButton) -> Option<Vec<u8>> {
     let name = match button {
         HardwareButton::Home => "home",
         HardwareButton::AppSwitcher | HardwareButton::Recents => "app_switcher",
         HardwareButton::Power => "lock",
-        HardwareButton::Back if matches!(platform, DevicePlatform::Android) => "back",
         HardwareButton::Back => return None,
     };
     Some(encode_tagged_json(
@@ -500,11 +495,10 @@ pub fn android_keycode_for_key(key: &str) -> Option<u32> {
 pub fn device_input_ws_url(
     access: &DeviceHubAccess,
     platform: DevicePlatform,
-    serve_sim_only: bool,
     device_id: &str,
     enable_android_video: bool,
 ) -> Result<Url, ClientError> {
-    let vendor = DeviceHubVendor::for_device(platform, serve_sim_only);
+    let vendor = DeviceHubVendor::for_device(platform);
     match vendor {
         DeviceHubVendor::ServeSim => {
             access.vendor_ws_url(vendor, "/helper/ws", &[("device", device_id)])
@@ -521,27 +515,28 @@ pub fn device_input_ws_url(
 }
 
 /// Touches `serve-sim`'s MJPEG endpoint briefly so its helper starts screen capture and admits
-/// HID input (`primeIosHelper` in Conn's `stream.ts`).
+/// HID input. A device that sends no picture yet is no error.
 ///
 /// # Errors
 ///
-/// Returns [`InputWsError::Unauthorized`] on HTTP 401/403 so callers refresh their ticket.
+/// Returns the relay's refusal, so callers ask for another token or stop.
 pub async fn prime_ios_helper(
     http: &reqwest::Client,
-    access: &DeviceHubAccess,
+    access: DeviceHubAccess,
     device_id: &str,
-) -> Result<(), InputWsError> {
-    let url = mjpeg_stream_url(access, device_id)?;
-    let mut request = http.get(url).timeout(PRIME_TIMEOUT);
-    for (name, value) in access.http_headers() {
-        request = request.header(name, value);
-    }
+) -> Result<(), DeviceHubError> {
+    let url = mjpeg_stream_url(&access, device_id)?;
+    let request = http
+        .get(url)
+        .timeout(PRIME_TIMEOUT)
+        .headers(access.headers());
     let Ok(mut response) = request.send().await else {
         return Ok(());
     };
-    let status = response.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(InputWsError::Unauthorized);
+    if let Some(refused @ (DeviceHubError::Unauthorized | DeviceHubError::Forbidden)) =
+        DeviceHubError::of_status(response.status().as_u16())
+    {
+        return Err(refused);
     }
     let _ = tokio::time::timeout(PRIME_TIMEOUT, response.chunk()).await;
     Ok(())
@@ -552,54 +547,20 @@ pub async fn prime_ios_helper(
 ///
 /// # Errors
 ///
-/// Returns [`InputWsError::Unauthorized`] when the handshake returns HTTP 401/403 or the socket
-/// closes with an auth error code (`1008`, `4401`, or abnormal close while using a `wsTicket`),
-/// or [`InputWsError::Connection`] on transport failure.
+/// Returns the relay's refusal of the handshake, [`DeviceHubError::Unauthorized`] when the socket
+/// closes with an auth error code (`1008`, `4401`), or [`DeviceHubError::Network`] on transport
+/// failure.
 pub async fn run_device_input_ws(
-    access: &DeviceHubAccess,
+    access: DeviceHubAccess,
     platform: DevicePlatform,
-    serve_sim_only: bool,
     device_id: &str,
     enable_android_video: bool,
     cmd_rx: &mut mpsc::Receiver<DeviceInputCommand>,
     events_tx: &mpsc::Sender<DeviceInputEvent>,
-) -> Result<(), InputWsError> {
-    let avcc = serve_sim_only || matches!(platform, DevicePlatform::Ios);
-    let url = device_input_ws_url(
-        access,
-        platform,
-        serve_sim_only,
-        device_id,
-        enable_android_video,
-    )?;
-
-    let mut request = url
-        .as_str()
-        .into_client_request()
-        .map_err(|err| InputWsError::Connection(format!("invalid input ws request: {err}")))?;
-    for (name, value) in access.http_headers() {
-        if let Ok(header_val) = HeaderValue::from_str(&value)
-            && let Ok(header_name) =
-                tokio_tungstenite::tungstenite::http::header::HeaderName::from_bytes(
-                    name.as_bytes(),
-                )
-        {
-            request.headers_mut().insert(header_name, header_val);
-        }
-    }
-
-    let (ws_stream, _resp) = match tokio_tungstenite::connect_async(request).await {
-        Ok(pair) => pair,
-        Err(tokio_tungstenite::tungstenite::Error::Http(resp))
-            if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 =>
-        {
-            return Err(InputWsError::Unauthorized);
-        }
-        Err(err) => {
-            return Err(InputWsError::Connection(err.to_string()));
-        }
-    };
-
+) -> Result<(), DeviceHubError> {
+    let avcc = matches!(platform, DevicePlatform::Ios);
+    let url = device_input_ws_url(&access, platform, device_id, enable_android_video)?;
+    let ws_stream = access.websocket(url).await?;
     let (mut ws_write, mut ws_read) = ws_stream.split();
     let mut ios_admitted = false;
     let mut ios_unavailable = false;
@@ -662,7 +623,7 @@ pub async fn run_device_input_ws(
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         if let Err(err) = ws_write.send(Message::Pong(payload)).await {
-                            return Err(InputWsError::Connection(err.to_string()));
+                            return Err(DeviceHubError::Network(err.to_string()));
                         }
                     }
                     Some(Ok(Message::Close(frame))) => {
@@ -678,9 +639,9 @@ pub async fn run_device_input_ws(
                             })
                             .await;
                         if matches!(code, Some(1008 | 4401)) {
-                            return Err(InputWsError::Unauthorized);
+                            return Err(DeviceHubError::Unauthorized);
                         }
-                        return Err(InputWsError::Connection(
+                        return Err(DeviceHubError::Network(
                             reason.unwrap_or_else(|| {
                                 code.map_or_else(
                                     || "input socket closed".to_owned(),
@@ -696,7 +657,7 @@ pub async fn run_device_input_ws(
                                 detail: Some("input socket closed".to_owned()),
                             })
                             .await;
-                        return Err(InputWsError::Connection("input socket closed".to_owned()));
+                        return Err(DeviceHubError::Network("input socket closed".to_owned()));
                     }
                     Some(Err(err)) => {
                         let _ = events_tx
@@ -705,7 +666,7 @@ pub async fn run_device_input_ws(
                                 detail: Some(err.to_string()),
                             })
                             .await;
-                        return Err(InputWsError::Connection(err.to_string()));
+                        return Err(DeviceHubError::Network(err.to_string()));
                     }
                     Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
                 }
@@ -725,7 +686,7 @@ pub async fn run_device_input_ws(
                                 raw_ios_point(platform, current_screen.as_ref(), x, y);
                             Some(encode_ios_touch(phase, rx, ry))
                         }
-                        DeviceInputCommand::Button(button) => encode_ios_button(platform, button),
+                        DeviceInputCommand::Button(button) => encode_ios_button(button),
                         DeviceInputCommand::IosKey { phase, usage } => {
                             Some(encode_ios_key(phase, usage))
                         }
@@ -741,12 +702,12 @@ pub async fn run_device_input_ws(
                     if let Some(bytes) = packet
                         && let Err(err) = ws_write.send(Message::Binary(bytes.into())).await
                     {
-                        return Err(InputWsError::Connection(err.to_string()));
+                        return Err(DeviceHubError::Network(err.to_string()));
                     }
                 } else {
                     for text in encode_android_command(&cmd) {
                         if let Err(err) = ws_write.send(Message::Text(text.into())).await {
-                            return Err(InputWsError::Connection(err.to_string()));
+                            return Err(DeviceHubError::Network(err.to_string()));
                         }
                     }
                 }
@@ -770,6 +731,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
+    use crate::device_hub::test_support::access;
 
     #[test]
     fn encodes_ios_binary_packets_matching_conn() {
@@ -782,8 +744,7 @@ mod tests {
             "touch JSON must match serve-sim format"
         );
 
-        let home =
-            encode_ios_button(DevicePlatform::Ios, HardwareButton::Home).expect("iOS home button");
+        let home = encode_ios_button(HardwareButton::Home).expect("iOS home button");
         assert_eq!(home[0], IOS_MSG_BUTTON, "button tag must be 0x04");
         assert_eq!(
             serde_json::from_slice::<Value>(&home[1..]).expect("button json"),
@@ -791,15 +752,8 @@ mod tests {
             "home button payload"
         );
         assert!(
-            encode_ios_button(DevicePlatform::Ios, HardwareButton::Back).is_none(),
+            encode_ios_button(HardwareButton::Back).is_none(),
             "iOS has no Back hardware button"
-        );
-        let simlock_back = encode_ios_button(DevicePlatform::Android, HardwareButton::Back)
-            .expect("Simlock Android back button");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&simlock_back[1..]).expect("back json"),
-            json!({ "button": "back" }),
-            "Simlock Android back button payload"
         );
 
         let key = encode_ios_key(KeyPhase::Down, 0x28);
@@ -943,23 +897,13 @@ mod tests {
             }
         });
 
-        let access = DeviceHubAccess::from_ticket(
-            &Url::parse(&format!("http://{addr}"))?,
-            "/api/device-hub",
-            "t-ws".to_owned(),
-            None,
-            Some("local".to_owned()),
-            None,
-        )?;
-
         let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
         let (ev_tx, mut ev_rx) = mpsc::channel(16);
 
         let client_task = tokio::spawn(async move {
             run_device_input_ws(
-                &access,
+                access(addr, "t-ws"),
                 DevicePlatform::Ios,
-                false,
                 "UDID-1",
                 false,
                 &mut cmd_rx,
@@ -1059,23 +1003,13 @@ mod tests {
             }
         });
 
-        let access = DeviceHubAccess::from_ticket(
-            &Url::parse(&format!("http://{addr}"))?,
-            "/api/device-hub",
-            "t-emu".to_owned(),
-            None,
-            Some("local".to_owned()),
-            None,
-        )?;
-
         let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
         let (ev_tx, mut ev_rx) = mpsc::channel(16);
 
         let client_task = tokio::spawn(async move {
             run_device_input_ws(
-                &access,
+                access(addr, "t-emu"),
                 DevicePlatform::Android,
-                false,
                 "emulator-5554",
                 false,
                 &mut cmd_rx,

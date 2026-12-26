@@ -240,6 +240,10 @@ pub struct OrbitFleetNode {
     /// [`DevicePlatformStatus::Offline`] on both. Empty with Simulators off, before the Mac's first
     /// report and from an older Hub.
     pub devices: OrbitNodeDevices,
+    /// When the Hub last heard from the node, or since when it knows it offline (RFC 3339).
+    pub last_seen: Option<String>,
+    /// Whether an Orbit Agent runs the node, so its Mac switches can apply. An operator device has none.
+    pub managed: bool,
     roles: Vec<NodeRole>,
 }
 
@@ -285,7 +289,18 @@ struct NodeRow {
     #[serde(default)]
     devices: Option<OrbitNodeDevices>,
     #[serde(default)]
+    last_seen: Option<String>,
+    #[serde(default)]
+    agent: Option<NodeAgentRow>,
+    #[serde(default)]
     roles: Vec<NodeRole>,
+}
+
+#[derive(Deserialize)]
+struct NodeAgentRow {
+    state: String,
+    #[serde(default)]
+    since: Option<String>,
 }
 
 impl From<NodeRow> for OrbitFleetNode {
@@ -304,6 +319,14 @@ impl From<NodeRow> for OrbitFleetNode {
             platform: row.platform,
             remote_control: row.remote_control,
             devices: row.devices.unwrap_or_default(),
+            managed: row
+                .agent
+                .as_ref()
+                .is_none_or(|agent| agent.state != "agentless"),
+            // The Hub forgets `last_seen` when it restarts and keeps the time the node went offline.
+            last_seen: row
+                .last_seen
+                .or_else(|| row.agent.and_then(|agent| agent.since)),
             roles: row.roles,
         }
     }
@@ -321,6 +344,20 @@ pub struct NodeSwitches {
     /// Let agents use the devices this Mac offers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub devices_allow_agents: Option<bool>,
+}
+
+/// A Tool the Hub records for a node (`tool:list`), as far as Devices shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OrbitNodeTool {
+    pub manager: String,
+    pub package: String,
+    /// `pending`, `installing`, `installed`, `updating`, `removing` or `failed`.
+    pub status: String,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    /// The code of the last failure, such as `tool.manager_failed`.
+    #[serde(default)]
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -1053,6 +1090,22 @@ impl OrbitFleetClient {
         Ok(DeviceGrant {
             url,
             token: grant.token,
+        })
+    }
+
+    /// The Tools the Hub records for `node`. Reads Hub records only and contacts no node.
+    pub async fn node_tools(&self, node: &str) -> ProfileResult<Vec<OrbitNodeTool>> {
+        const PATH: &str = "/tools";
+        let request = HubRequest::get("/tools").at_root().with_query("node", node);
+        let reply = self
+            .transport
+            .send(request)
+            .await
+            .map_err(|error| ProfileError::Unreachable(error.to_string()))?;
+        serde_json::from_value(response_data(PATH, reply)?).map_err(|_| {
+            ProfileError::InvalidResponse {
+                path: PATH.to_owned(),
+            }
         })
     }
 
@@ -2278,6 +2331,41 @@ mod tests {
             .await
             .unwrap();
         assert!(node.devices_enabled && !node.remote_control_enabled);
+    }
+
+    #[tokio::test]
+    async fn devices_tools_and_reachability_come_from_hub_records() {
+        let client = OrbitFleetClient::new(MockHub::new(|request| {
+            if request.path == "/nodes" {
+                return rows(serde_json::json!([
+                    {"name": "seen", "host": "a", "last_seen": "2026-12-26T09:00:00Z",
+                     "agent": {"state": "online", "since": null}},
+                    {"name": "away", "host": "b", "last_seen": null,
+                     "agent": {"state": "offline", "since": "2026-12-26T08:00:00Z"}},
+                    {"name": "operator", "host": "c", "agent": {"state": "agentless", "since": null}}
+                ]));
+            }
+            assert_eq!(
+                request,
+                HubRequest::get("/tools")
+                    .at_root()
+                    .with_query("node", "mini")
+            );
+            rows(serde_json::json!([
+                {"id": 1, "manager": "npm", "package": "agent-device", "status": "failed",
+                 "installed_version": null, "error_code": "tool.manager_failed"}
+            ]))
+        }));
+        let nodes = client.list_nodes(None).await.unwrap().registry_nodes;
+        assert_eq!(nodes[0].last_seen.as_deref(), Some("2026-12-26T09:00:00Z"));
+        assert_eq!(nodes[1].last_seen.as_deref(), Some("2026-12-26T08:00:00Z"));
+        assert_eq!(
+            nodes.iter().map(|node| node.managed).collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        let tools = client.node_tools("mini").await.unwrap();
+        assert_eq!(tools[0].package, "agent-device");
+        assert_eq!(tools[0].error_code.as_deref(), Some("tool.manager_failed"));
     }
 
     #[tokio::test]

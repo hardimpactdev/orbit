@@ -19,7 +19,10 @@ use orbit_proto::{
     device_relay::DeviceScope,
     remote_control::{self, DeviceClaims, NODE_VERSION, NodeClaims, Scope},
 };
-use std::{convert::Infallible, sync::atomic::AtomicUsize};
+use std::{
+    convert::Infallible,
+    sync::atomic::{AtomicBool, AtomicUsize},
+};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream as Socket,
@@ -46,6 +49,8 @@ struct Tools {
     bodies: Mutex<Vec<String>>,
     /// The running emulators: which virtual device each serial stands for now.
     running: Mutex<BTreeMap<String, &'static str>>,
+    /// Whether [`SIM`] was powered off.
+    sim_off: AtomicBool,
     /// The virtual device that takes [`EMU`]'s serial during the next capture.
     replaced_by: Mutex<Option<&'static str>>,
     /// The driver's commands, as JSON.
@@ -65,6 +70,7 @@ impl Default for Tools {
             seen: Mutex::default(),
             bodies: Mutex::default(),
             running: Mutex::new([(EMU.to_owned(), "Pixel_8")].into()),
+            sim_off: AtomicBool::default(),
             replaced_by: Mutex::default(),
             commands: Mutex::default(),
             input: Mutex::default(),
@@ -189,7 +195,7 @@ impl Tools {
                 }
                 emulators.push(device(PHONE, "Phone", "android", true, true));
                 let listed = json!({
-                    "simulators": [device(SIM, "iPhone", "ios", true, false)],
+                    "simulators": [device(SIM, "iPhone", "ios", !self.sim_off.load(Ordering::SeqCst), false)],
                     "emulators": emulators,
                     "errors": [],
                 });
@@ -202,6 +208,19 @@ impl Tools {
                 let mut running = self.running.lock().unwrap();
                 running.insert(serial.into(), "Pixel_9");
                 answer(200, "", json!({"ok": true, "serial": serial}).to_string())
+            }
+            ("POST", "/api/devices/shutdown") => {
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["platform"], "android");
+                let serial = body["id"].as_str().unwrap();
+                self.running.lock().unwrap().remove(serial);
+                answer(200, "", json!({"ok": true}).to_string())
+            }
+            ("POST", "/vendor/serve-sim/grid/api/shutdown") => {
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["udid"], SIM);
+                let was_on = !self.sim_off.swap(true, Ordering::SeqCst);
+                answer(200, "", json!({"ok": was_on}).to_string())
             }
             ("POST", "/vendor/serve-sim/grid/api/start") => {
                 answer(200, "", json!({"ok": true}).to_string())
@@ -1207,6 +1226,53 @@ async fn devices_relay_never_uses_another_emulator_on_a_reused_serial() {
     rig.tools.running.lock().unwrap().insert(EMU.into(), EMU);
     let open = json!({"op": "session", "device_id": EMU});
     assert_eq!(typed.ask(open).await, failure("failed"));
+}
+
+/// Powers off exactly the running device a person means, and answers once it stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_relay_powers_off_the_named_device_for_people_only() {
+    let rig = Rig::start(true).await;
+    let off = |id: &str, name: &str| json!({"op": "shutdown", "device_id": id, "name": name});
+    for scope in [DeviceScope::Read, DeviceScope::Agent] {
+        let refused = rig.typed(scope).await.ask(off(SIM, "iPhone")).await;
+        assert_eq!(refused, failure("scope_required"));
+    }
+    assert_eq!(rig.tools.reached(), 0, "nothing was asked of the engine");
+
+    let mut typed = rig.typed(DeviceScope::Operate).await;
+    // Another virtual device has the serial by now, an unread name stands for none, and a phone is not Orbit's.
+    for (id, name) in [(EMU, "Pixel_9"), (PHONE, "Phone"), (SIM, "iPad")] {
+        assert_eq!(typed.ask(off(id, name)).await, failure("device_not_found"));
+    }
+    rig.tools.running.lock().unwrap().insert(EMU.into(), EMU);
+    assert_eq!(typed.ask(off(EMU, EMU)).await, failure("failed"));
+    rig.tools
+        .running
+        .lock()
+        .unwrap()
+        .insert(EMU.into(), "Pixel_8");
+    rig.tools.take_asked();
+
+    let done = json!({"type": "done"});
+    assert_eq!(typed.ask(off(EMU, "Pixel_8")).await, done);
+    assert!(!rig.tools.running.lock().unwrap().contains_key(EMU));
+    assert_eq!(typed.ask(off(SIM, "iPhone")).await, done);
+    let asked = rig.tools.take_asked();
+    let shutdowns: Vec<_> = asked
+        .iter()
+        .filter(|asked| asked.contains("shutdown"))
+        .collect();
+    assert_eq!(
+        shutdowns,
+        [
+            "POST /api/devices/shutdown",
+            "POST /vendor/serve-sim/grid/api/shutdown"
+        ]
+    );
+    assert_eq!(
+        typed.ask(off(SIM, "iPhone")).await,
+        failure("device_stopped")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

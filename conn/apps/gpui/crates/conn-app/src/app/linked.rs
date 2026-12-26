@@ -1476,38 +1476,17 @@ impl ConnMacApp {
         }
     }
 
-    /// Ready host Macs and VMs come from the Hub registry and inventory.
-    fn screen_candidates(&mut self) -> Vec<conn_panel_device::ScreenTarget> {
-        use conn_panel_device::{ScreenCandidate, ScreenTarget};
-
+    /// The Hub's nodes and ready VMs, as Devices shows them. Neither needs a connected server.
+    fn device_fleet(&mut self) -> conn_panel_device::DeviceFleet {
         let current = self
             .context_environment()
             .unwrap_or_else(|| self.primary_environment_id());
-        let mut candidates = Vec::new();
-        if !(self.orbit.fleet.registry_nodes.is_empty() && self.orbit.fleet.inventory.is_empty())
-            && let Some(hub) = self.orbit.fleet_client()
-        {
-            let local_node = self
-                .orbit
-                .node
-                .as_ref()
-                .map(|node| node.name.as_str())
-                .or(self.orbit.fleet.local_node_name.as_deref());
-            let current_node = self
-                .orbit
-                .fleet
-                .nodes
-                .iter()
-                .find(|target| target.server_id == current)
-                .and_then(|target| target.node_name());
-            candidates.extend(self.orbit.fleet.registry_nodes.iter().filter_map(|node| {
-                if local_node.is_some_and(|name| name.eq_ignore_ascii_case(&node.name)) {
-                    return None;
-                }
-                ScreenTarget::hub_host(node, current_node, &hub, crate::live::RT.handle())
-            }));
-            candidates.extend(self.orbit.fleet.screen_discovery_instances().map(|vm| {
-                ScreenTarget::Instance(ScreenCandidate {
+        let hub = self.orbit.fleet_client();
+        let fleet = &self.orbit.fleet;
+        let vms = hub.iter().flat_map(|hub| {
+            fleet
+                .screen_discovery_instances()
+                .map(|vm| conn_panel_device::ScreenCandidate {
                     label: vm.name.clone(),
                     host: vm.node_name.clone(),
                     current: vm.environment_id.as_deref() == Some(current.as_str()),
@@ -1515,16 +1494,33 @@ impl ConnMacApp {
                     hub: hub.clone(),
                     runtime: crate::live::RT.handle().clone(),
                 })
-            }));
+        });
+        conn_panel_device::DeviceFleet {
+            // The registry lists at least the Hub's own node, so an empty one was not read yet.
+            nodes: (!fleet.registry_nodes.is_empty()).then(|| fleet.registry_nodes.clone()),
+            read: self.orbit.fleet_reads,
+            vms: vms.collect(),
+            local_node: self
+                .orbit
+                .node
+                .as_ref()
+                .map(|node| node.name.clone())
+                .or_else(|| fleet.local_node_name.clone()),
+            current_node: fleet
+                .nodes
+                .iter()
+                .find(|target| target.server_id == current)
+                .and_then(|target| target.node_name())
+                .map(str::to_owned),
+            hub: hub.clone(),
         }
-        candidates
     }
 
-    /// Hands [`Self::screen_candidates`] to the right panel.
-    pub(super) fn sync_screen_candidates(&mut self, cx: &mut Context<'_, Self>) {
-        let candidates = self.screen_candidates();
+    /// Hands [`Self::device_fleet`] to the right panel.
+    pub(super) fn sync_device_fleet(&mut self, cx: &mut Context<'_, Self>) {
+        let fleet = self.device_fleet();
         self.right_panel
-            .update(cx, |panel, cx| panel.set_screen_candidates(candidates, cx));
+            .update(cx, |panel, cx| panel.set_device_fleet(fleet, cx));
     }
 
     /// Points the chat and the right panel at the connection of what is open, when that moved to
@@ -1548,7 +1544,7 @@ impl ConnMacApp {
         });
         self.right_panel
             .update(cx, |panel, cx| panel.set_connection(Some(connection), cx));
-        self.sync_screen_candidates(cx);
+        self.sync_device_fleet(cx);
     }
 
     /// Merges the linked environments' shells into `self.shell` again. Call after the primary
@@ -2220,6 +2216,7 @@ impl ConnMacApp {
     #[cfg(test)]
     pub(crate) fn set_fleet_for_test(&mut self, fleet: conn_desktop::orbit::OrbitFleet) {
         self.orbit.fleet = fleet;
+        self.orbit.fleet_reads += 1;
     }
 
     /// Test helper: the saved Orbit session IDs.
@@ -2672,7 +2669,7 @@ impl ConnMacApp {
             self.sync_chat(cx);
             cx.notify();
         }
-        self.sync_screen_candidates(cx);
+        self.sync_device_fleet(cx);
     }
 
     /// Reconnects the saved environments the plan names. Each opens only once the Hub confirms

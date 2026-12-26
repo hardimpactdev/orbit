@@ -779,10 +779,8 @@ pub struct RightPanel {
     #[cfg(test)]
     pull_request_review_for_test: Option<diff::PullRequestReviewClient>,
     device: Option<Entity<DevicePanel>>,
-    /// Ready Hub VMs and connected Nodes, handed over when the panel mounts.
-    screen_candidates: Vec<device::ScreenTarget>,
-    /// The latest server config, handed to the Device panel when it mounts.
-    server_config: Option<std::sync::Arc<conn_state::providers::ServerConfigState>>,
+    /// The fleet's Macs and VMs, handed over when the panel mounts.
+    device_fleet: device::DeviceFleet,
     /// True while the right panel is open and nothing covers it (see `set_surface_visible`).
     surface_visible: bool,
     /// True while the right panel is open, covered or not. Device keeps its screen under an
@@ -1020,8 +1018,7 @@ impl RightPanel {
             #[cfg(test)]
             pull_request_review_for_test: None,
             device: None,
-            screen_candidates: Vec::new(),
-            server_config: None,
+            device_fleet: device::DeviceFleet::default(),
             chrome: true,
             surface_visible: false,
             panel_open: false,
@@ -2677,8 +2674,7 @@ impl RightPanel {
             return device.clone();
         }
         let tokens = self.tokens.clone();
-        let connection = self.connection.clone();
-        let device = cx.new(|cx| DevicePanel::new(tokens, connection, window, cx));
+        let device = cx.new(|cx| DevicePanel::new(tokens, window, cx));
         cx.subscribe(&device, |_, _, _: &device::RefreshVirtualMachines, cx| {
             cx.emit(RightPanelEvent::RefreshVirtualMachines);
         })
@@ -2693,17 +2689,11 @@ impl RightPanel {
             },
         )
         .detach();
-        let config = self.server_config.clone();
-        let (root, thread) = (self.workspace_root.clone(), self.thread_id.clone());
         let annotations = self.annotations.clone();
         let view = self.device_view();
-        let screen_candidates = self.screen_candidates.clone();
+        let fleet = self.device_fleet.clone();
         device.update(cx, |p, cx| {
-            if let Some(config) = config {
-                p.set_server_config(config, cx);
-            }
-            p.set_screen_candidates(screen_candidates, cx);
-            p.set_thread(root, thread, cx);
+            p.set_fleet(fleet, cx);
             if let Some((records, claimers, ready, moves)) = annotations {
                 p.sync_annotations(records, claimers, ready, moves, cx);
             }
@@ -3022,38 +3012,17 @@ impl RightPanel {
         if let Some(diff) = &self.diff {
             diff.update(cx, |p, cx| p.set_connection(connection.clone(), cx));
         }
-        if let Some(device) = &self.device {
-            device.update(cx, |p, cx| p.set_connection(connection.clone(), cx));
-        }
         self.connection = connection;
         cx.notify();
     }
 
-    /// Forward ready Hub VMs and connected Node candidates to Devices.
-    pub fn set_screen_candidates(
-        &mut self,
-        candidates: Vec<device::ScreenTarget>,
-        cx: &mut Context<'_, Self>,
-    ) {
+    /// Hands the fleet's Macs and VMs to Devices.
+    pub fn set_device_fleet(&mut self, fleet: device::DeviceFleet, cx: &mut Context<'_, Self>) {
         if let Some(device) = &self.device {
-            let forwarded = candidates.clone();
-            device.update(cx, |p, cx| p.set_screen_candidates(forwarded, cx));
+            let fleet = fleet.clone();
+            device.update(cx, |p, cx| p.set_fleet(fleet, cx));
         }
-        self.screen_candidates = candidates;
-    }
-
-    /// Hands the live server config to the surfaces that read its settings.
-    pub fn set_server_config(
-        &mut self,
-        config: std::sync::Arc<conn_state::providers::ServerConfigState>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if let Some(device) = &self.device {
-            device.update(cx, |panel, cx| {
-                panel.set_server_config(std::sync::Arc::clone(&config), cx);
-            });
-        }
-        self.server_config = Some(config);
+        self.device_fleet = fleet;
     }
 
     /// Whether the panel header's add menu is open.
@@ -3205,7 +3174,6 @@ impl RightPanel {
         workspace_root: Option<String>,
         files_connection: Option<Connection>,
         thread_id: Option<String>,
-        thread_shell: Option<&conn_state::ThreadShell>,
         cx: &mut Context<'_, Self>,
     ) {
         let same_connection = match (&self.web_panel_connection, &files_connection) {
@@ -3250,8 +3218,6 @@ impl RightPanel {
                 diff.update(cx, |p, cx| p.set_thread(thread_id.clone(), cx));
             }
         }
-        let root = self.workspace_root.clone();
-        for_each_thread_panel(self, root, thread_id, thread_shell, cx);
         if self.surface_visible
             && self.tab == RightPanelTab::Browser
             && let Some(browser) = self.active_browser_entity()
@@ -4899,22 +4865,6 @@ pub(crate) mod external_opens {
     }
 }
 
-/// Hands the selected thread and its folder to the thread-scoped surfaces. Device gets its
-/// owner with its visibility, in [`RightPanel::device_view`].
-fn for_each_thread_panel(
-    panel: &RightPanel,
-    workspace_root: Option<String>,
-    thread_id: Option<String>,
-    _thread_shell: Option<&conn_state::ThreadShell>,
-    cx: &mut Context<'_, RightPanel>,
-) {
-    if let Some(device) = &panel.device {
-        device.update(cx, |p, cx| {
-            p.set_thread(workspace_root, thread_id, cx);
-        });
-    }
-}
-
 fn for_each_project_panel(
     panel: &RightPanel,
     project_key: Option<String>,
@@ -5030,7 +4980,6 @@ mod right_panel_bridge_tests {
                     None,
                     Some(conn_a.clone()),
                     Some("thread-a".to_owned()),
-                    None,
                     cx,
                 );
                 panel.set_tab(RightPanelTab::Addon(addon_id.to_owned()), cx);
@@ -5078,7 +5027,6 @@ mod right_panel_bridge_tests {
                     None,
                     None,
                     Some("thread-b".to_owned()),
-                    None,
                     cx,
                 );
                 let parked_a = panel
@@ -5119,7 +5067,6 @@ mod right_panel_bridge_tests {
                     None,
                     Some(conn_a.clone()),
                     Some("thread-a".to_owned()),
-                    None,
                     cx,
                 );
             })
@@ -5397,7 +5344,6 @@ mod right_panel_bridge_tests {
             Some("/work/a".to_owned()),
             None,
             Some("thread-a".to_owned()),
-            None,
             cx,
         );
     }

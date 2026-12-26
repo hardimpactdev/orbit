@@ -6,10 +6,14 @@ sequenceDiagram
   %% lane Server icon=server pill=conn-server tone=blue
   %% lane Desktop icon=browser pill=gpui-cef tone=purple
   %% lane DeviceHost icon=server pill=orbit-host tone=green
+  %% lane Hub icon=gateway pill=authority tone=amber
+  %% lane Mac icon=mobile pill=device-relay tone=green
   participant Agent as Coding Agent<br/>MCP tools · device command
   participant Server as Conn Server<br/>conn-mcp · conn-preview · conn-devices
   participant Desktop as Conn Desktop (GPUI)<br/>conn-web (CEF) · conn-preview-driver
   participant DeviceHost as Instance host<br/>Orbit-services door · permitted Mac
+  participant Hub as Orbit Hub<br/>node registry · device tokens
+  participant Mac as Mac<br/>device relay
   par Collaborative Browser flow
     Agent->>Server: Open or drive preview tab<br/>preview_open · preview_snapshot · preview_run
     %%> Routing rule:
@@ -52,4 +56,23 @@ sequenceDiagram
       Server->>DeviceHost: Read the screen or close the session
       %%> - the device keeps running; settling, archiving or deleting the thread closes its sessions too
     end
+  and Devices panel flow, for people
+    Desktop->>Hub: Read the Macs and their switches<br/>GET /api/v1/nodes · on every node.updated
+    %%> What the panel shows:
+    %%> - Every physical Mac with an Orbit Agent, on or off, with its Screen and Simulators switches and what each platform reports. No Conn Server connection and no VM is needed.
+    %%> - Tool versions, progress and failures come from `GET /api/v1/tools?node=...`
+    opt A switch or the agents' permission is changed
+      Desktop->>Hub: Change this Mac's switches<br/>PATCH /api/v1/nodes/{node}/settings
+      %%> - A switch moves only once the Hub answers with the new record. Turning Simulators off also withdraws the agents' permission.
+      Hub-->>Desktop: The new record, or 403 for a device without Hub access
+    end
+    Desktop->>Hub: Ask for one connection<br/>POST /api/v1/nodes/{node}/devices/token?scope=...
+    %%> Scopes:
+    %%> - `read` for the device list, video, events and screenshots; `operate` for input, starting and powering off a device and launching an app
+    %%> - One token opens one connection. A stream that reconnects asks for another one, and a refusal ends it.
+    Hub-->>Desktop: Token and the Mac's WireGuard address
+    Desktop->>Mac: List, start, watch, control and power off<br/>port 3790 · /v1/devices · /api/device-hub/vendor/...
+    %%> - An emulator is known by its virtual device, not by its port: before input or a screenshot goes to it, the Mac's list has to show that device under that ID
+    %%> - Works with "Allow agents to use devices" off
+    %%> - When the Mac goes offline its stream ends at once, and the thread's device streams again once the Mac is back
   end

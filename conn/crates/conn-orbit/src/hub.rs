@@ -766,6 +766,8 @@ fn is_root_call(method: HubMethod, path: &str) -> bool {
         // `resolve` takes exactly one `domain`, checked by `toolbar_query`. The Instance reads
         // are `GET` only and stay apart from `POST instances/{id}/wake`.
         (Get, Some(["instances", "resolve"])) | (Get, Some(["processes"])) => true,
+        // A Mac's device tools, for the Devices panel. It takes exactly one `node`, checked by `toolbar_query`.
+        (Get, Some(["tools"])) => true,
         (Get, Some(["processes", id, "logs"]))
         | (Post, Some(["processes", id, "start" | "stop" | "restart"]))
         | (Get, Some(["instances", id, "dependencies"]))
@@ -835,7 +837,7 @@ fn is_log_lines(value: &str) -> bool {
         && value.parse::<u16>().is_ok_and(|n| (1..=1000).contains(&n))
 }
 
-/// The web toolbar's root reads and the device token take an exact query, required where the call needs one:
+/// The web toolbar's root reads, the tool list and the device token take an exact query, required where the call needs one:
 /// `Some(verdict)` for those paths, `None` for every other path.
 fn toolbar_query(request: &HubRequest) -> Option<bool> {
     if !request.root {
@@ -853,6 +855,9 @@ fn toolbar_query(request: &HubRequest) -> Option<bool> {
                     .get("scope")
                     .is_some_and(|scope| matches!(scope.as_str(), "read" | "operate")),
         ),
+        Some(["tools"]) => {
+            Some(get && only(&["node"]) && query.get("node").is_some_and(|node| is_node_name(node)))
+        }
         Some(["instances", "resolve"]) => Some(
             get && only(&["domain"])
                 && query.get("domain").is_some_and(|d| is_resolvable_domain(d)),
@@ -1684,12 +1689,24 @@ mod tests {
             HubRequest::post("/nodes/mini/settings").at_root(),
             HubRequest::patch("/nodes/mini").at_root(),
             HubRequest::patch("/nodes/mini/roles").at_root(),
+            HubRequest::post("/tools").at_root(),
+            HubRequest::get("/tools/7").at_root(),
+            HubRequest::get("/tools").with_query("node", "mini"),
         ] {
             assert_eq!(
                 checked_url(&request),
                 Err(HubError::PathNotAllowed),
                 "{request:?}"
             );
+        }
+        let tools = || HubRequest::get("/tools").at_root();
+        assert!(checked_url(&tools().with_query("node", "mini")).is_ok());
+        for request in [
+            tools(),
+            tools().with_query("node", "../mini"),
+            tools().with_query("node", "mini").with_query("limit", "5"),
+        ] {
+            assert_eq!(checked_url(&request), Err(HubError::QueryNotAllowed));
         }
         let settings = |body: &str| {
             HubRequest::patch("/nodes/mini/settings")

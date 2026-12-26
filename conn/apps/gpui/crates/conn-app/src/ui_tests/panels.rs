@@ -1516,7 +1516,11 @@ fn a_deleted_threads_remote_control_screen_is_forgotten(cx: &mut TestAppContext)
     cx.update(|cx| {
         let panel = app.read(cx).right_panel_for_test().clone();
         panel.update(cx, |panel, cx| {
-            panel.set_screen_candidates(vec![vm.into()], cx);
+            let fleet = conn_panel_device::DeviceFleet {
+                vms: vec![vm],
+                ..conn_panel_device::DeviceFleet::default()
+            };
+            panel.set_device_fleet(fleet, cx);
         });
     });
     render_frames(cx, window);

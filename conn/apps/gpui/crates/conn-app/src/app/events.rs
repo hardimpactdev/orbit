@@ -107,7 +107,7 @@ impl ConnMacApp {
         self.prepare_history(cx);
         if self.sync_panel_owner() {
             self.save_thread_panels(cx);
-            self.sync_screen_candidates(cx);
+            self.sync_device_fleet(cx);
         }
         self.schedule_session_state_save(cx);
         self.sync_preview_host(cx);
@@ -272,7 +272,6 @@ impl ConnMacApp {
                 panel_root,
                 files_connection,
                 thread_id,
-                shell_thread,
                 cx,
             );
             panel.show_surface(&surface, surface_visibility, cx);
@@ -852,14 +851,11 @@ impl ConnMacApp {
 
     /// Gives the chat and an open Settings window the current server config.
     pub(super) fn push_server_config(&mut self, cx: &mut Context<'_, Self>) {
-        // The composer and the right panel offer the catalog of the open thread's environment;
+        // The composer offers the catalog of the open thread's environment;
         // Settings stays on the connected one.
         let config = self.active_server_config();
         self.chat.update(cx, |chat, cx| {
             chat.set_server_config(std::sync::Arc::clone(&config), cx)
-        });
-        self.right_panel.update(cx, |panel, cx| {
-            panel.set_server_config(std::sync::Arc::clone(&config), cx)
         });
         // A plain folder's history key needs the server's environment id, which arrives here.
         let (history_key, history_hostname) =

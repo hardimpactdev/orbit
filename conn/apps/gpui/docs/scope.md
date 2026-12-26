@@ -58,7 +58,7 @@ Every feature belongs to **one** primary owner. Anything duplicated across layer
 | 21 | **MCP Inspector Panel** | **`Keep`** | Local stdio/HTTP/SSE inspector + `mcp_connect` / `mcp_call` agent tools. | None (local desktop + `panels.requests`). |
 | 22 | **Tasks (Orbit Board)** | **`Keep` (`Orbit`)** | Tight native Orbit integration: KPI insights, lanes, task detail, direct thread launch from tasks. | None (Orbit Hub directly). |
 | 23 | **Pull Request & Linked Items** | **`Subset`** | **GitHub only:** keep PR viewer, reviews, reactions, diff, linked stacks, watch/unwatch. **Drop:** GitLab support & AI PR Review Guides (`write_pull_request_guides` / `read_pull_request_guide`). | Keep GitHub path in `conn-source-control`; cut GitLab provider & PR review guide runner. |
-| 24 | **Device Panel (iOS / Android)** | **`Subset`** | Keep local + SSH Device Hub streaming (MJPEG + VideoToolbox H.264, input, screenshots, `device_*` tools). **Drop:** EAS Cloud & Simlock remote host editors. | Keep core `device.*` (local + SSH); drop EAS Cloud & Simlock host config. |
+| 24 | **Devices Panel (Mac screens, iOS / Android)** | **`Keep`** | The Hub's physical Macs with their Screen, Simulators and agent switches, and live screens, simulators and emulators straight from each Mac's device relay (H.264 with MJPEG, input, screenshots, event log). **Drop:** the setup wizard and every host editor (SSH, EAS Cloud, Simlock). | `device.*` serves agents only; the panel does not use it. |
 | 25 | **Agent-Opened Panels (`panel_open`, `database_query`, `mcp_*`)** | **`Keep`** | Core Conn superpower (`panels.requests` / `panels.respond`) so agents drive live desktop surfaces in front of you. | Keep `panels.*` broker. |
 
 ### D. Upstream Features Explicitly Dropped

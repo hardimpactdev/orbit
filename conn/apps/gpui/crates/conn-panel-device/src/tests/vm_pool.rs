@@ -33,7 +33,6 @@ fn pool_panel(
     count: i64,
 ) -> (AnyWindowHandle, Entity<DevicePanel>) {
     let (window, panel) = mount_wide(cx, 420.0);
-    apply(cx, &panel, state("ready", 1));
     let list: Vec<_> = (1..=count).map(|id| candidate(rt, id)).collect();
     cx.update(|cx| panel.update(cx, |p, cx| p.set_screen_candidates(list, cx)));
     view(cx, &panel, owner("env-a", "a"), true, true);
@@ -242,7 +241,7 @@ fn shell_panel(
         };
         gpui_kit::open_window(options, cx, |window, cx| {
             window.activate_window();
-            let panel = cx.new(|cx| DevicePanel::new(tokens, None, window, cx));
+            let panel = cx.new(|cx| DevicePanel::new(tokens, window, cx));
             cx.new(|_| Shell { panel, width })
         })
         .expect("window opens")

@@ -497,6 +497,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "conn-contract",
+ "conn-hub-api",
  "conn-proto",
  "conn-state",
  "conn-state-testkit",

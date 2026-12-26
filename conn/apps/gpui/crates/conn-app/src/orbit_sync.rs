@@ -588,6 +588,8 @@ pub(crate) struct OrbitSyncState {
     pub(crate) node: Option<OrbitNode>,
     pub(crate) profiles: Vec<OrbitProfile>,
     pub(crate) fleet: OrbitFleet,
+    /// How many times [`Self::fleet`] was read, for a view that must not apply one read twice.
+    pub(crate) fleet_reads: u64,
     /// Shared by event-driven fleet refreshes and per-viewer token requests.
     pub(crate) fleet_client: Option<OrbitFleetClient>,
     pub(crate) fleet_generation: u64,
@@ -659,6 +661,7 @@ impl Default for OrbitSyncState {
             node: None,
             profiles: Vec::new(),
             fleet: OrbitFleet::default(),
+            fleet_reads: 0,
             fleet_client: None,
             fleet_generation: 0,
             sessions,
@@ -860,6 +863,13 @@ impl OrbitSyncState {
             fleet.include_saved_node(&session.server_id, &session.label, &session.url);
         }
         self.fleet = fleet;
+        self.fleet_reads += 1;
+    }
+
+    /// Applies the node registry alone. The connection targets and Instances stay as the last whole read had them.
+    pub(crate) fn apply_nodes(&mut self, nodes: Vec<conn_desktop::orbit::fleet::OrbitFleetNode>) {
+        self.fleet.registry_nodes = nodes;
+        self.fleet_reads += 1;
     }
 
     /// Applies a completed fetch from the Orbit Hub and returns optional UI adopt effects.
