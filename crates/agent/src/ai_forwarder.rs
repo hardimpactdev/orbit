@@ -3,23 +3,26 @@
 //! # Identity
 //!
 //! A container holds a random AI Router credential the Hub issued for its Instance and records; the node's NATS seed
-//! never admits a request. The forwarder asks the Hub on every request, so a revoked credential is refused at once and
-//! stays refused after a restart, a wake or a seed rotation. A credential names its container, but it is a bearer
-//! secret, so each request must also match the agent-published bridge owner used by the internet proxy.
+//! never admits a request. The agent keeps the digests of its own Instances' active credentials in memory
+//! ([`orbit_ai_forwarder::Access`]) and the forwarder asks it on every request, so requests keep working while the Hub is
+//! away. The Hub sends every change at once, and a destroy on this node ends a credential without the Hub. A credential
+//! names its container, but it is a bearer secret, so each request must also match the agent-published bridge owner used
+//! by the internet proxy.
+//!
+//! # Upstreams
+//!
+//! Model requests go straight to the AI router with the node's own key, which stays in the memory of the agent and the
+//! proxy. Annotation requests go to the Hub with the node's proof.
 
 use std::{
     net::IpAddr,
     os::unix::fs::{PermissionsExt as _, chown},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
-use anyhow::Context as _;
-use orbit_ai_forwarder::{
-    BridgeState, CredentialClient, Forwarder, PeerIdentity, Snapshot, TaskGuardClient, follow,
-    node_proof,
-};
+use orbit_ai_forwarder::{BridgeState, Forwarder, PeerIdentity, follow, node_proof};
+use orbit_proto::seal::SealKey;
 use orbit_proxy::identity::{self, Identity};
 use tokio::{net::UnixListener, sync::watch};
 
@@ -53,24 +56,25 @@ pub(crate) fn services(config: &orbit_proxy::Config) -> anyhow::Result<Forwarder
     let dir = config.owner_dir.clone();
     let policy = config.policy_dir.join("egress.json");
     let agent = Agent(socket_path(&dir));
-    Ok(Forwarder::bridge(agent.clone(), agent.clone(), move || {
+    Ok(Forwarder::new(agent.clone(), move || {
         let (agent, dir, policy) = (agent.clone(), dir.clone(), policy.clone());
         Box::pin(async move {
-            let (models, guards): (bool, Option<Snapshot>) = agent.state().await?;
+            let state = agent.state().await?;
             let proof = tokio::fs::read_to_string(dir.join("node.proof"))
                 .await
                 .ok()?;
-            let origin = if guards.is_none() {
+            // The internet policy on disk names the Hub too, before the agent heard from it.
+            let origin = if state.origin.is_none() {
                 let bytes = tokio::fs::read(policy).await.ok();
                 bytes
                     .and_then(|b| orbit_proto::egress::Snapshot::decode(&b).ok())
                     .and_then(|s| s.origin)
             } else {
-                None
+                state.origin
             };
             Some(BridgeState {
-                models,
-                guards,
+                models: state.models,
+                router: state.router,
                 origin,
                 proof,
             })
@@ -83,6 +87,7 @@ pub(crate) async fn run(
     client: async_nats::Client,
     ctx: Arc<crate::executor::Context>,
     connected: orbit_ai_forwarder::Connection,
+    seal: Arc<SealKey>,
 ) -> anyhow::Result<()> {
     let user = roles::egress::user(&ctx.roles);
     let path = socket_path(&roles::egress::owners::directory(&user));
@@ -96,20 +101,17 @@ pub(crate) async fn run(
         chown(&socket, Some(0), Some(gid))?;
     }
     std::fs::rename(socket, path)?;
-    let (current, guards) = watch::channel(None);
     let settings = ctx.roles.clone();
     let checks = Checks {
-        credentials: CredentialClient::new(client.clone(), &ctx.subject_prefix, &ctx.node),
-        tasks: TaskGuardClient::new(client.clone(), &ctx.subject_prefix, &ctx.node),
-        guards,
+        credentials: Arc::clone(&ctx.model_access),
+        access: Arc::clone(&ctx.model_access),
         active: move || std::future::ready(roles::ai_forwarder::enabled(&settings)),
     };
+    let open = |sealed: &str| crate::credentials::open_text(&seal, sealed);
     tokio::select! {
         result = checks.serve(listener) => result,
-        result = watch_activation(&client, &ctx, connected.clone()) => result,
-        result = follow_guards(ctx.model_forwarding.subscribe(), &current, || {
-            follow(&client, &ctx.subject_prefix, &ctx.node, connected.clone(), current.clone())
-        }) => result,
+        result = apply_activation(&ctx) => result,
+        result = follow(&client, &ctx.subject_prefix, &ctx.node, connected, &ctx.model_access, &open) => result,
     }
 }
 
@@ -128,42 +130,12 @@ fn peer_resolver(directory: PathBuf) -> impl Fn(IpAddr) -> orbit_ai_forwarder::P
     }
 }
 
-/// Keep the same subscription across activation refreshes. The follower owns
-/// disconnect handling, including invalidating the snapshot before resubscribing.
-async fn follow_guards<F: Future<Output = anyhow::Result<()>>>(
-    mut enabled: watch::Receiver<bool>,
-    current: &watch::Sender<Option<Snapshot>>,
-    mut subscribe: impl FnMut() -> F,
-) -> anyhow::Result<()> {
-    loop {
-        enabled.wait_for(|active| *active).await?;
-        // A change also catches a disable followed by a rapid re-enable, even
-        // if both transitions coalesce. A repeated enable sends no change.
-        tokio::select! {
-            biased;
-            changed = enabled.changed() => {
-                current.send_replace(None);
-                changed?;
-            }
-            () = async {
-                let result = subscribe().await;
-                current.send_replace(None);
-                if let Err(error) = result {
-                    tracing::warn!(%error, "guard snapshot unavailable");
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            } => {}
-        }
-    }
-}
-
-/// Keep reading activation while a single blocking worker converges the latest
-/// request. A disable must take effect even if a previous Instance sync is stuck.
-async fn watch_activation(
-    client: &async_nats::Client,
-    ctx: &Arc<crate::executor::Context>,
-    connected: orbit_ai_forwarder::Connection,
-) -> anyhow::Result<()> {
+/// Converge the node and its containers after every snapshot, while a single blocking worker takes the latest one. The
+/// door itself reads the access state, so a disable takes effect even if a previous Instance sync is stuck.
+async fn apply_activation(ctx: &Arc<crate::executor::Context>) -> anyhow::Result<()> {
+    let mut models = ctx.model_access.models();
+    // A snapshot can precede this subscription.
+    models.mark_changed();
     let (desired, mut requests) = watch::channel(Activation::Disabled);
     let reconcile = async {
         loop {
@@ -178,72 +150,21 @@ async fn watch_activation(
             }
         }
     };
+    let read = async {
+        loop {
+            models.changed().await?;
+            if let Some(serves) = *models.borrow_and_update() {
+                desired.send_replace(if serves {
+                    Activation::Enabled
+                } else {
+                    Activation::Disabled
+                });
+            }
+        }
+    };
     tokio::select! {
         result = reconcile => result,
-        result = read_activation(client, ctx, connected, &desired) => result,
-    }
-}
-
-fn request_activation(
-    desired: &watch::Sender<Activation>,
-    enabled: &watch::Sender<bool>,
-    activation: Activation,
-) {
-    desired.send_replace(activation);
-    if matches!(activation, Activation::Disabled) {
-        enabled.send_replace(false);
-    }
-}
-
-/// Tracks the extension state on the existing agent connection, including after offline changes.
-async fn read_activation(
-    client: &async_nats::Client,
-    ctx: &crate::executor::Context,
-    mut connected: orbit_ai_forwarder::Connection,
-    desired: &watch::Sender<Activation>,
-) -> anyhow::Result<()> {
-    use futures::StreamExt as _;
-    use orbit_ai_forwarder::{activation_changed, activation_subject};
-
-    let mut updates = client
-        .subscribe(activation_changed(&ctx.subject_prefix))
-        .await?;
-    let topic = activation_subject(&ctx.subject_prefix, &ctx.node);
-    loop {
-        connected.wait_for(|(_, online)| *online).await?;
-        let activation: anyhow::Result<_> = if roles::ai_forwarder::has_app_dev(&ctx.roles) {
-            let sync = async {
-                client.flush().await?;
-                client
-                    .request(topic.clone(), Default::default())
-                    .await
-                    .map_or_else(
-                        |error| {
-                            if error.kind() == async_nats::RequestErrorKind::NoResponders {
-                                Ok(Activation::Disabled)
-                            } else {
-                                Err(error.into())
-                            }
-                        },
-                        |_| Ok(Activation::Enabled),
-                    )
-            };
-            tokio::select! {
-                biased;
-                update = connected.changed() => { update?; continue; }
-                activation = sync => activation,
-            }
-        } else {
-            Ok(Activation::Disabled)
-        };
-        match activation {
-            Ok(activation) => request_activation(desired, &ctx.model_forwarding, activation),
-            Err(error) => tracing::warn!(%error, "read model forwarding state"),
-        }
-        tokio::select! {
-            update = connected.changed() => update?,
-            update = updates.next() => { update.context("model forwarding notifications ended")?; }
-        }
+        result = read => result,
     }
 }
 
@@ -251,159 +172,6 @@ async fn read_activation(
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
-
-    fn snapshot(revision: u64) -> Snapshot {
-        Snapshot {
-            hub_credentials: false,
-            origin: None,
-            guards: orbit_ai_forwarder::Guards {
-                revision,
-                ..Default::default()
-            },
-        }
-    }
-
-    fn app_dev() -> (tempfile::TempDir, Arc<crate::executor::Context>) {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ctx = crate::executor::tests::ctx();
-        ctx.roles.state = dir.path().to_str().unwrap().into();
-        std::fs::create_dir_all(ctx.roles.role_marks()).unwrap();
-        std::fs::write(dir.path().join("roles/app-dev"), "digest").unwrap();
-        (dir, Arc::new(ctx))
-    }
-
-    #[tokio::test]
-    async fn guard_follower_recovers_while_reconcile_is_blocked() {
-        let (dir, ctx) = app_dev();
-        std::fs::write(dir.path().join("model-forwarding"), "enabled").unwrap();
-        ctx.model_forwarding
-            .send_replace(roles::ai_forwarder::initially_enabled(&ctx.roles));
-        let (desired, request) = watch::channel(Activation::Enabled);
-        let (started, blocked) = tokio::sync::oneshot::channel();
-        let (release, resume) = std::sync::mpsc::channel();
-        let node = ctx.clone();
-        let reconcile = tokio::task::spawn_blocking(move || {
-            roles::ai_forwarder::reconcile_with(
-                &node,
-                &request,
-                |_| {
-                    started.send(()).unwrap();
-                    resume.recv().unwrap();
-                    Ok(false)
-                },
-                |_| unreachable!(),
-            )
-        });
-        blocked.await.unwrap();
-
-        let (current, mut snapshot_rx) = watch::channel(None);
-        let (connection, _) = watch::channel((1, true));
-        let guards = follow_guards(ctx.model_forwarding.subscribe(), &current, || {
-            let mut connected = connection.subscribe();
-            let current = &current;
-            async move {
-                loop {
-                    let revision = connected.wait_for(|(_, online)| *online).await?.0;
-                    current.send_replace(Some(snapshot(revision)));
-                    connected.changed().await?;
-                    current.send_replace(None);
-                }
-            }
-        });
-        tokio::pin!(guards);
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert!(snapshot_rx.borrow_and_update().is_some());
-        request_activation(&desired, &ctx.model_forwarding, Activation::Enabled);
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert!(
-            !snapshot_rx.has_changed().unwrap(),
-            "activation interrupted a live subscription"
-        );
-        connection.send_replace((2, false));
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert!(snapshot_rx.borrow().is_none());
-        connection.send_replace((3, true));
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert_eq!(snapshot_rx.borrow().as_ref().unwrap().guards.revision, 3);
-        snapshot_rx.mark_unchanged();
-        release.send(()).unwrap();
-        reconcile.await.unwrap().unwrap();
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert!(
-            !snapshot_rx.has_changed().unwrap(),
-            "reconcile restarted the follower"
-        );
-    }
-
-    #[tokio::test]
-    async fn guard_follower_clears_snapshot_when_disabled() {
-        let (enabled, active) = watch::channel(true);
-        let (desired, _) = watch::channel(Activation::Enabled);
-        let (current, snapshot_rx) = watch::channel(None);
-        let (updates, _) = watch::channel(());
-        let starts = std::cell::Cell::new(0);
-        let guards = follow_guards(active, &current, || async {
-            starts.set(starts.get() + 1);
-            current.send_replace(Some(snapshot(starts.get())));
-            updates.subscribe().changed().await?;
-            Ok(())
-        });
-        tokio::pin!(guards);
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert!(snapshot_rx.borrow().is_some());
-        assert_eq!(updates.receiver_count(), 1);
-        request_activation(&desired, &enabled, Activation::Disabled);
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert!(snapshot_rx.borrow().is_none());
-        assert_eq!(updates.receiver_count(), 0);
-
-        enabled.send_replace(true);
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert_eq!(updates.receiver_count(), 1);
-        request_activation(&desired, &enabled, Activation::Disabled);
-        enabled.send_replace(true);
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert_eq!(snapshot_rx.borrow().as_ref().unwrap().guards.revision, 3);
-    }
-
-    #[tokio::test]
-    async fn guard_follower_starts_on_first_enable_before_instance_sync_finishes() {
-        let (_dir, ctx) = app_dev();
-        let (current, snapshot_rx) = watch::channel(None);
-        let guards = follow_guards(ctx.model_forwarding.subscribe(), &current, || async {
-            current.send_replace(Some(snapshot(1)));
-            std::future::pending().await
-        });
-        tokio::pin!(guards);
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert!(snapshot_rx.borrow().is_none());
-        let (desired, request) = watch::channel(Activation::Disabled);
-        request_activation(&desired, &ctx.model_forwarding, Activation::Enabled);
-        let (started, blocked) = tokio::sync::oneshot::channel();
-        let (release, resume) = std::sync::mpsc::channel();
-        let node = ctx.clone();
-        let reconcile = tokio::task::spawn_blocking(move || {
-            roles::ai_forwarder::reconcile_with(
-                &node,
-                &request,
-                |_| Ok(true),
-                |_| {
-                    started.send(()).unwrap();
-                    resume.recv().unwrap();
-                    Ok(())
-                },
-            )
-        });
-        blocked.await.unwrap();
-        assert!(roles::ai_forwarder::enabled(&ctx.roles));
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert!(snapshot_rx.borrow().is_some());
-        request_activation(&desired, &ctx.model_forwarding, Activation::Disabled);
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert!(snapshot_rx.borrow().is_none());
-        release.send(()).unwrap();
-        reconcile.await.unwrap().unwrap();
-    }
 
     #[tokio::test(start_paused = true)]
     async fn annotation_door_refuses_a_peer_that_does_not_own_the_credential() {
@@ -418,18 +186,15 @@ mod tests {
         .unwrap();
         let marker = std::fs::File::open(dir.path().join("owners.revision")).unwrap();
         marker.try_lock().unwrap();
-        // Peer binding must reject the request before any credential RPC.
-        let client = async_nats::ConnectOptions::new()
-            .retry_on_initial_connect()
-            .connect("nats://127.0.0.1:1")
-            .await
-            .unwrap();
-        let forwarder = Forwarder::issued(
-            CredentialClient::new(client.clone(), "test", "node"),
-            "proof",
-            watch::channel(None).1,
-            TaskGuardClient::new(client, "test", "node"),
-        )
+        let access = Arc::new(orbit_ai_forwarder::Access::default());
+        let forwarder = Forwarder::new(Arc::clone(&access), || {
+            Box::pin(std::future::ready(Some(BridgeState {
+                models: true,
+                router: None,
+                origin: None,
+                proof: "proof".into(),
+            })))
+        })
         .unwrap()
         .with_peer_identity(peer_resolver(dir.path().to_owned()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

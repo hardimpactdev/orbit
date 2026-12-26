@@ -32,7 +32,7 @@ While an unreserved task waits in `todo`, [edit it in place](/api/task/update) t
 | `running` | The implementer works on the task or a repair. The task keeps this status during candidate checks and interactive editing. |
 | `reviewing` | Orbit publishes the checked candidate and waits for independent review and hosted checks. |
 | `waiting_for_review` | The reviewer approved the final commit. Orbit keeps the Instance for any further work on the pull request. |
-| `completed` | The pull request merged. The Instance and its model guard are gone. |
+| `completed` | The pull request merged. The Instance is gone. |
 | `cancelled` | [Cancellation](/api/task/cancel) finished after an explicit request or a confirmed close without merge. |
 
 The workflow ends in `completed` or `cancelled`. The API also recognizes `failed` as a terminal status. Task history stays readable after teardown.
@@ -162,11 +162,11 @@ A request with the same `request_id`, task and `instance_id` returns the Operati
 
 <div className="flow-at" data-chart="task/wake"></div>
 
-## Task access and model guards
+## Task access and models
 
 The Gateway drives task turns through Conn Server. The implementer can edit the checkout and commit on the task branch. The task Instance has no GitHub credentials or Gateway API token. The Gateway publishes the branch.
 
-Before dispatch, Orbit checks the [frozen model selection](#when-a-family-becomes-a-concrete-model) against the Instance’s [model guard](/api/task/model-set#model-guard). A default guard can add the selected model. A fixed allowlist cannot expand automatically. When [AI Router](/concepts/ai-router) is enabled and configured, Linux `app-dev` Instances also need their own active Hub-issued credential with the matching guard. This check also applies to the first turn and recovered copies. macOS runners use their seed placeholders. See [turn recovery](/api/task/turn) for credential errors.
+A task agent can use every model [AI Router](/concepts/ai-router) offers, without a request limit. When AI Router is enabled and configured, a task Instance on a Linux `app-dev` node needs its own active Hub-issued credential before Orbit sends it a turn. This check also applies to the first turn and recovered copies. macOS runners are not checked. See [turn recovery](/api/task/turn) for credential errors.
 
 ## From delivery to publication
 
@@ -251,11 +251,11 @@ The meaning of `source` depends on the response. `task:show` and `task:list` omi
 
 Suppose the Project sets the implementer to `astra` with provider instance `codex` and the reviewer to `claude-opus-5-5` with `claudeAgent`. The [Hub catalog](/api/ai-router/model-list) offers Astra 6.3 and 6.10, and 6.10 has been [released](/api/ai-router/model-release) for the family. With no pin, Astra runs the released `gpt-6.10-astra`. If only 6.3 were released, Astra would stay on 6.3 although 6.10 is offered. If an operator [pins Astra to 6.3](/api/ai-router/model-pin) before the task starts, the Project still shows `astra`.
 
-- **At start** the Gateway resolves both roles before calculating the [model guard](/api/task/model-set#model-guard). With that pin, the guard needs `gpt-6.3-astra` and `claude-opus-5-5`. A requested `allowed_models` list missing either ID blocks the start.
-- **For each new turn** the Gateway reads the role's current selection and resolves a family to the catalog's `effective` ID. It freezes the provider instance, concrete ID and effort together. The guard check and launch use that same ID. Inspect `turns` in [`task:agent:list`](/api/task/agent-list) to see it.
-- **On replay** a pending or accepted request keeps its frozen selection. After the pin clears, Astra returns to its released version. The next implementer turn selects 6.10 in this example and needs the guard to allow it. Replaying a request frozen at 6.3 still uses 6.3. The explicit reviewer ID stays the same throughout.
+- **At start** the Gateway resolves both roles before it makes a copy. With that pin, they are `gpt-6.3-astra` and `claude-opus-5-5`. A family that does not resolve blocks the start.
+- **For each new turn** the Gateway reads the role's current selection and resolves a family to the catalog's `effective` ID. It freezes the provider instance, concrete ID and effort together. The launch uses that same ID. Inspect `turns` in [`task:agent:list`](/api/task/agent-list) to see it.
+- **On replay** a pending or accepted request keeps its frozen selection. After the pin clears, Astra returns to its released version. The next implementer turn selects 6.10 in this example. Replaying a request frozen at 6.3 still uses 6.3. The explicit reviewer ID stays the same throughout.
 
-If the provider withdraws 6.3 while the pin is in place, Astra becomes unavailable even if 6.10 is still listed. Orbit stops before launch. A family without a released version or a pin, an unknown family, a provider mismatch or a missing catalog also blocks a fresh family selection. An explicit ID needs no catalog and still has to pass the guard and the Conn Server's availability checks.
+If the provider withdraws 6.3 while the pin is in place, Astra becomes unavailable even if 6.10 is still listed. Orbit stops before launch. A family without a released version or a pin, an unknown family, a provider mismatch or a missing catalog also blocks a fresh family selection. An explicit ID needs no catalog and still has to pass the Conn Server's availability checks.
 
 After a [refused turn](/api/task/model-set#turn-records-and-retries), correct the choice. For an interactive follow-up, retry with the same request ID and prompt. Orbit resolves the role again on that record.
 
@@ -287,4 +287,3 @@ Usage and line-diff metrics are **pull-only**: the Gateway pulls them from Conn 
 | [`task:agent:list`](/api/task/agent-list) | `task-agent-list` | List task agents with pull-only usage and diff stats. |
 | [`model-price:list`](/api/model-price/list) | `model-price-list` | List configured model prices. |
 | [`model-price:create`](/api/model-price/create) | `model-price-create` | Create a model price record. |
-| [`ai-router:task-guard`](/api/ai-router/task-guard) | `ai-router-task-guard` | Write, replace, or remove a task's model guard. |

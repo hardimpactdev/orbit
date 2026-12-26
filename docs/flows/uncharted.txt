@@ -3,7 +3,6 @@
 # chart exists. Draw the chart, then remove the line. Never add a line for a new operation: its chart
 # comes before its implementation and its proof.
 ai-router/setup.cases.yaml
-ai-router/task-guard.cases.yaml
 analytics/manage.cases.yaml
 cluster/create.cases.yaml
 cluster/router-unset.cases.yaml

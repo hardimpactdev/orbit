@@ -171,7 +171,6 @@ async fn todo_since_is_the_last_entry_to_todo_and_merged_at_the_merge(_app: Appl
         id,
         orbit_extension::INSTANCE_TASK_CAPACITY_REACHED,
         "Queued",
-        None,
         now,
     )
     .await

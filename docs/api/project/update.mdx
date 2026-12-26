@@ -48,9 +48,9 @@ Set a [model family or explicit ID](/concepts/tasks#when-a-family-becomes-a-conc
 
 - **Roles** Omit a role to keep its selection. Send `{"task_models":{"reviewer":null}}` to restore the reviewer's Hub default, or its built-in default if the Hub has none. Send `"task_models": null` to clear both Project selections.
 - **Selection** The [`task:model-set` field rules](/api/task/model-set#request) apply to `provider_instance_id`, `model` and optional `effort`. Omitting `effort` uses the model's own default.
-- **Order** A task override wins over the Project setting, followed by the Hub and built-in defaults. The Gateway resolves families before setting up the task guard and for each fresh turn. Changes leave frozen turns intact.
+- **Order** A task override wins over the Project setting, followed by the Hub and built-in defaults. The Gateway resolves families when a task starts and for each fresh turn. Changes leave frozen turns intact.
 - **Reading the defaults** [`project:show`](/api/project/show) returns the configured string, here `astra`, under `task_models`. Each role reports `source` as `project` for a Project selection or `default` for either inherited selection. Check [`task-models:show`](/api/task-models/show) to distinguish them.
-- **Refusals** An unknown role or field, or an invalid selection, returns `422 validation_failed`. Saving a family does not guarantee that its release will be available or [allowed at launch](/api/task/model-set#model-guard).
+- **Refusals** An unknown role or field, or an invalid selection, returns `422 validation_failed`. Saving a family does not guarantee that its release will be available at launch.
 
 ## Converting a generic Project
 

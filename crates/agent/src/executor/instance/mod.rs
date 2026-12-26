@@ -1575,6 +1575,10 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     }
     let p: DestroyParams = parse(params)?;
     check_teardown(&p.teardown_steps)?;
+    // Before anything is removed, and without waiting for the Hub: whoever still holds the credential loses it now.
+    if let Ok(id) = i64::try_from(p.instance_id) {
+        ctx.model_access.evict(id);
+    }
     let s = &ctx.roles;
     // A nested-fleet Instance's container and inner volume are in the nested project, also after a create that failed
     // before its container was there.

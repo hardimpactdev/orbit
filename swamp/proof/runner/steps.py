@@ -997,6 +997,9 @@ port = int(sys.argv[1])
 routes = json.loads(sys.argv[2])
 state_file = sys.argv[3]
 recorded = []
+# Every version of the client keys an AI router holds: replaced as a whole under If-Match, as CLIProxyAPI does.
+client_keys = [['proof-operator-key']]
+CLIENT_KEYS = '/v8/management/config/access/api-keys'
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -1018,6 +1021,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:
             pass
         key = f'{self.command} {self.path}'
+        if self.path == CLIENT_KEYS and key not in routes:
+            etag = {'ETag': f'"{len(client_keys)}"'}
+            if self.command != 'PUT':
+                self._send(200, client_keys[-1], etag)
+            elif self.headers.get('If-Match') != etag['ETag']:
+                self._send(412, {'error': 'config changed'})
+            else:
+                client_keys.append(json.loads(raw))
+                self._send(200, {'status': 'ok'}, {'ETag': f'"{len(client_keys)}"'})
+            return
         spec = routes.get(key) or routes.get(self.path) or routes.get('*')
         if spec is None:
             self._send(404, {'error': 'stub route not matched', 'key': key})

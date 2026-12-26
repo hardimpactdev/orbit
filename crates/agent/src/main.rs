@@ -609,9 +609,7 @@ async fn serve() -> anyhow::Result<()> {
         nats_credentials: config.nats_credentials,
         nats_url: config.nats_url.clone(),
         journal_dir: journal_dir.clone(),
-        model_forwarding: tokio::sync::watch::Sender::new(
-            executor::roles::ai_forwarder::initially_enabled(&config.roles),
-        ),
+        model_access: std::sync::Arc::default(),
         roles: config.roles,
         nats: Some(executor::Nats {
             client: client.clone(),
@@ -660,6 +658,7 @@ async fn serve() -> anyhow::Result<()> {
         client.clone(),
         std::sync::Arc::clone(&ctx),
         connected,
+        std::sync::Arc::clone(&seal),
     ));
     let calls = {
         let (client, prefix, node, seal, ctx, running, journal) = (

@@ -1,13 +1,13 @@
 //! Task Instance lifecycle. Task records own the intent, while the core Instance family owns the container.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
 use chrono::Utc;
-use orbit_ext_ai_router::{InstanceCredentials, TaskPolicy};
+use orbit_ext_ai_router::InstanceCredentials;
 use orbit_extension::{
     AgentHomeFile, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED, InstanceFacts,
     MacRunner, OperationFacts, OperationOutput, OperationStatus, ProjectFacts, Refusal,
@@ -36,16 +36,12 @@ const SEED_IN_FLIGHT: &str = "instance.default_seed_in_flight";
 /// The longest `guidance` of a start, in characters.
 const GUIDANCE_MAX: usize = 2_000;
 
-/// Optional model policy and repair guidance for a requested start.
-#[derive(Debug, Default, Deserialize, Serialize)]
+/// The optional body of a requested start.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Start {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    allowed_models: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_requests: Option<u64>,
-    /// Steers one more repair round. It is no part of the model policy, so no stored policy holds it.
-    #[serde(default, skip_serializing, deserialize_with = "guidance_text")]
+    /// Steers one more repair round.
+    #[serde(default, deserialize_with = "guidance_text")]
     guidance: Option<String>,
 }
 
@@ -61,11 +57,8 @@ impl Start {
         let mut start = if body.is_empty() {
             Self::default()
         } else {
-            serde_json::from_slice(body).map_err(|_| {
-                crate::validation(
-                    "Send an optional list of allowed_models, max_requests and a guidance string.",
-                )
-            })?
+            serde_json::from_slice(body)
+                .map_err(|_| crate::validation("Send an optional guidance string."))?
         };
         if let Some(text) = &mut start.guidance {
             *text = text.trim().to_owned();
@@ -75,149 +68,8 @@ impl Start {
                 )));
             }
         }
-        start.policy(&[])?;
         Ok(start)
     }
-
-    /// Whether the start sets a model policy. Guidance alone changes no guard or request limit.
-    fn requested(&self) -> bool {
-        self.allowed_models.is_some() || self.max_requests.is_some()
-    }
-
-    /// The model guard for a task whose roles run `required`: the requested allowlist, which must hold every role
-    /// model, or else exactly the role models.
-    fn policy(&self, required: &[String]) -> HostResult<TaskPolicy> {
-        let models = self
-            .allowed_models
-            .clone()
-            .unwrap_or_else(|| required.to_vec());
-        for required in required {
-            if !models.iter().any(|model| model == required) {
-                let required = orbit_redact::redact_credentials(required);
-                return Err(crate::validation(format!(
-                    "allowed_models must include the task role model {required}."
-                )));
-            }
-        }
-        TaskPolicy::new(models, self.max_requests)
-    }
-
-    /// The policy a waiting start stored with its wait.
-    fn stored(text: &str) -> HostResult<Self> {
-        serde_json::from_str(text)
-            .map_err(|_| Refusal::new(500, "internal", "Could not read the waiting start policy."))
-    }
-
-    fn stored_text(&self) -> Option<String> {
-        self.requested()
-            .then(|| serde_json::to_string(self).ok())
-            .flatten()
-    }
-}
-
-/// Where the task Instance's model guard came from.
-enum Origin {
-    /// The role models, maybe with a requested request limit: a role's new model may join it.
-    Default,
-    /// A requested `allowed_models`: never widened.
-    Requested(Vec<String>),
-    /// Unknown (a task provisioned before origins were recorded): the live allowlist is kept as it is.
-    Unknown,
-}
-
-/// What `task_instances.applied_policy` holds for a guard written from the role models.
-const DEFAULT_ORIGIN: &str = "default";
-
-impl Start {
-    /// A quota-only start keeps a fixed allowlist. Only an explicit replacement
-    /// policy from the operator may authorize additional models.
-    async fn keep_fixed_guard(
-        &mut self,
-        host: &dyn Host,
-        task: i64,
-        binding: &store::TaskInstance,
-    ) -> HostResult<()> {
-        if self.allowed_models.is_some() {
-            return Ok(());
-        }
-        let Some(instance) = binding.instance_id else {
-            // Merge before validation and before any queue can store the new quota.
-            // An ended request's policy belongs only to its automatic retry.
-            if binding.requested
-                && let Some(policy) = &binding.start_policy
-            {
-                self.allowed_models = Self::stored(policy)?.allowed_models;
-            }
-            return Ok(());
-        };
-        self.allowed_models = match origin(task).await? {
-            Origin::Default => None,
-            Origin::Requested(mut models) => {
-                if let Some(live) = TaskPolicy::allowed(host, instance).await? {
-                    models.retain(|model| live.contains(model));
-                }
-                Some(models)
-            }
-            Origin::Unknown => TaskPolicy::allowed(host, instance)
-                .await?
-                .map(|models| models.into_iter().collect()),
-        };
-        Ok(())
-    }
-
-    /// The recorded origin of the guard this start writes.
-    fn origin_text(&self) -> String {
-        match &self.allowed_models {
-            Some(_) => self.stored_text().unwrap_or_else(|| DEFAULT_ORIGIN.into()),
-            None => DEFAULT_ORIGIN.into(),
-        }
-    }
-}
-
-async fn origin(task: i64) -> HostResult<Origin> {
-    Ok(match store::applied_policy(task).await?.as_deref() {
-        None => Origin::Unknown,
-        Some(DEFAULT_ORIGIN) => Origin::Default,
-        Some(text) => match Start::stored(text)?.allowed_models {
-            Some(models) => Origin::Requested(models),
-            None => Origin::Default,
-        },
-    })
-}
-
-fn not_allowed(model: &str) -> Refusal {
-    let model = orbit_redact::redact_credentials(model);
-    Refusal::new(
-        422,
-        "tasks.model_not_allowed",
-        format!(
-            "The task Instance's model guard does not allow {model}, and its allowed models were set when the task started. Choose one of them."
-        ),
-    )
-}
-
-/// Only a default guard may gain a model. Keep the store operations lazy so a fixed
-/// guard never writes, even when its live list differs from the original request.
-async fn reconcile_model(
-    origin: Origin,
-    model: &str,
-    allowed: impl AsyncFnOnce() -> HostResult<Option<BTreeSet<String>>>,
-    widen: impl AsyncFnOnce() -> HostResult<()>,
-) -> HostResult<()> {
-    match origin {
-        Origin::Default => return widen().await,
-        Origin::Requested(models) if !models.iter().any(|m| m == model) => {
-            return Err(not_allowed(model));
-        }
-        Origin::Requested(_) | Origin::Unknown => {}
-    }
-    if allowed()
-        .await?
-        .is_some_and(|models| !models.contains(model))
-    {
-        return Err(not_allowed(model));
-    }
-    Ok(())
 }
 
 async fn instance_of(task: i64) -> HostResult<Option<i64>> {
@@ -226,47 +78,13 @@ async fn instance_of(task: i64) -> HostResult<Option<i64>> {
         .and_then(|b| b.instance_id))
 }
 
-/// `task:model-set`'s check: a model outside a fixed allowlist is refused (`tasks.model_not_allowed`). It never writes
-/// the guard; the next relay request reconciles it ([`allow_dispatch`]).
-pub(crate) async fn policy_allows(
-    host: &dyn Host,
-    task: i64,
-    selection: &crate::roles::Selection,
-) -> HostResult<()> {
+/// Before a relay request: the task Instance must hold its own active AI Router credential
+/// ([`InstanceCredentials::ready`]). Every turn, the first one of a fresh, reused or recovered start included, goes out
+/// only through here, so no agent starts on an Instance that cannot reach its models.
+pub(crate) async fn check_dispatch(host: &dyn Host, task: i64) -> HostResult<()> {
     let Some(instance) = instance_of(task).await? else {
         return Ok(());
     };
-    let origin = origin(task).await?;
-    if matches!(origin, Origin::Default) {
-        return Ok(());
-    }
-    let model = crate::roles::concrete_model(host, &selection.provider, &selection.model).await?;
-    reconcile_model(
-        origin,
-        &model,
-        || TaskPolicy::allowed(host, instance),
-        async || Ok(()),
-    )
-    .await
-}
-
-/// Before a relay request: the guard must allow the request's frozen model. A guard from the role models takes it
-/// beside the models it already allows, so a turn still running keeps its own, with the same request limit and count.
-/// A fixed allowlist refuses it (`tasks.model_not_allowed`). The task Instance must then hold its own active AI Router
-/// credential ([`InstanceCredentials::ready`]): every turn, the first one of a fresh, reused or recovered start
-/// included, goes out only through here, so no agent starts on an Instance that cannot reach its models.
-pub(crate) async fn allow_dispatch(host: &dyn Host, task: i64, model: &str) -> HostResult<()> {
-    let Some(instance) = instance_of(task).await? else {
-        return Ok(());
-    };
-    reconcile_model(
-        origin(task).await?,
-        model,
-        || TaskPolicy::allowed(host, instance),
-        || TaskPolicy::allow(host, instance, model),
-    )
-    .await?;
-    // After the guard is reconciled, so the credential's guard tag is the one this turn runs under.
     InstanceCredentials::ready(host, instance).await
 }
 
@@ -441,7 +259,7 @@ pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
     if let dependencies::Gate::Waiting { ids, ended } =
         dependencies::gate(task.id, task.project_id).await?
     {
-        dependencies::hold(task, &ids, ended.as_deref(), None).await?;
+        dependencies::hold(task, &ids, ended.as_deref()).await?;
         return Ok(());
     }
     let id = task.id;
@@ -645,31 +463,22 @@ fn target_of(
 pub(crate) async fn start(
     host: Arc<dyn Host>,
     id: i64,
-    mut start: Start,
+    start: Start,
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
     let task = group(id).await?;
     let binding = store::start_record(id).await?;
     let instance = binding.as_ref().and_then(|i| i.instance_id);
     check_start(&task, instance).await?;
-    // Refused before anything below clears a retry, drops a kept policy or starts the Operation.
+    // Refused before anything below clears a retry or starts the Operation.
     if let Some(guidance) = &start.guidance {
         workflow::check_guidance(&task, guidance).await?;
-    }
-    // A requested policy must allow the role models the task runs now, before any Operation starts.
-    if start.requested() {
-        if let Some(binding) = &binding {
-            start.keep_fixed_guard(&*host, id, binding).await?;
-        }
-        start.policy(&crate::roles::required_models(&*host, id, task.project_id).await?)?;
     }
     // A task that already has its Instance no longer needs its runner node to take a new one.
     if instance.is_none() {
         admit_start(&*host, &task, StartAdmission::Start).await?;
     }
-    // The manual resume verb takes over from any automatic retry, with a fresh budget for a failure that follows, and
-    // starts with its own policy, not one a failed automatic attempt kept.
-    store::drop_kept_start_policy(id).await?;
+    // The manual resume verb takes over from any automatic retry, with a fresh budget for a failure that follows.
     crate::retries::clear(id).await?;
     let worker = Arc::clone(&host);
     host.start_operation_with_input(
@@ -1036,20 +845,18 @@ async fn attempt(
     };
     // Commit ownership of an existing reservation before any fallible admission checks.
     // Their rollback must leave end_wait a valid fence for the failure and any retry.
-    let (mut owner, kept) = tasks::transaction(async {
+    let mut owner = tasks::transaction(async {
         let (_, binding) = current_start().await?;
         let owner = if binding.as_ref().is_some_and(|b| b.reserved) {
             Owner::Claimed(store::claim_attempt(id).await?.ok_or_else(superseded)?)
         } else {
             Owner::Unclaimed
         };
-        let kept = binding.and_then(|b| b.start_policy);
-        Ok((owner, kept))
+        Ok(owner)
     })
     .await?;
     let guidance = start.as_ref().and_then(|start| start.guidance.clone());
     let result = async {
-        let policy = start.as_ref().and_then(Start::stored_text);
         let (held, new_claim) = tasks::transaction(async {
             let (task, binding) = current_start().await?;
             if let Owner::Claimed(attempt) = &owner {
@@ -1064,9 +871,7 @@ async fn attempt(
             if tasks::status_of(&task)? == TaskStatus::Todo {
                 match dependencies::gate(id, task.project_id).await? {
                     dependencies::Gate::Waiting { ids, ended } => {
-                        let wait =
-                            dependencies::hold(&task, &ids, ended.as_deref(), policy.as_deref())
-                                .await?;
+                        let wait = dependencies::hold(&task, &ids, ended.as_deref()).await?;
                         return Ok((Some(wait), None));
                     }
                     dependencies::Gate::Unverifiable(message) => {
@@ -1109,15 +914,7 @@ async fn attempt(
         if let Some(claim) = new_claim {
             owner = Owner::Claimed(claim);
         }
-        Box::pin(provision(
-            host,
-            id,
-            start,
-            trigger,
-            &mut admitted,
-            &mut owner,
-        ))
-        .await
+        Box::pin(provision(host, id, trigger, &mut admitted, &mut owner)).await
     }
     .await;
     match result {
@@ -1158,9 +955,7 @@ async fn attempt(
         Err(error) => {
             let retry = match trigger {
                 Trigger::Requested => None,
-                Trigger::Resumed | Trigger::LinuxDrain => {
-                    start_retry(&**host, id, &error, kept).await?
-                }
+                Trigger::Resumed | Trigger::LinuxDrain => start_retry(&**host, id, &error).await?,
             };
             end_wait(id, created_at, &owner, trigger, &error, retry).await?;
             admitted.signal();
@@ -1213,28 +1008,21 @@ async fn fenced<T: Send>(
 }
 
 /// Refuses with [`ATTEMPT_SUPERSEDED`] unless `attempt` still owns the task's start, before a step outside the database
-/// (a clone, a policy written to the copy) that a stale attempt must not take.
+/// (a clone) that a stale attempt must not take.
 async fn still_owns(id: i64, attempt: &store::Attempt) -> HostResult<()> {
     fenced(id, attempt, async { Ok(()) }).await
 }
 
-/// A resumed start's failure that a later attempt may fix, the node whose agent's return pulls the retry forward, and
-/// the requested start policy the retry resumes with.
+/// A resumed start's failure that a later attempt may fix, and the node whose agent's return pulls the retry forward.
 #[derive(Debug)]
 struct StartRetry {
     node: Option<String>,
-    policy: Option<String>,
 }
 
 /// Whether a resumed start's failure is transient: a macOS runner node that is offline (core refuses its copy at once,
 /// so the runner's own admission tells), or a `5xx` refusal. A `4xx` configuration or validation refusal, such as an
 /// unknown node, a template core refused or a Project without a `default_branch`, waits for its operator.
-async fn start_retry(
-    host: &dyn Host,
-    id: i64,
-    error: &Refusal,
-    policy: Option<String>,
-) -> HostResult<Option<StartRetry>> {
+async fn start_retry(host: &dyn Host, id: i64, error: &Refusal) -> HostResult<Option<StartRetry>> {
     let Some(task) = store::get(id).await? else {
         return Ok(None);
     };
@@ -1249,25 +1037,19 @@ async fn start_retry(
             };
             transient.then_some(StartRetry {
                 node: runner.hint_node,
-                policy,
             })
         }
-        Target::Linux { .. } => (error.status >= 500).then_some(StartRetry { node: None, policy }),
+        Target::Linux { .. } => (error.status >= 500).then_some(StartRetry { node: None }),
     })
 }
 
 /// The automatic retry of a resumed start that failed ([`crate::retries`]): the start is requested again and resumes
-/// as a waiting start does, once the task lock is free, with the requested start policy its failed attempt kept; a
-/// refused macOS copy's reservation is made again. Its failure flags and records again.
+/// as a waiting start does, once the task lock is free; a refused macOS copy's reservation is made again. Its failure flags and records again.
 pub(crate) async fn retry_start(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
-    let policy = crate::retries::start_policy(id).await?;
     tasks::transaction(async {
         let task = group(id).await?;
         check_start(&task, None).await?;
         record_start_request(id).await?;
-        if let Some(policy) = &policy {
-            store::restore_start_policy(id, policy).await?;
-        }
         Ok(())
     })
     .await?;
@@ -1313,12 +1095,7 @@ async fn end_wait(
     retry: Option<StartRetry>,
 ) -> HostResult<()> {
     let work = Box::pin(async {
-        // A transient failure keeps the requested start policy for its retry; any other ends it.
-        let kept = match retry {
-            Some(_) => store::StartPolicy::Keep,
-            None => store::StartPolicy::Clear,
-        };
-        let mut changed = store::end_request(id, kept).await?;
+        let mut changed = store::end_request(id).await?;
         if trigger != Trigger::Requested {
             changed |= store::flag(
                 id,
@@ -1330,13 +1107,9 @@ async fn end_wait(
         }
         match &retry {
             Some(retry) => {
-                crate::retries::record_start(
-                    id,
-                    &error.message,
-                    retry.node.as_deref(),
-                    retry.policy.as_deref(),
-                )
-                .await?;
+                let node = retry.node.as_deref();
+                crate::retries::record(id, crate::retries::RetryKind::Start, &error.message, node)
+                    .await?;
             }
             // A failure no wait fixes ends any retry the start waited for.
             None => crate::retries::done(id, crate::retries::RetryKind::Start).await?,
@@ -1373,12 +1146,11 @@ enum Provisioned {
 async fn provision(
     host: &Arc<dyn Host>,
     id: i64,
-    start: Option<Start>,
     trigger: Trigger,
     admitted: &mut AdmissionSignal,
     owner: &mut Owner,
 ) -> HostResult<Provisioned> {
-    let requested = start.is_some();
+    let requested = trigger == Trigger::Requested;
     let Owner::Claimed(attempt) = owner else {
         return Err(superseded());
     };
@@ -1451,30 +1223,12 @@ async fn provision(
     let project = task.project_id;
     *owner = Owner::Claimed(attempt.clone());
     let runner = target.runner();
-    // A start without a policy keeps the one its waiting start stored.
-    let start = match (start, binding.start_policy.as_deref()) {
-        (Some(start), _) if start.requested() => start,
-        (_, Some(stored)) => Start::stored(stored)?,
-        (start, None) => start.unwrap_or_default(),
-    };
     if let Some(instance) = binding.instance_id {
         if host
             .instance(instance)
             .await?
             .is_some_and(|i| i.status == "active")
         {
-            // A plain resume may be replaying a frozen request during a catalog outage.
-            if start.requested() {
-                let policy =
-                    start.policy(&crate::roles::required_models(&**host, id, project).await?)?;
-                still_owns(id, &attempt).await?;
-                policy.apply(&**host, instance).await?;
-                let applied = start.origin_text();
-                fenced(id, &attempt, async {
-                    Ok(store::set_applied_policy(id, Some(&applied)).await?)
-                })
-                .await?;
-            }
             return Ok(Provisioned::Instance(instance, attempt));
         }
         return Err(Refusal::conflict(
@@ -1482,7 +1236,8 @@ async fn provision(
             "The provisioned task Instance is no longer active.",
         ));
     }
-    let policy = start.policy(&crate::roles::required_models(&**host, id, project).await?)?;
+    // Before any copy is made: a role whose model does not resolve now could not run its first turn.
+    crate::roles::required_models(&**host, id, project).await?;
     // A copy an interrupted or superseded attempt already made under the reserved name is recovered, not cloned again.
     let reserved = probe(&**host, &task, &binding, &target).await?;
     if let Reserved::Active(instance) = reserved {
@@ -1501,8 +1256,6 @@ async fn provision(
                 instance,
                 runner: None,
             },
-            &start,
-            policy,
             attempt,
             owner,
         )
@@ -1515,7 +1268,7 @@ async fn provision(
     };
     let mut placement = if let Some(runner) = runner {
         let (admission, drain) =
-            admit_slot(&**host, &task, &binding, &attempt, runner, &start, reserved).await?;
+            admit_slot(&**host, &task, &binding, &attempt, runner, reserved).await?;
         if drain {
             queue::redrain(host).await;
         }
@@ -1545,7 +1298,6 @@ async fn provision(
         // A copy a cut-off start already made holds its slot: the clone below replays it instead of queueing.
         && !matches!(reserved, Reserved::Existing { holds_slot: true })
     {
-        let stored = start.stored_text();
         let message = binding
             .waiting
             .as_ref()
@@ -1558,14 +1310,8 @@ async fn provision(
                 |wait| wait.message.clone(),
             );
         fenced(id, &attempt, async {
-            store::wait_linux_capacity(
-                id,
-                INSTANCE_TASK_CAPACITY_REACHED,
-                &message,
-                stored.as_deref(),
-                Utc::now(),
-            )
-            .await?;
+            store::wait_linux_capacity(id, INSTANCE_TASK_CAPACITY_REACHED, &message, Utc::now())
+                .await?;
             if reserved == Reserved::Unmaterialized {
                 store::return_to_queue(id).await?;
             }
@@ -1614,16 +1360,8 @@ async fn provision(
                 Some(finished)
             }
             Err(refusal) if refusal.code == SEED_IN_FLIGHT => {
-                let stored = start.stored_text();
                 fenced(id, &attempt, async {
-                    store::wait(
-                        id,
-                        SEED_IN_FLIGHT,
-                        &refusal.message,
-                        stored.as_deref(),
-                        Utc::now(),
-                    )
-                    .await?;
+                    store::wait(id, SEED_IN_FLIGHT, &refusal.message, Utc::now()).await?;
                     tasks::publish(tasks::UPDATED, id).await
                 })
                 .await?;
@@ -1633,13 +1371,11 @@ async fn provision(
                 }));
             }
             Err(refusal) if runner.is_none() && refusal.code == INSTANCE_TASK_CAPACITY_REACHED => {
-                let stored = start.stored_text();
                 fenced(id, &attempt, async {
                     store::wait_linux_capacity(
                         id,
                         INSTANCE_TASK_CAPACITY_REACHED,
                         &refusal.message,
-                        stored.as_deref(),
                         Utc::now(),
                     )
                     .await?;
@@ -1697,7 +1433,7 @@ async fn provision(
                 .is_none_or(|op| op.error_code.as_deref().is_some_and(local_capacity))
         {
             refused.push(mac.node.clone());
-            match clone_failed(host, id, &attempt, runner, &refused, &start).await? {
+            match clone_failed(host, id, &attempt, runner, &refused).await? {
                 Spillover::Retry(node) => {
                     mac.node = node;
                     continue;
@@ -1735,8 +1471,6 @@ async fn provision(
             instance,
             runner: placement.as_ref(),
         },
-        &start,
-        policy,
         attempt,
         owner,
     )
@@ -1750,14 +1484,12 @@ struct ActiveCopy<'a> {
     runner: Option<&'a MacRunner>,
 }
 
-/// Rechecks the base of the task's active copy ([`recheck`]), applies the start's policy to it and binds it ([`bind_base`]),
+/// Rechecks the base of the task's active copy ([`recheck`]) and binds it ([`bind_base`]),
 /// while `attempt` still owns the start. A fresh clone, a recovered Linux copy and a replayed clone all end here.
 async fn ready(
     host: &Arc<dyn Host>,
     id: i64,
     copy: ActiveCopy<'_>,
-    start: &Start,
-    policy: TaskPolicy,
     attempt: store::Attempt,
     owner: &mut Owner,
 ) -> HostResult<Provisioned> {
@@ -1766,8 +1498,7 @@ async fn ready(
         return Ok(Provisioned::Waiting(waiting));
     }
     still_owns(id, &attempt).await?;
-    policy.apply(&**host, copy.instance).await?;
-    match bind_base(id, copy.instance, &start.origin_text(), &attempt, &base).await {
+    match bind_base(id, copy.instance, &attempt, &base).await {
         Ok(()) => {}
         // A blocker added while the copy was made: the copy goes and the start waits for it.
         Err(refusal) if refusal.code == dependencies::BLOCKED => {
@@ -1800,8 +1531,7 @@ async fn check_blockers(
         dependencies::Gate::Waiting { ids, ended } => {
             let waiting = park_copy(host, id, copy, attempt, async {
                 let task = group(id).await?;
-                let (message, freed) =
-                    dependencies::hold(&task, &ids, ended.as_deref(), None).await?;
+                let (message, freed) = dependencies::hold(&task, &ids, ended.as_deref()).await?;
                 Ok((dependencies::BLOCKED, message, freed))
             })
             .await?;
@@ -1817,14 +1547,9 @@ async fn check_blockers(
                     let message =
                         dependencies::behind_message(&ids, base.commit.as_deref().unwrap_or("?"));
                     let waiting = park_copy(host, id, copy, attempt, async {
-                        let freed = store::park_start(
-                            id,
-                            dependencies::BASE_BEHIND,
-                            &message,
-                            None,
-                            Utc::now(),
-                        )
-                        .await?;
+                        let freed =
+                            store::park_start(id, dependencies::BASE_BEHIND, &message, Utc::now())
+                                .await?;
                         tasks::publish(tasks::UPDATED, id).await?;
                         Ok((dependencies::BASE_BEHIND, message.clone(), freed))
                     })
@@ -2191,7 +1916,6 @@ fn reserved_mismatch(name: &str) -> Refusal {
 pub(crate) async fn bind_base(
     id: i64,
     instance: i64,
-    applied: &str,
     attempt: &store::Attempt,
     base: &ActualBase,
 ) -> HostResult<()> {
@@ -2203,7 +1927,6 @@ pub(crate) async fn bind_base(
             return Err(dependencies::blocked());
         }
         store::provisioned(id, instance, Utc::now()).await?;
-        store::set_applied_policy(id, Some(applied)).await?;
         store::record_actual_base(id, base.commit.as_deref(), base.vm_template.as_deref()).await?;
         clear_start_failed(id).await?;
         crate::retries::done(id, crate::retries::RetryKind::Start).await?;
@@ -2215,13 +1938,8 @@ pub(crate) async fn bind_base(
 
 /// [`bind_base`] with no recorded base, for a test.
 #[cfg(test)]
-pub(crate) async fn bind(
-    id: i64,
-    instance: i64,
-    applied: &str,
-    attempt: &store::Attempt,
-) -> HostResult<()> {
-    bind_base(id, instance, applied, attempt, &ActualBase::default()).await
+pub(crate) async fn bind(id: i64, instance: i64, attempt: &store::Attempt) -> HostResult<()> {
+    bind_base(id, instance, attempt, &ActualBase::default()).await
 }
 
 /// Claims the task's reservation for a new attempt, for a test.
@@ -2235,9 +1953,9 @@ pub(crate) async fn claim_for_test(id: i64) -> store::Attempt {
 
 /// [`bind`] for a test, as a newly claimed attempt that owns the task's start.
 #[cfg(test)]
-pub(crate) async fn bind_claimed(id: i64, instance: i64, applied: &str) -> HostResult<()> {
+pub(crate) async fn bind_claimed(id: i64, instance: i64) -> HostResult<()> {
     let attempt = claim_for_test(id).await;
-    bind(id, instance, applied, &attempt).await
+    bind(id, instance, &attempt).await
 }
 
 /// The message of a task [`flag_stranded`] flags.
@@ -2345,11 +2063,9 @@ async fn admit_slot(
     binding: &store::TaskInstance,
     attempt: &store::Attempt,
     runner: &runner::Runner,
-    start: &Start,
     reserved: Reserved,
 ) -> HostResult<(SlotAdmission, bool)> {
     let id = task.id;
-    let stored = start.stored_text();
     fenced(id, attempt, async {
         let nodes = match runner::admit(host, runner, task.project_id).await {
             Ok(nodes) => nodes,
@@ -2380,14 +2096,7 @@ async fn admit_slot(
             Admission::Slot(node) => Ok((SlotAdmission::Admitted(node), freed)),
             Admission::Queued { position } => {
                 let message = format!("{} (place {position}).", runner.waits_for(&nodes));
-                store::wait(
-                    id,
-                    INSTANCE_VM_LIMIT_REACHED,
-                    &message,
-                    stored.as_deref(),
-                    now,
-                )
-                .await?;
+                store::wait(id, INSTANCE_VM_LIMIT_REACHED, &message, now).await?;
                 if reserved == Reserved::Unmaterialized {
                     store::return_to_queue(id).await?;
                 }
@@ -2430,7 +2139,6 @@ async fn clone_failed(
     attempt: &store::Attempt,
     runner: &runner::Runner,
     refused: &[String],
-    start: &Start,
 ) -> HostResult<Spillover> {
     fenced(id, attempt, async {
         let nodes = host.mac_task_nodes().await?;
@@ -2439,14 +2147,7 @@ async fn clone_failed(
             return Ok(Spillover::Retry(node));
         }
         let message = format!("{}.", runner.waits_for(&nodes));
-        store::requeue(
-            id,
-            INSTANCE_VM_LIMIT_REACHED,
-            &message,
-            start.stored_text().as_deref(),
-            now,
-        )
-        .await?;
+        store::requeue(id, INSTANCE_VM_LIMIT_REACHED, &message, now).await?;
         let task = group(id).await?;
         let binding = store::task_instance(id).await?.ok_or_else(superseded)?;
         if host
@@ -2882,52 +2583,6 @@ mod base_recheck;
 mod tests {
     use super::{Start, Trigger, should_rewake_linux_capacity};
 
-    #[tokio::test]
-    async fn hub_task_models_only_default_guards_widen() {
-        use super::{BTreeSet, Origin, reconcile_model};
-        let model = "gpt-6.3-astra";
-        for origin in [
-            Origin::Default,
-            Origin::Requested(vec!["old".into()]),
-            Origin::Unknown,
-            Origin::Requested(vec![model.into()]),
-        ] {
-            let default = matches!(origin, Origin::Default);
-            let mut live = BTreeSet::from(["old".to_owned()]);
-            let snapshot = live.clone();
-            let result = reconcile_model(
-                origin,
-                model,
-                async || Ok(Some(snapshot)),
-                async || {
-                    live.insert(model.into());
-                    Ok(())
-                },
-            )
-            .await;
-            if default {
-                result.unwrap();
-                assert_eq!(live, BTreeSet::from(["old".to_owned(), model.to_owned()]));
-            } else {
-                assert_eq!(result.unwrap_err().code, "tasks.model_not_allowed");
-                assert_eq!(live, BTreeSet::from(["old".to_owned()]));
-            }
-        }
-    }
-
-    #[test]
-    fn task_family_policy_errors_redact_synthetic_credentials() {
-        let synthetic = "a1".repeat(32);
-        let start = Start::parse(br#"{"allowed_models":[]}"#).unwrap();
-        for refusal in [
-            start.policy(std::slice::from_ref(&synthetic)).unwrap_err(),
-            super::not_allowed(&synthetic),
-        ] {
-            assert!(refusal.message.contains(orbit_redact::REDACTED));
-            assert!(!refusal.message.contains(&synthetic));
-        }
-    }
-
     #[test]
     fn a_start_names_no_node_core_places_every_linux_copy() {
         for body in [
@@ -2945,20 +2600,18 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_start_keeps_only_a_requested_policy() {
-        assert_eq!(Start::parse(b"").unwrap().stored_text(), None);
-        let text = Start::parse(br#"{"max_requests": 7}"#)
-            .unwrap()
-            .stored_text()
-            .unwrap();
-        assert_eq!(text, r#"{"max_requests":7}"#);
-        let stored = Start::stored(&text).unwrap();
-        assert!(stored.requested());
-        assert_eq!(stored.max_requests, Some(7));
+    fn a_start_takes_no_model_list_or_request_cap() {
+        for body in [
+            &br#"{"allowed_models": ["any-model"]}"#[..],
+            br#"{"max_requests": 7}"#,
+            br#"{"max_requests": null, "guidance": "Try again."}"#,
+        ] {
+            assert_eq!(Start::parse(body).unwrap_err().code, "validation_failed");
+        }
     }
 
     #[test]
-    fn guidance_is_trimmed_bounded_text_outside_the_model_policy() {
+    fn guidance_is_trimmed_bounded_text() {
         let parse = |guidance: serde_json::Value| {
             Start::parse(
                 serde_json::json!({ "guidance": guidance })
@@ -2969,12 +2622,6 @@ mod tests {
         let longest = "é".repeat(super::GUIDANCE_MAX);
         let start = parse(format!(" \n{longest}\t").into()).unwrap();
         assert_eq!(start.guidance.as_deref(), Some(longest.as_str()));
-        // It asks for no policy, and no stored policy or guard origin holds it.
-        assert!(!start.requested());
-        assert_eq!(start.stored_text(), None);
-        assert_eq!(start.origin_text(), super::DEFAULT_ORIGIN);
-        let both = Start::parse(br#"{"max_requests": 7, "guidance": "Try again."}"#).unwrap();
-        assert_eq!(both.stored_text().unwrap(), r#"{"max_requests":7}"#);
         for refused in [
             "".into(),
             " \n\t".into(),

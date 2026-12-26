@@ -112,7 +112,7 @@ Station owns every live transcript. For debugging an ended task, the Gateway may
 ### Pull-only usage and public API boundary
 
 - **Usage is pull-only.** Every minute, the Gateway pulls usage (tokens, cost, per model) and line diff for each agent of every task in progress through `orbit-agent` from the task instance's Conn Server, plus one final pull when a subtask or task completes. Conn exposes read APIs and never pushes usage. `model-price:list` and `model-price:create` estimate cost when a provider reports none.
-- **Public API surface.** Because the Gateway drives the task flow internally, only 11 core task endpoints stay public: `task:create`, `task:list`, `task:show`, `task:update`, `task:destroy`, `task:start`, `task:cancel`, `task:complete`, `task:archive`, `task:history`, and `task:agent:list` (alongside `model-price:list`, `model-price:create`, and `ai-router:task-guard`).
+- **Public API surface.** Because the Gateway drives the task flow internally, only 11 core task endpoints stay public: `task:create`, `task:list`, `task:show`, `task:update`, `task:destroy`, `task:start`, `task:cancel`, `task:complete`, `task:archive`, `task:history`, and `task:agent:list` (alongside `model-price:list` and `model-price:create`).
   - `task:start` provisions the task instance (`tasks.provision`) and starts the implementer agent on the first subtask.
   - `task:update` drops the driving mode.
   - `task:archive` permanently deletes an ended task's temporary conversation exports and keeps its evidence. It is separate from `task:destroy`, which deletes a record that is no longer needed.

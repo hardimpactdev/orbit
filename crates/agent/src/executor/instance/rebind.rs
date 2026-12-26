@@ -1030,11 +1030,19 @@ impl CredentialSource for Hub<'_> {
             &self.0.subject_prefix,
             &self.0.node,
         );
-        nats.runtime.block_on(async {
+        let decision = nats.runtime.block_on(async {
             tokio::time::timeout(CREDENTIAL_LIMIT, hub.fetch(instance_id))
                 .await
                 .unwrap_or(orbit_ai_forwarder::CredentialDecision::Unavailable)
-        })
+        });
+        // An Instance that comes back to this node, such as after a move, was destroyed here before.
+        if matches!(
+            decision,
+            orbit_ai_forwarder::CredentialDecision::Issued { .. }
+        ) {
+            self.0.model_access.readmit(instance_id);
+        }
+        decision
     }
 }
 
@@ -2279,25 +2287,17 @@ mod tests {
     }
 
     /// A Hub that records one random credential per Instance, as `crates/ext-ai-router/src/credentials.rs` does: the
-    /// first fetch issues it, later fetches return it, a revocation is durable, and the guard tag and model policy are
-    /// separate from the credential.
+    /// first fetch issues it, later fetches return it, and a revocation is durable.
     #[derive(Default)]
     struct FakeHub {
-        records: std::cell::RefCell<std::collections::BTreeMap<i64, (Option<String>, bool)>>,
+        records: std::cell::RefCell<std::collections::BTreeMap<i64, Option<String>>>,
         issued: std::cell::Cell<u32>,
         unavailable: std::cell::Cell<bool>,
     }
 
     impl FakeHub {
         fn revoke(&self, id: i64) {
-            self.records.borrow_mut().insert(id, (None, false));
-        }
-
-        /// Changes only the Hub's guard tag and model policy, as a policy update does.
-        fn retag(&self, id: i64, guarded: bool) {
-            if let Some(record) = self.records.borrow_mut().get_mut(&id) {
-                record.1 = guarded;
-            }
+            self.records.borrow_mut().insert(id, None);
         }
     }
 
@@ -2308,16 +2308,15 @@ mod tests {
                 return CredentialDecision::Unavailable;
             }
             let mut records = self.records.borrow_mut();
-            let (credential, guarded) = records.entry(id).or_insert_with(|| {
+            let credential = records.entry(id).or_insert_with(|| {
                 self.issued.set(self.issued.get() + 1);
                 let label = format!("hub-{id}-{}", self.issued.get());
-                (Some(issued_for(&format!("instance-{id}"), &label)), false)
+                Some(issued_for(&format!("instance-{id}"), &label))
             });
             match credential {
                 Some(credential) => CredentialDecision::Issued {
                     instance_id: id,
                     credential: InstanceCredential::new(credential.clone()),
-                    guarded: *guarded,
                 },
                 None => CredentialDecision::Revoked,
             }
@@ -2465,7 +2464,6 @@ mod tests {
                         "instance-1",
                         "default",
                     )),
-                    guarded: false,
                 }
             }
         }
@@ -2498,34 +2496,6 @@ mod tests {
         assert!(!linux.contains(concat!("orbit_ai_forwarder::", "placeholder(")));
         assert!(!linux.contains(concat!("nats_", "seed(")));
         let _ = std::fs::remove_dir_all(&ctx.roles.state);
-    }
-
-    /// A policy-only update (the Hub's guard tag or model policy) changes neither the credential nor any settings or
-    /// secret byte, so the running Conn Server is not restarted: the forwarder applies the policy on its next request.
-    #[test]
-    fn a_policy_only_guard_update_hot_reloads_without_restarting_conn_server() {
-        let hub = FakeHub::default();
-        let before = token_of(provision(&hub, INST_NAME));
-        hub.retag(7, true);
-        let after = provision(&hub, INST_NAME);
-        assert_eq!(token_of(after), before);
-
-        let fake = stopped_instance_fake(INST_NAME);
-        let local = orbit_incus::Local::at(&fake.socket());
-        expect_converged(&fake, &before);
-        assert!(
-            !sync_model_files(
-                &local,
-                "orbit-dev",
-                INST_NAME,
-                GATEWAY,
-                &provision(&hub, INST_NAME),
-                true,
-            )
-            .expect("policy-only sync"),
-            "a policy-only update must not restart conn-server"
-        );
-        fake.assert_file_exchanges_finished();
     }
 
     #[test]

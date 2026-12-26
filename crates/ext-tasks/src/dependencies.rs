@@ -342,14 +342,13 @@ pub(crate) async fn hold(
     task: &Row,
     ids: &[i64],
     ended: Option<&str>,
-    policy: Option<&str>,
 ) -> HostResult<(String, Option<String>)> {
     if store::start_record(task.id).await?.is_none() {
         lifecycle::record_start_request(task.id).await?;
     }
     let message = Gate::message(ids);
     let now = Utc::now();
-    let freed = store::park_start(task.id, BLOCKED, &message, policy, now).await?;
+    let freed = store::park_start(task.id, BLOCKED, &message, now).await?;
     match ended {
         Some(ended) => {
             store::flag(task.id, AttentionReason::BlockerEnded, Some(ended), now).await?;
@@ -391,8 +390,7 @@ pub(crate) async fn held(host: &Arc<dyn Host>, id: i64) -> HostResult<bool> {
         }
         match gate(id, task.project_id).await? {
             Gate::Waiting { ids, ended } => {
-                let policy = store::start_record(id).await?.and_then(|b| b.start_policy);
-                let (_, freed) = hold(&task, &ids, ended.as_deref(), policy.as_deref()).await?;
+                let (_, freed) = hold(&task, &ids, ended.as_deref()).await?;
                 Ok((true, freed))
             }
             Gate::Clear | Gate::Unverifiable(_) => Ok((false, None)),
@@ -442,8 +440,7 @@ pub(crate) async fn reevaluate(host: &Arc<dyn Host>, id: i64, then: Then) -> Hos
         }
         match gate(id, task.project_id).await? {
             Gate::Waiting { ids, ended } => {
-                let policy = binding.and_then(|b| b.start_policy);
-                let (_, freed) = hold(&task, &ids, ended.as_deref(), policy.as_deref()).await?;
+                let (_, freed) = hold(&task, &ids, ended.as_deref()).await?;
                 Ok((false, freed))
             }
             Gate::Clear | Gate::Unverifiable(_) => {

@@ -1881,7 +1881,7 @@ async fn a_start_waits_for_the_default_refresh_and_resumes_once(app: Application
     );
 
     // The start waits: its Operation succeeds, names the wait, and leaves the task todo without a lock.
-    let result = start_task(&app, &s, &waiting, Some(json!({"max_requests": 7}))).await;
+    let result = start_task(&app, &s, &waiting, None).await;
     assert_eq!(
         result["waiting"]["code"], "instance.default_seed_in_flight",
         "{result}"
@@ -2246,7 +2246,7 @@ async fn tasks_reconcile_interrupted_check_and_publication(app: Application) {
     }
 }
 
-/// Uses the Gateway's real JetStream guard store and a sealed in-process node.
+/// Uses a live broker and a sealed in-process node.
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn tasks_agent_list_agrees_over_http_and_mcp(app: Application) {
     let (state, project) = ready(&app).await;
@@ -2495,9 +2495,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             let (started, error) = tool(
                 &s,
                 "task-start",
-                json!({
-                    "task": task, "allowed_models": ["gpt-6.2-sol", "claude-opus-5-5"], "max_requests": 2,
-                }),
+                json!({"task": task}),
             )
             .await;
             assert!(!error, "{started}");
@@ -2556,43 +2554,14 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert!(files[1].content.starts_with("#!"));
             assert!(files[1].executable);
 
-            let kv = async_nats::jetstream::new(s.nats.clone())
-                .get_key_value(orbit_ai_forwarder::bucket(&s.subject_prefix))
-                .await
-                .unwrap();
-            let key = format!("task.instance-{instance}");
-            let entry = kv.get(&key).await.unwrap().unwrap();
-            assert_eq!(
-                serde_json::from_slice::<Value>(&entry).unwrap()["guard"],
-                json!({"allowed_models": ["claude-opus-5-5", "gpt-6.2-sol"], "max_requests": 2})
-            );
             if ending == "cancel" {
+                // A repeated start on the running task is accepted and starts no second turn.
                 let path = format!("{T}/{task}/start");
-                let (status, refused) = call(&s, Method::POST, &path, Some(json!({
-                    "allowed_models": ["gpt-6.2-sol"], "max_requests": 5,
-                }))).await;
-                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
-                assert!(refused.to_string().contains("claude-opus-5-5"));
-                assert_eq!(kv.get(&key).await.unwrap().unwrap(), entry);
-
-                let (status, retry) = call(&s, Method::POST, &path, Some(json!({
-                    "allowed_models": ["gpt-6.2-sol", "claude-opus-5-5", "extra-model"],
-                    "max_requests": 5,
-                }))).await;
+                let (status, retry) = call(&s, Method::POST, &path, None).await;
                 assert_eq!(status, StatusCode::ACCEPTED, "{retry}");
                 let done = lifecycle_done(&app, &retry["data"], "tasks.provision").await;
                 task_settled(&app, task).await;
                 assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
-                let updated = kv.get(&key).await.unwrap().unwrap();
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&updated).unwrap()["guard"],
-                    json!({"allowed_models": ["claude-opus-5-5", "extra-model", "gpt-6.2-sol"], "max_requests": 5})
-                );
-                let (status, retry) = call(&s, Method::POST, &path, None).await;
-                assert_eq!(status, StatusCode::ACCEPTED, "{retry}");
-                let done = lifecycle_done(&app, &retry["data"], "tasks.provision").await;
-                assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
-                assert_eq!(kv.get(&key).await.unwrap().unwrap(), updated);
             }
 
             let initial = runs
@@ -2979,7 +2948,6 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 let done = lifecycle_done(&app, &body["data"], kind).await;
                 assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
                 assert!(db::instances::get(instance).await.unwrap().is_none());
-                assert!(kv.get(&key).await.unwrap().is_none());
                 let record = show(&s, task).await;
                 assert_eq!(record["status"], final_status);
                 assert_eq!(record["hub"]["available_actions"], json!([]));

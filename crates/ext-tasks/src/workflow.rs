@@ -2158,8 +2158,7 @@ fn dispatch_inner<'a>(
             let mut restoring = false;
             let (accepted, refusal_conclusive) = match frozen {
                 Ok(turn) => {
-                    match crate::lifecycle::allow_dispatch(host, task, &turn.selection.model).await
-                    {
+                    match crate::lifecycle::check_dispatch(host, task).await {
                         Ok(()) => {
                             // Launch and send deduplicate by request ID before refusing a
                             // selection. Configure can refuse before send checks that ID.
@@ -2242,7 +2241,7 @@ fn dispatch_inner<'a>(
                     } else {
                         "Conn did not acknowledge the interactive follow-up prompt. Replay task:turn with the same request_id and prompt to reconcile it."
                     };
-                    let refused = conn_refusal(&error).or_else(|| guard_refusal(&error));
+                    let refused = conn_refusal(&error);
                     let credential = credential_refusal(&error, |retryable| {
                         if conflict_round {
                             "Use task:resolve-conflicts to resume the conflict round's prompt."
@@ -2988,14 +2987,7 @@ const MISSING_RECEIPT_MESSAGE: &str =
 /// The longest Conn Server refusal text shown, in UTF-8 bytes, counted before the code is added.
 const MAX_CONN_REFUSAL: usize = 512;
 
-/// The `turn_failed` attention message for a model the task Instance's guard does not allow: `model_not_allowed`, one
-/// space and the Gateway's text.
-fn guard_refusal(refusal: &Refusal) -> Option<String> {
-    (refusal.code == "tasks.model_not_allowed")
-        .then(|| format!("model_not_allowed {}", refusal.message))
-}
-
-/// Why the task Instance's AI Router credential kept a turn from going out ([`crate::lifecycle::allow_dispatch`]).
+/// Why the task Instance's AI Router credential kept a turn from going out ([`crate::lifecycle::check_dispatch`]).
 struct CredentialRefusal {
     /// The `turn_failed` attention message: the refusal's short code, one space, its reason, which never holds the
     /// credential, and how this turn is sent again.
@@ -3978,7 +3970,7 @@ pub(crate) async fn record_publish(task: i64, operation: Option<Uuid>) -> HostRe
 /// The `publish_failed` message of a conflict round: only `task:resolve-conflicts` retries its publication.
 pub(crate) const PUBLISH_CONFLICT_RETRY: &str = "The conflict round's approved commit was not published. Use task:resolve-conflicts to retry the publication.";
 
-/// A policy supplied on resume must cover a replay or a turn still making model calls.
+/// The role, agent and request ID of a replay or of a turn still making model calls.
 pub(crate) async fn active_request(task: i64) -> HostResult<Option<(Role, i64, Uuid)>> {
     let Some(Step::Agent(active)) = store::workflow(task).await?.map(|w| w.step) else {
         return Ok(None);

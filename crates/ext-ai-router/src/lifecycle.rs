@@ -12,8 +12,10 @@ use url::Url;
 
 use crate::{
     api::{Data, Status},
-    forwarding::GuardResponder,
-    runtime::Collector,
+    collector::router_origin,
+    node_access::{Responder, announce},
+    router_keys,
+    runtime::{Collector, load_config},
     snapshot::BUCKET,
 };
 
@@ -76,12 +78,15 @@ fn invalid(message: impl Into<String>) -> Refusal {
 pub(super) async fn setup(
     host: Inject<dyn Host>,
     collector: Inject<Collector>,
-    responder: Inject<GuardResponder>,
+    responder: Inject<Responder>,
     body: Bytes,
 ) -> HostResult<Json<Data<Status>>> {
     let input = SetupInput::parse(&body)?;
     let _lock = host.try_lock(super::SLUG, LOCK_KEY)?;
     let db = host.database()?;
+    // A record this Hub can no longer decrypt must not stop its replacement.
+    let previous = load_config(&*host).await.unwrap_or_default();
+    let router = router_origin(&input.url).to_owned();
     let management_key = encrypt(input.management_key).await?;
     let client_key = match input.client_key {
         Some(key) => Some(encrypt(key).await?),
@@ -97,20 +102,28 @@ pub(super) async fn setup(
         .await
         .map_err(|_| snapshot_unavailable())?;
 
-    db.query(
-        "INSERT INTO ai_router_setups (id, router_url, management_key, client_key, created_at, updated_at)
-         VALUES (1, ?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-         ON CONFLICT (id) DO UPDATE SET router_url = excluded.router_url, management_key = excluded.management_key,
-            client_key = coalesce(excluded.client_key, ai_router_setups.client_key), updated_at = excluded.updated_at",
-    )
-    .bind(input.url.trim_end_matches('/'))
-    .bind(management_key)
-    .bind(client_key)
-    .statement()
-    .await
-    .map_err(database_error)?;
-
-    responder.reconcile(host.clone()).await?;
+    let save = async {
+        db.query(
+            "INSERT INTO ai_router_setups (id, router_url, management_key, client_key, created_at, updated_at)
+             VALUES (1, ?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             ON CONFLICT (id) DO UPDATE SET router_url = excluded.router_url, management_key = excluded.management_key,
+                client_key = coalesce(excluded.client_key, ai_router_setups.client_key), updated_at = excluded.updated_at",
+        )
+        .bind(input.url.trim_end_matches('/'))
+        .bind(management_key)
+        .bind(client_key)
+        .statement()
+        .await
+        .map_err(database_error)?;
+        Ok(())
+    };
+    // The nodes' keys belong to one router. The next one gives each node its own again.
+    match previous.filter(|previous| router_origin(&previous.url) != router) {
+        Some(previous) => router_keys::leave(&*host, &previous, save).await?,
+        None => save.await?,
+    }
+    responder.start(&host).await?;
+    announce(&*host).await?;
     collector.reconcile(&*host).await?;
     Ok(Data::json(Status::configured(&*host, None)))
 }
@@ -118,7 +131,6 @@ pub(super) async fn setup(
 pub(super) async fn destroy(
     host: Inject<dyn Host>,
     collector: Inject<Collector>,
-    responder: Inject<GuardResponder>,
 ) -> HostResult<Json<Data<Status>>> {
     let _lock = host.try_lock(super::SLUG, LOCK_KEY)?;
     if let Some(dependent) = host.enabled_dependents(super::SLUG).await?.first() {
@@ -127,13 +139,22 @@ pub(super) async fn destroy(
             format!("The {dependent} extension needs ai-router. Disable it first."),
         ));
     }
-    let result = collector.while_stopped(remove(&*host)).await;
+    // A record this Hub can no longer decrypt must not stop its replacement.
+    let previous = load_config(&*host).await.unwrap_or_default();
+    let result = collector
+        .while_stopped(async {
+            match &previous {
+                Some(previous) => router_keys::leave(&*host, previous, remove(&*host)).await,
+                None => remove(&*host).await,
+            }
+        })
+        .await;
     if result.is_err() {
         // A failed destroy can leave the setup configured. Resume it if the switch is still on.
         let _ = collector.reconcile(&*host).await;
     }
     result?;
-    responder.reconcile(host.clone()).await?;
+    announce(&*host).await?;
     Ok(Data::json(Status::unconfigured(&*host)))
 }
 

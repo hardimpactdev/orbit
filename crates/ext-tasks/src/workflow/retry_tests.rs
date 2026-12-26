@@ -544,9 +544,7 @@ async fn task_start_and_the_end_of_a_task_clear_its_retries(_app: Application) {
     assert_eq!(rows(group.id).await, 0);
 }
 
-const POLICY: &str = r#"{"max_requests":7}"#;
-
-/// A `todo` task whose requested start waits for the Project's default with a requested policy.
+/// A `todo` task whose requested start waits for the Project's default.
 async fn waiting_start() -> i64 {
     tasks_store::sql(
         "INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')",
@@ -579,7 +577,6 @@ async fn waiting_start() -> i64 {
         id,
         "instance.default_seed_in_flight",
         "The default refreshes.",
-        Some(POLICY),
         Utc::now(),
     )
     .await
@@ -587,15 +584,8 @@ async fn waiting_start() -> i64 {
     id
 }
 
-async fn binding_policy(task: i64) -> Option<String> {
-    tasks_store::task_instance(task)
-        .await
-        .unwrap()
-        .and_then(|binding| binding.start_policy)
-}
-
 #[laravel::test(app = app)]
-async fn a_transient_start_failure_keeps_its_policy_and_a_permanent_one_ends_the_retry(
+async fn a_transient_start_failure_is_retried_and_a_permanent_one_ends_the_retry(
     _app: Application,
 ) {
     let id = waiting_start().await;
@@ -617,13 +607,8 @@ async fn a_transient_start_failure_keeps_its_policy_and_a_permanent_one_ends_the
         attention(&tasks::find(id).await.unwrap()),
         Some(AttentionReason::StartFailed)
     );
-    assert_eq!(
-        retries::start_policy(id).await.unwrap().as_deref(),
-        Some(POLICY)
-    );
-    assert_eq!(binding_policy(id).await.as_deref(), Some(POLICY));
 
-    // Even with its reservation gone, as a refused macOS copy's goes, the retry resumes with the kept policy.
+    // Even with its reservation gone, as a refused macOS copy's goes, the retry resumes.
     tasks_store::release_reservation(id).await.unwrap();
     retries::tick_at(&host, later()).await.unwrap();
     until(&fake, || async {
@@ -634,10 +619,9 @@ async fn a_transient_start_failure_keeps_its_policy_and_a_permanent_one_ends_the
                 .is_some_and(|binding| !binding.requested)
     })
     .await;
-    assert_eq!(binding_policy(id).await.as_deref(), Some(POLICY));
     assert_eq!(retry(id, RetryKind::Start).await.unwrap().attempts, 1);
 
-    // A refusal no wait fixes ends the retry and the policy kept for it.
+    // A refusal no wait fixes ends the retry.
     *fake.clone_refusal.lock().unwrap() = Some(Refusal::conflict(
         "instance.default_missing",
         "The Project has no default Instance.",
@@ -650,7 +634,6 @@ async fn a_transient_start_failure_keeps_its_policy_and_a_permanent_one_ends_the
     })
     .await;
     assert_eq!(fake.clones.load(std::sync::atomic::Ordering::SeqCst), 3);
-    assert_eq!(binding_policy(id).await, None);
     assert_eq!(
         attention(&tasks::find(id).await.unwrap()),
         Some(AttentionReason::StartFailed)
@@ -1010,9 +993,7 @@ async fn an_automatic_start_retry_claims_the_start_from_the_attempt_that_failed(
     assert!(generation > failed_generation);
     assert_ne!(owner, failed_owner);
     // The failed attempt's copy, had it come back now, binds nothing.
-    let refused = lifecycle::bind(id, INSTANCE, "{}", &failed)
-        .await
-        .unwrap_err();
+    let refused = lifecycle::bind(id, INSTANCE, &failed).await.unwrap_err();
     assert_eq!(refused.code, lifecycle::ATTEMPT_SUPERSEDED);
     assert_eq!(
         tasks_store::task_instance(id)

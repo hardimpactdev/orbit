@@ -133,10 +133,10 @@ cases:
       - "a stale expected_revision (an old revision, or 0 once an override exists) with changed values is refused 409 tasks.model_revision_conflict with details.current_revision, and the newer selection stays"
       - "a missing, negative or non-integer expected_revision, an unknown role, an unknown field, an invalid provider_instance_id, model or effort are refused 422 validation_failed and save nothing"
       - "an unknown task is refused 404 not_found, a child creation request 422 validation_failed and an ended (cancelled) task 409 tasks.ended, each saving nothing"
-      - "task:start with an allowed_models list that lacks the task's effective role model is refused 422 validation_failed naming that model: the built-in profile no longer decides the check"
+      - "task:start with allowed_models or max_requests is refused 422 validation_failed: a start sets no model list and no request cap"
     summary: >-
       Save, duplicate, change and stale-edit a task's implementer and reviewer selections, refuse invalid input, an
-      unknown task, a refused child and an ended task, and see task:start judge allowed_models by the effective model.
+      unknown task, a refused child and an ended task, and see task:start refuse a model list and a request cap.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
@@ -368,19 +368,18 @@ cases:
                 - {path: rows.0.revision, equals: 5}
                 - {path: rows.1.model, equals: "claude-opus-5-5[1m]"}
                 - {path: rows.1.revision, equals: 1}
-      # The start policy is judged by the task's effective role models, not by the built-in profile: the allowed list
-      # holds the built-in model (claude-opus-5-5), which the implementer's own claude-sonnet-5-5 is not in.
+      # A task agent can use every model the router offers, so a start names none.
       - act:
           - api:
               method: POST
               path: "tasks/${task.id}/start"
               body: {allowed_models: [claude-opus-5-5]}
-              expect:
-                status: 422
-                code: validation_failed
-                request: none
-                json:
-                  - {path: error.message, matches: "allowed_models must include the task role model (claude-sonnet-5-5|claude-opus-5-5\\[1m\\])"}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: "tasks/${task.id}/start"
+              body: {max_requests: 50}
+              expect: {status: 422, code: validation_failed, request: none}
         expect:
           - unchanged: {since: act, what: [operations]}
       - act:
@@ -1641,17 +1640,16 @@ cases:
             - {path: rows.0.effort, equals: medium}
             - {path: rows.0.state, equals: refused}
 
-  - id: default-policy-guard-is-reconciled-at-dispatch-with-the-frozen-model
+  - id: a-model-set-after-the-start-reaches-the-next-turn
     batch: web-task-model-set
     exclusive: true
     timeout: 5400
     covers:
-      - "a task started with no allowed_models runs under the default model guard (the effective role models at start, claude-opus-5-5)"
-      - "PUT /tasks/{task}/models/implementer with claude-sonnet-5-5, outside that guard, answers 200: task:model-set does not write the guard and does not refuse a default-policy task"
-      - "the next turn's dispatch reconciles the guard with the frozen model: the turn reaches the provider as claude-sonnet-5-5 with effort low, and Hub records it accepted"
+      - "PUT /tasks/{task}/models/implementer with claude-sonnet-5-5 on a running task answers 200 and sends nothing"
+      - "the next turn reaches the provider as claude-sonnet-5-5 with effort low through the node's forwarder, and Hub records it accepted"
     summary: >-
-      Start a task on the default model guard, set a model outside it, and see the next turn pass the guard and reach the
-      provider with that model.
+      Start a task on the built-in models, set another model for the implementer, and see the next turn reach the provider
+      with that model.
     setup:
       - use: candidate-conn-server
       - use: scripted-web-task
@@ -1727,105 +1725,6 @@ cases:
                 - {path: rows.1.effort, equals: low}
                 - {path: rows.1.state, equals: accepted}
 
-  - id: requested-allowed-models-are-never-widened-by-a-model-change
-    batch: web-task-model-set
-    exclusive: true
-    timeout: 5400
-    covers:
-      - "a task started with allowed_models [claude-opus-5-5] runs under that requested allowlist"
-      - "PUT /tasks/{task}/models/{role} with a model outside the allowlist (claude-sonnet-5-5) is refused 422 tasks.model_not_allowed for the implementer and for the reviewer, saves nothing and does not change the guard"
-      - "a model inside the allowlist is saved, and the next turn reaches the provider with it: the allowlist was neither widened nor narrowed"
-    summary: >-
-      Start a task under a requested allowed_models list, see a model outside it refused and a model inside it taken, and
-      see the next turn reach the provider with the inside model.
-    setup:
-      - use: candidate-conn-server
-      - use: scripted-web-task
-    stages:
-      - act:
-          - api:
-              method: POST
-              path: "tasks/${web.id}/start"
-              body: {allowed_models: [claude-opus-5-5]}
-              expect:
-                status: 202
-                operation:
-                  - {path: status, equals: succeeded}
-          - api:
-              method: GET
-              path: "tasks/${web.id}"
-              until_seconds: 900
-              expect:
-                status: 200
-                json:
-                  - {path: data.interactive.phase, equals: idle}
-                  - {path: data.interactive.turns, equals: 1}
-        expect:
-          - node_sh:
-              on: gateway
-              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
-              contains:
-                - '{"calls": [{"effort": "medium", "model": "claude-opus-5-5", "rule": "edit"}]}'
-      - act:
-          - api:
-              method: PUT
-              path: "tasks/${web.id}/models/implementer"
-              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: low, expected_revision: 0}
-              expect: {status: 422, code: tasks.model_not_allowed, request: none}
-          - api:
-              method: PUT
-              path: "tasks/${web.id}/models/reviewer"
-              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: low, expected_revision: 0}
-              expect: {status: 422, code: tasks.model_not_allowed, request: none}
-        expect:
-          - sqlite_facts:
-              query: "SELECT COUNT(*) AS n FROM task_role_models WHERE task_id = ${web.id}"
-              expect: [{path: rows.0.n, equals: 0}]
-      - act:
-          - api:
-              method: PUT
-              path: "tasks/${web.id}/models/implementer"
-              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, effort: high, expected_revision: 0}
-              expect:
-                status: 200
-                json:
-                  - {path: data.model, equals: claude-opus-5-5}
-                  - {path: data.effort, equals: high}
-          - api:
-              method: POST
-              path: "tasks/${web.id}/turns"
-              body:
-                prompt: "PROOF-EDIT-B: add marker B beside marker A on the proof page."
-                request_id: 5d2e9f66-4b4a-4f71-9b1f-7a7c2d3eaf02
-              expect:
-                status: 202
-                operation:
-                  - {path: status, equals: succeeded}
-          - api:
-              method: GET
-              path: "tasks/${web.id}"
-              until_seconds: 900
-              expect:
-                status: 200
-                json:
-                  - {path: data.interactive.phase, equals: idle}
-                  - {path: data.interactive.turns, equals: 2}
-        expect:
-          - node_sh:
-              on: gateway
-              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
-              contains:
-                - '{"calls": [{"effort": "medium", "model": "claude-opus-5-5", "rule": "edit"}, {"effort": "high", "model": "claude-opus-5-5", "rule": "edit"}]}'
-          - sqlite_facts:
-              query: >-
-                SELECT t.model, t.effort, t.state FROM task_agent_turns t
-                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
-              expect:
-                - {path: count, equals: 2}
-                - {path: rows.1.model, equals: claude-opus-5-5}
-                - {path: rows.1.effort, equals: high}
-                - {path: rows.1.state, equals: accepted}
-
   - id: advertised-effort-descriptor-of-an-acp-provider-reaches-the-provider
     batch: web-task-model-set
     exclusive: true
@@ -1872,28 +1771,3 @@ cases:
                 - {path: rows.0.model, equals: gemini-3-pro-high}
                 - {path: rows.0.effort, equals: low}
                 - {path: rows.0.state, equals: accepted}
-
-  - id: a-guard-of-unknown-origin-fails-closed-and-is-never-widened
-    batch: web-task-model-set
-    exclusive: true
-    timeout: 3600
-    pending: "not run: a guard of unknown origin (task_instances.applied_policy NULL) exists only on a task started before the policy was recorded. A fan-out clone has none, and no proof step writes Gateway rows (sqlite_facts only reads), so the proof cannot age a task into that state. Until one can, the fail-closed rules (422 tasks.model_not_allowed from task:model-set, and a turn_failed `model_not_allowed` at dispatch, never a widened allowlist) are held by ext-tasks' unit tests."
-    covers:
-      - "task:model-set on a task whose Instance guard has an unknown origin refuses a model outside the live allowlist with 422 tasks.model_not_allowed and widens nothing"
-      - "a turn whose frozen model is outside that guard fails visibly (turn_failed, model_not_allowed) with no provider call and no fallback"
-    summary: Refuse a model change and a dispatch outside the live guard of a task whose guard origin is unknown.
-    setup:
-      - use: candidate-conn-server
-      - use: scripted-web-task
-    act:
-      - api:
-          method: POST
-          path: "tasks/${web.id}/start"
-          expect:
-            status: 202
-            operation:
-              - {path: status, equals: succeeded}
-    expect:
-      - sqlite_facts:
-          query: "SELECT applied_policy FROM task_instances WHERE task_id = ${web.id}"
-          expect: [{path: rows.0.applied_policy, is_null: true}]

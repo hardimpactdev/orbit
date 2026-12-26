@@ -143,7 +143,7 @@ class CasesValidationTest(unittest.TestCase):
             'instance:database:add', 'instance:websocket:add', 'instance:analytics:disable',
             'seed:archive:create', 'database:update', 'database:write', 'tool:pin', 'vpn:converge',
             'github:app:show', 'github:token', 'github:webhook',
-            'ai-router:status', 'ai-router:task-guard', 'analytics:credentials',
+            'ai-router:status', 'analytics:credentials',
             'metrics:status', 'metrics:task-insights', 'vault:status',
             'project:document-storage:show', 'project:document:create',
             'task:create', 'model-price:create', 'ci:runners', 'task:insights',

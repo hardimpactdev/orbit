@@ -30,7 +30,7 @@ If the Agent is restarting, Orbit retries the pending review with the same model
 - **Startup recovery.** The Gateway rechecks requested drafts and dependencies, queues eligible unflagged todo tasks without a start request in `ready_at` order, and retries outstanding starts subject to admission. Ordinary drafts and held reviewer turns stay put. A running task bound to an Instance without a saved first turn flags `turn_failed`. Use `task:start` to queue it.
 - **Blockers**: A todo task whose `blocked_by` names a task that has not completed does not start: the Operation succeeds with `result.waiting` `tasks.blocked`, and the task holds no Instance, slot or queue place and is never flagged `start_failed`. Before the first turn, the copy's starting commit must contain the merge commit of each blocker in the same Project: a copy from an older seed is removed and the start waits (`tasks.base_behind_blockers`), and a merge Orbit cannot check refuses the start with `409 tasks.blocker_unverified`. See [Wait for other tasks](/concepts/tasks#wait-for-other-tasks).
 - **First start.** Each attempt checks the saved [todo contract](/api/task/update#behavior) when reserving provisioning and again when binding the Instance and saving the first turn. This includes automatic retries, restart and release from a wait. Blocked and capacity-queued tasks can be edited or deleted until reserved. [Brief review](/api/task/brief-review) is optional. Recovery of running work continues on its Instance.
-- **`task:start` on a waiting task**: On a `todo` task whose start waits, `task:start` tries once more. The task keeps its place in its queue, and the start stores any new `allowed_models` or `max_requests`. It never makes a second copy. While the automatic start holds the task, `task:start` answers `409 extension.busy`.
+- **`task:start` on a waiting task**: On a `todo` task whose start waits, `task:start` tries once more. The task keeps its place in its queue. It never makes a second copy. While the automatic start holds the task, `task:start` answers `409 extension.busy`.
 
 ### Start and wake requests
 
@@ -61,7 +61,7 @@ Any other startable task refuses it with `409 tasks.guidance_unused`: a `todo` t
 
 - **One round.** The round's check repairs, its automatic stalled-turn retry and its review receive the same guidance. The recorded verdict clears it. If you start the same round again with more guidance, the later text follows the earlier one.
 - **Repeats.** While the guided turn waits to be sent, for example for a wake, the same guidance is accepted and added once. Different guidance is refused with `409 tasks.guidance_unused`, and the saved prompt stays.
-- **Steering, not evidence.** Guidance checks no objective and replaces no CI result. It leaves the review limit, the model guard and the request limit as they are. [`task:show`](/api/task/show) does not return it.
+- **Steering, not evidence.** Guidance checks no objective and replaces no CI result. It leaves the review limit as it is. [`task:show`](/api/task/show) does not return it.
 - **Keep secrets out.** Orbit stores the text and sends it to both agents.
 
 ### Provisioning and capacity
@@ -79,8 +79,8 @@ Orbit reuses the saved Instance for a running task. A first start uses the curre
 
 Each role needs a model the Instance can use.
 
-- **Models and `allowed_models`.** Include both [resolved role IDs](/concepts/tasks#when-a-family-becomes-a-concrete-model) in an explicit list. A family name alone does not authorize the selected release. A quota-only retry with `max_requests` preserves a fixed list. Only a default guard can expand automatically.
-- **Before dispatch.** Orbit checks the frozen model against the guard, then verifies [AI Router access](/concepts/tasks#task-access-and-model-guards) where required, including on the first turn of a recovered copy. A failed credential check keeps the turn pending. See [credential recovery](/api/task/turn).
+- **Models.** The start resolves [both role models](/concepts/tasks#when-a-family-becomes-a-concrete-model) before it makes a copy, and refuses while one does not resolve.
+- **Before dispatch.** Orbit verifies [AI Router access](/concepts/tasks#task-access-and-models) where required, including on the first turn of a recovered copy. A failed credential check keeps the turn pending. See [credential recovery](/api/task/turn).
 - **Model or effort refused**: When the Conn Server in the task's Instance refuses the task's model or effort, as it launches the implementer's thread or as it accepts the first prompt, the task shows its reason. See [When the Conn Server refuses the model](#when-the-conn-server-refuses-the-model).
 
 ### Interactive placement
@@ -156,7 +156,7 @@ A refusal is never shortened to fit, never recognized from its English wording, 
 | `409` | `tasks.guidance_unused` | This start gives the implementer no unsent turn for `guidance`, or a turn with other guidance already waits. Nothing changed. |
 | `422` | `tasks.macos_runner_required` | An interactive task has no macOS runner and its Project is not web-serving. |
 | `422` | `validation.failed` | Invalid request. |
-| `422` | `validation_failed` | Invalid body or `guidance`, or `allowed_models` omits a required model. |
+| `422` | `validation_failed` | Invalid body or `guidance`, or a role model that does not resolve. |
 | `503` | `node.unavailable` | An offline Mac outside the pool is needed for this start. |
 
 The Operation fails without retrying with `route.domain_conflict` when another Route holds the preview domain.

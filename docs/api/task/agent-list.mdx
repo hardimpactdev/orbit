@@ -27,7 +27,7 @@ Each agent carries its `turns`:
 | `provider_instance_id` | The provider instance the turn was sent to. |
 | `model` | The concrete ID frozen for this turn. For example, a role set to `astra` can show `gpt-6.3-astra` here. |
 | `effort` | The effort level, or `null` when the model's own default applied. |
-| `state` | `pending` while the outcome is unknown, `accepted` when the Conn Server took it, and `refused` when the guard refused the model or Conn Server refused its model or effort. Only an `accepted` turn's selection counts as the one the thread runs. |
+| `state` | `pending` while the outcome is unknown, `accepted` when the Conn Server took it, and `refused` when Conn Server refused its model or effort. Only an `accepted` turn's selection counts as the one the thread runs. |
 | `created_at` | When the Gateway first recorded the selection for the turn. |
 
 ## Behavior

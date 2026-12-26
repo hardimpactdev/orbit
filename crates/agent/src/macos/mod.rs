@@ -962,10 +962,8 @@ async fn serve(
         nats::reconcile_task_orphans(&ctx, &client, &subject_prefix, &shutdown).await;
     }
     // Recover clone identities and addresses before opening the bridge or taking new orders.
-    let credentials =
-        orbit_ai_forwarder::CredentialClient::new(client.clone(), &subject_prefix, &node);
     if !shutdown.is_cancelled() {
-        nats::restore_ai_clones(&ctx, &shutdown, credentials).await;
+        nats::restore_ai_clones(&ctx, &shutdown).await;
     }
     // A converge never outlives its process: its work and verify clones go before any order runs.
     if !shutdown.is_cancelled() {
@@ -981,6 +979,7 @@ async fn serve(
         state: PathBuf::from(&state_dir),
         address: Arc::new(move |id| nats::clone_address(user.as_deref(), id)),
         seed: zeroize::Zeroizing::new(credentials::nats_seed(&config::nats_key_path(&state_dir))?),
+        seal: Arc::clone(&seal),
         node: node.clone(),
         nats_url: nats_url.clone(),
         subject_prefix: subject_prefix.clone(),

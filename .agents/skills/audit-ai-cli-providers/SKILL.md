@@ -134,7 +134,7 @@ Proofs exercise Conn's own drivers. Each driver talks to the official CLI or SDK
 - **Claude:** `conn-provider-claude` and `helpers/sdk-host`, a Node host that runs the Claude Agent SDK. The host streams root text deltas as compact `{"t":"d"}` frames. On Linux it reads the CLI's process tree from its transient systemd `.scope` (`cgroup.procs`), not from a `ps` poll.
 - **Codex:** `conn-provider-codex` drives `codex app-server` with JSON-RPC over stdio.
 - **ACP:** `conn-provider-acp` drives `agy acp` (Antigravity) and `grok agent stdio` (Grok Unified). After a restart it resumes lazily with `session/resume` and no extra `session/new`. Conn's MCP tools reach the agent through `acp-mcp-bridge`: one persistent, multiplexed Unix socket (`CONN_ACP_MCP_UDS`, or the `x-conn-mcp-uds` upgrade), with an HTTP/1.1 fallback.
-- **AI Router:** every CLI in an Orbit Instance reaches its vendor through the AI Router: the Instance's forwarder, the Hub relay, then CLIProxyAPI, which holds the vendor accounts ([AI Router concept](../../../docs/concepts/ai-router.mdx)).
+- **AI Router:** every CLI in an Orbit Instance reaches its vendor through the AI Router: the Instance's node forwarder, then CLIProxyAPI, which holds the vendor accounts ([AI Router concept](../../../docs/concepts/ai-router.mdx)).
 
 ### Conn's server
 

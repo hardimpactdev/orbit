@@ -15,14 +15,17 @@ use laravel::{
     routing::Router,
     testing::TestRequest,
 };
-use orbit_ai_forwarder::CredentialDecision;
+use orbit_ai_forwarder::{CredentialDecision, Snapshot};
 use orbit_extension::{Host, HostResult};
 use serde_json::{Value, json};
 use std::ops::Deref;
 
-/// The registered Hub credential handler and rotation operation for tests without a NATS server.
-pub struct CredentialFixture {
-    pub answer: for<'a> fn(&'a dyn Host, &'a str, &'a [u8]) -> BoxFuture<'a, CredentialDecision>,
+/// The Hub's registered handlers for its nodes' model access, for tests without a NATS server.
+pub struct AiRouterFixture {
+    pub credential:
+        for<'a> fn(&'a dyn Host, &'a str, &'a [u8]) -> BoxFuture<'a, CredentialDecision>,
+    pub state: for<'a> fn(&'a dyn Host, &'a str) -> BoxFuture<'a, HostResult<Snapshot>>,
+    pub ensure_key: for<'a> fn(&'a dyn Host, &'a str) -> BoxFuture<'a, HostResult<()>>,
     pub reissue: fn(&dyn Host, i64) -> BoxFuture<'_, HostResult<()>>,
 }
 

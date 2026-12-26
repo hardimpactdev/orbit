@@ -1656,6 +1656,13 @@ pub(crate) fn register(services: &mut laravel::container::Registrar) {
     }
 }
 
+/// Gives the task's Instance the credential its node fetches, which every dispatch needs once the AI Router is set up.
+async fn credential(host: &dyn Host) {
+    orbit_ext_ai_router::InstanceCredentials::fetch(host, "dev", INSTANCE)
+        .await
+        .unwrap();
+}
+
 /// Feed #953's contract cases through the real snapshot decoder and family resolver.
 pub(crate) async fn catalog(case: &str) {
     tasks_store::sql("INSERT OR IGNORE INTO ai_router_setups (id) VALUES (1)")
@@ -5620,6 +5627,7 @@ async fn task_family_wake_binds_after_promotion_and_lost_ack_replays(_app: Appli
     let group = interactive_started().await;
     let fake = fake("asleep").await;
     let host = fake.host();
+    credential(&*host).await;
     let Step::Agent(active) = store::workflow(group.id).await.unwrap().unwrap().step else {
         panic!("no queued agent");
     };
@@ -5655,16 +5663,6 @@ async fn task_family_wake_binds_after_promotion_and_lost_ack_replays(_app: Appli
         roles::required_models(&*host, group.id, 1).await.unwrap(),
         ["gpt-6.10-astra", "claude-opus-5-5"]
     );
-    // A changed guard blocks the replay but cannot invalidate the first send.
-    tasks_store::set_applied_policy(group.id, Some(r#"{"allowed_models":["gpt-6.3-astra"]}"#))
-        .await
-        .unwrap();
-    start_claimed(&host, group.id).await.unwrap();
-    assert_eq!(roles::turns(active.id).await.unwrap(), turns);
-    assert_eq!(fake.targets.lock().unwrap().len(), 1);
-    tasks_store::set_applied_policy(group.id, Some("default"))
-        .await
-        .unwrap();
     lifecycle::start(Arc::clone(&host), group.id, lifecycle::Start::default())
         .await
         .unwrap();
@@ -5736,26 +5734,23 @@ async fn task_family_release_moves_new_requests_and_never_a_frozen_one(_app: App
 }
 
 #[laravel::test(app = app)]
-async fn task_family_fixed_guard_denies_promotion_and_only_refused_request_reselects(
+async fn task_family_unresolved_model_sends_nothing_and_the_next_dispatch_reselects(
     _app: Application,
 ) {
     use crate::roles;
     let group = interactive_started().await;
     let fake = fake("awake").await;
     let host = fake.host();
+    credential(&*host).await;
     let Step::Agent(active) = store::workflow(group.id).await.unwrap().unwrap().step else {
         panic!("no queued agent");
     };
-    let policy = r#"{"allowed_models":["gpt-6.3-astra","claude-opus-5-5"]}"#;
-    tasks_store::set_applied_policy(group.id, Some(policy))
-        .await
-        .unwrap();
     let input = roles::SetInput::parse(
         &json!({"provider_instance_id":"codex","model":"astra","expected_revision":0}),
     )
     .unwrap();
     catalog("pin").await;
-    let saved = roles::set(&*host, group.id, Role::Implementer, input.clone())
+    let saved = roles::set(group.id, Role::Implementer, input)
         .await
         .unwrap();
     assert_eq!(saved["model"], "astra");
@@ -5772,28 +5767,7 @@ async fn task_family_fixed_guard_denies_promotion_and_only_refused_request_resel
             .unwrap()
             .contains("pin")
     );
-    catalog("clear").await;
-    let denied = roles::set(&*host, group.id, Role::Implementer, input)
-        .await
-        .unwrap_err();
-    assert_eq!(denied.code, "tasks.model_not_allowed");
-    let quota = lifecycle::Start::parse(br#"{"max_requests":12}"#).unwrap();
-    let denial = lifecycle::start(Arc::clone(&host), group.id, quota)
-        .await
-        .unwrap_err();
-    assert_eq!(denial.code, "validation_failed");
-    start_claimed(&host, group.id).await.unwrap();
-    let refused = roles::turns(active.id).await.unwrap();
-    assert_eq!(refused[0]["model"], "gpt-6.10-astra");
-    assert_eq!(refused[0]["state"], "refused");
     assert!(fake.targets.lock().unwrap().is_empty());
-    assert_eq!(
-        tasks_store::applied_policy(group.id)
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(policy)
-    );
 
     catalog("pin").await;
     start_claimed(&host, group.id).await.unwrap();

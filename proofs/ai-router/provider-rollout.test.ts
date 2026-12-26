@@ -120,23 +120,16 @@ rm -f /run/proof-ask /run/proof-body`,
         // Both refusals ended at the forwarder.
         expect(proxy.requests().slice(before).filter((r) => r.path === "/v1/models")).toHaveLength(2);
 
-        const guard = (body: object) => run("POST", router + "/task-guard", { instance_id: first.id, ...body }, { kind: "ai_router.task_guard" });
-        refuse([
-          [422, "validation_failed", "POST", router + "/task-guard", { instance_id: first.id, remove: true, allowed_models: ["claude-opus-5-5"] }],
-          [404, "resource.not_found", "POST", router + "/task-guard", { instance_id: 999999, allowed_models: ["claude-opus-5-5"] }],
-        ]);
         const model = scriptedModel(w, "forward", 8112);
         ok("POST", router, { cliproxy_url: model.url, ...routerKeys });
-        await guard({ allowed_models: ["claude-opus-5-5"], max_requests: 50 });
+        // Another router: the Hub gives the node a new key there, and the node goes to it by itself.
+        await until("the node's way to the new router", 40, () => JSON.stringify(listed(first.container, own)) === JSON.stringify([200, ["claude-opus-5-5"]]), true);
         const message = (name: string, effort?: string) => ({ model: name, max_tokens: 64, stream: false, tools: [{ name: "Bash", input_schema: { type: "object" } }], messages: [{ role: "user", content: [{ type: "text", text: "PROOF-FORWARD" }] }], ...(effort && { output_config: { effort } }) });
         const talk = (who: { container: string }, credential: Credentials, name: string, effort?: string) => ask(who.container, credential, "/v1/messages", message(name, effort));
-        // The model and the effort arrive as they were asked for. The guard is the Instance's own.
+        // The model and the effort arrive as they were asked for, and every Instance can ask for any model.
         expect(talk(first, own, "claude-opus-5-5", "high")).toMatchObject({ status: 200, json: { stop_reason: "tool_use" } });
-        const guarded = talk(first, own, "claude-sonnet-5-5", "low");
-        expect([guarded.status, guarded.code]).toEqual([403, "model_not_allowed"]);
         expect(talk(first, other, "claude-sonnet-5-5")).toMatchObject({ status: 403, code: "model_key_mismatch" });
         expect(talk(second, other, "claude-sonnet-5-5", "low").status).toBe(200);
-        await guard({ remove: true });
         expect(talk(first, own, "claude-sonnet-5-5").status).toBe(200);
         const codex = approved.models.codex.sol;
         expect(ask(first.container, own, "/v1/responses", { model: codex, reasoning: { effort: "high" }, input: [] }).status).toBe(200);

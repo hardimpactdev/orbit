@@ -1,20 +1,24 @@
-//! Bridge-side model and annotation forwarding and the Gateway's typed guard protocol.
+//! Bridge-side model and annotation forwarding, and a node's local state for it. Model requests go from the node straight
+//! to the AI router; annotation requests go to the Hub.
 
+mod access;
+mod credential;
 mod files;
 mod http;
-#[cfg(feature = "guard-store")]
-mod store;
-mod task_guard;
 mod watch;
-
-use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac as _};
 use hyper::{Method, Uri};
-use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+pub use access::{
+    Access, Admission, Change, OpenKey, Router, RouterKey, SealedRouter, Snapshot, Update, Version,
+};
+pub use credential::{
+    CredentialClient, CredentialDecision, CredentialRequest, CredentialVerifier,
+    InstanceCredential, Pending, credential_subject,
+};
 pub use files::{
     CODEX_CONFIG, CODEX_USER_CONFIG, CODEX_USER_DIR, CONN_ANTIGRAVITY_API_KEY_SECRET,
     CONN_ANTIGRAVITY_API_KEY_SECRET_FILE, CONN_SETTINGS_REDACTION_MARKER, CREDENTIAL_MAX_LEN,
@@ -23,88 +27,27 @@ pub use files::{
     conn_settings_path, conn_userdata_dir, is_instance_container, is_orbit_placeholder,
     is_placeholder_for, model_files, reconcile_conn_settings, without_obsolete_codex_provider,
 };
-pub use http::{
-    BridgeState, Forwarder, PeerIdentity, PeerLookup, container_environment, request_headers,
-    response_headers,
-};
-#[cfg(feature = "guard-store")]
-pub use store::GuardStore;
-pub use task_guard::{
-    CredentialClient, CredentialDecision, CredentialRequest, CredentialVerifier,
-    InstanceCredential, Pending, TaskGuard, TaskGuardClient, TaskGuardDecision, TaskGuardRequest,
-    TaskGuards, credential_subject, task_guard_subject,
-};
+pub use http::{BridgeState, Forwarder, PeerIdentity, PeerLookup, container_environment};
 pub use watch::{Connection, PermissionRefresh, connection_options, follow, track_connection};
 
 /// Fixed port on the private Instance bridge gateway.
 pub const PORT: u16 = 8319;
-/// Prefix of the internal Gateway HTTP route that injects the `CLIProxyAPI` credential.
-pub const RELAY_PATH: &str = "/__orbit/ai-router";
 /// Authentication header set only by the node forwarder.
 pub const NODE_PROOF: &str = "x-orbit-model-forwarder";
 
-/// The Gateway-owned guards bucket.
-pub fn bucket(prefix: &str) -> String {
-    format!("{prefix}_ai_router_guards")
+/// The Core NATS subject on which a node asks for its complete [`Snapshot`].
+pub fn access_subject(prefix: &str, node: &str) -> String {
+    format!("{prefix}.agent.{node}.model_access")
 }
 
-/// The live KV subject for a node or wildcard.
-pub fn guard_subject(prefix: &str, node: &str) -> String {
-    format!("$KV.{}.{node}", bucket(prefix))
+/// The Core NATS subject of the Hub's [`Update`]s for one node.
+pub fn access_updates(prefix: &str, node: &str) -> String {
+    format!("{prefix}.agent.{node}.model_access_updates")
 }
 
-/// The Core NATS subject for a node's initial guard snapshot.
-pub fn snapshot_subject(prefix: &str, node: &str) -> String {
-    format!("{prefix}.agent.{node}.ai_router_guards")
-}
-
-/// The Core NATS subject that reports whether model forwarding is active.
-pub fn activation_subject(prefix: &str, node: &str) -> String {
-    format!("{prefix}.agent.{node}.model_forwarding")
-}
-
-/// The Gateway notification that agents should re-read model forwarding activation.
-pub fn activation_changed(prefix: &str) -> String {
-    format!("{prefix}.model_forwarding.changed")
-}
-
-/// A full replacement of the policies for one node, with a monotonically increasing revision.
-/// Keys are container identities. An absent policy allows all models, and an empty set denies all.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Guards {
-    /// Revision assigned by the Gateway when it stores the replacement.
-    pub revision: u64,
-    /// Exact model IDs each restricted development Instance or task container can use.
-    pub models: BTreeMap<String, BTreeSet<String>>,
-    /// Containers the Hub tagged as guarded: each must pass its task guard, and never sees an unfiltered model list.
-    /// An untagged container without a policy is an unrestricted development or feature Instance and keeps every
-    /// model. A replacement carries the whole set, so a removed tag leaves with the next revision.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub guarded: BTreeSet<String>,
-}
-
-impl Guards {
-    fn allows(&self, container: &str, model: &str) -> bool {
-        self.models
-            .get(container)
-            .is_none_or(|allowed| allowed.contains(model))
-    }
-
-    fn tagged(&self, container: &str) -> bool {
-        self.guarded.contains(container)
-    }
-}
-
-/// Bootstrap reply. The relay origin and policy contain no upstream credential.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Snapshot {
-    /// The Hub serves Instance credential requests for this node.
-    #[serde(default)]
-    pub hub_credentials: bool,
-    /// The Gateway's private HTTP origin. None until the Gateway has a serving address.
-    pub origin: Option<std::net::SocketAddr>,
-    /// Current policy for the requesting node.
-    pub guards: Guards,
+/// The Hub's notification that every node should ask for a new [`Snapshot`]: the Hub started, or the AI router changed.
+pub fn access_changed(prefix: &str) -> String {
+    format!("{prefix}.model_access.changed")
 }
 
 fn signature(seed: &str, container: &str) -> Hmac<Sha256> {
@@ -115,24 +58,10 @@ fn signature(seed: &str, container: &str) -> Hmac<Sha256> {
     mac
 }
 
-/// A dev-scoped placeholder that carries the identity used to look up model rules.
+/// The key a macOS clone got before the Hub issued credentials: an HMAC of its identity under the node's NATS seed.
 pub fn placeholder(seed: &str, container: &str) -> String {
     let tag = URL_SAFE_NO_PAD.encode(signature(seed, container).finalize().into_bytes());
     format!("{container}.{tag}")
-}
-
-fn authenticate<'a>(seed: &str, token: &'a str) -> Option<&'a str> {
-    let (container, tag) = token.rsplit_once('.')?;
-    if container.is_empty()
-        || !container
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-    {
-        return None;
-    }
-    let tag = URL_SAFE_NO_PAD.decode(tag).ok()?;
-    signature(seed, container).verify_slice(&tag).ok()?;
-    Some(container)
 }
 
 fn proof_message(prefix: &str, node: &str) -> String {
@@ -194,16 +123,17 @@ fn annotation_route(method: &Method, uri: &Uri) -> bool {
     )
 }
 
-/// The model request forms accepted by both the node and the relay.
-#[derive(Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Route<'a> {
+/// The model request forms a node forwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
     /// OpenAI-style model discovery.
     Models,
-    /// Inference and token counting with the model in the JSON body.
-    JsonModel,
+    /// Anthropic inference and token counting.
+    Messages,
+    /// The other inference requests with a JSON body.
+    Json,
     /// Gemini inference and token counting with the model in the path.
-    Gemini(&'a str),
+    Gemini,
 }
 
 /// Codex asks for its catalogue with one `client_version=<major>.<minor>.<patch>` query.
@@ -220,18 +150,20 @@ fn codex_catalogue_query(query: &str) -> bool {
 }
 
 /// Admits exact model API paths and queries, including Claude Code's fixed beta query and Codex's catalogue query.
-pub fn route<'a>(method: &Method, uri: &'a Uri) -> Option<Route<'a>> {
+fn route(method: &Method, uri: &Uri) -> Option<Route> {
     match (method, uri.path(), uri.query()) {
         (&Method::GET, "/v1/models", None) => Some(Route::Models),
         (&Method::GET, "/v1/models", Some(query)) if codex_catalogue_query(query) => {
             Some(Route::Models)
         }
-        (&Method::POST, "/v1/messages" | "/v1/messages/count_tokens", None | Some("beta=true"))
-        | (
+        (&Method::POST, "/v1/messages" | "/v1/messages/count_tokens", None | Some("beta=true")) => {
+            Some(Route::Messages)
+        }
+        (
             &Method::POST,
             "/v1/responses" | "/v1/responses/compact" | "/v1/chat/completions" | "/v1/embeddings",
             None,
-        ) => Some(Route::JsonModel),
+        ) => Some(Route::Json),
         (&Method::POST, path, query) => {
             let (model, operation) = path.strip_prefix("/v1beta/models/")?.split_once(':')?;
             if !matches!(
@@ -245,7 +177,7 @@ pub fn route<'a>(method: &Method, uri: &'a Uri) -> Option<Route<'a>> {
             {
                 return None;
             }
-            Some(Route::Gemini(model))
+            Some(Route::Gemini)
         }
         _ => None,
     }

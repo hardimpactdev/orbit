@@ -26,15 +26,11 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use orbit_http1_server::Limits;
-use tokio::{
-    net::{TcpListener, TcpStream},
-    sync::watch,
-};
+use tokio::net::{TcpListener, TcpStream};
 
 use crate::{
-    CredentialDecision, InstanceCredential, NODE_PROOF, PORT, RELAY_PATH, Route, Snapshot,
-    TaskGuardClient, TaskGuardDecision, annotation_route, authenticate, route,
-    task_guard::{CredentialVerifier, TaskGuards},
+    Admission, CredentialVerifier, InstanceCredential, NODE_PROOF, PORT, Route, Router,
+    annotation_route, route,
 };
 
 // Match Hub's screenshot limit and upload window.
@@ -43,10 +39,12 @@ const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_JSON: usize = 32 * 1024 * 1024;
 /// Maximum time to read a client's JSON request body so a slow body cannot pin a connection slot.
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A model can think for minutes before its first byte, so only a stalled router times out.
+const MODEL_READ_TIMEOUT: Duration = Duration::from_secs(600);
 /// The bridge's connections: model responses stream for minutes, so only headers and request bodies have deadlines.
 const LIMITS: Limits = Limits::new(512, Duration::from_secs(10));
-type Body = UnsyncBoxBody<Bytes, hyper::Error>;
-type AnnotationBody = UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
+type Body = UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Conn and task runners pass these values to Claude, Codex, Grok, and Antigravity. The token is only a bridge
 /// credential.
@@ -83,7 +81,7 @@ pub(crate) fn model_environment(
 }
 
 /// The model protocol request headers we keep when replacing authentication.
-pub fn request_headers(headers: &HeaderMap) -> HeaderMap {
+fn request_headers(headers: &HeaderMap) -> HeaderMap {
     pick_headers(
         headers,
         &[
@@ -96,7 +94,7 @@ pub fn request_headers(headers: &HeaderMap) -> HeaderMap {
 }
 
 /// The upstream response headers exposed to model clients.
-pub fn response_headers(headers: &HeaderMap) -> HeaderMap {
+fn response_headers(headers: &HeaderMap) -> HeaderMap {
     pick_headers(
         headers,
         &[
@@ -171,112 +169,22 @@ fn authorization(headers: &HeaderMap) -> Option<&str> {
         .ok()
 }
 
-/// The Instance a request's placeholder names, when its HMAC verifies and the node still holds that Instance.
-fn admitted<'a>(
-    seed: &str,
-    live: Option<&IdentityCheck>,
-    headers: &'a HeaderMap,
-) -> Option<&'a str> {
-    authorization(headers)
-        .and_then(|token| authenticate(seed, token))
-        .filter(|container| live.is_none_or(|live| live(container)))
-}
-
-/// How a forwarder tells which Instance a presented model key belongs to.
-enum Authentication {
-    /// A stateless placeholder, an HMAC of the container under the node's NATS seed.
-    Seed(String),
-    /// A random per-Instance credential the Hub issued and records, so the Hub alone admits or revokes it.
-    Issued(Arc<dyn CredentialVerifier>),
-}
-
-/// The Instance an issued credential claims to belong to, before the Hub confirms it.
+/// The Instance a presented credential claims to belong to, before the node's own copy confirms it.
 fn claimed(headers: &HeaderMap) -> Option<(InstanceCredential, String)> {
     let credential = InstanceCredential::new(authorization(headers)?.to_owned());
     let container = format!("instance-{}", credential.instance_id()?);
     Some((credential, container))
 }
 
-/// The `model` of a JSON inference request body.
-///
-/// The relay forwards the body as it came, and an upstream may match JSON keys case-insensitively (Go's
-/// `encoding/json` takes the last key that case-folds to a field name). So the body must hold exactly one top-level
-/// key that case-folds to `model`, spelled `model`; otherwise the guard could check one model while the upstream runs
-/// another.
-fn request_model(body: &[u8]) -> Option<String> {
-    struct Model;
-    impl<'de> serde::de::Visitor<'de> for Model {
-        type Value = Option<String>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a JSON object")
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut model = None;
-            let mut ambiguous = false;
-            while let Some(key) = map.next_key::<String>()? {
-                if !key.chars().flat_map(char::to_lowercase).eq("model".chars()) {
-                    map.next_value::<serde::de::IgnoredAny>()?;
-                } else if key != "model" || model.is_some() {
-                    ambiguous = true;
-                    map.next_value::<serde::de::IgnoredAny>()?;
-                } else {
-                    model = Some(map.next_value::<String>()?);
-                }
-            }
-            Ok(model.filter(|_| !ambiguous))
-        }
-    }
-    let mut input = serde_json::Deserializer::from_slice(body);
-    let model = serde::Deserializer::deserialize_map(&mut input, Model).ok()?;
-    input.end().ok()?;
-    model
-}
-
-/// The model lists the upstream answers: the `OpenAI` list `data[].id`, and Codex's catalogue `models[].slug` for
-/// `?client_version=`.
-const MODEL_LISTS: [(&str, &str); 2] = [("data", "id"), ("models", "slug")];
-
-/// Keeps the entries of an upstream model list whose model `allowed` accepts, and every other field as it came. Refuses a
-/// body that is not a JSON object with at least one list from [`MODEL_LISTS`], or whose list holds an entry without its
-/// model name.
-fn filter_models(body: &[u8], allowed: impl Fn(&str) -> bool) -> Option<Vec<u8>> {
-    let mut list: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(body).ok()?;
-    let mut found = false;
-    for (field, name) in MODEL_LISTS {
-        let Some(entries) = list.get_mut(field) else {
-            continue;
-        };
-        let entries = entries.as_array_mut()?;
-        let models = entries
-            .iter()
-            .map(|entry| {
-                entry
-                    .get(name)
-                    .and_then(serde_json::Value::as_str)
-                    .map(&allowed)
-            })
-            .collect::<Option<Vec<bool>>>()?;
-        let mut keep = models.into_iter();
-        entries.retain(|_| keep.next().unwrap_or(false));
-        found = true;
-    }
-    found.then(|| serde_json::to_vec(&list).ok()).flatten()
-}
-
-/// Linux obtains these facts from the agent without access to the node's NATS key.
+/// What the forwarder may do with a request at this moment. The agent answers it from its own memory.
 pub struct BridgeState {
     /// Model forwarding is independent of the annotation routes.
     pub models: bool,
-    /// Absent on disconnect and when model forwarding is disabled.
-    pub guards: Option<Snapshot>,
-    /// Private Hub endpoint published with the internet policy.
+    /// The AI router and the node's own key. Absent until the Hub has sent them.
+    pub router: Option<Router>,
+    /// The Hub's private endpoint, for the annotation routes.
     pub origin: Option<SocketAddr>,
-    /// Agent-signed proof read from the protected proxy directory.
+    /// The agent-signed proof of the node's identity, for the annotation routes.
     pub proof: String,
 }
 
@@ -290,22 +198,15 @@ impl std::fmt::Debug for BridgeState {
 
 type StateReader = Arc<dyn Fn() -> crate::Pending<'static, Option<BridgeState>> + Send + Sync>;
 
-/// The bridge HTTP server. The published policy is withdrawn on NATS disconnect.
+/// The bridge HTTP server. It sends model requests straight to the AI router with the node's own key, and annotation
+/// requests to the Hub.
 pub struct Forwarder {
-    authentication: Authentication,
-    proof: HeaderValue,
-    snapshot: watch::Receiver<Option<Snapshot>>,
-    task_guards: Arc<dyn TaskGuards>,
-    relay: Client<HttpConnector, Full<Bytes>>,
-    annotations: Client<HttpConnector, AnnotationBody>,
-    body_read_timeout: Duration,
-    live: Option<IdentityCheck>,
+    credentials: Arc<dyn CredentialVerifier>,
+    state: StateReader,
+    models: reqwest::Client,
+    annotations: Client<HttpConnector, Body>,
     peers: Option<PeerResolver>,
-    bridge: Option<StateReader>,
 }
-
-/// Tells whether the Instance identity behind an authenticated placeholder still exists on this node.
-type IdentityCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// What a node knows about the container behind a bridge peer address, read from its live container state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,7 +226,7 @@ pub type PeerLookup = Pin<Box<dyn Future<Output = PeerIdentity> + Send>>;
 /// Answers which container holds a bridge peer address, at the time of the request.
 type PeerResolver = Arc<dyn Fn(IpAddr) -> PeerLookup + Send + Sync>;
 
-/// Refuses a request whose placeholder names a container other than the one that sent it.
+/// Refuses a request whose credential names a container other than the one that sent it.
 fn bind_peer(container: &str, address: IpAddr, peer: &PeerIdentity) -> Option<Response<Body>> {
     let (status, reason) = match peer {
         PeerIdentity::Container(owner) if owner == container => return None,
@@ -344,103 +245,28 @@ impl std::fmt::Debug for Forwarder {
 }
 
 impl Forwarder {
-    /// Constructs a node HTTP forwarder that admits seed placeholders ([`crate::placeholder`]).
+    /// Constructs the services door. `credentials` admits each request, and `state` answers what the door may do with
+    /// it. No secret is needed to bind or probe the listener.
     ///
     /// # Errors
     ///
-    /// The node proof must be a valid HTTP header.
+    /// Returns an error if the client for the AI router cannot be built, such as without system root certificates.
     pub fn new(
-        seed: String,
-        proof: &str,
-        snapshot: watch::Receiver<Option<Snapshot>>,
-        task_guards: TaskGuardClient,
-    ) -> Result<Self> {
-        Self::with(
-            Authentication::Seed(seed),
-            proof,
-            snapshot,
-            Arc::new(task_guards),
-        )
-    }
-
-    /// Constructs a node's HTTP forwarder that admits only the Hub-issued per-Instance credentials the Hub
-    /// confirms on each request, so a revoked credential is refused at once, also after the forwarder restarts or the
-    /// node's NATS seed changes. The node's seed never admits a request.
-    ///
-    /// # Errors
-    ///
-    /// The node proof must be a valid HTTP header.
-    pub fn issued(
         credentials: impl CredentialVerifier + 'static,
-        proof: &str,
-        snapshot: watch::Receiver<Option<Snapshot>>,
-        task_guards: TaskGuardClient,
+        state: impl Fn() -> crate::Pending<'static, Option<BridgeState>> + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::with(
-            Authentication::Issued(Arc::new(credentials)),
-            proof,
-            snapshot,
-            Arc::new(task_guards),
-        )
-    }
-
-    fn with(
-        authentication: Authentication,
-        proof: &str,
-        snapshot: watch::Receiver<Option<Snapshot>>,
-        task_guards: Arc<dyn TaskGuards>,
-    ) -> Result<Self> {
-        let mut proof = HeaderValue::from_str(proof).context("invalid model forwarder proof")?;
-        proof.set_sensitive(true);
         let mut connector = HttpConnector::new();
-        connector.set_connect_timeout(Some(Duration::from_secs(5)));
-        let annotations = Client::builder(TokioExecutor::new()).build(connector.clone());
-        let relay = Client::builder(TokioExecutor::new()).build(connector);
+        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
         Ok(Self {
-            authentication,
-            proof,
-            snapshot,
-            task_guards,
-            relay,
-            annotations,
-            body_read_timeout: BODY_READ_TIMEOUT,
-            live: None,
+            credentials: Arc::new(credentials),
+            state: Arc::new(state),
+            // As the Hub reaches the router: system roots, no host proxy and no redirect, so the key goes nowhere else.
+            models: orbit_http::hardened_client(CONNECT_TIMEOUT, MODEL_READ_TIMEOUT)
+                .build()
+                .context("build the AI router client")?,
+            annotations: Client::builder(TokioExecutor::new()).build(connector),
             peers: None,
-            bridge: None,
         })
-    }
-
-    /// Construct the services door with per-request authorization through the
-    /// local agent. No node secret is needed to bind or probe the listener.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the proof header cannot be initialized.
-    pub fn bridge(
-        credentials: impl CredentialVerifier + 'static,
-        tasks: impl TaskGuards + 'static,
-        read: impl Fn() -> crate::Pending<'static, Option<BridgeState>> + Send + Sync + 'static,
-    ) -> Result<Self> {
-        let mut door = Self::with(
-            Authentication::Issued(Arc::new(credentials)),
-            "",
-            watch::channel(None).1,
-            Arc::new(tasks),
-        )?;
-        door.bridge = Some(Arc::new(read));
-        Ok(door)
-    }
-
-    /// Refuses a placeholder whose Instance `live` no longer accepts, even though its HMAC is valid. A node that
-    /// registers its Instances uses this to revoke a placeholder when the Instance is destroyed. An issued credential
-    /// needs no such check: the Hub refuses it once the Instance is gone or revoked.
-    #[must_use]
-    pub fn with_identity_check(
-        mut self,
-        live: impl Fn(&str) -> bool + Send + Sync + 'static,
-    ) -> Self {
-        self.live = Some(Arc::new(live));
-        self
     }
 
     /// Binds every request to the container that holds its bridge peer address: `resolve` answers that container from
@@ -456,7 +282,7 @@ impl Forwarder {
 
     /// Serves the bridge listener, restricting clients to the actual Instance subnet. A refused client never takes one
     /// of the [`LIMITS`] connection slots. The admitted peer address goes with each of the connection's requests, so
-    /// [`Forwarder::with_peer_identity`] can bind it to the placeholder's container.
+    /// [`Forwarder::with_peer_identity`] can bind it to the credential's container.
     ///
     /// # Errors
     ///
@@ -519,41 +345,23 @@ impl Forwarder {
         .await
     }
 
-    /// The container a request's key belongs to and whether the Hub tagged it as guarded. A key that names another
-    /// container than the one holding the peer address is refused before the Hub is asked (`#418`).
+    /// The container a request's key belongs to. A key that names another container than the one holding the peer address
+    /// is refused before its credential is checked (`#418`).
     async fn authenticate(
         &self,
         headers: &HeaderMap,
         peer: IpAddr,
-    ) -> Result<(String, bool), Response<Body>> {
+    ) -> Result<String, Response<Body>> {
         let invalid = || refusal(StatusCode::UNAUTHORIZED, "invalid_model_key");
-        let (container, credential) = match &self.authentication {
-            Authentication::Seed(seed) => {
-                let container = admitted(seed, self.live.as_ref(), headers).ok_or_else(invalid)?;
-                (container.to_owned(), None)
-            }
-            Authentication::Issued(hub) => {
-                let (credential, container) = claimed(headers).ok_or_else(invalid)?;
-                (container, Some((hub, credential)))
-            }
-        };
+        let (credential, container) = claimed(headers).ok_or_else(invalid)?;
         if let Some(resolve) = &self.peers
             && let Some(refused) = bind_peer(&container, peer, &resolve(peer).await)
         {
             return Err(refused);
         }
-        let Some((hub, credential)) = credential else {
-            return Ok((container, false));
-        };
-        match hub.verify(&credential).await {
-            CredentialDecision::Verified {
-                instance_id,
-                guarded,
-            } if container == format!("instance-{instance_id}") => Ok((container, guarded)),
-            CredentialDecision::Revoked => {
-                Err(refusal(StatusCode::UNAUTHORIZED, "model_key_revoked"))
-            }
-            CredentialDecision::Unavailable => Err(refusal(
+        match self.credentials.verify(&credential).await {
+            Admission::Admitted(id) if container == format!("instance-{id}") => Ok(container),
+            Admission::Unavailable => Err(refusal(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "model_credentials_unavailable",
             )),
@@ -586,7 +394,7 @@ impl Forwarder {
         let (limit, deadline) = if upload {
             (MAX_SCREENSHOT, UPLOAD_TIMEOUT)
         } else {
-            (MAX_JSON, self.body_read_timeout)
+            (MAX_JSON, BODY_READ_TIMEOUT)
         };
         let too_large = || {
             refusal(
@@ -648,137 +456,108 @@ impl Forwarder {
                 "x-request-id",
             ],
         );
-        Response::from_parts(output, body.boxed_unsync())
+        Response::from_parts(output, body.map_err(Into::into).boxed_unsync())
+    }
+
+    /// Sends the request to the AI router with the node's key in place of the Instance's, and streams the answer back.
+    async fn forward_model(
+        &self,
+        parts: hyper::http::request::Parts,
+        body: Bytes,
+        route: Route,
+        router: &Router,
+    ) -> Response<Body> {
+        let unavailable = || refusal(StatusCode::BAD_GATEWAY, "model_router_unavailable");
+        let Some(path) = parts.uri.path_and_query() else {
+            return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
+        };
+        // Only the protocol headers go along, so the Instance's own credential never does.
+        let mut headers = request_headers(&parts.headers);
+        let key = router.key.expose();
+        let own_header = match route {
+            Route::Gemini => Some("x-goog-api-key"),
+            Route::Messages => Some("x-api-key"),
+            Route::Models | Route::Json => None,
+        };
+        for (name, value) in std::iter::once(("authorization", format!("Bearer {key}")))
+            .chain(own_header.map(|name| (name, key.to_owned())))
+        {
+            let Ok(mut value) = HeaderValue::from_str(&value) else {
+                return unavailable();
+            };
+            value.set_sensitive(true);
+            headers.insert(name, value);
+        }
+        let mut request = self
+            .models
+            .request(parts.method, format!("{}{path}", router.url))
+            .headers(headers);
+        if route != Route::Models {
+            request = request.body(body);
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(error = %error.without_url(), "the AI router did not answer");
+                return unavailable();
+            }
+        };
+        let status = response.status();
+        // The router refused the node's key, or sends it elsewhere. The Instance can do nothing about either.
+        if status.is_redirection()
+            || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        {
+            tracing::warn!(%status, "the AI router refused the node");
+            return unavailable();
+        }
+        let headers = response_headers(response.headers());
+        let stream = response
+            .bytes_stream()
+            .map_ok(Frame::data)
+            .map_err(|error| error.without_url().into());
+        let mut output = Response::new(StreamBody::new(stream).boxed_unsync());
+        *output.status_mut() = status;
+        *output.headers_mut() = headers;
+        output
     }
 
     async fn forward(&self, request: Request<Incoming>, peer: IpAddr) -> Response<Body> {
         let (parts, body) = request.into_parts();
         let annotation = annotation_route(&parts.method, &parts.uri);
-        let mut proof = self.proof.clone();
-        let state = if let Some(read) = &self.bridge {
-            let Some(state) = read().await else {
-                return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
-            };
-            if !annotation && !state.models {
-                return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
-            }
-            let Ok(value) = HeaderValue::from_str(&state.proof) else {
-                return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
-            };
-            proof = value;
-            proof.set_sensitive(true);
-            Some(state)
-        } else {
-            None
+        let Some(state) = (self.state)().await else {
+            return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
         };
-        let (container, verified_tag) = match self.authenticate(&parts.headers, peer).await {
-            Ok(admitted) => admitted,
+        if !annotation && !state.models {
+            return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
+        }
+        let container = match self.authenticate(&parts.headers, peer).await {
+            Ok(container) => container,
             Err(refused) => return refused,
         };
-        let container = container.as_str();
-        let guards = state.as_ref().and_then(|s| s.guards.as_ref());
         if annotation {
-            let origin = guards
-                .or(self.snapshot.borrow().as_ref())
-                .map_or_else(|| state.as_ref().and_then(|s| s.origin), |s| s.origin);
+            let Ok(mut proof) = HeaderValue::from_str(&state.proof) else {
+                return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
+            };
+            proof.set_sensitive(true);
             return self
-                .forward_annotation(parts, body, container, origin, proof)
+                .forward_annotation(parts, body, &container, state.origin, proof)
                 .await;
         }
         let Some(route) = route(&parts.method, &parts.uri) else {
             return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
         };
+        let Some(router) = state.router else {
+            return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_router_unavailable");
+        };
         let body = if route == Route::Models {
             Bytes::new()
         } else {
-            match read_request_body(body, self.body_read_timeout).await {
+            match read_request_body(body, BODY_READ_TIMEOUT).await {
                 Ok(body) => body,
                 Err(response) => return response,
             }
         };
-        let model = match route {
-            Route::Models => None,
-            Route::Gemini(model) => Some(model.to_owned()),
-            Route::JsonModel => {
-                let Some(model) = request_model(&body).filter(|model| !model.is_empty()) else {
-                    return refusal(StatusCode::BAD_REQUEST, "model_required");
-                };
-                Some(model)
-            }
-        };
-        let (target, guarded) = {
-            let current = self.snapshot.borrow();
-            let Some(snapshot) = guards.or(current.as_ref()) else {
-                return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_guards_unavailable");
-            };
-            let guarded = verified_tag || snapshot.guards.tagged(container);
-            if model
-                .as_ref()
-                .is_some_and(|model| !snapshot.guards.allows(container, model))
-            {
-                return refusal(StatusCode::FORBIDDEN, "model_not_allowed");
-            }
-            let Some(origin) = &snapshot.origin else {
-                return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
-            };
-            let Some(path) = parts.uri.path_and_query() else {
-                return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
-            };
-            (format!("http://{origin}{RELAY_PATH}{path}"), guarded)
-        };
-        let task_models = match self.task_guards.check(container, model.as_deref()).await {
-            // A guarded container never sees an unfiltered model list: its guard is missing, so nothing is known.
-            TaskGuardDecision::Allow if guarded && route == Route::Models => {
-                return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_guards_unavailable");
-            }
-            TaskGuardDecision::Allow => None,
-            TaskGuardDecision::Filter { models } if route == Route::Models => Some(models),
-            TaskGuardDecision::ModelDenied => {
-                return refusal(StatusCode::FORBIDDEN, "model_not_allowed");
-            }
-            TaskGuardDecision::QuotaExceeded => {
-                return refusal(StatusCode::TOO_MANY_REQUESTS, "model_quota_exceeded");
-            }
-            TaskGuardDecision::InstanceDenied => {
-                return refusal(StatusCode::FORBIDDEN, "model_instance_refused");
-            }
-            _ => return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_guards_unavailable"),
-        };
-        let mut upstream = Request::new(Full::new(body));
-        let Ok(uri) = target.parse() else {
-            return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
-        };
-        *upstream.uri_mut() = uri;
-        *upstream.method_mut() = parts.method;
-        *upstream.headers_mut() = request_headers(&parts.headers);
-        upstream.headers_mut().insert(NODE_PROOF, proof);
-        let Ok(response) = self.relay.request(upstream).await else {
-            return refusal(StatusCode::BAD_GATEWAY, "model_relay_unavailable");
-        };
-        let (mut output, body) = response.into_parts();
-        output.headers = response_headers(&output.headers);
-        if route != Route::Models || output.status != StatusCode::OK {
-            return Response::from_parts(output, body.boxed_unsync());
-        }
-        let Ok(body) = Limited::new(body, MAX_JSON).collect().await else {
-            return refusal(StatusCode::BAD_GATEWAY, "invalid_model_list");
-        };
-        let filtered = {
-            let current = self.snapshot.borrow();
-            let Some(snapshot) = guards.or(current.as_ref()) else {
-                return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_guards_unavailable");
-            };
-            filter_models(&body.to_bytes(), |model| {
-                snapshot.guards.allows(container, model)
-                    && task_models
-                        .as_ref()
-                        .is_none_or(|models| models.contains(model))
-            })
-        };
-        match filtered {
-            Some(body) => json(StatusCode::OK, body.into()),
-            None => refusal(StatusCode::BAD_GATEWAY, "invalid_model_list"),
-        }
+        self.forward_model(parts, body, route, &router).await
     }
 }
 
@@ -792,9 +571,7 @@ mod tests {
     use orbit_http1_server::Limits;
     use tokio::net::{TcpListener, TcpStream};
 
-    use serde_json::{Value, json as value};
-
-    use super::{filter_models, json, read_request_body, request_model};
+    use super::{json, read_request_body};
 
     async fn write_all_raw(stream: &TcpStream, mut bytes: &[u8]) {
         while !bytes.is_empty() {
@@ -885,246 +662,8 @@ mod tests {
         );
         assert!(fast_response.ends_with("{}"), "{fast_response}");
     }
-
-    #[test]
-    fn a_placeholder_is_admitted_only_while_its_instance_is_live() {
-        let token = crate::placeholder("seed", "instance-7");
-        let mut headers = hyper::HeaderMap::new();
-        headers.insert(
-            hyper::header::AUTHORIZATION,
-            format!("Bearer {token}").parse().expect("header"),
-        );
-        let live: super::IdentityCheck = std::sync::Arc::new(|id| id == "instance-7");
-        let gone: super::IdentityCheck = std::sync::Arc::new(|_| false);
-        assert_eq!(super::admitted("seed", None, &headers), Some("instance-7"));
-        assert_eq!(
-            super::admitted("seed", Some(&live), &headers),
-            Some("instance-7")
-        );
-        assert_eq!(super::admitted("seed", Some(&gone), &headers), None);
-        assert_eq!(super::admitted("other", Some(&live), &headers), None);
-    }
-
-    #[test]
-    fn a_placeholder_is_bound_to_the_container_that_holds_the_peer_address() {
-        use super::{PeerIdentity, bind_peer};
-        let address = "10.1.0.4".parse().unwrap();
-        let status =
-            |peer: &PeerIdentity| bind_peer("instance-7", address, peer).map(|r| r.status());
-        assert_eq!(status(&PeerIdentity::Container("instance-7".into())), None);
-        assert_eq!(
-            status(&PeerIdentity::Container("instance-8".into())),
-            Some(StatusCode::FORBIDDEN)
-        );
-        assert_eq!(status(&PeerIdentity::Unknown), Some(StatusCode::FORBIDDEN));
-        assert_eq!(
-            status(&PeerIdentity::Unavailable),
-            Some(StatusCode::SERVICE_UNAVAILABLE)
-        );
-    }
-
-    /// Serves a forwarder on loopback whose peer address always resolves to `owner`, with no guard snapshot yet: a
-    /// request that passes the identity binding stops at `model_guards_unavailable`, before any task guard or relay.
-    async fn bound_forwarder(owner: Option<super::PeerIdentity>) -> std::net::SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let address = listener.local_addr().expect("local addr");
-        // No NATS server: the client only exists, and no request here reaches the task guard.
-        let client = async_nats::ConnectOptions::new()
-            .retry_on_initial_connect()
-            .connect("nats://127.0.0.1:1")
-            .await
-            .expect("client");
-        let (_current, snapshot) = tokio::sync::watch::channel(None);
-        let forwarder = super::Forwarder::new(
-            "seed".into(),
-            "proof",
-            snapshot,
-            crate::TaskGuardClient::new(client, "orbit", "node-1"),
-        )
-        .expect("forwarder");
-        let forwarder = match owner {
-            None => forwarder,
-            Some(owner) => forwarder.with_peer_identity(move |peer| {
-                assert!(peer.is_loopback(), "{peer}");
-                let owner = owner.clone();
-                Box::pin(async move { owner })
-            }),
-        };
-        tokio::spawn(forwarder.serve(listener, |_| true));
-        address
-    }
-
-    async fn ask(address: std::net::SocketAddr, container: &str) -> String {
-        let token = crate::placeholder("seed", container);
-        let stream = TcpStream::connect(address).await.expect("connect");
-        let body = r#"{"model":"claude-x"}"#;
-        let request = format!(
-            "POST /v1/messages HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        write_all_raw(&stream, request.as_bytes()).await;
-        tokio::time::timeout(Duration::from_secs(5), read_to_end_raw(&stream))
-            .await
-            .expect("answer")
-    }
-
-    fn refused(response: &str, status: &str, code: &str) {
-        assert!(response.starts_with(status), "{response}");
-        assert!(
-            response.ends_with(&format!(r#"{{"error":{{"code":"{code}"}}}}"#)),
-            "{response}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_container_presenting_its_own_placeholder_passes_the_peer_binding() {
-        let owner = super::PeerIdentity::Container("instance-7".into());
-        let address = bound_forwarder(Some(owner)).await;
-        refused(
-            &ask(address, "instance-7").await,
-            "HTTP/1.1 503",
-            "model_guards_unavailable",
-        );
-    }
-
-    #[tokio::test]
-    async fn a_container_presenting_another_containers_placeholder_is_refused() {
-        let owner = super::PeerIdentity::Container("instance-8".into());
-        let address = bound_forwarder(Some(owner)).await;
-        refused(
-            &ask(address, "instance-7").await,
-            "HTTP/1.1 403",
-            "model_key_mismatch",
-        );
-    }
-
-    #[tokio::test]
-    async fn a_peer_address_no_live_container_holds_is_refused() {
-        let address = bound_forwarder(Some(super::PeerIdentity::Unknown)).await;
-        refused(
-            &ask(address, "instance-7").await,
-            "HTTP/1.1 403",
-            "model_peer_unknown",
-        );
-        let address = bound_forwarder(Some(super::PeerIdentity::Unavailable)).await;
-        refused(
-            &ask(address, "instance-7").await,
-            "HTTP/1.1 503",
-            "model_peer_unavailable",
-        );
-    }
-
-    /// macOS sets no peer resolver: its placeholders stay governed by the identity check alone.
-    #[tokio::test]
-    async fn without_a_peer_resolver_a_placeholder_is_not_bound_to_an_address() {
-        let address = bound_forwarder(None).await;
-        refused(
-            &ask(address, "instance-8").await,
-            "HTTP/1.1 503",
-            "model_guards_unavailable",
-        );
-    }
-
-    #[test]
-    fn request_model_reads_the_one_model_key() {
-        assert_eq!(
-            request_model(br#"{"model":"claude","messages":[{"model":"x"}],"stream":true}"#)
-                .as_deref(),
-            Some("claude")
-        );
-        assert_eq!(
-            request_model(br#"{"mod\u0065l":"claude"}"#).as_deref(),
-            Some("claude")
-        );
-    }
-
-    #[test]
-    fn request_model_refuses_keys_an_upstream_could_read_instead() {
-        for body in [
-            &br#"{"model":"allowed","MODEL":"denied"}"#[..],
-            br#"{"Model":"denied","model":"allowed"}"#,
-            br#"{"model":"allowed","model":"denied"}"#,
-            br#"{"mOdEl":"denied"}"#,
-            br#"{"model":"allowed","mod\u0045l":"denied"}"#,
-        ] {
-            assert_eq!(
-                request_model(body),
-                None,
-                "{}",
-                String::from_utf8_lossy(body)
-            );
-        }
-    }
-
-    #[test]
-    fn request_model_needs_one_json_object_with_a_string_model() {
-        for body in [
-            &br#"{"model":7}"#[..],
-            b"{}",
-            br#"["model"]"#,
-            br#"{"model":"a"} {"model":"b"}"#,
-            b"",
-        ] {
-            assert_eq!(
-                request_model(body),
-                None,
-                "{}",
-                String::from_utf8_lossy(body)
-            );
-        }
-    }
-
-    fn filtered(body: &Value, allowed: &[&str]) -> Option<Value> {
-        let body = serde_json::to_vec(body).expect("JSON");
-        filter_models(&body, |model| allowed.contains(&model))
-            .map(|kept| serde_json::from_slice(&kept).expect("filtered JSON"))
-    }
-
-    #[test]
-    fn filter_models_keeps_allowed_openai_entries_with_their_fields() {
-        let list = value!({"object": "list", "data": [
-            {"id": "gpt-6.3-astra", "owned_by": "openai"},
-            {"id": "claude-x", "owned_by": "anthropic"},
-        ]});
-        assert_eq!(
-            filtered(&list, &["gpt-6.3-astra"]),
-            Some(
-                value!({"object": "list", "data": [{"id": "gpt-6.3-astra", "owned_by": "openai"}]})
-            )
-        );
-    }
-
-    #[test]
-    fn filter_models_keeps_allowed_codex_catalogue_entries_by_slug() {
-        let catalogue = value!({"models": [
-            {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "priority": 1},
-            {"slug": "gpt-6.2-astra", "display_name": "GPT-6.2 Astra", "priority": 2},
-        ]});
-        assert_eq!(
-            filtered(&catalogue, &["gpt-6.3-astra"]),
-            Some(value!({"models": [
-                {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "priority": 1},
-            ]}))
-        );
-        assert_eq!(filtered(&catalogue, &[]), Some(value!({"models": []})));
-    }
-
-    #[test]
-    fn filter_models_refuses_bodies_that_name_no_model_list() {
-        for body in [
-            value!({"object": "list"}),
-            value!({"data": {"id": "x"}}),
-            value!({"models": [{"id": "x"}]}),
-            value!({"data": [{"id": 7}]}),
-            value!({"data": [{"id": "x"}, "y"]}),
-            value!(["x"]),
-        ] {
-            assert_eq!(filtered(&body, &["x"]), None, "{body}");
-        }
-        assert_eq!(filter_models(b"not json", |_| true), None);
-    }
 }
 
 #[cfg(test)]
-#[path = "http_issued_tests.rs"]
-mod issued_tests;
+#[path = "forwarder_tests.rs"]
+mod forwarder_tests;

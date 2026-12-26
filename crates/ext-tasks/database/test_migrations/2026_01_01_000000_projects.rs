@@ -68,10 +68,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     .statement()
     .await?;
     // Empty: the AI Router is not set up, so no task Instance needs a Hub-issued credential unless a test sets it up.
-    tx.query("CREATE TABLE ai_router_setups (id INTEGER PRIMARY KEY, client_key TEXT)")
-        .statement()
-        .await?;
-    tx.query("CREATE TABLE ai_router_guarded_instances (instance_id INTEGER PRIMARY KEY)")
+    tx.query("CREATE TABLE ai_router_setups (id INTEGER PRIMARY KEY)")
         .statement()
         .await?;
     tx.query(
@@ -79,7 +76,6 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         instance_id       INTEGER PRIMARY KEY,
         credential        TEXT,
         credential_sha256 TEXT UNIQUE,
-        guarded           INTEGER NOT NULL DEFAULT 0,
         issued_at         TEXT,
         revoked_at        TEXT,
         updated_at        TEXT NOT NULL

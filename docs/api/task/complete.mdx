@@ -22,7 +22,7 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/complete"
 
 ### After a confirmed merge
 
-- **Cleanup.** The Operation stops any running check, applies the [work check](#unsaved-work), captures history and usage on an awake Instance, then destroys the Instance and model guard. It cancels open subtasks, releases the reservation and any held slot, and marks the task `completed`.
+- **Cleanup.** The Operation stops any running check, applies the [work check](#unsaved-work), captures history and usage on an awake Instance, then destroys the Instance. It cancels open subtasks, releases the reservation and any held slot, and marks the task `completed`.
 - **Retry.** Failed removal keeps the current status and any held slot and flags `cleanup_failed`. Orbit limits automatic retries and backs off between attempts. Repeat `task:complete` for a manual retry. Repeated webhooks and restarts do not reset the retry budget.
 - **History**: The task's subtasks, receipts, agents and usage stay readable with [`task:show`](/api/task/show) and [`task:agent:list`](/api/task/agent-list).
 

@@ -71,8 +71,8 @@ pub struct Context {
     pub lane: Option<std::sync::Arc<orbit_agent::lane::Lane>>,
     /// The NATS subject prefix (`ORBIT_SUBJECT_PREFIX`), which also names this node's subjects.
     pub subject_prefix: String,
-    /// Host forwarding is enabled and app-dev is installed.
-    pub model_forwarding: tokio::sync::watch::Sender<bool>,
+    /// The AI router and the Instance credentials this node's model forwarder uses.
+    pub model_access: std::sync::Arc<orbit_ai_forwarder::Access>,
     /// Enables the registry subscription after the websocket listener comes up.
     pub websocket_enabled: tokio::sync::watch::Sender<bool>,
     /// Whether the registry observer has installed a fresh snapshot for Reverb.
@@ -400,7 +400,7 @@ pub(crate) mod tests {
             },
             nats: None,
             lane: None,
-            model_forwarding: tokio::sync::watch::Sender::new(false),
+            model_access: std::sync::Arc::default(),
             websocket_enabled: tokio::sync::watch::Sender::new(false),
             websocket_ready: tokio::sync::watch::channel(false).1,
             subject_prefix: "orbit".into(),

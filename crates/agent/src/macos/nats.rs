@@ -1136,7 +1136,6 @@ fn dispatch_order_with(
                     state_dir,
                     &vmpal::SystemHost::new(uid),
                     &config::nats_key_path(&ctx.state_dir),
-                    client,
                 )
                 .map_err(|_| {
                     ActionError::from_parts(
@@ -1587,11 +1586,7 @@ async fn request_inventory(
 }
 
 /// Recover the VMPal inventory before taking orders.
-pub async fn restore_ai_clones(
-    ctx: &Arc<MacContext>,
-    shutdown: &CancellationToken,
-    client: orbit_ai_forwarder::CredentialClient,
-) {
+pub async fn restore_ai_clones(ctx: &Arc<MacContext>, shutdown: &CancellationToken) {
     let user = ctx.primary_user.clone();
     let dir = ctx.state_dir.clone();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1604,7 +1599,6 @@ pub async fn restore_ai_clones(
                     Path::new(&dir),
                     &vmpal::SystemHost::with_cancel(uid, Some(flag)),
                     &config::nats_key_path(&dir),
-                    &client,
                 )
                 .map_err(|err| err.to_string())
             })

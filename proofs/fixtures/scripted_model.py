@@ -40,6 +40,9 @@ the count of model requests; it never returns prompt text.
 (`output_config.effort`; null when none) the request named, so a proof sees which model and effort a turn reached the
 provider with. A `POST /v1/responses` (the Codex driver) is listed too, with rule `responses` and `reasoning.effort`,
 and gets no scripted answer. It holds no prompt text and keeps at most 1000 calls.
+
+`/v8/management/config/access/api-keys` is the Router's list of client keys, replaced as a whole under `If-Match`, so the
+Hub can give each node its own key.
 """
 import http.server
 import json
@@ -341,6 +344,9 @@ def rule_problems(rules):
     return problems
 
 
+CLIENT_KEYS = '/v8/management/config/access/api-keys'
+
+
 class State:
     def __init__(self, rules):
         self.rules = rules
@@ -349,6 +355,8 @@ class State:
         self.requests = 0
         # One entry per scripted call, oldest first: the rule and the model and effort the request named.
         self.calls = []
+        # Every version of the client keys.
+        self.keys = [['proof-operator-key']]
 
 
 def handler(state):
@@ -358,10 +366,12 @@ def handler(state):
         def log_message(self, fmt, *args):
             pass
 
-        def _json(self, status, document, sort_keys=False, close=False):
+        def _json(self, status, document, sort_keys=False, close=False, etag=None):
             data = json.dumps(document, sort_keys=sort_keys).encode()
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
+            if etag:
+                self.send_header('ETag', f'"{etag}"')
             if close:
                 self.close_connection = True
                 self.send_header('Connection', 'close')
@@ -381,7 +391,23 @@ def handler(state):
                     return self._json(200, {'calls': list(state.calls)}, sort_keys=True)
             if path == '/v1/models':
                 return self._json(200, {'object': 'list', 'data': [{'id': 'claude-opus-5-5', 'type': 'model'}]})
+            if path == CLIENT_KEYS:
+                with state.lock:
+                    return self._json(200, state.keys[-1], etag=len(state.keys))
             return self._json(200, {})
+
+        def do_PUT(self):
+            try:
+                raw = read_body(self.headers, self.rfile)
+            except Framing as error:
+                return self._json(error.status, {'error': str(error)}, close=True)
+            if self.path != CLIENT_KEYS:
+                return self._json(404, {'error': 'not_found'})
+            with state.lock:
+                if self.headers.get('If-Match') != f'"{len(state.keys)}"':
+                    return self._json(412, {'error': 'config changed'})
+                state.keys.append(json.loads(raw))
+                return self._json(200, {'status': 'ok'}, etag=len(state.keys))
 
         def do_POST(self):
             try:

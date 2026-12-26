@@ -5,7 +5,7 @@ openapi: "/openapi.json PUT /api/v1/tasks/{task}/models/{role}"
 description: "Set the provider instance, model and effort a task's implementer or reviewer uses for its next turn."
 ---
 
-You can change either role's family or explicit model ID any time before the task ends. This request sets the implementer to follow Astra. The response shows the saved family key. Orbit chooses a release when it needs a concrete model for the guard or a new turn.
+You can change either role's family or explicit model ID any time before the task ends. This request sets the implementer to follow Astra. The response shows the saved family key. Orbit chooses a release when it needs a concrete model for a new turn.
 
 ```bash
 curl -s -X PUT "$GATEWAY/api/v1/tasks/1/models/implementer" \
@@ -53,10 +53,9 @@ For Neon, Orbit provisions the default Antigravity instance as `antigravity`. It
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Which task**: A top-level task that has not ended. A subtask is refused (`409 tasks.subtask_lifecycle`) because its task owns the agents, and an ended task is refused (`409 tasks.ended`). A task in any other status takes the change.
 - **One selection per role**: The task keeps one selection for each role, with a `revision` that starts at `1` and grows by `1` with every change. Setting a role again replaces its provider instance, model and effort together, so the old effort never stays behind a new model.
-- **Duplicate submission** Once the guard check passes, resending the saved values returns `200 OK` with the current record regardless of `expected_revision`. Both `revision` and `updated_at` stay unchanged.
+- **Duplicate submission** Resending the saved values returns `200 OK` with the current record regardless of `expected_revision`. Both `revision` and `updated_at` stay unchanged.
 - **Stale edits**: When the values differ and `expected_revision` is not the task's current `revision` (`0` when it has no selection), the call is refused with `409 tasks.model_revision_conflict` and `details.current_revision`, and nothing changes. A stale edit never overwrites a newer selection. Decide whether your choice should still win, then send it again with `details.current_revision`.
 - **Simultaneous calls**: A task takes one change at a time. When a start, turn, finish, cancel, complete or another model change holds the task, the call is refused with `409 extension.busy`.
-- **Model guard** This operation checks a [fixed allowlist](#model-guard) against the current concrete ID. It never writes the guard or freezes a turn.
 - **Live event**: A change emits `task.updated`.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-model-set` with `{ "task", "role", "expected_revision", "provider_instance_id", "model", "effort"? }` when `tasks` is enabled.
 
@@ -68,7 +67,7 @@ The Gateway uses the [first selection set for the role](/concepts/tasks#models-f
 { "expected_revision": 1, "provider_instance_id": "codex", "model": "gpt-6.3-astra", "effort": "high" }
 ```
 
-For each new turn, the Gateway freezes the provider instance, concrete ID and effort together before dispatch. It checks the guard and launches or configures the thread with that same ID. If the selection changes, the Gateway reconfigures the existing thread before sending the prompt, preserving the conversation. Only an accepted turn establishes which selection the thread runs. A refused change leaves the previous selection in effect, so the Gateway configures the thread again on retry.
+For each new turn, the Gateway freezes the provider instance, concrete ID and effort together before dispatch. It launches or configures the thread with that same ID. If the selection changes, the Gateway reconfigures the existing thread before sending the prompt, preserving the conversation. Only an accepted turn establishes which selection the thread runs. A refused change leaves the previous selection in effect, so the Gateway configures the thread again on retry.
 
 ### Turn records and retries
 
@@ -78,16 +77,7 @@ Check `turns` in [`task:agent:list`](/api/task/agent-list) before retrying. Supp
 | --- | --- |
 | `pending` | The outcome is unknown, for example after a lost reply. Replay reuses the frozen 6.3 selection without consulting the catalog, even if the pin or role has changed. |
 | `accepted` | Conn Server took the request. Replay keeps 6.3 and starts no second turn. |
-| `refused` | The guard refused the model or Conn Server refused the model or effort. Correct the selection first. The retry resolves the current choice on the same record. If the role still follows Astra and the guard allows 6.10, the retry requests 6.10. |
-
-### Model guard
-
-[`task:start`](/api/task/start) resolves both roles before calculating the guard. For example, if Astra selects 6.10 and the reviewer uses `claude-opus-5-5`, sending `"allowed_models": ["gpt-6.3-astra", "claude-opus-5-5"]` fails with `422 validation_failed`. The family key `astra` cannot authorize a concrete release.
-
-A release or pin can change between saving a family and dispatching a turn. The guard's origin determines what happens if the new ID is missing.
-
-- **Default guard** When the start omitted `allowed_models`, the Gateway can add the frozen ID at dispatch. It keeps existing IDs, `max_requests` and the request count.
-- **Requested or unknown origin** The list stays fixed. An edit outside it fails with `422 tasks.model_not_allowed`. If a later family selection falls outside it, the Gateway blocks dispatch and reports `turn_failed` with `model_not_allowed`. Choose an allowed explicit ID and retry the refused turn.
+| `refused` | Conn Server refused the model or effort. Correct the selection first. The retry resolves the current choice on the same record. If the role still follows Astra and 6.10 is in effect by then, the retry requests 6.10. |
 
 ## Unavailable models and efforts
 
@@ -119,4 +109,3 @@ A Conn Server that is older than the Gateway's selection format does not apply t
 | `409` | `tasks.subtask_lifecycle` | The record is a subtask. Set the models on its task. |
 | `409` | `tasks.ended` | The task is `completed`, `failed` or `cancelled`. |
 | `422` | `validation_failed` | Unknown role, unknown body field, a missing or invalid `expected_revision`, or an invalid `provider_instance_id`, `model` or `effort`. |
-| `422` | `tasks.model_not_allowed` | The requested or unknown-origin guard excludes the concrete model ID. The list stays fixed. |

@@ -381,8 +381,8 @@ async fn the_starting_commit_must_hold_each_same_project_blocker_merge(_app: App
             .unwrap()
             .contains(&id)
     );
-    // A newer seed that holds the merge: the next copy-admission signal clones once more and passes the check. Here the
-    // copy then fails at the model guard (no NATS), after the blocker check let it through.
+    // A newer seed that holds the merge: the next copy-admission signal clones once more, passes the check and
+    // starts the task.
     *fake.instance_override.lock().unwrap() = Some(Box::new(|facts| {
         facts.starting_commit = Some(HEAD.into());
     }));
@@ -399,14 +399,8 @@ async fn the_starting_commit_must_hold_each_same_project_blocker_merge(_app: App
     );
     let shown = tasks::show(id).await.unwrap();
     assert_ne!(shown["start_waiting"]["code"], BASE_BEHIND, "{shown}");
-    assert_eq!(shown["attention"]["reason"], "start_failed", "{shown}");
-    assert!(
-        shown["attention"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("NATS"),
-        "{shown}"
-    );
+    assert_eq!(shown["status"], "running", "{shown}");
+    assert_eq!(shown["attention"], Value::Null, "{shown}");
 }
 
 #[laravel::test(app = app)]
@@ -433,9 +427,14 @@ async fn queued_task_edit_reserved_unverified_blocker_ends_resumed_and_manual_st
                 .await
                 .unwrap();
         } else {
-            crate::retries::record_start(id, "temporary failure", None, Some("{}"))
-                .await
-                .unwrap();
+            crate::retries::record(
+                id,
+                crate::retries::RetryKind::Start,
+                "temporary failure",
+                None,
+            )
+            .await
+            .unwrap();
             released(&host(&fake), blocker).await;
         }
         settled(&fake).await;
@@ -703,6 +702,8 @@ async fn queued_task_edit_restart_promotes_only_requested_clean_drafts_once(_app
     let reserved = todo(&[ordinary["id"].as_i64().unwrap()]).await;
     store::reserve_queued(reserved).await.unwrap();
     for statement in crate::start_queue_migration::BACKFILL {
+        // A later migration drops the policies this one moved.
+        let statement: &'static str = statement.replace("start_policy, ", "").leak();
         sql(statement).unwrap().statement().await.unwrap();
     }
     assert!(store::task_instance(reserved).await.unwrap().is_some());

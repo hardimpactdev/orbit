@@ -302,6 +302,12 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Cleans up extension-owned data after a node and its record are gone. Runs even while disabled. A failure never
+    /// brings the node back, so an extension keeps what it still has to do and repeats it.
+    fn node_removed<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// The typed signal that a task node's agent is back: the node came online, or a new agent process
     /// took over while the node stayed online (an update, a crash or a manual restart). Sent once per such change, never on a timer. An order the agent refused
     /// or missed while it was offline, old or restarting may now succeed. The Gateway waits for the hook in a background
@@ -442,10 +448,6 @@ pub trait Extension: Send + Sync + 'static {
     fn private_route_authorization(&self, _label: &str) -> Option<&'static str> {
         None
     }
-
-    /// Registers private data-plane routes for authenticated app-dev nodes.
-    /// These routes are outside the operator API and are responsible for checking their extension switch.
-    fn node_routes(&self, _router: &mut laravel::routing::Router) {}
 
     /// Event types available on the fleet and profile subjects, respectively.
     fn live_event_types(&self) -> live::EventTypes {

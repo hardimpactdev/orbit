@@ -2,7 +2,7 @@ sequenceDiagram
   %% command: task:start
   %% kind: tasks.provision
   %% deviation: a start refused only because the Project's default is refreshing its seed waits on the task record and resumes on the default's next successful create or deploy, instead of failing for the caller to retry
-  %% deviation: a task that enters `todo` (`task:create`, `task:update` from `backlog`, or a maintenance round) queues its own start in the same transaction and resumes it once the transaction commits, and Gateway startup queues eligible unflagged `todo` tasks left unqueued, oldest `ready_at` first; `task:start` stays for retries and the optional `allowed_models`, `max_requests` and `guidance`
+  %% deviation: a task that enters `todo` (`task:create`, `task:update` from `backlog`, or a maintenance round) queues its own start in the same transaction and resumes it once the transaction commits, and Gateway startup queues eligible unflagged `todo` tasks left unqueued, oldest `ready_at` first; `task:start` stays for retries and the optional `guidance`
   %% deviation: a publication retry runs inside the `tasks.provision` Operation and fails with the failed publication step's own error, not `tasks.publish_failed`
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -21,10 +21,10 @@ sequenceDiagram
   participant GH as GitHub<br/>task pull request
   C->>G: task:start<br/>POST /api/v1/tasks/{task}/start
   %%> Request:
-  %%> - `POST /api/v1/tasks/{task}/start` with an optional body `{ "allowed_models": [...], "max_requests": n, "guidance": "..." }`
-  %%> - `guidance` is a string, trimmed and nonblank, of at most 2,000 characters; anything else is `422 validation_failed`. It steers one more repair round, and never changes the model guard or request limit
+  %%> - `POST /api/v1/tasks/{task}/start` with an optional body `{ "guidance": "..." }`
+  %%> - `guidance` is a string, trimmed and nonblank, of at most 2,000 characters; anything else is `422 validation_failed`. It steers one more repair round
   %%> - For each role, the Gateway checks the task override (`task:model-set`), the Project default (`task_models`), the Hub default (`task-models:update`), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
-  %%> - If supplied, `allowed_models` must include both effective models. Otherwise the Gateway returns `422 validation_failed` and names the missing model.
+  %%> - an unknown field, or a role model that does not resolve, is `422 validation_failed`
   %%> - MCP: `tools/call` `task-start` with `{ "task": <id>, ... }`
   Note over G: Authenticate and check the task<br/>switch · top-level · startable · task lock
   %%> Checks:
@@ -91,7 +91,7 @@ sequenceDiagram
       %%> - before it admits a slot or asks core for a fresh copy, an unbound start probes its reserved name with the identity checks a task instance read uses (same Project, node and name, restricted, not production): a matching active Linux copy on its own branch and preview domain, which a restart or a superseded attempt left, gets the start's policy and is bound under the attempt's fence with no clone; a creating or failed copy, and any macOS VM, goes through the clone, which replays or redoes its existing `instance.create` with core's runner and template checks; a mismatched copy refuses `409 tasks.reserved_instance_mismatch`, a copy being destroyed or in another state `503 tasks.reserved_instance_unavailable`, and a failed lookup fails the attempt, never counting as an absent copy; none of them clones
       %%> - A requested start keeps its original time, policy and FIFO position while waiting for capacity. A concurrent start holding the task answers 409 extension.busy.
       %%> - blockers, before admission and under the task lock on every start path (`task:start`, entering `todo`, a resumed, queued or retried start, Gateway start): a `todo` task whose `blocked_by` names a task that is not `completed` does not ask for a slot or a copy; its start stays requested with `waiting_code: tasks.blocked` and no host, slot or `queued_at`, the Operation succeeds with `result.waiting`, and nothing records `start_failed`. A blocker that ended `cancelled` or `failed`, or has been deleted, also flags `needs_attention` `blocker_ended`. The requested-start resume, the Gateway's unqueued `todo` queue and both FIFO queues never select a blocked start. A completed same-Project blocker without a recorded merge commit ends the request with `409 tasks.blocker_unverified` even if the task already holds a reservation. A resumed start also flags `start_failed`. The blocker's end (`task/complete`, `task/publish-and-merge`) starts the task once its final status committed
-      %%> - Before binding, recheck the saved todo and apply the guard for both concrete role models. Before each dispatch, including on a reused copy, check model access and the active per-Instance credential on configured Linux app-dev nodes. A fixed list never widens automatically.
+      %%> - Before binding, recheck the saved todo. Before each dispatch, including on a reused copy, check the active per-Instance credential on configured Linux app-dev nodes. A task agent can use every model the AI router offers.
       alt blockers outstanding
         G-->>C: Operation succeeded · tasks.blocked · no slot
       else macOS runner after admission
@@ -103,7 +103,7 @@ sequenceDiagram
         %%> - older starts have first claim on Macs they can use. Among the remaining Macs below `max_concurrent_vms` (default `2`), fill the highest `task_priority` first (default `0`). Break ties by more held slots, then higher VM limit, then ascending node name
         %%> - the Gateway selects the Mac and claims its slot in one transaction. A running VM keeps its slot until it parks or is destroyed (see `task/slot-release`)
         alt no matching slot available to this start
-          G->>D: Queue the start in FIFO order<br/>waiting code · message · since · start policy · queued_at
+          G->>D: Queue the start in FIFO order<br/>waiting code · message · since · queued_at
           %%> What it does:
           %%> - Store the request policy, queued_at and instance.vm_limit_reached. Show the queue position and emit task.updated.
           %%> - Waiting alone leaves the task editable. Check the latest saved task on slot release.
@@ -160,7 +160,7 @@ sequenceDiagram
             else clone succeeds
               H-->>I: VM running · Conn Server reachable
               I-->>G: Operation succeeded
-              G->>D: Apply the task model guard, mark running and save the first turn<br/>instance_id · running · started_at · pending turn · slot kept
+              G->>D: Mark running and save the first turn<br/>instance_id · running · started_at · pending turn · slot kept
               %%> What it does:
               %%> - one transaction binds the Instance and saves the implementer's pending first turn with its `request_id`; a restart after it commits resends that turn with the same `request_id` at Gateway start, and one before it leaves the start requested, so it runs again
               %%> - The fenced transaction rechecks the complete todo contract and blockers before binding and saving the first turn. A refusal saves neither.
@@ -219,9 +219,9 @@ sequenceDiagram
         %%> - a waiting start with no created copy resumes as before, and a task already bound to its Instance keeps it; the Tasks Start request is unchanged
         alt default is refreshing, failed or catching up
           I--xG: 409 instance.default_seed_in_flight
-          G->>D: Record the wait<br/>waiting code · message · since · start policy
+          G->>D: Record the wait<br/>waiting code · message · since
           %%> What it does:
-          %%> - stores the refusal and the requested `allowed_models`/`max_requests` with the request; `task:show` and `task:list` show it as `start_waiting`, and a `task.updated` live event goes out
+          %%> - stores the refusal with the request; `task:show` and `task:list` show it as `start_waiting`, and a `task.updated` live event goes out
           %%> - Waiting for the default to refresh keeps the provisioning reservation. Even before a copy exists, edits and deletion return `409 tasks.provisioning`.
           G-->>C: Operation succeeded<br/>result.waiting · code · message
           %%> Result:
@@ -246,7 +246,7 @@ sequenceDiagram
           end
         else every opted-in Linux node is full, offline or waiting on a ready replica
           I--xG: 429 instance.task_capacity_reached
-          G->>D: Queue the start in Linux FIFO order<br/>waiting code · message · since · start policy · queued_at
+          G->>D: Queue the start in Linux FIFO order<br/>waiting code · message · since · queued_at
           %%> What it does:
           %%> - stores `waiting_code: instance.task_capacity_reached` with `host = NULL` and preserves the original `queued_at` (`COALESCE(queued_at, now)`) across requeues, retries and restarts; `task:show` and `task:list` expose `start_waiting` with 1-based FIFO `position`, and a `task.updated` live event goes out
           %%> - A capacity wait alone leaves the task editable. A copy already created keeps its reservation. `task:cancel` removes the waiting entry.
@@ -271,7 +271,7 @@ sequenceDiagram
             %%> - a preview Route the node refused fails the create too; core's rollback withdraws the copy's `pending` Route with the copy, so no preview outlives a failed create
             G--xC: Operation failed<br/>tasks.instance_operation_failed
           else copy succeeds
-            G->>D: Apply the task model guard, mark running and save the first turn<br/>instance_id · running · started_at · pending turn · wait cleared
+            G->>D: Mark running and save the first turn<br/>instance_id · running · started_at · pending turn · wait cleared
             %%> What it does:
             %%> - before the guard, the copy's starting commit must contain the merge commit of each `completed` blocker in the same Project (`Host::commit_is_ancestor` on GitHub); a copy from an older seed is removed and the start waits with `tasks.base_behind_blockers` for the next copy-admission signal, and a merge GitHub cannot check removes the copy, runs no turn, refuses `409 tasks.blocker_unverified` and flags `start_failed`. The transaction that binds the copy checks again that every blocker is still complete
             %%> - the same single transaction and the same recovery at Gateway start as on a macOS runner above

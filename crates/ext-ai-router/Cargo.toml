@@ -11,7 +11,7 @@ test-fixtures = ["orbit-hub-core/test-fixtures"]
 
 [dependencies]
 orbit-hub-core = { path = "../hub-core" }
-orbit-ai-forwarder = { path = "../ai-forwarder", features = ["guard-store"] }
+orbit-ai-forwarder = { path = "../ai-forwarder" }
 orbit-core-yaml = { path = "../core-yaml" }
 orbit-extension = { path = "../extension" }
 orbit-proto = { path = "../proto" }
@@ -24,14 +24,14 @@ getrandom = "0.4"
 laravel-core = { package = "laravel-rust-core", version = "=0.4.0" }
 laravel-rust.workspace = true
 orbit-http = { path = "../http" }
-reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider"] }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing.workspace = true
 url = "2"
+uuid.workspace = true
 
 [dev-dependencies]
 laravel-database.workspace = true

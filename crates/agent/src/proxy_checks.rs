@@ -1,37 +1,55 @@
 //! Narrow local interface between the unprivileged services door and the agent.
 //! Each request opens a fresh socket so an agent replacement needs no reconnect protocol.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use orbit_ai_forwarder::{
-    CredentialDecision, CredentialVerifier, InstanceCredential, Pending, Snapshot,
-    TaskGuardDecision, TaskGuards,
+    Access, Admission, CredentialVerifier, InstanceCredential, Pending, Router, RouterKey,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{UnixListener, UnixStream},
-    sync::watch,
 };
 
 // The proxy cannot fetch or issue credentials, sign proofs, or send arbitrary
-// NATS requests. Only these three operations cross the local socket.
+// NATS requests. Only these two operations cross the local socket.
 #[derive(Serialize, Deserialize)]
 enum Request {
     Verify(InstanceCredential),
-    Guard {
-        container: String,
-        model: Option<String>,
-    },
     State,
+}
+
+/// What the services door may use now. It holds the node's router key, so it has no Debug output.
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    models: bool,
+    origin: Option<SocketAddr>,
+    /// The router's URL and the node's key. The door sends the model requests itself.
+    router: Option<(String, String)>,
+}
+
+/// [`State`] as the door reads it.
+pub(crate) struct Upstreams {
+    pub(crate) models: bool,
+    pub(crate) origin: Option<SocketAddr>,
+    pub(crate) router: Option<Router>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Agent(pub(crate) PathBuf);
 
 impl Agent {
-    pub(crate) async fn state(&self) -> Option<(bool, Option<Snapshot>)> {
-        self.ask(Request::State).await
+    pub(crate) async fn state(&self) -> Option<Upstreams> {
+        let state: State = self.ask(Request::State).await?;
+        Some(Upstreams {
+            models: state.models,
+            origin: state.origin,
+            router: state.router.map(|(url, key)| Router {
+                url,
+                key: RouterKey::new(key),
+            }),
+        })
     }
 
     async fn ask<T: serde::de::DeserializeOwned>(&self, request: Request) -> Option<T> {
@@ -54,43 +72,25 @@ impl Agent {
 }
 
 impl CredentialVerifier for Agent {
-    fn verify<'a>(&'a self, key: &'a InstanceCredential) -> Pending<'a, CredentialDecision> {
+    fn verify<'a>(&'a self, key: &'a InstanceCredential) -> Pending<'a, Admission> {
         Box::pin(async move {
             self.ask(Request::Verify(key.clone()))
                 .await
-                .unwrap_or(CredentialDecision::Unavailable)
+                .unwrap_or(Admission::Unavailable)
         })
     }
 }
 
-impl TaskGuards for Agent {
-    fn check<'a>(
-        &'a self,
-        container: &'a str,
-        model: Option<&'a str>,
-    ) -> Pending<'a, TaskGuardDecision> {
-        Box::pin(async move {
-            self.ask(Request::Guard {
-                container: container.into(),
-                model: model.map(str::to_owned),
-            })
-            .await
-            .unwrap_or(TaskGuardDecision::Unavailable)
-        })
-    }
-}
-
-pub(crate) struct Checks<C, T, F> {
+pub(crate) struct Checks<C, F> {
     pub(crate) credentials: C,
-    pub(crate) tasks: T,
-    pub(crate) guards: watch::Receiver<Option<Snapshot>>,
+    pub(crate) access: Arc<Access>,
+    /// Whether this node forwards model requests.
     pub(crate) active: F,
 }
 
-impl<C, T, F, R> Checks<C, T, F>
+impl<C, F, R> Checks<C, F>
 where
     C: CredentialVerifier + 'static,
-    T: TaskGuards + 'static,
     F: Fn() -> R + Send + Sync + 'static,
     R: Future<Output = bool> + Send,
 {
@@ -102,12 +102,16 @@ where
             .await?;
         let answer = match serde_json::from_slice(&bytes)? {
             Request::Verify(key) => serde_json::to_vec(&self.credentials.verify(&key).await)?,
-            Request::Guard { container, model } => {
-                serde_json::to_vec(&self.tasks.check(&container, model.as_deref()).await)?
-            }
             Request::State => {
-                let active = (self.active)().await;
-                serde_json::to_vec(&(active, self.guards.borrow().as_ref().filter(|_| active)))?
+                let models = (self.active)().await && self.access.serves_models();
+                let (origin, router) = self.access.upstreams();
+                serde_json::to_vec(&State {
+                    models,
+                    origin,
+                    router: router
+                        .filter(|_| models)
+                        .map(|router| (router.url, router.key.expose().to_owned())),
+                })?
             }
         };
         socket.write_all(&answer).await?;

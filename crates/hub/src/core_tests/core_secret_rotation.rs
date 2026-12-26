@@ -208,24 +208,34 @@ fn ai_router_credentials_rotate_while_the_extension_is_disabled() {
             .statement()
             .await
             .unwrap();
+        sql("INSERT INTO ai_router_node_keys (router_key, created_at) VALUES (?1, 't')")
+            .unwrap()
+            .bind(encrypt("fixture-node".to_owned()).await.unwrap())
+            .statement()
+            .await
+            .unwrap();
     }));
 
     let rotated = gateway(&path, &new, Some(&old));
     laravel::testing::__run(rotated.scope(async || {
         assert!(!db::extensions::is_enabled("ai-router").await.unwrap());
-        assert_eq!(reencrypt().await.unwrap(), 2);
+        assert_eq!(reencrypt().await.unwrap(), 3);
         assert_eq!(reencrypt().await.unwrap(), 0);
     }));
 
     let after = gateway(&path, &new, None);
     laravel::testing::__run(after.scope(async || {
-        let row = sql("SELECT management_key, client_key FROM ai_router_setups")
+        let row = sql("SELECT management_key, client_key, router_key FROM ai_router_setups, ai_router_node_keys")
             .unwrap()
             .select_one()
             .await
             .unwrap()
             .unwrap();
-        for (index, secret) in [(0, "fixture-management"), (1, "fixture-client")] {
+        for (index, secret) in [
+            (0, "fixture-management"),
+            (1, "fixture-client"),
+            (2, "fixture-node"),
+        ] {
             assert_eq!(
                 row.try_get::<Encrypted<String>>(index)
                     .unwrap()

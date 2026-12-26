@@ -4,14 +4,10 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-use orbit_ai_forwarder::{
-    CredentialDecision, CredentialVerifier, InstanceCredential, Pending, Snapshot,
-    TaskGuardDecision, TaskGuards,
-};
+use orbit_ai_forwarder::{Access, InstanceCredential, SealedRouter, Snapshot, Version};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
-    sync::watch,
 };
 
 use super::*;
@@ -20,56 +16,42 @@ use crate::proxy_checks::Checks;
 const GUEST: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 64, 9));
 const KEY: &str = "instance-7.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const PROOF_VALUE: &str = "fake-node-proof";
+const ROUTER_KEY: &str = "fake-router-key";
 
 fn prepare(state: &Path, clones: &Clones, proof: &str) -> anyhow::Result<UnixListener> {
     ProxyState::prepare(state, clones)?.checks(proof)
 }
 
-struct Hub;
-impl CredentialVerifier for Hub {
-    fn verify<'a>(&'a self, key: &'a InstanceCredential) -> Pending<'a, CredentialDecision> {
-        Box::pin(async move {
-            if key.expose() == KEY {
-                CredentialDecision::Verified {
-                    instance_id: 7,
-                    guarded: false,
-                }
-            } else {
-                CredentialDecision::Unknown
-            }
-        })
-    }
-}
-impl TaskGuards for Hub {
-    fn check<'a>(
-        &'a self,
-        container: &'a str,
-        model: Option<&'a str>,
-    ) -> Pending<'a, TaskGuardDecision> {
-        assert_eq!((container, model), ("instance-7", Some("test")));
-        Box::pin(async { TaskGuardDecision::Allow })
-    }
-}
-
 fn checks(
     listener: UnixListener,
-    origin: SocketAddr,
+    upstream: SocketAddr,
 ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    let access = Arc::new(Access::default());
+    let state = Snapshot {
+        version: Version {
+            hub: uuid::Uuid::nil(),
+            revision: 1,
+        },
+        origin: Some(upstream),
+        models: true,
+        router: Some(SealedRouter {
+            url: format!("http://{upstream}/router"),
+            sealed_key: ROUTER_KEY.into(),
+        }),
+        router_pending: false,
+        credentials: [(7, InstanceCredential::new(KEY.into()).digest())].into(),
+        unissued: Default::default(),
+    };
+    assert!(access.replace(state, &|sealed| Some(sealed.to_owned())));
     let checks = Checks {
-        credentials: Hub,
-        tasks: Hub,
-        guards: watch::channel(Some(Snapshot {
-            hub_credentials: true,
-            origin: Some(origin),
-            guards: Default::default(),
-        }))
-        .1,
+        credentials: Arc::clone(&access),
+        access,
         active: || std::future::ready(true),
     };
     tokio::spawn(checks.serve(listener))
 }
 
-// Only replace the bridge address and the remote NATS answers in the offline test.
+// Only replace the bridge address and the Hub's snapshot in the offline test.
 // Each agent process owns the real checks socket and revision lock.
 #[tokio::test]
 async fn proxy_job_child() {
@@ -236,8 +218,9 @@ async fn proxy_job_stream_survives_agent_restart() {
         let mut guest = send(addr, "POST /v1/responses", body, body.len()).await;
         let (mut model, _) = hub.accept().await.unwrap();
         let request = read_through(&mut model, body).await;
-        assert!(request.starts_with("POST /__orbit/ai-router/v1/responses "));
-        assert!(request.contains(PROOF_VALUE) && !request.contains(KEY));
+        assert!(request.starts_with("POST /router/v1/responses "));
+        assert!(request.contains(&format!("Bearer {ROUTER_KEY}")));
+        assert!(!request.contains(PROOF_VALUE) && !request.contains(KEY));
         model
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfirst")
             .await

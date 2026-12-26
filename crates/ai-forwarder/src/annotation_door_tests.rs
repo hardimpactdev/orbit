@@ -1,9 +1,8 @@
 //! Exercise the real bridge with a loopback Hub. The test can observe each
 //! chunk before sending the next one, so buffering either direction fails.
 use super::*;
-use http_body_util::BodyExt as _;
-use hyper::{HeaderMap, Request, body::Incoming};
-use tokio::sync::mpsc;
+use http_body_util::Full;
+use hyper::Request;
 
 const ROOT: &str = "/api/v1/annotations";
 const SCREENSHOT: &str = "/api/v1/annotations/42/screenshot";
@@ -12,31 +11,27 @@ const MIB: usize = 1024 * 1024;
 struct Door {
     bridge: Bridge,
     listener: TcpListener,
-    key: String,
 }
 
 impl Door {
+    /// The node serves no models here: the annotation routes must not depend on the AI router.
     async fn start() -> Self {
-        let hub = Arc::new(Hub::default());
-        let key = hub.key(SIBLING_A);
-        // Missing task policy denies models, but must never block annotations.
-        hub.tag(SIBLING_A, None);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let bridge =
-            Bridge::at_origin(hub, Guards::default(), listener.local_addr().unwrap()).await;
-        *bridge.sender.lock().unwrap() = format!("instance-{SIBLING_A}");
-        Self {
-            bridge,
-            listener,
-            key,
-        }
+        let access = Arc::new(Access::default());
+        let mut state = snapshot(1, &[&key(TASK, 'A')]);
+        state.models = false;
+        state.origin = Some(listener.local_addr().unwrap());
+        access.replace(state, &open);
+        let bridge = Bridge::start(access).await;
+        bridge.sent_by(TASK);
+        Self { bridge, listener }
     }
 
     async fn request(&self, method: &str, path: &str, headers: &str) -> TcpStream {
         let mut guest = TcpStream::connect(self.bridge.address).await.unwrap();
         let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer {}\r\nConnection: close\r\n{headers}\r\n",
-            self.key
+            "{method} {path} HTTP/1.1\r\nHost: bridge\r\n{}Connection: close\r\n{headers}\r\n",
+            bearer(&key(TASK, 'A'))
         );
         guest.write_all(head.as_bytes()).await.unwrap();
         guest
@@ -133,7 +128,9 @@ async fn annotation_door_routes_only_the_annotation_table() {
             "{path}"
         );
     }
-    door.bridge.snapshot.send_replace(None);
+    let mut unserved = snapshot(2, &[&key(TASK, 'A')]);
+    unserved.models = false;
+    door.bridge.access.replace(unserved, &open);
     assert!(
         answer(door.request("GET", ROOT, "").await, 503)
             .await
@@ -176,14 +173,14 @@ async fn annotation_door_strips_forged_identity_headers() {
 
 #[tokio::test]
 async fn annotation_door_sets_instance_from_the_credential() {
-    let mut door = Door::start().await;
-    door.bridge.hub.revoke(SIBLING_A);
+    let door = Door::start().await;
+    door.bridge.access.evict(TASK);
     assert!(
         answer(door.request("GET", ROOT, "").await, 401)
             .await
-            .contains("model_key_revoked")
+            .contains("invalid_model_key")
     );
-    door.key = door.bridge.hub.reissue(SIBLING_A);
+    door.bridge.access.readmit(TASK);
     let path = "/api/v1/annotations?thread_id=a%2Fb&environment_id=other";
     let guest = door.request("GET", path, "X-Orbit-Instance: 1\r\n").await;
     let mut events = door.record();
@@ -192,7 +189,7 @@ async fn annotation_door_sets_instance_from_the_credential() {
         panic!()
     };
     assert_eq!(actual, path);
-    assert_eq!(headers["x-orbit-instance"], SIBLING_A.to_string());
+    assert_eq!(headers["x-orbit-instance"], TASK.to_string());
 }
 
 async fn upload_to_limit() -> (TcpStream, mpsc::UnboundedReceiver<Event>) {
@@ -302,42 +299,4 @@ async fn annotation_door_streams_the_download() {
     let mut rest = String::new();
     guest.read_to_string(&mut rest).await.unwrap();
     assert_eq!(rest, "def");
-}
-
-#[tokio::test]
-async fn annotation_door_mac_identity_check_admits_and_refuses() {
-    let mut door = Door::start().await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    door.bridge.address = listener.local_addr().unwrap();
-    let forwarder = Forwarder::with(
-        Authentication::Seed("seed".into()),
-        "proof",
-        door.bridge.snapshot.subscribe(),
-        Arc::<Hub>::clone(&door.bridge.hub),
-    )
-    .unwrap()
-    .with_identity_check(|name| name == "instance-7");
-    tokio::spawn(forwarder.serve(listener, |_| true));
-    door.key = crate::placeholder("seed", "instance-8");
-    answer(door.request("GET", ROOT, "").await, 401).await;
-    door.key = crate::placeholder("seed", "instance-7");
-    let guest = door.request("GET", ROOT, "").await;
-    let mut events = door.record();
-    answer(guest, 200).await;
-    let Event::Head(_, headers) = received(&mut events).await else {
-        panic!()
-    };
-    assert_eq!(headers["x-orbit-instance"], "7");
-}
-
-#[tokio::test]
-async fn annotation_door_model_routes_unchanged() {
-    let hub = Arc::new(Hub::default());
-    let key = hub.key(DEFAULT);
-    hub.tag(DEFAULT, Some(&["grok"]));
-    let bridge = Bridge::start(hub, Guards::default()).await;
-    refused(&bridge.infer(DEFAULT, &key).await, 403, "model_not_allowed");
-    let list = bridge.send(DEFAULT, &key, "/v1/models").await;
-    ok(&list);
-    assert_eq!(list.1, r#"{"data":[{"id":"grok"}]}"#);
 }

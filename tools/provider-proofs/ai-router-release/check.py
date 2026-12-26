@@ -56,8 +56,8 @@ LEVELS = {
 }
 # What Codex puts on the wire for the levels it does not send by name.
 CODEX_WIRE = {'ultra': 'max', 'persistent': 'disabled'}
-# The list and the field each CLI reads its model IDs from. `crates/ai-forwarder/src/http.rs`
-# filters the first two, and the Gemini API names a model `models/<id>`.
+# The list and the field each CLI reads its model IDs from. The node forwarder passes each list
+# on as it is, and the Gemini API names a model `models/<id>`.
 LISTING = {'claude': ('data', 'id'), 'codex': ('models', 'slug'),
            'antigravity': ('models', 'name'), 'grok': ('data', 'id')}
 # Everything is on loopback. These bounds keep a hanging candidate inside check.sh's limit.

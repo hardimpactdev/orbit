@@ -41,6 +41,8 @@ pub use orbit_hub_websockets::api::websockets;
 #[cfg(test)]
 mod ai_router_credentials_tests;
 #[cfg(test)]
+mod ai_router_nodes_tests;
+#[cfg(test)]
 mod annotation_screenshot_tests;
 #[cfg(test)]
 mod annotations_tests;
@@ -104,7 +106,6 @@ pub(crate) fn operation(method: &Method, uri: &str) -> Option<&'static Operation
 
 /// Registers `/health`, the peer-authenticated API and MCP, and the GitHub App callbacks.
 pub fn routes(route: &mut Router) {
-    crate::model_forwarder::routes(route);
     let mut operations = Vec::new();
     let mut api = Api::new(route, &mut operations, "");
     api.get("hub:health", "/health", async || {

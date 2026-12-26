@@ -215,7 +215,8 @@ pub fn issue_node_key() -> (String, String) {
 /// What a node's agent may publish and subscribe to: pull, acknowledge (and send progress for) its
 /// own orders, publish its own receipts and observations, put its own presence and state keys
 /// ([`orbit_proto::kv`]), receive replies on its own inbox and the Gateway's calls on its own `.rpc` subject, and ask the
-/// Gateway for its bulk certificate and tickets ([`orbit_proto::bulk`]). A node can request its model guard snapshot, its Instances' AI Router credentials and receive committed guard updates.
+/// Gateway for its bulk certificate and tickets ([`orbit_proto::bulk`]). A node can request its model access state and its Instances' AI Router credentials, and
+/// receives the changes to that state.
 /// Nothing else: no other node's orders, no object bucket, no order publish, no stream changes, and
 /// no JetStream read API on any bucket, as the server sends a read's answer to whatever reply subject a request names.
 pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<String>, Vec<String>) {
@@ -239,18 +240,16 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
     ];
     publish.push(subject::object_read(prefix, node));
     publish.push(orbit_proto::egress::request(prefix, node));
-    publish.push(orbit_ai_forwarder::snapshot_subject(prefix, node));
-    publish.push(orbit_ai_forwarder::task_guard_subject(prefix, node));
+    publish.push(orbit_ai_forwarder::access_subject(prefix, node));
     publish.push(orbit_ai_forwarder::credential_subject(prefix, node));
-    publish.push(orbit_ai_forwarder::activation_subject(prefix, node));
     let mut subscribe = vec![
         format!("{}.>", subject::inbox(node)),
         subject::rpc(prefix, node),
         orbit_proto::managed::changed_subject(prefix, node),
         orbit_proto::conn::inventory_changed(prefix),
         orbit_proto::egress::updates(prefix, node),
-        orbit_ai_forwarder::guard_subject(prefix, node),
-        orbit_ai_forwarder::activation_changed(prefix),
+        orbit_ai_forwarder::access_updates(prefix, node),
+        orbit_ai_forwarder::access_changed(prefix),
     ];
     if websocket {
         publish.push(orbit_proto::websocket_apps::snapshot_subject(prefix, node));
@@ -1765,6 +1764,7 @@ mod unit_tests {
         assert!(publish.contains(&json!("alt.agent.a.schedule_runs")));
         assert!(publish.contains(&json!("alt.agent.a.power")));
         assert!(publish.contains(&json!("alt.agent.a.ai_router_credential")));
+        assert!(publish.contains(&json!("alt.agent.a.model_access")));
         assert!(publish.contains(&json!("alt.agent.a.egress_policy")));
         assert_eq!(
             subscribe,
@@ -1774,8 +1774,8 @@ mod unit_tests {
                 json!("alt.agent.a.managed.changed"),
                 json!("alt.conn.inventory_changed"),
                 json!("$KV.alt_egress_policy.a"),
-                json!("$KV.alt_ai_router_guards.a"),
-                json!("alt.model_forwarding.changed")
+                json!("alt.agent.a.model_access_updates"),
+                json!("alt.model_access.changed")
             ]
         );
         // One answer per received request, with room for the longest supported call. No inbox publish.

@@ -80,9 +80,7 @@ async fn queued_task_edit_restart_after_binding_resends_the_edited_first_turn(_a
     tasks_store::reserve_queued(id).await.unwrap();
 
     // The copy is ready and bound; the Gateway stops before it hands the first turn to Conn.
-    crate::lifecycle::bind_claimed(id, INSTANCE, "{}")
-        .await
-        .unwrap();
+    crate::lifecycle::bind_claimed(id, INSTANCE).await.unwrap();
     let group = tasks::find(id).await.unwrap();
     assert_eq!(group.status, "running");
     assert!(group.attention.is_none());
@@ -123,7 +121,7 @@ async fn a_running_task_with_an_instance_and_no_workflow_is_flagged_and_task_sta
         .unwrap();
     // A normal running task with its workflow.
     let normal = task("todo", "task-2-copy").await;
-    crate::lifecycle::bind_claimed(normal, INSTANCE + 1, "{}")
+    crate::lifecycle::bind_claimed(normal, INSTANCE + 1)
         .await
         .unwrap();
     store::save(normal, &{
@@ -200,7 +198,7 @@ async fn task_start_records_the_task_id_as_its_operation_input(_app: Application
 
 /// The AI Router is set up, so a task Instance on a Linux app-dev node needs its own Hub-issued credential.
 async fn ai_router_configured() {
-    tasks_store::sql("INSERT INTO ai_router_setups (id, client_key) VALUES (1, 'sealed')")
+    tasks_store::sql("INSERT INTO ai_router_setups (id) VALUES (1)")
         .unwrap()
         .statement()
         .await
@@ -214,7 +212,6 @@ async fn issue(host: &dyn Host, id: i64) {
         .unwrap();
     let decision = format!("{decision:?}");
     assert!(decision.starts_with("Issued"), "{decision}");
-    assert!(decision.contains("guarded: true"), "{decision}");
 }
 
 async fn credentials_sql(statement: &'static str) {
@@ -228,9 +225,7 @@ async fn credentials_sql(statement: &'static str) {
 /// A bound task whose pending first turn waits for its Instance's credential, and the turn's saved request ID.
 async fn bound() -> (i64, Uuid) {
     let id = task("todo", NAME).await;
-    crate::lifecycle::bind_claimed(id, INSTANCE, "{}")
-        .await
-        .unwrap();
+    crate::lifecycle::bind_claimed(id, INSTANCE).await.unwrap();
     (id, pending(id).await.0)
 }
 
@@ -254,11 +249,6 @@ async fn a_first_turn_waits_for_the_instance_credential_and_its_retry_sends_it(_
     let host = fake.host();
     ai_router_configured().await;
     let (id, request_id) = bound().await;
-    // The guard tag landed before the node fetched a credential: a guarded record with no credential.
-    credentials_sql(
-        "INSERT INTO ai_router_instance_credentials (instance_id, guarded, updated_at) VALUES (41, 1, 'now')",
-    )
-    .await;
 
     // A restart recovers the saved first turn, which is refused before it reaches Conn.
     reconcile(&host).await.unwrap();
@@ -374,27 +364,6 @@ async fn a_task_instance_with_its_own_credential_dispatches_its_first_turn(_app:
     assert!(tasks::find(id).await.unwrap().attention.is_none());
 }
 
-#[laravel::test(app = app)]
-async fn a_restricted_task_instance_whose_credential_lost_its_guard_tag_cannot_dispatch(
-    _app: Application,
-) {
-    let fake = fake("awake").await;
-    let host = fake.host();
-    ai_router_configured().await;
-    let (id, request_id) = bound().await;
-    issue(&*host, INSTANCE).await;
-    // An untagged container could reach every model: a restricted task Instance must carry the guard tag.
-    credentials_sql("UPDATE ai_router_instance_credentials SET guarded = 0 WHERE instance_id = 41")
-        .await;
-
-    let refused = dispatch_inner(&*host, Some(&host), id, None)
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(refused.code, "ai_router.credential_mismatch");
-    held(&fake, id, request_id, "credential_mismatch ").await;
-}
-
 /// The task's `turn_failed` message.
 async fn turn_failed(id: i64) -> String {
     let attention = tasks::find(id).await.unwrap().attention.expect("flagged");
@@ -496,7 +465,7 @@ async fn queued_task_edit_final_fence_rechecks_lint_before_first_turn(_app: Appl
         .statement()
         .await
         .unwrap();
-    let refused = crate::lifecycle::bind_claimed(id, INSTANCE, "{}")
+    let refused = crate::lifecycle::bind_claimed(id, INSTANCE)
         .await
         .unwrap_err();
     assert_eq!((refused.status, refused.code), (422, "tasks.brief_invalid"));
@@ -532,9 +501,7 @@ async fn queued_task_edit_final_fence_rechecks_lint_before_first_turn(_app: Appl
     .await
     .unwrap_err();
     assert_eq!(stale.code, "tasks.brief_review_stale");
-    crate::lifecycle::bind_claimed(id, INSTANCE, "{}")
-        .await
-        .unwrap();
+    crate::lifecycle::bind_claimed(id, INSTANCE).await.unwrap();
     assert_eq!(tasks::find(id).await.unwrap().status, "running");
     let (_, prompt) = pending(id).await;
     assert!(prompt.contains("Implement the requested work."), "{prompt}");
@@ -545,9 +512,7 @@ async fn brief_review_running_task_recovery_needs_no_fresh_approval(_app: Applic
     let fake = fake("awake").await;
     let host = fake.host();
     let id = queued_task().await;
-    crate::lifecycle::bind_claimed(id, INSTANCE, "{}")
-        .await
-        .unwrap();
+    crate::lifecycle::bind_claimed(id, INSTANCE).await.unwrap();
     assert_eq!(
         tasks::update(id, &json!({"title":"Late"}))
             .await
@@ -682,51 +647,6 @@ async fn requested_start() -> i64 {
     id
 }
 
-#[laravel::test(app = app)]
-async fn task_family_quota_retry_keeps_the_waiting_allowlist_across_promotion(_app: Application) {
-    use crate::lifecycle::{Start, start};
-    use orbit_extension::INSTANCE_TASK_CAPACITY_REACHED;
-
-    let id = task("todo", NAME).await;
-    let fake = fake("awake").await;
-    *fake.clone_refusal.lock().unwrap() = Some(Refusal::conflict(
-        INSTANCE_TASK_CAPACITY_REACHED,
-        "No free slots.",
-    ));
-    wake_tests::catalog("pin").await;
-    crate::roles::set_project(
-        1,
-        &json!({"implementer":{"provider_instance_id":"codex","model":"astra"}}),
-    )
-    .await
-    .unwrap();
-    let models = ["gpt-6.3-astra", "claude-opus-5-5"];
-    let quota = || Start::parse(br#"{"max_requests":12}"#).unwrap();
-    let fixed = Start::parse(json!({"allowed_models":models}).to_string().as_bytes()).unwrap();
-    for (request, limit) in [(fixed, None), (quota(), Some(12))] {
-        start(fake.host(), id, request).await.unwrap();
-        let op = fake.operation_inputs().last().unwrap().0;
-        let done = fake.settle(op).await.unwrap();
-        assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
-        let binding = tasks_store::start_record(id).await.unwrap().unwrap();
-        assert_eq!(binding.instance_id, None);
-        assert_eq!(
-            binding.waiting.unwrap().code,
-            INSTANCE_TASK_CAPACITY_REACHED
-        );
-        let policy: Value = serde_json::from_str(&binding.start_policy.unwrap()).unwrap();
-        assert_eq!(policy["allowed_models"], json!(models));
-        assert_eq!(policy["max_requests"], json!(limit));
-    }
-
-    wake_tests::catalog("clear").await;
-    let denied = start(fake.host(), id, quota()).await.unwrap_err();
-    assert_eq!(denied.code, "validation_failed");
-    assert!(denied.message.contains("gpt-6.10-astra"));
-    assert_eq!(fake.clone_calls(), 2);
-    assert!(fake.targets.lock().unwrap().is_empty());
-}
-
 /// Resumes the task's requested start, whose copy core holds until `gate` is notified and then refuses with a `503`
 /// that would schedule an automatic retry, and returns once the attempt is mid-clone.
 async fn attempt_mid_clone(
@@ -760,19 +680,16 @@ async fn fencing_a_stale_attempt_binds_nothing_and_the_owning_attempt_binds(_app
     assert_ne!(owner.owner, stale.owner);
 
     // The older attempt's copy came back late: it binds, flags and queues nothing.
-    let refused = crate::lifecycle::bind(id, INSTANCE, "{}", &stale)
+    let refused = crate::lifecycle::bind(id, INSTANCE, &stale)
         .await
         .unwrap_err();
     assert_eq!(refused.code, crate::lifecycle::ATTEMPT_SUPERSEDED);
     assert_eq!(tasks::find(id).await.unwrap().status, "todo");
     let binding = tasks_store::task_instance(id).await.unwrap().unwrap();
     assert_eq!(binding.instance_id, None);
-    assert_eq!(tasks_store::applied_policy(id).await.unwrap(), None);
     assert!(store::workflow(id).await.unwrap().is_none());
 
-    crate::lifecycle::bind(id, INSTANCE, "{}", &owner)
-        .await
-        .unwrap();
+    crate::lifecycle::bind(id, INSTANCE, &owner).await.unwrap();
     assert_eq!(tasks::find(id).await.unwrap().status, "running");
     pending(id).await;
 }
@@ -818,7 +735,7 @@ async fn fencing_a_recreated_reservation_never_matches_an_older_attempt(_app: Ap
             .await
             .unwrap()
     );
-    let refused = crate::lifecycle::bind(id, INSTANCE, "{}", &stale)
+    let refused = crate::lifecycle::bind(id, INSTANCE, &stale)
         .await
         .unwrap_err();
     assert_eq!(refused.code, crate::lifecycle::ATTEMPT_SUPERSEDED);
@@ -830,9 +747,7 @@ async fn fencing_a_recreated_reservation_never_matches_an_older_attempt(_app: Ap
             .instance_id,
         None
     );
-    crate::lifecycle::bind(id, INSTANCE, "{}", &owner)
-        .await
-        .unwrap();
+    crate::lifecycle::bind(id, INSTANCE, &owner).await.unwrap();
 }
 
 #[laravel::test(app = app)]
@@ -845,7 +760,7 @@ async fn fencing_a_cancel_invalidates_the_running_attempt(_app: Application) {
             .await
             .unwrap()
     );
-    let refused = crate::lifecycle::bind(id, INSTANCE, "{}", &attempt)
+    let refused = crate::lifecycle::bind(id, INSTANCE, &attempt)
         .await
         .unwrap_err();
     assert_eq!(refused.code, crate::lifecycle::ATTEMPT_SUPERSEDED);
@@ -989,7 +904,7 @@ async fn queued_task_edit_missing_objectives_cannot_be_edited_or_bound(_app: App
         .statement()
         .await
         .unwrap();
-    let refusal = crate::lifecycle::bind_claimed(id, INSTANCE, "{}")
+    let refusal = crate::lifecycle::bind_claimed(id, INSTANCE)
         .await
         .unwrap_err();
     assert_eq!(refusal.code, "validation_failed");

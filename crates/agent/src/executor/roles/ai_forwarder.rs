@@ -43,14 +43,8 @@ pub(crate) fn has_app_dev(s: &Settings) -> bool {
         .any(|role| role == "app-dev")
 }
 
-/// Start following immediately on an already configured development node.
-pub(crate) fn initially_enabled(s: &Settings) -> bool {
-    has_app_dev(s) && enabled(s)
-}
-
 /// Called under the role lock, including when app-dev is removed locally.
 pub(crate) fn disable(ctx: &Context) -> Result<(), String> {
-    ctx.model_forwarding.send_replace(false);
     save(&ctx.roles, Activation::Disabled)
 }
 
@@ -68,37 +62,18 @@ pub(crate) fn reconcile(
     ctx: &Context,
     desired: &watch::Receiver<Activation>,
 ) -> Result<(), String> {
-    reconcile_with(ctx, desired, sync_bridge, instance::sync_model_forwarding)
-}
-
-pub(crate) fn reconcile_with(
-    ctx: &Context,
-    desired: &watch::Receiver<Activation>,
-    bridge: impl FnOnce(&Settings) -> Result<bool, String>,
-    instances: impl FnOnce(&Context) -> Result<(), String>,
-) -> Result<(), String> {
     let sync_instances = {
         let _lock = role::lock(&ctx.roles)?;
         let s = &ctx.roles.effective();
         if !has_app_dev(s) {
             return disable(ctx);
         }
-        let activation = *desired.borrow();
-        save(s, activation)?;
-        let bridge_result = bridge(s);
-        // Publish the saved marker before waiting on any Instance. Hold both locks
-        // so a late host setup cannot undo a newer disable or app-dev removal.
-        let latest = desired.borrow();
-        let enabled = matches!(
-            (activation, *latest),
-            (Activation::Enabled, Activation::Enabled)
-        );
-        ctx.model_forwarding
-            .send_if_modified(|active| std::mem::replace(active, enabled) != enabled);
-        bridge_result?
+        // The marker is saved before waiting on any Instance.
+        save(s, *desired.borrow())?;
+        sync_bridge(s)?
     };
     if sync_instances {
-        instances(ctx)?;
+        instance::sync_model_forwarding(ctx)?;
     }
     Ok(())
 }
@@ -121,11 +96,8 @@ mod tests {
         // Even if a stale marker somehow existed on a non-app-dev node, reconcile removes it.
         save(&s, Activation::Enabled).unwrap();
         assert!(enabled(&s));
-        assert!(!initially_enabled(&s));
-        ctx.model_forwarding.send_replace(true);
         reconcile(&ctx, &desired).unwrap();
         assert!(!enabled(&s));
-        assert!(!*ctx.model_forwarding.borrow());
 
         let _ = std::fs::remove_dir_all(&s.state);
     }

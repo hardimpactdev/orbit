@@ -319,9 +319,7 @@ async fn base_recheck_records_a_default_branch_advance_and_notes_it_in_the_first
 
     let (base, _, attempt) = run(&fake, id, None).await;
     let base = base.unwrap();
-    bind_base(id, INSTANCE, "{}", &attempt, &base)
-        .await
-        .unwrap();
+    bind_base(id, INSTANCE, &attempt, &base).await.unwrap();
 
     assert_eq!(
         store::actual_base(id).await.unwrap(),
@@ -357,7 +355,7 @@ async fn base_recheck_exact_match_binds_with_no_drift_note(_app: Application) {
     reports(&fake, &copy(Some(HEAD)));
 
     let (base, _, attempt) = run(&fake, id, None).await;
-    bind_base(id, INSTANCE, "{}", &attempt, &base.unwrap())
+    bind_base(id, INSTANCE, &attempt, &base.unwrap())
         .await
         .unwrap();
     assert_eq!(
@@ -432,7 +430,7 @@ async fn base_recheck_mac_matching_template_records_it_at_bind(_app: Application
     reports(&fake, &mac_copy("nick", Some("nick-vm"), Some(HEAD)));
 
     let (base, _, attempt) = run(&fake, id, Some(&nick())).await;
-    bind_base(id, INSTANCE, "{}", &attempt, &base.unwrap())
+    bind_base(id, INSTANCE, &attempt, &base.unwrap())
         .await
         .unwrap();
     assert_eq!(
@@ -451,9 +449,7 @@ async fn base_recheck_no_provenance_binds_without_a_starting_commit(_app: Applic
     let (base, _, attempt) = run(&fake, id, None).await;
     let base = base.unwrap();
     assert_eq!(base, ActualBase::default());
-    bind_base(id, INSTANCE, "{}", &attempt, &base)
-        .await
-        .unwrap();
+    bind_base(id, INSTANCE, &attempt, &base).await.unwrap();
     assert_eq!(store::actual_base(id).await.unwrap(), (None, None));
     assert!(!saved_workflow(id).await.contains("Base drift"));
     assert_eq!(store::get(id).await.unwrap().unwrap().status, "running");

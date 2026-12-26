@@ -46,15 +46,12 @@ impl Pair {
                 let mut request = String::new();
                 socket.read_to_string(&mut request).await.unwrap();
                 let result = if request == "\"State\"" {
-                    let guards = models.then(
-                        || serde_json::json!({"origin":origin,"guards":{"revision":1,"models":{}}}),
-                    );
-                    serde_json::to_string(&(models, guards)).unwrap()
-                } else if request == r#"{"Verify":"instance-7.original"}"# {
-                    r#"{"decision":"verified","instance_id":7,"guarded":false}"#.into()
+                    let router = models.then(|| (format!("http://{origin}/router"), "node-key"));
+                    serde_json::json!({"models": models, "origin": origin, "router": router})
+                        .to_string()
                 } else {
-                    assert!(request.contains("\"Guard\""));
-                    r#"{"decision":"allow"}"#.into()
+                    assert_eq!(request, r#"{"Verify":"instance-7.original"}"#);
+                    r#"{"Admitted":7}"#.into()
                 };
                 socket.write_all(result.as_bytes()).await.unwrap();
             }
@@ -178,7 +175,9 @@ async fn stream_across_replacement(model: bool) {
     };
     let (mut upstream, request) = pair.upstream().await;
     if model {
-        assert!(request.starts_with("POST /__orbit/ai-router/v1/messages "));
+        assert!(request.starts_with("POST /router/v1/messages "));
+        assert!(request.contains("x-api-key: node-key\r\n"));
+        assert!(!request.contains("original") && !request.contains("signed"));
         let mut body = [0; 13];
         upstream.read_exact(&mut body).await.unwrap();
     } else {

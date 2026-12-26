@@ -4,9 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-guard-store = []
-
 [dependencies]
 anyhow.workspace = true
 async-nats.workspace = true
@@ -23,6 +20,9 @@ sha2 = "0.10"
 tokio = { workspace = true, features = ["sync"] }
 toml_edit = "0.22"
 tracing.workspace = true
+uuid.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
+orbit-http = { path = "../http" }
 orbit-http1-server = { path = "../http1-server" }
 
 [dev-dependencies]

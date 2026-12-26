@@ -740,11 +740,14 @@ fn migrated_database() -> Vec<u8> {
     std::fs::read(path).unwrap()
 }
 
-/// The migrations that give the Hub's and Tasks' records their present names.
+/// The migrations that give the Hub's and Tasks' records their present names, and the ones after them that take records
+/// away an earlier release reads.
 #[cfg(test)]
-const PRESENT_NAMES: [&str; 2] = [
+const PRESENT_NAMES: [&str; 4] = [
     "2026_12_26_120000_hub_release_names",
     "2026_12_26_950000_fold_factory_tables",
+    "2026_12_26_160000_node_router_keys",
+    "2026_12_26_960000_drop_start_policies",
 ];
 
 /// Migrates as the release before [`PRESENT_NAMES`] did, through the same migrations. Until [`to_present_names`], another

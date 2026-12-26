@@ -183,6 +183,38 @@ const UNFOLD_FACTORY_TABLES: [&str; 13] = [
     "ALTER TABLE factory_project_settings DROP COLUMN updated_at",
 ];
 
+/// Undoes `2026_12_26_960000_drop_start_policies`. No start keeps a policy: the earlier release reads an Instance
+/// without one as started before policies were recorded. The queue keeps `start_policy` in its place, since that release
+/// copies whole rows into it.
+const RESTORE_START_POLICIES: [&str; 10] = [
+    "DROP VIEW task_starts",
+    "ALTER TABLE task_instances ADD COLUMN start_policy TEXT",
+    "ALTER TABLE task_instances ADD COLUMN applied_policy TEXT",
+    "ALTER TABLE task_retries ADD COLUMN start_policy TEXT",
+    "ALTER TABLE task_start_queue RENAME TO task_start_queue_without_policy",
+    "CREATE TABLE task_start_queue (
+        task_id INTEGER PRIMARY KEY REFERENCES tasks (id) ON DELETE CASCADE,
+        name TEXT NOT NULL UNIQUE,
+        start_requested_at TEXT NOT NULL,
+        start_policy TEXT,
+        waiting_code TEXT,
+        waiting_message TEXT,
+        waiting_since TEXT,
+        queued_at TEXT
+    )",
+    "INSERT INTO task_start_queue
+     SELECT task_id, name, start_requested_at, NULL, waiting_code, waiting_message, waiting_since, queued_at
+     FROM task_start_queue_without_policy",
+    "DROP TABLE task_start_queue_without_policy",
+    "UPDATE task_instances SET applied_policy = 'default' WHERE instance_id IS NOT NULL",
+    "CREATE VIEW task_starts AS
+         SELECT task_id, name, start_requested_at, start_policy, waiting_code, waiting_message, waiting_since,
+                queued_at, instance_id, host, slot_taken_at, 1 AS reserved FROM task_instances
+         UNION ALL
+         SELECT task_id, name, start_requested_at, start_policy, waiting_code, waiting_message, waiting_since,
+                queued_at, NULL, NULL, NULL, 0 FROM task_start_queue",
+];
+
 #[derive(Debug)]
 struct Tasks;
 
@@ -485,10 +517,16 @@ impl Extension for Tasks {
     }
 
     fn undo_migrations(&self) -> &'static [(&'static str, &'static [&'static str])] {
-        &[(
-            "2026_12_26_950000_fold_factory_tables",
-            &UNFOLD_FACTORY_TABLES,
-        )]
+        &[
+            (
+                "2026_12_26_950000_fold_factory_tables",
+                &UNFOLD_FACTORY_TABLES,
+            ),
+            (
+                "2026_12_26_960000_drop_start_policies",
+                &RESTORE_START_POLICIES,
+            ),
+        ]
     }
 
     fn services(&self, services: &mut Registrar) {
@@ -1000,7 +1038,7 @@ async fn model_set_route(
     let Json(body) = body.map_err(|e| validation(e.body_text()))?;
     let input = roles::SetInput::parse(&body)?;
     let _lock = host.try_lock(SLUG, &task.to_string())?;
-    Ok(data(roles::set(&*host, task, role, input).await?))
+    Ok(data(roles::set(task, role, input).await?))
 }
 
 async fn resolve_conflicts_route(
@@ -1509,21 +1547,15 @@ mod tests {
         let t2 = t1 + chrono::Duration::seconds(5);
         let t3 = t1 + chrono::Duration::seconds(10);
 
-        store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "full", None, t1)
+        store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "full", t1)
             .await
             .unwrap();
-        store::wait_linux_capacity(b, INSTANCE_TASK_CAPACITY_REACHED, "full", None, t2)
+        store::wait_linux_capacity(b, INSTANCE_TASK_CAPACITY_REACHED, "full", t2)
             .await
             .unwrap();
-        store::wait(
-            seed_wait,
-            "instance.default_seed_in_flight",
-            "seed",
-            None,
-            t1,
-        )
-        .await
-        .unwrap();
+        store::wait(seed_wait, "instance.default_seed_in_flight", "seed", t1)
+            .await
+            .unwrap();
 
         assert_eq!(store::linux_queued_starts().await.unwrap(), vec![a, b]);
         assert!(store::has_linux_queued_starts().await.unwrap());
@@ -1544,7 +1576,7 @@ mod tests {
                 .scalar()
                 .await
                 .unwrap();
-        store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "still full", None, t3)
+        store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "still full", t3)
             .await
             .unwrap();
         let after_a: Option<String> =
@@ -1704,7 +1736,7 @@ mod tests {
                 .unwrap()
         };
         let before = queued_at(b).await;
-        store::requeue(b, "instance.vm_limit_reached", "full", None, now)
+        store::requeue(b, "instance.vm_limit_reached", "full", now)
             .await
             .unwrap();
         assert_eq!(queued_at(b).await, before);

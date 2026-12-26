@@ -446,8 +446,7 @@
               "api/ai-router/model-release",
               "api/ai-router/account-enable",
               "api/ai-router/account-disable",
-              "api/ai-router/usage",
-              "api/ai-router/task-guard"
+              "api/ai-router/usage"
             ]
           },
           {

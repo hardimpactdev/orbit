@@ -181,7 +181,6 @@ async fn summaries_match_full_rows_for_both_access_levels(_app: Application) {
         todo,
         orbit_extension::INSTANCE_TASK_CAPACITY_REACHED,
         "Queued",
-        None,
         now,
     )
     .await
@@ -189,7 +188,7 @@ async fn summaries_match_full_rows_for_both_access_levels(_app: Application) {
     let blocked = seed(1, "todo", None, TaskMode::Automated).await;
     store::reserve_instance(blocked, "blocked").await.unwrap();
     store::request_start(blocked, now).await.unwrap();
-    store::wait(blocked, dependencies::BLOCKED, "Waiting", None, now)
+    store::wait(blocked, dependencies::BLOCKED, "Waiting", now)
         .await
         .unwrap();
     dependencies::set(blocked, &[running]).await.unwrap();

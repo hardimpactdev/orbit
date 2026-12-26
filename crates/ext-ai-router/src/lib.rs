@@ -7,30 +7,66 @@ mod collector;
 mod command;
 mod compatibility;
 mod credentials;
-mod forwarding;
 mod grpc;
 mod lifecycle;
+mod node_access;
 mod quota;
+mod router_keys;
 mod runtime;
 mod snapshot;
 pub mod store;
-mod task_guard;
 pub use catalog::{resolve_model_family, task_model_family};
 pub use credentials::InstanceCredentials;
 #[cfg(feature = "test-fixtures")]
 pub use snapshot::SnapshotFixture;
-pub use task_guard::TaskPolicy;
+
+use std::time::Duration;
 
 use futures::future::BoxFuture;
-use laravel::{container::Registrar, db::Migrations};
+use laravel::{
+    container::{Inject, Registrar},
+    db::Migrations,
+};
 use orbit_extension::{
     Api, ApprovedModel, ApprovedModels, EncryptedColumn, EncryptedTable, Extension, Host,
-    HostResult, Registry,
+    HostResult, Registry, ScheduledWork,
 };
 
 const SLUG: &str = "ai-router";
 
 laravel::db::migrations!(fn ai_router_migrations = "database/migrations");
+
+/// Puts back what an earlier release reads to decide which Instances need a model guard: the restricted task Instances.
+/// Their guards themselves were never deleted from the broker. The nodes' own router keys stay valid at the router until
+/// its operator removes them, since the earlier release knows no node keys.
+const GUARDED_INSTANCES: [&str; 5] = [
+    "ALTER TABLE ai_router_instance_credentials
+     ADD COLUMN guarded INTEGER NOT NULL DEFAULT 0 CHECK (guarded IN (0, 1))",
+    "UPDATE ai_router_instance_credentials SET guarded = 1
+     WHERE instance_id IN (SELECT instance_id FROM instance_restricted_guests)",
+    "CREATE TABLE ai_router_guarded_instances (instance_id INTEGER PRIMARY KEY)",
+    "INSERT INTO ai_router_guarded_instances (instance_id) SELECT instance_id FROM instance_restricted_guests",
+    "DROP TABLE ai_router_node_keys",
+];
+
+async fn host() -> HostResult<Inject<dyn Host>> {
+    laravel::resolve::<dyn Host>()
+        .await
+        .map_err(lifecycle::database_error)
+}
+
+/// Brings the router's node keys up to date in the background: the router can take seconds to answer, or be away, and
+/// nothing waits for it.
+async fn reconcile_keys(host: Inject<dyn Host>) -> HostResult<()> {
+    if node_access::configured(&*host).await? {
+        laravel::task::spawn(async move {
+            if let Err(error) = router_keys::reconcile(&*host).await {
+                tracing::warn!(code = error.code, "AI Router node keys not up to date");
+            }
+        });
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 struct AiRouter;
@@ -75,11 +111,6 @@ impl Extension for AiRouter {
         );
         route.http_only("ai-router:model:release");
         route.post(
-            "ai-router:task-guard",
-            "/ai-router/task-guard",
-            task_guard::route,
-        );
-        route.post(
             "ai-router:account:enable",
             "/ai-router/accounts/{account}/enable",
             api::enable,
@@ -97,27 +128,44 @@ impl Extension for AiRouter {
         route.http_only("ai-router:collector:snapshot");
     }
 
-    fn node_routes(&self, router: &mut laravel::routing::Router) {
-        forwarding::routes(router);
+    fn teardown_instance(&self, instance_id: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            let host = host().await?;
+            InstanceCredentials::revoke(&*host, instance_id).await
+        })
     }
 
-    fn teardown_instance(&self, instance_id: i64) -> BoxFuture<'_, HostResult<()>> {
-        Box::pin(task_guard::teardown(instance_id))
+    fn node_removed<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        // Deleting the node's record already took its key from it. The router deletes the key next.
+        Box::pin(async { reconcile_keys(host().await?).await })
+    }
+
+    fn node_converged<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        // A node that got or lost `app-dev` starts or stops running Instances.
+        Box::pin(async { node_access::announce(&*host().await?).await })
+    }
+
+    fn scheduled_work(&self) -> &'static [ScheduledWork] {
+        // A key the router could not take or delete when it changed, or that someone changed there.
+        const {
+            &[ScheduledWork {
+                period: Duration::from_mins(5),
+                tick: || Box::pin(async { router_keys::reconcile(&*host().await?).await }),
+            }]
+        }
     }
 
     fn services(&self, services: &mut Registrar) {
         services.instance(runtime::Collector::default());
-        services.instance(forwarding::Relay::default());
-        services.instance(forwarding::GuardResponder::default());
+        services.instance(node_access::Responder::default());
         #[cfg(feature = "test-fixtures")]
-        services.instance(orbit_hub_core::testing::CredentialFixture {
-            answer: |host, node, payload| {
-                Box::pin(forwarding::credential_decision(
-                    host,
-                    node,
-                    payload,
-                    forwarding::CredentialScope::All,
-                ))
+        services.instance(orbit_hub_core::testing::AiRouterFixture {
+            credential: |host, node, payload| {
+                Box::pin(node_access::credential_decision(host, node, payload))
+            },
+            state: |host, node| Box::pin(node_access::current_state(host, node)),
+            ensure_key: |host, node| {
+                Box::pin(async move { router_keys::ensure(host, node).await.map(drop) })
             },
             reissue: |host, id| Box::pin(InstanceCredentials::reissue(host, id)),
         });
@@ -140,22 +188,29 @@ impl Extension for AiRouter {
 
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async {
-            let host = laravel::resolve::<dyn Host>()
-                .await
-                .map_err(lifecycle::database_error)?;
+            let host = host().await?;
             let collector = laravel::resolve::<runtime::Collector>()
                 .await
                 .map_err(lifecycle::database_error)?;
-            let responder = laravel::resolve::<forwarding::GuardResponder>()
+            let responder = laravel::resolve::<node_access::Responder>()
                 .await
                 .map_err(lifecycle::database_error)?;
-            let forwarding = responder.reconcile(host.clone()).await;
-            forwarding.and(collector.reconcile(&*host).await)
+            let nodes = async {
+                responder.start(&host).await?;
+                node_access::announce(&*host).await?;
+                reconcile_keys(host.clone()).await
+            }
+            .await;
+            nodes.and(collector.reconcile(&*host).await)
         })
     }
 
     fn migrations(&self) -> Migrations {
         ai_router_migrations()
+    }
+
+    fn undo_migrations(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[("2026_12_26_160000_node_router_keys", &GUARDED_INSTANCES)]
     }
 
     fn encrypted_tables(&self) -> &'static [EncryptedTable] {
@@ -171,6 +226,10 @@ impl Extension for AiRouter {
                 EncryptedTable::new(
                     "ai_router_instance_credentials",
                     &[EncryptedColumn::Text("credential")],
+                ),
+                EncryptedTable::new(
+                    "ai_router_node_keys",
+                    &[EncryptedColumn::Text("router_key")],
                 ),
             ]
         }

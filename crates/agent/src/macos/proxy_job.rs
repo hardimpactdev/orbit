@@ -241,18 +241,18 @@ fn services(dir: &Path) -> anyhow::Result<Forwarder> {
     let agent = Agent(dir.join(CHECKS));
     let owners = dir.to_owned();
     let dir = dir.to_owned();
-    Ok(Forwarder::bridge(agent.clone(), agent.clone(), move || {
+    Ok(Forwarder::new(agent.clone(), move || {
         let (agent, dir) = (agent.clone(), dir.clone());
         Box::pin(async move {
-            let (models, guards) = agent.state().await?;
+            let state = agent.state().await?;
             let proof = tokio::task::spawn_blocking(move || read_proof(&dir))
                 .await
                 .ok()?
                 .ok()?;
             Some(BridgeState {
-                models,
-                guards,
-                origin: None,
+                models: state.models,
+                router: state.router,
+                origin: state.origin,
                 proof,
             })
         })
