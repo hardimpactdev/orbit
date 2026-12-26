@@ -1485,6 +1485,62 @@ fn overlays_keep_device_shown_and_each_thread_hands_it_its_owner(cx: &mut TestAp
     );
 }
 
+/// Deleting a thread forgets the Remote Control screen it opened, and only its own: not that of
+/// the same thread id on another environment.
+#[gpui_kit::test]
+fn a_deleted_threads_remote_control_screen_is_forgotten(cx: &mut TestAppContext) {
+    use conn_state::{PanelOwner, RightPanelTab};
+
+    let (window, app) = mount_two_thread_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-selected", cx);
+            app.select_right_panel_tab(RightPanelTab::Device, cx);
+        })
+    });
+    render_frames(cx, window);
+    // Its session never runs: nothing drives this runtime.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let hub = conn_desktop::orbit::OrbitHub::with_base_url("http://127.0.0.1:9").expect("test Hub");
+    let vm = conn_panel_device::ScreenCandidate {
+        instance_id: 1,
+        label: "mac-vm-1".to_owned(),
+        host: None,
+        current: false,
+        hub: conn_desktop::orbit::OrbitFleetClient::new(std::sync::Arc::new(hub)),
+        runtime: runtime.handle().clone(),
+    };
+    cx.update(|cx| {
+        let panel = app.read(cx).right_panel_for_test().clone();
+        panel.update(cx, |panel, cx| {
+            panel.set_screen_candidates(vec![vm.into()], cx);
+        });
+    });
+    render_frames(cx, window);
+    cx.update_window(window, |_, window, cx| window.click("vm-row-1", cx))
+        .expect("window");
+
+    let owner = cx.read(|cx| app.read(cx).panel_owner_for_test("thread-selected"));
+    let remembered = |cx: &TestAppContext| {
+        cx.read(|cx| {
+            let panel = app.read(cx).right_panel_for_test().read(cx);
+            let device = panel.device_for_test().expect("device mounted").read(cx);
+            device.remembers_screen(&owner)
+        })
+    };
+    let delete = |cx: &mut TestAppContext, owner: &PanelOwner| {
+        cx.update(|cx| app.update(cx, |app, cx| app.release_thread_panel(owner, cx)));
+    };
+    assert!(remembered(cx), "opened under its full owner");
+    delete(cx, &PanelOwner::new("env-elsewhere", "thread-selected"));
+    assert!(remembered(cx), "the same thread id elsewhere");
+    delete(cx, &owner);
+    assert!(!remembered(cx));
+}
+
 #[gpui_kit::test]
 fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut TestAppContext) {
     use conn_state::RightPanelTab;
