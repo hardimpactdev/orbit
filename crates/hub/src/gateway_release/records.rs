@@ -44,8 +44,8 @@ pub(crate) struct Record {
 
 const SELECT: &str = "SELECT id, operation_id, sha, trigger, previous, restore_from, outcome,
     snapshot, error_code, message, created_at, updated_at,
-    (SELECT json_extract(params, '$.trigger') FROM operations WHERE id = gateway_releases.operation_id)
-    FROM gateway_releases";
+    (SELECT json_extract(params, '$.trigger') FROM operations WHERE id = hub_releases.operation_id)
+    FROM hub_releases";
 
 fn row(row: &Row) -> Result<Record> {
     let invalid = |field| laravel::Error::msg(format!("invalid stored Gateway release {field}"));
@@ -94,7 +94,7 @@ pub(crate) async fn admit(node: &str, input: Admission<'_>) -> Result<(db::Opera
     )
     .await?;
     db::sql(
-        "INSERT INTO gateway_releases (operation_id, sha, trigger, previous, restore_from, created_at, updated_at)
+        "INSERT INTO hub_releases (operation_id, sha, trigger, previous, restore_from, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
     )?
     .bind(op.id.to_string())
@@ -120,14 +120,14 @@ fn sql(query: String) -> Result<laravel::db::Query<'static>> {
 
 pub(crate) async fn active() -> Result<bool> {
     Ok(
-        db::sql("SELECT 1 FROM gateway_releases WHERE outcome IN ('queued', 'running')")?
+        db::sql("SELECT 1 FROM hub_releases WHERE outcome IN ('queued', 'running')")?
             .select_one()
             .await?
             .is_some(),
     )
 }
 
-/// The one release that is queued or running (`gateway_release_active`).
+/// The one release that is queued or running (`hub_release_active`).
 pub(super) async fn unfinished() -> Result<Option<Record>> {
     sql(format!("{SELECT} WHERE outcome IN ('queued', 'running')"))?
         .select_one()
@@ -138,13 +138,15 @@ pub(super) async fn unfinished() -> Result<Option<Record>> {
 }
 
 pub(super) async fn failed_commits() -> Result<HashSet<String>> {
-    db::sql("SELECT sha FROM gateway_releases WHERE id IN (SELECT MAX(id) FROM gateway_releases GROUP BY sha)
-        AND outcome IN ('failed', 'switched_back')")?
-        .select()
-        .await?
-        .iter()
-        .map(|r| r.try_get(0))
-        .collect()
+    db::sql(
+        "SELECT sha FROM hub_releases WHERE id IN (SELECT MAX(id) FROM hub_releases GROUP BY sha)
+        AND outcome IN ('failed', 'switched_back')",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
 }
 
 pub(crate) async fn list() -> Result<Vec<Record>> {
@@ -201,7 +203,7 @@ pub(crate) async fn verified(sha: &str) -> Result<Option<Record>> {
 }
 
 pub(crate) async fn retained_order() -> Result<Vec<String>> {
-    db::sql("SELECT sha FROM gateway_releases WHERE outcome = 'verified' GROUP BY sha ORDER BY MAX(id) DESC")?
+    db::sql("SELECT sha FROM hub_releases WHERE outcome = 'verified' GROUP BY sha ORDER BY MAX(id) DESC")?
         .select()
         .await?
         .iter()
@@ -211,7 +213,7 @@ pub(crate) async fn retained_order() -> Result<Vec<String>> {
 
 pub(super) async fn mark_running(id: Uuid) -> Result<()> {
     db::sql(
-        "UPDATE gateway_releases SET outcome = 'running', updated_at = ?2
+        "UPDATE hub_releases SET outcome = 'running', updated_at = ?2
          WHERE operation_id = ?1 AND outcome = 'queued'",
     )?
     .bind(id.to_string())
@@ -223,7 +225,7 @@ pub(super) async fn mark_running(id: Uuid) -> Result<()> {
 
 pub(crate) async fn finish(id: Uuid, result: &ResultRecord, now: DateTime<Utc>) -> Result<()> {
     db::sql(
-        "UPDATE gateway_releases SET outcome = ?2, snapshot = ?3, error_code = ?4, message = ?5, updated_at = ?6
+        "UPDATE hub_releases SET outcome = ?2, snapshot = ?3, error_code = ?4, message = ?5, updated_at = ?6
          WHERE operation_id = ?1",
     )?
     .bind(id.to_string())

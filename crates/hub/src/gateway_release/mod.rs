@@ -33,7 +33,7 @@ use crate::{
 use install::{LAYOUTS, Layout};
 pub(crate) use install::{Version, is_hex, release_id};
 
-pub use orbit_hub_core::operations::kinds::GATEWAY_RELEASE as KIND;
+pub use orbit_hub_core::operations::kinds::HUB_RELEASE as KIND;
 pub(crate) const FAILED: &str = "hub.release_failed";
 pub(crate) const SWAP_ARG: &str = swap::ARG;
 pub(crate) use swap::{main as run_helper, running_unit, serving_unit, systemctl};

@@ -612,7 +612,7 @@ async fn reconcile_tasks() -> HostResult<()> {
         merged::reconcile().await?;
         // A shared repair whose task ended while the Gateway was down ends now.
         PullRequestReactions.reconcile_repairs().await?;
-        // A release that settled while no Gateway listened (`gateway.release` swaps this very process) verifies
+        // A release that settled while no Gateway listened (`hub.release` swaps this very process) verifies
         // or flags the merged tasks it concerns now, in the background: it asks GitHub.
         let deployments = std::sync::Arc::clone(&host);
         laravel::task::spawn(async move {

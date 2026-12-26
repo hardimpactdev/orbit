@@ -422,14 +422,14 @@ pub struct Registration {
     pub state_hash: String,
     pub name: String,
     pub owner: Option<String>,
-    pub gateway_url: String,
+    pub hub_url: String,
     pub webhook_url: Option<String>,
     pub expires_at: DateTime<Utc>,
 }
 
 /// The pending registration, when there is one.
 pub async fn registration() -> Result<Option<Registration>> {
-    sql("SELECT state_hash, name, owner, gateway_url, webhook_url, expires_at FROM github_app_registration WHERE id = 1")?
+    sql("SELECT state_hash, name, owner, hub_url, webhook_url, expires_at FROM github_app_registration WHERE id = 1")?
         .select_one()
         .await?
         .as_ref()
@@ -438,7 +438,7 @@ pub async fn registration() -> Result<Option<Registration>> {
                 state_hash: r.try_get(0)?,
                 name: r.try_get(1)?,
                 owner: r.try_get(2)?,
-                gateway_url: r.try_get(3)?,
+                hub_url: r.try_get(3)?,
                 webhook_url: r.try_get(4)?,
                 expires_at: time(r, 5)?,
             })
@@ -448,13 +448,13 @@ pub async fn registration() -> Result<Option<Registration>> {
 
 /// Starts a registration, replacing any earlier one: only the newest browser flow can complete.
 pub async fn begin_registration(r: &Registration) -> Result<()> {
-    sql("INSERT INTO github_app_registration (id, state_hash, name, owner, gateway_url, webhook_url, expires_at)
+    sql("INSERT INTO github_app_registration (id, state_hash, name, owner, hub_url, webhook_url, expires_at)
          VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT (id) DO UPDATE SET state_hash = ?1, name = ?2, owner = ?3, gateway_url = ?4, webhook_url = ?5, expires_at = ?6")?
+         ON CONFLICT (id) DO UPDATE SET state_hash = ?1, name = ?2, owner = ?3, hub_url = ?4, webhook_url = ?5, expires_at = ?6")?
     .bind(&r.state_hash)
     .bind(&r.name)
     .bind(r.owner.as_deref())
-    .bind(&r.gateway_url)
+    .bind(&r.hub_url)
     .bind(r.webhook_url.as_deref())
     .bind(ts(r.expires_at))
     .update()

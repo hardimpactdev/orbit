@@ -206,7 +206,7 @@ mod resume_tests {
         let durable = [
             (kind::NODE_ADD, node_add.clone()),
             (
-                kinds::GATEWAY_RELEASE,
+                kinds::HUB_RELEASE,
                 json!({"commit": "0000000000000000000000000000000000000000"}),
             ),
             (kinds::instances::CREATE, json!({"instance_id": 4})),

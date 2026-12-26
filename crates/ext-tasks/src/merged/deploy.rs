@@ -13,11 +13,11 @@
 //!   and records `deploy_outcome = rolled_back` with `deploy_commit = B`. A later verified release verifies it again.
 //!
 //! A compare GitHub could not answer changes nothing. A Project on the Gateway's release repository (Orbit itself)
-//! deploys through `gateway.release`, so only Gateway releases verify its tasks, never its default Instance; every
+//! deploys through `hub.release`, so only Gateway releases verify its tasks, never its default Instance; every
 //! other Project follows its production Instance, or its default when it has none. A task merged before
 //! `merge_commit_sha` was recorded is never looked at.
 //!
-//! The signal can be lost to a Gateway restart, and `gateway.release` restarts the Gateway itself, so Gateway start
+//! The signal can be lost to a Gateway restart, and `hub.release` restarts the Gateway itself, so Gateway start
 //! replays the latest settled releases ([`reconcile_deployments`]); so does a newly recorded merge for its Project
 //! ([`after_merge`]), in case its release settled before the merge webhook arrived. A release reads every merged task
 //! it may concern, page by page, however old; a rollback asks GitHub only about tasks whose verified release the restored
@@ -388,10 +388,10 @@ mod tests {
 
     #[test]
     fn only_a_later_release_of_the_same_kind_supersedes() {
-        assert!(superseded(Some("gateway_release:9"), "gateway_release:8"));
-        assert!(!superseded(Some("gateway_release:8"), "gateway_release:8"));
-        assert!(!superseded(Some("gateway_release:7"), "gateway_release:8"));
-        assert!(!superseded(Some("deployment:9"), "gateway_release:8"));
+        assert!(superseded(Some("hub_release:9"), "hub_release:8"));
+        assert!(!superseded(Some("hub_release:8"), "hub_release:8"));
+        assert!(!superseded(Some("hub_release:7"), "hub_release:8"));
+        assert!(!superseded(Some("deployment:9"), "hub_release:8"));
         assert!(!superseded(None, "deployment:1"));
         assert!(!superseded(Some("nonsense"), "deployment:1"));
     }

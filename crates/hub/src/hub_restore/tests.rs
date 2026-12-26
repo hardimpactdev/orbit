@@ -707,3 +707,97 @@ fn the_backup_key_comes_from_the_shared_constant() {
     assert_eq!(hub_backup::KEY_ENV, "ORBIT_HUB_BACKUP_KEY");
     assert!(!include_str!("../hub_restore.rs").contains("\"ORBIT_HUB_BACKUP_KEY\""));
 }
+
+/// A backup of the release before the Hub's records took its name: its manifest says `gateway_version`, and its database
+/// holds the `gateway_*` and `factory_*` tables. It restores, and the restored database starts with this release.
+#[tokio::test]
+async fn an_earlier_backup_restores_and_starts_under_the_present_names() {
+    use sha2::{Digest as _, Sha256};
+
+    let live = tempfile::tempdir().unwrap();
+    let copy = live.path().join("copy.db");
+    let app = app::tool(live.path().join("live.db").to_str().unwrap(), None);
+    app.scope(async || {
+        app::migrate_to_former_names().await?;
+        app::to_present_names().await?;
+        db::access::insert_operator_node(OLD_NODE, OLD_ADDRESS, "linux", Utc::now()).await?;
+        for statement in [
+            "INSERT INTO operations (id, node, kind, params, status, created_at)
+             VALUES ('op', 'hub-1', 'gateway.release', '{}', 'succeeded', 't')",
+            "INSERT INTO gateway_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
+             VALUES ('op', printf('%.40c', 'a'), 'deploy', printf('%.40c', 'b'), 'verified', 't', 't')",
+            "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+             VALUES (1, 'Shop', 'shop', 'SHP', 'generic', 'none', 't', 't')",
+            "INSERT INTO factory_project_settings (project_id, auto_merge) VALUES (1, 'on')",
+        ] {
+            db::sql(statement)?.statement().await?;
+        }
+        crate::gateway_release::backup::vacuum(&copy).await.unwrap();
+        laravel::db::default_connection()?.close().await;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+
+    let bucket = MockBucket::default();
+    let published = hub_backup::publish(
+        &bucket,
+        &key(),
+        Snapshot {
+            bytes: &fs::read(&copy).unwrap(),
+            created_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap(),
+            serving: Some(identity(OLD_NODE, OLD_ADDRESS)),
+        },
+    )
+    .await
+    .unwrap();
+    // The manifest as that release wrote it, with the version under its former name.
+    let mut pointer = published.latest;
+    let manifest = hub_backup::decrypt(&key(), &bucket.get_raw(&pointer.manifest_key)).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+    let members = manifest.as_object_mut().unwrap();
+    assert!(!members.contains_key("gateway_version"));
+    members.remove("hub_version").unwrap();
+    members.insert("gateway_version".into(), "0.0.1-earlier".into());
+    let manifest = hub_backup::encrypt(&key(), manifest.to_string().as_bytes()).unwrap();
+    pointer.manifest_sha256 = data_encoding::HEXLOWER.encode(&Sha256::digest(&manifest));
+    bucket.set(&pointer.manifest_key, manifest);
+    bucket.set(LATEST_KEY, serde_json::to_vec(&pointer).unwrap());
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("hub.db");
+    let report = restore(
+        &bucket,
+        &args("latest", &database, Some((NEW_NODE, NEW_ADDRESS))),
+        &HostIdentity::default(),
+    )
+    .await
+    .unwrap();
+    assert!(report.contains("by orbit-hub 0.0.1-earlier to"), "{report}");
+    let app = app::tool(database.to_str().unwrap(), None);
+    app.scope(async || {
+        app::migrate().await?;
+        laravel::db::default_connection()?.close().await;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        query(
+            &database,
+            "SELECT outcome || ' ' || kind FROM hub_releases JOIN operations o ON o.id = operation_id"
+        ),
+        ["verified hub.release"]
+    );
+    assert_eq!(
+        query(&database, "SELECT auto_merge FROM task_project_settings"),
+        ["on"]
+    );
+    assert!(
+        query(
+            &database,
+            "SELECT name FROM sqlite_schema WHERE name GLOB 'gateway_*' OR name GLOB 'factory_*'"
+        )
+        .is_empty()
+    );
+}

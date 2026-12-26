@@ -16,7 +16,7 @@ pub const ROLE_RELOCATE: &str = "node.role_relocate";
 pub const INSTANCE_SETUP: &str = "instance.setup";
 pub const NODE_SERVICE_ATTACH: &str = "instance.node_service_attach";
 pub const NODE_SERVICE_DETACH: &str = "instance.node_service_detach";
-pub const GATEWAY_RELEASE: &str = "gateway.release";
+pub const HUB_RELEASE: &str = "hub.release";
 /// The rollout of merged AI Router, provider CLI and model versions. It holds no node: each machine's change is an
 /// Operation of its own in that node's queue.
 pub const PROVIDER_ROLLOUT: &str = "provider.rollout";

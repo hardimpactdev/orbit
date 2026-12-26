@@ -1,6 +1,6 @@
 sequenceDiagram
   %% command: hub:release:deploy
-  %% kind: gateway.release
+  %% kind: hub.release
   autonumber
   participant C as Caller
   participant G as Hub
@@ -135,6 +135,9 @@ sequenceDiagram
     %%> - the running binary's path selects the serving layout; a staged pair or retained version selects its own, and a download installs into the serving one
     %%> - a manual deploy or a rollback may start a Hub from before the rename, which reads receipts from the durable consumer `gateway-receipts` and cannot start while `hub-receipts` holds the work queue. The launching Hub moves the receipts back there first, and fails the release as `hub.release_prepare_failed` when it cannot
     %%> - a backup holds the database as `hub.db`. It restores from `hub.db` or `gateway.db`, and never when it holds both
+    %%> - a restored backup keeps the names its release knows: `gateway_releases`, `gateway_release_automation`, `gateway_fleet_rollout` and the kind `gateway.release` in one from before the rename, the `hub_*` names and `hub.release` since. The live release history, automation settings and fleet rollout are copied into it under those names
+    %%> - a release from before the rename does not find the `hub_*` and `task_*` tables, so a rollback to one needs `restore_database`
+    %%> - when such a release ran on the renamed database all the same, as after a switch back, the next Hub takes over what it recorded and ends the release it had abandoned
     alt Preparation or journal failure
       %% outcome: prepare-failed | G | failed | hub.release_prepare_failed | Preparation failed before switching.
       %% outcome: invalid-journal | G | failed | hub.release_journal_invalid | The release journal is invalid.

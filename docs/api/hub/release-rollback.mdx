@@ -7,7 +7,9 @@ description: "Roll back the Hub to a previous recorded release."
 
 Roll back the native Rust Hub binary to a previous release record.
 
-A rollback changes only the binary and keeps the current database. To recover the Hub's data on a new host, [restore a Hub backup](/guides/restore-a-hub) instead.
+By default a rollback changes only the binary and keeps the current database. Send `restore_database: true` to also put back the database that was backed up when the previous release was replaced; the release history, automation settings and fleet rollout stay current. A release from before the Hub's release records were renamed from `gateway_*` to `hub_*` cannot read the current database, so a rollback to one needs `restore_database`.
+
+To recover the Hub's data on a new host, [restore a Hub backup](/guides/restore-a-hub) instead.
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/hub/releases/1/rollback"

@@ -411,7 +411,7 @@ RETRY_DUE = r'''
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1], timeout=10) as connection:
     changed = connection.execute(
-        "UPDATE gateway_fleet_rollout SET latest = json_set(latest, '$.next_retry_at', "
+        "UPDATE hub_fleet_rollout SET latest = json_set(latest, '$.next_retry_at', "
         "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) "
         "WHERE id = 1 AND json_extract(latest, '$.status') = 'deferred' "
         "AND json_extract(latest, '$.next_retry_at') IS NOT NULL"

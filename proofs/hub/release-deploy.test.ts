@@ -202,7 +202,7 @@ echo killed`,
         expect(release.outcome).toBe(badDigest ? "failed" : fault || interrupted ? "switched_back" : "verified");
         expect(release.error_code).toBe(errorCode);
         expect(op.id).toBe(operationId);
-        expect(op.kind).toBe("gateway.release");
+        expect(op.kind).toBe("hub.release");
         expect(op.node).toBe("gateway");
         expect(op.input.commit).toBe(target.commit);
         expect(op.input.trigger).toBe(release.trigger);

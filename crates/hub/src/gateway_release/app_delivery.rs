@@ -85,7 +85,7 @@ const MAX_STORED_ERROR_BYTES: usize = 1024;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
 /// Internal Hub caller identity for `operation_idempotency_keys` (matching `fleet.rs`).
-const IDEMPOTENCY_CALLER: &str = "gateway";
+const IDEMPOTENCY_CALLER: &str = "hub";
 
 /// Audit command recorded in `activities` for automatic macOS app deliveries.
 const AUDIT_COMMAND: &str = "hub:auto-app-delivery:reconcile";

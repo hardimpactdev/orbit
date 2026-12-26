@@ -26,6 +26,7 @@ pub mod extensions;
 pub mod firewall;
 pub mod github;
 pub mod github_auth;
+pub(crate) mod hub_names;
 pub mod hub_rename;
 pub mod idempotency;
 pub mod instances;
@@ -789,13 +790,13 @@ pub async fn has_open_apt_repository_operation(repo_id: i64) -> Result<bool> {
     .is_some())
 }
 
-/// Whether a Gateway self-update (`gateway.release`) Operation is currently queued or running.
+/// Whether a Gateway self-update (`hub.release`) Operation is currently queued or running.
 pub async fn has_running_gateway_release() -> Result<bool> {
     Ok(sql("SELECT 1 FROM operations
          WHERE kind = ?1
            AND status IN ('queued', 'running')
          LIMIT 1")?
-    .bind(crate::operations::kinds::GATEWAY_RELEASE)
+    .bind(crate::operations::kinds::HUB_RELEASE)
     .scalar::<i64>()
     .await?
     .is_some())
@@ -1231,18 +1232,18 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
             .filter_map(|i| (i.is_default() && nodes.contains(&i.node.as_str())).then_some(i.id));
         instances.extend(defaults);
     }
-    let gateway_release = op.kind == crate::operations::kinds::GATEWAY_RELEASE;
+    let gateway_release = op.kind == crate::operations::kinds::HUB_RELEASE;
     let auto_handover_pending = if gateway_release
         && op.status == Status::Succeeded
         && op.input["trigger"].as_str() == Some("auto")
     {
         sql("SELECT 1
-             FROM gateway_release_automation a
-             JOIN gateway_fleet_rollout f ON f.id = 1
+             FROM hub_release_automation a
+             JOIN hub_fleet_rollout f ON f.id = 1
              WHERE a.id = 1
                AND a.enabled = 1
                AND a.pause IS NULL
-               AND COALESCE(f.last_rolled_out_gateway_sha, '') != COALESCE(?1, '')
+               AND COALESCE(f.last_rolled_out_hub_sha, '') != COALESCE(?1, '')
              LIMIT 1")?
         .bind(op.input["commit"].as_str())
         .scalar::<i64>()

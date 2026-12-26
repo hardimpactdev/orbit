@@ -1083,9 +1083,9 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
 
         path = str(Path(tmp) / 'hub.db')
         with sqlite3.connect(path) as connection:
-            connection.execute('CREATE TABLE gateway_fleet_rollout (id INTEGER PRIMARY KEY, latest TEXT, '
-                               'last_rolled_out_gateway_sha TEXT, last_rolled_out_agent_sha TEXT)')
-            connection.execute("INSERT INTO gateway_fleet_rollout VALUES (1, ?, 'g0', 'a0')", (json.dumps(latest),))
+            connection.execute('CREATE TABLE hub_fleet_rollout (id INTEGER PRIMARY KEY, latest TEXT, '
+                               'last_rolled_out_hub_sha TEXT, last_rolled_out_agent_sha TEXT)')
+            connection.execute("INSERT INTO hub_fleet_rollout VALUES (1, ?, 'g0', 'a0')", (json.dumps(latest),))
         return path
 
     def read_rollout(self, path):
@@ -1093,7 +1093,7 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
 
         with sqlite3.connect(path) as connection:
             latest, gateway_sha, agent_sha = connection.execute(
-                'SELECT latest, last_rolled_out_gateway_sha, last_rolled_out_agent_sha FROM gateway_fleet_rollout').fetchone()
+                'SELECT latest, last_rolled_out_hub_sha, last_rolled_out_agent_sha FROM hub_fleet_rollout').fetchone()
         return json.loads(latest), gateway_sha, agent_sha
 
     def test_retry_due_moves_only_the_wait_of_a_deferred_retry(self):
@@ -1145,12 +1145,12 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
             self.assertEqual(node, 'gateway')
             stop, due, start = command.split(' && ')
             self.assertEqual((stop, start), ('systemctl stop orbit-hub.service', 'systemctl start orbit-hub.service'))
-            self.assertIn('gateway_fleet_rollout', due)
+            self.assertIn('hub_fleet_rollout', due)
             self.assertTrue(due.endswith('/var/lib/orbit/hub.db'))
 
             fleet.sh_calls.clear()
             self.assertEqual(slice5.gateway_restart(run, {}), [])
-            self.assertNotIn('gateway_fleet_rollout', fleet.sh_calls[0][1])
+            self.assertNotIn('hub_fleet_rollout', fleet.sh_calls[0][1])
 
             fleet.sh_calls.clear()
             fleet.sh_responses = [subprocess.CompletedProcess([], 1, '', 'no deferred busy-swap retry is stored')]

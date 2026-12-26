@@ -631,7 +631,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     ensure_operation_error_code(tx).await?;
     ensure_tool_confirmed_intent(tx).await?;
     ensure_development_mail(tx).await?;
-    ensure_gateway_releases(tx).await?;
+    ensure_release_records(tx).await?;
     tx.query(
         "CREATE TABLE IF NOT EXISTS deployment_rollback_blocks (
             instance_id INTEGER NOT NULL REFERENCES instances (id) ON DELETE CASCADE,
@@ -648,10 +648,6 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     )
     .statement()
     .await?;
-    tx.query(GATEWAY_RELEASE_AUTOMATION).statement().await?;
-    tx.query("INSERT OR IGNORE INTO gateway_release_automation (id) VALUES (1)")
-        .statement()
-        .await?;
     ensure_clusters(tx).await?;
     ensure_service_schema(tx).await?;
     ensure_vpn(tx).await?;
@@ -804,6 +800,7 @@ async fn ensure_service_schema(tx: &mut Transaction<'_>) -> laravel::Result<()> 
     Ok(())
 }
 
+/// As a database from before `2026_12_26_120000_hub_release_names` holds it.
 pub const GATEWAY_RELEASE_AUTOMATION: &str =
     "CREATE TABLE IF NOT EXISTS gateway_release_automation (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1005,8 +1002,20 @@ async fn ensure_operation_error_code(tx: &mut Transaction<'_>) -> laravel::Resul
     Ok(())
 }
 
-/// Adds the release journal to fresh and already migrated Gateways.
-async fn ensure_gateway_releases(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+/// The release records of a database at its start. `2026_12_26_120000_hub_release_names` names them after the Hub; from
+/// then on nothing makes them under their former names again.
+async fn ensure_release_records(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    if crate::db::hub_names::has_table(tx, "hub_releases").await? {
+        crate::db::hub_names::take_back(tx).await
+    } else {
+        ensure_gateway_release_records(tx).await
+    }
+}
+
+/// Adds the release journal and automation, under their former names, to databases that do not have them yet.
+pub(crate) async fn ensure_gateway_release_records(
+    tx: &mut Transaction<'_>,
+) -> laravel::Result<()> {
     tx.query(
         "CREATE TABLE IF NOT EXISTS gateway_releases (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1032,6 +1041,10 @@ async fn ensure_gateway_releases(tx: &mut Transaction<'_>) -> laravel::Result<()
     )
     .statement()
     .await?;
+    tx.query(GATEWAY_RELEASE_AUTOMATION).statement().await?;
+    tx.query("INSERT OR IGNORE INTO gateway_release_automation (id) VALUES (1)")
+        .statement()
+        .await?;
     Ok(())
 }
 

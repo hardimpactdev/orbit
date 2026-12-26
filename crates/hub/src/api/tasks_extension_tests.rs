@@ -661,7 +661,8 @@ async fn a_project_with_open_tasks_stays_and_one_without_takes_its_history(app: 
     let (s, project) = ready(&app).await;
     let body = history_fixture(&s, project).await;
     let id = body["data"]["id"].as_i64().unwrap();
-    db::sql("INSERT INTO task_project_settings VALUES (?1,'per_subtask','per_task_group','t')")
+    db::sql("INSERT INTO task_project_settings (project_id, implementer_agent, reviewer_agent, updated_at)
+         VALUES (?1,'per_subtask','per_task_group','t')")
         .unwrap()
         .bind(project)
         .statement()

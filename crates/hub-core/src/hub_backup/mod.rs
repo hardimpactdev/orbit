@@ -298,8 +298,9 @@ pub struct Manifest {
     pub integrity_check: String,
     /// Always [`CIPHER`].
     pub cipher: String,
-    /// The Gateway version that took the snapshot.
-    pub gateway_version: String,
+    /// The Hub version that took the snapshot. A manifest from before the rename calls it `gateway_version`.
+    #[serde(alias = "gateway_version")]
+    pub hub_version: String,
     /// The serving host (`ORBIT_SERVING_NODE` at `ORBIT_SERVING_ADDRESS`) the snapshot was taken
     /// on, so a restore compares it with the new host instead of guessing. `None` when the Gateway
     /// had no serving host, or in a manifest written before the field existed.
@@ -512,7 +513,7 @@ pub async fn publish(
         snapshot_bytes: snapshot.bytes.len() as u64,
         integrity_check: "ok".into(),
         cipher: CIPHER.into(),
-        gateway_version: env!("CARGO_PKG_VERSION").into(),
+        hub_version: env!("CARGO_PKG_VERSION").into(),
         serving: snapshot.serving,
     };
     let manifest_json = Zeroizing::new(

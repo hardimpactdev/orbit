@@ -151,7 +151,7 @@ macro_rules! proof_columns {
         "operation_id, run_id, node, organization, installation_id, repository, \
          repository_id, scale_set_name, runner_group_id, owner_name, scale_set_id, session_id, \
          runner_request_id, runner_name, container_name, image_alias, image_fingerprint, runner_id, \
-         order_id, phase, hub_cleanup_verified, technician_cleanup_verified, quarantine_reason, \
+         order_id, phase, hub_cleanup_verified, agent_cleanup_verified, quarantine_reason, \
          created_at, updated_at"
     };
 }
@@ -229,7 +229,7 @@ pub async fn insert(rec: &NewProofRecord<'_>, now: DateTime<Utc>) -> Result<()> 
     sql("INSERT INTO ci_scaleset_proofs (
             operation_id, run_id, slot, node, organization, installation_id, repository,
             repository_id, scale_set_name, runner_group_id, owner_name, image_alias,
-            image_fingerprint, phase, hub_cleanup_verified, technician_cleanup_verified,
+            image_fingerprint, phase, hub_cleanup_verified, agent_cleanup_verified,
             created_at, updated_at
         ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, ?14, ?14)")?
     .bind(rec.operation_id.to_string())
@@ -365,7 +365,7 @@ pub async fn mark_agent_cleanup_verified(
 ) -> Result<()> {
     if let Some(phase) = next_phase {
         sql("UPDATE ci_scaleset_proofs
-             SET technician_cleanup_verified = 1, phase = ?2, updated_at = ?3
+             SET agent_cleanup_verified = 1, phase = ?2, updated_at = ?3
              WHERE operation_id = ?1")?
         .bind(operation_id.to_string())
         .bind(phase.as_str())
@@ -374,7 +374,7 @@ pub async fn mark_agent_cleanup_verified(
         .await?;
     } else {
         sql("UPDATE ci_scaleset_proofs
-             SET technician_cleanup_verified = 1, updated_at = ?2
+             SET agent_cleanup_verified = 1, updated_at = ?2
              WHERE operation_id = ?1")?
         .bind(operation_id.to_string())
         .bind(ts(now))
@@ -387,7 +387,7 @@ pub async fn mark_agent_cleanup_verified(
 /// Marks the proof fully cleaned on BOTH Hub and Technician, releasing single-proof admission.
 pub async fn mark_cleaned(operation_id: Uuid, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE ci_scaleset_proofs
-         SET phase = ?2, hub_cleanup_verified = 1, technician_cleanup_verified = 1,
+         SET phase = ?2, hub_cleanup_verified = 1, agent_cleanup_verified = 1,
              quarantine_reason = NULL, updated_at = ?3
          WHERE operation_id = ?1")?
     .bind(operation_id.to_string())
@@ -402,7 +402,7 @@ pub async fn mark_cleaned(operation_id: Uuid, now: DateTime<Utc>) -> Result<()> 
 /// after Hub teardown has positively proven absence of the persisted Scale Set and session.
 ///
 /// Enforces every immutable identity field, NULL pre-JIT columns, `phase = 'quarantined'`,
-/// `hub_cleanup_verified = 0`, `technician_cleanup_verified = 1`, and unchanged `quarantine_reason`
+/// `hub_cleanup_verified = 0`, `agent_cleanup_verified = 1`, and unchanged `quarantine_reason`
 /// directly in the SQL `WHERE` clause, returning `Ok(true)` ONLY when exactly one row matched.
 pub async fn release_quarantined_pre_jit(
     expected: &ProofRecord,
@@ -429,7 +429,7 @@ pub async fn release_quarantined_pre_jit(
     let changed = sql("UPDATE ci_scaleset_proofs
          SET phase = ?2,
              hub_cleanup_verified = 1,
-             technician_cleanup_verified = 1,
+             agent_cleanup_verified = 1,
              quarantine_reason = NULL,
              updated_at = ?3
          WHERE operation_id = ?1
@@ -453,7 +453,7 @@ pub async fn release_quarantined_pre_jit(
            AND order_id IS NULL
            AND phase = ?17
            AND hub_cleanup_verified = 0
-           AND technician_cleanup_verified = 1
+           AND agent_cleanup_verified = 1
            AND quarantine_reason = ?18")?
     .bind(expected.operation_id.to_string())
     .bind(Phase::Cleaned.as_str())
@@ -489,7 +489,7 @@ pub async fn mark_quarantined(
 ) -> Result<()> {
     let reason = orbit_redact::redact_credentials(reason);
     sql("UPDATE ci_scaleset_proofs
-         SET phase = ?2, hub_cleanup_verified = ?3, technician_cleanup_verified = ?4,
+         SET phase = ?2, hub_cleanup_verified = ?3, agent_cleanup_verified = ?4,
              quarantine_reason = ?5, updated_at = ?6
          WHERE operation_id = ?1")?
     .bind(operation_id.to_string())

@@ -241,7 +241,7 @@ macro_rules! assignment_columns {
          installation_id, repository, repository_id, scale_set_name, runner_group_id, \
          workflow_path, git_ref, head_sha, workflow_run_id, run_attempt, job_name, job_id, \
          scale_set_id, runner_request_id, queue_job_id, runner_name, runner_id, order_id, \
-         technician_slot, phase, hub_cleanup_verified, technician_cleanup_verified, \
+         technician_slot, phase, hub_cleanup_verified, agent_cleanup_verified, \
          quarantine_reason, created_at, updated_at"
     };
 }
@@ -616,7 +616,7 @@ pub async fn insert_assignment(rec: &NewAssignmentRecord<'_>, now: DateTime<Utc>
             operation_id, run_id, node, host_slot, organization, organization_id, installation_id,
             repository, repository_id, scale_set_name, runner_group_id, workflow_path, git_ref,
             head_sha, workflow_run_id, run_attempt, job_name, job_id, phase,
-            hub_cleanup_verified, technician_cleanup_verified, created_at, updated_at
+            hub_cleanup_verified, agent_cleanup_verified, created_at, updated_at
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7,
             ?8, ?9, ?10, ?11, ?12, ?13,
@@ -839,7 +839,7 @@ pub async fn mark_agent_cleanup_verified(
     match (technician_slot, next_phase) {
         (Some(slot), Some(phase)) => {
             sql("UPDATE ci_scaleset_macos_assignments
-                 SET technician_cleanup_verified = 1, technician_slot = ?2, phase = ?3, updated_at = ?4
+                 SET agent_cleanup_verified = 1, technician_slot = ?2, phase = ?3, updated_at = ?4
                  WHERE operation_id = ?1")?
             .bind(&op_id)
             .bind(slot)
@@ -850,7 +850,7 @@ pub async fn mark_agent_cleanup_verified(
         }
         (Some(slot), None) => {
             sql("UPDATE ci_scaleset_macos_assignments
-                 SET technician_cleanup_verified = 1, technician_slot = ?2, updated_at = ?3
+                 SET agent_cleanup_verified = 1, technician_slot = ?2, updated_at = ?3
                  WHERE operation_id = ?1")?
             .bind(&op_id)
             .bind(slot)
@@ -860,7 +860,7 @@ pub async fn mark_agent_cleanup_verified(
         }
         (None, Some(phase)) => {
             sql("UPDATE ci_scaleset_macos_assignments
-                 SET technician_cleanup_verified = 1, phase = ?2, updated_at = ?3
+                 SET agent_cleanup_verified = 1, phase = ?2, updated_at = ?3
                  WHERE operation_id = ?1")?
             .bind(&op_id)
             .bind(phase.as_str())
@@ -870,7 +870,7 @@ pub async fn mark_agent_cleanup_verified(
         }
         (None, None) => {
             sql("UPDATE ci_scaleset_macos_assignments
-                 SET technician_cleanup_verified = 1, updated_at = ?2
+                 SET agent_cleanup_verified = 1, updated_at = ?2
                  WHERE operation_id = ?1")?
             .bind(&op_id)
             .bind(&now)
@@ -899,7 +899,7 @@ pub async fn set_assignment_phase(
 /// Marks the assignment cleaned on BOTH Hub and Technician, releasing its `host_slot` and label.
 pub async fn mark_assignment_cleaned(operation_id: Uuid, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE ci_scaleset_macos_assignments
-         SET phase = ?2, hub_cleanup_verified = 1, technician_cleanup_verified = 1,
+         SET phase = ?2, hub_cleanup_verified = 1, agent_cleanup_verified = 1,
              quarantine_reason = NULL, updated_at = ?3
          WHERE operation_id = ?1")?
     .bind(operation_id.to_string())
@@ -921,7 +921,7 @@ pub async fn mark_assignment_quarantined(
 ) -> Result<()> {
     let reason = orbit_redact::redact_credentials(reason);
     sql("UPDATE ci_scaleset_macos_assignments
-         SET phase = ?2, hub_cleanup_verified = ?3, technician_cleanup_verified = ?4,
+         SET phase = ?2, hub_cleanup_verified = ?3, agent_cleanup_verified = ?4,
              quarantine_reason = ?5, updated_at = ?6
          WHERE operation_id = ?1")?
     .bind(operation_id.to_string())

@@ -29,7 +29,7 @@ pub const NAME_RESERVED_MESSAGE: &str =
 /// The code of an Operation that has to wait for the rename, as the trigger raises it.
 pub const IN_PROGRESS: &str = "hub_rename.in_progress";
 
-/// The tables and triggers, applied by the `hub_rename` migration.
+/// The tables and triggers, as the `hub_rename` migration makes them. [`OPERATIONS_TRIGGER`] has since replaced the last.
 pub const SCHEMA: [&str; 5] = [
     "CREATE TABLE hub_rename (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -49,7 +49,6 @@ pub const SCHEMA: [&str; 5] = [
     "CREATE TRIGGER nodes_update_reserved_name BEFORE UPDATE OF name ON nodes
      WHEN EXISTS (SELECT 1 FROM hub_rename WHERE lower(reserved_name) = lower(NEW.name))
      BEGIN SELECT RAISE(ABORT, 'node.name_reserved'); END",
-    // The same Operations as `open_operations`.
     "CREATE TRIGGER operations_insert_hub_rename BEFORE INSERT ON operations
      WHEN NEW.status IN ('queued', 'running') AND EXISTS (
          SELECT 1 FROM hub_rename WHERE paused = 1 AND (
@@ -58,6 +57,16 @@ pub const SCHEMA: [&str; 5] = [
                         WHERE atom = current_name)))
      BEGIN SELECT RAISE(ABORT, 'hub_rename.in_progress'); END",
 ];
+
+/// Refuses the same Operations as [`open_operations`] finds. The `hub_release_names` migration puts it in place.
+pub(crate) const OPERATIONS_TRIGGER: &str =
+    "CREATE TRIGGER operations_insert_hub_rename BEFORE INSERT ON operations
+     WHEN NEW.status IN ('queued', 'running') AND EXISTS (
+         SELECT 1 FROM hub_rename WHERE paused = 1 AND (
+             NEW.node = current_name OR NEW.kind IN ('node.role_relocate', 'hub.release')
+             OR EXISTS (SELECT 1 FROM json_tree(CASE WHEN json_valid(NEW.params) THEN NEW.params ELSE '{}' END)
+                        WHERE atom = current_name)))
+     BEGIN SELECT RAISE(ABORT, 'hub_rename.in_progress'); END";
 
 /// The serving node as the rename finds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +183,7 @@ pub async fn open_operations(node: &str) -> Result<Vec<String>> {
          ORDER BY created_at, id",
     )?
     .bind(node)
-    .bind(crate::operations::kinds::GATEWAY_RELEASE)
+    .bind(crate::operations::kinds::HUB_RELEASE)
     .select()
     .await?
     .iter()

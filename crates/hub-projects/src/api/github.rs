@@ -47,7 +47,7 @@ const CURRENT_FOR: TimeDelta = TimeDelta::minutes(5);
 pub const ENV_PUBLIC_URL: &str = "ORBIT_PUBLIC_URL";
 
 /// Fallback homepage URL advertised in the GitHub App manifest when [`ENV_PUBLIC_URL`] is unset
-/// and the registration's `gateway_url` is not a public HTTPS URL.
+/// and the registration's `hub_url` is not a public HTTPS URL.
 const DEFAULT_HOMEPAGE: &str = "https://hardimpact.dev";
 
 fn app_homepage(r: &Registration) -> String {
@@ -56,7 +56,7 @@ fn app_homepage(r: &Registration) -> String {
     {
         return valid;
     }
-    if let Some(valid) = base_url(&r.gateway_url, true) {
+    if let Some(valid) = base_url(&r.hub_url, true) {
         return valid;
     }
     DEFAULT_HOMEPAGE.to_owned()
@@ -386,7 +386,7 @@ pub async fn install_data(body: InstallBody, reached_at: Option<String>) -> ApiR
         state_hash: state_hash(&state),
         name,
         owner: body.owner,
-        gateway_url: hub_url.clone(),
+        hub_url: hub_url.clone(),
         webhook_url,
         expires_at: now + REGISTRATION_LIFETIME,
     })
@@ -409,7 +409,7 @@ struct StateQuery {
 /// The OAuth callback URLs the App accepts: at the address it is registered from, and at the Hub's private names, which
 /// `github:oauth:start` sends the browser back to whatever that address is.
 fn callback_urls(r: &Registration) -> Vec<String> {
-    let mut urls = vec![format!("{}/api/v1/github/oauth/callback", r.gateway_url)];
+    let mut urls = vec![format!("{}/api/v1/github/oauth/callback", r.hub_url)];
     for url in [OAUTH_CALLBACK_URL, LEGACY_OAUTH_CALLBACK_URL] {
         if !urls.iter().any(|known| known == url) {
             urls.push(url.to_owned());
@@ -425,7 +425,7 @@ fn manifest(r: &Registration) -> Value {
         "name": r.name,
         "url": app_homepage(r),
         "description": "Lets this Orbit Gateway read repositories for clones and deployments.",
-        "redirect_url": format!("{}/api/v1/github/app/callback", r.gateway_url),
+        "redirect_url": format!("{}/api/v1/github/app/callback", r.hub_url),
         "callback_urls": callback_urls(r),
         "public": true,
         "default_permissions": {

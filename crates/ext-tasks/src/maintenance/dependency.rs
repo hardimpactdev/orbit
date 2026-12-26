@@ -22,9 +22,9 @@ pub(super) async fn group(project: i64, task: i64) -> HostResult<Vec<i64>> {
     default_connection()
         .map_err(database_error)?
         .query(
-            "SELECT task_id FROM factory_dependency_merges
+            "SELECT task_id FROM task_dependency_merges
              WHERE project_id = ?1 AND group_id = (
-                 SELECT group_id FROM factory_dependency_merges WHERE project_id = ?1 AND task_id = ?2
+                 SELECT group_id FROM task_dependency_merges WHERE project_id = ?1 AND task_id = ?2
              ) ORDER BY position",
         )
         .bind(project)
@@ -43,7 +43,7 @@ pub(super) async fn register(project: i64, group: &[i64]) -> HostResult<()> {
     orbit_extension::transaction(database_error, async {
         let existing = db
             .query(
-                "SELECT task_id FROM factory_dependency_merges
+                "SELECT task_id FROM task_dependency_merges
              WHERE project_id = ?1 AND group_id = ?2 ORDER BY position",
             )
             .bind(project)
@@ -62,12 +62,20 @@ pub(super) async fn register(project: i64, group: &[i64]) -> HostResult<()> {
             return Err(invalid_group());
         }
         for (task, position) in group.iter().zip(0_i64..) {
-            if db.query(
-                "INSERT INTO factory_dependency_merges (project_id, task_id, group_id, position)
+            if db
+                .query(
+                    "INSERT INTO task_dependency_merges (project_id, task_id, group_id, position)
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING RETURNING task_id",
-            )
-            .bind(project).bind(*task).bind(first).bind(position)
-            .scalar::<i64>().await.map_err(database_error)?.is_none() {
+                )
+                .bind(project)
+                .bind(*task)
+                .bind(first)
+                .bind(position)
+                .scalar::<i64>()
+                .await
+                .map_err(database_error)?
+                .is_none()
+            {
                 return Err(invalid_group());
             }
         }

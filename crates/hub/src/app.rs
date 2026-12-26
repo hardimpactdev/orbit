@@ -702,6 +702,42 @@ fn migrated_database() -> Vec<u8> {
     std::fs::read(path).unwrap()
 }
 
+/// The migrations that give the Hub's and Tasks' records their present names.
+#[cfg(test)]
+const PRESENT_NAMES: [&str; 2] = [
+    "2026_12_26_120000_hub_release_names",
+    "2026_12_26_950000_fold_factory_tables",
+];
+
+/// Migrates as the release before [`PRESENT_NAMES`] did, through the same migrations. Until [`to_present_names`], another
+/// [`migrate`] still leaves the names as they are.
+#[cfg(test)]
+pub(crate) async fn migrate_to_former_names() -> laravel::Result<()> {
+    // Makes the `migrations` table and runs nothing.
+    laravel_database::db::migrations::Migrator {
+        connection: laravel::db::default_connection()?,
+        migrations: &laravel::db::Migrations::default(),
+    }
+    .migrate(|_| {})
+    .await?;
+    for name in PRESENT_NAMES {
+        crate::db::sql("INSERT INTO migrations (migration, batch) VALUES (?1, 0)")?
+            .bind(name)
+            .statement()
+            .await?;
+    }
+    migrate().await
+}
+
+/// Leaves the database [`migrate_to_former_names`] made exactly as that release did: the next [`migrate`] upgrades it.
+#[cfg(test)]
+pub(crate) async fn to_present_names() -> laravel::Result<()> {
+    crate::db::sql("DELETE FROM migrations WHERE batch = 0")?
+        .statement()
+        .await?;
+    Ok(())
+}
+
 /// A test application with a private database, a fresh key and an offline NATS client.
 #[cfg(test)]
 pub fn testing() -> Application {
@@ -1183,7 +1219,7 @@ mod tests {
 
     /// As the earlier chain left a database: its extra columns (dev-server bookkeeping too), its record event outbox and
     /// triggers, its tables for running Operations' secrets and plans and for Caddy adoptions and backups, no Fleet Root CA tables,
-    /// and its migration records in place of the schema's.
+    /// and its migration records in place of the schema's. It starts from [`migrate_to_former_names`].
     async fn as_the_earlier_chain_left_it(names: &[&str]) {
         remove_access_schema().await;
         let mut statements = vec![
@@ -1390,7 +1426,6 @@ mod tests {
             "DROP TABLE task_first_ci".to_owned(),
             "DROP TABLE task_main_repairs".to_owned(),
             "DROP TABLE task_pull_state".to_owned(),
-            // The Factory's merge state, read-only since Tasks took it over: kept until a later release retires it.
             "DROP TABLE factory_first_ci".to_owned(),
             "DROP TABLE factory_main_repairs".to_owned(),
             "DROP TABLE factory_pull_state".to_owned(),
@@ -1674,10 +1709,10 @@ mod tests {
     /// schema migration.
     #[test]
     fn a_database_the_earlier_chain_built_is_adopted() {
+        let fresh = fresh_schema("adopt-fresh");
         let (dir, app) = scratch("adopt");
         laravel::testing::__run(app.scope(async || {
-            migrate().await.unwrap();
-            let fresh = schema().await;
+            migrate_to_former_names().await.unwrap();
             let names = earlier();
             assert_eq!(names.len(), 40);
             as_the_earlier_chain_left_it(&names).await;
@@ -1825,8 +1860,8 @@ mod tests {
                 let query: &'static str = Box::leak(query.to_owned().into_boxed_str());
                 crate::db::sql(query).unwrap().scalar().await.unwrap().unwrap()
             };
-            migrate().await.unwrap();
-            let fresh = schema().await;
+            migrate_to_former_names().await.unwrap();
+            let former = schema().await;
             run("INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
                  VALUES (1, 'Shop', 'shop', 'SHP', 'laravel-app', 'none', 't', 't')")
             .await;
@@ -1865,7 +1900,7 @@ mod tests {
             for _ in 0..2 {
                 run(&format!("DELETE FROM migrations WHERE migration = '{COPY}'")).await;
                 migrate().await.unwrap();
-                assert_eq!(schema().await, fresh);
+                assert_eq!(schema().await, former);
                 for (tasks, factory, columns, rows) in [
                     ("task_pull_state", "factory_pull_state", PULLS, 2),
                     ("task_main_repairs", "factory_main_repairs", REPAIRS, 2),
@@ -1928,7 +1963,7 @@ mod tests {
                     .map(|row| row.try_get(0).unwrap())
                     .collect()
             };
-            migrate().await.unwrap();
+            migrate_to_former_names().await.unwrap();
             crate::db::insert_node("build", "10.0.0.1", &[], chrono::Utc::now()).await.unwrap();
             run("INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at) VALUES
                     (1, 'Shop', 'shop', 'SHP', 'laravel-app', 'none', 't', 't'),
@@ -2031,14 +2066,205 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The schema of a database that starts with this release.
+    fn fresh_schema(name: &str) -> String {
+        let (dir, app) = scratch(name);
+        let schema = laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            schema().await
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
+        schema
+    }
+
+    /// A database the release before the present names left keeps every record under its present name, and ends with
+    /// the schema of a fresh one.
+    #[test]
+    fn an_upgrade_keeps_every_record_under_its_present_name() {
+        let fresh = fresh_schema("names-fresh");
+        let (dir, app) = scratch("names-upgrade");
+        let path = dir.join("gateway.db");
+        laravel::testing::__run(app.scope(async || {
+            use crate::db;
+            migrate_to_former_names().await.unwrap();
+            let former = rusqlite::Connection::open(&path).unwrap();
+            former.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            former
+                .execute_batch(
+                    "INSERT INTO nodes (name, host, created_at) VALUES ('n1', '10.0.0.1', 't');
+                     INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at) VALUES
+                        (1, 'Both', 'both', 'BTH', 'generic', 'none', 't', 't'),
+                        (2, 'Policy', 'policy', 'PLC', 'generic', 'none', 't', 't'),
+                        (3, 'Agents', 'agents', 'AGN', 'generic', 'none', 't', 't');
+                     INSERT INTO operations (id, node, kind, params, status, created_at) VALUES
+                        ('op-1', 'n1', 'gateway.release', '{}', 'succeeded', 't'),
+                        ('op-2', 'n1', 'gateway.release', '{}', 'running', 't'),
+                        ('op-3', 'n1', 'node.converge', '{}', 'succeeded', 't');
+                     INSERT INTO gateway_releases (id, operation_id, sha, trigger, previous, outcome, created_at, updated_at)
+                        VALUES (4, 'op-1', printf('%.40c', 'a'), 'deploy', printf('%.40c', 'b'), 'verified', 't', 't'),
+                               (9, 'op-2', printf('%.40c', 'c'), 'deploy', printf('%.40c', 'a'), 'running', 't', 't');
+                     UPDATE gateway_release_automation SET enabled = 1, revision = 3, branch_head = 'head';
+                     UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = 'hub', last_rolled_out_agent_sha = 'agent';
+                     INSERT INTO github_app_registration (id, state_hash, name, gateway_url, expires_at)
+                        VALUES (1, 'h', 'App', 'https://hub.example.com', 't');
+                     INSERT INTO operation_idempotency_keys (caller, scope, key, fingerprint, operation_id, created_at) VALUES
+                        ('10.44.0.5 t', 'gateway.release', 'k1', 'f', 'op-1', 't'),
+                        ('gateway', 'gateway.release-automation.fleet-retry', 'k2', 'f', 'op-3', 't'),
+                        ('gateway', 'macos.app_install', 'k3', 'f', 'op-3', 't');
+                     INSERT INTO activities (request_id, command, method, path, status, properties, created_at) VALUES
+                        ('r1', 'gateway:auto-release:pause', 'SYSTEM', '/p', 'succeeded', '{}', 't'),
+                        ('r2', 'hub:status', 'GET', '/p', 'succeeded', '{}', 't'),
+                        ('r3', 'node:list', 'GET', '/p', 'succeeded', '{}', 't');
+                     INSERT INTO task_project_settings VALUES
+                        (1, 'claude', 'codex', 't1'), (3, 'codex', 'claude', 't3');
+                     INSERT INTO factory_project_settings VALUES (1, 'on', 'off'), (2, 'off', 'on');
+                     INSERT INTO factory_dependency_merges VALUES (1, 11, 10, 0);
+                     INSERT INTO factory_project_observations VALUES (2, 'acme/policy', 'main', 'sha', '{}', '[]', '[]');
+                     INSERT INTO factory_maintenance_rounds VALUES (2, '2026-12-20', '[11]', NULL);
+                     INSERT INTO factory_ci_places (node, place, project_id, repository, runner)
+                        VALUES ('n1', 1, 1, 'acme/both', 'orbit-ci-1');
+                     INSERT INTO tasks (id, project_id, number, title, brief, status, deploy_release_id, created_at, updated_at) VALUES
+                        (11, 1, 1, 'Hub', 'b', 'completed', 'gateway_release:4', 't', 't'),
+                        (12, 1, 2, 'App', 'b', 'completed', 'deployment:4', 't', 't');",
+                )
+                .unwrap();
+
+            to_present_names().await.unwrap();
+            migrate().await.unwrap();
+            assert_eq!(schema().await, fresh);
+            let left: Vec<String> = former
+                .prepare("SELECT name FROM sqlite_schema WHERE name GLOB 'gateway_*' OR name GLOB 'factory_*'
+                          OR sql LIKE '%technician_cleanup%' OR sql LIKE '%gateway.release%' OR sql LIKE '%gateway_url%'")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(left.is_empty(), "{left:?}");
+
+            let read = |query: &str| -> Vec<String> {
+                former
+                    .prepare(query)
+                    .unwrap()
+                    .query_map([], |row| row.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap()
+            };
+            for (query, expected) in [
+                ("SELECT id || ' ' || operation_id || ' ' || outcome FROM hub_releases ORDER BY id",
+                 &["4 op-1 verified", "9 op-2 running"][..]),
+                ("SELECT kind FROM operations ORDER BY id", &["hub.release", "hub.release", "node.converge"]),
+                ("SELECT enabled || ' ' || revision || ' ' || branch_head FROM hub_release_automation", &["1 3 head"]),
+                ("SELECT last_rolled_out_hub_sha || ' ' || last_rolled_out_agent_sha FROM hub_fleet_rollout", &["hub agent"]),
+                ("SELECT hub_url FROM github_app_registration", &["https://hub.example.com"]),
+                ("SELECT caller || ' ' || scope || ' ' || key FROM operation_idempotency_keys ORDER BY key",
+                 &["10.44.0.5 t hub.release k1", "hub hub.release-automation.fleet-retry k2", "hub macos.app_install k3"]),
+                ("SELECT command FROM activities ORDER BY request_id", &["hub:auto-release:pause", "hub:status", "node:list"]),
+                ("SELECT project_id || ' ' || ifnull(implementer_agent, '-') || ' ' || ifnull(reviewer_agent, '-') || ' '
+                    || auto_merge || ' ' || maintenance FROM task_project_settings ORDER BY project_id",
+                 &["1 claude codex on off", "2 - - off on", "3 codex claude off off"]),
+                ("SELECT task_id || ' ' || group_id FROM task_dependency_merges", &["11 10"]),
+                ("SELECT repository FROM task_project_observations", &["acme/policy"]),
+                ("SELECT task_ids FROM task_maintenance_rounds", &["[11]"]),
+                ("SELECT runner FROM task_ci_places", &["orbit-ci-1"]),
+                ("SELECT deploy_release_id FROM tasks ORDER BY id", &["hub_release:4", "deployment:4"]),
+            ] {
+                assert_eq!(read(query), expected, "{query}");
+            }
+            // The upgraded Hub finds the release that swapped it in, to settle it.
+            assert!(crate::gateway_release::records::active().await.unwrap());
+            // The trigger refuses a release by its present kind while the serving node is renamed.
+            former
+                .execute("INSERT INTO hub_rename VALUES (1, 'n1', 'hub', 1)", [])
+                .unwrap();
+            let refused = former
+                .execute("INSERT INTO operations (id, node, kind, params, status, created_at)
+                          VALUES ('op-4', 'other', 'hub.release', '{}', 'queued', 't')", [])
+                .unwrap_err();
+            assert!(refused.to_string().contains("hub_rename.in_progress"), "{refused}");
+            db::ping().await.unwrap();
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A release that switches back starts the earlier Hub on the renamed database. That Hub ends the open release's
+    /// Operation, which it cannot resume, and records its next release in tables of its own. The Hub that release starts
+    /// takes them over: it settles its own release, and the abandoned one does not refuse later ones.
+    #[test]
+    fn a_hub_takes_back_what_an_earlier_one_recorded_after_a_switch_back() {
+        let fresh = fresh_schema("take-back-fresh");
+        let (dir, app) = scratch("take-back");
+        laravel::testing::__run(app.scope(async || {
+            use crate::db;
+            use crate::gateway_release::{Outcome, records};
+            migrate().await.unwrap();
+            let abandoned = uuid::Uuid::new_v4();
+            let open = uuid::Uuid::new_v4();
+            let run = async |statement: String| {
+                let statement: &'static str = Box::leak(statement.into_boxed_str());
+                db::sql(statement).unwrap().statement().await.unwrap();
+            };
+            db::insert_node("n1", "10.0.0.1", &[], chrono::Utc::now()).await.unwrap();
+            let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+            let now = "2026-12-26T10:00:00Z";
+            run("UPDATE hub_release_automation SET enabled = 1, revision = 3".to_owned()).await;
+            run(format!(
+                "INSERT INTO operations (id, node, kind, params, status, error, error_code, created_at, finished_at) VALUES
+                    ('{abandoned}', 'n1', 'hub.release', '{{}}', 'failed', 'interrupted', 'operation.interrupted', '{now}', '{now}'),
+                    ('{open}', 'n1', 'gateway.release', '{{}}', 'running', NULL, NULL, '{now}', NULL)"
+            ))
+            .await;
+            run(format!(
+                "INSERT INTO hub_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
+                 VALUES ('{abandoned}', '{b}', 'deploy', '{a}', 'running', '{now}', '{now}')"
+            ))
+            .await;
+            // What the earlier Hub made at its start, and the release it admitted.
+            db::transaction(async |tx| {
+                tx.query("CREATE TABLE gateway_releases AS SELECT * FROM hub_releases WHERE 0").statement().await?;
+                tx.query(schema_migration::GATEWAY_RELEASE_AUTOMATION).statement().await?;
+                tx.query("INSERT INTO gateway_release_automation (id) VALUES (1)").statement().await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            run(format!(
+                "INSERT INTO gateway_releases (id, operation_id, sha, trigger, previous, outcome, created_at, updated_at)
+                 VALUES (1, '{open}', '{c}', 'deploy', '{a}', 'running', '{now}', '{now}')"
+            ))
+            .await;
+
+            for _ in 0..2 {
+                migrate().await.unwrap();
+                assert_eq!(schema().await, fresh);
+                let old = records::by_operation(abandoned).await.unwrap().unwrap();
+                assert_eq!(old.outcome, Outcome::Failed);
+                assert_eq!(old.error_code.as_deref(), Some("operation.interrupted"));
+                let current = records::by_operation(open).await.unwrap().unwrap();
+                assert_eq!((current.outcome, current.sha), (Outcome::Running, c.clone()));
+                let operation = db::get_operation(open).await.unwrap().unwrap();
+                assert_eq!(operation.kind, crate::gateway_release::KIND);
+                let enabled = db::sql("SELECT enabled FROM hub_release_automation")
+                    .unwrap()
+                    .scalar::<i64>()
+                    .await
+                    .unwrap();
+                assert_eq!(enabled, Some(1), "the untouched settings of the earlier Hub count for nothing");
+            }
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn additive_schema_is_installed_on_an_already_migrated_database() {
+        let fresh = fresh_schema("cluster-fresh");
         let (dir, app) = scratch("cluster-upgrade");
         laravel::testing::__run(app.scope(async || {
             use crate::db;
 
-            migrate().await.unwrap();
-            let fresh = schema().await;
+            migrate_to_former_names().await.unwrap();
+            to_present_names().await.unwrap();
             db::insert_node("existing", "10.0.0.8", &[], chrono::Utc::now())
                 .await
                 .unwrap();
@@ -2146,7 +2372,7 @@ mod tests {
                 db::projects::projects_with_target(target, "existing.example.com").await.unwrap(),
                 [id]
             );
-            let initial = db::sql("SELECT enabled FROM gateway_release_automation WHERE id = 1")
+            let initial = db::sql("SELECT enabled FROM hub_release_automation WHERE id = 1")
                 .unwrap()
                 .scalar::<i64>()
                 .await
@@ -2158,7 +2384,7 @@ mod tests {
             .await
             .unwrap();
             migrate().await.unwrap();
-            let enabled = db::sql("SELECT enabled FROM gateway_release_automation WHERE id = 1")
+            let enabled = db::sql("SELECT enabled FROM hub_release_automation WHERE id = 1")
                 .unwrap()
                 .scalar::<i64>()
                 .await
@@ -2254,7 +2480,7 @@ mod tests {
     fn a_database_the_earlier_chain_left_unfinished_is_refused() {
         let (dir, app) = scratch("unfinished");
         laravel::testing::__run(app.scope(async || {
-            migrate().await.unwrap();
+            migrate_to_former_names().await.unwrap();
             let names = earlier();
             as_the_earlier_chain_left_it(&names[..names.len() - 1]).await;
             let err = migrate().await.unwrap_err().to_string();
@@ -2268,14 +2494,15 @@ mod tests {
     #[test]
     fn ci_scaleset_proofs_upgrade_preserves_durable_admission_state() {
         const MIGRATION: &str = "2026_12_15_120000_ci_scaleset_proofs";
+        let fresh = fresh_schema("scaleset-upgrade-fresh");
         let (dir, app) = scratch("scaleset-upgrade");
         laravel::testing::__run(app.scope(async || {
             use crate::db::{self, scaleset};
             use chrono::Utc;
             use uuid::Uuid;
 
-            migrate().await.unwrap();
-            let fresh = schema().await;
+            migrate_to_former_names().await.unwrap();
+            to_present_names().await.unwrap();
 
             // Simulate an existing post-schema database upgrading to `2026_12_15_120000_ci_scaleset_proofs`.
             db::sql("DROP TABLE ci_scaleset_proofs")
@@ -2366,14 +2593,15 @@ mod tests {
     #[test]
     fn ci_scaleset_macos_upgrade_enforces_host_wide_two_slot_cap() {
         const MIGRATION: &str = "2026_12_15_180000_ci_scaleset_macos";
+        let fresh = fresh_schema("scaleset-macos-upgrade-fresh");
         let (dir, app) = scratch("scaleset-macos-upgrade");
         laravel::testing::__run(app.scope(async || {
             use crate::db::{self, scaleset_macos as mdb};
             use chrono::Utc;
             use uuid::Uuid;
 
-            migrate().await.unwrap();
-            let fresh = schema().await;
+            migrate_to_former_names().await.unwrap();
+            to_present_names().await.unwrap();
 
             db::sql("DROP TABLE ci_scaleset_macos_assignments")
                 .unwrap()
