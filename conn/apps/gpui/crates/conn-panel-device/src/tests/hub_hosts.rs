@@ -42,6 +42,8 @@ fn hub_host_requires_an_online_opted_in_ready_mac() {
 
 #[gpui_kit::test]
 fn hub_host_appears_beside_vm_and_closes_when_removed(cx: &mut TestAppContext) {
+    // Showing the panel reads the Macs on `conn_ui::RT`, whose answer can come after the test ended.
+    cx.executor().allow_parking();
     let rt = idle_runtime();
     let (window, panel) = mount(cx);
     let vm = vm_candidate(&rt);
@@ -86,6 +88,8 @@ fn hub_host_appears_beside_vm_and_closes_when_removed(cx: &mut TestAppContext) {
 /// Turning Screen off or losing the Mac ends it, and what the user or another viewer ended stays ended.
 #[gpui_kit::test]
 fn hub_host_screen_survives_sleep_but_not_disable_or_disconnect(cx: &mut TestAppContext) {
+    // Showing the panel reads the Macs on `conn_ui::RT`, whose answer can come after the test ended.
+    cx.executor().allow_parking();
     let rt = idle_runtime();
     let (window, panel) = mount(cx);
     let hub = vm_candidate(&rt).hub;
