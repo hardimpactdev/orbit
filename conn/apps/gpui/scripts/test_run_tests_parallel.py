@@ -47,7 +47,7 @@ class FailureRecapTests(unittest.TestCase):
             ("conn-web :: ipc (test)", 101, "---- worker stdout ----\n\nthread 'tokio-rt' panicked at src/w.rs:1:2:\nboom\n"),
             ("conn-cli :: args (test)", 101, "---- parses stdout ----\nError: \"no such flag\"\n\nfailures:\n    parses\n"),
             ("conn-cef-host :: live_cef (test)", -6, "starting\nhost did not exit\n"),
-        ])
+        ], 9.0)
         self.assertEqual(recap.split("\n"), [
             "==> failure recap (full output above)",
             "FAILED conn-app (bin) (exit 101)",
@@ -74,22 +74,78 @@ class FailureRecapTests(unittest.TestCase):
             "FAILED conn-cef-host :: live_cef (test) (exit -6)",
             "  starting",
             "  host did not exit",
+            "==> 5 test target(s) failed in 9.0s: conn-app (bin), conn-ui (lib), conn-web :: ipc (test), "
+            "conn-cli :: args (test), conn-cef-host :: live_cef (test)",
         ])
 
     def test_the_recap_is_bounded_and_still_names_what_does_not_fit(self):
         many = [f"suite::größe_{i}" for i in range(40)]
         out = cargo_output(*many, message="assertion failed: " + "détail " * 400)
         for targets in (1, 3, 8):
-            recap = MOD.failure_recap([(f"crate-{i} (lib)", 101, out) for i in range(targets)])
+            recap = MOD.failure_recap([(f"crate-{i} (lib)", 101, out) for i in range(targets)], 9.0)
             self.assertLessEqual(logged_bytes(recap), MOD.RECAP_BYTES)
             for line in recap.split("\n"):
                 self.assertLessEqual(len(line.encode()), MOD.RECAP_LINE_BYTES)
             for section in recap.split("FAILED crate-")[1:]:
                 self.assertIn("panicked at src/suite.rs:10:5:", section)
                 self.assertIn("not shown in full (", section)
-        # Labels are never dropped, however many targets fail.
-        recap = MOD.failure_recap([(f"crate-{i} (lib)", 101, out) for i in range(80)])
-        self.assertEqual(recap.count("FAILED crate-"), 80)
+
+    def test_many_failed_targets_stay_within_the_bound(self):
+        crash = "dyld: Library not loaded: @rpath/libsynthetic.dylib\n  Referenced from: test binary\n"
+        for targets in (9, 20, 80, 400):
+            failed = [(f"conn-crate-{i} :: multi_process (test)", -6, crash) for i in range(targets)]
+            recap = MOD.failure_recap(failed, 123.4)
+            self.assertLessEqual(logged_bytes(recap), MOD.RECAP_BYTES)
+            lines = recap.split("\n")
+            self.assertEqual(lines[1:4], [
+                "FAILED conn-crate-0 :: multi_process (test) (exit -6)",
+                "  dyld: Library not loaded: @rpath/libsynthetic.dylib",
+                "    Referenced from: test binary",
+            ])
+            shown = recap.count("\nFAILED ")
+            self.assertGreaterEqual(shown, 8)
+            if targets > 9:
+                self.assertTrue(lines[-2].startswith(
+                    f"also FAILED ({targets - shown}): conn-crate-{shown} :: multi_process (test), "
+                ))
+            self.assertTrue(lines[-1].startswith(f"==> {targets} test target(s) failed in 123.4s: conn-crate-0 ::"))
+            self.assertTrue(lines[-1].endswith(" more"))
+        # Long labels and long failures together keep to the bound too.
+        failed = [("c" * 230 + str(i), 101, cargo_output(*(f"t::{n}" for n in range(9)))) for i in range(80)]
+        self.assertLessEqual(logged_bytes(MOD.failure_recap(failed, 1.0)), MOD.RECAP_BYTES)
+
+    def test_a_shortened_quoted_credential_cannot_expose_the_next_one(self):
+        # crates/hub-projects/src/github/actions/tests.rs reads this same output and recap as the Hub does.
+        long = 'TOKEN="' + "synthetic words " * 40 + '"'
+        out = (
+            "---- config::matches stdout ----\n\nthread 'config::matches' panicked at src/config.rs:1:2:\n"
+            f'assertion failed: {long}\nTOKEN="synthetic_second"\n'
+        )
+        self.assertEqual(MOD.failure_recap([("conn-app (bin)", 101, out)], 9.0).split("\n"), [
+            "==> failure recap (full output above)",
+            "FAILED conn-app (bin) (exit 101)",
+            "  thread 'config::matches' panicked at src/config.rs:1:2:",
+            "  assertion failed: TOKEN=[REDACTED]",
+            "  TOKEN=[REDACTED]",
+            "==> 1 test target(s) failed in 9.0s: conn-app (bin)",
+        ])
+
+    def test_no_part_of_a_credential_with_spaces_or_line_ends_is_kept(self):
+        pem = "-----{} SYNTHETIC KEY-----"
+        for text, masked in {
+            "a TOKEN='x\ny\nz' b": "a TOKEN=[REDACTED] b",
+            '{"api_key" : "x \\" y", "n": "z"}': '{"api_key" : [REDACTED], "n": "z"}',
+            "Bearer \"x y\" z": "Bearer [REDACTED] z",
+            "PASS\x1b[31mWORD=\n'x y' z": "PASSWORD=\n[REDACTED] z",
+            # Either quote could end the first value, so both values go.
+            "secret: 'it TOKEN='x y' z": "secret: [REDACTED] z",
+            'left TOKEN="x y\nright': "left TOKEN=[REDACTED]",
+            f"a {pem.format('BEGIN')}\nx\n{pem.format('END')} b": "a [REDACTED] b",
+            f"a {pem.format('BEGIN')}\nx": "a [REDACTED]",
+            # What tests of a user interface compare stays readable.
+            "left: Key { key: \"enter\", name: 'a b' }": "left: Key { key: \"enter\", name: 'a b' }",
+        }.items():
+            self.assertEqual(MOD._mask(text), masked)
 
     def test_a_long_line_is_cut_between_words_so_redaction_still_sees_whole_credentials(self):
         url = "https://user:" + "x" * 300 + "@host.test"

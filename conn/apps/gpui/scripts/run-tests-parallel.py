@@ -55,11 +55,29 @@ LIVE: frozenset[tuple[str, str]] = frozenset({
 # The live binaries that also run with nothing else beside them, before all others.
 ALONE: frozenset[tuple[str, str]] = frozenset({("conn-cef-host", "live-cef")})
 
-# The recap must fit, with the lines after it, in the 3.5 KiB of log that a red-CI brief quotes
-# (`LOG_TAIL_BYTES` in crates/ext-tasks/src/pulls/red_ci.rs). GitHub adds a timestamp to every line.
-RECAP_BYTES = 2800
+# The recap and the target count after it must fit, with GitHub's own `##[error]` line, in the 3.5 KiB of
+# log that a red-CI brief quotes (`LOG_TAIL_BYTES` in crates/ext-tasks/src/pulls/red_ci.rs). GitHub adds a
+# timestamp to every line.
+RECAP_BYTES = 3000
 RECAP_LINE_BYTES = 240
 TIMESTAMP_BYTES = 29
+# A target gets its own lines when at least this much of them fits. The others are only named, on one line.
+RECAP_TARGET_BYTES = 300
+RECAP_REST_BYTES = 700
+
+ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+# Credentials that hold spaces or line ends: the key before a quoted value, and a PEM block. The keys are
+# those of crates/redact/src/lib.rs, or wider. That redactor still masks every other form in the log.
+PEM = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|\Z)", re.DOTALL)
+QUOTED_KEY = re.compile(
+    r"""(?:(?:TOKENS?|SECRETS?|PASSWORDS?|PASSWD|PASSPHRASE|CREDENTIALS?|BEARER|APIKEY|APPKEY|PRIVATEKEY|JITCONFIG
+    |[_-]KEYS?)(?:[_-](?:HASH|BASE))?"?\s*[=:]\s*|BEARER\s+)(?=["'])""",
+    re.ASCII | re.IGNORECASE | re.VERBOSE,
+)
+QUOTED_VALUES = {
+    '"': (re.compile(r'"[^"]*"'), re.compile(r'"(?:\\.|[^"\\])*"', re.DOTALL)),
+    "'": (re.compile(r"'[^']*'"), re.compile(r"'(?:\\.|[^'\\])*'", re.DOTALL)),
+}
 
 TEST_HEADER = re.compile(r"---- (.+) stdout ----")
 TEST_FAILED = re.compile(r"test (.+?)(?: - should panic)? \.\.\. FAILED")
@@ -256,6 +274,26 @@ def run_all(
             yield future.result()
 
 
+def _mask(out: str) -> str:
+    """`out` without the credentials that a cut or a dropped line could split.
+
+    Log redaction finds the end of a quoted value by its closing quote. Without that quote it reads on to the
+    next one, which can open another credential and leave it in the clear. So the recap keeps no part of one.
+    """
+    out = PEM.sub("[REDACTED]", ESCAPE.sub("", out))
+    kept: list[str] = []
+    copied = 0
+    for key in QUOTED_KEY.finditer(out):
+        start = key.end()
+        # An unclosed value may go on to the end. Values can overlap when their quotes are ambiguous: mask both.
+        matches = [value.match(out, start) for value in QUOTED_VALUES[out[start]]]
+        end = max((match.end() for match in matches if match), default=len(out))
+        if start >= copied:
+            kept += [out[copied:start], "[REDACTED]"]
+        copied = max(copied, end)
+    return "".join([*kept, out[copied:]])
+
+
 def _clip(line: str, limit: int = RECAP_LINE_BYTES) -> str:
     """`line` in at most `limit` bytes, cut only between words.
 
@@ -269,6 +307,16 @@ def _clip(line: str, limit: int = RECAP_LINE_BYTES) -> str:
     if not head[: max(cut, 0)].strip():
         return "[long line omitted]"
     return f"{head[:cut].rstrip()} …"
+
+
+def _name_list(prefix: str, names: list[str], limit: int) -> str:
+    """`prefix` and as many whole `names` as fit in `limit` bytes, with the number left out."""
+    for count in range(len(names), 0, -1):
+        more = f" and {len(names) - count} more" if count < len(names) else ""
+        line = f"{prefix}: {', '.join(names[:count])}{more}"
+        if len(line.encode()) <= limit:
+            return line
+    return prefix
 
 
 def _causes(lines: list[str]) -> list[list[str]]:
@@ -293,7 +341,7 @@ def _failures(out: str) -> tuple[list[str], list[tuple[str | None, list[str]]]]:
     """The failed tests a target's output names, and its failures: the first of each test before all others."""
     names: dict[str, None] = {}
     sections: list[tuple[str | None, list[str]]] = [(None, [])]
-    for line in out.splitlines():
+    for line in out.split("\n"):
         text = line.strip()
         if header := TEST_HEADER.fullmatch(text):
             names[header[1]] = None
@@ -315,7 +363,7 @@ def _failures(out: str) -> tuple[list[str], list[tuple[str | None, list[str]]]]:
             (first if name is not None and i == 0 else others).append((name, block))
     failures = first + others
     if not failures:
-        failures = [(None, [line for line in out.splitlines() if line.strip()][-3:])]
+        failures = [(None, [line for line in out.split("\n") if line.strip()][-3:])]
     return list(names), failures
 
 
@@ -354,29 +402,40 @@ def _fit(names: list[str], entries: list[tuple[str | None, list[str]]], budget: 
     rest = [name for name in names if name not in shown]
     limit = min(RECAP_LINE_BYTES, budget - _logged(kept) - 1 - TIMESTAMP_BYTES)
     if rest and limit >= 40:
-        kept.append(_clip(f"  not shown in full ({len(rest)}): {', '.join(rest)}", limit))
+        kept.append(_name_list(f"  not shown in full ({len(rest)})", rest, limit))
     return kept
 
 
-def failure_recap(failed: list[tuple[str, int, str]]) -> str:
-    """Every failed target with its failed tests and their panics, within `RECAP_BYTES` of log.
+def failure_recap(failed: list[tuple[str, int, str]], seconds: float) -> str:
+    """The failed targets with their failed tests and panics, then the target count: at most `RECAP_BYTES` of log.
 
-    Every target keeps its label line, even when those alone pass the bound.
+    When too many targets fail for that, the first ones are shown and the others named as far as they fit.
     """
-    labels = [_clip(f"FAILED {label} (exit {rc})") for label, rc, _ in failed]
     title = "==> failure recap (full output above)"
-    budget = max(0, RECAP_BYTES - _logged([title, *labels]))
+    names = [label for label, _, _ in failed]
+    count = _name_list(f"==> {len(failed)} test target(s) failed in {seconds:.1f}s", names, RECAP_LINE_BYTES)
+    labels = [_clip(f"FAILED {label} (exit {rc})") for label, rc, _ in failed]
     targets = []
     for i, (_, _, out) in enumerate(failed):
-        names, failures = _failures(out)
+        tests, failures = _failures(_mask(out))
         entries = _entries(failures)
-        targets.append((_logged([line for _, lines in entries for line in lines]), i, names, entries))
+        targets.append((_logged([line for _, lines in entries for line in lines]), i, tests, entries))
+    for shown in range(len(failed), -1, -1):
+        rest = names[shown:]
+        others = [_name_list(f"also FAILED ({len(rest)})", rest, RECAP_REST_BYTES)] if rest else []
+        budget = RECAP_BYTES - _logged([title, *labels[:shown], *others, count])
+        if budget >= sum(
+            min(size, max(0, RECAP_TARGET_BYTES - _logged([label]))) for label, (size, *_) in zip(labels[:shown], targets)
+        ):
+            break
     # The smallest first, so what they leave goes to the targets that need more than an equal share.
     details: dict[int, list[str]] = {}
-    for left, (_, i, names, entries) in zip(range(len(targets), 0, -1), sorted(targets, key=lambda t: t[:2])):
-        details[i] = _fit(names, entries, budget // left)
+    ordered = sorted(targets[:shown], key=lambda target: target[:2])
+    for left, (_, i, tests, entries) in zip(range(shown, 0, -1), ordered):
+        details[i] = _fit(tests, entries, budget // left)
         budget -= _logged(details[i])
-    return "\n".join([title, *(line for i, label in enumerate(labels) for line in [label, *details[i]])])
+    blocks = [line for i, label in enumerate(labels[:shown]) for line in [label, *details[i]]]
+    return "\n".join([title, *blocks, *others, count])
 
 
 def main() -> int:
@@ -453,13 +512,7 @@ def main() -> int:
 
     total_dt = time.monotonic() - t_run
     if failed:
-        print(failure_recap(failed), file=sys.stderr, flush=True)
-        print(
-            f"==> {len(failed)} test target(s) failed in {total_dt:.1f}s: "
-            + ", ".join(label for label, _, _ in failed),
-            file=sys.stderr,
-            flush=True,
-        )
+        print(failure_recap(failed, total_dt), file=sys.stderr, flush=True)
         return 1
     print(
         f"==> all {len(binaries)} test binaries + doctests passed in {total_dt:.1f}s",

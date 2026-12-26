@@ -948,13 +948,13 @@ fn failures_together_at_the_end_are_not_cut_for_an_earlier_one() {
     let mut recap = String::from("==> failure recap\n");
     for target in 0..4 {
         recap.push_str(&format!(
-            "FAILED crate-{target} (lib), exit 101\n  thread 'tests::case_{target}' panicked at src/t{target}.rs:1:2:\n  \
+            "FAILED crate-{target} (lib), exit 101\n  thread 'tests::case_{target}' panicked at src/case_{target}.rs:1:2:\n  \
              assertion `left == right` failed: {}\n    left: 1\n   right: 2\n",
             "why ".repeat(60)
         ));
     }
     let log = format!(
-        "---- tests::case_3 stdout ----\nthread 'tests::case_3' panicked at src/t3.rs:1:2:\nassertion failed\n{}{recap}\
+        "---- tests::case_3 stdout ----\nthread 'tests::case_3' panicked at src/case_3.rs:1:2:\nassertion failed\n{}{recap}\
          ==> 4 test target(s) failed in 9.0s\n##[error]Process completed with exit code 1.\n",
         passing_targets(8 * 1024)
     );
@@ -965,9 +965,35 @@ fn failures_together_at_the_end_are_not_cut_for_an_earlier_one() {
             "{excerpt}"
         );
         assert!(
-            excerpt.contains(&format!("panicked at src/t{target}.rs:1:2:")),
+            excerpt.contains(&format!("panicked at src/case_{target}.rs:1:2:")),
             "{excerpt}"
         );
+    }
+}
+
+#[test]
+fn a_gpui_recap_exposes_no_quoted_credential() {
+    // What conn/apps/gpui/scripts/run-tests-parallel.py prints; its unit tests assert the same recap.
+    let output = format!(
+        "---- config::matches stdout ----\n\nthread 'config::matches' panicked at src/config.rs:1:2:\n\
+         assertion failed: TOKEN=\"{}\"\nTOKEN=\"synthetic_second\"\n",
+        "synthetic words ".repeat(40)
+    );
+    let recap = "==> failure recap (full output above)\n\
+                 FAILED conn-app (bin) (exit 101)\n  \
+                 thread 'config::matches' panicked at src/config.rs:1:2:\n  \
+                 assertion failed: TOKEN=[REDACTED]\n  \
+                 TOKEN=[REDACTED]\n\
+                 ==> 1 test target(s) failed in 9.0s: conn-app (bin)\n";
+    for later in [0, 8 * 1024] {
+        let excerpt = brief_excerpt(&format!(
+            "{output}{}{recap}##[error]Process completed with exit code 1.\n",
+            passing_targets(later)
+        ));
+        assert!(!excerpt.contains("synthetic"), "{excerpt}");
+        for line in recap.lines() {
+            assert!(excerpt.contains(&format!("Z {line}\n")), "{excerpt}");
+        }
     }
 }
 
