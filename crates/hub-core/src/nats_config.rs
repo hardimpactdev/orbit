@@ -2,9 +2,7 @@
 //! broker and, as an [`orbit_proto::nats::BrokerConfig`] in a sealed order, for the node that holds the `nats` role.
 
 use std::{
-    io::Write,
     net::{IpAddr, SocketAddr},
-    os::unix::fs::{MetadataExt as _, PermissionsExt as _, fchown},
     path::Path,
     time::Duration,
 };
@@ -13,7 +11,6 @@ use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use orbit_proto::nats;
 use reqwest::Url;
-use zeroize::Zeroizing;
 
 use crate::{AppState, access::WireGuardNetwork, app, db, nats_auth::Keys, pki};
 
@@ -78,7 +75,7 @@ pub fn from_env(
     let stored_root = read_stored_root_certificate(Path::new(&db_path));
     if stored_root
         .as_deref()
-        .is_some_and(|root_cert| existing_pem_valid(root_cert, path, host, now))
+        .is_some_and(|root_cert| pki::held_pem_valid(root_cert, path, &[host], now))
     {
         return Ok(nats::with_websocket(
             &keys.authorization(),
@@ -145,13 +142,6 @@ fn read_stored_root_certificate(db_path: &Path) -> Option<String> {
     .ok()
 }
 
-fn existing_pem_valid(root_certificate: &str, path: &Path, host: &str, now: DateTime<Utc>) -> bool {
-    let Ok(existing) = std::fs::read_to_string(path).map(Zeroizing::new) else {
-        return false;
-    };
-    pki::server_pem_valid(root_certificate, &existing, host, now)
-}
-
 #[cfg(any(test, feature = "test-fixtures"))]
 fn render(
     keys: &Keys,
@@ -172,36 +162,8 @@ fn render_at(
     now: DateTime<Utc>,
 ) -> anyhow::Result<String> {
     let host = url.host_str().context("missing NATS WebSocket host")?;
-    let path = Path::new(pem);
-    if !existing_pem_valid(&root.certificate, path, host, now) {
-        let (certificate, key) = pki::issue_server(root, host.trim_matches(['[', ']']), now)?;
-
-        // Both paths in nats.conf point at one PEM so the certificate and key are replaced together.
-        let parent = path
-            .parent()
-            .context("missing NATS WebSocket PEM directory")?;
-        let existing_meta = std::fs::metadata(path).ok();
-        let mut file =
-            tempfile::NamedTempFile::new_in(parent).context("create NATS WebSocket PEM")?;
-        file.write_all(certificate.as_bytes())?;
-        file.write_all(key.as_bytes())?;
-        let mode = existing_meta
-            .as_ref()
-            .map_or(0o640, |meta| meta.mode() & 0o7777);
-        if let Some(meta) = existing_meta {
-            let current = file.as_file().metadata()?;
-            if (current.uid(), current.gid()) != (meta.uid(), meta.gid()) {
-                fchown(file.as_file(), Some(meta.uid()), Some(meta.gid()))
-                    .context("preserve NATS WebSocket PEM owner")?;
-            }
-        }
-        // A setgid directory can grant nats-server group access when it runs under another user.
-        file.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(mode))?;
-        file.as_file().sync_all()?;
-        file.persist(path).context("install NATS WebSocket PEM")?;
-        std::fs::File::open(parent)?.sync_all()?;
-    }
+    // Both paths in nats.conf point at one PEM so the certificate and key are replaced together.
+    pki::keep_server_pem(root, Path::new(pem), &[host], now)?;
 
     Ok(nats::with_websocket(&keys.authorization(), listen, pem))
 }
@@ -234,9 +196,8 @@ pub async fn broker_config(
             let host = url.host_str().ok_or("missing NATS WebSocket host")?;
             let port = url.port_or_known_default().expect("validated wss URL");
             let root = pki::root().await.map_err(|e| e.to_string())?;
-            let (certificate, key) =
-                pki::issue_server(&root, host.trim_matches(['[', ']']), chrono::Utc::now())
-                    .map_err(|e| format!("issue the NATS WebSocket leaf: {e}"))?;
+            let (certificate, key) = pki::issue_server(&root, &[host], chrono::Utc::now())
+                .map_err(|e| format!("issue the NATS WebSocket leaf: {e}"))?;
             Some(nats::Websocket {
                 listen: SocketAddr::new(address, port),
                 certificate,

@@ -1321,6 +1321,7 @@ mod tests {
             "DROP TABLE hub_rename_history".to_owned(),
             "DROP TABLE hub_nats_user".to_owned(),
             "DROP TABLE hub_signing_key".to_owned(),
+            "DROP TABLE bus_enrollments".to_owned(),
             "DROP TABLE hub_broker_handoff".to_owned(),
             "DROP TABLE hub_broker_settings".to_owned(),
             "DROP INDEX node_roles_single_nats".to_owned(),

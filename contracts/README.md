@@ -19,6 +19,10 @@ grant's fields and types, not those values; the replay half is checked byte for 
 `conn-session.json` an Operation's id, timestamps and row ids and each error `message` are minted
 or worded per run: Orbit checks their form and compares every other field and key.
 
+## Message bus
+
+[bus-proto](bus-proto/src/lib.rs) defines the frames of Orbit's message bus, the same over QUIC and binary WebSocket: the control stream, calls, live logs, retained documents, presence, the directory of who may do what, and the tickets that let people's apps in. Only the Hub and the bus server build its `authority` feature, which signs and checks. [bus-client](bus-client/src/lib.rs) is the client with its TLS rules, and the connection code the server shares. The server is [`crates/orbit-bus`](../crates/orbit-bus/src/lib.rs). Nothing connects to it yet: the Hub, the agents and Conn still use NATS.
+
 ## Remote Control screen protocol
 
 [screen-transport](screen-transport/src/lib.rs) is the one Rust definition of the screen protocol shared by [Remote Control](../apps/remote-control/README.md) and [conn-client](../conn/crates/conn-client/README.md): the JSON messages, `mods` bits, Unix-socket and WebSocket framing, limits and close codes. The helper's Swift copy is held to it by [fixtures/protocol-vectors.json](screen-transport/fixtures/protocol-vectors.json): the Rust tests round-trip every vector and the helper's `ProtocolParityTests` decode the viewer's messages and encode its own. A vector-only change runs both.

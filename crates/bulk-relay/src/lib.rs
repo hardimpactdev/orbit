@@ -6,6 +6,7 @@
 //! each ticket with the Hub's pinned public key and never talks to the Hub: a Hub that restarts disturbs no transfer.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,6 +59,21 @@ pub struct Relay {
     /// Changes whenever a source arrives.
     arrivals: watch::Sender<u64>,
     transfers: Semaphore,
+    /// The transfers that began, and the bytes copied from their sources.
+    begun: AtomicU64,
+    copied: AtomicU64,
+}
+
+/// What a relay does now, and did since its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    /// Sources that wait for their destination.
+    pub waiting: usize,
+    /// Transfers it copies.
+    pub active: usize,
+    pub transfers: u64,
+    /// The bytes it copied from sources, their TLS included.
+    pub bytes: u64,
 }
 
 impl Relay {
@@ -68,7 +84,18 @@ impl Relay {
             room: Mutex::default(),
             arrivals: watch::Sender::new(0),
             transfers: Semaphore::new(TRANSFERS),
+            begun: AtomicU64::new(0),
+            copied: AtomicU64::new(0),
         })
+    }
+
+    pub fn stats(&self) -> Stats {
+        Stats {
+            waiting: self.room().sources.len(),
+            active: TRANSFERS - self.transfers.available_permits(),
+            transfers: self.begun.load(Ordering::Relaxed),
+            bytes: self.copied.load(Ordering::Relaxed),
+        }
     }
 
     /// Serves `listener` until it fails.
@@ -230,7 +257,8 @@ impl Relay {
             .max_bytes
             .saturating_add(ticket.max_bytes / 64)
             .saturating_add(1 << 20);
-        match splice(source, dest, cap).await {
+        self.begun.fetch_add(1, Ordering::Relaxed);
+        match splice(source, dest, cap, &self.copied).await {
             Ok(bytes) => {
                 tracing::info!(ticket = %ticket.ticket_id, artifact = %ticket.artifact_id, bytes, "relayed a transfer");
             }
@@ -243,10 +271,17 @@ impl Relay {
 }
 
 /// Copies between both ends, up to `cap` bytes from the source, until one closes or nothing moves for [`IDLE`].
-async fn splice(source: impl Io, dest: impl Io, cap: u64) -> std::io::Result<u64> {
+/// Adds what the source sent to `copied`.
+async fn splice(
+    source: impl Io,
+    dest: impl Io,
+    cap: u64,
+    copied: &AtomicU64,
+) -> std::io::Result<u64> {
     let (from_source, to_source) = tokio::io::split(source);
     let (from_dest, to_dest) = tokio::io::split(dest);
     let moved = Mutex::new(Instant::now());
+    let answered = AtomicU64::new(0);
     let stalled = async {
         loop {
             let last = *moved.lock().expect("the activity lock is not poisoned");
@@ -257,9 +292,9 @@ async fn splice(source: impl Io, dest: impl Io, cap: u64) -> std::io::Result<u64
         }
     };
     tokio::select! {
-        sent = pipe(from_source, to_dest, cap, &moved) => sent,
+        sent = pipe(from_source, to_dest, cap, &moved, copied) => sent,
         // The destination sends its handshake and one offset.
-        sent = pipe(from_dest, to_source, 1 << 20, &moved) => sent,
+        sent = pipe(from_dest, to_source, 1 << 20, &moved, &answered) => sent,
         () = stalled => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "both ends stalled")),
     }
 }
@@ -271,6 +306,7 @@ async fn pipe(
     mut to: impl tokio::io::AsyncWrite + Unpin,
     cap: u64,
     moved: &Mutex<Instant>,
+    total: &AtomicU64,
 ) -> std::io::Result<u64> {
     let mut buffer = vec![0; BUFFER];
     let mut copied = 0;
@@ -288,6 +324,7 @@ async fn pipe(
         }
         to.write_all(&buffer[..n]).await?;
         to.flush().await?;
+        total.fetch_add(n as u64, Ordering::Relaxed);
         *moved.lock().expect("the activity lock is not poisoned") = Instant::now();
     }
 }
@@ -317,7 +354,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_download_outlives_the_silence_of_its_other_direction() {
         let ((mut source, near), (far, mut dest)) = (tokio::io::duplex(64), tokio::io::duplex(64));
-        let relayed = tokio::spawn(splice(near, far, 1000));
+        let relayed =
+            tokio::spawn(async move { splice(near, far, 1000, &AtomicU64::new(0)).await });
         let mut byte = [0; 1];
         for sent in 0..5 {
             tokio::time::sleep(IDLE * 2 / 3).await;

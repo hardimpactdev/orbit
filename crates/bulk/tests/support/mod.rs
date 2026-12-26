@@ -1,5 +1,8 @@
 //! A small fleet for tests: a root CA, an identity per principal, signed tickets and staged artifacts.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test crate that includes this file uses a part of it"
+)]
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -20,7 +23,7 @@ use rcgen::{
 use tokio::net::{TcpListener, TcpStream};
 
 pub struct Fleet {
-    root: String,
+    pub root: String,
     pub root_der: Certificate,
     issuer: Issuer<'static, KeyPair>,
     pub hub: SigningKey,

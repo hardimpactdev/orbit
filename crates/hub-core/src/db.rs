@@ -16,6 +16,7 @@ pub mod activities;
 pub mod annotation_assets;
 pub mod annotations;
 pub mod broker;
+pub mod bus_enrollments;
 pub mod capacity;
 pub mod clusters;
 pub mod conn;

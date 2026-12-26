@@ -12,6 +12,10 @@
 //! changed. Without a converge, the Gateway renews it on its own when fewer than [`RENEW_DAYS`] days are left
 //! ([`renewal`]).
 
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+
+use anyhow::Context as _;
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_proto::pki::NodePki;
 use rcgen::{
@@ -20,6 +24,7 @@ use rcgen::{
     PKCS_ECDSA_P256_SHA256, PublicKeyData as _,
 };
 use x509_parser::certificate::X509Certificate;
+use x509_parser::extensions::GeneralName;
 use zeroize::Zeroizing;
 
 use crate::db::{self, Encrypted};
@@ -135,6 +140,11 @@ fn sha256_der(der: &[u8]) -> String {
     orbit_proto::pki::sha256_hex(der)
 }
 
+/// SHA-256 of the DER of the certificate in `pem`, in lowercase hexadecimal.
+pub fn certificate_sha256(pem: &str) -> Result<String, Error> {
+    der_of(pem).map(|der| sha256_der(&der))
+}
+
 /// The key in `pem`: PKCS #8 (`PRIVATE KEY`) as it is, PKCS #1 (`RSA PRIVATE KEY`) wrapped in PKCS #8, as OpenSSL
 /// writes RSA keys either way.
 fn key_pair(pem: &str) -> Result<KeyPair, Error> {
@@ -247,35 +257,83 @@ fn name(common: &str) -> DistinguishedName {
     dn
 }
 
-/// A P-256 TLS server leaf for a DNS name or IP address, valid for up to one year under the Fleet Root CA.
-pub fn issue_server(
+/// Signs a leaf certificate for `names`, DNS names and IP addresses, over `public_key`. It never outlives the root.
+fn sign_leaf(
     root: &Authority,
-    host: &str,
+    common: &str,
+    names: Vec<String>,
+    usages: Vec<ExtendedKeyUsagePurpose>,
+    public_key: &impl rcgen::PublicKeyData,
+    lifetime: TimeDelta,
     now: DateTime<Utc>,
-) -> Result<(String, Zeroizing<String>), Error> {
+) -> Result<String, Error> {
     let der = der_of(&root.certificate)?;
     let root_cert = parse(&der)?;
     let root_end = not_after(&root_cert)?;
-    let root_start = root_cert.validity().not_before.timestamp();
-    if now.timestamp() < root_start || now >= root_end {
+    if now.timestamp() < root_cert.validity().not_before.timestamp() || now >= root_end {
         return Err(Error::Expired);
     }
     let signer = Issuer::from_ca_cert_pem(&root.certificate, key_pair(&root.key)?)
         .map_err(|e| Error::Certificate(e.to_string()))?;
-    let pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(failed)?;
-    let mut params = CertificateParams::new(vec![host.to_owned()]).map_err(failed)?;
-    params.distinguished_name = name(host);
+    let mut params = CertificateParams::new(names).map_err(failed)?;
+    params.distinguished_name = name(common);
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.extended_key_usages = usages;
     params.use_authority_key_identifier_extension = true;
     params.not_before = to_time(now - BACKDATE)?;
-    params.not_after = to_time((now + TimeDelta::days(365)).min(root_end))?;
-    let cert = params.signed_by(&pair, &signer).map_err(failed)?;
-    Ok((cert.pem(), Zeroizing::new(pair.serialize_pem())))
+    params.not_after = to_time((now + lifetime).min(root_end))?;
+    let cert = params.signed_by(public_key, &signer).map_err(failed)?;
+    Ok(cert.pem())
 }
 
-/// A leaf certificate for a bulk lane principal under the Fleet Root CA, over the public key it holds (a PEM
-/// `PUBLIC KEY`). It serves and dials: both ends of a transfer present one.
+/// The name a certificate holds for the host of a URL: an IPv6 address has no brackets there.
+fn bare(host: &str) -> &str {
+    host.trim_matches(['[', ']'])
+}
+
+/// A P-256 TLS server leaf for `hosts`, one or more DNS names and IP addresses, valid for up to one year under the Fleet
+/// Root CA.
+pub fn issue_server(
+    root: &Authority,
+    hosts: &[&str],
+    now: DateTime<Utc>,
+) -> Result<(String, Zeroizing<String>), Error> {
+    let first = hosts
+        .first()
+        .ok_or_else(|| failed("a server certificate needs a host"))?;
+    let pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(failed)?;
+    let certificate = sign_leaf(
+        root,
+        bare(first),
+        hosts.iter().map(|host| bare(host).to_owned()).collect(),
+        vec![ExtendedKeyUsagePurpose::ServerAuth],
+        &pair,
+        TimeDelta::days(365),
+        now,
+    )?;
+    Ok((certificate, Zeroizing::new(pair.serialize_pem())))
+}
+
+/// A leaf that proves a principal to both ends of a connection, over the public key it holds (a PEM `PUBLIC KEY`).
+fn issue_principal(
+    root: &Authority,
+    common: &str,
+    names: Vec<String>,
+    public_key: &str,
+    lifetime: TimeDelta,
+    now: DateTime<Utc>,
+) -> Result<String, Error> {
+    let public_key =
+        rcgen::SubjectPublicKeyInfo::from_pem(public_key).map_err(|e| Error::Key(e.to_string()))?;
+    let usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    sign_leaf(root, common, names, usages, &public_key, lifetime, now)
+}
+
+/// A leaf certificate for a bulk lane principal under the Fleet Root CA. It serves and dials: both ends of a transfer
+/// present one.
 pub fn issue_bulk(
     root: &Authority,
     principal: &orbit_bulk::identity::Principal,
@@ -283,29 +341,42 @@ pub fn issue_bulk(
     lifetime: TimeDelta,
     now: DateTime<Utc>,
 ) -> Result<String, Error> {
-    let public_key =
-        rcgen::SubjectPublicKeyInfo::from_pem(public_key).map_err(|e| Error::Key(e.to_string()))?;
-    let root_end = not_after(&parse(&der_of(&root.certificate)?)?)?;
-    let signer = Issuer::from_ca_cert_pem(&root.certificate, key_pair(&root.key)?)
-        .map_err(|e| Error::Certificate(e.to_string()))?;
-    let mut params = CertificateParams::new(vec![principal.dns_name()]).map_err(failed)?;
-    params.distinguished_name = name(&format!("bulk {principal}"));
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![
-        ExtendedKeyUsagePurpose::ServerAuth,
-        ExtendedKeyUsagePurpose::ClientAuth,
-    ];
-    params.use_authority_key_identifier_extension = true;
-    params.not_before = to_time(now - BACKDATE)?;
-    params.not_after = to_time((now + lifetime).min(root_end))?;
-    let cert = params.signed_by(&public_key, &signer).map_err(failed)?;
-    Ok(cert.pem())
+    let common = format!("bulk {principal}");
+    let names = vec![principal.dns_name()];
+    issue_principal(root, &common, names, public_key, lifetime, now)
+}
+
+/// A leaf certificate for a principal of the message bus under the Fleet Root CA. A bus server's also holds `hosts`, every
+/// DNS name and IP address clients dial it at.
+pub fn issue_bus(
+    root: &Authority,
+    principal: &orbit_bus_proto::Principal,
+    hosts: &[&str],
+    public_key: &str,
+    lifetime: TimeDelta,
+    now: DateTime<Utc>,
+) -> Result<String, Error> {
+    let own = principal
+        .certificate_name()
+        .ok_or_else(|| failed(format_args!("{principal} has no certificate")))?;
+    let names = std::iter::once(own)
+        .chain(hosts.iter().map(|host| bare(host).to_owned()))
+        .collect();
+    let common = format!("bus {principal}");
+    // A common name holds at most 64 characters, and nothing reads it.
+    let common: String = common.chars().take(64).collect();
+    issue_principal(root, &common, names, public_key, lifetime, now)
 }
 
 /// Whether `pem` holds one TLS server leaf certificate and its matching private key, signed by
-/// `root_certificate`, matching `host` (DNS name or IP address), and valid at `now` with at least
+/// `root_certificate`, for exactly `hosts` (DNS names and IP addresses in any order), and valid at `now` with at least
 /// [`RENEW_DAYS`] days left (or until `root_certificate` expires when that is sooner).
-pub fn server_pem_valid(root_certificate: &str, pem: &str, host: &str, now: DateTime<Utc>) -> bool {
+pub fn server_pem_valid(
+    root_certificate: &str,
+    pem: &str,
+    hosts: &[&str],
+    now: DateTime<Utc>,
+) -> bool {
     let Ok(root_der) = der_of(root_certificate) else {
         return false;
     };
@@ -359,18 +430,67 @@ pub fn server_pem_valid(root_certificate: &str, pem: &str, host: &str, now: Date
     let Ok(Some(san)) = leaf.subject_alternative_name() else {
         return false;
     };
-    let host = host.trim_matches(['[', ']']);
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => san.value.general_names.iter().any(|name| {
-            matches!(name, x509_parser::extensions::GeneralName::IPAddress(bytes) if *bytes == v4.octets())
-        }),
-        Ok(std::net::IpAddr::V6(v6)) => san.value.general_names.iter().any(|name| {
-            matches!(name, x509_parser::extensions::GeneralName::IPAddress(bytes) if *bytes == v6.octets())
-        }),
-        Err(_) => san.value.general_names.iter().any(|name| {
-            matches!(name, x509_parser::extensions::GeneralName::DNSName(dns) if dns.eq_ignore_ascii_case(host))
-        }),
+    let held: Option<BTreeSet<String>> = san
+        .value
+        .general_names
+        .iter()
+        .map(|name| match name {
+            GeneralName::DNSName(dns) => Some(dns.to_ascii_lowercase()),
+            GeneralName::IPAddress(bytes) => <[u8; 4]>::try_from(*bytes)
+                .map(IpAddr::from)
+                .or_else(|_| <[u8; 16]>::try_from(*bytes).map(IpAddr::from))
+                .ok()
+                .map(|ip| ip.to_string()),
+            _ => None,
+        })
+        .collect();
+    let wanted: BTreeSet<String> = hosts
+        .iter()
+        .map(|host| bare(host))
+        .map(|host| match host.parse::<IpAddr>() {
+            Ok(ip) => ip.to_string(),
+            Err(_) => host.to_ascii_lowercase(),
+        })
+        .collect();
+    held == Some(wanted)
+}
+
+/// [`server_pem_valid`] for the PEM file at `path`. One that cannot be read is not valid.
+pub fn held_pem_valid(
+    root_certificate: &str,
+    path: &std::path::Path,
+    hosts: &[&str],
+    now: DateTime<Utc>,
+) -> bool {
+    std::fs::read_to_string(path)
+        .map(Zeroizing::new)
+        .is_ok_and(|held| server_pem_valid(root_certificate, &held, hosts, now))
+}
+
+/// Keeps the PEM file at `path`, a server's certificate and key in one file so that both change together. It is issued
+/// anew when [`server_pem_valid`] refuses it: it nears its end, the root changed, or `hosts` did. Answers whether it was.
+/// A file that is replaced keeps its owner and mode.
+pub fn keep_server_pem(
+    root: &Authority,
+    path: &std::path::Path,
+    hosts: &[&str],
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    if held_pem_valid(&root.certificate, path, hosts, now) {
+        return Ok(false);
     }
+    let (certificate, key) = issue_server(root, hosts, now)?;
+    let pem = Zeroizing::new([certificate.as_str(), key.as_str()].concat());
+    // A setgid folder can grant the server's group access when it runs under another user.
+    let publish = match std::fs::metadata(path) {
+        Ok(old) => orbit_atomic_file::Publish::new(old.mode() & 0o7777).owner(old.uid(), old.gid()),
+        Err(_) => orbit_atomic_file::Publish::new(0o640),
+    };
+    publish
+        .write(path, pem.as_bytes())
+        .with_context(|| format!("install {}", path.display()))?;
+    Ok(true)
 }
 
 /// A node's intermediate: ECDSA P-256, `CA:TRUE` with path length 0, `keyCertSign`, valid for [`INTERMEDIATE_DAYS`]
@@ -528,7 +648,7 @@ async fn node_domains(node: &str, domain: &str) -> Result<String, Error> {
     let Some(cluster) = db::clusters::for_member(node).await.map_err(failed)? else {
         return Ok(domain.to_owned());
     };
-    let mut names = std::collections::BTreeSet::from([domain.to_owned()]);
+    let mut names = BTreeSet::from([domain.to_owned()]);
     names.extend(cluster.tld);
     for (name, _) in db::clusters::private_routes(cluster.id)
         .await

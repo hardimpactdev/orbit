@@ -37,6 +37,9 @@ orbit-hub-shared-operations = { path = "contracts/hub-shared-operations" }
 # The Hub's own operations and Node observation wire types, on the same primitives. No Conn workspace depends on it.
 orbit-hub-operations = { path = "contracts/hub-operations" }
 orbit-github-pr = { path = "contracts/github-pr" }
+# The message bus's wire format and its client. They are in contracts/ because Conn speaks them too.
+orbit-bus-proto = { path = "contracts/bus-proto" }
+orbit-bus-client = { path = "contracts/bus-client" }
 
 # The lints of the executor crates (incus, git, docker, host, firewall, power, redact). Each of them sets
 # `[lints] workspace = true`; the Gateway, the agent and proto do not.

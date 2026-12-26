@@ -203,6 +203,54 @@ fn an_intermediate_never_outlives_its_root() {
     });
 }
 
+#[test]
+fn a_server_certificate_holds_every_address_and_is_renewed_when_they_change() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let now = Utc::now();
+    let root = new_root(now).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.pem");
+    let hosts = ["bus.example.com", "10.6.0.1", "203.0.113.7", "[fd00::1]"];
+    assert!(keep_server_pem(&root, &path, &hosts, now).unwrap());
+    let first = std::fs::read_to_string(&path).unwrap();
+    with_cert(
+        first
+            .split_inclusive("-----END CERTIFICATE-----\n")
+            .next()
+            .unwrap(),
+        |cert| {
+            let san = cert.subject_alternative_name().unwrap().unwrap().value;
+            let names = &san.general_names;
+            assert_eq!(names.len(), 4);
+            assert!(names.contains(&GeneralName::DNSName("bus.example.com")));
+            assert!(names.contains(&GeneralName::IPAddress(&[10, 6, 0, 1])));
+            assert!(names.contains(&GeneralName::IPAddress(&[203, 0, 113, 7])));
+        },
+    );
+
+    // The same addresses in another order and spelling keep it.
+    let same = ["fd00::1", "BUS.example.com", "203.0.113.7", "10.6.0.1"];
+    assert!(!keep_server_pem(&root, &path, &same, now).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let more = [&hosts[..], &["10.7.0.1"]].concat();
+    let late = now + TimeDelta::days(365 - RENEW_DAYS + 1);
+    for (hosts, at) in [(&more[..], now), (&hosts[..3], now), (&hosts[..3], late)] {
+        assert!(
+            keep_server_pem(&root, &path, hosts, at).unwrap(),
+            "{hosts:?}"
+        );
+        assert!(held_pem_valid(&root.certificate, &path, hosts, at));
+        assert!(!keep_server_pem(&root, &path, hosts, at).unwrap());
+    }
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(issue_server(&root, &[], now).is_err());
+    // Another root's certificate is no use either.
+    assert!(keep_server_pem(&new_root(now).unwrap(), &path, &hosts[..3], late).unwrap());
+}
+
 #[laravel::test(app = crate::testing::testing)]
 async fn a_stored_intermediate_serves_until_renewal_or_a_new_root_or_domain() {
     let now = Utc::now();

@@ -43,6 +43,7 @@ pub mod bootstrap;
 pub mod broker_probe;
 pub mod bulk;
 pub mod bus;
+pub mod bus_enrollment;
 pub mod conn_relay;
 pub mod converge;
 pub mod db;

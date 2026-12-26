@@ -1,0 +1,252 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use orbit_bus_client::client::{Event, Synced};
+use orbit_bus_proto::directory::{Acl, Changes, Update};
+use orbit_bus_proto::{Principal, code};
+use sha2::{Digest as _, Sha256};
+
+use crate::fleet::*;
+
+/// A bus that starts again without a Hub still lets the nodes of its directory in, and nobody else, and takes no older
+/// directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_directory_outlives_a_restart() {
+    let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
+    let bus = fleet.bus(dir.path(), limits()).await;
+    let early = fleet.start(&node("a"), all(&bus));
+    refused(&early, code::UNKNOWN_PRINCIPAL).await;
+    let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
+    let directory = fleet.directory(5, &[node("a")]);
+    sync(&hub, &directory).await;
+    drop((early, hub));
+    bus.stop().await;
+
+    let bus = fleet.bus(dir.path(), limits()).await;
+    fleet.connect(&node("a"), all(&bus)).await;
+    let stranger = fleet.start(&node("b"), all(&bus));
+    refused(&stranger, code::UNKNOWN_PRINCIPAL).await;
+    let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
+    let shown = hub.inspect().await.unwrap().directory.unwrap();
+    assert_eq!(
+        (shown.fleet_epoch, shown.version, shown.principals),
+        (1, 5, 1)
+    );
+    let older = fleet.directory(4, &[node("a"), node("b")]);
+    let update = Update::Snapshot(older.clone());
+    assert_eq!(
+        code_of(hub.sync_directory(older.stamp(), &update).await),
+        code::DIRECTORY_STALE
+    );
+    drop(hub);
+    bus.stop().await;
+
+    // A damaged file is no empty directory: the bus does not start with it.
+    let file = dir.path().join("directory");
+    let mut damaged = std::fs::read(&file).unwrap();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    std::fs::write(&file, damaged).unwrap();
+    let leaf = fleet.leaf(&Principal::Bus("one".into()));
+    let config = orbit_bus::Config {
+        certificate: leaf.certificate,
+        key: leaf.key,
+        root: fleet.root.clone(),
+        quic: "127.0.0.1:0".parse().unwrap(),
+        wss: "127.0.0.1:0".parse().unwrap(),
+        state_dir: dir.path().to_owned(),
+        relay: None,
+    };
+    let error = orbit_bus::Bus::start(config, limits()).await.unwrap_err();
+    assert!(error.to_string().contains("directory"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_next_version_of_the_directory_counts() {
+    let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
+    let bus = fleet.bus(dir.path(), limits()).await;
+    let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
+    let add = |base, name: &str| Changes {
+        base,
+        set: BTreeMap::from([(node(name), Acl::default())]),
+        remove: BTreeSet::new(),
+        revoke_certificates: BTreeSet::new(),
+        hub_keys: None,
+    };
+    let first = fleet.directory(1, &[node("a")]);
+    // Changes to a directory the bus never had.
+    let changes = add(first.stamp(), "b");
+    let second = first.with(changes.clone());
+    let update = Update::Changes(changes);
+    let synced = hub.sync_directory(second.stamp(), &update).await;
+    assert_eq!(synced.unwrap(), Synced::Resync(None));
+    sync(&hub, &first).await;
+    let synced = hub.sync_directory(second.stamp(), &update).await;
+    assert_eq!(synced.unwrap(), Synced::Holds(second.stamp()));
+    // The same again, after its answer was lost.
+    let synced = hub.sync_directory(second.stamp(), &update).await;
+    assert_eq!(synced.unwrap(), Synced::Holds(second.stamp()));
+
+    // Version 3 is missed: version 4's changes do not apply.
+    let third = second.with(add(second.stamp(), "c"));
+    let changes = add(third.stamp(), "d");
+    let fourth = third.with(changes.clone());
+    let gap = hub
+        .sync_directory(fourth.stamp(), &Update::Changes(changes))
+        .await;
+    assert_eq!(gap.unwrap(), Synced::Resync(Some(second.stamp())));
+    sync(&hub, &fourth).await;
+
+    // Older, or the same version with other content, or content the stamp does not name.
+    let mut other = fourth.clone();
+    other.principals.clear();
+    let mut old_epoch = fourth.clone();
+    (old_epoch.fleet_epoch, old_epoch.version) = (0, 99);
+    let mut later = fourth.clone();
+    later.version = 5;
+    for (stamp, directory, expected) in [
+        (third.stamp(), &third, code::DIRECTORY_STALE),
+        (old_epoch.stamp(), &old_epoch, code::DIRECTORY_STALE),
+        (other.stamp(), &other, code::DIRECTORY_CONFLICT),
+        (later.stamp(), &fourth, code::DIRECTORY_CONFLICT),
+    ] {
+        let update = Update::Snapshot(directory.clone());
+        assert_eq!(code_of(hub.sync_directory(stamp, &update).await), expected);
+    }
+    let shown = hub.inspect().await.unwrap().directory.unwrap();
+    assert_eq!((shown.version, shown.principals), (4, 4));
+    // A new epoch counts from any version.
+    let mut restored = fleet.directory(1, &[node("a")]);
+    restored.fleet_epoch = 2;
+    sync(&hub, &restored).await;
+
+    // Nobody but the Hub changes the directory.
+    let a = fleet.connect(&node("a"), all(&bus)).await;
+    restored.version = 2;
+    let update = Update::Snapshot(restored.clone());
+    let synced = a.sync_directory(restored.stamp(), &update).await;
+    assert_eq!(code_of(synced), code::FORBIDDEN);
+    assert_eq!(code_of(a.inspect().await), code::FORBIDDEN);
+}
+
+/// Once the bus answers the Hub, the revoked node's connection is gone, and so is every call and log it took part in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_is_done_before_it_is_acknowledged() {
+    for transport in BOTH {
+        let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
+        let bus = fleet.bus(dir.path(), limits()).await;
+        let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
+        sync(&hub, &fleet.directory(1, &[node("a"), node("b")])).await;
+        let a = fleet.connect(&node("a"), over(&bus, transport)).await;
+        let b = fleet.connect(&node("b"), all(&bus)).await;
+        let _messages = a.subscribe(">").await.unwrap();
+        // Node b waits for a, a reads a log of b, and nobody ever answers.
+        let _hung = a
+            .serve_calls("a.hang", async |_| std::future::pending().await)
+            .await
+            .unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stopped);
+        let _log = b
+            .serve_logs("b.log", move |_, log| {
+                let set = SetOnDrop(Arc::clone(&flag));
+                async move {
+                    let _set = set;
+                    while log.send(bytes("line")).await.is_ok() {}
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let caller = b.clone();
+        let call = tokio::spawn(async move { caller.call("a.hang", bytes(""), SOON).await });
+        let mut log = a.open_log("b.log", bytes("")).await.unwrap();
+        assert_eq!(log.next().await.unwrap(), Some(bytes("line")));
+        eventually("the call runs", async || {
+            hub.inspect().await.unwrap().streams == 5
+        })
+        .await;
+
+        sync(&hub, &fleet.directory(2, &[node("b")])).await;
+        // From here nothing is waited for: the answer promised it.
+        let report = hub.inspect().await.unwrap();
+        let left: Vec<_> = report.connections.iter().map(|c| &*c.principal).collect();
+        assert_eq!(left, ["hub", "node:b"]);
+        assert_eq!(report.nodes_online, ["b"]);
+        // The log b serves stays registered; the call, a's log, subscription and service are over.
+        assert_eq!(
+            (report.streams, report.subscriptions, report.services),
+            (1, 0, 1)
+        );
+        assert_eq!(report.counters.revoked_connections, 1);
+
+        assert_eq!(code_of(call.await.unwrap()), code::SERVICE_LOST);
+        refused(&a, code::UNKNOWN_PRINCIPAL).await;
+        eventually("the log's source stops", async || {
+            stopped.load(Ordering::SeqCst)
+        })
+        .await;
+    }
+}
+
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_right_ends_what_needed_it_and_a_revoked_certificate_its_connection() {
+    let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
+    let bus = fleet.bus(dir.path(), limits()).await;
+    let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
+    let mut directory = fleet.directory(1, &[node("a")]);
+    sync(&hub, &directory).await;
+    let old = fleet.leaf(&node("a"));
+    let a = fleet.client(credentials(old.clone()), all(&bus));
+    let first = connected(&a).await;
+    let mut kept = a.subscribe("a.>").await.unwrap();
+    let mut lost = a.subscribe("b.>").await.unwrap();
+    for pattern in ["", "a..b", "a.>.b"] {
+        assert_eq!(code_of(a.subscribe(pattern).await), code::SUBJECT_INVALID);
+    }
+
+    directory.version = 2;
+    let own = Acl {
+        publish: vec!["a.>".into()],
+        subscribe: vec!["a.>".into()],
+    };
+    directory.principals.insert(node("a"), own);
+    sync(&hub, &directory).await;
+    assert_eq!(hub.inspect().await.unwrap().streams, 1);
+    let ended = tokio::time::timeout(SOON, lost.next()).await.unwrap();
+    assert_eq!(code_of(ended), code::FORBIDDEN);
+    assert_eq!(code_of(a.subscribe(">").await), code::FORBIDDEN);
+    assert_eq!(
+        code_of(a.call("b.x", bytes(""), SOON).await),
+        code::FORBIDDEN
+    );
+    assert_eq!(code_of(a.watch_presence().await), code::FORBIDDEN);
+    // A refused publication reaches nobody; the connection and the other subscription go on.
+    let mut all_messages = hub.subscribe(">").await.unwrap();
+    a.publish("b.x", bytes("no")).await.unwrap();
+    a.publish("a.x", bytes("yes")).await.unwrap();
+    for feed in [&mut all_messages, &mut kept] {
+        let Event::Item(message) = feed.next().await.unwrap() else {
+            panic!("no message");
+        };
+        assert!(format!("{message:?}").contains("yes"));
+    }
+    assert_eq!(connected(&a).await.connection_id, first.connection_id);
+
+    directory.version = 3;
+    directory.revoked_certificates = BTreeSet::from([Sha256::digest(old.der()).into()]);
+    sync(&hub, &directory).await;
+    assert_eq!(hub.inspect().await.unwrap().connections.len(), 1);
+    refused(&a, code::UNKNOWN_PRINCIPAL).await;
+    // The node itself is still known: a new certificate lets it in.
+    fleet.connect(&node("a"), all(&bus)).await;
+}
