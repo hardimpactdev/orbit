@@ -1,8 +1,10 @@
 use super::*;
 use crate::{AppState, bus::fake::Agent, db, presence, testing};
-use orbit_proto::nats::{CONNECT_ADVISORY, DISCONNECT_ADVISORY};
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+const CONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.CONNECT";
+const DISCONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.DISCONNECT";
 
 struct Calls(mpsc::UnboundedReceiver<i64>);
 

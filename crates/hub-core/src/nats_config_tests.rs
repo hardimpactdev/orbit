@@ -144,7 +144,7 @@ fn nats_config_reuses_valid_pem_and_reissues_when_expiring_or_mismatched() {
     assert_eq!(pem.metadata().unwrap().permissions().mode() & 0o777, 0o640);
 }
 
-/// `orbit-gateway nats-config` output as it was before the renderer moved to `orbit_proto::nats`, byte for byte.
+/// `orbit-gateway nats-config` output, byte for byte.
 pub(crate) const GOLDEN_AUTHORIZATION: &str = r##"# Orbit NATS authorization, from `orbit-gateway nats-config`. Public keys only; the seed
 # stays in the Gateway's environment (ORBIT_NATS_SEED).
 ping_interval: 20s
@@ -155,16 +155,16 @@ SYS { exports: [
 { service: "$SYS.REQ.SERVER.*.CONNZ", accounts: [ORBIT] }
 { service: "$SYS.REQ.SERVER.*.KICK", accounts: [ORBIT] }
 { service: "$SYS.REQ.ACCOUNT.ORBIT.CONNZ", accounts: [ORBIT] }
-{ stream: "$SYS.ACCOUNT.ORBIT.CONNECT", accounts: [ORBIT] }
-{ stream: "$SYS.ACCOUNT.ORBIT.DISCONNECT", accounts: [ORBIT] }
+{ stream: "$SYS.ACCOUNT.*.CONNECT", accounts: [ORBIT] }
+{ stream: "$SYS.ACCOUNT.*.DISCONNECT", accounts: [ORBIT] }
 ] }
 ORBIT { jetstream: enabled, users: [ { nkey: UA245W7G3G7NWBTJMYH4X2ZGMHHPY7LNSV5DKN5VMQKJNUF4U43R47VA, allowed_connection_types: [ STANDARD ] } ]
 imports: [
 { service: { account: SYS, subject: "$SYS.REQ.SERVER.*.CONNZ" } }
 { service: { account: SYS, subject: "$SYS.REQ.SERVER.*.KICK" } }
 { service: { account: SYS, subject: "$SYS.REQ.ACCOUNT.ORBIT.CONNZ" } }
-{ stream: { account: SYS, subject: "$SYS.ACCOUNT.ORBIT.CONNECT" } }
-{ stream: { account: SYS, subject: "$SYS.ACCOUNT.ORBIT.DISCONNECT" } }
+{ stream: { account: SYS, subject: "$SYS.ACCOUNT.*.CONNECT" } }
+{ stream: { account: SYS, subject: "$SYS.ACCOUNT.*.DISCONNECT" } }
 ]
 }
 }
@@ -182,7 +182,7 @@ websocket {
 "##;
 
 #[test]
-fn nats_config_output_is_byte_identical_to_the_pre_extraction_bytes() {
+fn nats_config_output_is_byte_identical_to_the_golden_bytes() {
     let keys = nats_auth::tests::keys();
     assert_eq!(
         keys.server_config().as_bytes(),
@@ -196,6 +196,58 @@ fn nats_config_output_is_byte_identical_to_the_pre_extraction_bytes() {
     let config = render(&keys, &root, &url, "10.44.0.7:4223", pem).unwrap();
     let expected = format!("{GOLDEN_AUTHORIZATION}{GOLDEN_WEBSOCKET}").replace("@PEM@", pem);
     assert_eq!(config.as_bytes(), expected.as_bytes());
+}
+
+/// The real `nats-server` accepts every config the renderer makes: each Hub user phase, with and without WebSockets.
+#[test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+fn live_nats_server_accepts_every_rendered_config() {
+    use crate::db::nats_user::Phase;
+    use orbit_proto::nats::{BrokerConfig, Secret, ServerBinary, Websocket};
+
+    let binary = std::env::var("ORBIT_TEST_NATS_SERVER")
+        .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
+    let dir = tempfile::tempdir().unwrap();
+    let pem = dir.path().join("ws.pem");
+    let pem = pem.to_str().unwrap();
+    let url = parse_url("wss://nats.orbit:4223").unwrap().unwrap();
+    let root = pki::new_root(Utc::now()).unwrap();
+    // Writes the PEM the WebSocket listener names.
+    render(
+        &nats_auth::tests::keys(),
+        &root,
+        &url,
+        "10.44.0.7:4223",
+        pem,
+    )
+    .unwrap();
+    for phase in [Phase::Legacy, Phase::Admitted, Phase::Active] {
+        for websocket in [false, true] {
+            let config = BrokerConfig {
+                listen: "10.44.0.9:4222".parse().unwrap(),
+                store_dir: dir.path().join("js").to_str().unwrap().to_owned(),
+                authorization: nats_auth::tests::keys().in_phase(phase).authorization(),
+                websocket: websocket.then(|| Websocket {
+                    listen: "10.44.0.9:4223".parse().unwrap(),
+                    certificate: String::new(),
+                    key: Secret::new(""),
+                }),
+                server: ServerBinary::pinned(),
+            };
+            let conf = dir.path().join("nats.conf");
+            std::fs::write(&conf, config.render(pem)).unwrap();
+            let checked = std::process::Command::new(&binary)
+                .args(["-t", "-c"])
+                .arg(&conf)
+                .output()
+                .unwrap();
+            assert!(
+                checked.status.success(),
+                "{phase:?}, websocket {websocket}: {}",
+                String::from_utf8_lossy(&checked.stderr)
+            );
+        }
+    }
 }
 
 fn with_realtime() -> laravel::Application {

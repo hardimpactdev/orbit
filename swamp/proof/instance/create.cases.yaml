@@ -520,7 +520,7 @@ cases:
           cmd: |
             set -eu
             incus exec --project orbit-nested "instance-${staged}" -- incus exec gateway -- cat /etc/nats/nats-auth.conf
-          contains: ["SYS.ACCOUNT.ORBIT.CONNECT"]
+          contains: ["SYS.ACCOUNT.*.CONNECT"]
       - api:
           method: GET
           path: "instances/${plain}"
