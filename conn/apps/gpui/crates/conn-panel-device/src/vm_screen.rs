@@ -33,15 +33,20 @@
 //!
 //! The viewer closes when its target leaves the Hub’s ready list.
 //!
-//! Each `(environment, thread)` remembers the screen it opened, in memory only; the window keeps
-//! one session. When the viewer hides (another tab or thread, a closed panel) a connected session
-//! is parked instead of closed: input is released and cancelled, a helper whose `hello` reports
-//! `pause` is paused, and nothing is decoded or painted while the socket, its pings and UDP
-//! reports go on. Showing the same target within [`PARK_TIMEOUT`] resumes it (`resume`, or a
-//! keyframe request to an older helper); input waits for a frame relayed after the resume to be
-//! painted. The
-//! park ends with a clean disconnect after [`PARK_TIMEOUT`] or when the socket closes; a hidden
-//! viewer never reconnects or takes the screen back by itself.
+//! Each `(environment, thread)` remembers the screen it opened, in memory only. The sessions are
+//! the window's, one per target ([`super::vm_session`]): threads that opened the same target
+//! share it. Showing another target, or hiding the viewer (another tab or thread, a closed
+//! panel), parks a connected session instead of closing it: input is released and cancelled, a
+//! helper whose `hello` reports `pause` is paused, and nothing is decoded or painted while the
+//! socket, its pings and UDP reports go on. Showing the target within [`PARK_TIMEOUT`] resumes it
+//! (`resume`, or a keyframe request to an older helper); input waits for a frame relayed after
+//! the resume to be painted.
+//!
+//! Each park ends with a clean disconnect after its own [`PARK_TIMEOUT`], or when more than
+//! [`MAX_PARKED_REMOTE_SESSIONS`] targets are parked and it is the least recently used one;
+//! showing the target then connects again. After Disconnect, a revoked grant, a takeover or a
+//! socket that closed while parked, only the user connects again (Reconnect, or opening the
+//! target); a hidden viewer never reconnects or takes the screen back by itself.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -76,18 +81,22 @@ use gpui_kit::{
 
 use super::DevicePanel;
 use super::ui::{
-    PILL_RADIUS_PX, SM_LINE_HEIGHT_PX, SM_TEXT_PX, compact_outline_button, outline_sm_button,
+    DeviceMenuEntry, DeviceMenuRow, MenuAnchor, PILL_RADIUS_PX, SM_LINE_HEIGHT_PX, SM_TEXT_PX,
+    compact_outline_button, device_dropdown_menu, outline_sm_button,
 };
 use super::vm_capture::{Capture, PERMISSION_LABEL, place_viewport};
 use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
-use super::vm_paste::{CLIPBOARD_WRITE_ERRORS, PasteKey, PasteQueue, Write};
+use super::vm_paste::{CLIPBOARD_WRITE_ERRORS, PasteKey, Write};
+use super::vm_session::{
+    MAX_PARKED_REMOTE_SESSIONS, ParkTimer, RemoteControlSession, SessionId, StreamTasks, TargetKey,
+};
 use super::vm_stream::{
-    HeldKeys, KeyRoute, PARK_TIMEOUT, RESIZE_DEBOUNCE, ScreenTarget, VmConfig, VmDisplayMode,
-    VmEvent, VmFrame, VmHello, VmStatus, VmStreamHandle, clipboard_payload, configure_message,
-    diagnostic, dynamic_size, input_epoch, is_resize, is_stale_frame, mods_of, route_key_down,
-    start_vm_stream,
+    KeyRoute, PARK_TIMEOUT, RESIZE_DEBOUNCE, ScreenTarget, VmDisplayMode, VmEvent, VmFrame,
+    VmStatus, clipboard_payload, configure_message, diagnostic, dynamic_size, input_epoch,
+    is_stale_frame, mods_of, route_key_down, start_vm_stream,
 };
 use super::vm_stream_stats::{FrameStamp, REPORT_INTERVAL, VmStreamStats};
+use super::workspace::WorkspaceMenu;
 
 /// How long Paste waits for `clipboard_ack` before giving up on the keystroke.
 const CLIPBOARD_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -95,64 +104,30 @@ const CLIPBOARD_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
 const COPY_DELAY: Duration = Duration::from_millis(250);
 /// How long Copy waits for the VM's clipboard before a late reply is ignored.
 const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Why a target the user disconnected shows no screen, to another thread that opened it too.
+const USER_DISCONNECTED: &str = "You disconnected from this screen.";
+/// The height of the toolbar's device switcher.
+const SWITCHER_HEIGHT_PX: f32 = 24.0;
 
-/// The Virtual Machines list and the open VM screen, kept on [`DevicePanel`].
+/// The Virtual Machines list and the window's Remote Control sessions, kept on [`DevicePanel`].
 pub(super) struct VmState {
     entries: Vec<ScreenTarget>,
     /// Set when the user clicked "Find VMs" or "Refresh", so an empty result ends in a visible
     /// "No Mac VMs found on your nodes" state instead of disappearing silently.
     pub(super) searched: bool,
 
-    /// The screen the shown `(environment, thread)` opened.
-    pub(super) selected: Option<ScreenTarget>,
-    /// Whose screen `selected` is.
+    /// The last generation handed out. It only grows, so none ever repeats.
+    next_gen: u64,
+    /// One session for every target a thread opened, until the target leaves the Hub's list.
+    pub(super) sessions: HashMap<TargetKey, RemoteControlSession>,
+    /// The target on screen, which input goes to; `None` while the viewer is hidden.
+    pub(super) shown: Option<TargetKey>,
+    /// Whose screen the panel shows.
     owner: Option<PanelOwner>,
-    /// The screens other `(environment, thread)`s opened, while another one is shown.
-    remembered: HashMap<Option<PanelOwner>, ScreenTarget>,
-    pub(super) stream: Option<VmStreamHandle>,
-    /// Targets whose session ended for good (taken over, revoked, refused, closed while
-    /// parked), by key, with why: only Reconnect or opening it again connects to one, however
-    /// many other targets were shown since. A park that expired is not here.
-    ended: HashMap<String, String>,
-    /// Ends a parked session after [`PARK_TIMEOUT`]; dropped when it resumes or stops.
-    park_expiry: Option<Task<()>>,
-    /// The tasks that read the session's frames and events. Dropped on this thread before the
-    /// session stops, so its end never wakes a GPUI task from a tokio thread.
-    stream_tasks: Vec<Task<()>>,
-    stream_gen: u64,
-    pub(super) status: VmStatus,
-    /// The newest decoded frame: the decoder's own pixel buffer, painted as it is.
-    pub(super) frame: Option<VmFrame>,
-    stats: Rc<RefCell<VmStreamStats>>,
-    /// The epoch of the `config` of the frame last painted for this session since its last
-    /// resume. Input waits until it is the current `config`'s, so it never lands on a layout
-    /// the user does not see yet, nor on a desktop that changed while it was parked.
-    pub(super) frame_epoch: Option<u64>,
-    /// The `(epoch, generation)` the viewport last painted; paint hands a new one to the panel.
-    painted: Rc<Cell<Option<(u64, u64)>>>,
-    pub(super) config: Option<VmConfig>,
-    pub(super) hello: Option<VmHello>,
-    pub(super) mode: VmDisplayMode,
-    /// Whether this socket was asked for the chosen mode yet (again after a reconnect).
-    pub(super) configured: bool,
-    /// The display size Dynamic last asked this socket for, in points.
-    pub(super) requested_size: Option<(u32, u32)>,
-    /// Bumped by each viewport resize; a debounced resize only sends if it is still the newest.
-    resize_nonce: u64,
-    pub(super) note: Option<String>,
+    /// The target each `(environment, thread)` opened. Each has an entry in `sessions`.
+    selected_by_thread: HashMap<Option<PanelOwner>, TargetKey>,
     pub(super) focus: FocusHandle,
     pub(super) viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
-    held_keys: HeldKeys,
-    held_buttons: Vec<ScreenButton>,
-    clipboard_nonce: u64,
-    /// Pastes of both input paths, in step with this socket's clipboard writes.
-    pub(super) pastes: PasteQueue,
-    pub(super) copy_delay: Option<Task<()>>,
-    /// The Copy waiting for the VM's clipboard. A reply with none pending is dropped.
-    pub(super) copy_pending: Option<u64>,
-    /// Text macOS is still composing (a dead key's accent, an input method's draft). It is
-    /// sent only once composed.
-    marked: String,
     intercept: Option<Subscription>,
     /// The viewport holds keyboard focus and its window is the key window, as the last focus,
     /// blur or window activation change left it.
@@ -180,8 +155,9 @@ impl std::fmt::Debug for VmState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VmState")
             .field("entries", &self.entries.len())
-            .field("selected", &self.selected.as_ref().map(ScreenTarget::key))
-            .field("status", &self.status)
+            .field("sessions", &self.sessions.len())
+            .field("selected", &self.selected_key())
+            .field("shown", &self.shown)
             .finish_non_exhaustive()
     }
 }
@@ -240,35 +216,13 @@ impl VmState {
         Self {
             entries: Vec::new(),
             searched: false,
-            selected: None,
+            next_gen: 0,
+            sessions: HashMap::new(),
+            shown: None,
             owner: None,
-            remembered: HashMap::new(),
-            stream: None,
-            ended: HashMap::new(),
-            park_expiry: None,
-            stream_tasks: Vec::new(),
-            stream_gen: 0,
-            status: VmStatus::Connecting(None),
-            frame: None,
-            stats: Rc::new(RefCell::new(VmStreamStats::new(Instant::now(), "none"))),
-            frame_epoch: None,
-            painted: Rc::new(Cell::new(None)),
-            config: None,
-            hello: None,
-            mode: VmDisplayMode::default(),
-            configured: false,
-            requested_size: None,
-            resize_nonce: 0,
-            note: None,
+            selected_by_thread: HashMap::new(),
             focus,
             viewport: Rc::new(Cell::new(None)),
-            held_keys: HeldKeys::default(),
-            held_buttons: Vec::new(),
-            clipboard_nonce: 0,
-            pastes: PasteQueue::default(),
-            copy_delay: None,
-            copy_pending: None,
-            marked: String::new(),
             intercept: None,
             in_key_window: false,
             announcer: FocusAnnouncer::default(),
@@ -292,26 +246,85 @@ impl VmState {
             .sort_by_cached_key(|c| (!c.current(), c.label().to_ascii_lowercase()));
     }
 
-    /// Input waits for the next painted frame again.
-    pub(super) fn forget_shown(&mut self) {
-        self.frame_epoch = None;
-        self.painted.set(None);
+    /// A generation no session and no park had before.
+    pub(super) const fn next_generation(&mut self) -> u64 {
+        self.next_gen += 1;
+        self.next_gen
     }
 
-    /// Forget local input when focus or the socket goes away. Dropping the timer also
-    /// prevents a queued copy from asking the next VM for its clipboard.
+    /// The target the panel's thread opened.
+    pub(super) fn selected_key(&self) -> Option<&TargetKey> {
+        self.selected_by_thread.get(&self.owner)
+    }
+
+    /// Remembers `key` for the panel's thread without showing it.
+    #[cfg(test)]
+    pub(super) fn select_for_test(&mut self, key: TargetKey) {
+        self.selected_by_thread.insert(self.owner.clone(), key);
+    }
+
+    /// The session of the target the panel's thread opened, on screen or not.
+    pub(super) fn selected_session(&self) -> Option<&RemoteControlSession> {
+        self.sessions.get(self.selected_key()?)
+    }
+
+    /// The session on screen: the only one input goes to.
+    pub(super) fn shown_session(&self) -> Option<&RemoteControlSession> {
+        self.sessions.get(self.shown.as_ref()?)
+    }
+
+    pub(super) fn shown_session_mut(&mut self) -> Option<&mut RemoteControlSession> {
+        self.sessions.get_mut(self.shown.as_ref()?)
+    }
+
+    /// The running session a callback was started for, parked or shown.
+    pub(super) fn live(&mut self, id: &SessionId) -> Option<&mut RemoteControlSession> {
+        self.sessions
+            .get_mut(&id.key)
+            .filter(|session| session.stream.is_some() && session.stream_gen == id.generation)
+    }
+
+    /// [`Self::live`], only while that session is on screen.
+    fn live_shown(&mut self, id: &SessionId) -> Option<&mut RemoteControlSession> {
+        if self.shown.as_ref() != Some(&id.key) {
+            return None;
+        }
+        self.live(id)
+    }
+
+    /// Closes the least recently used parked sessions beyond [`MAX_PARKED_REMOTE_SESSIONS`].
+    fn evict_parked(&mut self) {
+        loop {
+            let parked = |s: &RemoteControlSession| s.park_timer.as_ref().map(|p| p.generation);
+            if self.sessions.values().filter_map(parked).count() <= MAX_PARKED_REMOTE_SESSIONS {
+                return;
+            }
+            let Some(oldest) = self
+                .sessions
+                .values_mut()
+                .filter(|session| session.park_timer.is_some())
+                .min_by_key(|session| parked(session))
+            else {
+                return;
+            };
+            diagnostic(format_args!(
+                "event=park_evicted target={}",
+                oldest.target.log_label()
+            ));
+            oldest.close();
+        }
+    }
+
+    /// Forget the input held on the shown session when focus goes away.
     pub(super) fn reset_input(&mut self) {
-        self.held_keys.clear();
-        self.held_buttons.clear();
-        self.marked.clear();
-        self.pastes.cancel_all();
-        self.copy_delay = None;
-        self.copy_pending = None;
+        if let Some(session) = self.shown_session_mut() {
+            session.reset_input();
+        }
         self.capture.forget_input();
     }
 
-    /// Stops the socket (sending `release_all` first) and tells the Annotator the viewer lost
-    /// focus. Panel teardown calls this.
+    /// Closes every session (sending `release_all` first) and tells the Annotator the viewer
+    /// lost focus. Panel teardown calls this.
     pub(super) fn shutdown(&mut self) {
         self.reset_input();
         self.capture.shutdown();
@@ -319,11 +332,10 @@ impl VmState {
         self.forward = None;
         self.in_key_window = false;
         self.announce(false);
-        self.stream_tasks.clear();
-        self.park_expiry = None;
-        if let Some(mut stream) = self.stream.take() {
-            stream.stop();
+        for session in self.sessions.values_mut() {
+            session.close();
         }
+        self.shown = None;
     }
 
     /// Posts `focused` to the Annotator when it differs from what was last posted.
@@ -361,42 +373,26 @@ const fn screen_button(button: MouseButton, raw_input: bool) -> Option<ScreenBut
 }
 
 impl DevicePanel {
-    /// Replace the list of ready Hub screens and close a viewer whose target disappeared.
+    /// Replace the list of ready Hub screens and close the sessions whose target disappeared.
     pub fn set_screen_candidates(
         &mut self,
         candidates: Vec<impl Into<ScreenTarget>>,
         cx: &mut Context<'_, Self>,
     ) {
-        let candidates: Vec<_> = candidates.into_iter().map(Into::into).collect();
-        if let Some(selected) = &self.vm.selected {
-            if let Some(updated) = candidates.iter().find(|c| c.same_target(selected)) {
-                self.vm.selected = Some(updated.clone());
-            } else {
-                self.vm_close(cx);
-            }
-        }
-        // Another thread's screen follows the list the same way, and so does the session it
-        // may have left parked.
-        self.vm.remembered.retain(|_, target| {
+        let candidates: Vec<ScreenTarget> = candidates.into_iter().map(Into::into).collect();
+        let vm = &mut self.vm;
+        vm.sessions.retain(|key, session| {
             candidates
                 .iter()
-                .find(|c| c.same_target(target))
-                .map(|updated| *target = updated.clone())
+                .find(|c| c.key() == *key)
+                .map(|updated| session.target = updated.clone())
                 .is_some()
         });
-        if self
-            .vm
-            .stream
-            .as_ref()
-            .is_some_and(|stream| !candidates.iter().any(|c| c.key() == stream.key))
-        {
-            self.vm_stop_stream(cx);
-        }
-        self.vm
-            .ended
-            .retain(|key, _| candidates.iter().any(|c| c.key() == *key));
-        self.vm.entries = candidates;
-        self.vm.sort_entries();
+        vm.selected_by_thread
+            .retain(|_, key| vm.sessions.contains_key(key));
+        vm.entries = candidates;
+        vm.sort_entries();
+        self.vm_follow_selection(cx);
         cx.notify();
     }
 
@@ -406,10 +402,9 @@ impl DevicePanel {
         cx.notify();
     }
 
-    /// Shows the screen `owner` opened while `shown`, remembering the one shown until now for
-    /// its own `(environment, thread)`. Owner and visibility land together before the session
-    /// follows them once: the same target stays or resumes, another one replaces it, and none
-    /// (or a hidden panel) parks it.
+    /// Shows the screen `owner` opened while `shown`. Owner and visibility land together before
+    /// the sessions follow them once: the same target stays or resumes, another one parks it,
+    /// and none (or a hidden panel) parks it too.
     pub(super) fn vm_set_view(
         &mut self,
         owner: Option<PanelOwner>,
@@ -419,30 +414,51 @@ impl DevicePanel {
         if self.vm.owner == owner && self.screen_visible == shown {
             return;
         }
-        if self.vm.owner != owner {
-            let previous = std::mem::replace(&mut self.vm.owner, owner);
-            if let Some(selected) = self.vm.selected.take() {
-                self.vm.remembered.insert(previous, selected);
-            }
-            self.vm.selected = self.vm.remembered.remove(&self.vm.owner);
-            if self.vm.selected.is_some() {
-                self.vm_intercept_keys(cx);
-            } else {
-                self.vm.intercept = None;
-            }
-        }
+        // A menu belongs to the thread it was opened in, also when the next one has the same id
+        // on another environment.
+        self.vm_dismiss_switcher(cx);
+        self.vm.owner = owner;
         if self.screen_visible && !shown {
             self.vm.searched = false;
         }
         self.screen_visible = shown;
-        self.vm_sync_stream(cx);
-        self.vm_announce_focus();
+        self.vm_follow_selection(cx);
+    }
+
+    /// A deleted thread's screen is forgotten. Its session parks like any hidden one: another
+    /// thread may have opened the same target.
+    pub fn forget_owner(&mut self, owner: &PanelOwner, cx: &mut Context<'_, Self>) {
+        let owner = Some(owner.clone());
+        if self.vm.selected_by_thread.remove(&owner).is_some() && self.vm.owner == owner {
+            self.vm_follow_selection(cx);
+            cx.notify();
+        }
+    }
+
+    /// Whether `owner` opened a screen the panel still remembers.
+    #[must_use]
+    pub fn remembers_screen(&self, owner: &PanelOwner) -> bool {
+        self.vm
+            .selected_by_thread
+            .contains_key(&Some(owner.clone()))
     }
 
     /// Whose remembered screen the panel shows.
     #[must_use]
     pub fn screen_owner(&self) -> Option<&PanelOwner> {
         self.vm.owner.as_ref()
+    }
+
+    /// The panel's thread, its screen or the visibility changed: the shortcut interceptor, the
+    /// switcher and the sessions follow.
+    fn vm_follow_selection(&mut self, cx: &mut Context<'_, Self>) {
+        if self.vm.selected_key().is_none() {
+            self.vm.intercept = None;
+            self.vm_dismiss_switcher(cx);
+        } else if self.vm.intercept.is_none() {
+            self.vm_intercept_keys(cx);
+        }
+        self.vm_sync_sessions(cx);
     }
 
     /// Routes shortcuts to the VM before Conn bindings run while the viewport has focus.
@@ -461,7 +477,7 @@ impl DevicePanel {
         }));
     }
 
-    /// Opens `candidate`'s screen in the panel.
+    /// Opens `candidate`'s screen in the panel's thread, on the session it has or a new one.
     pub(crate) fn vm_open(
         &mut self,
         candidate: impl Into<ScreenTarget>,
@@ -469,103 +485,123 @@ impl DevicePanel {
         cx: &mut Context<'_, Self>,
     ) {
         let candidate = candidate.into();
-        // Opening a target is the user's own reconnect.
-        self.vm.ended.remove(&candidate.key());
-        // The session another thread left on this target, parked or live, is kept.
-        if !self
+        let key = candidate.key();
+        let session = self
             .vm
-            .stream
-            .as_ref()
-            .is_some_and(|stream| stream.key == candidate.key())
-        {
-            self.vm_stop_stream(cx);
-            self.vm.status = VmStatus::Connecting(None);
-            self.vm.note = None;
+            .sessions
+            .entry(key.clone())
+            .or_insert_with(|| RemoteControlSession::new(candidate.clone()));
+        session.target = candidate;
+        // Opening a target is the user's own reconnect.
+        if session.ended() {
+            session.status = VmStatus::Connecting(None);
         }
-        self.vm.selected = Some(candidate);
-        self.vm_intercept_keys(cx);
+        self.vm
+            .selected_by_thread
+            .insert(self.vm.owner.clone(), key);
+        self.vm_follow_selection(cx);
         self.vm_capture_click();
-        self.vm_sync_stream(cx);
         window.focus(&self.vm.focus, cx);
         self.vm_track_focus(window);
         cx.notify();
     }
 
-    /// Closes the VM screen and returns to the lists.
-    /// Explicit Disconnect clears only the shown thread's screen; another thread that opened
-    /// the same target connects afresh when it shows it.
-    pub(crate) fn vm_close(&mut self, cx: &mut Context<'_, Self>) {
-        self.vm.intercept = None;
-        let selected = self.vm.selected.take().map(|target| target.key());
-        if self
-            .vm
-            .stream
-            .as_ref()
-            .is_none_or(|stream| Some(&stream.key) == selected.as_ref())
-        {
-            self.vm_stop_stream(cx);
+    /// Switches the panel's thread to the listed target `key`; the one shown stays as it is.
+    pub(super) fn vm_switch(
+        &mut self,
+        key: &TargetKey,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.vm_dismiss_switcher(cx);
+        if self.vm.selected_key() == Some(key) {
+            return;
         }
-        self.vm.note = None;
-        self.vm_announce_focus();
+        // A fleet update may have removed the row since it was painted.
+        if let Some(target) = self.vm.entries.iter().find(|vm| vm.key() == *key) {
+            self.vm_open(target.clone(), window, cx);
+        }
+    }
+
+    /// Closes the device switcher's menu. True when it was open.
+    fn vm_dismiss_switcher(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        let open = self.workspace_menu == Some(WorkspaceMenu::RemoteTarget);
+        if open {
+            self.workspace_menu = None;
+            cx.notify();
+        }
+        open
+    }
+
+    /// Disconnect: closes the shown thread's screen and returns to the lists. Every other
+    /// target keeps its park; another thread that opened this one shows Reconnect.
+    pub(crate) fn vm_close(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(key) = self.vm.selected_by_thread.remove(&self.vm.owner)
+            && let Some(session) = self.vm.sessions.get_mut(&key)
+        {
+            session.end(USER_DISCONNECTED.to_owned());
+        }
+        self.vm_follow_selection(cx);
         cx.notify();
     }
 
-    fn vm_stop_stream(&mut self, _cx: &mut Context<'_, Self>) {
-        self.vm.stream_gen = self.vm.stream_gen.wrapping_add(1);
-        self.vm.reset_input();
-        self.vm.pastes.reset();
-        self.vm.stream_tasks.clear();
-        self.vm.park_expiry = None;
-        if let Some(mut stream) = self.vm.stream.take() {
-            stream.stop();
+    /// Reconnect: starts an ended session over, or skips the rest of a reconnect wait.
+    fn vm_reconnect(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(session) = self.vm.shown_session_mut() {
+            if session.ended() {
+                session.status = VmStatus::Connecting(None);
+            } else if let Some(stream) = session.stream.as_ref() {
+                stream.reconnect_now();
+            }
         }
-        self.vm.frame = None;
-        self.vm.forget_shown();
-        self.vm.configured = false;
-        self.vm.requested_size = None;
-        self.vm.config = None;
-        self.vm.hello = None;
-        if !matches!(self.vm.status, VmStatus::Disconnected(_)) {
-            self.vm.status = VmStatus::Connecting(None);
+        self.vm_sync_sessions(cx);
+        cx.notify();
+    }
+
+    /// Puts the selected target's session on screen exactly while the panel shows, and parks the
+    /// one that leaves it.
+    fn vm_sync_sessions(&mut self, cx: &mut Context<'_, Self>) {
+        let next = self
+            .screen_visible
+            .then(|| self.vm.selected_key().cloned())
+            .flatten();
+        if self.vm.shown != next {
+            self.vm_park_shown(cx);
+            if next.is_none() {
+                // The viewport may have another size when it is laid out again.
+                self.vm.viewport.set(None);
+            }
+            self.vm.shown = next;
         }
+        if let Some(session) = self.vm.shown_session_mut()
+            // Hiding and showing a displaced viewer must never take the session back.
+            && !session.ended()
+        {
+            if session.stream.is_none() {
+                self.vm_connect(cx);
+            } else if session.resume() {
+                self.vm_viewport_resized(cx);
+            }
+        }
+        // After the resume, so the target coming back is never the one evicted.
+        self.vm.evict_parked();
         self.vm_announce_focus();
     }
 
-    /// Runs the stream exactly while the panel shows a selected VM, and parks it otherwise.
-    fn vm_sync_stream(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(target) = self
-            .screen_visible
-            .then(|| self.vm.selected.clone())
-            .flatten()
-        else {
-            self.vm_park(cx);
+    /// Connects the shown target.
+    fn vm_connect(&mut self, cx: &mut Context<'_, Self>) {
+        let generation = self.vm.next_generation();
+        let Some(session) = self.vm.shown_session_mut() else {
             return;
         };
-        let key = target.key();
-        if let Some(stream) = &self.vm.stream
-            && stream.key == key
-        {
-            if stream.is_parked() {
-                self.vm_resume(cx);
-            }
-            return;
-        }
-        // Hiding and showing a displaced viewer, or showing other targets meanwhile, must
-        // never take the session back. The window keeps the one session it shows.
-        if let Some(detail) = self.vm.ended.get(&key).cloned() {
-            self.vm_stop_stream(cx);
-            self.vm.status = VmStatus::Disconnected(detail);
-            return;
-        }
-        self.vm_stop_stream(cx);
-        self.vm.status = VmStatus::Connecting(None);
-        self.vm.stream_gen = self.vm.stream_gen.wrapping_add(1);
-        let generation = self.vm.stream_gen;
-        let (handle, receivers) = start_vm_stream(&target);
-        self.vm.stream = Some(handle);
+        session.stream_gen = generation;
+        let id = session.id();
+        let (handle, receivers) = start_vm_stream(&session.target);
+        session.stream = Some(handle);
 
         let slot = receivers.surface_slot;
         let mut wake = receivers.frame_wake_rx;
+        let frames_id = id.clone();
         let frames = cx.spawn(async move |this, cx| {
             while wake.recv().await.is_some() {
                 let Some(frame) = slot.take() else {
@@ -573,13 +609,13 @@ impl DevicePanel {
                 };
                 let keep = this
                     .update(cx, |panel, cx| {
-                        if panel.vm.stream_gen != generation {
+                        let Some(session) = panel.vm.live(&frames_id) else {
                             return false;
-                        }
+                        };
                         // A late frame of a layout the helper already left is not shown, and
                         // nor is one decoded from before the newest park ended.
-                        if is_stale_frame(frame.epoch, panel.vm.config.as_ref())
-                            || panel.vm.stream.as_ref().is_none_or(|stream| {
+                        if is_stale_frame(frame.epoch, session.config.as_ref())
+                            || session.stream.as_ref().is_none_or(|stream| {
                                 stream.is_parked() || frame.generation != stream.generation()
                             })
                         {
@@ -587,7 +623,7 @@ impl DevicePanel {
                         }
                         // The previous buffer goes back to the decoder's pool once GPUI's last
                         // frame that drew it is done with it. Input waits for its paint.
-                        panel.vm.frame = Some(frame);
+                        session.frame = Some(frame);
                         cx.notify();
                         true
                     })
@@ -599,16 +635,12 @@ impl DevicePanel {
         });
 
         let mut events = receivers.events_rx;
+        let events_id = id.clone();
         let events = cx.spawn(async move |this, cx| {
             while let Some(event) = events.recv().await {
                 let keep = this
                     .update(cx, |panel, cx| {
-                        if panel.vm.stream_gen != generation {
-                            return false;
-                        }
-                        panel.vm_apply_event(event, cx);
-                        cx.notify();
-                        true
+                        panel.vm_session_event(&events_id, event, cx)
                     })
                     .unwrap_or(false);
                 if !keep {
@@ -616,25 +648,19 @@ impl DevicePanel {
                 }
             }
         });
-        let log_label = target.log_label();
+        let log_label = session.target.log_label();
         let stats = Rc::new(RefCell::new(VmStreamStats::new(
             Instant::now(),
             log_label.clone(),
         )));
-        self.vm.stats = Rc::clone(&stats);
+        session.stats = Rc::clone(&stats);
         let reports = cx.spawn(async move |this, cx| {
-            while this
-                .read_with(cx, |panel, _| panel.vm.stream_gen == generation)
-                .unwrap_or(false)
-            {
+            loop {
                 cx.background_executor().timer(REPORT_INTERVAL).await;
-                let Ok(Some((sample, config))) = this.read_with(cx, |panel, _| {
-                    panel
-                        .vm
-                        .stream
-                        .as_ref()
-                        .filter(|_| panel.vm.stream_gen == generation)
-                        .map(|stream| (stream.take_sample(), panel.vm.config))
+                let Ok(Some((sample, config))) = this.update(cx, |panel, _| {
+                    let session = panel.vm.live(&id)?;
+                    let sample = session.stream.as_ref()?.take_sample();
+                    Some((sample, session.config))
                 }) else {
                     break;
                 };
@@ -659,176 +685,171 @@ impl DevicePanel {
                 }
             }
         });
-        self.vm.stream_tasks = vec![frames, events, reports];
+        session.stream_tasks = StreamTasks {
+            _tasks: vec![frames, events, reports],
+            #[cfg(test)]
+            _probe: None,
+        };
     }
 
-    /// Parks a connected session while nothing shows it; one still connecting stops instead,
-    /// and connects afresh when it shows again. Nothing stays held or pending on the hidden
-    /// screen: `release_all` goes before `pause`, which only a helper that reports it gets.
-    fn vm_park(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(stream) = self.vm.stream.as_ref() else {
+    /// Parks the session leaving the screen for [`PARK_TIMEOUT`]; one still connecting closes
+    /// instead, and connects afresh when it shows again.
+    fn vm_park_shown(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(key) = self.vm.shown.clone() else {
             return;
         };
-        if stream.is_parked() {
+        // The keyboard comes back until the next target's own frame shows.
+        self.vm_capture_leave();
+        let generation = self.vm.next_generation();
+        let Some(session) = self.vm.sessions.get_mut(&key) else {
+            return;
+        };
+        if !session.park() {
+            session.close();
             return;
         }
-        let Some(hello) = self.vm.hello.filter(|_| self.vm_connected()) else {
-            self.vm_stop_stream(cx);
+        let park = SessionId { key, generation };
+        session.park_timer = Some(ParkTimer {
+            generation,
+            expiry: cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PARK_TIMEOUT).await;
+                let _ = this.update(cx, |panel, cx| panel.vm_park_expired(&park, cx));
+            }),
+        });
+    }
+
+    /// Ends `park`. A resume, a later park or a close since then left nothing for it to end.
+    pub(super) fn vm_park_expired(&mut self, park: &SessionId, cx: &mut Context<'_, Self>) {
+        let Some(session) = self.vm.sessions.get_mut(&park.key) else {
             return;
         };
-        // First, so a socket the release drops ends instead of reconnecting.
-        stream.park();
+        let Some(timer) = session
+            .park_timer
+            .take_if(|timer| timer.generation == park.generation)
+        else {
+            return;
+        };
+        // This runs in the timer's own task.
+        timer.expiry.detach();
         diagnostic(format_args!(
-            "event=parked target={} pause={}",
-            stream.log_label(),
-            hello.pause
+            "event=park_expired target={}",
+            session.target.log_label()
         ));
-        self.vm.reset_input();
-        self.vm_send_release(ScreenClientMessage::ReleaseAll);
-        if hello.pause {
-            self.vm_send(ScreenClientMessage::Pause);
-        }
-        // Input waits for a frame relayed after the resume to be painted.
-        self.vm.forget_shown();
-        self.vm.park_expiry = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PARK_TIMEOUT).await;
-            let _ = this.update(cx, |panel, cx| {
-                // Only the park that set this timer: a resume or stop dropped it otherwise.
-                if let Some(expiry) = panel.vm.park_expiry.take() {
-                    expiry.detach();
-                }
-                if let Some(stream) = panel.vm.stream.as_ref().filter(|s| s.is_parked()) {
-                    diagnostic(format_args!(
-                        "event=park_expired target={}",
-                        stream.log_label()
-                    ));
-                    panel.vm_stop_stream(cx);
-                    cx.notify();
-                }
-            });
-        }));
-        self.vm_announce_focus();
+        session.close();
+        cx.notify();
     }
 
-    /// Resumes the parked session: `resume` to a helper that reports it, else a keyframe
-    /// request, so the decoder starts again from a fresh picture. A helper without Screen
-    /// Recording sends no video, so nothing asks it for a keyframe.
-    fn vm_resume(&mut self, _cx: &mut Context<'_, Self>) {
-        let Some(stream) = self.vm.stream.as_ref() else {
+    /// The viewport painted a frame of session `id`, of `epoch` and relayed in `generation`.
+    /// Input goes to the layout on screen from then on; a frame of another session or an older
+    /// socket, or of before the newest resume, is not it, even when its epoch matches.
+    pub(super) fn vm_painted(
+        &mut self,
+        id: &SessionId,
+        epoch: u64,
+        generation: u64,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(session) = self.vm.live_shown(id) else {
             return;
         };
-        self.vm.park_expiry = None;
-        stream.resume();
-        let pause = self.vm.hello.is_some_and(|hello| hello.pause);
-        let capture = self.vm.hello.is_some_and(|hello| hello.tcc.screen_capture);
-        diagnostic(format_args!(
-            "event=resumed target={} pause={pause}",
-            stream.log_label()
-        ));
-        if pause {
-            self.vm_send(ScreenClientMessage::Resume);
-        } else if capture {
-            self.vm_send(ScreenClientMessage::RequestKeyframe);
-        }
-        self.vm.forget_shown();
-        self.vm_announce_focus();
-    }
-
-    /// The viewport painted a frame of `epoch` relayed in `generation`. Input goes to the
-    /// layout on screen from then on; a frame of an older socket, or of before the newest
-    /// resume, is not it, even when its epoch matches.
-    pub(super) fn vm_painted(&mut self, epoch: u64, generation: u64, cx: &mut Context<'_, Self>) {
-        let current = self
-            .vm
+        let current = session
             .stream
             .as_ref()
-            .filter(|stream| !stream.is_parked())
-            .map(VmStreamHandle::generation);
-        if current != Some(generation) || self.vm.frame_epoch == Some(epoch) {
+            .is_some_and(|s| !s.is_parked() && s.generation() == generation);
+        if !current || session.frame_epoch == Some(epoch) {
             return;
         }
-        self.vm.frame_epoch = Some(epoch);
+        session.frame_epoch = Some(epoch);
         self.vm_announce_focus();
         cx.notify();
     }
 
-    pub(super) fn vm_apply_event(&mut self, event: VmEvent, cx: &mut Context<'_, Self>) {
+    /// Applies an event of session `id`. False once that session is over.
+    pub(super) fn vm_session_event(
+        &mut self,
+        id: &SessionId,
+        event: VmEvent,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if self.vm.live(id).is_none() {
+            return false;
+        }
+        self.vm_apply_event(&id.key, event, cx);
+        cx.notify();
+        true
+    }
+
+    /// Applies `event` to target `key`'s session, on screen or parked.
+    pub(super) fn vm_apply_event(
+        &mut self,
+        key: &TargetKey,
+        event: VmEvent,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let shown = self.vm.shown.as_ref() == Some(key);
+        let Some(session) = self.vm.sessions.get_mut(key) else {
+            return;
+        };
         match event {
             VmEvent::Status(status) => {
-                if matches!(status, VmStatus::Connecting(_) | VmStatus::Disconnected(_)) {
-                    // A new socket starts with nothing held or asked for, and the last
-                    // socket's notice no longer applies.
-                    self.vm.reset_input();
-                    self.vm.pastes.reset();
-                    if matches!(status, VmStatus::Connecting(_)) {
-                        self.vm.note = None;
+                if shown && matches!(status, VmStatus::Connecting(_) | VmStatus::Disconnected(_)) {
+                    self.vm.capture.forget_input();
+                }
+                match status {
+                    VmStatus::Disconnected(detail) => session.end(detail),
+                    VmStatus::Connecting(_) => {
+                        session.forget_socket();
+                        session.status = status;
                     }
-                    self.vm.configured = false;
-                    self.vm.requested_size = None;
-                    // The next socket numbers its epochs afresh; input waits for its config
-                    // and a painted frame of it. The last socket's picture goes: it is not of
-                    // the desktop the next socket shows.
-                    self.vm.config = None;
-                    self.vm.frame = None;
-                    self.vm.forget_shown();
+                    VmStatus::Connected | VmStatus::TccRequired(_) => session.status = status,
                 }
-                if let VmStatus::Disconnected(detail) = &status
-                    && let Some(stream) = self.vm.stream.as_ref()
-                {
-                    self.vm.ended.insert(stream.key.clone(), detail.clone());
-                }
-                if matches!(status, VmStatus::Disconnected(_)) {
-                    // Invalidate queued frame wakes before clearing the last image.
-                    self.vm.stream_gen = self.vm.stream_gen.wrapping_add(1);
-                    self.vm.park_expiry = None;
-                    self.vm.stream = None;
-                    self.vm.frame = None;
-                    self.vm.hello = None;
-                }
-                self.vm.status = status;
             }
             VmEvent::Hello(hello) => {
-                self.vm.hello = Some(hello);
+                session.hello = Some(hello);
                 // A new socket starts on the helper's own display; ask for the chosen mode.
-                if !self.vm.configured {
-                    self.vm.configured = true;
-                    self.vm.requested_size = None;
-                    self.vm_send_mode(cx);
+                if !session.configured {
+                    session.configured = true;
+                    session.requested_size = None;
+                    if shown {
+                        self.vm_send_mode(cx);
+                    }
                 }
             }
             VmEvent::Config(config) => {
                 // Coordinates from the old epoch are dropped by the helper, which releases
                 // everything; forget what was held here too.
-                self.vm.held_keys.clear();
-                self.vm.held_buttons.clear();
-                // Capture stays on; it drops input until a frame of this epoch shows.
-                self.vm.capture.forget_held();
+                session.held_keys.clear();
+                session.held_buttons.clear();
                 // A paste of either path must not land on the new layout; its write keeps
                 // its place for the late answer.
-                self.vm.pastes.cancel_all();
+                session.pastes.cancel_all();
                 // A new epoch supersedes what the last one reported.
-                self.vm.note = None;
-                if self.vm.mode == VmDisplayMode::Dynamic
-                    && self.vm.requested_size.is_some()
+                session.note = None;
+                if session.mode == VmDisplayMode::Dynamic
+                    && session.requested_size.is_some()
                     && config.mode.is_none()
                 {
-                    self.vm.note = Some(
+                    session.note = Some(
                         "Remote Control on this VM cannot resize its display, so it is fitted instead."
                             .to_owned(),
                     );
                 }
-                self.vm.config = Some(config);
+                session.config = Some(config);
+                if shown {
+                    // Capture stays on; it drops input until a frame of this epoch shows.
+                    self.vm.capture.forget_held();
+                }
             }
             // Only the answer to this session's pending Copy; anything else is ignored.
             VmEvent::Clipboard(text) => {
-                if self.vm.copy_pending.take().is_some() {
+                if session.copy_pending.take().is_some() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
             VmEvent::ClipboardAck => {
-                // The oldest write's answer; a paste dropped meanwhile stays dropped. Its V
-                // goes out before the next paste's write.
-                let answer = self.vm.pastes.ack();
+                // The oldest write's answer; a paste dropped meanwhile (a park drops them all)
+                // stays dropped. Its V goes out before the next paste's write.
+                let answer = session.pastes.ack();
                 match answer.paste {
                     Some(PasteKey::Tap { mods: key_mods }) => self.vm_tap("v", key_mods),
                     Some(PasteKey::Raw {
@@ -841,26 +862,25 @@ impl DevicePanel {
                     self.vm_write_paste(write, cx);
                 }
             }
-            VmEvent::VideoIssue(message) => self.vm.note = Some(message),
+            VmEvent::VideoIssue(message) => session.note = Some(message),
             VmEvent::ServerError { code, message } => {
+                session.note = Some(format!("{message} ({code})"));
                 // The oldest write failed: its paste with it, and the next may be written.
                 if CLIPBOARD_WRITE_ERRORS.contains(&code.as_str())
-                    && let Some(write) = self.vm.pastes.fail()
+                    && let Some(write) = session.pastes.fail()
                 {
                     self.vm_write_paste(write, cx);
                 }
-                self.vm.note = Some(format!("{message} ({code})"));
             }
         }
         self.vm_announce_focus();
     }
 
-    /// Whether the session is connected (input may still wait for an epoch).
+    /// Whether the session on screen is connected (input may still wait for an epoch).
     fn vm_connected(&self) -> bool {
-        matches!(
-            self.vm.status,
-            VmStatus::Connected | VmStatus::TccRequired(_)
-        )
+        self.vm
+            .shown_session()
+            .is_some_and(RemoteControlSession::connected)
     }
 
     /// What decides whether the viewer counts as focused for the Annotator.
@@ -869,7 +889,7 @@ impl DevicePanel {
             // After the release chord or a click outside, only a click on the viewport
             // hands keys over again.
             in_key_window: self.vm.in_key_window && !self.vm_capture_latched(),
-            showing: self.screen_visible && self.vm.selected.is_some(),
+            showing: self.vm.shown.is_some(),
             connected: self.vm_connected(),
             epoch: self.vm_epoch(),
         }
@@ -907,29 +927,35 @@ impl DevicePanel {
         }
     }
 
+    /// Sends `message` to the session on screen.
     pub(super) fn vm_send(&self, message: ScreenClientMessage) -> bool {
-        self.vm.stream.as_ref().is_some_and(|s| s.send(message))
+        self.vm.shown_session().is_some_and(|s| s.send(message))
     }
 
-    /// Sends a release (`release_all`, a key up, a button up). One that cannot be sent may
-    /// leave input held on the VM, so the socket is dropped and the server releases it all.
+    /// [`RemoteControlSession::send_release`] to the session on screen.
     pub(super) fn vm_send_release(&self, message: ScreenClientMessage) {
-        if !self.vm_send(message)
-            && let Some(stream) = self.vm.stream.as_ref()
-        {
-            stream.fail_socket();
+        if let Some(session) = self.vm.shown_session() {
+            session.send_release(message);
+        }
+    }
+
+    /// Shows `note` under the toolbar of the session on screen.
+    pub(super) fn vm_set_note(&mut self, note: impl Into<String>) {
+        if let Some(session) = self.vm.shown_session_mut() {
+            session.note = Some(note.into());
         }
     }
 
     /// The epoch input goes out with, or `None` while it must not: no `config` yet, or the
     /// frame on screen is not of the current one.
     pub(super) fn vm_epoch(&self) -> Option<u64> {
-        input_epoch(self.vm.config.as_ref(), self.vm.frame_epoch)
+        let session = self.vm.shown_session()?;
+        input_epoch(session.config.as_ref(), session.frame_epoch)
     }
 
     /// The shell yields its own shortcuts only while this viewport can receive keys.
     fn vm_keyboard_epoch(&self) -> Option<u64> {
-        if self.screen_visible && self.vm_connected() && !self.vm_capture_latched() {
+        if self.vm_connected() && !self.vm_capture_latched() {
             self.vm_epoch()
         } else {
             None
@@ -938,7 +964,7 @@ impl DevicePanel {
 
     /// Sends text macOS finished composing, and drops what it was composing.
     fn vm_insert_text(&mut self, text: &str, cx: &mut Context<'_, Self>) {
-        self.vm.marked.clear();
+        self.vm_set_marked("");
         if let Some(epoch) = self.vm_keyboard_epoch()
             && !text.is_empty()
         {
@@ -948,6 +974,17 @@ impl DevicePanel {
             });
         }
         cx.notify();
+    }
+
+    /// What macOS is composing for the session on screen.
+    fn vm_marked(&self) -> &str {
+        self.vm.shown_session().map_or("", |s| s.marked.as_str())
+    }
+
+    fn vm_set_marked(&mut self, text: &str) {
+        if let Some(session) = self.vm.shown_session_mut() {
+            text.clone_into(&mut session.marked);
+        }
     }
 
     /// Taps `key` (down, then up) with `key_mods`.
@@ -973,7 +1010,7 @@ impl DevicePanel {
     fn vm_paste(&mut self, key_mods: u32, cx: &mut Context<'_, Self>) {
         let text = cx.read_from_clipboard().and_then(|item| item.text());
         match clipboard_payload(text) {
-            Err(message) => self.vm.note = Some(message),
+            Err(message) => self.vm_set_note(message),
             Ok(None) => self.vm_tap("v", key_mods),
             Ok(Some(text)) => self.vm_queue_paste(text, PasteKey::Tap { mods: key_mods }, cx),
         }
@@ -987,7 +1024,10 @@ impl DevicePanel {
         key: PasteKey,
         cx: &mut Context<'_, Self>,
     ) {
-        let (_, write) = self.vm.pastes.push(text, key);
+        let Some(session) = self.vm.shown_session_mut() else {
+            return;
+        };
+        let (_, write) = session.pastes.push(text, key);
         if let Some(write) = write {
             self.vm_write_paste(write, cx);
         }
@@ -995,22 +1035,30 @@ impl DevicePanel {
 
     /// Sends a paste's write and starts waiting for its answer.
     fn vm_write_paste(&mut self, write: Write, cx: &mut Context<'_, Self>) {
-        let Write { id, text } = write;
-        if !self.vm_send(ScreenClientMessage::SetClipboard { text }) {
-            self.vm.pastes.cancel_all();
-            self.vm.note = Some("Not connected; nothing pasted.".to_owned());
+        let Some(session) = self.vm.shown_session_mut() else {
+            return;
+        };
+        let Write { id: paste, text } = write;
+        if !session.send(ScreenClientMessage::SetClipboard { text }) {
+            session.pastes.cancel_all();
+            session.note = Some("Not connected; nothing pasted.".to_owned());
             return;
         }
-        self.vm.pastes.written(id);
+        session.pastes.written(paste);
+        let id = session.id();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CLIPBOARD_ACK_TIMEOUT).await;
             let _ = this.update(cx, |panel, cx| {
-                if !panel.vm.pastes.waiting(id) {
+                let Some(session) = panel
+                    .vm
+                    .live_shown(&id)
+                    .filter(|session| session.pastes.waiting(paste))
+                else {
                     return;
-                }
+                };
                 // Its write's late answer is still taken off the queue.
-                let next = panel.vm.pastes.cancel(id);
-                panel.vm.note =
+                let next = session.pastes.cancel(paste);
+                session.note =
                     Some("The VM did not confirm the clipboard; nothing pasted.".to_owned());
                 if let Some(next) = next {
                     panel.vm_write_paste(next, cx);
@@ -1021,34 +1069,38 @@ impl DevicePanel {
         .detach();
     }
 
-    /// A new nonce for a Paste or Copy, so a late answer to an older one is ignored.
-    pub(super) fn vm_next_clipboard_nonce(&mut self) -> u64 {
-        self.vm.clipboard_nonce = self.vm.clipboard_nonce.wrapping_add(1);
-        self.vm.clipboard_nonce
-    }
-
     /// After `Cmd+C` goes up, gives the guest time to copy, then asks for its clipboard.
     pub(super) fn vm_schedule_copy(&mut self, cx: &mut Context<'_, Self>) {
-        self.vm.copy_delay = Some(cx.spawn(async move |this, cx| {
+        let Some(session) = self.vm.shown_session_mut() else {
+            return;
+        };
+        let id = session.id();
+        session.copy_delay = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COPY_DELAY).await;
-            let _ = this.update(cx, |panel, cx| panel.vm_copy(cx));
+            let _ = this.update(cx, |panel, cx| panel.vm_copy(&id, cx));
         }));
     }
 
-    /// Asks the VM for its clipboard; the answer goes to the host clipboard.
-    fn vm_copy(&mut self, cx: &mut Context<'_, Self>) {
-        if !self.vm_send(ScreenClientMessage::GetClipboard) {
+    /// Asks the VM of session `id` for its clipboard; the answer goes to the host clipboard.
+    fn vm_copy(&mut self, id: &SessionId, cx: &mut Context<'_, Self>) {
+        let Some(session) = self.vm.live_shown(id) else {
+            return;
+        };
+        if !session.send(ScreenClientMessage::GetClipboard) {
             return;
         }
-        let nonce = self.vm_next_clipboard_nonce();
-        self.vm.copy_pending = Some(nonce);
+        // A late answer to an older Copy is ignored.
+        session.clipboard_nonce = session.clipboard_nonce.wrapping_add(1);
+        let nonce = session.clipboard_nonce;
+        session.copy_pending = Some(nonce);
+        let id = id.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(CLIPBOARD_REPLY_TIMEOUT)
                 .await;
             let _ = this.update(cx, |panel, _cx| {
-                if panel.vm.copy_pending == Some(nonce) {
-                    panel.vm.copy_pending = None;
+                if let Some(session) = panel.vm.live(&id) {
+                    session.copy_pending.take_if(|pending| *pending == nonce);
                 }
             });
         })
@@ -1057,12 +1109,16 @@ impl DevicePanel {
 
     /// Switches between Dynamic and Fit and asks the VM for it.
     pub(super) fn vm_set_mode(&mut self, mode: VmDisplayMode, cx: &mut Context<'_, Self>) {
-        if self.vm.mode == mode {
+        let Some(session) = self
+            .vm
+            .shown_session_mut()
+            .filter(|session| session.mode != mode)
+        else {
             return;
-        }
-        self.vm.mode = mode;
-        self.vm.note = None;
-        self.vm.requested_size = None;
+        };
+        session.mode = mode;
+        session.note = None;
+        session.requested_size = None;
         self.vm_send_mode(cx);
         cx.notify();
     }
@@ -1080,54 +1136,53 @@ impl DevicePanel {
     /// current size (once it has one; the next layout sends it otherwise). Without the control
     /// lease only Fit's encoding is asked for: the display is the controller's to change.
     fn vm_send_mode(&mut self, cx: &mut Context<'_, Self>) {
-        let size = match self.vm.mode {
-            VmDisplayMode::Dynamic => match self.vm_viewport_size() {
-                Some(size) => Some(size),
-                None => return,
-            },
+        let viewport = self.vm_viewport_size();
+        let Some(session) = self.vm.shown_session_mut() else {
+            return;
+        };
+        let size = match session.mode {
+            VmDisplayMode::Dynamic if viewport.is_none() => return,
+            VmDisplayMode::Dynamic => viewport,
             VmDisplayMode::Fit => None,
         };
-        let host = self.vm.selected.as_ref().is_some_and(ScreenTarget::is_host);
-        if let Some(message) = configure_message(self.vm.mode, size, host)
-            && self.vm_send(message)
+        if let Some(message) = configure_message(session.mode, size, session.target.is_host())
+            && session.send(message)
         {
-            self.vm.requested_size = size;
+            session.requested_size = size;
         }
         cx.notify();
     }
 
     /// The viewport changed size. In Dynamic, once it keeps a size for [`RESIZE_DEBOUNCE`]
     /// that is far enough from the last one asked for, the Mac's display follows it. The
-    /// socket's first size goes at once: nothing on screen is being resized yet, and the helper
-    /// waits for it before it starts capturing.
+    /// socket's first size goes at once, and so does the first one after a resume: nothing on
+    /// screen is being resized yet, and the helper waits for it before it starts capturing.
     pub(super) fn vm_viewport_resized(&mut self, cx: &mut Context<'_, Self>) {
-        if self.vm.mode != VmDisplayMode::Dynamic || !self.vm.configured {
-            return;
-        }
         let Some(size) = self.vm_viewport_size() else {
             return;
         };
-        if self.vm.requested_size.is_none() {
+        let Some(session) = self.vm.shown_session_mut() else {
+            return;
+        };
+        let at_once = std::mem::take(&mut session.size_due) || session.requested_size.is_none();
+        if !session.follows_viewport(size) {
+            return;
+        }
+        if at_once {
             self.vm_send_mode(cx);
             return;
         }
-        if !is_resize(self.vm.requested_size, size) {
-            return;
-        }
-        self.vm.resize_nonce = self.vm.resize_nonce.wrapping_add(1);
-        let nonce = self.vm.resize_nonce;
+        session.resize_nonce = session.resize_nonce.wrapping_add(1);
+        let (id, nonce) = (session.id(), session.resize_nonce);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RESIZE_DEBOUNCE).await;
             let _ = this.update(cx, |panel, cx| {
-                if panel.vm.resize_nonce != nonce
-                    || panel.vm.mode != VmDisplayMode::Dynamic
-                    || !panel.vm.configured
-                {
+                let Some(size) = panel.vm_viewport_size() else {
                     return;
-                }
-                if let Some(size) = panel.vm_viewport_size()
-                    && is_resize(panel.vm.requested_size, size)
-                {
+                };
+                if panel.vm.live_shown(&id).is_some_and(|session| {
+                    session.resize_nonce == nonce && session.follows_viewport(size)
+                }) {
                     panel.vm_send_mode(cx);
                 }
             });
@@ -1151,7 +1206,9 @@ impl DevicePanel {
                 key,
                 mods: key_mods,
             } => {
-                self.vm.held_keys.press(&key, key_mods);
+                if let Some(session) = self.vm.shown_session_mut() {
+                    session.held_keys.press(&key, key_mods);
+                }
                 self.vm_send(ScreenClientMessage::Key {
                     epoch,
                     phase: KeyPhase::Down,
@@ -1177,7 +1234,11 @@ impl DevicePanel {
             return;
         }
         let key = event.keystroke.key.to_ascii_lowercase();
-        let Some(press_mods) = self.vm.held_keys.release(&key) else {
+        let Some(press_mods) = self
+            .vm
+            .shown_session_mut()
+            .and_then(|session| session.held_keys.release(&key))
+        else {
             return;
         };
         self.vm_release_key(key, press_mods, mods_of(&event.keystroke.modifiers), cx);
@@ -1208,7 +1269,7 @@ impl DevicePanel {
 
     pub(super) fn vm_point(&self, position: Point<Pixels>, clamp: bool) -> Option<(f32, f32)> {
         let viewport = self.vm.viewport.get()?;
-        let aspect = self.vm.config?.aspect();
+        let aspect = self.vm.shown_session()?.config?.aspect();
         map_window_point_to_screen(
             f32::from(position.x),
             f32::from(position.y),
@@ -1263,6 +1324,11 @@ impl DevicePanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        // The click that closes the switcher does only that.
+        if self.vm_dismiss_switcher(cx) {
+            cx.stop_propagation();
+            return;
+        }
         // Only a click on the viewport captures the keyboard again.
         self.vm_capture_click();
         window.focus(&self.vm.focus, cx);
@@ -1276,8 +1342,10 @@ impl DevicePanel {
         let Some(point) = self.vm_point(event.position, false) else {
             return;
         };
-        if !self.vm.held_buttons.contains(&button) {
-            self.vm.held_buttons.push(button);
+        if let Some(session) = self.vm.shown_session_mut()
+            && !session.held_buttons.contains(&button)
+        {
+            session.held_buttons.push(button);
         }
         let clicks = u8::try_from(event.click_count.clamp(1, 255)).unwrap_or(1);
         self.vm_pointer(
@@ -1299,10 +1367,14 @@ impl DevicePanel {
         ) else {
             return;
         };
-        if !self.vm.held_buttons.contains(&button) {
+        let Some(session) = self
+            .vm
+            .shown_session_mut()
+            .filter(|session| session.held_buttons.contains(&button))
+        else {
             return;
-        }
-        self.vm.held_buttons.retain(|b| *b != button);
+        };
+        session.held_buttons.retain(|b| *b != button);
         let Some(point) = self.vm_point(event.position, true) else {
             return;
         };
@@ -1323,7 +1395,11 @@ impl DevicePanel {
             return;
         };
         // Hover outside the frame is ignored; a drag is clamped to its edge.
-        let dragging = event.pressed_button.is_some() && !self.vm.held_buttons.is_empty();
+        let dragging = event.pressed_button.is_some()
+            && self
+                .vm
+                .shown_session()
+                .is_some_and(|session| !session.held_buttons.is_empty());
         let Some(point) = self.vm_point(event.position, dragging) else {
             return;
         };
@@ -1523,20 +1599,20 @@ impl DevicePanel {
 
     /// The open VM's toolbar and live desktop.
     pub(super) fn render_vm_screen(&self, cx: &mut Context<'_, Self>) -> AnyElement {
-        let Some(candidate) = self.vm.selected.as_ref() else {
+        let Some(session) = self.vm.selected_session() else {
             return div().into_any_element();
         };
         let tokens = &self.tokens;
         let entity = cx.entity();
         let muted = to_hsla(tokens.muted_foreground);
-        let connected = self.vm_connected();
-        let dot_color = match &self.vm.status {
+        let connected = session.connected();
+        let dot_color = match &session.status {
             VmStatus::Connected => to_hsla(tokens.success),
             VmStatus::Connecting(_) => to_hsla(tokens.warning),
             VmStatus::TccRequired(_) => to_hsla(tokens.destructive),
             VmStatus::Disconnected(_) => muted,
         };
-        let status_label = self.vm.status.label();
+        let status_label = session.status.label();
 
         let identity = chrome::toolbar_group(tokens)
             .flex_1()
@@ -1558,25 +1634,10 @@ impl DevicePanel {
                     .conn_tooltip(status_label, tokens)
                     .test_support(),
             )
-            .child(
-                div()
-                    .id("vm-name")
-                    .a11y(
-                        gpui_kit::Role::Label,
-                        "panel.device.vm-name",
-                        candidate.label().to_owned(),
-                    )
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(SM_TEXT_PX))
-                    .line_height(px(SM_LINE_HEIGHT_PX))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(to_hsla(tokens.foreground))
-                    .child(candidate.label().to_owned())
-                    .test_support(),
-            );
+            .child(self.render_vm_switcher(session, cx));
 
-        let dynamic = self.vm.mode == VmDisplayMode::Dynamic;
+        let mode = session.mode;
+        let dynamic = mode == VmDisplayMode::Dynamic;
         let switch = if connected {
             let entity = entity.clone();
             pill_switch_labeled(
@@ -1585,13 +1646,11 @@ impl DevicePanel {
                 dynamic,
                 tokens,
                 move |_, cx| {
-                    entity.update(cx, |p, cx| {
-                        let mode = match p.vm.mode {
-                            VmDisplayMode::Dynamic => VmDisplayMode::Fit,
-                            VmDisplayMode::Fit => VmDisplayMode::Dynamic,
-                        };
-                        p.vm_set_mode(mode, cx);
-                    });
+                    let mode = match mode {
+                        VmDisplayMode::Dynamic => VmDisplayMode::Fit,
+                        VmDisplayMode::Fit => VmDisplayMode::Dynamic,
+                    };
+                    entity.update(cx, |p, cx| p.vm_set_mode(mode, cx));
                 },
             )
             .into_any_element()
@@ -1610,31 +1669,16 @@ impl DevicePanel {
 
         let mut actions = chrome::toolbar_group(tokens);
         if matches!(
-            self.vm.status,
+            session.status,
             VmStatus::Disconnected(_) | VmStatus::Connecting(Some(_))
         ) {
-            let entity = entity.clone();
             actions = actions.child(
                 chrome::text_button(
                     "vm-reconnect",
                     None,
                     "Reconnect",
                     tokens,
-                    move |_, _, cx| {
-                        entity.update(cx, |p, cx| {
-                            if matches!(p.vm.status, VmStatus::Disconnected(_)) {
-                                if let Some(target) = &p.vm.selected {
-                                    p.vm.ended.remove(&target.key());
-                                }
-                                p.vm_stop_stream(cx);
-                                p.vm.status = VmStatus::Connecting(None);
-                                p.vm_sync_stream(cx);
-                            } else if let Some(stream) = p.vm.stream.as_ref() {
-                                stream.reconnect_now();
-                            }
-                            cx.notify();
-                        });
-                    },
+                    cx.listener(|p, _, _, cx| p.vm_reconnect(cx)),
                 )
                 .test_support(),
             );
@@ -1676,7 +1720,7 @@ impl DevicePanel {
             .child(actions.child(disconnect))
             .test_support();
 
-        let notice = match (&self.vm.status, self.vm.hello, self.vm.note.as_ref()) {
+        let notice = match (&session.status, session.hello, session.note.as_ref()) {
             (VmStatus::TccRequired(detail), _, _) => Some((detail.clone(), true)),
             (VmStatus::Disconnected(detail), _, _) => Some((detail.clone(), true)),
             (_, Some(hello), _) if hello.screen_locked => {
@@ -1690,18 +1734,24 @@ impl DevicePanel {
             _ => None,
         };
 
+        let on_screen = self.vm.shown.is_some();
         let viewport_bounds = self.vm.viewport.clone();
         let viewport_on_screen = self.vm.capture.viewport_on_screen.clone();
         let tap_control = Arc::clone(&self.vm.capture.control);
         let input_focus = self.vm.focus.clone();
         let input_entity = entity.clone();
         let resize_entity = entity.clone();
-        let surface = self.vm.frame.as_ref().map(PaintableFrame::new);
-        let stats = Rc::clone(&self.vm.stats);
-        let painted = Rc::clone(&self.vm.painted);
+        let surface = session.frame.as_ref().map(PaintableFrame::new);
+        let stats = Rc::clone(&session.stats);
+        let painted = Rc::clone(&session.painted);
+        let painted_id = session.id();
         let paint_entity = entity;
         let bounds_tracker = canvas(
             move |bounds, window, cx| {
+                // A closing panel may still lay out: its size is not the next viewport's.
+                if !on_screen {
+                    return;
+                }
                 let resized = viewport_bounds
                     .get()
                     .is_none_or(|old| old.size != bounds.size);
@@ -1723,7 +1773,7 @@ impl DevicePanel {
                         // Input may follow what is on screen once it is.
                         cx.defer(move |cx| {
                             paint_entity.update(cx, |panel, cx| {
-                                panel.vm_painted(shown.0, shown.1, cx);
+                                panel.vm_painted(&painted_id, shown.0, shown.1, cx);
                             });
                         });
                     }
@@ -1749,8 +1799,8 @@ impl DevicePanel {
             .items_center()
             .justify_center()
             .child(bounds_tracker);
-        if self.vm.frame.is_none() {
-            let message = match &self.vm.status {
+        if session.frame.is_none() {
+            let message = match &session.status {
                 VmStatus::Disconnected(detail) => detail.clone(),
                 VmStatus::Connecting(Some(detail)) => format!("Connecting… {detail}"),
                 _ => "Connecting to the VM's screen…".to_owned(),
@@ -1800,8 +1850,11 @@ impl DevicePanel {
             }))
             .on_modifiers_changed(cx.listener(
                 |this, event: &gpui_kit::ModifiersChangedEvent, window, cx| {
-                    if !event.modifiers.platform && this.vm.focus.is_focused(window) {
-                        for (key, press_mods) in this.vm.held_keys.release_command_keys() {
+                    if !event.modifiers.platform
+                        && this.vm.focus.is_focused(window)
+                        && let Some(session) = this.vm.shown_session_mut()
+                    {
+                        for (key, press_mods) in session.held_keys.release_command_keys() {
                             this.vm_release_key(key, press_mods, mods_of(&event.modifiers), cx);
                         }
                     }
@@ -1836,6 +1889,12 @@ impl DevicePanel {
             .flex_1()
             .min_h_0()
             .size_full()
+            .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.vm_dismiss_switcher(cx);
+            }))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.vm_dismiss_switcher(cx);
+            }))
             .child(toolbar);
         if let Some((message, is_error)) = notice {
             column = column.child(
@@ -1862,6 +1921,79 @@ impl DevicePanel {
             );
         }
         column.child(viewport).into_any_element()
+    }
+
+    /// The toolbar's device name: opens the menu that switches to another target.
+    fn render_vm_switcher(
+        &self,
+        session: &RemoteControlSession,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let tokens = &self.tokens;
+        let open = self.workspace_menu == Some(WorkspaceMenu::RemoteTarget);
+        let hover = to_hsla(tokens.shell_highlight);
+        let label = session.target.label().to_owned();
+        let trigger = h_flex()
+            .id("vm-name")
+            .a11y_button("panel.device.vm-name", label.clone())
+            .aria_expanded(open)
+            .min_w_0()
+            .h(px(SWITCHER_HEIGHT_PX))
+            .px(px(6.0))
+            .gap(px(4.0))
+            .items_center()
+            .rounded(px(PILL_RADIUS_PX))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .when(open, |el| el.bg(hover))
+            .text_size(px(SM_TEXT_PX))
+            .line_height(px(SM_LINE_HEIGHT_PX))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(to_hsla(tokens.foreground))
+            // The press would close the menu that the click toggles.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(
+                cx.listener(|p, _, _, cx| {
+                    p.toggle_workspace_menu(WorkspaceMenu::RemoteTarget, cx);
+                }),
+            )
+            .child(div().min_w_0().truncate().child(label))
+            .child(superhero_icon(
+                "superhero/chevron-down.svg",
+                12.0,
+                to_hsla(tokens.muted_foreground),
+            ))
+            .test_support();
+        let mut anchor = div().relative().flex().min_w_0().child(trigger);
+        if open {
+            let rows = self.vm.entries.iter().map(|target| {
+                let key = target.key();
+                let parked = self
+                    .vm
+                    .sessions
+                    .get(&key)
+                    .is_some_and(|session| session.park_timer.is_some());
+                let entity = cx.entity();
+                DeviceMenuEntry::Row(DeviceMenuRow {
+                    id: format!("vm-switch-{key}").into(),
+                    label: target.label().to_owned().into(),
+                    icon: Some("superhero/desktop.svg"),
+                    detail: parked.then(|| "Parked".into()),
+                    checked: self.vm.selected_key() == Some(&key),
+                    destructive: false,
+                    on_select: Box::new(move |window, cx| {
+                        entity.update(cx, |p, cx| p.vm_switch(&key, window, cx));
+                    }),
+                })
+            });
+            anchor = anchor.child(device_dropdown_menu(
+                "vm-switch-menu",
+                tokens,
+                rows.collect(),
+                MenuAnchor::BelowStart(SWITCHER_HEIGHT_PX),
+            ));
+        }
+        anchor.into_any_element()
     }
 
     /// A small "Find VMs" button for the device list footer while no VM section is shown.
@@ -1897,7 +2029,7 @@ impl EntityInputHandler for DevicePanel {
         _window: &mut Window,
         _cx: &mut Context<'_, Self>,
     ) -> Option<String> {
-        let utf16: Vec<u16> = self.vm.marked.encode_utf16().collect();
+        let utf16: Vec<u16> = self.vm_marked().encode_utf16().collect();
         let clamped = range.start.min(utf16.len())..range.end.min(utf16.len());
         *adjusted = Some(clamped.clone());
         Some(String::from_utf16_lossy(&utf16[clamped]))
@@ -1909,7 +2041,7 @@ impl EntityInputHandler for DevicePanel {
         _window: &mut Window,
         _cx: &mut Context<'_, Self>,
     ) -> Option<UTF16Selection> {
-        let end = self.vm.marked.encode_utf16().count();
+        let end = self.vm_marked().encode_utf16().count();
         Some(UTF16Selection {
             range: end..end,
             reversed: false,
@@ -1921,11 +2053,12 @@ impl EntityInputHandler for DevicePanel {
         _window: &mut Window,
         _cx: &mut Context<'_, Self>,
     ) -> Option<std::ops::Range<usize>> {
-        (!self.vm.marked.is_empty()).then(|| 0..self.vm.marked.encode_utf16().count())
+        let marked = self.vm_marked();
+        (!marked.is_empty()).then(|| 0..marked.encode_utf16().count())
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.vm.marked.clear();
+        self.vm_set_marked("");
         cx.notify();
     }
 
@@ -1947,7 +2080,7 @@ impl EntityInputHandler for DevicePanel {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        new_text.clone_into(&mut self.vm.marked);
+        self.vm_set_marked(new_text);
         cx.notify();
     }
 

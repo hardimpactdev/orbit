@@ -1,0 +1,651 @@
+//! The window's pool of Remote Control sessions and the toolbar's device switcher.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use conn_client::screen::ScreenDisplayMode;
+use conn_state::PanelOwner;
+
+use super::super::vm_session::{DropProbe, MAX_PARKED_REMOTE_SESSIONS, SessionId};
+use super::super::vm_stream::{PARK_TIMEOUT, VmDisplayMode};
+use super::super::workspace::WorkspaceMenu;
+use super::*;
+
+const PARK: Duration = PARK_TIMEOUT;
+
+type Sent = Rc<RefCell<Vec<ScreenClientMessage>>>;
+
+fn owner(environment: &str, thread: &str) -> Option<PanelOwner> {
+    Some(PanelOwner::new(environment, thread))
+}
+
+fn candidate(rt: &tokio::runtime::Runtime, id: i64) -> crate::ScreenCandidate {
+    let mut vm = vm_candidate(rt);
+    vm.instance_id = id;
+    vm.label = format!("mac-{id}");
+    vm
+}
+
+/// A visible panel of thread `env-a/a` whose list holds the VMs 1 to `count`.
+fn pool_panel(
+    cx: &mut TestAppContext,
+    rt: &tokio::runtime::Runtime,
+    count: i64,
+) -> (AnyWindowHandle, Entity<DevicePanel>) {
+    let (window, panel) = mount_wide(cx, 420.0);
+    apply(cx, &panel, state("ready", 1));
+    let list: Vec<_> = (1..=count).map(|id| candidate(rt, id)).collect();
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_screen_candidates(list, cx)));
+    view(cx, &panel, owner("env-a", "a"), true, true);
+    (window, panel)
+}
+
+fn render(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .expect("window");
+    cx.run_until_parked();
+}
+
+/// Gives the shown session a connected socket that asked for the laid-out viewport's size.
+/// What it sends goes to the returned list alone.
+fn connect(cx: &mut TestAppContext, window: AnyWindowHandle, panel: &Entity<DevicePanel>) -> Sent {
+    as_connected(cx, panel, true);
+    render(cx, window);
+    let log = Sent::default();
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.vm_session_mut().stream.as_mut().expect("stream").sent = Some(log.clone());
+            p.vm_viewport_resized(cx);
+            assert!(p.vm_session().requested_size.is_some(), "laid out");
+        })
+    });
+    log.take();
+    log
+}
+
+/// Opens VM `id` in the shown thread and connects it.
+fn open(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    panel: &Entity<DevicePanel>,
+    rt: &tokio::runtime::Runtime,
+    id: i64,
+) -> Sent {
+    cx.update_window(window, |_, window, cx| {
+        panel.update(cx, |p, cx| p.vm_open(candidate(rt, id), window, cx));
+    })
+    .expect("window");
+    connect(cx, window, panel)
+}
+
+/// What the device switcher's row for `key` does.
+fn switch(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    panel: &Entity<DevicePanel>,
+    key: &str,
+) {
+    cx.update_window(window, |_, window, cx| {
+        panel.update(cx, |p, cx| p.vm_switch(&key.to_owned(), window, cx));
+    })
+    .expect("window");
+}
+
+fn wait(cx: &TestAppContext, time: Duration) {
+    advance(cx, u64::try_from(time.as_millis()).expect("millis"));
+}
+
+fn running(key: &str, parked: bool) -> (String, bool) {
+    (key.to_owned(), parked)
+}
+
+/// The generation of `key`'s newest connection.
+fn generation(cx: &TestAppContext, panel: &Entity<DevicePanel>, key: &str) -> u64 {
+    cx.read(|cx| panel.read(cx).vm.sessions[key].stream_gen)
+}
+
+const PARKED: [ScreenClientMessage; 2] =
+    [ScreenClientMessage::ReleaseAll, ScreenClientMessage::Pause];
+
+fn configures(messages: &[ScreenClientMessage]) -> Vec<Option<ScreenDisplayMode>> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            ScreenClientMessage::Configure { mode, .. } => Some(*mode),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn vm_pool_two_threads_share_a_targets_live_session(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = pool_panel(cx, &rt, 2);
+    let log = open(cx, window, &panel, &rt, 1);
+    let first = generation(cx, &panel, "1");
+
+    // Thread B opens the same target from its list: it resumes the parked session.
+    view(cx, &panel, owner("env-a", "b"), true, true);
+    assert_eq!(log.take(), PARKED);
+    cx.update_window(window, |_, window, cx| {
+        panel.update(cx, |p, cx| p.vm_open(candidate(&rt, 1), window, cx));
+    })
+    .expect("window");
+    assert_eq!(log.take(), [ScreenClientMessage::Resume]);
+
+    // From then on both threads show it: a switch neither parks nor reconnects it, and input
+    // needs no new frame.
+    cx.update(|cx| panel.update(cx, |p, cx| p.vm_shown_painted(1, cx)));
+    view(cx, &panel, owner("env-a", "a"), true, true);
+    assert!(log.take().is_empty(), "the live session goes on");
+    assert_eq!(cx.read(|cx| panel.read(cx).vm_epoch()), Some(1));
+    assert_eq!(pool(cx, &panel), [running("1", false)]);
+    assert_eq!(generation(cx, &panel, "1"), first, "one connection");
+}
+
+#[gpui_kit::test]
+fn vm_pool_keeps_selections_apart_by_environment_and_forgets_deleted_threads(
+    cx: &mut TestAppContext,
+) {
+    let rt = idle_runtime();
+    let (window, panel) = pool_panel(cx, &rt, 2);
+    let selected = |cx: &TestAppContext| cx.read(|cx| panel.read(cx).vm.selected_key().cloned());
+    open(cx, window, &panel, &rt, 1);
+    view(cx, &panel, owner("env-b", "a"), true, true);
+    assert_eq!(selected(cx), None, "the same thread id elsewhere");
+    open(cx, window, &panel, &rt, 2);
+
+    let forget = |cx: &mut TestAppContext, environment: &str| {
+        let deleted = PanelOwner::new(environment, "a");
+        cx.update(|cx| panel.update(cx, |p, cx| p.forget_owner(&deleted, cx)));
+    };
+    forget(cx, "env-a");
+    assert_eq!(selected(cx).as_deref(), Some("2"), "only that owner's");
+    view(cx, &panel, owner("env-a", "a"), true, true);
+    assert_eq!(selected(cx), None, "the deleted thread's screen is gone");
+    view(cx, &panel, owner("env-b", "a"), true, true);
+    forget(cx, "env-b");
+    assert_eq!(selected(cx), None, "the shown thread's screen closes");
+    assert_eq!(
+        pool(cx, &panel),
+        [running("1", true), running("2", true)],
+        "the sessions wait out their park"
+    );
+}
+
+#[gpui_kit::test]
+fn vm_pool_switching_parks_each_target_on_its_own_timer(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = pool_panel(cx, &rt, 3);
+    let one = open(cx, window, &panel, &rt, 1);
+    let first = generation(cx, &panel, "1");
+    switch(cx, window, &panel, "2");
+    assert_eq!(one.take(), PARKED);
+    let two = connect(cx, window, &panel);
+    wait(cx, Duration::from_mins(3));
+    switch(cx, window, &panel, "3");
+    assert_eq!(two.take(), PARKED);
+    let three = connect(cx, window, &panel);
+
+    // Back on 1 within its five minutes: same connection, and its timer is off.
+    switch(cx, window, &panel, "1");
+    assert_eq!(one.take(), [ScreenClientMessage::Resume]);
+    assert_eq!(three.take(), PARKED);
+    assert_eq!(generation(cx, &panel, "1"), first);
+    assert_eq!(
+        cx.read(|cx| panel.read(cx).vm_epoch()),
+        None,
+        "input waits for a fresh frame"
+    );
+    wait(cx, PARK - Duration::from_secs(1));
+    assert_eq!(
+        pool(cx, &panel).len(),
+        3,
+        "2 and 3 parked together; 1's timer is cancelled"
+    );
+    wait(cx, Duration::from_secs(2));
+    assert_eq!(pool(cx, &panel), [running("1", false)]);
+    assert!(one.take().is_empty(), "the shown session never noticed");
+
+    // An expired target connects again when it shows.
+    switch(cx, window, &panel, "2");
+    assert_eq!(pool(cx, &panel), [running("1", true), running("2", false)]);
+}
+
+#[gpui_kit::test]
+fn vm_pool_resume_keeps_the_mode_and_sizes_only_dynamic(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = pool_panel(cx, &rt, 3);
+    let widen = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            panel.update(cx, |p, _| {
+                let mut bounds = p.vm.viewport.get().expect("viewport");
+                bounds.size.width += px(100.);
+                p.vm.viewport.set(Some(bounds));
+            })
+        });
+    };
+    let dynamic = open(cx, window, &panel, &rt, 1);
+    let fit = open(cx, window, &panel, &rt, 2);
+    cx.update(|cx| panel.update(cx, |p, cx| p.vm_set_mode(VmDisplayMode::Fit, cx)));
+    dynamic.take();
+    fit.take();
+
+    widen(cx);
+    switch(cx, window, &panel, "1");
+    let resumed = dynamic.take();
+    assert_eq!(resumed[0], ScreenClientMessage::Resume);
+    assert_eq!(
+        configures(&resumed),
+        [Some(ScreenDisplayMode::Dynamic)],
+        "the new size goes with the resume, without the debounce"
+    );
+    widen(cx);
+    switch(cx, window, &panel, "2");
+    assert_eq!(
+        cx.read(|cx| panel.read(cx).vm_session().mode),
+        VmDisplayMode::Fit,
+        "each target keeps its mode"
+    );
+    wait(cx, Duration::from_secs(1));
+    let resumed = fit.take();
+    assert!(resumed.contains(&ScreenClientMessage::Resume));
+    assert!(configures(&resumed).is_empty(), "Fit asks for no size");
+
+    // Hidden, the panel may be laid out at another size: the first layout sends it at once.
+    switch(cx, window, &panel, "1");
+    view(cx, &panel, owner("env-a", "a"), false, true);
+    dynamic.take();
+    cx.update(|cx| {
+        panel.update(cx, |p, _| {
+            assert!(p.vm.viewport.get().is_none(), "no stale size");
+            p.vm_session_mut().requested_size = Some((2000, 2000));
+        })
+    });
+    view(cx, &panel, owner("env-a", "a"), true, true);
+    render(cx, window);
+    let resumed = dynamic.take();
+    assert_eq!(resumed[0], ScreenClientMessage::Resume);
+    assert_eq!(
+        configures(&resumed),
+        [Some(ScreenDisplayMode::Dynamic)],
+        "no debounce"
+    );
+}
+
+#[gpui_kit::test]
+fn vm_pool_parks_six_besides_the_shown_one_and_evicts_the_least_recently_used(
+    cx: &mut TestAppContext,
+) {
+    let rt = idle_runtime();
+    let (window, panel) = pool_panel(cx, &rt, 9);
+    for id in 1..=7 {
+        open(cx, window, &panel, &rt, id);
+        wait(cx, Duration::from_secs(1));
+    }
+    let parked = |cx: &TestAppContext| -> Vec<String> {
+        pool(cx, &panel)
+            .into_iter()
+            .filter_map(|(key, parked)| parked.then_some(key))
+            .collect()
+    };
+    assert_eq!(MAX_PARKED_REMOTE_SESSIONS, 6);
+    assert_eq!(parked(cx), ["1", "2", "3", "4", "5", "6"]);
+
+    // A full pool: returning to the oldest swaps places with the shown one, evicting nothing.
+    switch(cx, window, &panel, "1");
+    assert_eq!(parked(cx), ["2", "3", "4", "5", "6", "7"]);
+    // Used again, 1 is no longer the oldest: 2 goes.
+    open(cx, window, &panel, &rt, 8);
+    assert_eq!(parked(cx), ["1", "3", "4", "5", "6", "7"]);
+    open(cx, window, &panel, &rt, 9);
+    assert_eq!(parked(cx), ["1", "4", "5", "6", "7", "8"]);
+
+    // The evicted target connects again by itself when shown.
+    switch(cx, window, &panel, "2");
+    assert!(pool(cx, &panel).contains(&running("2", false)));
+    // Every timer runs out on its own; only the shown one is left.
+    connect(cx, window, &panel);
+    wait(cx, PARK + Duration::from_secs(1));
+    assert_eq!(pool(cx, &panel), [running("2", false)]);
+}
+
+#[gpui_kit::test]
+fn vm_pool_only_expiry_and_eviction_reconnect_by_themselves(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = pool_panel(cx, &rt, 2);
+    let (a, b) = (owner("env-a", "a"), owner("env-a", "b"));
+    open(cx, window, &panel, &rt, 1);
+    view(cx, &panel, b.clone(), true, true);
+    let shared = open(cx, window, &panel, &rt, 1);
+    view(cx, &panel, b.clone(), false, true);
+    wait(cx, PARK + Duration::from_secs(1));
+    assert!(pool(cx, &panel).is_empty(), "expired");
+    view(cx, &panel, a.clone(), false, true);
+    assert!(pool(cx, &panel).is_empty(), "a hidden tab connects nothing");
+    view(cx, &panel, a.clone(), true, true);
+    assert_eq!(pool(cx, &panel), [running("1", false)], "shown, it does");
+    drop(shared);
+
+    // Disconnect in thread A closes 1 alone and leaves thread B's screen to the user.
+    let one = connect(cx, window, &panel);
+    let two = open(cx, window, &panel, &rt, 2);
+    one.take();
+    switch(cx, window, &panel, "1");
+    two.take();
+    one.take();
+    cx.update_window(window, |_, w, cx| w.click("vm-disconnect", cx))
+        .expect("window");
+    assert_eq!(one.take(), [ScreenClientMessage::ReleaseAll]);
+    assert!(two.take().is_empty(), "2's park goes on");
+    assert_eq!(pool(cx, &panel), [running("2", true)]);
+    assert!(cx.read(|cx| panel.read(cx).vm.selected_key().is_none()));
+
+    let refused = |cx: &mut TestAppContext, why: &str| {
+        view(cx, &panel, a.clone(), true, true);
+        view(cx, &panel, b.clone(), true, true);
+        assert!(
+            !pool(cx, &panel).iter().any(|(key, _)| key == "1"),
+            "{why}: no reconnect"
+        );
+        assert!(labels(cx, window).iter().any(|l| l == "Reconnect"), "{why}");
+        cx.update_window(window, |_, w, cx| w.click("vm-reconnect", cx))
+            .expect("window");
+        assert!(pool(cx, &panel).contains(&running("1", false)), "{why}");
+        connect(cx, window, &panel);
+    };
+    refused(cx, "Disconnect");
+    // The socket of the parked target closes: 4401 and 4409.
+    for why in ["access revoked", "taken over by another viewer"] {
+        view(cx, &panel, a.clone(), true, true);
+        let ended = VmEvent::Status(VmStatus::Disconnected(why.to_owned()));
+        cx.update(|cx| {
+            panel.update(cx, |p, cx| {
+                let id = p.vm.sessions["1"].id();
+                assert!(p.vm_session_event(&id, ended, cx));
+            })
+        });
+        refused(cx, why);
+    }
+}
+
+#[gpui_kit::test]
+fn vm_pool_stale_callbacks_change_nothing(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = pool_panel(cx, &rt, 2);
+    let log = open(cx, window, &panel, &rt, 1);
+    let first = cx.read(|cx| panel.read(cx).vm.sessions["1"].id());
+    let park = |cx: &TestAppContext| {
+        cx.read(|cx| {
+            let session = &panel.read(cx).vm.sessions["1"];
+            let timer = session.park_timer.as_ref().expect("parked");
+            SessionId {
+                key: "1".to_owned(),
+                generation: timer.generation,
+            }
+        })
+    };
+    // A resize and a Copy are waiting as the target parks, and it is back before either is due.
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            let mut bounds = p.vm.viewport.get().expect("viewport");
+            bounds.size.width += px(100.);
+            p.vm.viewport.set(Some(bounds));
+            p.vm_viewport_resized(cx);
+            p.vm_schedule_copy(cx);
+        })
+    });
+    switch(cx, window, &panel, "2");
+    let old_park = park(cx);
+    switch(cx, window, &panel, "1");
+    log.take();
+    wait(cx, Duration::from_secs(1));
+    assert!(log.take().is_empty(), "neither the resize nor the Copy");
+
+    // Parked again: the first park's expiry is not this one's.
+    switch(cx, window, &panel, "2");
+    let new_park = park(cx);
+    assert!(new_park.generation > old_park.generation);
+    let expire = |cx: &mut TestAppContext, park: &SessionId| {
+        cx.update(|cx| panel.update(cx, |p, cx| p.vm_park_expired(park, cx)));
+    };
+    expire(cx, &old_park);
+    assert!(pool(cx, &panel).contains(&running("1", true)));
+    expire(cx, &new_park);
+    assert!(!pool(cx, &panel).iter().any(|(key, _)| key == "1"));
+
+    // Reopened: the closed connection's events, paint and Copy answer reach nothing.
+    let deliver = |cx: &mut TestAppContext, id: &SessionId, event: VmEvent| {
+        cx.update(|cx| panel.update(cx, |p, cx| p.vm_session_event(id, event, cx)))
+    };
+    let gone = || VmEvent::Status(VmStatus::Disconnected("late".to_owned()));
+    assert!(!deliver(cx, &first, gone()), "while closed");
+    switch(cx, window, &panel, "1");
+    let log = connect(cx, window, &panel);
+    assert!(generation(cx, &panel, "1") > first.generation);
+    assert!(!deliver(cx, &first, gone()), "after it reopened");
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.vm_session_mut().copy_pending = Some(1);
+            assert!(!p.vm_session_event(&first, VmEvent::Clipboard("late".into()), cx));
+            assert_eq!(p.vm_session().copy_pending, Some(1));
+            p.vm_session_mut().frame_epoch = None;
+            p.vm_painted(&first, 1, 0, cx);
+            assert_eq!(p.vm_epoch(), None, "an older connection's paint");
+            // A frame of the other target, at the same epoch and relay generation.
+            let other = p.vm.sessions["2"].id();
+            p.vm_painted(&other, 1, 0, cx);
+            assert_eq!(p.vm_epoch(), None, "another target's paint");
+            p.vm_shown_painted(0, cx);
+            assert_eq!(p.vm_epoch(), Some(1));
+        })
+    });
+    assert!(log.take().is_empty());
+    assert!(pool(cx, &panel).contains(&running("1", false)));
+}
+
+#[gpui_kit::test]
+fn vm_pool_drops_the_tasks_before_it_stops_a_session(cx: &mut TestAppContext) {
+    type End<'a> = (&'a str, &'a dyn Fn(&mut TestAppContext));
+    let rt = idle_runtime();
+    let (window, panel) = pool_panel(cx, &rt, 9);
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let log = open(cx, window, &panel, &rt, 1);
+    let expire = |cx: &mut TestAppContext| {
+        view(cx, &panel, owner("env-a", "a"), false, true);
+        wait(cx, PARK + Duration::from_secs(1));
+        view(cx, &panel, owner("env-a", "a"), true, true);
+    };
+    let evict = |cx: &mut TestAppContext| {
+        for id in 2..=8 {
+            open(cx, window, &panel, &rt, id);
+        }
+    };
+    let disconnect =
+        |cx: &mut TestAppContext| cx.update(|cx| panel.update(cx, |p, cx| p.vm_close(cx)));
+    let remove = |cx: &mut TestAppContext| {
+        let left = vec![candidate(&rt, 2)];
+        cx.update(|cx| panel.update(cx, |p, cx| p.set_screen_candidates(left, cx)));
+    };
+    let teardown = |cx: &mut TestAppContext| {
+        cx.update(|cx| panel.update(cx, |p, _| p.vm.shutdown()));
+    };
+    drop(log);
+    let ends: [End<'_>; 5] = [
+        ("expiry", &expire),
+        ("eviction", &evict),
+        ("disconnect", &disconnect),
+        ("removal", &remove),
+        ("teardown", &teardown),
+    ];
+    for (why, end) in ends {
+        let log = open(cx, window, &panel, &rt, 1);
+        cx.update(|cx| {
+            panel.update(cx, |p, _| {
+                let (order, log) = (order.clone(), log.clone());
+                // At its drop the stop has not run: it would have sent `release_all` last.
+                p.vm_session_mut().stream_tasks._probe = Some(DropProbe(Box::new(move || {
+                    let releases = log
+                        .borrow()
+                        .iter()
+                        .filter(|m| **m == ScreenClientMessage::ReleaseAll)
+                        .count();
+                    order.borrow_mut().push(releases);
+                })));
+            })
+        });
+        end(cx);
+        let at_drop = order.take();
+        let releases = log
+            .take()
+            .into_iter()
+            .filter(|m| *m == ScreenClientMessage::ReleaseAll)
+            .count();
+        assert_eq!(at_drop.len(), 1, "{why}: dropped once");
+        assert_eq!(at_drop[0] + 1, releases, "{why}: then stopped");
+    }
+}
+
+/// A session's own event task delivers its end, which drops that task while it runs.
+#[gpui_kit::test]
+fn vm_pool_a_session_ended_by_its_own_event_task_leaves_the_others(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = pool_panel(cx, &rt, 2);
+    open(cx, window, &panel, &rt, 1);
+    open(cx, window, &panel, &rt, 2);
+    let after = Rc::new(std::cell::Cell::new(false));
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            let id = p.vm.sessions["1"].id();
+            let reached = after.clone();
+            let task = cx.spawn(async move |this, cx| {
+                let ended = VmEvent::Status(VmStatus::Disconnected("taken over".to_owned()));
+                let _ = this.update(cx, |p, cx| p.vm_session_event(&id, ended, cx));
+                cx.background_executor()
+                    .timer(Duration::from_millis(1))
+                    .await;
+                reached.set(true);
+            });
+            let session = p.vm.sessions.get_mut("1").expect("session");
+            session.stream_tasks._tasks.push(task);
+        })
+    });
+    wait(cx, Duration::from_secs(1));
+    assert!(!after.get(), "the task ended with its session");
+    assert_eq!(pool(cx, &panel), [running("2", false)]);
+    assert!(cx.read(|cx| panel.read(cx).vm.sessions["1"].ended()));
+}
+
+#[gpui_kit::test]
+fn vm_switcher_lists_every_target_and_switches_in_one_click(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = pool_panel(cx, &rt, 3);
+    let one = open(cx, window, &panel, &rt, 1);
+    let two = open(cx, window, &panel, &rt, 2);
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(id, cx);
+            w.render_frame(cx);
+        })
+        .expect("window");
+    };
+    let is_open = |cx: &TestAppContext| {
+        cx.read(|cx| panel.read(cx).workspace_menu == Some(WorkspaceMenu::RemoteTarget))
+    };
+    one.take();
+    two.take();
+
+    click(cx, "vm-name");
+    assert!(is_open(cx));
+    let listed = labels(cx, window);
+    for row in ["mac-1, Parked", "mac-3"] {
+        assert!(listed.iter().any(|l| l == row), "{row}: {listed:?}");
+    }
+    assert_eq!(
+        listed.iter().filter(|l| *l == "mac-2").count(),
+        2,
+        "the trigger and the shown target's row"
+    );
+    cx.update_window(window, |_, w, _| {
+        let elements = w.elements();
+        let bounds = |label: &str| {
+            let element = elements.iter().find(|e| e.label() == Some(label));
+            element.expect("listed").bounds()
+        };
+        let menu = bounds("mac-1, Parked");
+        assert!(
+            menu.top() > bounds("Disconnect").bottom(),
+            "below the toolbar's pill"
+        );
+        assert!(menu.right() <= px(420.), "inside the panel");
+    })
+    .expect("window");
+
+    // The shown target: only the menu closes.
+    click(cx, "vm-switch-2");
+    assert!(!is_open(cx));
+    assert!(one.take().is_empty() && two.take().is_empty());
+
+    click(cx, "vm-name");
+    click(cx, "vm-switch-1");
+    assert!(!is_open(cx));
+    assert_eq!(two.take(), PARKED);
+    assert_eq!(one.take(), [ScreenClientMessage::Resume]);
+    assert_eq!(pool(cx, &panel), [running("1", false), running("2", true)]);
+
+    // The name toggles; a press on the desktop closes the menu and does not reach the VM.
+    click(cx, "vm-name");
+    click(cx, "vm-name");
+    assert!(!is_open(cx), "a second click closes it");
+    cx.update(|cx| panel.update(cx, |p, cx| p.vm_shown_painted(1, cx)));
+    click(cx, "vm-name");
+    let viewport = cx.read(|cx| panel.read(cx).vm.viewport.get().expect("viewport"));
+    let corner = viewport.bottom_right() - gpui_kit::point(px(20.), px(20.));
+    gpui_kit::VisualTestContext::from_window(window, cx)
+        .simulate_click(corner, gpui_kit::Modifiers::default());
+    assert!(!is_open(cx), "a click outside closes it");
+    assert!(
+        !one.take().iter().any(|m| matches!(
+            m,
+            ScreenClientMessage::Pointer {
+                kind: conn_client::screen::PointerKind::Down,
+                ..
+            }
+        )),
+        "that click stays here"
+    );
+
+    // A thread switch closes it, also to the same thread id on another environment.
+    click(cx, "vm-name");
+    view(cx, &panel, owner("env-b", "a"), true, true);
+    assert!(!is_open(cx));
+    assert!(
+        !labels(cx, window).iter().any(|l| l == "mac-1, Parked"),
+        "the list has no switcher"
+    );
+}
+
+#[gpui_kit::test]
+fn vm_switcher_with_one_target_lists_it_and_closes_when_it_leaves(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = pool_panel(cx, &rt, 1);
+    let log = open(cx, window, &panel, &rt, 1);
+    cx.update_window(window, |_, w, cx| {
+        w.click("vm-name", cx);
+        w.render_frame(cx);
+        w.click("vm-switch-1", cx);
+        w.click("vm-name", cx);
+    })
+    .expect("window");
+    assert!(log.take().is_empty(), "its only row changes nothing");
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            assert_eq!(p.workspace_menu, Some(WorkspaceMenu::RemoteTarget));
+            p.set_screen_candidates(Vec::<crate::ScreenCandidate>::new(), cx);
+            assert_eq!(p.workspace_menu, None, "no targets, no menu");
+            assert!(p.vm.sessions.is_empty() && p.vm.selected_key().is_none());
+        })
+    });
+}

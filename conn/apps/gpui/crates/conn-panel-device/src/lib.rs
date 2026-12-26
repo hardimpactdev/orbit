@@ -17,6 +17,7 @@ mod vm_capture;
 mod vm_hotkey;
 mod vm_paste;
 mod vm_screen;
+mod vm_session;
 mod vm_stream;
 mod vm_stream_stats;
 mod workspace;
@@ -254,7 +255,7 @@ impl Drop for DevicePanel {
 
 impl DevicePanel {
     /// Whether a device stream (simulator or emulator screen and input) or a Mac VM screen is
-    /// live. Conn's idle-gated auto-reload waits while this holds.
+    /// live, on screen or parked. Conn's idle-gated auto-reload waits while this holds.
     #[must_use]
     pub fn has_active_stream(&self) -> bool {
         stream_live(
@@ -262,9 +263,11 @@ impl DevicePanel {
                 .as_ref()
                 .map(StreamSessionHandle::is_cancelled),
             self.vm
-                .stream
-                .as_ref()
-                .map(vm_stream::VmStreamHandle::is_cancelled),
+                .sessions
+                .values()
+                .filter_map(|session| session.stream.as_ref())
+                .map(vm_stream::VmStreamHandle::is_cancelled)
+                .reduce(|all, cancelled| all && cancelled),
         )
     }
 
@@ -2403,7 +2406,7 @@ impl Render for DevicePanel {
             }
         }
 
-        if self.vm.selected.is_some() {
+        if self.vm.selected_key().is_some() {
             return self.render_vm_screen(cx);
         }
 

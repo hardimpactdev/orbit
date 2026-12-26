@@ -2876,7 +2876,7 @@ impl RightPanel {
         }
     }
 
-    /// A deleted thread's waiting Database query goes with it.
+    /// A deleted thread's waiting Database query and remembered Remote Control screen go with it.
     pub fn forget_owner(&mut self, owner: &conn_state::PanelOwner, cx: &mut Context<'_, Self>) {
         #[cfg(feature = "panel-database")]
         if let Some(database) = &self.database {
@@ -2890,8 +2890,9 @@ impl RightPanel {
             self.in_flight_pr_transition = None;
             self.tabs = RightPanelTabs::default();
         }
-        #[cfg(not(feature = "panel-database"))]
-        let _ = cx;
+        if let Some(device) = &self.device {
+            device.update(cx, |p, cx| p.forget_owner(owner, cx));
+        }
     }
 
     /// The address browser tab `id` shows or will load, for saving the thread's layout.
