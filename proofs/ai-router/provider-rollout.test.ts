@@ -217,7 +217,7 @@ systemctl restart orbit-agent`,
         facts.push({ agent: agentPid(w, node) });
         // Only the registration talks to this one.
         const registration = stub(w, node, "registration", 8113, {
-          "GET /.well-known/t3/environment": { body: { environmentId: environment, label: "Rollout proof" } },
+          "GET /.well-known/conn/environment": { body: { environmentId: environment, label: "Rollout proof" } },
           "GET /api/auth/session": { body: { authenticated: true, expiresAt: "2099-01-01T00:00:00Z" } },
           "GET /api/auth/clients": { body: [{ sessionId: "admin-current", subject: "cli-issued-session", current: true, client: { label: "Orbit Hub" } }] },
           "*": { body: { ok: true } },
