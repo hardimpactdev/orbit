@@ -2609,7 +2609,7 @@ mod redirect_tests {
     }
 
     /// Binds a loopback TCP listener and UDP socket on the exact same port so tests can exercise
-    /// same-port QUIC discovery without port translation.
+    /// a QUIC dial of the HTTP URL's port.
     async fn bind_matching_tcp_and_udp() -> (tokio::net::TcpListener, tokio::net::UdpSocket) {
         for _ in 0..32 {
             let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2695,104 +2695,11 @@ mod redirect_tests {
     }
 
     #[tokio::test]
-    async fn translated_quic_port_skips_quic_and_connects_over_ws_v3() {
-        use serde_json::json;
-        use std::time::Duration;
-
-        // Bind a UDP listener on a DIFFERENT port from the HTTP/WS listener (modeling a TCP-only
-        // port forward such as 10.44.0.18:3800 -> guest 3773) and advertise a pin that would
-        // trigger TrustRejected if QUIC were ever attempted.
-        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("tcp bind");
-        let tcp_port = tcp_listener.local_addr().expect("tcp addr").port();
-        let udp_listener = loop {
-            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
-                .await
-                .expect("udp bind");
-            if sock.local_addr().expect("udp addr").port() != tcp_port {
-                break sock;
-            }
-        };
-        let udp_port = udp_listener.local_addr().expect("udp addr").port();
-
-        let discovery = json!({
-            "environmentId": "env-translated-port",
-            "binaryProtocolVersion": 3,
-            "quic": {
-                "port": udp_port,
-                "certSha256": "invalid-pin-must-not-be-checked",
-                "alpn": "conn-v3"
-            }
-        })
-        .to_string();
-        let (addr, ws_accepts, _, _) = spawn_discovery_and_ws_fixture_on(
-            tcp_listener,
-            discovery,
-            true,
-            Arc::new(AtomicBool::new(true)),
-            false,
-        )
-        .await;
-
-        for pref in [
-            ProtocolPreference::Auto,
-            ProtocolPreference::QuicThenBinaryWsV3,
-        ] {
-            let (conn, mut events) = Connection::start_with_options(
-                ServerConfig {
-                    http_base_url: url::Url::parse(&format!("http://{addr}")).expect("url"),
-                    credential: Credential::Bearer("synthetic-bearer".to_owned()),
-                },
-                &tokio::runtime::Handle::current(),
-                StartOptions {
-                    protocol: pref,
-                    ..StartOptions::default()
-                },
-            );
-
-            let mut connected = false;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            while tokio::time::Instant::now() < deadline {
-                if let Ok(Some(ClientEvent::Status(ConnectionStatus::Connected))) =
-                    tokio::time::timeout(Duration::from_millis(100), events.recv()).await
-                {
-                    connected = true;
-                    break;
-                }
-            }
-            assert!(
-                connected,
-                "translated port must connect over WS v3 for {pref:?}"
-            );
-            assert_eq!(
-                conn.active_transport(),
-                TransportKind::WebSocketBinaryV3,
-                "translated port must pick WebSocketBinaryV3 for {pref:?}"
-            );
-            assert!(
-                !conn.trust_rejected(),
-                "translated port must skip QUIC before checking any pin"
-            );
-            conn.close();
-        }
-
-        assert_eq!(ws_accepts.load(Ordering::SeqCst), 2);
-        let mut buf = [0u8; 64];
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), udp_listener.recv_from(&mut buf))
-                .await
-                .is_err(),
-            "no UDP datagram may be sent to a mismatched QUIC port"
-        );
-    }
-
-    #[tokio::test]
     async fn silent_udp_drop_races_ws_v3_fast_and_caches_negative_hint() {
         use serde_json::json;
         use std::time::Duration;
 
-        // Bind a TCP listener and a silent UDP blackhole on the SAME port so equal-port QUIC is
+        // Bind a TCP listener and a silent UDP blackhole on the SAME port so QUIC is
         // genuinely attempted and raced against binary WS v3.
         let (tcp_listener, blackhole) = bind_matching_tcp_and_udp().await;
         let blackhole_port = blackhole.local_addr().expect("udp addr").port();

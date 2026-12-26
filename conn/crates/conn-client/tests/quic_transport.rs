@@ -1,17 +1,22 @@
 //! M2.2 integration tests for `conn-client` QUIC discovery, automatic fallback to binary WS v3,
-//! and full 3-layer fallback (`QUIC -> Binary WS v3 -> JSON WS v2`).
+//! and full 3-layer fallback (`QUIC -> Binary WS v3 -> JSON WS v2`), and for QUIC sessions through
+//! a forwarded port.
+
+#[path = "support/quic_server.rs"]
+mod quic_server;
 
 use std::time::Duration;
 
 use conn_client::{
-    ClientEvent, Connection, ConnectionStatus, Credential, ProtocolPreference, ServerConfig,
-    StartOptions, TransportKind,
+    AUTH_REJECTED_MESSAGE, ClientEvent, Connection, ConnectionStatus, Credential,
+    ProtocolPreference, ServerConfig, StartOptions, TransportKind,
 };
 use conn_proto::{
     ClientFrame, MAX_WIRE_FRAME_BYTES, RpcExit, ServerFrame, decode_frame_with_limit, encode_frame,
 };
 use conn_ws::{Exit, FromClient, FromServer, encode_server_frame};
 use futures::{SinkExt, StreamExt};
+use quic_server::{QuicServer, Session};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -44,7 +49,7 @@ async fn next_connected(events: &mut tokio::sync::mpsc::Receiver<ClientEvent>) {
 /// `/ws?orchestrationProtocol=3` (or rejects v3 with 426 and accepts v2).
 async fn start_fallback_server(support_v3: bool) -> Result<Url, Box<dyn std::error::Error>> {
     // Pick a loopback TCP port whose matching UDP port is unoccupied, so QUIC is genuinely
-    // attempted and fails as a transport error (not skipped for port translation).
+    // attempted and fails as a transport error.
     let (listener, addr, closed_port) = loop {
         let candidate = TcpListener::bind("127.0.0.1:0").await?;
         let addr = candidate.local_addr()?;
@@ -207,5 +212,164 @@ async fn quic_and_ws_v3_unavailable_falls_back_to_json_ws_v2() {
         reply["transport"], "ws-v2",
         "fallback RPC must run over WS v2"
     );
+    conn.close();
+}
+
+/// `CONN_QUIC=0` (set in some Instance environments) turns QUIC off, so no session here can run.
+fn quic_is_off() -> bool {
+    let off = conn_client::quic::quic_env_override() == Some(false);
+    if off {
+        eprintln!("skipped: CONN_QUIC=0 turns QUIC off in this environment");
+    }
+    off
+}
+
+/// Connects with the options Orbit connections use.
+fn connect(server: &QuicServer) -> (Connection, tokio::sync::mpsc::Receiver<ClientEvent>) {
+    Connection::start_with_options(
+        ServerConfig {
+            http_base_url: server.url.clone(),
+            credential: Credential::Bearer("synthetic-bearer".to_owned()),
+        },
+        &tokio::runtime::Handle::current(),
+        StartOptions {
+            stop_on_auth_rejection: true,
+            protocol: ProtocolPreference::Auto,
+            ..StartOptions::default()
+        },
+    )
+}
+
+/// The next status, or `None` once the driver has ended.
+async fn next_status(
+    events: &mut tokio::sync::mpsc::Receiver<ClientEvent>,
+) -> Option<ConnectionStatus> {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(20), events.recv()).await {
+            Ok(Some(ClientEvent::Status(status))) => return Some(status),
+            Ok(Some(_)) => {}
+            Ok(None) => return None,
+            Err(_) => panic!("timed out waiting for a status"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_forwarded_port_carries_quic_in_datagrams_of_at_most_1200_bytes() {
+    if quic_is_off() {
+        return;
+    }
+    let server = QuicServer::start([], None).await;
+    let (conn, mut events) = connect(&server);
+    next_connected(&mut events).await;
+    assert_eq!(conn.active_transport(), TransportKind::QuicV3);
+
+    // Enough data and round trips for path MTU discovery to have probed, were it on.
+    for _ in 0..8 {
+        let reply = conn
+            .call_json("server.probe", json!({ "fill": "x".repeat(64 * 1024) }))
+            .await
+            .expect("the call is answered");
+        assert_eq!(reply["transport"], "quic");
+    }
+    assert_eq!(
+        server.largest_datagram(),
+        1200,
+        "a full datagram stays at 1200 bytes"
+    );
+    assert_eq!(server.sessions(), 1);
+    assert_eq!(server.websockets(), 0);
+    conn.close();
+}
+
+#[tokio::test]
+async fn a_forwarded_port_with_another_certificate_never_gets_the_bearer_or_a_websocket() {
+    if quic_is_off() {
+        return;
+    }
+    let server = QuicServer::start([], Some("a".repeat(64))).await;
+    let (conn, mut events) = connect(&server);
+    assert_eq!(
+        next_status(&mut events).await,
+        Some(ConnectionStatus::Connecting)
+    );
+    assert!(
+        matches!(
+            next_status(&mut events).await,
+            Some(ConnectionStatus::Reconnecting { .. })
+        ),
+        "a wrong pin does not connect"
+    );
+    assert!(conn.trust_rejected(), "the pin was checked and refused");
+    assert!(server.datagrams() > 0, "QUIC dialed the published port");
+    assert_eq!(server.sessions(), 0, "no bearer reached the server");
+    assert_eq!(server.websockets(), 0, "no downgrade to a WebSocket");
+    conn.close();
+}
+
+#[tokio::test]
+async fn a_service_restart_close_reconnects_over_quic_without_backoff() {
+    if quic_is_off() {
+        return;
+    }
+    let server = QuicServer::start([Session::CloseOnRequest(1012, "service restart")], None).await;
+    let (conn, mut events) = connect(&server);
+    next_connected(&mut events).await;
+    assert!(
+        conn.call_json("server.probe", json!({})).await.is_err(),
+        "the restart ends the call in flight"
+    );
+    assert_eq!(
+        next_status(&mut events).await,
+        Some(ConnectionStatus::Connecting),
+        "a restart skips the backoff"
+    );
+    assert_eq!(
+        next_status(&mut events).await,
+        Some(ConnectionStatus::Connected)
+    );
+    assert_eq!(conn.active_transport(), TransportKind::QuicV3);
+    assert_eq!(server.sessions(), 2);
+    conn.close();
+}
+
+#[tokio::test]
+async fn an_access_revoked_close_ends_the_quic_connection_for_good() {
+    if quic_is_off() {
+        return;
+    }
+    let server = QuicServer::start([Session::CloseOnRequest(1008, "access revoked")], None).await;
+    let (conn, mut events) = connect(&server);
+    next_connected(&mut events).await;
+    assert!(conn.call_json("server.probe", json!({})).await.is_err());
+    assert_eq!(
+        next_status(&mut events).await,
+        Some(ConnectionStatus::Failed(AUTH_REJECTED_MESSAGE.to_owned()))
+    );
+    assert_eq!(next_status(&mut events).await, None, "the driver has ended");
+    assert!(conn.auth_rejected(), "the rejection is recorded");
+    assert_eq!(server.sessions(), 1, "no reconnect");
+    assert_eq!(server.websockets(), 0);
+}
+
+#[tokio::test]
+async fn another_policy_close_backs_off_and_reconnects_over_quic() {
+    if quic_is_off() {
+        return;
+    }
+    let server = QuicServer::start([Session::CloseOnRequest(1008, "message too big")], None).await;
+    let (conn, mut events) = connect(&server);
+    next_connected(&mut events).await;
+    assert!(conn.call_json("server.probe", json!({})).await.is_err());
+    assert!(
+        matches!(
+            next_status(&mut events).await,
+            Some(ConnectionStatus::Reconnecting { .. })
+        ),
+        "an ordinary close waits for the backoff"
+    );
+    next_connected(&mut events).await;
+    assert!(!conn.auth_rejected(), "not a rejection");
+    assert_eq!(server.sessions(), 2);
     conn.close();
 }
