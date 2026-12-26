@@ -120,7 +120,9 @@ TYPESCRIPT = "contracts/typescript/"
 # The contracts workspace's standalone prose: no build, test or checker reads it (Cargo packages a
 # crate's PROVENANCE.md but no source includes it). It selects no Conn check and is no Orbit
 # package's test or release input (plan.py), so a contract crate's provenance releases nothing.
-CONTRACTS_INERT = ("contracts/README.md", "contracts/*/PROVENANCE.md", "contracts/hub-inventory/*.md")
+# The naming audit's list and handoff are the same: the always-on lint job reads the list on every change.
+CONTRACTS_INERT = ("contracts/README.md", "contracts/*/PROVENANCE.md", "contracts/hub-inventory/*.md",
+                   "contracts/naming-audit-debt.json", "contracts/naming-handoff.md")
 # The crates the document's derived slots come from: the definitions (hub-shared-operations, which Conn
 # shares, and hub-operations, which only Orbit uses) and the offline exporter (hub-openapi) that
 # writes them into docs/openapi.json. A change to either

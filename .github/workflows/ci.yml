@@ -271,6 +271,9 @@ jobs:
       - run: python3 -m unittest discover -s tools/ci-plan
       - run: python3 -m unittest discover -s tools -p test_main_deploy_ready.py
       - run: python3 -m unittest discover -s scripts -p test_migrate_hub_host.py
+      # Every pull request: a retired product name, or a lost current one, in any file (contracts/README.md).
+      - run: python3 -m unittest contracts/test_check_naming_audit.py
+      - run: python3 -I contracts/check_naming_audit.py
 
   rust-clippy:
     name: Rust clippy and audit

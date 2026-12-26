@@ -215,6 +215,10 @@ class SelectorTests(unittest.TestCase):
                 self.assertEqual(result.jobs(), {"conn-checks"})
                 self.assertTrue(result.conn_jobs()["conn_contracts"])
         self.assertEqual(self.select("contracts/README.md").jobs(), set())
+        # A rename that shortens the naming audit's list is no change of an API fixture: only lint reads the list.
+        for path in ("contracts/naming-audit-debt.json", "contracts/naming-handoff.md"):
+            self.assertEqual(self.select(path).jobs(), set(), path)
+        self.assertEqual(self.select("contracts/check_naming_audit.py").jobs(), {"conn-checks"})
         self.assertTrue(self.select("Cargo.lock").contracts)
         self.assertTrue(everything(self.root, "").contracts)
 

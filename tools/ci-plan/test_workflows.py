@@ -2887,6 +2887,16 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.jobs["conn-checks"]["with"]["contracts"],
                          "${{ needs.plan.outputs.conn_contracts == 'true' }}")
 
+    def test_every_pull_request_runs_the_naming_audit(self):
+        """In the job `plan.outputs` always selects, so no path rule can skip it, with nothing that lets it pass."""
+        lint = self.ci["jobs"]["lint"]
+        steps = {step.get("run"): step for step in lint["steps"]}
+        for command in ("python3 -m unittest contracts/test_check_naming_audit.py",
+                        "python3 -I contracts/check_naming_audit.py"):
+            self.assertEqual(steps[command], {"run": command})
+            self.assertTrue((ROOT / command.split()[-1]).exists(), command)
+        self.assertNotIn("continue-on-error", lint)
+
     def test_the_typescript_contract_runs_in_the_panels_lane(self):
         document = load("conn-checks.yml")
         self.assertIn("typescript", document["on"]["workflow_call"]["inputs"])

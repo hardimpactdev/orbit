@@ -388,6 +388,9 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         steps += [
             Step("contracts", "boundary check unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_check_boundaries.py"]),
             Step("contracts", "Cargo dependency boundaries", ".", [sys.executable, "-I", "contracts/check_boundaries.py"]),
+            # CI's lint job runs these two on every change, whatever its paths select.
+            Step("contracts", "naming audit unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_check_naming_audit.py"]),
+            Step("contracts", "naming audit", ".", [sys.executable, "-I", "contracts/check_naming_audit.py"]),
         ]
     if sel.typescript:
         steps += typescript_steps()

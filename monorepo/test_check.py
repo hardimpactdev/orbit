@@ -1586,7 +1586,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
                                                          "conn/apps/ios/scripts/", "contracts/"))
                    and not p.endswith(".md") and p not in {
                        "tools/ci-plan/surfaces.py", "tools/ci-plan/test_surfaces.py",
-                       "monorepo/check.py", "monorepo/test_check.py", "conn/apps/ios/scripts/thread-qa/lab.py"}]
+                       "monorepo/check.py", "monorepo/test_check.py", "conn/apps/ios/scripts/thread-qa/lab.py",
+                       # The naming audit reads every file, in the lint job that no selection skips.
+                       "contracts/naming-audit-debt.json"}]
         site = [(ROOT / "docs/docs.json").read_text(), (ROOT / "conn/docs/docs.json").read_text()]
         contents = {file: (ROOT / file).read_text(errors="replace") for file in readers}
         for path in prose:
