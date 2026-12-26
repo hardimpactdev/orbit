@@ -2,7 +2,10 @@
 //!
 //! A session is this connection's own name for one device. It holds nothing on the Mac, so another connection's session
 //! ID means nothing here and all of them are gone when the connection ends.
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Duration,
+};
 
 use futures::{SinkExt as _, StreamExt as _};
 use hyper::{Request, Response, body::Incoming, header::HeaderValue};
@@ -11,7 +14,7 @@ use orbit_proto::device_relay::{
     Action, Button, Device, DevicePlatform, DeviceScope, RelayError, Reply, Request as Operation,
 };
 use serde_json::json;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Interval, MissedTickBehavior};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
@@ -23,22 +26,68 @@ use tokio_tungstenite::{
 
 use super::{
     Admitted, Body, INVALID, Refused, handshake, switching,
-    tools::{Command, Driver, Engine, Listed, is_virtual},
+    tools::{Command, Driver, Engine, Listed, Screen, is_virtual},
 };
 
 /// One request with its text. The Linux door takes 64 KiB from an Instance.
 const MAX_FRAME: usize = 128 * 1024;
 const MAX_SESSIONS: usize = 8;
+/// How many requests a client may send ahead of their replies.
+const MAX_WAITING: usize = 16;
 /// Opening a session can boot the device and prepare the driver. The Linux door waits five minutes.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(290);
 /// A client that answers no ping until the next one is gone.
 const PING: Duration = Duration::from_secs(30);
 
 struct Session {
-    device: String,
-    platform: DevicePlatform,
+    target: Target,
     /// Pixels of a screenshot per unit of the driver's coordinates.
     scale: f64,
+}
+
+/// The device a session selected.
+#[derive(Clone)]
+struct Target {
+    platform: DevicePlatform,
+    /// How the tools name it while it runs.
+    device: String,
+    /// The virtual device an Android serial stood for. The serial is only a port, and the next emulator can get it. An
+    /// iOS Simulator's UDID is its own.
+    avd: Option<String>,
+}
+
+impl Target {
+    /// Refuses once another virtual device runs under the selected one's serial, or none does.
+    async fn verify(&self, engine: &Engine) -> Result<(), RelayError> {
+        let Some(avd) = &self.avd else { return Ok(()) };
+        let same = |listed: &Listed| {
+            listed.platform == self.platform
+                && listed.booted
+                && listed.id == self.device
+                && listed.name == *avd
+        };
+        let devices = engine.list().await?;
+        let runs = devices.iter().any(same);
+        runs.then_some(()).ok_or(RelayError::DeviceStopped)
+    }
+
+    /// The screen of the selected device. Checked after the picture: whatever replaced the device before it still runs.
+    async fn screen(&self, engine: &Engine) -> Result<Screen, RelayError> {
+        let screen = engine.screenshot(self.platform, &self.device).await?;
+        self.verify(engine).await?;
+        Ok(screen)
+    }
+}
+
+/// What an action takes.
+enum Work {
+    /// The driver opens `app`, if any, and then runs `commands`.
+    Drive {
+        app: Option<String>,
+        commands: Vec<Command>,
+    },
+    /// The engine presses a simulator's hardware button.
+    Press(&'static str),
 }
 
 struct Connection {
@@ -68,14 +117,18 @@ impl Admitted {
                 let config = WebSocketConfig::default()
                     .max_message_size(Some(MAX_FRAME))
                     .max_frame_size(Some(MAX_FRAME));
-                let socket = WebSocketStream::from_raw_socket(
-                    TokioIo::new(client),
-                    Role::Server,
-                    Some(config),
-                )
-                .await;
-                // How the client left does not matter: its sessions go with it.
-                let _ = connection.serve(socket).await;
+                let link = Link::new(
+                    WebSocketStream::from_raw_socket(
+                        TokioIo::new(client),
+                        Role::Server,
+                        Some(config),
+                    )
+                    .await,
+                );
+                // How the client left does not matter: its sessions go with it, and what they still wait for.
+                let cut = connection.admitted.cut.clone();
+                let _ = connection.serve(link).await;
+                cut.cancel();
             };
             tokio::select! {
                 () = cut.cancelled() => {}
@@ -86,40 +139,92 @@ impl Admitted {
     }
 }
 
-impl Connection {
-    async fn serve(
-        mut self,
-        mut socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
-    ) -> Result<(), SocketError> {
+/// The client's end of the connection.
+struct Link {
+    socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
+    ping: Interval,
+    /// Whether anything came since the last ping.
+    heard: bool,
+    /// Requests that came before the reply to an earlier one.
+    waiting: VecDeque<Message>,
+}
+
+impl Link {
+    fn new(socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>) -> Self {
         let mut ping = tokio::time::interval(PING);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        ping.tick().await;
-        let mut heard = true;
+        ping.reset();
+        Self {
+            socket,
+            ping,
+            heard: true,
+            waiting: VecDeque::new(),
+        }
+    }
+
+    /// The client's next request, or nothing once the client left or went silent.
+    async fn hear(&mut self) -> Option<Message> {
         loop {
-            let message = tokio::select! {
-                message = socket.next() => message,
-                _ = ping.tick() => {
-                    if !std::mem::take(&mut heard) {
-                        return Ok(());
+            tokio::select! {
+                message = self.socket.next() => {
+                    self.heard = true;
+                    match message?.ok()? {
+                        Message::Close(_) => return None,
+                        request @ (Message::Text(_) | Message::Binary(_)) => return Some(request),
+                        _ => {}
                     }
-                    socket.send(Message::Ping(Vec::new().into())).await?;
-                    continue;
                 }
-            };
-            heard = true;
-            let reply = match message.transpose()? {
-                None | Some(Message::Close(_)) => return Ok(()),
-                Some(Message::Text(text)) => match serde_json::from_str(text.as_str()) {
-                    Ok(request) => self.answer(request).await,
-                    Err(_) => Err(RelayError::Invalid),
+                _ = self.ping.tick() => {
+                    if !std::mem::take(&mut self.heard) {
+                        return None;
+                    }
+                    let ping = Message::Ping(Vec::new().into());
+                    self.socket.send(ping).await.ok()?;
+                }
+            }
+        }
+    }
+
+    /// Listens while a request is answered, and resolves only once the client left or sent too much ahead.
+    async fn left(&mut self) {
+        while self.waiting.len() < MAX_WAITING {
+            match self.hear().await {
+                Some(request) => self.waiting.push_back(request),
+                None => return,
+            }
+        }
+    }
+}
+
+impl Connection {
+    /// Answers requests in order until the client leaves, also in the middle of one: the caller then cuts what it
+    /// started, so nothing a client asked for runs after it left.
+    async fn serve(mut self, mut link: Link) -> Result<(), SocketError> {
+        loop {
+            let request = match link.waiting.pop_front() {
+                Some(request) => request,
+                None => match link.hear().await {
+                    Some(request) => request,
+                    None => return Ok(()),
                 },
-                Some(Message::Binary(_)) => Err(RelayError::Invalid),
-                Some(_) => continue,
+            };
+            let answer = async {
+                let Message::Text(text) = request else {
+                    return Err(RelayError::Invalid);
+                };
+                let request =
+                    serde_json::from_str(text.as_str()).map_err(|_| RelayError::Invalid)?;
+                self.answer(request).await
+            };
+            let reply = tokio::select! {
+                biased;
+                reply = answer => reply,
+                () = link.left() => return Ok(()),
             };
             let reply = reply.unwrap_or_else(|error| Reply::Error { error });
             let text = serde_json::to_string(&reply)
                 .map_err(|err| SocketError::Io(std::io::Error::other(err)))?;
-            socket.send(Message::text(text)).await?;
+            link.socket.send(Message::text(text)).await?;
         }
     }
 
@@ -157,11 +262,8 @@ impl Connection {
             }
             Operation::Screenshot { session_id } => {
                 let session = self.session(&session_id)?;
-                self.platform(session.platform)?;
-                let screen = self
-                    .engine
-                    .screenshot(session.platform, &session.device)
-                    .await?;
+                self.platform(session.target.platform)?;
+                let screen = session.target.screen(&self.engine).await?;
                 Ok(Reply::Screenshot {
                     png: screen.base64(),
                 })
@@ -199,14 +301,22 @@ impl Connection {
             (false, true) => self.engine.boot(&listed).await?,
             (false, false) => return Err(RelayError::DeviceStopped),
         };
-        if !is_virtual(platform, &device) {
+        // An emulator whose name the engine could not read goes by its serial, which identifies nothing.
+        let avd = (platform == DevicePlatform::Android).then_some(listed.name);
+        if !is_virtual(platform, &device) || avd.as_ref() == Some(&device) {
             return Err(RelayError::Failed);
         }
+        let target = Target {
+            platform,
+            device,
+            avd,
+        };
         let mut scale = 1.0;
         if platform == DevicePlatform::Ios {
-            self.engine.attach(&device).await?;
+            self.engine.attach(&target.device).await?;
             if self.admitted.permit.scope != DeviceScope::Read {
-                let (devices, udid) = (self.admitted.relay.devices.clone(), device.clone());
+                let devices = self.admitted.relay.devices.clone();
+                let udid = target.device.clone();
                 scale = tokio::task::spawn_blocking(move || devices.host.ios_scale(&udid))
                     .await
                     .ok()
@@ -218,17 +328,17 @@ impl Connection {
                     positionals: vec!["ios-runner".into()],
                     ..Command::default()
                 };
-                self.drive(platform, &device, None, vec![prepare]).await?;
+                let work = Work::Drive {
+                    app: None,
+                    commands: vec![prepare],
+                };
+                self.work(&target, work).await?;
             }
         }
-        let screen = self.engine.screenshot(platform, &device).await?;
+        let screen = target.screen(&self.engine).await?;
         let session_id = uuid::Uuid::new_v4().simple().to_string();
-        let session = Session {
-            device,
-            platform,
-            scale,
-        };
-        self.sessions.insert(session_id.clone(), session);
+        self.sessions
+            .insert(session_id.clone(), Session { target, scale });
         Ok(Reply::Session {
             session_id,
             width: screen.width,
@@ -237,39 +347,47 @@ impl Connection {
     }
 
     async fn act(&self, session: &Session, action: Action) -> Result<(), RelayError> {
-        self.platform(session.platform)?;
-        let (app, commands) = plan(session, action)?;
-        self.drive(session.platform, &session.device, app, commands)
-            .await
+        self.platform(session.target.platform)?;
+        self.work(&session.target, plan(session, action)?).await
     }
 
-    /// Runs `commands` once the device's earlier ones are done. Apart from this connection's task, so that a connection
-    /// that is cut stops them and still closes the driver's session.
-    async fn drive(
-        &self,
-        platform: DevicePlatform,
-        device: &str,
-        app: Option<String>,
-        commands: Vec<Command>,
-    ) -> Result<(), RelayError> {
-        let line = self.admitted.relay.line(device);
-        let driver = Driver::new(&self.admitted.permit.endpoints);
-        let (cut, device) = (self.admitted.cut.clone(), device.to_owned());
+    /// Does `work` once the device's earlier work is done, if it is still the same device then. Apart from this
+    /// connection's task, so that a connection that is cut stops it and still closes the driver's session.
+    async fn work(&self, target: &Target, work: Work) -> Result<(), RelayError> {
+        let line = self.admitted.relay.line(&target.device);
+        let endpoints = self.admitted.permit.endpoints.clone();
+        let (cut, target) = (self.admitted.cut.clone(), target.clone());
         tokio::spawn(async move {
+            let engine = Engine(endpoints.engine);
+            let ready = async {
+                let turn = line.lock_owned().await;
+                target.verify(&engine).await.map(|()| turn)
+            };
             let _turn = tokio::select! {
                 biased;
                 () = cut.cancelled() => return Err(RelayError::Failed),
-                turn = line.lock_owned() => turn,
+                turn = ready => turn?,
             };
-            driver.run(platform, &device, app, commands, &cut).await
+            match work {
+                Work::Drive { app, commands } => {
+                    Driver::new(&endpoints)
+                        .run(target.platform, &target.device, app, commands, &cut)
+                        .await
+                }
+                Work::Press(button) => tokio::select! {
+                    biased;
+                    () = cut.cancelled() => Err(RelayError::Failed),
+                    pressed = engine.press(&target.device, button) => pressed,
+                },
+            }
         })
         .await
         .map_err(|_| RelayError::Failed)?
     }
 }
 
-/// What the driver does for `action`: the app it opens first, if any, and its commands after that.
-fn plan(session: &Session, action: Action) -> Result<(Option<String>, Vec<Command>), RelayError> {
+/// What does `action`.
+fn plan(session: &Session, action: Action) -> Result<Work, RelayError> {
     let at = |pixel: u32| f64::from(pixel) / session.scale;
     let command = |name, positionals: Vec<String>| Command {
         name,
@@ -305,27 +423,35 @@ fn plan(session: &Session, action: Action) -> Result<(Option<String>, Vec<Comman
                 .map(|part| command("type", vec![part.to_owned()]))
                 .collect()
         }
-        Action::Button { button } => vec![match (button, session.platform) {
+        Action::Button { button } => vec![match (button, session.target.platform) {
             (Button::Home, _) => command("home", Vec::new()),
             (Button::Back, DevicePlatform::Android) => Command {
                 flags: vec![("backMode", "system")],
                 ..command("back", Vec::new())
             },
+            // Android's alone.
+            (Button::Back, DevicePlatform::Ios) => return Err(RelayError::Failed),
             (Button::Lock, DevicePlatform::Android) => {
                 command("hardware-button", vec!["power".into()])
             }
-            // Neither exists there: an iPhone has no Back, and no command of the two tools locks an iOS Simulator.
-            (Button::Back | Button::Lock, DevicePlatform::Ios) => return Err(RelayError::Failed),
+            // The driver has no such command for iOS.
+            (Button::Lock, DevicePlatform::Ios) => return Ok(Work::Press("lock")),
         }],
         Action::Launch { app_id } => {
             // The driver would also open a URL, a path or an app by its name.
             if !is_app_id(&app_id) {
                 return Err(RelayError::Invalid);
             }
-            return Ok((Some(app_id), Vec::new()));
+            return Ok(Work::Drive {
+                app: Some(app_id),
+                commands: Vec::new(),
+            });
         }
     };
-    Ok((None, commands))
+    Ok(Work::Drive {
+        app: None,
+        commands,
+    })
 }
 
 /// Whether `id` is a bundle ID or package name: dotted words, and nothing a URL or a path needs.

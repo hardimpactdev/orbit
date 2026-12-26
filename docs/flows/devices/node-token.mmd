@@ -74,7 +74,7 @@ sequenceDiagram
       %%> What the relay does:
       %%> - Listens only on the Mac's WireGuard address, once the Orbit tunnel holds it, and only while a `devices.converge` order with an identity is applied
       %%> - Checks the signature, `target_node`, expiry and scope, and that the connection comes from `wireguard_ip`. One token opens one connection. Of two uses at the same time only one gets through.
-      %%> - Refuses a token issued before Simulators, or agents for an `agent` token, were last turned on or the Orbit Agent last started
+      %%> - Refuses a token that may be older than the current grant, which begins when Simulators, or agents for an `agent` token, are turned on or the Orbit Agent starts. The Hub's clock may run 5 seconds ahead, so for the first seconds after that every token is refused. Ask for another one.
       alt token refused, spent, or the viewer's access was revoked
         T--xC: 401 devices.token_refused
       else the scope does not allow the request, or agents are off
@@ -87,9 +87,9 @@ sequenceDiagram
         Note over T: Reach the device tools on loopback
         %%> What the relay does:
         %%> - `/v1/devices` is a WebSocket of typed requests, for every scope. Sessions belong to their connection. `read` lists devices and reads the screen of a running one.
-        %%> - `/api/device-hub/vendor/{serve-sim,serve-emu}/...` passes one request or stream to the engine, for `read` and `operate` only: listed video, event, screenshot and settings paths. Input WebSockets and stream tuning need `operate`. Each request names one simulator or emulator, never a phone on a cable.
+        %%> - `/api/device-hub/vendor/{serve-sim,serve-emu}/...` passes one request or stream to the engine, for `read` and `operate` only: listed video, event, screenshot and settings paths. Input WebSockets and stream tuning need `operate`. Each request names one simulator or emulator, never a phone on a cable. The relay writes the engine's request from the fields and settings it knows and drops everything else a client sends.
         %%> - WebRTC is not passed, because its media would flow outside the connection that a revocation ends
-        %%> - A typed input is a short driver session of its own, one at a time per device, so no connection keeps a device from others
+        %%> - Typed inputs run one at a time per device and hold it no longer than that. One that still waits when its client leaves never runs. An Android session stays with the virtual device it selected: once another one runs under the same serial, it answers `device_stopped`.
         %%> - The caller's headers, address and token never reach the tools, and the driver's bearer never leaves the Mac. `502 devices.engine_unavailable` means the engine did not answer.
         T-->>C: Typed replies, or the engine's stream
       end
@@ -105,7 +105,7 @@ sequenceDiagram
         G->>T: devices.converge with allow_agents off
         %%> - The Mac ends `agent` connections only. `read` and `operate` connections and a live Remote Control viewer stay.
       end
-      opt Simulators off, logout, or the tools stop
+      opt Simulators off, logout, or a tool stops or restarts
         T--xC: Every device connection ends
         %%> - Remote Control is not affected. With Simulators off the relay stops listening.
       end

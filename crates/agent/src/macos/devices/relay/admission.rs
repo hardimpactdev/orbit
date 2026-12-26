@@ -17,7 +17,7 @@ use super::{AGENTS, Refused, Relay, SCOPE, TOKEN, UNAVAILABLE};
 
 /// What a request asks of its token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Need {
+pub(in crate::macos::devices) enum Need {
     /// The typed connection, which checks each operation against the scope itself.
     Typed,
     /// Watch a device through the engine's own streams. No agent does.
@@ -47,7 +47,7 @@ pub(super) struct Grant {
 }
 
 /// One admission, and everything it rests on.
-pub(super) struct Permit {
+pub(in crate::macos::devices) struct Permit {
     peer: Ipv4Addr,
     granted: Access,
     grant: Grant,
@@ -65,9 +65,11 @@ impl Relay {
     /// Admits one request or stream of `peer`. Every check and the token's single use are one step, so of two uses at the
     /// same time only one gets through. A token a check refuses stays unspent.
     ///
-    /// A token issued before the current grant began is refused, whether Simulators went off and on again or this Agent
-    /// restarted and forgot which tokens it had accepted.
-    pub(super) fn admit(
+    /// A token that may be older than the current grant is refused, whether Simulators or agents went off and on again or
+    /// this Agent restarted and forgot which tokens it had accepted. The Hub's clock may run [`CLOCK_SKEW_SECS`] ahead and
+    /// counts whole seconds, so only a token issued later than that is certainly newer. A client that is refused in those
+    /// first seconds asks for another token.
+    pub(in crate::macos::devices) fn admit(
         &self,
         token: Option<&str>,
         peer: Ipv4Addr,
@@ -105,8 +107,8 @@ impl Relay {
         } else {
             granted.since
         };
-        if claims.iat < unix(since) {
-            return Err(refuse(&"it is older than the grant"));
+        if claims.iat <= unix(since).saturating_add(CLOCK_SKEW_SECS) {
+            return Err(refuse(&"it may be older than the grant"));
         }
         if !need.met_by(claims.scope) {
             return Err(SCOPE);

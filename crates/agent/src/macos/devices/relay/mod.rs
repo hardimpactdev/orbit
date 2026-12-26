@@ -44,7 +44,7 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use super::{super::host_remote_control, Supervisor};
-use admission::Need;
+pub(super) use admission::Need;
 
 /// How often the relay looks again for an address it cannot listen on yet.
 const LISTEN_RETRY: Duration = Duration::from_secs(5);
@@ -57,7 +57,7 @@ type Body = BoxBody<Bytes, BoxError>;
 
 /// Why the relay refuses a request: a status and a stable code. Neither says more about a token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Refused(StatusCode, &'static str);
+pub(super) struct Refused(StatusCode, &'static str);
 
 const INVALID: Refused = Refused(StatusCode::BAD_REQUEST, "devices.request_invalid");
 const TOKEN: Refused = Refused(StatusCode::UNAUTHORIZED, "devices.token_refused");

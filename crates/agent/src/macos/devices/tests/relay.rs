@@ -1,6 +1,9 @@
 //! The device relay over real sockets: signed synthetic tokens through its own listener, in front of loopback stand-ins
 //! for the engine and the driver.
-use super::{super::relay::Relay, *};
+use super::{
+    super::relay::{Need, Relay},
+    *,
+};
 use crate::macos::host_remote_control;
 use ed25519_dalek::{Signer as _, SigningKey};
 use futures::{SinkExt as _, StreamExt as _};
@@ -36,10 +39,13 @@ const HUB: &str = "/api/device-hub/vendor";
 const WAIT: Duration = Duration::from_secs(10);
 
 /// The engine and the driver, and what reached them.
-#[derive(Default)]
 struct Tools {
     /// Method, path and query, and headers of every engine request.
     seen: Mutex<Vec<(String, hyper::HeaderMap)>>,
+    /// The body of every engine request that had one.
+    bodies: Mutex<Vec<String>>,
+    /// The running emulators: which virtual device each serial stands for now.
+    running: Mutex<BTreeMap<String, &'static str>>,
     /// The driver's commands, as JSON.
     commands: Mutex<Vec<Value>>,
     /// Frames the engine's sockets got.
@@ -49,6 +55,21 @@ struct Tools {
     /// While true, no `press` gets its answer.
     slow: watch::Sender<bool>,
     presses: AtomicUsize,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Self {
+            seen: Mutex::default(),
+            bodies: Mutex::default(),
+            running: Mutex::new([(EMU.to_owned(), "Pixel_8")].into()),
+            commands: Mutex::default(),
+            input: Mutex::default(),
+            live: AtomicUsize::new(0),
+            slow: watch::Sender::default(),
+            presses: AtomicUsize::new(0),
+        }
+    }
 }
 
 /// Counts one stream until the relay lets go of it.
@@ -129,9 +150,12 @@ impl Tools {
                 let _live = Live::new(&self);
                 let io = TokioIo::new(upgraded.await.unwrap());
                 let mut socket = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
-                // Video on the same socket input goes to.
-                let _ = socket.send(Message::binary(vec![0x82])).await;
+                // The engine takes input now.
+                let _ = socket.send(Message::binary(vec![0x83])).await;
                 while let Some(Ok(message)) = socket.next().await {
+                    if !(message.is_binary() || message.is_text()) {
+                        continue;
+                    }
                     self.input.lock().unwrap().push(message.clone());
                     let _ = socket.send(message).await;
                 }
@@ -144,25 +168,37 @@ impl Tools {
                 .body(Full::default().boxed())
                 .unwrap();
         }
-        let device = |id: &str, platform: &str, booted, physical| json!({"id": id, "name": format!("name of {id}"), "platform": platform, "booted": booted, "physical": physical, "version": "27"});
-        match (request.method().as_str(), path.as_str()) {
+        let body = request.into_body().collect().await.unwrap().to_bytes();
+        if !body.is_empty() {
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            self.bodies.lock().unwrap().push(body);
+        }
+        match (asked.split(' ').next().unwrap(), path.as_str()) {
             ("GET", "/api/devices") => {
+                let device = |id: &str, name: &str, platform: &str, booted, physical| json!({"id": id, "name": name, "platform": platform, "booted": booted, "physical": physical, "version": "27"});
+                let running = self.running.lock().unwrap().clone();
+                let mut emulators: Vec<_> = running
+                    .iter()
+                    .map(|(serial, avd)| device(serial, avd, "android", true, false))
+                    .collect();
+                if !running.values().any(|avd| *avd == "Pixel_9") {
+                    emulators.push(device("Pixel_9", "Pixel_9", "android", false, false));
+                }
+                emulators.push(device(PHONE, "Phone", "android", true, true));
                 let listed = json!({
-                    "simulators": [device(SIM, "ios", true, false)],
-                    "emulators": [device(EMU, "android", true, false), device("Pixel_9", "android", false, false), device(PHONE, "android", true, true)],
+                    "simulators": [device(SIM, "iPhone", "ios", true, false)],
+                    "emulators": emulators,
                     "errors": [],
                 });
                 answer(200, "application/json", listed.to_string())
             }
             ("POST", "/api/devices/boot") => {
-                let body = request.into_body().collect().await.unwrap().to_bytes();
                 let body: Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(body["id"], "Pixel_9");
-                answer(
-                    200,
-                    "",
-                    json!({"ok": true, "serial": "emulator-5556"}).to_string(),
-                )
+                assert_eq!(body["name"], "Pixel_9");
+                let serial = "emulator-5556";
+                let mut running = self.running.lock().unwrap();
+                running.insert(serial.into(), "Pixel_9");
+                answer(200, "", json!({"ok": true, "serial": serial}).to_string())
             }
             ("POST", "/vendor/serve-sim/grid/api/start") => {
                 answer(200, "", json!({"ok": true}).to_string())
@@ -297,8 +333,10 @@ impl Rig {
             engine: rig.tools.listen(Tools::engine).await,
             driver: rig.tools.listen(Tools::driver).await,
             driver_token: Zeroizing::new(SECRET.into()),
+            processes: [1, 2],
         };
         rig.ctx.devices.endpoints.send_replace(Some(endpoints));
+        rig.age(true);
         timeout(WAIT, async {
             while Socket::connect(relay).await.is_err() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -321,6 +359,19 @@ impl Rig {
         assert!(done.ok, "{:?}", done.error);
     }
 
+    /// Moves the start of the grants a minute back, so that a token issued now is certainly newer. With `all` false only
+    /// the agents' grant moves, and what people hold open stays.
+    fn age(&self, all: bool) {
+        let earlier = |since: &mut SystemTime| *since -= Duration::from_secs(60);
+        self.ctx.devices.access.send_modify(|access| {
+            let access = access.as_mut().unwrap();
+            access.agents_since.as_mut().map(earlier);
+            if all {
+                earlier(&mut access.since);
+            }
+        });
+    }
+
     fn sign<S: Serialize>(&self, claims: &NodeClaims<S>) -> String {
         remote_control::encode_node(claims, |body| self.key.sign(body).to_bytes())
     }
@@ -330,6 +381,10 @@ impl Rig {
     }
 
     async fn request(&self, method: &str, path: &str, token: &str) -> Socket {
+        self.request_with(method, path, token, "").await
+    }
+
+    async fn request_with(&self, method: &str, path: &str, token: &str, body: &str) -> Socket {
         let mut socket = Socket::connect(self.relay).await.unwrap();
         let upgrade = if path.contains("ws?") {
             "Upgrade: websocket\r\nConnection: upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
@@ -337,7 +392,8 @@ impl Rig {
             ""
         };
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: mini\r\nAuthorization: Bearer {token}\r\nCookie: a=1\r\nOrigin: http://page.test\r\nDPoP: proof\r\nAccept: x/y\r\n{upgrade}Content-Length: 0\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: mini\r\nAuthorization: Bearer {token}\r\nCookie: a=1\r\nOrigin: http://page.test\r\nDPoP: proof\r\nAccept: x/y\r\nLast-Event-ID: 7\r\nX-Path: /etc\r\n{upgrade}Content-Length: {}\r\n\r\n{body}",
+            body.len()
         );
         socket.write_all(request.as_bytes()).await.unwrap();
         socket
@@ -345,7 +401,11 @@ impl Rig {
 
     /// The status and the whole answer of a request that ends.
     async fn send(&self, method: &str, path: &str, token: &str) -> (u16, String) {
-        let mut socket = self.request(method, path, token).await;
+        self.send_with(method, path, token, "").await
+    }
+
+    async fn send_with(&self, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
+        let mut socket = self.request_with(method, path, token, body).await;
         let mut bytes = Vec::new();
         timeout(WAIT, socket.read_to_end(&mut bytes))
             .await
@@ -412,6 +472,11 @@ impl Typed {
 
     async fn ask_within(&mut self, request: Value, limit: Duration) -> Value {
         self.say(request).await;
+        self.hear(limit).await
+    }
+
+    /// The next reply.
+    async fn hear(&mut self, limit: Duration) -> Value {
         let reply = async {
             loop {
                 match self.0.next().await.unwrap().unwrap() {
@@ -554,7 +619,7 @@ async fn devices_admission_refuses_tokens_not_meant_for_this_connection_and_logs
             "expired",
             changed(|c| c.exp = now() - remote_control::CLOCK_SKEW_SECS - 1),
         ),
-        ("older than the grant", changed(|c| c.iat = now() - 30)),
+        ("older than the grant", changed(|c| c.iat = now() - 90)),
         ("for a screen", screen),
         (
             "for a VM",
@@ -592,7 +657,7 @@ async fn devices_admission_holds_each_scope_to_its_own_requests() {
     // Watching gives no input, and the refused token still works for watching.
     let token = rig.token(DeviceScope::Read);
     assert_eq!(rig.socket(&input, &token).await.err(), Some(403));
-    assert_eq!(rig.send("POST", &tuning, &token).await.0, 403);
+    assert_eq!(rig.send("PUT", &tuning, &token).await.0, 403);
     assert_eq!(rig.tools.reached(), 0);
     assert_eq!(rig.send("GET", &tuning, &token).await.0, 200);
     let mut reader = rig.typed(DeviceScope::Read).await;
@@ -607,6 +672,7 @@ async fn devices_admission_holds_each_scope_to_its_own_requests() {
     let agent = rig.token(DeviceScope::Agent);
     assert_eq!(rig.socket("/v1/devices", &agent).await.err(), Some(403));
     rig.order(true, true);
+    rig.age(false);
     let agent = rig.token(DeviceScope::Agent);
     assert!(rig.socket("/v1/devices", &agent).await.is_ok());
     let before = rig.tools.reached();
@@ -642,7 +708,7 @@ async fn devices_relay_passes_video_events_and_input_of_both_platforms() {
         let token = rig.token(DeviceScope::Operate);
         let mut socket = rig.socket(&path, &token).await.unwrap();
         let video = socket.next().await.unwrap().unwrap();
-        assert_eq!(video, Message::binary(vec![0x82]));
+        assert_eq!(video, Message::binary(vec![0x83]));
         for input in [
             Message::binary(b"\x04{\"button\":\"home\"}".to_vec()),
             Message::text(r#"{"type":"tap","x":0.5,"y":0.5}"#),
@@ -661,7 +727,15 @@ async fn devices_relay_passes_video_events_and_input_of_both_platforms() {
     assert!(!text.contains("set-cookie"));
     for (asked, headers) in rig.tools.seen.lock().unwrap().iter() {
         assert!(!asked.contains("synthetic-ticket") && !asked.contains("hostId"));
-        for private in ["authorization", "cookie", "origin", "dpop"] {
+        for private in [
+            "authorization",
+            "cookie",
+            "origin",
+            "dpop",
+            "accept",
+            "last-event-id",
+            "x-path",
+        ] {
             assert!(!headers.contains_key(private), "{private} in {asked}");
         }
     }
@@ -745,12 +819,12 @@ async fn devices_relay_runs_typed_operations_on_the_selected_device() {
     let rig = Rig::start(true).await;
     let mut agent = rig.typed(DeviceScope::Agent).await;
     let listed = agent.ask(json!({"op": "inventory"})).await;
-    let device = |id: &str, platform: &str, running: bool| json!({"id": id, "name": format!("name of {id}"), "platform": platform, "running": running});
+    let device = |id: &str, name: &str, platform: &str, running: bool| json!({"id": id, "name": name, "platform": platform, "running": running});
     // The phone on a cable is not offered.
     let expected = json!([
-        device(SIM, "ios", true),
-        device(EMU, "android", true),
-        device("Pixel_9", "android", false)
+        device(SIM, "iPhone", "ios", true),
+        device(EMU, "Pixel_8", "android", true),
+        device("Pixel_9", "Pixel_9", "android", false)
     ]);
     assert_eq!(listed, json!({"type": "inventory", "devices": expected}));
     for (request, error) in [
@@ -838,8 +912,17 @@ async fn devices_relay_runs_typed_operations_on_the_selected_device() {
             "{app}"
         );
     }
-    let lock = json!({"type": "button", "button": "lock"});
-    assert_eq!(agent.act(&ios, lock).await, failure("failed"));
+    // The driver cannot lock a simulator, so the press goes to the engine's input socket of this one.
+    let button = |button: &str| json!({"type": "button", "button": button});
+    assert_eq!(agent.act(&ios, button("lock")).await, done);
+    let pressed = std::mem::take(&mut *rig.tools.input.lock().unwrap());
+    let expected = Message::binary(b"\x04{\"button\":\"lock\"}".to_vec());
+    assert_eq!(pressed, [expected]);
+    let (asked, _) = rig.tools.seen.lock().unwrap().last().unwrap().clone();
+    let socket = format!("GET /vendor/serve-sim/helper/ws?device={SIM}");
+    assert_eq!(asked, socket);
+    // Back is Android's alone.
+    assert_eq!(agent.act(&ios, button("back")).await, failure("failed"));
     assert!(rig.tools.take_commands().is_empty());
 
     let shot = agent
@@ -847,11 +930,9 @@ async fn devices_relay_runs_typed_operations_on_the_selected_device() {
         .await;
     let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png());
     assert_eq!(shot, json!({"type": "screenshot", "png": encoded}));
-    let (asked, _) = rig.tools.seen.lock().unwrap().last().unwrap().clone();
-    assert_eq!(
-        asked,
-        "POST /vendor/serve-emu/api/screenshot?device=emulator-5556"
-    );
+    let shown = "POST /vendor/serve-emu/api/screenshot?device=emulator-5556";
+    let seen = rig.tools.seen.lock().unwrap().clone();
+    assert!(seen.iter().any(|(asked, _)| asked == shown));
 
     // Another connection cannot use this one's sessions, whoever holds it.
     let before = rig.tools.reached();
@@ -873,6 +954,272 @@ async fn devices_relay_runs_typed_operations_on_the_selected_device() {
     for (_, headers) in rig.tools.seen.lock().unwrap().iter() {
         assert!(!headers.contains_key("authorization"));
     }
+}
+
+/// The Hub's clock may run ahead by the whole allowance, and its times are whole seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_admission_refuses_every_token_that_may_predate_its_grant() {
+    let rig = Rig::start(true).await;
+    let issued = |scope, iat: i64| {
+        let mut claims = claims(scope);
+        (claims.iat, claims.exp) = (iat, iat + remote_control::LIFETIME_SECS);
+        rig.sign(&claims)
+    };
+    // Issued before agents go off, by a Hub that is ahead, and used after they are on again.
+    let ahead = [0, 1, 3, remote_control::CLOCK_SKEW_SECS]
+        .map(|ahead| issued(DeviceScope::Agent, now() + ahead));
+    rig.order(true, false);
+    rig.order(true, true);
+    for token in &ahead {
+        assert_eq!(rig.socket("/v1/devices", token).await.err(), Some(401));
+    }
+    let since = |devices: &Supervisor| {
+        let access = devices.access.borrow().clone().unwrap();
+        let unix = |since: SystemTime| since.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        [access.since, access.agents_since.unwrap()].map(|since| unix(since).as_secs() as i64)
+    };
+    let [_, agents] = since(&rig.ctx.devices);
+    let last = agents + remote_control::CLOCK_SKEW_SECS;
+    let token = issued(DeviceScope::Agent, last);
+    assert_eq!(rig.socket("/v1/devices", &token).await.err(), Some(401));
+    let token = issued(DeviceScope::Agent, last + 1);
+    assert!(rig.socket("/v1/devices", &token).await.is_ok());
+
+    // A new Agent process does not know which tokens the last one accepted.
+    let spent = issued(DeviceScope::Read, now() + remote_control::CLOCK_SKEW_SECS);
+    assert_eq!(rig.send("GET", &health(SIM), &spent).await.0, 200);
+    let devices = rig.mac.supervisor();
+    devices.settle(&mut devices.progress(), None).unwrap();
+    devices
+        .endpoints
+        .send_replace(rig.ctx.devices.endpoints.borrow().clone());
+    let relay = Relay::at(
+        Arc::clone(&devices),
+        Arc::clone(&rig.ctx.remote_control),
+        free_port().unwrap(),
+    );
+    let read = |token: &str| {
+        relay
+            .admit(Some(token), Ipv4Addr::LOCALHOST, Need::Watch)
+            .is_ok()
+    };
+    assert!(!read(&spent));
+    let [people, _] = since(&devices);
+    let last = people + remote_control::CLOCK_SKEW_SECS;
+    assert!(!read(&issued(DeviceScope::Read, last)));
+    assert!(read(&issued(DeviceScope::Read, last + 1)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_relay_writes_the_engines_requests_from_known_fields_alone() {
+    let rig = Rig::start(false).await;
+    let extra = "access_token=synthetic-secret&url=http://page.test&path=/etc/passwd&output=x";
+    let junk = r#"{"automation":true,"path":"/etc/passwd","access_token":"synthetic-secret"}"#;
+    let mode = r#"{"mode":"grpc-screenshot","encoder":"hardware","inputSource":"grpc","url":"http://page.test","access_token":"synthetic-secret"}"#;
+    let settings = r#"{"h264Fps":30,"maxDimension":720,"path":"/etc/passwd"}"#;
+    let fold = r#"{"hingeAngle":90.5,"cmd":"synthetic-secret"}"#;
+    for (method, path, body, expected, known) in [
+        (
+            "POST",
+            format!("serve-sim/api/screenshot?{extra}&device={SIM}"),
+            junk,
+            format!("serve-sim/api/screenshot?device={SIM}"),
+            None,
+        ),
+        (
+            "GET",
+            format!("serve-sim/helper/{SIM}/config?{extra}"),
+            junk,
+            format!("serve-sim/helper/{SIM}/config"),
+            None,
+        ),
+        (
+            "GET",
+            format!("serve-sim/api/event-log?{extra}&limit=5&since=2&device={SIM}"),
+            "",
+            format!("serve-sim/api/event-log?device={SIM}&limit=5&since=2"),
+            None,
+        ),
+        (
+            "POST",
+            format!("serve-emu/api/screenshot?device={EMU}&{extra}&limit=5"),
+            junk,
+            format!("serve-emu/api/screenshot?device={EMU}"),
+            None,
+        ),
+        (
+            "PUT",
+            format!("serve-emu/api/stream-mode?device={EMU}&{extra}"),
+            mode,
+            format!("serve-emu/api/stream-mode?device={EMU}"),
+            Some(r#"{"mode":"grpc-screenshot","encoder":"hardware","inputSource":"grpc"}"#),
+        ),
+        (
+            "PATCH",
+            format!("serve-emu/api/stream-settings?device={EMU}"),
+            settings,
+            format!("serve-emu/api/stream-settings?device={EMU}"),
+            Some(r#"{"maxDimension":720,"h264Fps":30}"#),
+        ),
+        (
+            "POST",
+            format!("serve-emu/api/fold?device={EMU}"),
+            fold,
+            format!("serve-emu/api/fold?device={EMU}"),
+            Some(r#"{"hingeAngle":90.5}"#),
+        ),
+    ] {
+        let token = rig.token(DeviceScope::Operate);
+        let path = format!("{HUB}/{path}");
+        assert_eq!(rig.send_with(method, &path, &token, body).await.0, 200);
+        let (asked, headers) = rig.tools.seen.lock().unwrap().last().unwrap().clone();
+        assert_eq!(asked, format!("{method} /vendor/{expected}"));
+        let sent = std::mem::take(&mut *rig.tools.bodies.lock().unwrap());
+        assert_eq!(sent, known.into_iter().collect::<Vec<_>>(), "{asked}");
+        let names = headers.keys().map(hyper::header::HeaderName::as_str);
+        let allowed = ["host", "content-type", "content-length"];
+        assert!(names.into_iter().all(|name| allowed.contains(&name)));
+    }
+    // A value or a body that is not what the engine takes goes nowhere.
+    let reached = rig.tools.reached();
+    for (method, path, body) in [
+        (
+            "GET",
+            format!("serve-sim/api/event-log?device={SIM}&limit=/etc"),
+            "",
+        ),
+        (
+            "PUT",
+            format!("serve-emu/api/stream-mode?device={EMU}"),
+            r#"{"mode":"/bin/sh"}"#,
+        ),
+        (
+            "POST",
+            format!("serve-emu/api/fold?device={EMU}"),
+            "hingeAngle",
+        ),
+    ] {
+        let token = rig.token(DeviceScope::Operate);
+        let path = format!("{HUB}/{path}");
+        assert_eq!(
+            rig.send_with(method, &path, &token, body).await.0,
+            400,
+            "{path}"
+        );
+    }
+    assert_eq!(rig.tools.reached(), reached);
+}
+
+fn tap(session: &str) -> Value {
+    json!({"op": "action", "session_id": session, "action": {"type": "tap", "x": 1, "y": 2}})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_relay_drops_waiting_input_when_its_client_leaves() {
+    let rig = Rig::start(true).await;
+    let done = json!({"type": "done"});
+    let mut busy = rig.typed(DeviceScope::Operate).await;
+    let session = busy.session(EMU, false).await;
+    rig.tools.slow.send_replace(true);
+    busy.say(tap(&session)).await;
+    eventually(|| rig.tools.presses.load(Ordering::SeqCst) == 1).await;
+    // One client says goodbye, as the Linux door does, and one is just gone.
+    for polite in [true, false] {
+        let mut leaving = rig.typed(DeviceScope::Agent).await;
+        let waiting = leaving.session(EMU, false).await;
+        leaving.say(tap(&waiting)).await;
+        if polite {
+            leaving.0.close(None).await.unwrap();
+            leaving.ended().await;
+        }
+    }
+    // Actions take turns in order: once this one, behind both, is done, theirs would have run.
+    let mut after = rig.typed(DeviceScope::Operate).await;
+    let behind = after.session(EMU, false).await;
+    after.say(json!({"op": "action", "session_id": behind, "action": {"type": "button", "button": "home"}})).await;
+    rig.tools.slow.send_replace(false);
+    assert_eq!(busy.hear(WAIT).await, done);
+    assert_eq!(after.hear(WAIT).await, done);
+    assert_eq!(rig.tools.presses.load(Ordering::SeqCst), 1);
+
+    // A client that leaves during its own action ends that too, and the device is free again.
+    rig.tools.slow.send_replace(true);
+    busy.say(tap(&session)).await;
+    eventually(|| rig.tools.presses.load(Ordering::SeqCst) == 2).await;
+    drop(busy);
+    let home = json!({"type": "button", "button": "home"});
+    assert_eq!(after.act(&behind, home).await, done);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_relay_never_uses_another_emulator_on_a_reused_serial() {
+    let rig = Rig::start(false).await;
+    let mut typed = rig.typed(DeviceScope::Operate).await;
+    let session = typed.session(EMU, false).await;
+    let shot = |session: &str| json!({"op": "screenshot", "session_id": session});
+    assert_eq!(typed.ask(shot(&session)).await["type"], "screenshot");
+    // One action waits behind another while the emulator is replaced.
+    let mut busy = rig.typed(DeviceScope::Operate).await;
+    let first = busy.session(EMU, false).await;
+    rig.tools.slow.send_replace(true);
+    busy.say(tap(&first)).await;
+    eventually(|| rig.tools.presses.load(Ordering::SeqCst) == 1).await;
+    typed.say(tap(&session)).await;
+    let start = |avd: &'static str| rig.tools.running.lock().unwrap().insert(EMU.into(), avd);
+    start("Pixel_7");
+    rig.tools.slow.send_replace(false);
+    assert_eq!(busy.hear(WAIT).await, json!({"type": "done"}));
+    let stopped = failure("device_stopped");
+    assert_eq!(typed.hear(WAIT).await, stopped);
+    assert_eq!(rig.tools.presses.load(Ordering::SeqCst), 1);
+    rig.tools.take_commands();
+    // Neither a picture nor any other action of the old session reaches the new emulator.
+    assert_eq!(typed.ask(shot(&session)).await, stopped);
+    let launch = json!({"type": "launch", "app_id": "com.example.app"});
+    assert_eq!(typed.act(&session, launch.clone()).await, stopped);
+    assert!(rig.tools.take_commands().is_empty());
+    let chosen = typed.session(EMU, false).await;
+    let done = json!({"type": "done"});
+    assert_eq!(typed.act(&chosen, launch).await, done);
+    // A serial without a name identifies nothing.
+    rig.tools.running.lock().unwrap().insert(EMU.into(), EMU);
+    let open = json!({"op": "session", "device_id": EMU});
+    assert_eq!(typed.ask(open).await, failure("failed"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_relay_ends_sessions_when_launchd_restarts_the_engine_on_its_port() {
+    let rig = Rig::start(false).await;
+    let pass = || {
+        let (mac, devices) = (Arc::clone(&rig.mac), Arc::clone(&rig.ctx.devices));
+        async move {
+            tokio::task::spawn_blocking(move || mac.pass(&devices, 5))
+                .await
+                .unwrap();
+        }
+    };
+    // The supervisor's own probe names the services from here on.
+    pass().await;
+    let before = endpoints(&rig.ctx.devices).unwrap();
+    let mut typed = rig.typed(DeviceScope::Operate).await;
+    pass().await;
+    assert_eq!(
+        typed.ask(json!({"op": "nothing"})).await,
+        failure("invalid")
+    );
+    rig.mac.state().services.get_mut(job::ENGINE).unwrap().0 = 4242;
+    pass().await;
+    let after = endpoints(&rig.ctx.devices).unwrap();
+    assert_eq!((before.engine, before.driver), (after.engine, after.driver));
+    typed.ended().await;
+    assert!(
+        rig.typed(DeviceScope::Operate)
+            .await
+            .0
+            .close(None)
+            .await
+            .is_ok()
+    );
 }
 
 /// Every kind of open connection, each of which must end.
@@ -924,7 +1271,6 @@ async fn devices_relay_ends_agents_alone_then_everyone_with_simulators_off() {
     let unspent = rig.token(DeviceScope::Agent);
     // An action the driver has not answered, and one behind it.
     rig.tools.slow.send_replace(true);
-    let tap = |session: &str| json!({"op": "action", "session_id": session, "action": {"type": "tap", "x": 1, "y": 2}});
     agent.say(tap(&session)).await;
     eventually(|| rig.tools.presses.load(Ordering::SeqCst) == 1).await;
     let mut second = rig.typed(DeviceScope::Agent).await;
@@ -951,11 +1297,6 @@ async fn devices_relay_ends_agents_alone_then_everyone_with_simulators_off() {
     open.input.send(input.clone()).await.unwrap();
     assert_eq!(open.input.next().await.unwrap().unwrap(), input);
     assert_eq!(rig.tools.live.load(Ordering::SeqCst), 3);
-
-    // Agents on again: what was issued before they went off stays refused.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    rig.order(true, true);
-    assert_eq!(rig.socket("/v1/devices", &unspent).await.err(), Some(401));
 
     rig.order(false, false);
     open.end(&rig).await;
@@ -1020,6 +1361,7 @@ async fn live_devices_relay_serves_a_simulator() {
         engine: loopback(setting("ORBIT_TEST_DEVICE_ENGINE").parse().unwrap()),
         driver: loopback(daemon.http_port),
         driver_token: daemon.token,
+        processes: [1, daemon.pid],
     }));
     let mut typed = rig.typed(DeviceScope::Agent).await;
     let done = json!({"type": "done"});
@@ -1032,6 +1374,7 @@ async fn live_devices_relay_serves_a_simulator() {
         json!({"type": "swipe", "from_x": middle[0], "from_y": middle[1], "to_x": middle[0], "to_y": middle[1] / 2, "duration_ms": 300}),
         json!({"type": "tap", "x": middle[0], "y": middle[1]}),
         json!({"type": "button", "button": "home"}),
+        json!({"type": "button", "button": "lock"}),
     ] {
         let act = json!({"op": "action", "session_id": session, "action": action});
         assert_eq!(typed.ask_within(act, WAIT * 6).await, done, "{action}");

@@ -5,6 +5,7 @@
 use std::{net::SocketAddrV4, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -16,6 +17,7 @@ use orbit_proto::device_relay::{DevicePlatform, RelayError};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -25,6 +27,7 @@ use super::{super::Endpoints, BoxError};
 const LIST_TIMEOUT: Duration = Duration::from_secs(40);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(20);
+const PRESS_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first command on an iOS runtime builds and starts the driver's test runner.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(240);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -185,6 +188,41 @@ impl Engine {
             .is_success()
             .then_some(png)
             .and_then(Screen::of)
+            .ok_or(RelayError::Failed)
+    }
+}
+
+impl Engine {
+    /// Presses a hardware button of the simulator `udid` through the engine's input socket, as Conn's own clients do.
+    /// Returns once the engine has read the press. It does not say what the simulator made of it.
+    pub(super) async fn press(&self, udid: &str, button: &'static str) -> Result<(), RelayError> {
+        /// The engine's packets: a button, and that it takes input now.
+        const BUTTON: u8 = 0x04;
+        const ADMITTED: u8 = 0x83;
+        let press = async {
+            let url = format!("ws://{}/vendor/serve-sim/helper/ws?device={udid}", self.0);
+            let stream = TcpStream::connect(self.0).await?;
+            let (mut socket, _) = tokio_tungstenite::client_async(url, stream).await?;
+            let ended = || BoxError::from("the simulator takes no input");
+            loop {
+                match socket.next().await.ok_or_else(ended)?? {
+                    Message::Binary(packet) if packet.first() == Some(&ADMITTED) => break,
+                    _ => {}
+                }
+            }
+            let mut packet = vec![BUTTON];
+            packet.extend(json!({"button": button}).to_string().bytes());
+            socket.send(Message::binary(packet)).await?;
+            // The engine reads its frames in order, so its pong follows the press.
+            socket.send(Message::Ping(Bytes::new())).await?;
+            while !matches!(socket.next().await.ok_or_else(ended)??, Message::Pong(_)) {}
+            socket.close(None).await?;
+            Ok::<_, BoxError>(())
+        };
+        tokio::time::timeout(PRESS_TIMEOUT, press)
+            .await
+            .ok()
+            .and_then(Result::ok)
             .ok_or(RelayError::Failed)
     }
 }

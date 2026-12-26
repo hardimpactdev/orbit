@@ -79,6 +79,9 @@ struct Endpoints {
     driver: SocketAddrV4,
     /// The driver's bearer.
     driver_token: Zeroizing<String>,
+    /// The engine's and the driver's process. launchd starts a crashed one again on the same port, and what was open on
+    /// the earlier one ended with it.
+    processes: [u32; 2],
 }
 
 impl fmt::Debug for Endpoints {
@@ -91,7 +94,7 @@ impl fmt::Debug for Endpoints {
 }
 
 /// Whose tokens the device relay accepts, while Simulators are on. A connection lasts as long as the grant it was admitted
-/// under, and no token issued before a grant began counts for it.
+/// under, and no token that may be older than a grant counts for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Access {
     identity: Identity,
@@ -749,9 +752,9 @@ fn probe(
             .filter(|service| service.running())
             .and_then(|service| service.pid)
     });
-    if engine.is_none() || !answers(engine_port, "/readyz") {
+    let Some(engine) = engine.filter(|_| answers(engine_port, "/readyz")) else {
         return Err("waiting for the device engine to answer");
-    }
+    };
     let waiting = "waiting for the device driver to answer";
     // A file of an earlier process names another pid, so its port and bearer never pass for current.
     let daemon = job::daemon(&user.home, user.uid)
@@ -766,6 +769,7 @@ fn probe(
         engine: loopback(engine_port),
         driver: loopback(daemon.http_port),
         driver_token: daemon.token,
+        processes: [engine, daemon.pid],
     })
 }
 

@@ -1,7 +1,8 @@
 //! The engine's own streams, below [`VENDOR_PATH`]: video, events, screenshots, input and stream tuning of one device.
 //!
-//! The engine runs shell commands for whoever reaches it, so only listed paths pass, spelled exactly. WebRTC is not among
-//! them: its media flows outside the relay, which could not end it when the viewer loses access.
+//! The engine runs shell commands for whoever reaches it, so only listed paths pass, spelled exactly, and the relay writes
+//! each request anew from the few fields it knows. WebRTC is not among them: its media flows outside the relay, which
+//! could not end it when the viewer loses access.
 use std::{
     net::SocketAddrV4,
     pin::Pin,
@@ -9,72 +10,172 @@ use std::{
     time::Duration,
 };
 
-use http_body_util::{BodyExt as _, Empty, Limited};
+use http_body_util::{BodyExt as _, Limited};
 use hyper::{
     Method, Request, Response, StatusCode, Uri,
     body::{Bytes, Frame, Incoming, SizeHint},
-    header::{self, HeaderName, HeaderValue},
+    header::{self, HeaderValue},
 };
 use hyper_util::rt::TokioIo;
 use orbit_proto::device_relay::{DevicePlatform, VENDOR_PATH};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio_util::sync::WaitForCancellationFutureOwned;
 
 use super::{
     Admitted, Body, BoxError, ENGINE, INVALID, METHOD, NOT_FOUND, Need, Refused, UNAVAILABLE,
-    handshake, switching, tools,
+    handshake, switching, tools, whole,
 };
 
-/// Every body the listed paths take is a few settings.
-const MAX_REQUEST: usize = 64 * 1024;
+/// Every body a listed path takes is a few settings.
+const MAX_REQUEST: usize = 8 * 1024;
+/// How long a client may take to send it.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the engine may take to begin its answer. It may first have to attach to the device.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
-/// What the engine sees of a request's headers.
-const FORWARDED: [HeaderName; 3] = [
-    header::ACCEPT,
-    header::CONTENT_TYPE,
-    HeaderName::from_static("last-event-id"),
-];
-/// Query fields that authorize or address a Conn Server. A client may still send them.
-const PRIVATE_QUERY: [&str; 3] = ["wsTicket", "hostId", "token"];
 
-/// An admissible request for the engine.
+/// An admissible request for the engine, which gets this and nothing else a client sent.
 #[derive(Debug)]
 pub(super) struct Route {
     pub(super) need: Need,
     platform: DevicePlatform,
-    upgrade: bool,
+    kind: Kind,
     /// The path and query the engine gets.
     target: Uri,
 }
 
-/// Which methods a path takes, and what a changing one needs.
-enum Takes {
+/// What a path serves.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    /// An answer or a stream to read.
     Get,
-    /// Any method. Only `GET` and `HEAD` are for viewers.
-    Tuning,
-    /// Any method, for viewers too.
-    Any,
+    /// A picture, taken by a `POST` without a body.
+    Screenshot,
+    /// Settings to read, or to change with a body of their own.
+    Tuning(Settings),
     /// A WebSocket, which carries input.
     Input,
 }
 
+/// The settings a body may hold.
+#[derive(Debug, Clone, Copy)]
+enum Settings {
+    Mode,
+    Encoding,
+    Fold,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamMode {
+    mode: Source,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encoder: Option<Encoder>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grpc_image_mode: Option<ImageMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_source: Option<InputSource>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Source {
+    Scrcpy,
+    GrpcScreenshot,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Encoder {
+    Software,
+    Hardware,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ImageMode {
+    Png,
+    Mmap,
+    Rgb888,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum InputSource {
+    Scrcpy,
+    Grpc,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_dimension: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    h264_bitrate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    h264_fps: Option<u32>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Fold {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    posture: Option<Posture>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hinge_angle: Option<f64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Posture {
+    Closed,
+    Opened,
+}
+
+impl Settings {
+    /// The one method that changes them.
+    fn method(self) -> Method {
+        match self {
+            Self::Mode => Method::PUT,
+            Self::Encoding => Method::PATCH,
+            Self::Fold => Method::POST,
+        }
+    }
+
+    /// Reads the known settings of `body` and writes them anew.
+    fn rebuild(self, body: &[u8]) -> Result<Bytes, Refused> {
+        fn known<T: DeserializeOwned + Serialize>(body: &[u8]) -> Option<Bytes> {
+            let settings: T = serde_json::from_slice(body).ok()?;
+            serde_json::to_vec(&settings).ok().map(Bytes::from)
+        }
+        match self {
+            Self::Mode => known::<StreamMode>(body),
+            Self::Encoding => known::<StreamSettings>(body),
+            Self::Fold => known::<Fold>(body),
+        }
+        .ok_or(INVALID)
+    }
+}
+
 /// Admits one listed path, as the engine spells it, that names one simulator or emulator.
 pub(super) fn route(method: &Method, uri: &Uri, upgrade: bool) -> Result<Route, Refused> {
+    use DevicePlatform::{Android, Ios};
     let path = uri
         .path()
         .strip_prefix(VENDOR_PATH)
         .and_then(|rest| rest.strip_prefix('/'))
         .ok_or(NOT_FOUND)?;
     let segments: Vec<&str> = path.split('/').collect();
-    let (platform, takes, helper) = match (upgrade, segments.as_slice()) {
-        (true, ["serve-sim", "helper", "ws"]) => (DevicePlatform::Ios, Takes::Input, None),
-        (true, ["serve-emu", "ws"]) => (DevicePlatform::Android, Takes::Input, None),
+    // The fields a path takes besides its device, all numbers.
+    let (platform, kind, helper, fields): (_, _, _, &[&str]) = match (upgrade, segments.as_slice())
+    {
+        (true, ["serve-sim", "helper", "ws"]) => (Ios, Kind::Input, None, &[]),
+        (true, ["serve-emu", "ws"]) => (Android, Kind::Input, None, &["frame-meta", "video"]),
+        (false, ["serve-sim", "api" | "appstate"]) => (Ios, Kind::Get, None, &[]),
         (
             false,
-            ["serve-sim", "api" | "appstate"]
-            | ["serve-sim", "api", "event-log"]
-            | ["serve-sim", "api", "event-log", "events"],
-        ) => (DevicePlatform::Ios, Takes::Get, None),
+            ["serve-sim", "api", "event-log"] | ["serve-sim", "api", "event-log", "events"],
+        ) => (Ios, Kind::Get, None, &["limit", "since"]),
         (
             false,
             [
@@ -91,55 +192,63 @@ pub(super) fn route(method: &Method, uri: &Uri, upgrade: bool) -> Result<Route, 
                 "1" | "3",
                 "stream.avcc",
             ],
-        ) => (DevicePlatform::Ios, Takes::Get, Some(*device)),
-        (false, ["serve-sim", "api", "screenshot"]) => (DevicePlatform::Ios, Takes::Any, None),
+        ) => (Ios, Kind::Get, Some(*device), &[]),
+        (false, ["serve-sim", "api", "screenshot"]) => (Ios, Kind::Screenshot, None, &[]),
         (false, ["serve-emu", "api" | "health"] | ["serve-emu", "api", "accessibility"]) => {
-            (DevicePlatform::Android, Takes::Get, None)
+            (Android, Kind::Get, None, &[])
         }
-        (false, ["serve-emu", "api", "screenshot"]) => (DevicePlatform::Android, Takes::Any, None),
+        (false, ["serve-emu", "api", "screenshot"]) => (Android, Kind::Screenshot, None, &[]),
         (
             false,
             [
                 "serve-emu",
                 "api",
-                "stream-mode" | "stream-settings" | "fold",
+                setting @ ("stream-mode" | "stream-settings" | "fold"),
             ],
-        ) => (DevicePlatform::Android, Takes::Tuning, None),
+        ) => {
+            let settings = match *setting {
+                "stream-mode" => Settings::Mode,
+                "stream-settings" => Settings::Encoding,
+                _ => Settings::Fold,
+            };
+            (Android, Kind::Tuning(settings), None, &[])
+        }
         _ => return Err(NOT_FOUND),
     };
     let reads = matches!(*method, Method::GET | Method::HEAD);
-    let need = match takes {
-        Takes::Input if *method == Method::GET => Need::Control,
-        Takes::Tuning if !reads => Need::Control,
-        Takes::Get | Takes::Tuning if reads => Need::Watch,
-        Takes::Any => Need::Watch,
+    let need = match kind {
+        Kind::Input if *method == Method::GET => Need::Control,
+        Kind::Tuning(settings) if *method == settings.method() => Need::Control,
+        Kind::Get | Kind::Tuning(_) if reads => Need::Watch,
+        Kind::Screenshot if *method == Method::POST => Need::Watch,
         _ => return Err(METHOD),
     };
+    let query = uri.query().unwrap_or_default();
     Ok(Route {
         need,
         platform,
-        upgrade,
-        target: target(platform, path, helper, uri.query().unwrap_or_default())?,
+        kind,
+        target: target(platform, path, helper, fields, query)?,
     })
 }
 
+/// Writes the engine's path and query from the device and the known `fields` alone. A client's other fields, a Conn
+/// Server's ticket among them, stay here.
+///
 /// The engine picks a device itself when a request names none, and could pick a phone on a cable. So each request names
 /// exactly one, and it is a simulator or an emulator.
 fn target(
     platform: DevicePlatform,
     path: &str,
     helper: Option<&str>,
+    fields: &[&str],
     query: &str,
 ) -> Result<Uri, Refused> {
     let mut url = reqwest::Url::parse("http://localhost").map_err(|_| INVALID)?;
     url.set_query(Some(query));
     // Read decoded, as the engine does, so no spelling hides a field.
-    let fields: Vec<(String, String)> = url
-        .query_pairs()
-        .filter(|(name, _)| !PRIVATE_QUERY.contains(&&**name))
-        .map(|(name, value)| (name.into_owned(), value.into_owned()))
-        .collect();
-    let mut named = fields
+    let given: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+    let mut named = given
         .iter()
         .filter(|(name, _)| name == "device")
         .map(|(_, value)| value.as_str())
@@ -148,13 +257,22 @@ fn target(
     if !tools::is_virtual(platform, device) || named.any(|other| other != device) {
         return Err(INVALID);
     }
-    url.set_path(&format!("/vendor/{path}"));
-    url.set_query(None);
-    if !fields.is_empty() {
-        url.query_pairs_mut().extend_pairs(&fields);
+    let mut query = Vec::new();
+    if helper.is_none() {
+        query.push(format!("device={device}"));
     }
-    let query = url.query().map(|q| format!("?{q}")).unwrap_or_default();
-    format!("{}{query}", url.path())
+    for field in fields {
+        if let Some((_, value)) = given.iter().find(|(name, _)| name == field) {
+            let value: u32 = value.parse().map_err(|_| INVALID)?;
+            query.push(format!("{field}={value}"));
+        }
+    }
+    let query = if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", query.join("&"))
+    };
+    format!("/vendor/{path}{query}")
         .parse()
         .map_err(|_| INVALID)
 }
@@ -174,7 +292,7 @@ impl Admitted {
             .method(request.method())
             .uri(route.target)
             .header(header::HOST, engine.to_string());
-        if route.upgrade {
+        if matches!(route.kind, Kind::Input) {
             let key = handshake(request.method(), request.headers())?;
             forwarded = forwarded
                 .header(header::UPGRADE, "websocket")
@@ -182,8 +300,7 @@ impl Admitted {
                 .header(header::SEC_WEBSOCKET_VERSION, "13")
                 .header(header::SEC_WEBSOCKET_KEY, key);
             let client = hyper::upgrade::on(&mut request);
-            let empty = Empty::new().map_err(|never| match never {}).boxed();
-            let answer = send(engine, forwarded, empty).await?;
+            let answer = send(engine, forwarded, whole(Bytes::new())).await?;
             let accept = answer.headers().get(header::SEC_WEBSOCKET_ACCEPT).cloned();
             let accept = accept
                 .filter(|_| answer.status() == StatusCode::SWITCHING_PROTOCOLS)
@@ -208,13 +325,22 @@ impl Admitted {
             });
             return Ok(switching(accept));
         }
-        for name in FORWARDED {
-            if let Some(value) = request.headers().get(&name) {
-                forwarded = forwarded.header(name, value);
+        // Read in any case, so that the answer reaches a client that sent one for nothing.
+        let sent = Limited::new(request.into_body(), MAX_REQUEST).collect();
+        let sent = tokio::time::timeout(REQUEST_TIMEOUT, sent)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(INVALID)?
+            .to_bytes();
+        let body = match route.kind {
+            Kind::Tuning(settings) if route.need == Need::Control => {
+                forwarded = forwarded.header(header::CONTENT_TYPE, "application/json");
+                settings.rebuild(&sent)?
             }
-        }
-        let body = Limited::new(request.into_body(), MAX_REQUEST).boxed();
-        let (mut parts, body) = send(engine, forwarded, body).await?.into_parts();
+            _ => Bytes::new(),
+        };
+        let (mut parts, body) = send(engine, forwarded, whole(body)).await?.into_parts();
         for name in [
             header::CONNECTION,
             header::TRANSFER_ENCODING,

@@ -62,7 +62,7 @@ An `action` is one of these. Coordinates are pixels from the top left corner of 
 | `tap` | `x`, `y` |
 | `swipe` | `from_x`, `from_y`, `to_x`, `to_y`, `duration_ms` |
 | `text` | `text` |
-| `button` | `button`: `home`, `back` or `lock`. An iOS Simulator has only `home` and answers `failed` to the others. |
+| `button` | `button`: `home`, `back` or `lock`. `back` is Android's alone and answers `failed` on iOS. For an iOS Simulator, `lock` answers `done` once the press is delivered. |
 | `launch` | `app_id`: the bundle ID or package name |
 
 ### Sessions
@@ -83,7 +83,7 @@ The Mac's own refusals answer `200` with `{"type": "error", "error": "..."}`:
 | --- | --- |
 | `platform_unavailable` | The device's platform is not ready. |
 | `device_not_found` | No device has this ID. |
-| `device_stopped` | The device is stopped and `start` was not set. |
+| `device_stopped` | The device is stopped and `start` was not set, or a session's Android emulator is gone. Its serial may already belong to another one. |
 | `session_not_found` | The session is not open for this Instance on this Mac. |
 | `failed` | The device refused or failed. |
 | `invalid`, `scope_required` | The Mac did not accept the request. |
@@ -106,6 +106,8 @@ Every other refusal has its own status and `{"error": {"code": "..."}}`:
 | `503` | `model_peer_unavailable`, `model_credentials_unavailable`, `model_relay_unavailable` | The door cannot check the Instance or does not know the Hub's address yet. |
 
 After `502 devices.relay_unavailable` the operation may have run on the device. A session it was sent to has ended.
+
+For about 10 seconds after `devices` or `devices_allow_agents` is turned on, or after the Mac's Orbit Agent restarts, a new session or device list can answer `502 devices.relay_unavailable`. Try again.
 
 ## What stays on the host
 
