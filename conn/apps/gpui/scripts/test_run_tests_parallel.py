@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Unit tests for conn/apps/gpui/scripts/run-tests-parallel.py."""
 
+import contextlib
 import importlib.util
+import io
 import os
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -17,6 +20,117 @@ assert SPEC is not None and SPEC.loader is not None
 MOD = importlib.util.module_from_spec(SPEC)
 sys.modules["run_tests_parallel"] = MOD
 SPEC.loader.exec_module(MOD)
+
+
+def cargo_output(*tests, message="assertion `left == right` failed", noise=0):
+    """What a libtest binary prints when `tests` fail, each with a backtrace of `noise` frames."""
+    out = "".join(f"test {name} ... FAILED\n" for name in tests) + "test fine ... ok\n\nfailures:\n\n"
+    for name in tests:
+        out += (
+            f"---- {name} stdout ----\n\nthread '{name}' (77) panicked at src/{name.split('::')[0]}.rs:10:5:\n"
+            f"{message}\n  left: 1\n right: 2\nstack backtrace:\n"
+        )
+        out += "".join(f"  {i}: frame_{i}\n" for i in range(noise)) + "\n"
+    names = "".join(f"    {name}\n" for name in tests)
+    return f"{out}\nfailures:\n{names}\ntest result: FAILED. 1 passed; {len(tests)} failed\n"
+
+
+def logged_bytes(text):
+    return sum(len(line.encode()) + 1 + MOD.TIMESTAMP_BYTES for line in text.split("\n"))
+
+
+class FailureRecapTests(unittest.TestCase):
+    def test_every_failed_target_shows_its_test_and_assertion_without_the_backtrace(self):
+        recap = MOD.failure_recap([
+            ("conn-app (bin)", 101, cargo_output("vm::opens", noise=500)),
+            ("conn-ui (lib)", 101, cargo_output("tree::folds", "tree::unfolds")),
+            ("conn-web :: ipc (test)", 101, "---- worker stdout ----\n\nthread 'tokio-rt' panicked at src/w.rs:1:2:\nboom\n"),
+            ("conn-cli :: args (test)", 101, "---- parses stdout ----\nError: \"no such flag\"\n\nfailures:\n    parses\n"),
+            ("conn-cef-host :: live_cef (test)", -6, "starting\nhost did not exit\n"),
+        ])
+        self.assertEqual(recap.split("\n"), [
+            "==> failure recap (full output above)",
+            "FAILED conn-app (bin) (exit 101)",
+            "  thread 'vm::opens' (77) panicked at src/vm.rs:10:5:",
+            "  assertion `left == right` failed",
+            "    left: 1",
+            "   right: 2",
+            "FAILED conn-ui (lib) (exit 101)",
+            "  thread 'tree::folds' (77) panicked at src/tree.rs:10:5:",
+            "  assertion `left == right` failed",
+            "    left: 1",
+            "   right: 2",
+            "  thread 'tree::unfolds' (77) panicked at src/tree.rs:10:5:",
+            "  assertion `left == right` failed",
+            "    left: 1",
+            "   right: 2",
+            "FAILED conn-web :: ipc (test) (exit 101)",
+            "  ---- worker stdout ----",
+            "  thread 'tokio-rt' panicked at src/w.rs:1:2:",
+            "  boom",
+            "FAILED conn-cli :: args (test) (exit 101)",
+            "  ---- parses stdout ----",
+            '  Error: "no such flag"',
+            "FAILED conn-cef-host :: live_cef (test) (exit -6)",
+            "  starting",
+            "  host did not exit",
+        ])
+
+    def test_the_recap_is_bounded_and_still_names_what_does_not_fit(self):
+        many = [f"suite::größe_{i}" for i in range(40)]
+        out = cargo_output(*many, message="assertion failed: " + "détail " * 400)
+        for targets in (1, 3, 8):
+            recap = MOD.failure_recap([(f"crate-{i} (lib)", 101, out) for i in range(targets)])
+            self.assertLessEqual(logged_bytes(recap), MOD.RECAP_BYTES)
+            for line in recap.split("\n"):
+                self.assertLessEqual(len(line.encode()), MOD.RECAP_LINE_BYTES)
+            for section in recap.split("FAILED crate-")[1:]:
+                self.assertIn("panicked at src/suite.rs:10:5:", section)
+                self.assertIn("not shown in full (", section)
+        # Labels are never dropped, however many targets fail.
+        recap = MOD.failure_recap([(f"crate-{i} (lib)", 101, out) for i in range(80)])
+        self.assertEqual(recap.count("FAILED crate-"), 80)
+
+    def test_a_long_line_is_cut_between_words_so_redaction_still_sees_whole_credentials(self):
+        url = "https://user:" + "x" * 300 + "@host.test"
+        self.assertEqual(MOD._clip(f"assertion failed: {url} refused"), "assertion failed: …")
+        self.assertEqual(MOD._clip(url), "[long line omitted]")
+        exact = "a " * 119 + "bc"
+        self.assertEqual(MOD._clip(exact), exact)
+        self.assertLessEqual(len(MOD._clip(exact + "d").encode()), MOD.RECAP_LINE_BYTES)
+
+    def test_a_failed_run_ends_with_the_recap_and_the_target_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            here = Path(tmp)
+            bins = []
+            for name in ("one", "two", "good"):
+                script = here / name
+                body = "exit 0" if name == "good" else f"cat <<'EOF'\n{cargo_output(name + '::case')}EOF\nexit 101"
+                script.write_text(f"#!/bin/sh\n{body}\n")
+                script.chmod(0o755)
+                bins.append(MOD.TestBinary(name, name, "lib", here, script, 10))
+            log = io.StringIO()
+            real_run = MOD.subprocess.run
+
+            def run(cmd, **kwargs):
+                if cmd[0] == "cargo":
+                    return MOD.subprocess.CompletedProcess(cmd, 0, "test result: ok\n")
+                return real_run(cmd, **kwargs)
+
+            with (
+                mock.patch.object(MOD, "build_workspace_tests", return_value=bins),
+                mock.patch.object(MOD, "_library_path_entries", return_value=[]),
+                mock.patch.object(MOD.subprocess, "run", side_effect=run),
+                contextlib.redirect_stdout(log),
+                contextlib.redirect_stderr(log),
+            ):
+                self.assertEqual(MOD.main(), 1)
+        end = log.getvalue().split("==> failure recap (full output above)\n")[1].splitlines()
+        self.assertTrue(end[-1].startswith("==> 2 test target(s) failed in "), end[-1])
+        self.assertEqual(len(end), 11)
+        for name in ("one", "two"):
+            self.assertIn(f"FAILED {name} (lib) (exit 101)", end)
+            self.assertIn(f"  thread '{name}::case' (77) panicked at src/{name}.rs:10:5:", end)
 
 
 class RunTestsParallelTests(unittest.TestCase):

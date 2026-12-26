@@ -14,6 +14,9 @@ they never overlap. `ALONE` runs first with nothing beside it: its hosts must ex
 seconds before their client kills them, and Chromium's shutdown waits for its helper processes one
 after the other, which load from any other test can draw out. The other live binaries then take turns
 on one worker while the rest of the workspace uses the others.
+
+Each failed target's whole output is printed as it finishes. A short recap of every failure is printed
+again at the very end, because the red-CI brief shows only the last few KiB of the job log.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -50,6 +54,16 @@ LIVE: frozenset[tuple[str, str]] = frozenset({
 
 # The live binaries that also run with nothing else beside them, before all others.
 ALONE: frozenset[tuple[str, str]] = frozenset({("conn-cef-host", "live-cef")})
+
+# The recap must fit, with the lines after it, in the 3.5 KiB of log that a red-CI brief quotes
+# (`LOG_TAIL_BYTES` in crates/ext-tasks/src/pulls/red_ci.rs). GitHub adds a timestamp to every line.
+RECAP_BYTES = 2800
+RECAP_LINE_BYTES = 240
+TIMESTAMP_BYTES = 29
+
+TEST_HEADER = re.compile(r"---- (.+) stdout ----")
+TEST_FAILED = re.compile(r"test (.+?)(?: - should panic)? \.\.\. FAILED")
+CAUSES = ("panicked at ", "assertion ", "error[E", "fatal runtime error", "Traceback (most recent call last):")
 
 # The label, exit code, seconds and output of one finished target.
 Result = tuple[str, int, float, str]
@@ -242,6 +256,129 @@ def run_all(
             yield future.result()
 
 
+def _clip(line: str, limit: int = RECAP_LINE_BYTES) -> str:
+    """`line` in at most `limit` bytes, cut only between words.
+
+    A word cut in half could be a credential that log redaction no longer recognizes.
+    """
+    line = line.rstrip()
+    if len(line.encode()) <= limit:
+        return line
+    head = line.encode()[: limit - len(" …".encode()) + 1].decode(errors="ignore")
+    cut = max(head.rfind(" "), head.rfind("\t"))
+    if not head[: max(cut, 0)].strip():
+        return "[long line omitted]"
+    return f"{head[:cut].rstrip()} …"
+
+
+def _causes(lines: list[str]) -> list[list[str]]:
+    """Each panic, assertion or error in `lines`, with the few message lines under it."""
+    blocks: list[list[str]] = []
+    block: list[str] | None = None
+    for line in lines:
+        text = line.strip()
+        if not text or text.startswith(("note: ", "stack backtrace:")):
+            block = None
+        elif "panicked at " in text or (
+            block is None and not text.startswith("test ") and any(cause in text for cause in CAUSES)
+        ):
+            block = [line]
+            blocks.append(block)
+        elif block is not None and len(block) < 5:
+            block.append(line)
+    return blocks
+
+
+def _failures(out: str) -> tuple[list[str], list[tuple[str | None, list[str]]]]:
+    """The failed tests a target's output names, and its failures: the first of each test before all others."""
+    names: dict[str, None] = {}
+    sections: list[tuple[str | None, list[str]]] = [(None, [])]
+    for line in out.splitlines():
+        text = line.strip()
+        if header := TEST_HEADER.fullmatch(text):
+            names[header[1]] = None
+            sections.append((header[1], []))
+        elif text == "failures:":
+            sections.append((None, []))
+        else:
+            if result := TEST_FAILED.fullmatch(text):
+                names[result[1]] = None
+            sections[-1][1].append(line)
+    first: list[tuple[str | None, list[str]]] = []
+    others: list[tuple[str | None, list[str]]] = []
+    for name, lines in sections:
+        blocks = _causes(lines)
+        if name is not None and not blocks:
+            # A test that returned an error prints it without a panic.
+            blocks = [[line for line in lines if line.strip()][:3]]
+        for i, block in enumerate(blocks):
+            (first if name is not None and i == 0 else others).append((name, block))
+    failures = first + others
+    if not failures:
+        failures = [(None, [line for line in out.splitlines() if line.strip()][-3:])]
+    return list(names), failures
+
+
+def _logged(lines: list[str]) -> int:
+    """The bytes `lines` take in a job log."""
+    return sum(len(line.encode()) + 1 + TIMESTAMP_BYTES for line in lines)
+
+
+def _entries(failures: list[tuple[str | None, list[str]]]) -> list[tuple[str | None, list[str]]]:
+    """The recap lines of each failure, with the test's name unless its panic line already holds it."""
+    entries = []
+    for name, block in failures:
+        lines = [_clip(f"  {line}") for line in block]
+        if name is not None and not any(f"'{name}'" in line for line in lines[:1]):
+            lines.insert(0, _clip(f"  ---- {name} stdout ----"))
+        entries.append((name, lines))
+    return entries
+
+
+def _fit(names: list[str], entries: list[tuple[str | None, list[str]]], budget: int) -> list[str]:
+    """The lines of `entries` that fit in `budget` logged bytes, then the names of the tests that do not."""
+    whole = [line for _, lines in entries for line in lines]
+    if _logged(whole) <= budget:
+        return whole
+    room = budget - min(budget // 3, RECAP_LINE_BYTES) if len(names) > 1 else budget
+    kept: list[str] = []
+    shown: set[str | None] = set()
+    for name, lines in entries:
+        fitting = 0
+        while fitting < len(lines) and _logged(kept + lines[: fitting + 1]) <= room:
+            fitting += 1
+        kept += lines[:fitting]
+        if fitting < len(lines):
+            break
+        shown.add(name)
+    rest = [name for name in names if name not in shown]
+    limit = min(RECAP_LINE_BYTES, budget - _logged(kept) - 1 - TIMESTAMP_BYTES)
+    if rest and limit >= 40:
+        kept.append(_clip(f"  not shown in full ({len(rest)}): {', '.join(rest)}", limit))
+    return kept
+
+
+def failure_recap(failed: list[tuple[str, int, str]]) -> str:
+    """Every failed target with its failed tests and their panics, within `RECAP_BYTES` of log.
+
+    Every target keeps its label line, even when those alone pass the bound.
+    """
+    labels = [_clip(f"FAILED {label} (exit {rc})") for label, rc, _ in failed]
+    title = "==> failure recap (full output above)"
+    budget = max(0, RECAP_BYTES - _logged([title, *labels]))
+    targets = []
+    for i, (_, _, out) in enumerate(failed):
+        names, failures = _failures(out)
+        entries = _entries(failures)
+        targets.append((_logged([line for _, lines in entries for line in lines]), i, names, entries))
+    # The smallest first, so what they leave goes to the targets that need more than an equal share.
+    details: dict[int, list[str]] = {}
+    for left, (_, i, names, entries) in zip(range(len(targets), 0, -1), sorted(targets, key=lambda t: t[:2])):
+        details[i] = _fit(names, entries, budget // left)
+        budget -= _logged(details[i])
+    return "\n".join([title, *(line for i, label in enumerate(labels) for line in [label, *details[i]])])
+
+
 def main() -> int:
     workspace_root = Path.cwd()
     binaries = build_workspace_tests(workspace_root)
@@ -316,6 +453,7 @@ def main() -> int:
 
     total_dt = time.monotonic() - t_run
     if failed:
+        print(failure_recap(failed), file=sys.stderr, flush=True)
         print(
             f"==> {len(failed)} test target(s) failed in {total_dt:.1f}s: "
             + ", ".join(label for label, _, _ in failed),

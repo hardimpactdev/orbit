@@ -873,6 +873,104 @@ fn an_error_excerpt_preserves_panic_head_above_a_long_backtrace() {
     assert!(!excerpt.contains("Post job cleanup."));
 }
 
+/// `log` as GitHub returns it, with a timestamp before every line, read as a red CI brief reads it.
+fn brief_excerpt(log: &str) -> String {
+    let mut tail = JobLogTail::new(4096 - 512);
+    for line in log.lines() {
+        tail.push(format!("2026-12-26T10:00:00.1234567Z {line}\n").as_bytes());
+    }
+    let excerpt = tail.finish();
+    assert!(excerpt.len() <= 4096 - 512, "len={}", excerpt.len());
+    assert!(
+        excerpt.lines().all(|line| line.starts_with("2026-12-26T")
+            || line.is_empty()
+            || line.starts_with("... [")),
+        "cut inside a line:\n{excerpt}"
+    );
+    excerpt
+}
+
+fn passing_targets(bytes: usize) -> String {
+    let line = "test später::another_case ... ok\n";
+    line.repeat(bytes / line.len())
+}
+
+#[test]
+fn an_early_failure_survives_summaries_and_over_32_kib_of_later_targets() {
+    // With timestamps, about 76 and 115 KiB of the 128 KiB window.
+    for later in [40 * 1024, 60 * 1024] {
+        let log = format!(
+            "running 2 tests\n\nfailures:\n\n---- vm::tests::early_failure stdout ----\n\n\
+             thread 'worker' (4242) panicked at crates/vm/src/lib.rs:194:17:\n\
+             assertion `left == right` failed: TOKEN=synthetic_secret_value\n  left: 1\n right: 2\n\n\n\
+             failures:\n    vm::tests::early_failure\n\ntest result: FAILED. 1 passed; 1 failed\n\n\
+             {}error: 1 target failed:\n    `-p vm --lib`\n##[error]Process completed with exit code 101.\nPost job cleanup.\n",
+            passing_targets(later)
+        );
+        let excerpt = brief_excerpt(&log);
+        for kept in [
+            "Z ---- vm::tests::early_failure stdout ----\n",
+            "panicked at crates/vm/src/lib.rs:194:17:\n",
+            "assertion `left == right` failed: TOKEN=[REDACTED]\n",
+            " right: 2\n",
+            "    vm::tests::early_failure\n",
+            "`-p vm --lib`\n",
+        ] {
+            assert!(excerpt.contains(kept), "missing {kept:?}:\n{excerpt}");
+        }
+        assert!(excerpt.starts_with("2026-12-26T10:00:00.1234567Z ---- vm::"));
+        assert!(excerpt.ends_with("##[error]Process completed with exit code 101.\n"));
+        assert!(!excerpt.contains("synthetic_secret_value"));
+    }
+}
+
+#[test]
+fn a_diagnostic_line_is_chosen_by_kind_before_position() {
+    let summary = "FAILURES:\nfailures:\n    a::b\ntest result: FAILED. 0 passed; 1 failed\n";
+    for cause in [
+        "thread 'a::b' panicked at src/a.rs:1:2:\n",
+        "assertion failed: ready\n",
+        "error[E0308]: mismatched types\n",
+        "        FAIL [   0.005s] a a::b\n",
+        "Traceback (most recent call last):\n",
+    ] {
+        let log = format!("start\n{cause}{summary}");
+        assert_eq!(diagnostic_line_start(&log), Some(6), "{cause}");
+    }
+    // The list of failed names says more than the result line, and either is better than nothing.
+    assert_eq!(diagnostic_line_start(summary), Some(10));
+    assert_eq!(diagnostic_line_start("ok\ntest result: FAILED.\n"), Some(3));
+    assert_eq!(diagnostic_line_start("ok\n"), None);
+}
+
+#[test]
+fn failures_together_at_the_end_are_not_cut_for_an_earlier_one() {
+    let mut recap = String::from("==> failure recap\n");
+    for target in 0..4 {
+        recap.push_str(&format!(
+            "FAILED crate-{target} (lib), exit 101\n  thread 'tests::case_{target}' panicked at src/t{target}.rs:1:2:\n  \
+             assertion `left == right` failed: {}\n    left: 1\n   right: 2\n",
+            "why ".repeat(60)
+        ));
+    }
+    let log = format!(
+        "---- tests::case_3 stdout ----\nthread 'tests::case_3' panicked at src/t3.rs:1:2:\nassertion failed\n{}{recap}\
+         ==> 4 test target(s) failed in 9.0s\n##[error]Process completed with exit code 1.\n",
+        passing_targets(8 * 1024)
+    );
+    let excerpt = brief_excerpt(&log);
+    for target in 0..4 {
+        assert!(
+            excerpt.contains(&format!("FAILED crate-{target} (lib)")),
+            "{excerpt}"
+        );
+        assert!(
+            excerpt.contains(&format!("panicked at src/t{target}.rs:1:2:")),
+            "{excerpt}"
+        );
+    }
+}
+
 #[test]
 fn markerless_log_tail_redacts_credentials_crossing_the_tail_boundary() {
     // No trailing newline after the secret line: slicing the raw tail to 50 bytes lands in the
