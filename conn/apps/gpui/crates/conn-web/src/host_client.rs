@@ -1256,7 +1256,10 @@ mod tests {
         );
         assert!(!tmp.path().join("ran").exists(), "the host never ran");
         assert!(
-            crate::host_staging::staging_lock_is_free(&stage_dir).expect("probe"),
+            crate::spawn::without_test_spawns(|| {
+                crate::host_staging::staging_lock_is_free(&stage_dir)
+            })
+            .expect("probe"),
             "and the launch let go of the staging lock"
         );
     }

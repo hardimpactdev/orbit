@@ -1335,6 +1335,49 @@ fn a_reconnect_or_new_config_clears_the_old_notice(cx: &mut TestAppContext) {
     assert_eq!(note(cx), None, "a reconnect");
 }
 
+/// The lock notice follows each `hello` of the running session, and a reconnect does not show
+/// the last socket's. A repeated `hello` asks the helper for nothing, so an update costs no new
+/// epoch.
+#[gpui_kit::test]
+fn the_lock_notice_follows_the_mac_without_a_reconnect(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = parkable_vm(cx, &rt, true);
+    let hello = |cx: &mut TestAppContext, locked: bool| {
+        let mut hello = vm_hello(true);
+        hello.screen_locked = locked;
+        vm_event(cx, &panel, VmEvent::Hello(hello));
+        vm_event(cx, &panel, VmEvent::Status(VmStatus::Connected));
+    };
+    let shown = |cx: &mut TestAppContext| {
+        let labels = labels(cx, window);
+        assert!(
+            !labels.iter().any(|l| l.contains("VM's screen is locked")),
+            "a host Mac is no VM: {labels:?}"
+        );
+        labels.iter().any(|l| l == super::vm_screen::SCREEN_LOCKED)
+    };
+    assert!(!shown(cx), "unlocked");
+    hello(cx, true);
+    assert!(shown(cx), "the Mac locks");
+    hello(cx, false);
+    assert!(!shown(cx), "the Mac unlocks");
+    hello(cx, true);
+    assert!(shown(cx), "and locks again");
+    assert_eq!(sent(cx, &panel), [], "no second configure");
+
+    // The next socket's helper wakes the display and says `hello` once that settled.
+    vm_event(cx, &panel, VmEvent::Status(VmStatus::Connecting(None)));
+    assert!(!shown(cx), "not the last socket's state while connecting");
+    hello(cx, false);
+    assert!(!shown(cx), "the wake cleared the lock shield");
+
+    // A helper from before the updates says `hello` once: its state stands.
+    let mut old = vm_hello(false);
+    old.screen_locked = true;
+    vm_event(cx, &panel, VmEvent::Hello(old));
+    assert!(shown(cx), "an older helper's only hello");
+}
+
 /// The shell's view of the panel: whose it is, shown, and uncovered by an overlay.
 fn view(
     cx: &mut TestAppContext,

@@ -1,11 +1,25 @@
 import CoreGraphics
 import Foundation
 
+/// What a session takes from the Mac. Tests replace it.
+struct SessionEnvironment {
+    var power: PowerAssertions = SystemPowerAssertions()
+    var lock: ScreenLockSource = SystemScreenLock()
+    var lockSettleTime = ScreenLockReporter.settleTime
+    var captureAllowed: () -> Bool = { CGPreflightScreenCaptureAccess() }
+    var makePipeline: (DispatchQueue, Int) -> VideoPipeline = { VideoPipeline(queue: $0, owner: $1) }
+}
+
 /// One served connection: its socket, video pipeline and input.
 ///
 /// State lives on `queue`. The reader thread decodes messages and hands them to `queue`, at
 /// most `maxPendingMessages` at a time, so a fast peer waits on the socket instead of growing
 /// a backlog. Ending the session releases all input, stops capture and closes the socket.
+///
+/// The session begins with the first message: the service sends `release_all` for every viewer,
+/// while its readiness check connects and hangs up without a word. From then until it ends, the
+/// session wakes the display and holds it awake, except while paused or when the helper may not
+/// record the screen.
 final class Session: VideoSink, @unchecked Sendable {
     static let maxPendingMessages = 64
     static let minStaleErrorGapNanos: UInt64 = 500_000_000
@@ -13,6 +27,7 @@ final class Session: VideoSink, @unchecked Sendable {
     let id: Int
     let queue: DispatchQueue
     private let pipeline: VideoPipeline
+    private let captureAllowed: () -> Bool
     private let onEnd: (Session) -> Void
     private let pending = DispatchSemaphore(value: Session.maxPendingMessages)
     /// Set once in `init`, then only read.
@@ -20,14 +35,24 @@ final class Session: VideoSink, @unchecked Sendable {
 
     // Guarded by `queue`.
     private let input = InputInjector()
+    private let displayPower: DisplayPower
+    private let screenLock: ScreenLockReporter
+    /// The helper records the screen for this session. Nil until video starts.
+    private var capturing: Bool?
+    private var begun = false
     private var ended = false
     private var lastStaleError: UInt64?
     private var checkedPostEvents = false
 
-    init(fd: Int32, id: Int, onEnd: @escaping (Session) -> Void) {
+    init(fd: Int32, id: Int, environment: SessionEnvironment, onEnd: @escaping (Session) -> Void) {
         self.id = id
         self.queue = DispatchQueue(label: "dev.hardimpact.orbit.remote-control.helper.session.\(id)", qos: .userInteractive)
-        self.pipeline = VideoPipeline(queue: queue, owner: id)
+        self.pipeline = environment.makePipeline(queue, id)
+        self.captureAllowed = environment.captureAllowed
+        self.displayPower = DisplayPower(environment.power)
+        self.screenLock = ScreenLockReporter(
+            queue: queue, source: environment.lock, settleTime: environment.lockSettleTime
+        )
         self.onEnd = onEnd
         pipeline.sink = self
         connection = Connection(
@@ -45,21 +70,37 @@ final class Session: VideoSink, @unchecked Sendable {
         )
     }
 
-    /// Starts the socket threads, then sends `hello`, `config`, `avcC` and an IDR.
+    /// Starts the socket threads. The rest waits for the first message.
     func start() {
         connection?.start()
-        queue.async { [self] in
-            guard !ended else { return }
-            send(helloMessage())
-            let captureAllowed = CGPreflightScreenCaptureAccess()
-            pipeline.start(captureAllowed: captureAllowed)
-            if !captureAllowed {
-                connLog("connection #\(id): Screen Recording is not granted; serving input and clipboard only")
-                send(.error(
-                    code: "screen_capture_denied",
-                    message: "Screen Recording is not granted to Remote Control"
-                ))
-            }
+    }
+
+    /// Wakes the display, then sends `hello`, `config`, `avcC` and an IDR. A Mac that looks locked gets `ScreenLockReporter.settleTime` to clear the
+    /// lock shield of a sleeping display before `hello` says so. `hello` goes out again on each
+    /// later lock or unlock.
+    private func begin() {
+        guard !begun else { return }
+        begun = true
+        displayPower.hold()
+        screenLock.start { [weak self] locked in
+            guard let self else { return }
+            self.send(self.helloMessage(screenLocked: locked))
+            if self.capturing == nil { self.startVideo() }
+        }
+    }
+
+    private func startVideo() {
+        let allowed = captureAllowed()
+        capturing = allowed
+        pipeline.start(captureAllowed: allowed)
+        if !allowed {
+            // No video comes, so nobody watches the display.
+            displayPower.release()
+            connLog("connection #\(id): Screen Recording is not granted; serving input and clipboard only")
+            send(.error(
+                code: "screen_capture_denied",
+                message: "Screen Recording is not granted to Remote Control"
+            ))
         }
     }
 
@@ -118,6 +159,7 @@ final class Session: VideoSink, @unchecked Sendable {
 
     private func handle(_ message: ClientMessage) {
         guard !ended else { return }
+        begin()
         switch message {
         case let .configure(request):
             input.releaseAll()
@@ -158,7 +200,11 @@ final class Session: VideoSink, @unchecked Sendable {
             // Nothing stays held while nobody watches.
             input.releaseAll()
             pipeline.pause()
+            screenLock.pause()
+            displayPower.release()
         case .resume:
+            if capturing != false { displayPower.hold() }
+            screenLock.resume()
             pipeline.resume()
         }
     }
@@ -212,7 +258,9 @@ final class Session: VideoSink, @unchecked Sendable {
         guard !ended else { return }
         ended = true
         input.releaseAll()
+        screenLock.stop()
         pipeline.stop()
+        displayPower.release()
         connection?.close(reason: reason)
         connLog("connection #\(id) ended: \(reason)")
         onEnd(self)
@@ -222,10 +270,10 @@ final class Session: VideoSink, @unchecked Sendable {
         connection?.sendJSON(message)
     }
 
-    private func helloMessage() -> HelperMessage {
+    private func helloMessage(screenLocked: Bool) -> HelperMessage {
         .hello(
             tcc: Permissions.tcc(),
-            screenLocked: Permissions.screenLocked(),
+            screenLocked: screenLocked,
             secureInput: Permissions.secureInput(),
             controlGranted: false,
             display: DisplayGeometry.main()?.info
