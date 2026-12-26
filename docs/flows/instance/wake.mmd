@@ -40,6 +40,7 @@ sequenceDiagram
     %%> - a resumed or booted container that holds another address than `address` is stopped again, keeps its Routes on the agent's `wake.sock`, and fails with `instance.address_changed`; a running container at `address` whose `eth0` reserves none gets it reserved
     %%> - Reconcile the development PHP web settings skipped while frozen before releasing visits. A changed web service must pass readiness again.
     %%> - with `dev_env` (or the newer file the node kept while the Instance slept), waits for systemd and writes the container's `instance.env` before visitors reach it; when the file changed (the domain changed while the Instance slept), cycles the running `vite` or `vp-dev` unit
+    %%> - when a task step talks to Conn Server next, adds the Incus proxy device `conn-udp` if it is missing or differs, at the address of the `conn` device, then waits until Conn Server answers
     %%> - then closes swap limits, waits up to 30 s for FrankenPHP on web-serving Projects (`instance.web_unready`), and points the Routes' upstream files back at the container
     %%> Not built yet:
     %%> - `ldconfig -X`, and waiting up to 30 s for upstream (`instance.upstream_unready`)
