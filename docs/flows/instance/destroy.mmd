@@ -90,7 +90,9 @@ sequenceDiagram
         G->>N: instance.wake · destroy-wake
         N-->>G: Wake receipt · tolerate unknown_target for cleanup
       end
-      G->>D: Recheck membership · read Project fleet only if nested
+      opt Nested
+        G->>D: Read Project fleet
+      end
     end
     G->>N: Publish instance.destroy order<br/>orbit.agent.{node}.orders
     %%> What it does:

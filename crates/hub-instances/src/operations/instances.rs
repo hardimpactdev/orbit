@@ -1541,7 +1541,13 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
                     Err(e) => return Err(e),
                 }
             }
-            let fleet = destroy_phase(id, "fleet", nested_fleet(&i, &p)).await?;
+            let fleet = if nested {
+                destroy_phase(id, "fleet", crate::db::nested_fleets::get(p.id))
+                    .await
+                    .map_err(db_err)?
+            } else {
+                None
+            };
             json!({"instance_id": i.id, "application": application(&i, &p), "teardown_steps": teardown, "nested": nested, "fleet": fleet})
         };
         let out = if let Some(worker_node) = i.worker_node.as_deref() {
