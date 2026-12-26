@@ -20,6 +20,7 @@ use tokio::sync::{Notify, watch};
 
 use super::app_permissions::{Permission, WriteError};
 use super::config::{self, SavedConfig};
+use super::devices;
 use super::host;
 use super::host_remote_control::Supervisor;
 use super::sync::MacSync;
@@ -58,6 +59,7 @@ pub struct IpcState {
     pub sync: Arc<MacSync>,
     // IPC starts before enrollment supplies the supervisor's node identity.
     pub remote_control: std::sync::OnceLock<Arc<Supervisor>>,
+    pub(crate) devices: std::sync::OnceLock<Arc<devices::Supervisor>>,
     pub activity: Mutex<Vec<ActivityEntry>>,
     pub wireguard: WireGuardManager,
     pub enroll_tx: watch::Sender<Option<SavedConfig>>,
@@ -420,6 +422,7 @@ fn status_json(state: &IpcState) -> Value {
         "auto_maintain": saved.auto_maintain,
         "networks": networks,
         "remote_control": state.remote_control.get().map(|s| s.snapshot()).unwrap_or_default(),
+        "devices": state.devices.get().map(|s| s.snapshot()).unwrap_or_default(),
         "app_permissions": state.sync.permissions.snapshot(),
         "activity": activity,
     })
@@ -785,6 +788,7 @@ mod tests {
             changed: Arc::new(Notify::new()),
             sync,
             remote_control: Default::default(),
+            devices: Default::default(),
             activity: Mutex::new(Vec::new()),
             wireguard,
             enroll_tx,

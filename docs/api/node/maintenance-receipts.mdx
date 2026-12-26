@@ -35,7 +35,7 @@ curl https://hub.example/api/v1/nodes/web-1/maintenance/receipts
 | `package` | string | Package name. |
 | `old_version` | string or `null` | Installed version before the pass. |
 | `new_version` | string or `null` | Installed version after the pass. |
-| `status` | string | `updated`, `unchanged`, `blocked_by_constraint`, `skipped_pinned`, `skipped_core`, `skipped_removing`, or `failed`. |
+| `status` | string | `updated`, `unchanged`, `blocked_by_constraint`, `skipped_pinned`, `skipped_core`, `skipped_removing`, `waiting_for_login`, or `failed`. |
 | `error_code` | string or `null` | Error code when `status` is `failed`. |
 
 ## Flow

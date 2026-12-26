@@ -38,7 +38,7 @@ sequenceDiagram
       end
       loop Each registered Tool
         Note over G: Record a skip, failure or update
-        %%> - Skip pinned, core and removing Tools. Leave out a Tool Hub recorded only for a Mac's Simulators while they are off. Record invalid Tool state as a failure.
+        %%> - Skip pinned, core and removing Tools. Leave out a Tool Hub recorded only for a Mac's Simulators while they are off. While they are on, the Mac updates such a Tool only when its Orbit user owns the console. Otherwise the item is `waiting_for_login`, the Tool record stays as it was, and the Mac updates it after the login. Record invalid Tool state as a failure.
         opt Eligible Tool
           G->>B: Send update
           B->>N: Update Tool

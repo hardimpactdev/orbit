@@ -1097,6 +1097,14 @@ struct Follower {
     connz_page: usize,
 }
 
+/// Whether a Mac reports device platforms that are still starting.
+fn devices_starting(report: Option<&NodeState>) -> bool {
+    use orbit_proto::state::DevicePlatformStatus::Starting;
+    report
+        .and_then(|report| report.devices)
+        .is_some_and(|devices| [devices.ios, devices.android].contains(&Some(Starting)))
+}
+
 /// Records `observed`, the state report of `node` stored at `at`. A report that shows the node's
 /// settings applied when its last report did not retries the replica refreshes that waited on it,
 /// unless it comes from a seed. It compares reports only: a converge receipt that showed them
@@ -1146,8 +1154,14 @@ async fn record_state(
         && previous
             .as_ref()
             .is_none_or(|before| before.boot_id != observed.boot_id);
+    // Its Orbit user logged in: the Mac installed the device Tools it answered `waiting` for, which a converge adopts.
+    let devices_came_up = queue_events
+        && node.platform == "macos"
+        && node.agent
+        && devices_starting(previous.as_ref())
+        && !devices_starting(Some(&observed));
     let changed = state.node_states.record(observed, at);
-    if returned {
+    if returned || devices_came_up {
         reconcile_mac(state, &node.name);
     }
     if wake_conn_server && let Some(wake) = state.hooks.wake_conn_server_rollout {

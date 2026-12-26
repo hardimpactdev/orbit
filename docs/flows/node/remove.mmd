@@ -67,6 +67,7 @@ sequenceDiagram
       Note over N: Validate & answer first<br/>keep state intact
       %%> What it does:
       %%> - checks preconditions without deleting any agent state (refuses with `node.busy` if an agent update is running under systemd)
+      %%> - a Mac first stops both device services and forgets its device order. If either does not stop, it refuses with `devices.setup_failed`, keeps the order and goes on supervising them, so `node:remove` can be retried
       %%> - journals the result (`unit`, `systemd`, `stopping`), publishes the receipt, acknowledges the order, and flushes NATS before stopping itself
       N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
       B-->>GW: Deliver receipt

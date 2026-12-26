@@ -279,6 +279,7 @@ impl ProviderFailure {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MacosAction {
     RemoteControlUser,
+    DevicesUser,
     ProviderGuest(ProviderPhase),
     Proxy(Option<PathBuf>),
     Common(CommonAction),
@@ -296,6 +297,9 @@ pub(crate) fn parse_macos(args: &[OsString]) -> Result<MacosAction, String> {
     let tail = &rest[1..];
     if mode == "--remote-control-user" && tail.is_empty() {
         return Ok(MacosAction::RemoteControlUser);
+    }
+    if mode == "--devices-user" && tail.is_empty() {
+        return Ok(MacosAction::DevicesUser);
     }
     if mode == "--provider-template-guest" {
         return match tail {
