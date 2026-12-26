@@ -29,7 +29,7 @@ use super::policy::{
 };
 
 const TEST_NATIVE_NODE: &str = "workstation-mac";
-use super::runtime::NativeRunner;
+use super::runtime::{BoundedTail, NativeRunner, WaitEvent, spawn_bounded_pipe_drainer};
 use super::state::{DurableStore, LedgerRecord, SlotRecord};
 use super::system::{
     BootstrapPins, CANONICAL_HOST_LOCK_PATH, CONTROLLER_ROOT, DEFAULT_JOBS_ROOT,
@@ -3827,6 +3827,28 @@ exit 0
         .unwrap();
     assert_eq!(out_unblocked.exit_code, 0);
     assert!(out_unblocked.cleanup_verified);
+}
+
+/// The slot's verdict depends on the pipe, not on when the drainer thread got to run.
+#[test]
+fn a_drainer_stopped_before_it_ran_still_tells_a_closed_pipe_from_a_held_one() {
+    for held in [false, true] {
+        let (read, mut write) = io::pipe().unwrap();
+        write.write_all(b"last words").unwrap();
+        let holder = held.then_some(write);
+        let tail = Arc::new(Mutex::new(BoundedTail::new(64)));
+        let (tx, events) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(true));
+        spawn_bounded_pipe_drainer(read, Arc::clone(&tail), tx, stop)
+            .join()
+            .unwrap();
+        assert_eq!(
+            matches!(events.try_recv(), Ok(WaitEvent::PipeClosed)),
+            !held
+        );
+        assert_eq!(tail.lock().unwrap().take_lossy(), "last words");
+        drop(holder);
+    }
 }
 
 #[test]

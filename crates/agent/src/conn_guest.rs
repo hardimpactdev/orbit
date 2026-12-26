@@ -7,12 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::io::{BufRead as _, BufReader, Read, Write as _};
+use std::io::{Read, Write as _};
 use std::net::{SocketAddrV4, TcpStream};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-
-use base64::Engine as _;
 
 use orbit_proto::conn::ReceiptFile;
 use orbit_proto::conn_server::InstanceConnServer;
@@ -49,8 +47,8 @@ pub const MAX_ANSWER: u64 = 1024 * 1024;
 const MAX_ACTIVITY_ANSWER: u64 = 32 * MAX_ANSWER;
 /// An answer is larger than its limit.
 const TOO_LARGE: &str = "conn.answer_too_large";
-/// A stream of a thread the server does not know.
-const UNKNOWN_THREAD: &str = "conn.ws_unknown_thread";
+/// The header the server's orchestration routes require.
+const ORCHESTRATION_PROTOCOL: (&str, &str) = ("X-Conn-Orchestration-Protocol", "2");
 
 /// What the server's environment document names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,26 +87,48 @@ pub fn answers(at: SocketAddrV4) -> Result<(), String> {
         .ok_or_else(|| format!("conn.unready: the server answered {status}"))
 }
 
-/// The environment id the server at `at` gives a session of its own (`server.getConfig`). Unlike [`environment`], it
-/// identifies the running server before and after a release that moves the public document. A server the session was not
-/// issued on refuses it.
+/// The environment id the server at `at` gives a session of its own (`GET /api/orbit/config`). Unlike
+/// [`environment`], it identifies the running server before and after a release that moves the public document. A
+/// server the session was not issued on refuses it.
 ///
 /// # Errors
 /// `conn.unready` when it cannot be reached, refuses the session, or names no environment.
 pub fn session_environment(at: SocketAddrV4, bearer: &str) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let config = WsClient::connect(at, bearer, MAX_ACTIVITY_ANSWER, Some(deadline))
-        .and_then(|mut ws| {
-            let config = ws.rpc("1", "server.getConfig", json!({}))?;
-            ws.close();
-            Ok(config)
-        })
-        .map_err(|e| format!("conn.unready: {e}"))?;
+    let config = server_config(at, bearer, Some(deadline))?;
     config["environment"]["environmentId"]
         .as_str()
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| "conn.unready: the server names no environment".into())
+}
+
+/// The server's config: its environment, providers and redacted settings.
+fn server_config(
+    at: SocketAddrV4,
+    bearer: &str,
+    deadline: Option<Instant>,
+) -> Result<Value, String> {
+    orbit_route(at, "GET", "/api/orbit/config", bearer, deadline)
+}
+
+/// The JSON one of the server's `/api/orbit/*` routes answers. An error names a refusal's status, never its body.
+fn orbit_route(
+    at: SocketAddrV4,
+    method: &str,
+    path: &str,
+    bearer: &str,
+    deadline: Option<Instant>,
+) -> Result<Value, String> {
+    let (status, body) = http_until(at, method, path, Some(bearer), &[], None, deadline)
+        .map_err(|e| format!("conn.unready: {e}"))?;
+    if status != 200 {
+        return Err(format!(
+            "conn.unready: the server answered {status} to {path}"
+        ));
+    }
+    serde_json::from_str(&body)
+        .map_err(|_| format!("conn.unready: the server answered no JSON to {path}"))
 }
 
 /// The environment an answer of [`ENVIRONMENT_PATH`] names.
@@ -205,6 +225,31 @@ impl std::io::Write for HttpStream {
     }
 }
 
+/// The largest answer of `path`, and how many seconds one read of it may wait. A provider refresh answers only when
+/// its probes end, and a snapshot of many threads takes the server a while.
+fn limits(path: &str) -> (u64, u64) {
+    match path.split('?').next().unwrap_or(path) {
+        "/api/orchestration/shell" => (MAX_ACTIVITY_ANSWER, 45),
+        path if path.starts_with("/api/orchestration/threads/") => (MAX_ACTIVITY_ANSWER, 45),
+        "/api/orbit/config" | "/api/orbit/providers/refresh" => (MAX_ANSWER, 45),
+        _ => (MAX_ANSWER, 15),
+    }
+}
+
+/// `text` as one path segment: everything but unreserved characters (RFC 3986) percent-encoded.
+fn path_segment(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(b));
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn http_until(
     at: SocketAddrV4,
     method: &str,
@@ -214,13 +259,14 @@ fn http_until(
     body: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<(u16, String), String> {
+    let (limit, read_secs) = limits(path);
     let timeout = remaining(deadline, 5).map_err(|_| "timed out")?;
     let stream = TcpStream::connect_timeout(&at.into(), timeout)
         .map_err(|e| format!("connect {at}: {e}"))?;
     let mut stream = HttpStream {
         stream,
         deadline,
-        read_secs: 15,
+        read_secs,
     };
     let mut request = Zeroizing::new(format!(
         "{method} {path} HTTP/1.0\r\nHost: {at}\r\nAccept: application/json\r\n"
@@ -243,12 +289,6 @@ fn http_until(
     stream
         .write_all(request.as_bytes())
         .map_err(|e| format!("send to {at}: {e}"))?;
-    let limit =
-        if path.starts_with("/api/orchestration/threads/") || path == "/api/orchestration/shell" {
-            MAX_ACTIVITY_ANSWER
-        } else {
-            MAX_ANSWER
-        };
     let mut raw = Vec::new();
     stream
         .take(limit + 1)
@@ -429,7 +469,7 @@ pub fn active_turns(at: SocketAddrV4, bearer: &str) -> Result<TurnActivity, Stri
         "GET",
         ORCHESTRATION_SHELL_PATH,
         Some(bearer),
-        &[("X-Conn-Orchestration-Protocol", "2")],
+        &[ORCHESTRATION_PROTOCOL],
         None,
     )
     .map_err(|e| format!("conn.turn_probe: {e}"))?;
@@ -624,16 +664,14 @@ pub enum AdoptionCheck {
 /// for the user before and after the restart. The list does not show it, so finding it would mean
 /// reading the whole history. In a thread that is read, a held run counts like any unfinished one.
 ///
-/// Every read is a call over the WebSocket. Its names are the same in the release that runs and in the one that
-/// replaces it, while the HTTP snapshots ask for a header each release names its own way.
+/// The server answers `404` for a thread it does not know. Only a child that the list leaves out may be gone.
 ///
 /// # Errors
 /// A fixed code, never a value that was read:
 /// - `conn.activity_timeout`: the check did not finish in its 30 s.
-/// - `conn.activity_no_answer`: the server could not be reached or broke off an answer.
-/// - `conn.activity_refused`: the server refused a request.
 /// - `conn.answer_too_large`: an answer is over the limit.
-/// - `conn.activity_unavailable` or `conn.turn_probe: …`: an answer this check does not understand.
+/// - `conn.activity_unavailable`: the server could not be reached, refused a request, does not know a thread it lists,
+///   or gave an answer this check does not understand. `conn.turn_probe: …` names a list entry it does not understand.
 pub fn idle_for_adoption(
     at: SocketAddrV4,
     bearer: &str,
@@ -691,47 +729,48 @@ pub fn idle_for_adoption(
     }
 
     // Transport errors can carry an address or the system's words. Only a code leaves here.
-    let failed = |error: String| -> String {
-        if Instant::now() >= deadline {
-            "conn.activity_timeout"
-        } else if error == TOO_LARGE {
-            TOO_LARGE
-        } else if error.starts_with("conn.ws_upgrade_refused")
-            || error.starts_with("conn.ws_rpc_failed")
-        {
-            "conn.activity_refused"
-        } else {
-            "conn.activity_no_answer"
-        }
-        .to_owned()
-    };
-    let first = |tag: &str, payload: Value| -> Result<Value, String> {
-        let mut ws = WsClient::connect(at, bearer, MAX_ACTIVITY_ANSWER, Some(deadline))?;
-        let item = ws.first("1", tag, payload)?;
-        ws.close();
-        Ok(item)
+    let get = |path: &str| -> Result<(u16, String), String> {
+        http_until(
+            at,
+            "GET",
+            path,
+            Some(bearer),
+            &[ORCHESTRATION_PROTOCOL],
+            None,
+            Some(deadline),
+        )
+        .map_err(|error| {
+            if Instant::now() >= deadline {
+                "conn.activity_timeout"
+            } else if error == TOO_LARGE {
+                TOO_LARGE
+            } else {
+                "conn.activity_unavailable"
+            }
+            .to_owned()
+        })
     };
     // The thread's newest window. It leaves out old history, but holds every provider session,
     // every unfinished run and every unfinished subagent. `None` when the server does not know
     // the thread.
     let read_thread = |id: &str| -> Result<Option<Snapshot>, String> {
-        match first(
-            "orchestration.subscribeThread",
-            json!({"threadId": id, "acceptBoundedSnapshot": true}),
-        ) {
-            Ok(window) => serde_json::from_value(window)
+        let id = path_segment(id);
+        match get(&format!("/api/orchestration/threads/{id}?bounded=1"))? {
+            (200, body) => serde_json::from_str(&body)
                 .map(Some)
                 .map_err(|_| "conn.activity_unavailable".into()),
-            Err(error) if error == UNKNOWN_THREAD => Ok(None),
-            Err(error) => Err(failed(error)),
+            (404, _) => Ok(None),
+            _ => Err("conn.activity_unavailable".into()),
         }
     };
+    // The whole list: without a query the server leaves no thread out.
     let shell = || -> Result<Value, String> {
-        let mut item = first("orchestration.subscribeShell", json!({})).map_err(failed)?;
-        if item["kind"] != "snapshot" || !item["snapshot"].is_object() {
-            return Err("conn.activity_unavailable".into());
+        match get("/api/orchestration/shell")? {
+            (200, body) => {
+                serde_json::from_str(&body).map_err(|_| "conn.activity_unavailable".into())
+            }
+            _ => Err("conn.activity_unavailable".into()),
         }
-        Ok(item["snapshot"].take())
     };
     let any_active = |doc: &Value| -> Result<bool, String> {
         for key in ["threads", "archivedThreads"] {
@@ -842,9 +881,9 @@ pub fn idle_for_adoption(
     })
 }
 
-/// Whether a Conn Server's reported `providers` list needs a targeted `server.refreshProviders` pass:
-/// either because the host runtime just updated agent CLI links (`force == true`), or because any enabled provider
-/// backed by a host-installed CLI (`available_drivers`) still reports `installed != true`.
+/// Whether a Conn Server's reported `providers` list needs a provider refresh: either because the host runtime just
+/// updated agent CLI links (`force == true`), or because any enabled provider backed by a host-installed CLI
+/// (`available_drivers`) still reports `installed != true`.
 #[must_use]
 pub fn needs_provider_refresh(
     providers: &[Value],
@@ -900,8 +939,8 @@ fn explicit_binary(settings: &Value, entry: &Value, driver: &str) -> bool {
 }
 
 /// The managed CLI the provider instance `provider` needs and the machine does not have (`active`), from a Conn Server's
-/// `server.getConfig` answer. `None` when it is there, when the user configured their own executable, and for a disabled
-/// or unknown instance, which the Conn Server refuses itself.
+/// config. `None` when it is there, when the user configured their own executable, and for a disabled or unknown
+/// instance, which the Conn Server refuses itself.
 #[must_use]
 pub fn missing_cli(
     config: &Value,
@@ -932,19 +971,17 @@ pub fn read_missing_cli(
     active: &[Driver],
     provider: &str,
 ) -> Result<Option<crate::provider_cli::AgentCli>, String> {
-    let mut ws = WsClient::connect(at, bearer, MAX_ANSWER, None)?;
-    let config = ws.rpc("1", "server.getConfig", json!({}))?;
-    ws.close();
+    let config = server_config(at, bearer, None)?;
     Ok(missing_cli(&config, active, provider))
 }
 
-/// Checks a running Conn Server over `/ws?orchestrationProtocol=2` and runs a non-disruptive
-/// `server.refreshProviders` pass only when [`needs_provider_refresh`] calls for one. If the first refresh joins an
-/// in-flight startup probe that started before the runtime links appeared and still reports a host-installed enabled
-/// provider as not installed, runs one follow-up refresh on the same socket. Returns whether any refresh ran.
+/// Reads a running Conn Server's config and asks for a non-disruptive provider refresh
+/// (`POST /api/orbit/providers/refresh`) only when [`needs_provider_refresh`] calls for one. If the first refresh joins
+/// an in-flight startup probe that started before the runtime links appeared and still reports a host-installed enabled
+/// provider as not installed, runs one follow-up refresh. Returns whether any refresh ran.
 ///
 /// # Errors
-/// Returns an error if the WebSocket handshake, framing, or RPC reply fails; the bearer token is never included.
+/// Returns an error if a request fails, is refused or answers no provider list; the bearer token is never included.
 pub fn refresh_providers_if_needed(
     at: SocketAddrV4,
     bearer: &str,
@@ -970,19 +1007,17 @@ fn refresh_providers(
     force: bool,
     require_all: bool,
 ) -> Result<bool, String> {
-    let mut ws = WsClient::connect(at, bearer, MAX_ANSWER, None)?;
-    let config = ws.rpc("1", "server.getConfig", json!({}))?;
+    let config = server_config(at, bearer, None)?;
     let providers = config["providers"]
         .as_array()
         .ok_or("conn.provider_refresh_invalid")?;
     let pending =
         |entry: &Value| provider_pending(&config["settings"], entry, available_drivers, force);
     if !force && !providers.iter().any(pending) {
-        ws.close();
         return Ok(false);
     }
-    for id in ["2", "3"] {
-        let refreshed = ws.rpc(id, "server.refreshProviders", json!({}))?;
+    for last in [false, true] {
+        let refreshed = orbit_route(at, "POST", "/api/orbit/providers/refresh", bearer, None)?;
         let after = refreshed["providers"]
             .as_array()
             .ok_or("conn.provider_refresh_invalid")?;
@@ -1009,263 +1044,11 @@ fn refresh_providers(
         if !after.iter().any(pending) {
             break;
         }
-        if id == "3" {
+        if last {
             return Err("conn.provider_refresh_pending".into());
         }
     }
-    ws.close();
     Ok(true)
-}
-
-struct WsClient {
-    reader: BufReader<HttpStream>,
-    /// The largest message the server may send.
-    limit: u64,
-}
-
-impl WsClient {
-    fn connect(
-        at: SocketAddrV4,
-        bearer: &str,
-        limit: u64,
-        deadline: Option<Instant>,
-    ) -> Result<Self, String> {
-        let stream = remaining(deadline, 5)
-            .and_then(|timeout| TcpStream::connect_timeout(&at.into(), timeout))
-            .map_err(|e| format!("conn.ws_connect: {e}"))?;
-        let mut stream = HttpStream {
-            stream,
-            deadline,
-            read_secs: 45,
-        };
-        let key = base64::engine::general_purpose::STANDARD.encode(uuid::Uuid::new_v4().as_bytes());
-        let request = Zeroizing::new(format!(
-            "GET /ws?orchestrationProtocol=2 HTTP/1.1\r\n\
-             Host: {at}\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: {key}\r\n\
-             Sec-WebSocket-Version: 13\r\n\
-             Authorization: Bearer {bearer}\r\n\r\n"
-        ));
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|e| format!("conn.ws_upgrade_send: {e}"))?;
-        stream
-            .flush()
-            .map_err(|e| format!("conn.ws_upgrade_flush: {e}"))?;
-
-        let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        reader
-            .read_line(&mut status_line)
-            .map_err(|e| format!("conn.ws_upgrade_read: {e}"))?;
-        let status = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|code| code.parse::<u16>().ok());
-        if status != Some(101) {
-            return Err(format!("conn.ws_upgrade_refused: status {status:?}"));
-        }
-        let mut header_bytes = status_line.len();
-        loop {
-            let mut line = String::new();
-            let read = reader
-                .read_line(&mut line)
-                .map_err(|e| format!("conn.ws_upgrade_headers: {e}"))?;
-            if read == 0 {
-                return Err("conn.ws_upgrade_eof".into());
-            }
-            header_bytes += read;
-            if header_bytes > 16 * 1024 {
-                return Err("conn.ws_upgrade_headers_too_large".into());
-            }
-            if line == "\r\n" || line == "\n" {
-                break;
-            }
-        }
-        Ok(Self { reader, limit })
-    }
-
-    fn rpc(&mut self, id: &str, tag: &str, payload: Value) -> Result<Value, String> {
-        self.request(id, tag, payload)?;
-        loop {
-            let msg = self.reply(id)?;
-            if msg["_tag"].as_str() != Some("Exit") {
-                continue;
-            }
-            return if msg["exit"]["_tag"].as_str() == Some("Success") {
-                Ok(msg["exit"]["value"].clone())
-            } else {
-                Err(format!("conn.ws_rpc_failed: {tag}"))
-            };
-        }
-    }
-
-    /// The first item of a stream.
-    fn first(&mut self, id: &str, tag: &str, payload: Value) -> Result<Value, String> {
-        self.request(id, tag, payload)?;
-        let mut reply = self.reply(id)?;
-        if let Some(item) = reply.pointer_mut("/values/0") {
-            return Ok(item.take());
-        }
-        let error = &reply["exit"]["cause"][0]["error"];
-        let unknown = error["_tag"] == "OrchestrationV2GetThreadProjectionError"
-            && error["message"]
-                .as_str()
-                .is_some_and(|text| text.ends_with(" does not exist."));
-        Err(if unknown {
-            UNKNOWN_THREAD.into()
-        } else {
-            format!("conn.ws_rpc_failed: {tag}")
-        })
-    }
-
-    fn request(&mut self, id: &str, tag: &str, payload: Value) -> Result<(), String> {
-        let frame = json!({
-            "_tag": "Request",
-            "id": id,
-            "tag": tag,
-            "payload": payload,
-            "headers": [],
-        })
-        .to_string();
-        self.write_frame(0x1, frame.as_bytes())
-    }
-
-    /// The next message about the request `id`.
-    fn reply(&mut self, id: &str) -> Result<Value, String> {
-        loop {
-            let text = self.read_text()?;
-            let Ok(msg) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            let matches_id = msg["requestId"].as_str() == Some(id)
-                || msg["requestId"]
-                    .as_u64()
-                    .is_some_and(|n| n.to_string() == id);
-            if matches_id {
-                return Ok(msg);
-            }
-        }
-    }
-
-    fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
-        let mask: [u8; 4] = uuid::Uuid::new_v4().as_bytes()[..4]
-            .try_into()
-            .unwrap_or([0x5a, 0xa5, 0x3c, 0xc3]);
-        // One write per frame: a second small one would wait for the peer's delayed
-        // acknowledgement, about 40 ms for each request.
-        let mut frame = Vec::with_capacity(14 + payload.len());
-        frame.push(0x80 | (opcode & 0x0f));
-        let len = payload.len();
-        if len < 126 {
-            frame.push(0x80 | (len as u8));
-        } else if let Ok(len16) = u16::try_from(len) {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&len16.to_be_bytes());
-        } else {
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-        frame.extend_from_slice(&mask);
-        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-        let stream = self.reader.get_mut();
-        stream
-            .write_all(&frame)
-            .and_then(|()| stream.flush())
-            .map_err(|e| format!("conn.ws_write: {e}"))
-    }
-
-    fn read_text(&mut self) -> Result<String, String> {
-        let mut message = Vec::new();
-        let mut in_text = false;
-        let max = self.limit as usize;
-        loop {
-            let mut head = [0u8; 2];
-            self.reader
-                .read_exact(&mut head)
-                .map_err(|e| format!("conn.ws_read: {e}"))?;
-            let fin = head[0] & 0x80 != 0;
-            let opcode = head[0] & 0x0f;
-            let masked = head[1] & 0x80 != 0;
-            let len = match head[1] & 0x7f {
-                126 => {
-                    let mut b = [0u8; 2];
-                    self.reader
-                        .read_exact(&mut b)
-                        .map_err(|e| format!("conn.ws_read: {e}"))?;
-                    u64::from(u16::from_be_bytes(b))
-                }
-                127 => {
-                    let mut b = [0u8; 8];
-                    self.reader
-                        .read_exact(&mut b)
-                        .map_err(|e| format!("conn.ws_read: {e}"))?;
-                    u64::from_be_bytes(b)
-                }
-                short => u64::from(short),
-            };
-            if len > self.limit {
-                return Err(TOO_LARGE.into());
-            }
-            let mask = if masked {
-                let mut m = [0u8; 4];
-                self.reader
-                    .read_exact(&mut m)
-                    .map_err(|e| format!("conn.ws_read: {e}"))?;
-                Some(m)
-            } else {
-                None
-            };
-            let mut payload = vec![0u8; len as usize];
-            self.reader
-                .read_exact(&mut payload)
-                .map_err(|e| format!("conn.ws_read: {e}"))?;
-            if let Some(m) = mask {
-                for (i, b) in payload.iter_mut().enumerate() {
-                    *b ^= m[i % 4];
-                }
-            }
-            match opcode {
-                0x9 => {
-                    // Ping -> Pong
-                    self.write_frame(0xA, &payload)?;
-                }
-                0xA => {}
-                0x8 => return Err("conn.ws_closed".into()),
-                0x1 => {
-                    if in_text {
-                        return Err("conn.ws_unexpected_text_frame".into());
-                    }
-                    if payload.len() > max {
-                        return Err(TOO_LARGE.into());
-                    }
-                    message = payload;
-                    if fin {
-                        return String::from_utf8(message)
-                            .map_err(|_| "conn.ws_invalid_utf8".into());
-                    }
-                    in_text = true;
-                }
-                0x0 if in_text => {
-                    if message.len().saturating_add(payload.len()) > max {
-                        return Err(TOO_LARGE.into());
-                    }
-                    message.extend_from_slice(&payload);
-                    if fin {
-                        return String::from_utf8(message)
-                            .map_err(|_| "conn.ws_invalid_utf8".into());
-                    }
-                }
-                _ => return Err(format!("conn.ws_unsupported_opcode: {opcode}")),
-            }
-        }
-    }
-
-    fn close(mut self) {
-        let _ = self.write_frame(0x8, &[]);
-    }
 }
 
 /// The params of `conn.session_issue`.
@@ -1813,7 +1596,7 @@ pub async fn run_deferred_conn_server_sweep_with<F, Fut>(
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::io::{Read, Write};
+    use std::io::{BufRead as _, BufReader, Read, Write};
 
     use super::*;
 
@@ -2209,129 +1992,155 @@ mod tests {
         assert!(!needs_provider_refresh(&stale, &available[..2], false));
     }
 
-    /// One short text message of a client, unmasked.
-    fn read_ws_text(reader: &mut BufReader<TcpStream>) -> String {
-        let mut h = [0u8; 2];
-        reader.read_exact(&mut h).unwrap();
-        let len = match h[1] & 0x7f {
-            126 => {
-                let mut b = [0u8; 2];
-                reader.read_exact(&mut b).unwrap();
-                u16::from_be_bytes(b) as usize
-            }
-            short => short as usize,
+    /// A server on loopback that gives each request, its head as sent, the status and body `answer` returns.
+    fn serve_http(
+        mut answer: impl FnMut(&str) -> (u16, String) + Send + 'static,
+    ) -> (SocketAddrV4, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
+            unreachable!()
         };
-        let mut mask = [0u8; 4];
-        reader.read_exact(&mut mask).unwrap();
-        let mut payload = vec![0u8; len];
-        reader.read_exact(&mut payload).unwrap();
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i % 4];
-        }
-        String::from_utf8(payload).unwrap()
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+                }
+                let (status, body) = answer(&request);
+                let line = request.split(" HTTP/").next().unwrap().to_owned();
+                seen.lock().unwrap().push(line);
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                // A client that refuses a large answer hangs up before its end.
+                let _ = reader.get_mut().write_all((head + &body).as_bytes());
+            }
+        });
+        (at, requests)
     }
 
-    fn send_ws_text(stream: &mut TcpStream, body: &str) {
-        let bytes = body.as_bytes();
-        let mut frame = vec![0x81];
-        if bytes.len() < 126 {
-            frame.push(bytes.len() as u8);
-        } else if let Ok(len) = u16::try_from(bytes.len()) {
-            frame.push(126);
-            frame.extend_from_slice(&len.to_be_bytes());
-        } else {
-            frame.push(127);
-            frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    /// A server that gives one bearer's requests the `replies` in turn.
+    fn serve_replies(replies: Vec<(u16, Value)>) -> (SocketAddrV4, Arc<Mutex<Vec<String>>>) {
+        let mut replies = replies.into_iter();
+        serve_http(move |request| {
+            assert!(request.contains("\r\nAuthorization: Bearer synthetic-token\r\n"));
+            let (status, body) = replies.next().expect("unexpected request");
+            (status, body.to_string())
+        })
+    }
+
+    const CONFIG: &str = "GET /api/orbit/config";
+    const REFRESH: &str = "POST /api/orbit/providers/refresh";
+
+    #[test]
+    fn refresh_providers_if_needed_calls_http_and_skips_when_already_ready() {
+        let available = ["claudeAgent", "codex", "antigravity", "grok"].map(|d| (d, String::new()));
+        let providers = |antigravity: bool, grok: bool| {
+            let reply = json!({"providers": [
+                {"instanceId": "antigravity", "driver": "antigravity", "enabled": true, "installed": antigravity},
+                {"instanceId": "grok", "driver": "grok", "enabled": true, "installed": grok}
+            ]});
+            (200, reply)
+        };
+        let run = |replies| {
+            let (at, requests) = serve_replies(replies);
+            let result = refresh_providers_if_needed(at, "synthetic-token", &available, false);
+            let requests = requests.lock().unwrap().clone();
+            (result, requests)
+        };
+
+        // 1. Already ready: only the config is read.
+        let (result, requests) = run(vec![providers(true, true)]);
+        assert_eq!(result, Ok(false));
+        assert_eq!(requests, [CONFIG]);
+
+        // 2. Stale providers + first refresh joined an in-flight probe: retries once and succeeds.
+        let (result, requests) = run(vec![
+            providers(false, false),
+            providers(false, true),
+            providers(true, true),
+        ]);
+        assert_eq!(result, Ok(true));
+        assert_eq!(requests, [CONFIG, REFRESH, REFRESH]);
+
+        // 3. A second refresh that still finds one missing is the last.
+        let (result, requests) = run(vec![
+            providers(false, false),
+            providers(false, true),
+            providers(false, true),
+        ]);
+        assert_eq!(result, Err("conn.provider_refresh_pending".into()));
+        assert_eq!(requests, [CONFIG, REFRESH, REFRESH]);
+
+        // 4. A refusal names its status, never the answer or the token.
+        let refused = |status| (status, json!({"reason": "synthetic-private"}));
+        for (replies, status, path) in [
+            (vec![refused(401)], 401, "/api/orbit/config"),
+            (
+                vec![providers(false, false), refused(502)],
+                502,
+                "/api/orbit/providers/refresh",
+            ),
+        ] {
+            assert_eq!(
+                run(replies).0,
+                Err(format!(
+                    "conn.unready: the server answered {status} to {path}"
+                ))
+            );
         }
-        frame.extend_from_slice(bytes);
-        stream.write_all(&frame).unwrap();
-        stream.flush().unwrap();
     }
 
     #[test]
-    fn refresh_providers_if_needed_speaks_ws_rpc_and_skips_when_already_ready() {
-        fn serve_ws(replies: Vec<Value>) -> (SocketAddrV4, std::thread::JoinHandle<Vec<String>>) {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
-                unreachable!()
-            };
-            let handle = std::thread::spawn(move || {
-                let (stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream);
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line == "\r\n" || line == "\n" {
-                        break;
-                    }
-                }
-                reader
-                    .get_mut()
-                    .write_all(
-                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
-                    )
-                    .unwrap();
-                let mut tags = Vec::new();
-                for reply in replies {
-                    let text = read_ws_text(&mut reader);
-                    let req: Value = serde_json::from_str(&text).unwrap();
-                    tags.push(req["tag"].as_str().unwrap().to_owned());
-                    let id = req["id"].clone();
-                    let exit = json!({
-                        "_tag": "Exit",
-                        "requestId": id,
-                        "exit": {"_tag": "Success", "value": reply}
-                    })
-                    .to_string();
-                    send_ws_text(reader.get_mut(), &exit);
-                }
-                tags
-            });
-            (at, handle)
-        }
-
-        let available = ["claudeAgent", "codex", "antigravity", "grok"].map(|d| (d, String::new()));
-
-        // 1. Already ready: only `server.getConfig` runs; no `server.refreshProviders`.
-        let (at, server) = serve_ws(vec![json!({
-            "providers": [
-                {"instanceId": "antigravity", "driver": "antigravity", "enabled": true, "installed": true},
-                {"instanceId": "grok", "driver": "grok", "enabled": true, "installed": true}
-            ]
-        })]);
-        assert!(!refresh_providers_if_needed(at, "tok-1", &available, false).unwrap());
-        assert_eq!(server.join().unwrap(), vec!["server.getConfig"]);
-
-        // 2. Stale providers + first refresh joined an in-flight probe: retries once and succeeds.
-        let (at, server) = serve_ws(vec![
-            json!({
-                "providers": [
-                    {"instanceId": "antigravity", "driver": "antigravity", "enabled": true, "installed": false},
-                    {"instanceId": "grok", "driver": "grok", "enabled": true, "installed": false}
-                ]
-            }),
-            json!({
-                "providers": [
-                    {"instanceId": "antigravity", "driver": "antigravity", "enabled": true, "installed": false},
-                    {"instanceId": "grok", "driver": "grok", "enabled": true, "installed": true}
-                ]
-            }),
-            json!({
-                "providers": [
-                    {"instanceId": "antigravity", "driver": "antigravity", "enabled": true, "installed": true},
-                    {"instanceId": "grok", "driver": "grok", "enabled": true, "installed": true}
-                ]
-            }),
+    fn the_config_route_names_the_environment_and_a_missing_cli() {
+        use crate::provider_cli::AgentCli;
+        let config = json!({
+            "environment": {"environmentId": "fixture"},
+            "providers": [{"instanceId": "codex", "driver": "codex", "enabled": true}],
+            "settings": {},
+        });
+        let refused = || (403, json!({"reason": "synthetic-private"}));
+        let (at, requests) = serve_replies(vec![
+            (200, config.clone()),
+            (200, config),
+            refused(),
+            refused(),
         ]);
-        assert!(refresh_providers_if_needed(at, "tok-2", &available, false).unwrap());
+        let token = "synthetic-token";
+        assert_eq!(session_environment(at, token), Ok("fixture".into()));
         assert_eq!(
-            server.join().unwrap(),
-            vec![
-                "server.getConfig",
-                "server.refreshProviders",
-                "server.refreshProviders"
-            ]
+            read_missing_cli(at, token, &[], "codex"),
+            Ok(Some(AgentCli::Codex))
         );
+        let error = "conn.unready: the server answered 403 to /api/orbit/config";
+        assert_eq!(session_environment(at, token), Err(error.into()));
+        assert_eq!(read_missing_cli(at, token, &[], "codex"), Err(error.into()));
+        assert_eq!(*requests.lock().unwrap(), [CONFIG; 4]);
+    }
+
+    #[test]
+    fn only_thread_activity_may_answer_more_than_the_default_limit() {
+        let (at, _) = serve_http(|_| (200, "x".repeat(MAX_ANSWER as usize + 1)));
+        let get = |path| http(at, "GET", path, None, None).map(|(status, _)| status);
+        for path in [
+            "/api/orchestration/shell",
+            ORCHESTRATION_SHELL_PATH,
+            "/api/orchestration/threads/one",
+            "/api/orchestration/threads/one?bounded=1",
+        ] {
+            assert_eq!(get(path), Ok(200), "{path}");
+        }
+        for path in [
+            "/api/orbit/config",
+            "/api/orchestration/shells",
+            "/health?/api/orchestration/shell",
+        ] {
+            assert_eq!(get(path), Err(TOO_LARGE.into()), "{path}");
+        }
     }
 
     /// A one-shot server on loopback that records the request and answers `reply`.
@@ -2371,64 +2180,71 @@ mod tests {
     }
 
     /// Runs the adoption check against a server that lists the threads `listed` at sequence 7
-    /// and knows each of `threads` (ID, sequence, projection) by its ID. It started on
-    /// 2 December 2026. It answers as every release does: no request may carry a header or path
-    /// that one release names otherwise than the next.
+    /// and knows each of `threads` (ID, sequence, projection) by its ID.
     fn adoption_of(
         listed: Value,
         threads: Vec<(&str, u64, Value)>,
     ) -> (Result<AdoptionCheck, String>, Vec<String>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
-            unreachable!()
-        };
-        let shell = json!({"kind":"snapshot","snapshot":
-            {"snapshotSequence":7,"threads":listed,"archivedThreads":[]}});
+        let shell = json!({"snapshotSequence":7,"threads":listed,"archivedThreads":[]});
         let windows: BTreeMap<String, Value> = threads
             .into_iter()
             .map(|(id, sequence, projection)| {
                 let window = json!({"kind":"snapshot","snapshotSequence":sequence,
                     "projection":projection});
-                (id.to_owned(), window)
+                (format!("thread {id}"), window)
             })
             .collect();
+        adoption_answered(move |read| match read {
+            "shell" => (200, shell.to_string()),
+            thread => windows
+                .get(thread)
+                .map_or((404, String::new()), |window| (200, window.to_string())),
+        })
+    }
+
+    /// Runs the adoption check against a server that started on 2 December 2026 and gives each read, `shell` or
+    /// `thread <id>`, the status and body `answer` returns.
+    fn adoption_answered(
+        answer: impl Fn(&str) -> (u16, String) + Send + 'static,
+    ) -> (Result<AdoptionCheck, String>, Vec<String>) {
         let reads = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&reads);
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut reader = BufReader::new(stream.unwrap());
-                let mut request = String::new();
-                while !request.ends_with("\r\n\r\n") {
-                    assert_ne!(reader.read_line(&mut request).unwrap(), 0);
-                }
-                assert!(request.starts_with("GET /ws?orchestrationProtocol=2 "));
-                assert!(!request.contains("Orchestration-Protocol"));
-                assert!(request.contains("Authorization: Bearer synthetic-token\r\n"));
-                let upgrade = b"HTTP/1.1 101 Switching Protocols\r\n\r\n";
-                reader.get_mut().write_all(upgrade).unwrap();
-                let call: Value = serde_json::from_str(&read_ws_text(&mut reader)).unwrap();
-                let (read, item) = if call["tag"] == "orchestration.subscribeShell" {
-                    ("shell".to_owned(), Some(&shell))
-                } else {
-                    assert_eq!(call["tag"], "orchestration.subscribeThread");
-                    assert_eq!(call["payload"]["acceptBoundedSnapshot"], true);
-                    let id = call["payload"]["threadId"].as_str().unwrap();
-                    (format!("thread {id}"), windows.get(id))
-                };
-                seen.lock().unwrap().push(read);
-                let answer = match item {
-                    Some(item) => json!({"_tag":"Chunk","requestId":"1","values":[item]}),
-                    None => json!({"_tag":"Exit","requestId":"1","exit":{"_tag":"Failure","cause":[
-                        {"_tag":"Fail","error":{"_tag":"OrchestrationV2GetThreadProjectionError",
-                         "threadId":"x","message":"Thread x does not exist."}}]}}),
-                };
-                send_ws_text(reader.get_mut(), &answer.to_string());
-            }
+        let (at, _) = serve_http(move |request| {
+            assert!(request.contains("\r\nAuthorization: Bearer synthetic-token\r\n"));
+            assert!(request.contains("\r\nX-Conn-Orchestration-Protocol: 2\r\n"));
+            let path = request
+                .strip_prefix("GET /api/orchestration/")
+                .and_then(|rest| rest.split_once(" HTTP/1.0\r\n"))
+                .unwrap()
+                .0;
+            let read = if path == "shell" {
+                path.to_owned()
+            } else {
+                let id = path
+                    .strip_prefix("threads/")
+                    .and_then(|rest| rest.strip_suffix("?bounded=1"))
+                    .unwrap();
+                format!("thread {}", decoded(id))
+            };
+            seen.lock().unwrap().push(read.clone());
+            answer(&read)
         });
         let started = "2026-12-02T00:00:00Z".parse().unwrap();
         let result = idle_for_adoption(at, "synthetic-token", started);
         let reads = reads.lock().unwrap().clone();
         (result, reads)
+    }
+
+    /// A path segment as the server reads it. It must be one segment without a query.
+    fn decoded(segment: &str) -> String {
+        assert!(!segment.contains(['/', '?', '#', ' ']), "{segment}");
+        let mut parts = segment.split('%');
+        let mut out = parts.next().unwrap().as_bytes().to_vec();
+        for part in parts {
+            out.push(u8::from_str_radix(&part[..2], 16).unwrap());
+            out.extend_from_slice(&part.as_bytes()[2..]);
+        }
+        String::from_utf8(out).unwrap()
     }
 
     /// A thread whose active provider thread names the session `current`.
@@ -2468,6 +2284,39 @@ mod tests {
             adoption_of(listed, vec![]).0,
             Err("conn.activity_unavailable".into())
         );
+    }
+
+    #[test]
+    fn adoption_takes_only_an_unlisted_child_for_gone() {
+        let entry = json!({"taskId": "t1", "kind": "subagent", "childThreadId": "child"});
+        let check = |refused: &'static str, status: u16, body: &'static str| {
+            let shell = json!({"snapshotSequence":7,"threads":[listing(entry.clone())],
+                "archivedThreads":[]});
+            let parent = projection("parent", &[], &["completed"]);
+            let window = json!({"kind":"snapshot","snapshotSequence":7,"projection":parent});
+            adoption_answered(move |read| match read {
+                read if read == refused => (status, body.to_owned()),
+                "shell" => (200, shell.to_string()),
+                "thread parent" => (200, window.to_string()),
+                other => panic!("unexpected read {other}"),
+            })
+        };
+        let (gone, reads) = check("thread child", 404, "");
+        assert_eq!(gone, Ok(AdoptionCheck::Idle));
+        assert_eq!(reads, ["shell", "thread child", "thread parent", "shell"]);
+        let unavailable = Err("conn.activity_unavailable".to_owned());
+        for read in ["shell", "thread parent"] {
+            assert_eq!(check(read, 404, "").0, unavailable, "{read}");
+        }
+        for read in ["shell", "thread parent", "thread child"] {
+            for status in [400, 401, 403, 500, 503] {
+                let refused = check(read, status, "synthetic-private").0;
+                assert_eq!(refused, unavailable, "{read} {status}");
+            }
+            for body in ["", "synthetic-private", "{}", "[]"] {
+                assert_eq!(check(read, 200, body).0, unavailable, "{read} {body}");
+            }
+        }
     }
 
     #[test]
@@ -2820,7 +2669,7 @@ mod tests {
         drop(listener);
         assert_eq!(
             idle_for_adoption(at, "synthetic-token", chrono::Utc::now()),
-            Err("conn.activity_no_answer".into())
+            Err("conn.activity_unavailable".into())
         );
     }
 

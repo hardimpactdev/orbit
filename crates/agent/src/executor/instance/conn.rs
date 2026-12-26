@@ -2080,7 +2080,7 @@ pub fn session_revoke(ctx: &Context, params: &Value) -> Result<Value, String> {
 
 /// Issues a short-lived `orchestration:read` session on a running Instance's Conn Server, checks whether any enabled
 /// host-installed agent CLI still reports `installed != true` (or `force` after runtime CLI publication), triggers a
-/// non-disruptive `server.refreshProviders` RPC only when needed, and immediately logs out the temporary session.
+/// non-disruptive provider refresh only when needed, and immediately logs out the temporary session.
 pub(super) fn refresh_providers_if_needed(
     s: &roles::Settings,
     project: &str,
