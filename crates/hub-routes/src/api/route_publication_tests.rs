@@ -1754,7 +1754,7 @@ fn a_failed_token_rotation_keeps_the_token_and_can_be_retried() {
         }
         answer(kind, params)
     });
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
