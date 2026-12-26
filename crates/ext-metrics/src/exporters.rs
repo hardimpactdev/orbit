@@ -94,14 +94,21 @@ impl Exporter {
                     "--docker_only=true".into(),
                 ],
                 HostInspection::Cgroups,
-                ["/sys", "/var/run/docker.sock", "/var/lib/docker"]
-                    .into_iter()
-                    .map(|path| DockerVolume {
-                        source: path.into(),
-                        target: path.into(),
-                        read_only: true,
-                    })
-                    .collect(),
+                // A Docker that keeps its images in containerd, as a new installation does, names a container's
+                // layers only there. Without its socket cAdvisor registers no Docker containers at all.
+                [
+                    "/sys",
+                    "/var/run/docker.sock",
+                    "/var/lib/docker",
+                    "/run/containerd",
+                ]
+                .into_iter()
+                .map(|path| DockerVolume {
+                    source: path.into(),
+                    target: path.into(),
+                    read_only: true,
+                })
+                .collect(),
                 // cAdvisor's image healthcheck.sh probes localhost, which refuses connections when
                 // listening only on the node's private WireGuard address.
                 Some(vec![
@@ -888,6 +895,20 @@ mod tests {
         );
         assert_eq!(cadvisor.ports, []);
         assert!(cadvisor.health_check.is_none());
+        // Every path is only read. Docker's containers are found through its socket and containerd's.
+        assert_eq!(
+            cadvisor
+                .volumes
+                .iter()
+                .map(|volume| (volume.source.as_str(), volume.read_only))
+                .collect::<Vec<_>>(),
+            [
+                ("/sys", true),
+                ("/var/run/docker.sock", true),
+                ("/var/lib/docker", true),
+                ("/run/containerd", true),
+            ]
+        );
         let startup = cadvisor.startup.expect("cadvisor startup");
         assert!(startup.host_network);
         assert_eq!(startup.host_inspection, Some(HostInspection::Cgroups));
