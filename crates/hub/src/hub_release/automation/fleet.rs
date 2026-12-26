@@ -679,6 +679,36 @@ fn until_due(due: DateTime<Utc>, now: DateTime<Utc>) -> Option<Duration> {
     (now < due).then(|| (due - now).to_std().unwrap_or_default())
 }
 
+/// Only skip a whole retry when every target refused for active orders and still
+/// has a delivery outstanding. A restarted Hub can lose the waiter, but the
+/// agent acknowledges the delivery only after publishing its receipt.
+async fn active_order_wait(app_state: &AppState, rollout: &Rollout) -> Option<Duration> {
+    let last = rollout.attempts.last()?;
+    // Anchor the limit to durable history, never to the latest check or Hub boot.
+    let limit = rollout.attempts.first()?.finished_at + orbit_proto::instance_check::CHECK_BUDGET;
+    if Utc::now() >= limit
+        || last.nodes.values().any(|node| {
+            node.error_code != BUSY_SWAP || node.busy_reason.as_deref() != Some(ACTIVE_ORDERS)
+        })
+        || app_state.nats.connection_state() != async_nats::connection::State::Connected
+    {
+        return None;
+    }
+    let counts = futures::future::join_all(
+        last.nodes
+            .keys()
+            .map(|name| app_state.bus.unfinished_orders(name)),
+    )
+    .await;
+    if counts
+        .into_iter()
+        .all(|count| matches!(count, Ok((_, 1..))))
+    {
+        return until_due(limit, Utc::now()).map(|left| left.min(ACTIVE_ORDER_RETRY_DELAY));
+    }
+    None
+}
+
 /// Retries a deferred busy-swap attempt for the same target once it is due. `None` when there is
 /// no such attempt, a newer target superseded it, or its pins or nodes changed: the caller then
 /// starts a fresh attempt.
@@ -707,6 +737,9 @@ async fn retry(
     if !deferred.is_busy_swap_deferred() {
         return Ok(None);
     }
+    // Read the broker outside the admission transaction. Pins, eligibility and
+    // an already admitted retry still take precedence over this hint.
+    let order_wait = active_order_wait(app_state, deferred).await;
     let attempt = deferred.attempts.len();
     let key = format!(
         "auto-release:{hub_sha}:{}:retry-{attempt}",
@@ -747,6 +780,9 @@ async fn retry(
         let Some(targets) = retry_targets(app_state, deferred, agent_sha).await? else {
             return Ok(None);
         };
+        if let Some(wait) = order_wait {
+            return Ok(Some(Work::RetryFleet(Instant::now() + wait)));
+        }
         // Automatic convergence is never full: each node reconciles only its drifted roles.
         let admitted = converge::admit_fleet(app_state, &targets, &[], None).await?;
         idb::store(
