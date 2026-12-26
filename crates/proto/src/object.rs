@@ -59,6 +59,10 @@ pub fn meta_subject(bucket: &str, name: &str) -> String {
 /// With `batch`, `nats-server` answers with up to `batch` chunks, stopping once `max_bytes` are sent, and then a
 /// `204 EOB` that says how many chunks are left. The Gateway caps both. Without `batch`, the Gateway answers with one
 /// chunk under [`SEQ_HEADER`]. In both cases it refuses or ends a read itself with [`STATUS_HEADER`].
+///
+/// `inbox` is where `nats-server` sends a window, a subject in the node's own inbox. What the Gateway answers itself goes
+/// to the request's reply subject, and so does a window without `inbox`. The two differ once a request crosses NATS
+/// accounts: the Gateway then sees a reply subject of the server's own (`_R_.`), which a direct get refuses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadRequest {
     pub name: String,
@@ -67,6 +71,8 @@ pub struct ReadRequest {
     pub batch: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<String>,
 }
 
 /// The window a [`Reader`] asks for: at most this many chunks and bytes in flight to the node.
@@ -402,14 +408,15 @@ impl Reader {
 
     async fn request(&self) -> Result<Window, ReadError> {
         let failed = |e: &dyn std::fmt::Display| ReadError::Failed(e.to_string());
+        let inbox = self.client.new_inbox();
         let request = serde_json::to_vec(&ReadRequest {
             name: self.name.clone(),
             after: self.after,
             batch: Some(WINDOW_CHUNKS),
             max_bytes: Some(WINDOW_BYTES),
+            inbox: Some(inbox.clone()),
         })
         .map_err(|e| failed(&e))?;
-        let inbox = self.client.new_inbox();
         let messages = self
             .client
             .subscribe(inbox.clone())
@@ -500,6 +507,7 @@ mod tests {
             after: 7,
             batch: None,
             max_bytes: None,
+            inbox: None,
         };
         assert_eq!(serde_json::to_string(&request).unwrap(), single);
         assert_eq!(
@@ -517,6 +525,19 @@ mod tests {
             r#"{"name":"dump","after":7,"batch":8,"max_bytes":4194304}"#
         );
         assert_eq!(serde_json::from_str::<ReadRequest>(&json).unwrap(), window);
+        let addressed = ReadRequest {
+            inbox: Some("_INBOX.n1.x".into()),
+            ..window
+        };
+        let json = serde_json::to_string(&addressed).unwrap();
+        assert_eq!(
+            json,
+            r#"{"name":"dump","after":7,"batch":8,"max_bytes":4194304,"inbox":"_INBOX.n1.x"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ReadRequest>(&json).unwrap(),
+            addressed
+        );
     }
 
     #[test]
@@ -567,16 +588,27 @@ mod tests {
             .unwrap()
     }
 
+    /// The read request as a Gateway from before `inbox` knows it.
+    #[derive(Deserialize)]
+    struct ReplyOnlyRequest {
+        name: String,
+        after: u64,
+        batch: Option<u32>,
+        max_bytes: Option<u64>,
+    }
+
     /// Answers node `n1`'s read requests with `answer`, which gets each request and its reply subject.
-    async fn relay<F: Future<Output = ()> + Send>(
+    async fn relay<R: serde::de::DeserializeOwned + Send, F: Future<Output = ()> + Send>(
         client: &async_nats::Client,
-        answer: impl Fn(async_nats::Client, ReadRequest, async_nats::Subject) -> F + Send + 'static,
+        answer: impl Fn(async_nats::Client, R, async_nats::Subject) -> F + Send + 'static,
     ) -> tokio::task::JoinHandle<()> {
         let mut requests = client
             .subscribe(crate::subject::object_read("orbit", "n1"))
             .await
             .unwrap();
-        client.flush().await.unwrap();
+        // A flush only writes the subscription out. This answer comes after the server took it, so a request on another
+        // connection finds the relay.
+        client.request("nobody", "".into()).await.unwrap_err();
         let client = client.clone();
         tokio::spawn(async move {
             while let Some(message) = requests.next().await {
@@ -608,7 +640,8 @@ mod tests {
     }
 
     /// Against `nats-server`'s own direct get answers: an object of several windows arrives whole with one request per
-    /// window, a missing object is an error, and an empty object or a cursor past the end is a clean end.
+    /// window, a missing object is an error, and an empty object or a cursor past the end is a clean end. The relay is
+    /// one from before `inbox`: it ignores the member and has the chunks sent to the reply subject.
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
     async fn live_nats_a_reader_pages_through_windows_and_tells_missing_from_ended() {
@@ -637,7 +670,7 @@ mod tests {
         store.put("empty", &mut &[][..]).await.unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
         let seen = requests.clone();
-        relay(&hub, move |client, request, inbox| {
+        relay(&hub, move |client, request: ReplyOnlyRequest, inbox| {
             let (store, bucket) = (store.clone(), bucket.clone());
             seen.fetch_add(1, Ordering::Relaxed);
             async move {
@@ -700,7 +733,9 @@ mod tests {
         failed(reader(&client, "dump").next().await);
 
         let hub = async_nats::connect(&nats.url).await.unwrap();
-        relay(&hub, |client, _, inbox| async move {
+        relay(&hub, |client, request: ReadRequest, inbox| async move {
+            // The reader names the inbox it listens on.
+            assert_eq!(request.inbox.as_deref(), Some(inbox.as_str()));
             send(&client, inbox, (NATS_SEQUENCE, "3")).await;
         })
         .await;
@@ -726,16 +761,19 @@ mod tests {
     async fn live_nats_a_reader_takes_single_chunks_from_an_older_gateway() {
         let nats = test_nats::DisposableNats::start().await;
         let hub = async_nats::connect(&nats.url).await.unwrap();
-        relay(&hub, |client, request, inbox| async move {
-            let header = match (request.name.as_str(), request.after) {
-                ("dump", 0) => (SEQ_HEADER, "4"),
-                ("dump", 4) => (SEQ_HEADER, "6"),
-                ("dump", 6) | ("empty", 0) => (STATUS_HEADER, END),
-                ("broken", 0) => (STATUS_HEADER, FAILED),
-                _ => (STATUS_HEADER, MISSING),
-            };
-            send(&client, inbox, header).await;
-        })
+        relay(
+            &hub,
+            |client, request: ReplyOnlyRequest, inbox| async move {
+                let header = match (request.name.as_str(), request.after) {
+                    ("dump", 0) => (SEQ_HEADER, "4"),
+                    ("dump", 4) => (SEQ_HEADER, "6"),
+                    ("dump", 6) | ("empty", 0) => (STATUS_HEADER, END),
+                    ("broken", 0) => (STATUS_HEADER, FAILED),
+                    _ => (STATUS_HEADER, MISSING),
+                };
+                send(&client, inbox, header).await;
+            },
+        )
         .await;
         let client = node(&nats).await;
         assert_eq!(
