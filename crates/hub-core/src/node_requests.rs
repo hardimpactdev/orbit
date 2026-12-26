@@ -16,7 +16,16 @@ pub struct NodeRequest {
     pub reply: NodeReply,
 }
 
-/// A single response to the validated inbox. Only this module can choose its destination.
+/// The longest protocol line `nats-server` takes (its default `max_control_line`, which Orbit's brokers keep). It closes
+/// the connection a longer one arrives on, and the Gateway's is shared.
+const MAX_CONTROL_LINE: usize = 4096;
+
+fn direct_get_subject(stream: &str) -> String {
+    format!("$JS.API.DIRECT.GET.{stream}")
+}
+
+/// A single response to the validated inbox. Only this module can choose its destination, except for a direct get
+/// ([`NodeReply::direct_get_to`]).
 pub struct NodeReply {
     client: Client,
     inbox: Subject,
@@ -27,18 +36,31 @@ impl NodeReply {
         Ok(self.client.publish(self.inbox, payload).await?)
     }
 
-    /// Has `nats-server` answer on the inbox itself, with stored messages of `stream` that the direct get `request`
-    /// names. The caller must have checked that the node may read them.
-    pub async fn direct_get(
+    pub fn inbox(&self) -> &str {
+        &self.inbox
+    }
+
+    /// Whether the line that publishes a direct get on `stream` for `target` stays within [`MAX_CONTROL_LINE`], whatever
+    /// the size of its payload.
+    pub fn direct_get_fits(target: &str, stream: &str) -> bool {
+        let subject = direct_get_subject(stream);
+        format!("PUB {subject} {target} {}\r\n", u64::MAX).len() <= MAX_CONTROL_LINE
+    }
+
+    /// Has `nats-server` itself send `target` the stored messages of `stream` that the direct get `request` names. The
+    /// caller must have checked that the node may read them, that `target` is in its own inbox ([`subject::own_inbox`])
+    /// and that the request fits ([`Self::direct_get_fits`]).
+    pub async fn direct_get_to(
         &self,
+        target: &str,
         stream: &str,
         request: &impl serde::Serialize,
     ) -> anyhow::Result<()> {
         Ok(self
             .client
             .publish_with_reply(
-                format!("$JS.API.DIRECT.GET.{stream}"),
-                self.inbox.clone(),
+                direct_get_subject(stream),
+                target.to_owned(),
                 serde_json::to_vec(request)?.into(),
             )
             .await?)
@@ -174,6 +196,20 @@ pub fn test_message(subject: String, reply: Option<&str>, payload: Vec<u8>) -> M
         status: None,
         description: None,
         length: 0,
+    }
+}
+
+/// A request that skipped the inbox check of [`NodeRequests`].
+#[cfg(test)]
+pub(crate) fn unchecked(client: &Client, node: &str, reply: &str, payload: Vec<u8>) -> NodeRequest {
+    NodeRequest {
+        node: node.to_owned(),
+        payload: payload.into(),
+        headers: None,
+        reply: NodeReply {
+            client: client.clone(),
+            inbox: reply.to_owned().into(),
+        },
     }
 }
 

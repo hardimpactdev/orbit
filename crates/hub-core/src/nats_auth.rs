@@ -1424,6 +1424,7 @@ mod unit_tests {
             after: 0,
             batch: Some(8),
             max_bytes: None,
+            inbox: None,
         })
         .unwrap();
         client
