@@ -802,6 +802,21 @@ async fn apply(
     }
     let mut rebind = rebind;
     out["status"] = json!("converged");
+    let log_phase = |phase: &str, start: Instant, result: &JobResult| {
+        let error = result.as_ref().err();
+        let receipt = result.as_ref().ok();
+        tracing::info!(
+            operation = ?super::current_operation(),
+            node = %target.node,
+            phase,
+            duration_ms = start.elapsed().as_millis() as u64,
+            error_code = error.map(JobError::code),
+            busy_reason = error.and_then(busy_reason),
+            host_station_error = receipt.and_then(|r| r["host_station_error"].as_str()),
+            host_station_problem = receipt.and_then(|r| r["host_station_problem"].as_str()),
+            "node.converge phase"
+        );
+    };
     if work.has_node_work() {
         let mut params = role_params(
             target,
@@ -841,6 +856,7 @@ async fn apply(
         if let Some(broker) = broker_params(state, &target.node, &work.roles).await? {
             params["nats"] = broker;
         }
+        let start = Instant::now();
         let res = send_order(
             state,
             &target.node,
@@ -848,7 +864,9 @@ async fn apply(
             params,
             orders.roles,
         )
-        .await?;
+        .await;
+        log_phase(action::NODE_CONVERGE, start, &res);
+        let res = res?;
         record_converge_receipt(state, &target.node, &res);
         record_node_outcome(target, &res, &mut out, ws_activation).await?;
         // The roles may have made or removed the bridge: compare with the state the agent answered.
@@ -881,7 +899,10 @@ async fn apply(
     if !work.tools.is_empty() {
         let ids: Vec<i64> = work.tools.iter().map(|t| t.id).collect();
         let tools = tools::tools_by_id(&target.node, &ids).await?;
-        out["tools"] = tools::converge_tools(state, &target.node, &tools, orders.tools).await?;
+        let start = Instant::now();
+        let result = tools::converge_tools(state, &target.node, &tools, orders.tools).await;
+        log_phase(action::TOOL_CONVERGE, start, &result);
+        out["tools"] = result?;
     }
     out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
