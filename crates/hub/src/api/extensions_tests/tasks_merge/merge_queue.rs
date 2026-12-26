@@ -270,6 +270,39 @@ async fn merge_transport_failure_leaves_the_head_eligible() {
 }
 
 #[tokio::test]
+async fn queue_state_error_records_redacted_details_without_a_merge_or_hold() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = published(&s, &github).await;
+        github.lock().unwrap().queue_reply = Some(json!({
+            "data":{"node":{"headRefOid":HEAD,"mergeQueue":null,"mergeQueueEntry":null}},
+            "errors":[{"type":"FORBIDDEN","message":format!("Queue hidden. Authorization: Bearer {TOKEN}")}]
+        }));
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
+        let op = run(&app, &*queue, task, 61).await;
+        assert_eq!(op.error_code.as_deref(), Some("tasks.pr_merge.github"));
+        no_writes(&github);
+        assert_eq!(admission_refusal(&s, task).await, Value::Null);
+        assert_eq!(op.result, Some(json!({
+            "mutation":"queue_state", "reason":"queue_state_failed",
+            "graphql_type":"FORBIDDEN", "graphql_message":"Queue hidden. Authorization: [REDACTED]"
+        })));
+        assert_operations_hold_none_of(&[TOKEN]).await;
+        {
+            let mut github = github.lock().unwrap();
+            github.queue_reply = None;
+            github.no_merge_queue = false;
+        }
+        assert_eq!(tick_operation(&app, task).await.status, db::Status::Succeeded);
+        assert_eq!(enqueues(&github), [61]);
+        assert!(merges(&github).is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn enqueue_refusal_records_only_bounded_redacted_diagnostics() {
     let github = MockGitHub::default();
     let app = merge_app(Arc::clone(&github));

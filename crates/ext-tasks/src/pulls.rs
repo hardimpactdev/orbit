@@ -19,8 +19,8 @@ use orbit_extension::{
 use orbit_proto::instance_check::Commit;
 
 use crate::github::{
-    CheckRun, CommitStatus, DraftState, Error, PullRequest, QueueState, Refresh, RepositoryClient,
-    RequiredCheck,
+    CheckRun, CommitStatus, DraftState, Error, PullRequest, QueueError, QueueState, Refresh,
+    RepositoryClient, RequiredCheck,
 };
 
 mod reactive;
@@ -170,14 +170,7 @@ impl TaskMergeQueue for PullRequestReactions {
             let pull = repository.pull(number).await?;
             let head =
                 Commit::parse(&pull.head.sha).ok_or_else(|| github_error(Error::Response))?;
-            if queue_state(&repository, &pull, &head).await? == QueueState::Queued {
-                repository
-                    .github
-                    .dequeue(&pull.node_id)
-                    .await
-                    .map_err(github_error)?;
-            }
-            Ok(())
+            withdraw(&repository, &pull, &head).await
         })
     }
 
@@ -838,9 +831,21 @@ pub(super) async fn queue_state(
 ) -> HostResult<QueueState> {
     repository
         .github
-        .queue_state(&pull.node_id, head.as_str())
+        .queue_state_detailed(&pull.node_id, head.as_str())
         .await
-        .map_err(github_error)
+        .map_err(|failure| mutation_error("queue_state", failure))
+}
+
+/// Takes the pull request out of GitHub's merge queue, if it is queued on `head`.
+async fn withdraw(repository: &Repository, pull: &PullRequest, head: &Commit) -> HostResult<()> {
+    if queue_state(repository, pull, head).await? == QueueState::Queued {
+        repository
+            .github
+            .dequeue_detailed(&pull.node_id)
+            .await
+            .map_err(|failure| mutation_error("dequeue", failure))?;
+    }
+    Ok(())
 }
 
 async fn default_branch(host: &dyn Host, project: i64) -> HostResult<Option<String>> {
@@ -932,19 +937,25 @@ async fn enqueue(
             ) {
                 return Err(merge_queue_unavailable());
             }
-            Err(github_error(failure.error).with_details(serde_json::json!({
-                "mutation": "enqueue", "reason": "enqueue_refused",
-                "graphql_type": failure.kind, "graphql_message": failure.message,
-            })))
+            Err(mutation_error("enqueue", failure))
         }
-        Err(failure) => Err(mutation_error("enqueue", failure.error)),
+        Err(failure) => Err(mutation_error("enqueue", failure)),
     }
 }
 
-fn mutation_error(mutation: &str, error: Error) -> Refusal {
+fn mutation_error(mutation: &str, failure: impl Into<QueueError>) -> Refusal {
     use serde_json::json;
 
-    let mut details = match error {
+    let failure = failure.into();
+    let mut details = match failure.error {
+        Error::GraphQl => {
+            let reason = match mutation {
+                "queue_state" => "queue_state_failed",
+                "dequeue" => "dequeue_refused",
+                _ => "enqueue_refused",
+            };
+            json!({"reason": reason, "graphql_type": failure.kind, "graphql_message": failure.message})
+        }
         Error::Http(status) => {
             let reason = if mutation == "direct_merge" && status == StatusCode::CONFLICT {
                 "head_changed"
@@ -959,7 +970,7 @@ fn mutation_error(mutation: &str, error: Error) -> Refusal {
         _ => json!({"reason": "other"}),
     };
     details["mutation"] = mutation.into();
-    github_error(error).with_details(details)
+    github_error(failure.error).with_details(details)
 }
 
 /// The merge queue never admits a conflicted pull request. Tasks resolves the conflict in its own round, which a signed

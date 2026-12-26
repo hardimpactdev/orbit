@@ -12,12 +12,12 @@ use orbit_extension::{
 use orbit_proto::instance_check::Commit;
 
 use super::{
-    QueueState, Repository, TASKS, connected_repository, enabled, github_error, queue_state,
+    Repository, TASKS, connected_repository, enabled,
     repairs::{self, Shared},
-    resolve_services, state,
+    resolve_services, state, withdraw,
 };
 use crate::{
-    github::{CheckRun, CommitStatus, PullRequest},
+    github::{CheckRun, CommitStatus},
     model::HoldReason,
     problem::{self, Decision},
 };
@@ -712,18 +712,6 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
     )
     .await?;
     Ok(admission == FeedbackAdmission::Recorded)
-}
-
-/// Takes the pull request out of GitHub's merge queue, if it is queued on `head`.
-async fn withdraw(repository: &Repository, pull: &PullRequest, head: &Commit) -> HostResult<()> {
-    if queue_state(repository, pull, head).await? == QueueState::Queued {
-        repository
-            .github
-            .dequeue(&pull.node_id)
-            .await
-            .map_err(github_error)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
