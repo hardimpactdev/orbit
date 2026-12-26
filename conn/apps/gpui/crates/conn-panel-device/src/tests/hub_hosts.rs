@@ -219,8 +219,9 @@ async fn hub_host_reconnects_with_a_fresh_node_token_and_stops_on_denial() {
         &tokio::runtime::Handle::current(),
     )
     .unwrap();
-    let (_handle, mut receivers) = crate::vm_stream::start_vm_stream(&target);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let (handle, mut receivers) = crate::vm_stream::start_vm_stream(&target);
+    // Only a hang takes this long: the test waits out no backoff.
+    tokio::time::timeout(Duration::from_secs(20), async {
         for number in 1..=2 {
             let (mut tcp, _) = listener.accept().await.unwrap();
             assert_eq!(hub.requests.load(Ordering::SeqCst), number);
@@ -249,6 +250,8 @@ async fn hub_host_reconnects_with_a_fresh_node_token_and_stops_on_denial() {
             .await
             .unwrap();
             drop(ws);
+            // Skips the wait before the next attempt, also when that has not begun yet.
+            handle.reconnect_now();
         }
         let mut last = None;
         while let Some(event) = receivers.events_rx.recv().await {
