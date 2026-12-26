@@ -191,7 +191,7 @@
       "proofs/offline/app.test.ts": {"gateway": 1},
       "proofs/offline/fixtures.test.ts": {"gateway": 1},
       "proofs/offline/primitives.test.ts": {"gateway": 1},
-      "proofs/offline/world.test.ts": {"gateway": 8},
+      "proofs/offline/world.test.ts": {"gateway": 9},
       "proofs/process/attachments.test.ts": {"gateway": 1},
       "proofs/realtime/broker.test.ts": {"gateway": 37},
       "proofs/route/ingress.test.ts": {"gateway": 1},

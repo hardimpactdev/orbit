@@ -644,12 +644,25 @@ async function resume(w: World) {
 export const losetup = (which = Bun.which, exists = existsSync) =>
   which("losetup") ?? ["/usr/sbin/losetup", "/sbin/losetup"].find((path) => exists(path)) ?? "losetup";
 
+// Incus goes on with what an interrupted client asked for. Beside it a delete fails, or misses
+// what is made next. A guest command does not matter: it ends with its guest.
+async function unfinished(w: World, run: (...args: string[]) => Promise<string>) {
+  // The client prints nothing at all when there is none.
+  const { pending = [], running = [] } = JSON.parse((await run("query", scoped("/1.0/operations?recursion=1"))) || "{}");
+  return [...pending, ...running].some((op: any) => op.class === "task" && JSON.stringify(op.resources).includes(w.id));
+}
+
+// The second attempt is for a teardown that ran beside this one until its own run was killed.
+export async function down(w: World, run: (...args: string[]) => Promise<string> = incusAsync, host = command) {
+  const attempt = async () => {
+    await until("Incus operations of " + w.id, 180, async () => !(await unfinished(w, run)));
+    await teardown(w, run, host);
+  };
+  await attempt().catch(attempt);
+}
+
 // Only delete tagged resources. The initial state predates even the first create.
-export async function down(
-  w: World,
-  run: (...args: string[]) => Promise<string> = incusAsync,
-  host = command,
-) {
+async function teardown(w: World, run: (...args: string[]) => Promise<string>, host: typeof command) {
   const errors: unknown[] = [];
   if (w.runner_forwarding) {
     try {

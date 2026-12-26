@@ -158,6 +158,8 @@ test("partial cleanup requires ownership, attempts remaining resources and repor
   const calls: string[][] = [];
   const [volume] = allVolumes(w).map((v) => v.volume);
   async function run(...args: string[]) {
+    // What the client prints on an idle host.
+    if (args[1]?.startsWith("/1.0/operations")) return "";
     if (args[0] === "query")
       return JSON.stringify([
         owned,
@@ -171,12 +173,38 @@ test("partial cleanup requires ownership, attempts remaining resources and repor
     return "";
   }
   await expect(down(w, run, () => "")).rejects.toThrow("incomplete");
-  expect(calls[0]).toEqual(["delete", w.id + "-gateway", "--force"]);
-  expect(calls.slice(1).toSorted()).toEqual([
-    ["network", "delete", w.id],
-    ["storage", "delete", w.id],
-    ["storage", "volume", "delete", w.id, volume],
-  ]);
+  // Both attempts go past the guest that stays.
+  expect(calls).toHaveLength(8);
+  for (const attempt of [calls.slice(0, 4), calls.slice(4)]) {
+    expect(attempt[0]).toEqual(["delete", w.id + "-gateway", "--force"]);
+    expect(attempt.slice(1).toSorted()).toEqual([
+      ["network", "delete", w.id],
+      ["storage", "delete", w.id],
+      ["storage", "volume", "delete", w.id, volume],
+    ]);
+  }
+});
+
+test("teardown waits for what an interrupted client left running in Incus", async () => {
+  const guest = w.id + "-gateway";
+  const task = (id: string) => ({ class: "task", resources: { instances: ["/1.0/instances/" + id] } });
+  // The clone still runs, then its start, and other work never matters.
+  const others = [task(guest.replace(w.id, "opffffffffffff")), { ...task(guest), class: "websocket" }];
+  const answers = [{ running: [task(guest), ...others] }, { pending: [task(guest)] }, { running: others, success: [task(guest)] }];
+  const calls: string[] = [];
+  await down(
+    w,
+    async (...args) => {
+      if (args[1]?.startsWith("/1.0/operations")) return JSON.stringify(answers.shift());
+      if (args[0] === "query")
+        return JSON.stringify(args[1].startsWith("/1.0/instances") ? [{ name: guest, config: { "user.proof": w.id } }] : []);
+      expect(answers).toEqual([]);
+      calls.push(args.join(" "));
+      return "";
+    },
+    () => "",
+  );
+  expect(calls).toEqual([`delete ${guest} --force`]);
 });
 
 test("runner forwarding is scoped to the new bridge and unwinds a partial up", async () => {
@@ -665,6 +693,7 @@ test("a run selects proofs by topology, world and name", () => {
     selected: { app: catalog.app },
     base: 2,
     slots: undefined,
+    rustLive: false,
     out: "/x",
   });
   for (const name of ["a", "control"]) expect(picked("--world", name)).toEqual(control);
