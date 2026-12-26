@@ -348,10 +348,13 @@ impl DevicePanel {
         let capture = &self.vm.capture;
         CaptureGate {
             in_key_window: self.vm.in_key_window,
-            showing: self.screen_visible && self.vm.selected.is_some(),
+            showing: self.vm.shown.is_some(),
             raw_input: self.vm_raw_input(),
             accessibility: capture.permission.accessibility,
-            connected: matches!(self.vm.status, VmStatus::Connected),
+            connected: self
+                .vm
+                .shown_session()
+                .is_some_and(|session| session.status == VmStatus::Connected),
             epoch: self.vm_epoch().is_some(),
             latched: capture.latched || capture.control.is_latched(),
             refused: capture.refused,
@@ -360,7 +363,10 @@ impl DevicePanel {
 
     /// Whether the helper replays raw input.
     pub(super) fn vm_raw_input(&self) -> bool {
-        self.vm.hello.is_some_and(|hello| hello.raw_input)
+        self.vm
+            .shown_session()
+            .and_then(|session| session.hello)
+            .is_some_and(|hello| hello.raw_input)
     }
 
     /// Starts or ends capture to match the view, and blocks input while no frame of the
@@ -373,14 +379,14 @@ impl DevicePanel {
                     self.vm.capture.on = true;
                     self.vm.capture.forget_input();
                     if let Some(reason) = self.vm.capture.refused_note.take()
-                        && self.vm.note.as_ref() == Some(&reason)
+                        && let Some(session) = self.vm.shown_session_mut()
                     {
-                        self.vm.note = None;
+                        session.note.take_if(|note| *note == reason);
                     }
                 }
                 Err(reason) => {
                     self.vm.capture.refused = true;
-                    self.vm.note = Some(reason.clone());
+                    self.vm_set_note(reason.clone());
                     self.vm.capture.refused_note = Some(reason);
                 }
             }
@@ -401,10 +407,24 @@ impl DevicePanel {
         self.vm.capture.on = false;
         self.vm.capture.forget_input();
         // `release_all` drops what waits too; the writes keep their places for late answers.
-        self.vm.pastes.cancel_all();
+        self.vm_cancel_pastes();
         // A focus loss already released everything.
         if exit == Exit::Release && self.vm.in_key_window {
             self.vm_send_release(ScreenClientMessage::ReleaseAll);
+        }
+    }
+
+    /// The shown session leaves the screen: capture ends with it, and its park or close releases
+    /// everything. The next session's own frame starts capture again.
+    pub(super) fn vm_capture_leave(&mut self) {
+        if self.vm.capture.on {
+            self.vm_capture_off(Exit::Released);
+        }
+    }
+
+    fn vm_cancel_pastes(&mut self) {
+        if let Some(session) = self.vm.shown_session_mut() {
+            session.pastes.cancel_all();
         }
     }
 
@@ -577,7 +597,7 @@ impl DevicePanel {
         }
         self.vm.capture.forget_input();
         // The tap forgot the held V too: a paste waiting for it must not land later.
-        self.vm.pastes.cancel_all();
+        self.vm_cancel_pastes();
         self.vm_send_release(ScreenClientMessage::ReleaseAll);
         if self.vm_capture_gate().wanted(true) {
             self.vm.capture.enable();
@@ -638,7 +658,10 @@ impl DevicePanel {
                 // The physical V of the newest paste still waiting went up.
                 if key == keycode::ANSI_V
                     && !self.vm.capture.raw_down.contains_key(&key)
-                    && self.vm.pastes.release_v()
+                    && self
+                        .vm
+                        .shown_session_mut()
+                        .is_some_and(|session| session.pastes.release_v())
                 {
                     return;
                 }
@@ -660,7 +683,7 @@ impl DevicePanel {
     fn vm_raw_paste(&mut self, key_mods: u32, cx: &mut Context<'_, Self>) {
         let text = cx.read_from_clipboard().and_then(|item| item.text());
         match clipboard_payload(text) {
-            Err(message) => self.vm.note = Some(message),
+            Err(message) => self.vm_set_note(message),
             // Nothing to send (an image, or nothing): paste the VM's own clipboard at once,
             // still once, through V-up.
             Ok(None) => {

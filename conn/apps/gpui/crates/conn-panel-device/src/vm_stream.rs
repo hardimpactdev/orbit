@@ -292,14 +292,6 @@ impl ScreenTarget {
             Self::Node { current, .. } => *current,
         }
     }
-
-    pub(super) fn same_target(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Instance(a), Self::Instance(b)) => a.instance_id == b.instance_id,
-            (Self::Node { name: a, .. }, Self::Node { name: b, .. }) => a == b,
-            _ => false,
-        }
-    }
 }
 
 /// What the viewport's status dot says.
