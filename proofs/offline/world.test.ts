@@ -6,7 +6,7 @@ import { statSync, readFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSy
 import { tmpdir } from "node:os";
 import { parse } from "../world";
 import { members, readWorld, command, volumePool, type World } from "../lib/incus";
-import { verifyProcess, disks, down, enroll, losetup, manage, runnerForwarding } from "../lib/world";
+import { verifyProcess, disks, down, enroll, losetup, manage, runnerForwarding, warm } from "../lib/world";
 
 import { diagnostic, serialize } from "../lib/diagnostics";
 import { natsServer, pinnedNats, runtimeNats } from "../lib/nats";
@@ -158,6 +158,8 @@ test("partial cleanup requires ownership, attempts remaining resources and repor
   const calls: string[][] = [];
   const [volume] = allVolumes(w).map((v) => v.volume);
   async function run(...args: string[]) {
+    // What the client prints on an idle host.
+    if (args[1]?.startsWith("/1.0/operations")) return "";
     if (args[0] === "query")
       return JSON.stringify([
         owned,
@@ -171,12 +173,38 @@ test("partial cleanup requires ownership, attempts remaining resources and repor
     return "";
   }
   await expect(down(w, run, () => "")).rejects.toThrow("incomplete");
-  expect(calls[0]).toEqual(["delete", w.id + "-gateway", "--force"]);
-  expect(calls.slice(1).toSorted()).toEqual([
-    ["network", "delete", w.id],
-    ["storage", "delete", w.id],
-    ["storage", "volume", "delete", w.id, volume],
-  ]);
+  // Both attempts go past the guest that stays.
+  expect(calls).toHaveLength(8);
+  for (const attempt of [calls.slice(0, 4), calls.slice(4)]) {
+    expect(attempt[0]).toEqual(["delete", w.id + "-gateway", "--force"]);
+    expect(attempt.slice(1).toSorted()).toEqual([
+      ["network", "delete", w.id],
+      ["storage", "delete", w.id],
+      ["storage", "volume", "delete", w.id, volume],
+    ]);
+  }
+});
+
+test("teardown waits for what an interrupted client left running in Incus", async () => {
+  const guest = w.id + "-gateway";
+  const task = (id: string) => ({ class: "task", resources: { instances: ["/1.0/instances/" + id] } });
+  // The clone still runs, then its start, and other work never matters.
+  const others = [task(guest.replace(w.id, "opffffffffffff")), { ...task(guest), class: "websocket" }];
+  const answers = [{ running: [task(guest), ...others] }, { pending: [task(guest)] }, { running: others, success: [task(guest)] }];
+  const calls: string[] = [];
+  await down(
+    w,
+    async (...args) => {
+      if (args[1]?.startsWith("/1.0/operations")) return JSON.stringify(answers.shift());
+      if (args[0] === "query")
+        return JSON.stringify(args[1].startsWith("/1.0/instances") ? [{ name: guest, config: { "user.proof": w.id } }] : []);
+      expect(answers).toEqual([]);
+      calls.push(args.join(" "));
+      return "";
+    },
+    () => "",
+  );
+  expect(calls).toEqual([`delete ${guest} --force`]);
 });
 
 test("runner forwarding is scoped to the new bridge and unwinds a partial up", async () => {
@@ -567,6 +595,34 @@ test("a template keeps its own Conn Server pin and only its own slot offers one"
   expect(connServers({ ...goldenWorld, topology: "transfer-dev" }, found)).toEqual([]);
 });
 
+test("a fallback Conn Server is for a world that must be baked and never replaces a template's own", () => {
+  const pin = (c: string) => ({ commit: c.repeat(40), sha256: c.repeat(64) });
+  const world = { ...goldenWorld, golden: undefined, image_fingerprint: "e".repeat(64), cidr: subnet("app") } as World;
+  const own = { ...world, connServer: pin("a") };
+  const found = template({ ...own, golden: recipe(own, spec(own)) } as World, new Date().toISOString());
+  found.instances[0].config["user.proof-golden-conn-server"] = pin("a").commit + ":" + pin("a").sha256;
+  const empty = { instances: [], volumes: [] };
+  const env = (name: string, c: string) => ({ [name + "_COMMIT"]: pin(c).commit, [name + "_SHA256"]: pin(c).sha256 });
+  const fallback = env("WORLD_CONN_SERVER_FALLBACK", "b");
+  for (const [inventory, given, isWarm, connServer] of [
+    [found, fallback, true, "a"],
+    [empty, fallback, false, "b"],
+    // A template of another recipe is no use, so its pin is not either.
+    [{ ...found, volumes: [] }, fallback, false, "b"],
+    [found, { ...fallback, ...env("WORLD_CONN_SERVER", "c") }, false, "c"],
+    [found, env("WORLD_CONN_SERVER", "a"), true, "a"],
+  ] as const) {
+    const w = { ...world };
+    expect(warm(w, inventory as Inventory, given)).toBe(isWarm);
+    expect(w.connServer).toEqual(pin(connServer));
+    expect(w.golden).toBe(recipe(w, spec(w)));
+  }
+  // A world without the Conn Server asks for none.
+  const plain = { ...w, topology: "control", image_fingerprint: "e".repeat(64), cidr: subnet("control") } as World;
+  expect(warm(plain, empty, {})).toBe(false);
+  expect(plain.connServer).toBeUndefined();
+});
+
 test("prune removes superseded, expired, abandoned and retired templates but never a current or running bake", () => {
   const now = Date.parse("2026-01-10T00:00:00Z");
   const world = (golden: string, slot = 0) => ({ ...goldenWorld, golden: golden.repeat(64), slot }) as World;
@@ -665,6 +721,7 @@ test("a run selects proofs by topology, world and name", () => {
     selected: { app: catalog.app },
     base: 2,
     slots: undefined,
+    rustLive: false,
     out: "/x",
   });
   for (const name of ["a", "control"]) expect(picked("--world", name)).toEqual(control);
