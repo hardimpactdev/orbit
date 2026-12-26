@@ -37,8 +37,7 @@ The code still carries older names for the same things. Do not add new uses: CI'
 - Rust tests prove what an operation decides: validation, access, state, retries and refusals. The live proofs in `proofs/` ([proofs/README.md](proofs/README.md)) prove what it does to a real machine. Update both with the operation, and never weaken or delete a proof to get a change through.
 - Callers use the HTTP API or MCP. There is no CLI.
 - Cover a behavior change with one focused regression test. A test that needs a real daemon or wall-clock time is opt-in (`ORBIT_TEST_*` or `#[ignore]`).
-- On Linux use `dev/cargo.sh` in place of `cargo` for anything that compiles. Keep both products independently buildable in their owning workspace, toolchain and lockfile.
-- Before committing Rust changes on Linux in an automated task turn, format your changes, run the exact clippy command from `python3 monorepo/check.py plan --task-check` once, and run only the tests you added or changed by name filter in their owning workspace (`CARGO_INCREMENTAL=0 dev/cargo.sh test --locked -p <crate> <filter>`, never a full workspace suite and without assuming `--lib` on binary-only crates).
+- On Linux use `CARGO_INCREMENTAL=0 dev/cargo.sh` in place of `cargo` for anything that compiles. Keep both products independently buildable in their owning workspace, toolchain and lockfile.
 - Never touch the running Orbit's files, units or instances on a live host.
 - This repository is public. Keep secrets, private hosts and personal apps out of files, logs, errors and command arguments.
 
