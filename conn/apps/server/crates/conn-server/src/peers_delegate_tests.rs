@@ -75,14 +75,11 @@ impl Server {
             environment: Some(environment.clone()),
             engine: Some(engine.clone()),
             features: crate::feature_ports::ServerFeatures {
-                devices: Some(crate::methods::devices::start_with(
-                    environment.clone(),
-                    Some(conn_devices::MacAccess {
-                        door: "http://127.0.0.1:9".into(),
-                        credential: "synthetic".into(),
-                        program: "conn-server".into(),
-                    }),
-                )),
+                devices: Some(conn_devices::Devices::new(conn_devices::MacAccess {
+                    door: "http://127.0.0.1:9".into(),
+                    credential: "synthetic".into(),
+                    program: "conn-server".into(),
+                })),
                 ..Default::default()
             },
             ..Default::default()

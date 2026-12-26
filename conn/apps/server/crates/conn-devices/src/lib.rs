@@ -1,38 +1,23 @@
-//! iOS Simulators and Android Emulators, for agents and for the Device panel. `README.md` lists
-//! what is served and how it is proven.
+//! iOS Simulators and Android Emulators for agents, on the Macs Orbit lets this Instance's agents
+//! use. `README.md` says how a device opens and what ends it.
 //!
-//! - [`tool_api`]: `device_list`, `device_open`, `device_screenshot`, `device_close`, on the Macs
-//!   Orbit lets this Instance's agents use ([`MacAccess`]).
+//! - [`tool_api`]: `device_list`, `device_open`, `device_screenshot`, `device_close`.
 //! - [`command`]: the command `device_open` returns.
-//! - [`Devices`]: the service behind both, and behind `device.*`, `subscribeDeviceState` and the
-//!   hub proxy of the Device panel, on its own hosts: this machine, or a Mac over SSH.
+//! - [`Devices`]: the sessions behind both, through [`MacAccess`].
 
-mod actions;
-mod agent;
 pub mod command;
 mod errors;
-pub mod generated;
-mod host;
 pub mod http;
-mod hub;
-mod local;
-mod loopback;
 mod macs;
-pub mod model;
-mod process;
-pub mod proxy;
+mod model;
+mod png;
 mod service;
-mod ssh;
 pub mod tool_api;
-mod tools;
 
 pub use conn_hub_api::contract::device_relay::Action;
 pub use errors::DeviceError;
-pub use generated::{AGENT_DEVICE_VERSION, DEVICE_HUB_VERSION};
-pub use hub::png_dimensions;
 pub use macs::{CommandOwner, MacAccess};
-pub use service::{BoxFuture, Config, Devices, SettingsAccess};
-pub use ssh::SshConfig;
+pub use service::{Devices, remove_retired_access};
 
 /// Locks a std mutex. A poisoned lock means a thread panicked while it held it: a bug, and with
 /// `panic = "abort"` the release build already stopped there.

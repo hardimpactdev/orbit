@@ -805,10 +805,10 @@ async fn stop_in_order(parts: StopParts<'_>) {
     if let Some(preview) = features.and_then(|f| f.preview.as_ref()) {
         preview.shutdown().await;
     }
-    // Device hubs and agent daemons stop, here and on SSH hosts, as upstream's finalizers do;
-    // bounded, so an unreachable host cannot hold the stop.
+    // The threads' device sessions close, so they free their places on the host; bounded, so a
+    // Mac that does not answer cannot hold the stop.
     if let Some(devices) = features.and_then(|f| f.devices.as_ref()) {
-        let _ = tokio::time::timeout(Duration::from_secs(10), devices.stop_all()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), devices.close_all()).await;
     }
     // Close the embedded Laravel app's `app.sqlite` pool last, after the listener, engine,
     // and feature tasks that may read or write Laravel models have drained.
@@ -872,6 +872,10 @@ async fn feature_services(
         );
         annotations.manage_with(Arc::new(hub))?;
     }
+    let retired = state_dir.to_owned();
+    tokio::task::spawn_blocking(move || conn_devices::remove_retired_access(&retired))
+        .await
+        .map_err(|error| format!("removing retired device access stopped: {error}"))?;
     // Every field by name: a new service fails to compile until it has its line here.
     Ok(crate::feature_ports::ServerFeatures {
         preview: Some(conn_preview::tabs::Preview::new(state_dir.to_owned())),
@@ -884,7 +888,7 @@ async fn feature_services(
         scheduled_tasks: Some(scheduled_tasks),
         annotations: Some(annotations),
         annotation_delivery,
-        devices: Some(crate::methods::devices::start(environment.clone())),
+        devices: crate::orbit_link::mac_access().map(conn_devices::Devices::new),
         tool_results: Some(tool_results),
     })
 }

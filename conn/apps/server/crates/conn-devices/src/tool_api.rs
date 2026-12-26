@@ -1,16 +1,15 @@
 //! The four device tools agents call over `/mcp`, on the Macs of [`crate::macs`]. The caller is a
 //! thread with device access; `conn-mcp` checks that and renders the answers.
 //!
-//! Each listing asks the Hub again, through the host. The machine's own simulators and the SSH
-//! hosts of the Device panel are never listed, used or fallen back to here.
+//! Each listing asks the Hub again, through the host. There is no other way to a device.
 
 use serde_json::{Map, Value, json};
 
 use crate::{
     errors::DeviceError,
-    hub,
     macs::{CommandOwner, Mac, MacSession, Macs},
     model::{Device, Session},
+    png,
     service::Devices,
 };
 
@@ -23,10 +22,6 @@ const NO_MACS: &str = "No Mac lets this Instance's agents use its devices. Ask t
 struct Listing {
     macs: Vec<Mac>,
     devices: Vec<Device>,
-}
-
-fn macs(devices: &Devices) -> Result<&std::sync::Arc<Macs>, DeviceError> {
-    devices.macs().ok_or_else(|| DeviceError::tool(ACCESS_OFF))
 }
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -168,12 +163,12 @@ pub async fn device_list(
     thread_id: &str,
     args: &Value,
 ) -> Result<Value, DeviceError> {
-    let macs = macs(devices)?;
+    let macs = &devices.0;
     let listing = listing(macs, str_arg(args, "hostId")).await?;
     let statuses: Map<String, Value> = listing
         .macs
         .iter()
-        .map(|mac| (mac.id.clone(), mac.status.to_json()))
+        .map(|mac| (mac.id.clone(), json!(mac.status)))
         .collect();
     let hosts: Vec<Value> = listing
         .macs
@@ -205,7 +200,7 @@ pub async fn device_open(
     server: &str,
     args: &Value,
 ) -> Result<Value, DeviceError> {
-    let macs = macs(devices)?;
+    let macs = &devices.0;
     let ticket = macs.ticket(owner);
     let listing = listing(macs, str_arg(args, "hostId")).await?;
     let device = listing.pick(str_arg(args, "deviceId"), str_arg(args, "platform"))?;
@@ -253,7 +248,7 @@ pub async fn device_screenshot(
     thread_id: &str,
     args: &Value,
 ) -> Result<(Value, String), DeviceError> {
-    let macs = macs(devices)?;
+    let macs = &devices.0;
     let open = open_sessions(macs, thread_id, args);
     if let Some(device_id) = str_arg(args, "deviceId") {
         one_session_host(device_id, &open)?;
@@ -264,28 +259,25 @@ pub async fn device_screenshot(
             Some(id) => format!("Device {id} is not open in this thread. Call device_open first."),
         }));
     };
-    let png = macs.screenshot(target).await?;
-    let (width, height) = hub::png_dimensions(&png);
+    let picture = macs.screenshot(target).await?;
+    let (width, height) = png::png_dimensions(&picture);
     Ok((
         json!({
             "device": target.device,
             "screenshot": { "mimeType": "image/png", "width": width, "height": height },
         }),
-        conn_support::base64::encode(&png),
+        conn_support::base64::encode(&picture),
     ))
 }
 
 /// The text `device_screenshot` fails with.
 pub fn screenshot_failure_text(error: &DeviceError) -> String {
     match error {
-        DeviceError::Operation {
-            reason: "hub_rejected",
-            ..
-        } => format!(
+        DeviceError::NoPicture => format!(
             "{} Call device_list to check the device state, and device_open if it needs to be reopened.",
             error.message()
         ),
-        other => other.message(),
+        DeviceError::Tool(reason) => reason.clone(),
     }
 }
 
@@ -296,7 +288,7 @@ pub async fn device_close(
     thread_id: &str,
     args: &Value,
 ) -> Result<Value, DeviceError> {
-    let macs = macs(devices)?;
+    let macs = &devices.0;
     let device_id = str_arg(args, "deviceId");
     let host_id = match str_arg(args, "hostId") {
         Some(selector) => {

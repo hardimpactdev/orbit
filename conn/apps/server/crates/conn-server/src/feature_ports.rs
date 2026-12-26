@@ -14,7 +14,7 @@ use conn_mcp::{AnnotationsPort, PanelsPort, ScheduledTasksPort, SecretsPort, Tes
 pub struct ServerFeatures {
     /// The browser: preview tabs and the HTML preview.
     pub preview: Option<conn_preview::tabs::Preview>,
-    /// The device service: the Device panel's hosts, and the Macs of the device tools.
+    /// The devices of the Macs agents may use; without it, no thread gets the device tools.
     pub devices: Option<conn_devices::Devices>,
     /// Scheduled tasks; without it the scheduled task methods and tools are not served.
     pub scheduled_tasks: Option<crate::services::scheduled::ScheduledTasks>,

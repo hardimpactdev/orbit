@@ -94,6 +94,66 @@ fn every_stream_item_kind_and_command_has_a_fixture() {
     assert!(tags("OrchestrationV2DomainEvent", "type").len() >= 26);
 }
 
+/// Conn Server reaches devices only for agents, over `/mcp`: the contract has no device method,
+/// host or setting left, and its samples show none.
+#[test]
+fn old_state_has_no_device_method_sample_or_setting() {
+    let removed = |tag: &str| tag.starts_with("device.") || tag == "subscribeDeviceState";
+    let left: Vec<_> = conn_contract::methods()
+        .iter()
+        .map(|method| method.tag.as_str())
+        .filter(|tag| removed(tag))
+        .collect();
+    assert_eq!(left, Vec::<&str>::new());
+    for tag in [
+        "device.easAccount",
+        "device.simlockIdentity",
+        "device.testHost",
+    ] {
+        assert!(conn_contract::method(tag).is_none(), "{tag}");
+    }
+
+    const RETIRED: [&str; 9] = [
+        "deviceHosts",
+        "deviceOnboardingCompleted",
+        "easDeviceHosts",
+        "easHosts",
+        "enableAgentDeviceAccess",
+        "enableDeviceSupport",
+        "simlockDeviceHosts",
+        "simlockDeviceHostsEnabled",
+        "simlockHosts",
+    ];
+    fn names_retired(value: &Value) -> bool {
+        match value {
+            Value::Object(fields) => fields
+                .iter()
+                .any(|(key, value)| RETIRED.contains(&key.as_str()) || names_retired(value)),
+            Value::Array(items) => items.iter().any(names_retired),
+            _ => false,
+        }
+    }
+    let mut settings = 0;
+    for Fixture { key, value } in sampled() {
+        assert!(!key.starts_with("rpc::device"), "{key}");
+        assert!(!key.starts_with("rpc::subscribe_device_state"), "{key}");
+        assert!(!names_retired(&value), "{key}");
+        settings += usize::from(key == "rpc::server::get_settings::Success");
+    }
+    assert!(settings > 0, "the samples of the settings stay");
+
+    // What an older server or client still sends decodes, without the retired fields.
+    let old = serde_json::json!({
+        "enableDeviceSupport": true, "enableAgentDeviceAccess": true, "deviceHosts": [],
+        "easDeviceHosts": [], "simlockDeviceHosts": [], "enableAgentBrowserAccess": true,
+    });
+    let kept = serde_json::json!({ "enableAgentBrowserAccess": true });
+    let decoded = conn_contract::from_json::<conn_contract::ServerSettings>(old.clone()).unwrap();
+    assert_eq!(conn_contract::to_json(&decoded), kept);
+    let patch = conn_contract::from_json::<conn_contract::ClientServerSettingsPatch>(old).unwrap();
+    assert_eq!(conn_contract::to_json(&patch), kept);
+}
+
 #[test]
 fn real_payloads_round_trip() {
     let Ok(path) = std::env::var("CONN_CONTRACT_REAL_PAYLOADS") else {

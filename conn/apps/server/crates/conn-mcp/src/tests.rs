@@ -169,7 +169,7 @@ fn build_fixture(
             test_logins: Some(Arc::new(test_logins.clone())),
             secrets: Some(Arc::new(secrets.clone())),
             tool_results: Some(conn_provider::McpToolResults::default()),
-            devices: Some(device_service(&dir)),
+            devices: Some(device_service()),
             ..crate::Features::default()
         },
         engine: engine.clone(),
@@ -193,31 +193,12 @@ fn build_fixture(
 }
 
 /// The device service of a server with a Mac door that nothing answers on: the device tools are
-/// offered to a thread with device access, and no old setting is on.
-fn device_service(dir: &std::path::Path) -> conn_devices::Devices {
-    struct NoSettings;
-    impl conn_devices::SettingsAccess for NoSettings {
-        fn read(&self) -> serde_json::Map<String, Value> {
-            serde_json::Map::new()
-        }
-        fn update(&self, _: Value) -> conn_devices::BoxFuture<'static, Result<(), String>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
-            tokio::sync::watch::channel(0).1
-        }
-    }
-    conn_devices::Devices::start(conn_devices::Config {
-        state_dir: dir.join("devices"),
-        base_dir: dir.to_owned(),
-        cwd: dir.to_owned(),
-        environment_id: "env-test".into(),
-        settings: Arc::new(NoSettings),
-        macs: Some(conn_devices::MacAccess {
-            door: "http://127.0.0.1:9".into(),
-            credential: "synthetic-credential".into(),
-            program: "/bin/conn-server".into(),
-        }),
+/// offered to a thread with device access.
+fn device_service() -> conn_devices::Devices {
+    conn_devices::Devices::new(conn_devices::MacAccess {
+        door: "http://127.0.0.1:9".into(),
+        credential: "synthetic-credential".into(),
+        program: "/bin/conn-server".into(),
     })
 }
 
