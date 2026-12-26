@@ -1,7 +1,7 @@
 """Which Hub operations a Rust test calls over HTTP, read from the test code alone.
 
 `hub_inventory.py check` joins this to the document. Nothing is compiled, and no test is named by hand: a call counts
-when one request in test code carries both the operation's method and its path. The scan reads
+when a `#[test]` function makes a request that carries both the operation's method and its path. The scan reads
 
 - test code only: `*_tests.rs`, `tests.rs`, files under a `tests/` folder, `#[cfg(test)]` modules (inline or in their
   own file, with the modules they declare) and `crates/hub/tests`. Comments and `route_inventory_tests.rs`, which
@@ -58,6 +58,7 @@ USE = re.compile(r"use\s+([^;]+);")
 # What can stand between the item before and an `impl` or `use`; anything else makes it a type or a longer name.
 ITEM_START = re.compile(r"(?:\s*#!?\[[^\n]*\])*\s*(?:unsafe\s+|pub(?:\([^)]*\))?\s+)?")
 ITEM_NAME = re.compile(r"(?:fn|struct|enum|trait|type)\s+(\w+)")
+TEST_ATTRIBUTE = re.compile(r"[\w:]*test\w*\b")
 CLOSURE = re.compile(r"let\s+(\w+)\s*=\s*(?:async\s+)?(?:move\s+)?\|([^|]*)\|\s*(?:async\s+)?(?:move\s+)?")
 LOOP = re.compile(r"for\s+([^{};]*?)\s+in\s+")
 PARAMETER = re.compile(r"\s*(?:mut\s+)?(\w+)\s*(?::\s*|$)")
@@ -111,10 +112,14 @@ class Frame:
 
 
 class RustFile:
-    """One Rust source with its comments, strings and characters blanked in `code`, position for position."""
+    """One Rust source with its comments, strings and characters blanked in `code`, position for position. A file that
+    two crates declare, as integration tests share `tests/support/mod.rs`, is two of these, as it is to Rust: `names` is
+    the module this one is, so `super` and `crate` lead to the crate that declares it."""
 
     def __init__(self, path: Path, text: str):
         self.path, self.text = path, text
+        self.names: tuple[str, ...] = ()
+        self.tests: list[Span] = []
         self.code = blank(text)
         self.close: dict[int, int] = {}
         self.open: dict[int, int] = {}
@@ -165,7 +170,13 @@ class RustFile:
         module = self.module(at)
         return (module.start, module.end) if start < module.start else (start, end)
 
+    @functools.cached_property
+    def whole(self) -> Module:
+        return Module(self, -1, len(self.code), ())
+
     def module(self, at: int) -> Module:
+        if not self.mods:
+            return self.whole
         inside = [mod for mod in self.mods if mod[0] < at <= mod[1]]
         start, end = inside[-1][:2] if inside else (-1, len(self.code))
         return Module(self, start, end, tuple(name for _, _, name in inside))
@@ -317,7 +328,10 @@ class RustFile:
             body = self.until("{;", closed)
             if code[body:body + 1] == "{":
                 returns = code[closed:body].partition("->")[2].partition(" where ")[0].strip()
-                self.bind_function(m, self.arguments(m.start(2)), (body + 1, self.close.get(body, len(code))), returns)
+                whole = (body + 1, self.close.get(body, len(code)))
+                self.bind_function(m, self.arguments(m.start(2)), whole, returns)
+                if self.is_test(m.start()):
+                    self.tests.append(whole)
         for m in CLOSURE.finditer(code, *span):
             self.bind_function(m, self.split(*m.span(2)), self.trim(m.end(), self.until(";", m.end())), "")
         for m in LOOP.finditer(code, *span):
@@ -326,6 +340,17 @@ class RustFile:
                 loop = Loop(self.trim(*m.span(1)), self.trim(m.end(), body), body)
                 self.loops.append(loop)
                 self.bind_pattern(m.span(1), Binding(body, self.close.get(body, len(code)), body, "loop", loop))
+
+    def is_test(self, at: int) -> bool:
+        """Whether the `fn` at a position has a `#[test]` attribute, or a framework's such as `#[laravel::test]`."""
+        start, end = self.name_before(at)
+        while start < end and self.code[start:end] in ("async", "unsafe", "pub", "const"):
+            start, end = self.name_before(start)
+        while self.code[end - 1:end] == "]" and (opened := self.open.get(end - 1)):
+            if TEST_ATTRIBUTE.match(self.code, opened + 1):
+                return True
+            _, end = self.name_before(opened - 1)
+        return False
 
     def bind_pattern(self, pattern: Span, binding: Binding) -> None:
         for name in set(re.findall(r"\b[a-z_]\w*", self.code[slice(*pattern)])):
@@ -460,29 +485,43 @@ class RouteCalls:
         self.resolving: set[tuple] = set()
         self.support: set[Path] = set()
         self.spans = self.test_spans()
-        # Known only now that every `mod` in test code was read. A file that several crates declare has a name in each.
+        # Known only now that every `mod` in test code was read.
         self.names: dict[Path, list[tuple[str, ...]]] = {}
         self.modules: dict[tuple[str, ...], Path] = {}
+        self.units: dict[tuple[Path, tuple[str, ...]], RustFile] = {}
         for path in self.sources:
             for names in self.module_names(path):
                 self.modules.setdefault(names, path)
-        read = {**self.spans, **{path: [(0, len(self.sources[path]))] for path in sorted(self.support - self.spans.keys())}}
-        for path, spans in read.items():
-            self.file(path).spans = spans
-            self.file(path).parse(spans)
+        self.read = []
+        for path in [*self.spans, *sorted(self.support - self.spans.keys())]:
+            for names in self.module_names(path):
+                file = self.unit(path, names)
+                file.spans = self.spans.get(path) or [(0, len(file.code))]
+                file.parse(file.spans)
+                self.read.append(file)
         self.methods: dict[str, list[Function]] = collections.defaultdict(list)
-        for path in read:
-            for name, bindings in self.file(path).bindings.items():
+        for file in self.read:
+            for name, bindings in file.bindings.items():
                 self.methods[name] += [b.value for b in bindings if b.kind == "method"]
-        for path, spans in read.items():
-            for span in spans:
-                self.find_sites(self.file(path), span)
-        self.find_helper_calls(list(read))
+        for file in self.read:
+            for span in file.spans:
+                self.find_sites(file, span)
+        self.find_helper_calls()
 
     def file(self, path: Path) -> RustFile:
         if path not in self.files:
             self.files[path] = RustFile(path, self.sources[path])
         return self.files[path]
+
+    def unit(self, path: Path, names: tuple[str, ...]) -> RustFile:
+        """A file as the one module of that name."""
+        if (path, names) not in self.units:
+            file = self.file(path)
+            if file.names:
+                file = RustFile(path, self.sources[path])
+            file.names = names
+            self.units[path, names] = file
+        return self.units[path, names]
 
     def module_names(self, path: Path) -> list[tuple[str, ...]]:
         """A file's modules: where test code declares it, or else where it lies. The first name is its crate."""
@@ -504,11 +543,12 @@ class RouteCalls:
     def test_spans(self) -> dict[Path, list[Span]]:
         """Test file -> its test code: all of it, or its inline `#[cfg(test)]` modules."""
         whole, inline = set(), collections.defaultdict(list)
+        depth = len(self.root.parts) + 1  # past `crates`
         for path, text in self.sources.items():
-            folders = path.relative_to(self.root).parts[2:-1]
-            if path.name.endswith("_tests.rs") or path.name == "tests.rs" or "tests" in folders:
+            folders = path.parts[depth:-1]
+            if path.name.endswith("_tests.rs") or path.name == "tests.rs" or "tests" in folders[1:]:
                 whole.add(path)
-            elif path.is_relative_to(self.root / "crates" / SUPPORT_CRATE):
+            elif folders[0] == SUPPORT_CRATE:
                 self.support.add(path)
             elif "#[cfg(test)]" in text or SUPPORT_FEATURE in text:
                 file = self.file(path)
@@ -566,7 +606,7 @@ class RouteCalls:
 
     def item(self, module: Module, name: str) -> tuple[RustFile, Binding] | None:
         """The constant, function or type a module holds under a name, its own or imported."""
-        key = (module.file.path, module.start, name)
+        key = (module.file, module.start, name)
         if key in self.items or key in self.resolving:  # an import that leads back here finds nothing more
             return self.items.get(key)
         self.resolving.add(key)
@@ -606,7 +646,7 @@ class RouteCalls:
     def walk(self, file: RustFile, at: int, path: tuple[str, ...], depth: int = 0) -> Module | None:
         """The module a path names at a position."""
         module = here = file.module(at)
-        full = lambda m: self.names[m.file.path][0] + m.inline  # noqa: E731
+        full = lambda m: m.file.names + m.inline  # noqa: E731
         for i, name in enumerate(path):
             if name == "crate":
                 module = self.module_named(full(here)[:1])
@@ -621,7 +661,7 @@ class RouteCalls:
 
     def child(self, module: Module, name: str, depth: int, at: int | None) -> Module | None:
         """A module's own module, or the one a `use` in it (or in the blocks around `at`) names."""
-        if found := self.module_named(self.names[module.file.path][0] + module.inline + (name,)):
+        if found := self.module_named(module.file.names + module.inline + (name,)):
             return found
         if depth < MAX_DEPTH:
             file = module.file
@@ -639,9 +679,9 @@ class RouteCalls:
         """A module by its full name: a file's, or an inline module in the file of the longest such name."""
         for size in range(len(names), 0, -1):
             if path := self.modules.get(names[:size]):
-                file = self.file(path)
+                file = self.unit(path, names[:size])
                 if size == len(names):
-                    return Module(file, -1, len(file.code), ())
+                    return file.whole
                 inline = (file.module(start + 1) for start, _, _ in file.mods)
                 return next((module for module in inline if module.inline == names[size:]), None)
         return None
@@ -872,8 +912,8 @@ class RouteCalls:
             return frame.arguments.get((binding.value, name), [UNBOUND])
         if binding.kind == "tuple" and (element := taken(owner, binding.value[0], name, owner, binding.value[1])):
             return self.values(*element, frame, depth + 1)
-        if binding.kind == "loop" and (owner.path, binding.value.body) in frame.elements:
-            element = taken(owner, binding.value.pattern, name, *frame.elements[owner.path, binding.value.body])
+        if binding.kind == "loop" and (owner, binding.value.body) in frame.elements:
+            element = taken(owner, binding.value.pattern, name, *frame.elements[owner, binding.value.body])
             return self.values(*element, frame, depth + 1) if element else [HOLE]
         return [HOLE]
 
@@ -921,7 +961,7 @@ class RouteCalls:
         frames = [frame]
         for loop in file.loops:
             if loop.body < at < file.close.get(loop.body, 0) and (elements := self.elements(file, loop.source)):
-                frames = [Frame(f.arguments, {**f.elements, (file.path, loop.body): e})
+                frames = [Frame(f.arguments, {**f.elements, (file, loop.body): e})
                           for f in frames for e in elements][:MAX_FRAMES]
         return frames
 
@@ -939,19 +979,19 @@ class RouteCalls:
 
     # Calls
 
-    def find_helper_calls(self, read: list[Path]) -> None:
+    def find_helper_calls(self) -> None:
         """Each call of a helper that makes a request, itself or through another helper."""
-        held = [(path, name, b.value) for path in read for name, bindings in self.file(path).bindings.items()
+        held = [(name, b.value) for file in self.read for name, bindings in file.bindings.items()
                 for b in bindings if b.kind in ("fn", "method")]
         known: set[Function] = set()
         for _ in range(MAX_HELPERS):
-            added = [(name, function) for path, name, function in held
-                     if function not in known and any(self.file(path).requests_in(function.body))]
+            added = [(name, function) for name, function in held
+                     if function not in known and any(function.file.requests_in(function.body))]
             helpers, names = {function for _, function in added}, {name for name, _ in added}
             methods = {name for name, function in added if function.owner}
-            found = {path: self.helper_calls(self.file(path), helpers, names, methods) for path in read}
-            for path, calls in found.items():
-                self.file(path).calls = sorted(self.file(path).calls + calls, key=lambda call: call.at)
+            found = [(file, self.helper_calls(file, helpers, names, methods)) for file in self.read]
+            for file, calls in found:
+                file.calls = sorted(file.calls + calls, key=lambda call: call.at)
             known |= helpers
 
     def helper_calls(self, file: RustFile, helpers: set[Function], names: set[str], methods: set[str]) -> list[HelperCall]:
@@ -982,14 +1022,13 @@ class RouteCalls:
                     yield call.at, method, path
 
     def all(self) -> dict[tuple[str, str], str]:
-        """(method, path) -> the first test line that requests it."""
+        """(method, path) -> the first line of a test that requests it."""
         out: dict[tuple[str, str], str] = {}
-        for path, spans in self.spans.items():
-            file = self.file(path)
-            for span in spans:
-                for at, method, asked in self.requests(file, span, Frame()):
+        for file in self.read:
+            for test in sorted(file.tests) if file.path in self.spans else ():
+                for at, method, asked in self.requests(file, test, Frame()):
                     if (method, asked) not in out:
-                        out[method, asked] = f"{path.relative_to(self.root)}:{file.text.count(chr(10), 0, at) + 1}"
+                        out[method, asked] = f"{file.path.relative_to(self.root)}:{file.text.count(chr(10), 0, at) + 1}"
         return out
 
 

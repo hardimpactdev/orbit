@@ -93,7 +93,8 @@ be read (`ERROR ...` on stderr): a malformed catalogue, a route without its 13 k
 that cannot load or raises.
 
 <a id="route-tests"></a>**Route tests.** `check` fails unless a Rust test calls each operation's HTTP route, with the
-operation's own method and path. Calling it as an MCP tool does not count. When you add a route, add a test
+operation's own method and path. A request counts only when a `#[test]` function (or `#[laravel::test]`,
+`#[tokio::test]`) makes it, itself or through helpers. Calling it as an MCP tool does not count. When you add a route, add a test
 that requests it, for example `call(&s, Method::GET, "/api/v1/nodes/beast", None)`. Nothing maps operations to
 tests by hand: `route_tests.py` reads the test code (`*_tests.rs`, `tests.rs`, `tests/` folders and
 `#[cfg(test)]` modules) and recognizes
@@ -105,8 +106,9 @@ tests by hand: `route_tests.py` reads the test code (`*_tests.rs`, `tests.rs`, `
 - a method or path from a literal, `format!`, a `const` or `let`, a helper that returns the path, or a `for` loop
   over an array.
 
-A helper is the one Rust would call: the scan follows modules, `use` and re-exports, and a method's receiver type, also into
-the shared fixtures of `crates/hub-test-support` and `orbit_hub_core::testing`.
+A helper is the one Rust would call: the scan follows modules, `use` and re-exports, and a method's receiver
+type, also into the shared fixtures of `crates/hub-test-support` and `orbit_hub_core::testing`. A module that
+several integration tests declare is read once for each, with that test's own constants and imports.
 Production code, comments and `route_inventory_tests.rs`, which calls every route in a loop, do not count.
 
 If a route cannot have a test yet, list its operationId with a reason under `untested_routes` in
