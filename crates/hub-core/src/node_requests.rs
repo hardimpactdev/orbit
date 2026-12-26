@@ -27,6 +27,23 @@ impl NodeReply {
         Ok(self.client.publish(self.inbox, payload).await?)
     }
 
+    /// Has `nats-server` answer on the inbox itself, with stored messages of `stream` that the direct get `request`
+    /// names. The caller must have checked that the node may read them.
+    pub async fn direct_get(
+        &self,
+        stream: &str,
+        request: &impl serde::Serialize,
+    ) -> anyhow::Result<()> {
+        Ok(self
+            .client
+            .publish_with_reply(
+                format!("$JS.API.DIRECT.GET.{stream}"),
+                self.inbox.clone(),
+                serde_json::to_vec(request)?.into(),
+            )
+            .await?)
+    }
+
     pub async fn json(self, value: &impl serde::Serialize) -> anyhow::Result<()> {
         self.bytes(serde_json::to_vec(value)?.into()).await
     }

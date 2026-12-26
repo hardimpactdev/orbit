@@ -1145,6 +1145,14 @@ pub mod tests {
                 .expect("connect with the test realtime grant")
         }
 
+        /// Another connection of the Gateway's own user, with its own statistics.
+        pub async fn gateway_again(&self) -> async_nats::Client {
+            async_nats::ConnectOptions::with_nkey(keys().connect_seed())
+                .connect(&self.url)
+                .await
+                .expect("connect as the test Gateway")
+        }
+
         /// A node's agent connection, as the agent makes it.
         pub async fn node(&self, node: &str, key: &KeyPair) -> async_nats::Client {
             async_nats::ConnectOptions::with_nkey(key.seed().expect("the test node has a seed"))
@@ -1414,6 +1422,8 @@ mod unit_tests {
         let ask = serde_json::to_vec(&object::ReadRequest {
             name: "mine-0001".into(),
             after: 0,
+            batch: Some(8),
+            max_bytes: None,
         })
         .unwrap();
         client
