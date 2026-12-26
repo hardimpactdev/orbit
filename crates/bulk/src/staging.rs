@@ -120,6 +120,18 @@ fn read_manifest(dir: &Path) -> Result<Option<Stored>, Error> {
     }
 }
 
+/// Syncs a sealed artifact and the names that lead to it: its files in `dir`, and `dir` on its shelf. The run that sealed
+/// it may have stopped between the manifest's rename and the sync of its folder.
+fn settle(dir: &Path) -> Result<(), Error> {
+    let shelf = dir.parent().unwrap_or(Path::new("."));
+    for path in [&dir.join(DATA), dir, shelf] {
+        File::open(path)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| local("sync", path, e))?;
+    }
+    Ok(())
+}
+
 fn new_file(path: &Path) -> Result<File, Error> {
     OpenOptions::new()
         .read(true)
@@ -192,6 +204,14 @@ impl Shelf {
             return Ok(None);
         }
         read_manifest(&self.dir(name)?)
+    }
+
+    /// Makes sure the whole artifact `name` survives a power cut, before someone who hears of it drops their copy.
+    ///
+    /// # Errors
+    /// [`Error::Local`].
+    pub fn settle(&self, name: &str) -> Result<(), Error> {
+        settle(&self.dir(name)?)
     }
 
     /// Opens the whole artifact `name` for reading.
@@ -596,7 +616,7 @@ impl Sink for Incoming {
 
     fn finish(&mut self) -> Result<(), Error> {
         let Some(checkpoints) = &self.checkpoints else {
-            return Ok(());
+            return settle(&self.dir);
         };
         let sha256 = hex(&self.sha256.clone().finalize());
         if self.offset != self.expected.bytes || sha256 != self.expected.sha256 {
@@ -615,7 +635,7 @@ impl Sink for Incoming {
             .map_err(|e| local("sync", &self.dir.join(CHECKPOINTS), e))?;
         seal(&self.dir, &self.data, &self.expected)?;
         self.checkpoints = None;
-        Ok(())
+        settle(&self.dir)
     }
 }
 
@@ -735,6 +755,26 @@ mod tests {
             assert_eq!(fs::read(sink.path()).unwrap(), bytes);
             assert_eq!(shelf.get("a").unwrap(), Some(stored(&bytes)));
         }
+    }
+
+    /// The run that sealed it may have died before its folder was synced, so a recovered artifact is synced again: with
+    /// its folder gone, that fails and nobody hears of a success.
+    #[test]
+    fn a_recovered_sealed_artifact_is_synced_before_it_is_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = Shelf::new(dir.path().join("in"));
+        let bytes = content(BLOCK + 5);
+        let mut sink = shelf.incoming("a", stored(&bytes)).unwrap();
+        feed(&mut sink, &bytes, 2);
+        sink.finish().unwrap();
+
+        let mut recovered = shelf.incoming("a", stored(&bytes)).unwrap();
+        assert_eq!(recovered.offset(), bytes.len() as u64);
+        recovered.finish().unwrap();
+        shelf.settle("a").unwrap();
+        fs::rename(dir.path().join("in/a"), dir.path().join("lost")).unwrap();
+        assert!(matches!(recovered.finish(), Err(Error::Local(_))));
+        assert!(matches!(shelf.settle("a"), Err(Error::Local(_))));
     }
 
     #[test]

@@ -173,6 +173,30 @@ fn racing_deletions_never_reopen_a_write_once_name() {
     }
 }
 
+/// An upload that is about to become whole waits for a deletion that runs, and then stores nothing.
+#[test]
+fn a_deletion_that_runs_while_an_upload_completes_comes_first() {
+    let (_dir, store) = store();
+    let name = "sign-out-0000001";
+    expect(&store, name, true);
+    let first = ticket("t1", name, true);
+    let mut upload = store.receive(NODE, &first, &stored(b"signed")).unwrap();
+    upload.accept(Block::new(b"signed".to_vec())).unwrap();
+    let dir = store.shelf(Place::Out(NODE)).dir(name).unwrap();
+    std::thread::scope(|scope| {
+        let deleting = lock(&store.writing);
+        let (done, finished) = std::sync::mpsc::channel();
+        scope.spawn(move || done.send(upload.finish()));
+        let early = finished.recv_timeout(std::time::Duration::from_millis(200));
+        assert!(early.is_err(), "it completed during the deletion");
+        assert!(!dir.join("manifest.json").exists());
+        write_json(&dir.join(DELETED), &()).unwrap();
+        drop(deleting);
+        assert_eq!(refusal(finished.recv().unwrap()), code::WRITE_ONCE);
+    });
+    assert_used(&store, name);
+}
+
 /// Nothing else happens on this Hub: no start, no new artifact and no sweep.
 #[tokio::test]
 async fn an_expired_artifact_gets_no_ticket_on_an_idle_hub() {

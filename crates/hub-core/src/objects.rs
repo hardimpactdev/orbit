@@ -236,6 +236,7 @@ impl Store {
         }
         // The same upload again after its last answer was lost: nothing is written.
         let sink = if same && stored.as_ref() == Some(artifact) {
+            shelf.settle(name)?;
             None
         } else if same && write_once && !dir.join("data").exists() {
             return Err(name_used());
@@ -407,6 +408,8 @@ impl Sink for Upload {
         let Some(sink) = &mut self.sink else {
             return Ok(());
         };
+        // A deletion comes before the artifact is whole, or after: never between the check and the manifest.
+        let _ordered = lock(&self.writing.all);
         if self.writing.dir.join(DELETED).exists() {
             return Err(name_used());
         }
