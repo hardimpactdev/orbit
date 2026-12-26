@@ -649,7 +649,6 @@ struct SystemError {
 
 #[derive(Serialize)]
 struct ConnectionQuery<'a> {
-    acc: &'a str,
     auth: bool,
     user: &'a str,
     limit: usize,
@@ -725,7 +724,7 @@ async fn disconnect(state: &AppState, users: &[String]) -> anyhow::Result<()> {
     drop(claim_realtime_admission(state).await);
     let mut errors = Vec::new();
     for user in users {
-        if let Err(error) = disconnect_user(state, user).await {
+        if let Err(error) = disconnect_user(state, user, KICK_PAGE).await {
             errors.push(format!("{user}: {error}"));
         }
     }
@@ -733,16 +732,20 @@ async fn disconnect(state: &AppState, users: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn disconnect_user(state: &AppState, username: &str) -> anyhow::Result<()> {
+/// How many connections one `CONNZ` request of a revocation lists.
+const KICK_PAGE: usize = 128;
+
+/// Ends every connection of `username`, whichever account it is in, listing them `page` at a time.
+async fn disconnect_user(state: &AppState, username: &str, page: usize) -> anyhow::Result<()> {
     let server = state.nats.server_info().server_id;
     anyhow::ensure!(!server.is_empty(), "NATS server is not connected");
     let server_subject = format!("{SERVER_REQUEST}.{server}");
     kick_connections(
+        page,
         |limit| {
             let subject = format!("{server_subject}.CONNZ");
             async move {
                 let query = ConnectionQuery {
-                    acc: ACCOUNT,
                     auth: true,
                     user: username,
                     limit,
@@ -776,6 +779,7 @@ async fn disconnect_user(state: &AppState, username: &str) -> anyhow::Result<()>
 }
 
 async fn kick_connections<List, KickResult>(
+    page: usize,
     connections: impl Fn(usize) -> List,
     kick: impl Fn(u64) -> KickResult,
 ) -> anyhow::Result<()>
@@ -787,7 +791,7 @@ where
     loop {
         // Fetch from the start each time. Connections may disappear between queries, including
         // a failed request whose kick took effect. Expand past any failures still on the list.
-        let limit = 128 + failures.len();
+        let limit = page + failures.len();
         let connections = connections(limit).await?;
         let last_page = connections.len() < limit;
         let pending = connections
@@ -967,6 +971,25 @@ pub mod tests {
         Keys::from_seed(SEED).expect("fixture seed creates NATS keys")
     }
 
+    /// A node the test callout admits: its name, whether it has a websocket role, and the account it joins.
+    #[derive(Clone)]
+    struct Known {
+        node: String,
+        websocket: bool,
+        account: String,
+    }
+
+    /// The callout's signed `answer`, with the admitted user in `account`.
+    fn placed(answer: &str, account: &str) -> String {
+        let mut response = claims(answer.as_bytes()).expect("the callout's answer is a JWT");
+        if let Some(user) = response["nats"]["jwt"].as_str() {
+            let mut user = claims(user.as_bytes()).expect("the callout's user is a JWT");
+            user["aud"] = json!(account);
+            response["nats"]["jwt"] = json!(jwt(&keys().issuer, user));
+        }
+        jwt(&keys().issuer, response)
+    }
+
     /// A `nats-server` with JetStream and the Gateway's auth callout, which admits the nodes in `nodes` (public key,
     /// node). Its log is in `log`. Runs only when `ORBIT_TEST_NATS_SERVER` names a `nats-server` binary.
     pub struct Live {
@@ -977,6 +1000,7 @@ pub mod tests {
         pub log: std::path::PathBuf,
         conf: std::path::PathBuf,
         ports: std::path::PathBuf,
+        known: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Known>>>,
         _dir: tempfile::TempDir,
     }
 
@@ -1008,13 +1032,63 @@ pub mod tests {
             nodes: &[(&str, &KeyPair, bool)],
             authorization: &str,
         ) -> Self {
+            let known = nodes.iter().map(|(node, key, websocket)| {
+                let known = Known {
+                    node: (*node).to_owned(),
+                    websocket: *websocket,
+                    account: ACCOUNT.to_owned(),
+                };
+                (key.public_key(), known)
+            });
+            Self::with_known(known.collect(), authorization).await
+        }
+
+        /// [`Self::start`] with each node (name, key, account) in the account it names, and the authorization it runs.
+        pub async fn start_in_accounts(nodes: &[(&str, &KeyPair, &str)]) -> (Self, String) {
+            let accounts = nodes
+                .iter()
+                .map(|(_, _, account)| *account)
+                .filter(|account| *account != ACCOUNT)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|account| format!("{account} {{}}\n"))
+                .collect::<String>();
+            let authorization = keys().server_config().replacen(
+                "accounts {\n",
+                &format!("accounts {{\n{accounts}"),
+                1,
+            );
+            let known = nodes.iter().map(|(node, key, account)| {
+                let known = Known {
+                    node: (*node).to_owned(),
+                    websocket: false,
+                    account: (*account).to_owned(),
+                };
+                (key.public_key(), known)
+            });
+            let live = Self::with_known(known.collect(), &authorization).await;
+            (live, authorization)
+        }
+
+        /// The callout refuses `key` from now on, as after its rotation. Its connections stay.
+        pub fn forget(&self, key: &KeyPair) {
+            let removed = self
+                .known
+                .lock()
+                .expect("known nodes lock")
+                .remove(&key.public_key());
+            assert!(removed.is_some(), "the callout did not know this key");
+        }
+
+        async fn with_known(
+            nodes: std::collections::HashMap<String, Known>,
+            authorization: &str,
+        ) -> Self {
             let live =
                 Self::boot_with_authorization(std::net::Ipv4Addr::LOCALHOST.into(), authorization)
                     .await;
-            let known: std::collections::HashMap<_, _> = nodes
-                .iter()
-                .map(|(node, key, websocket)| (key.public_key(), ((*node).to_owned(), *websocket)))
-                .collect();
+            *live.known.lock().expect("known nodes lock") = nodes;
+            let known = std::sync::Arc::clone(&live.known);
             let mut requests = subscribe(&live.gateway)
                 .await
                 .expect("subscribe the test auth callout");
@@ -1026,16 +1100,24 @@ pub mod tests {
                         continue;
                     };
                     let now = chrono::Utc::now().timestamp();
-                    let answer = authorize(
+                    let found = req
+                        .nkey
+                        .as_ref()
+                        .and_then(|key| known.lock().expect("known nodes lock").get(key).cloned());
+                    let account = found.as_ref().map(|known| known.account.clone());
+                    let mut answer = authorize(
                         &keys(),
                         "alt",
                         &req,
                         now,
                         node_lifetime(),
-                        async |k| known.get(&k).cloned(),
+                        async |_| found.map(|known| (known.node, known.websocket)),
                         async |_| true,
                     )
                     .await;
+                    if let Some(account) = account.filter(|account| account != ACCOUNT) {
+                        answer = placed(&answer, &account);
+                    }
                     let _ = answers.publish(reply, answer.into()).await;
                 }
             });
@@ -1119,12 +1201,13 @@ pub mod tests {
                 log,
                 conf,
                 ports,
+                known: Default::default(),
                 _dir: dir,
             }
         }
 
-        /// Rewrites `nats.conf` with `authorization` (keeping the bound listeners) and sends SIGHUP.
-        pub fn reload_authorization(&self, authorization: &str) {
+        /// Rewrites `nats.conf` with `authorization`, keeping the bound listeners.
+        fn rewrite_conf(&self, authorization: &str) {
             let quoted = |p: &std::path::Path| Value::from(p.to_string_lossy()).to_string();
             let listen = self
                 .url
@@ -1145,6 +1228,37 @@ pub mod tests {
                 ),
             )
             .expect("rewrite NATS fixture configuration");
+        }
+
+        /// Stops the broker and starts another on the same listeners and store, which has another server ID. Its clients
+        /// reconnect on their own; this waits for the Gateway's.
+        pub async fn restart(&mut self, authorization: &str) {
+            let before = self.gateway.server_info().server_id;
+            self.rewrite_conf(authorization);
+            self._server
+                .kill()
+                .await
+                .expect("stop the test NATS server");
+            let binary = std::env::var("ORBIT_TEST_NATS_SERVER")
+                .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
+            self._server = tokio::process::Command::new(binary)
+                .arg("-c")
+                .arg(&self.conf)
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn the test NATS server again");
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while self.gateway.server_info().server_id == before {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the Gateway reconnects to the restarted nats-server");
+        }
+
+        /// Rewrites `nats.conf` with `authorization` (keeping the bound listeners) and sends SIGHUP.
+        pub fn reload_authorization(&self, authorization: &str) {
+            self.rewrite_conf(authorization);
             let pid = self._server.id().expect("test NATS server has a PID");
             let status = std::process::Command::new("kill")
                 .args(["-HUP", &pid.to_string()])
@@ -1231,6 +1345,7 @@ mod unit_tests {
         let connections =
             std::sync::Mutex::new((1..=130).collect::<std::collections::BTreeSet<_>>());
         let error = kick_connections(
+            KICK_PAGE,
             |limit| {
                 std::future::ready(Ok(connections
                     .lock()
@@ -1260,6 +1375,62 @@ mod unit_tests {
             connections.into_inner().unwrap().is_empty(),
             "some connections were skipped"
         );
+    }
+
+    /// Through a real `nats-server`: revoking node `a` ends all its connections, in `ORBIT` and in its own account and
+    /// past the first page, and leaves node `b`'s and the Hub's, which sit in the same accounts.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_revocation_ends_every_connection_of_the_node_in_every_account() {
+        use crate::presence::fetch_connz;
+        const PAGE: usize = 2;
+        let new = KeyPair::new_user;
+        let (a, a_own, b, b_own) = (new(), new(), new(), new());
+        let (live, _) = Live::start_in_accounts(&[
+            ("a", &a, ACCOUNT),
+            ("a", &a_own, "NODE_a"),
+            ("b", &b, ACCOUNT),
+            ("b", &b_own, "NODE_a"),
+        ])
+        .await;
+        let mut state = crate::AppState::offline().await;
+        state.nats = live.gateway.clone();
+        let users = async || {
+            let mut kept = Vec::new();
+            let mut revoked = 0;
+            for (conn, user, _) in fetch_connz(&live.gateway, PAGE).await.unwrap() {
+                if user == "node-a" {
+                    revoked += 1;
+                } else {
+                    kept.push((conn.cid, user));
+                }
+            }
+            (revoked, kept)
+        };
+
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            for (node, key) in [("b", &b), ("a", &a), ("a", &a_own), ("b", &b_own)] {
+                clients.push(live.node(node, key).await);
+            }
+        }
+        let (revoked, kept) = users().await;
+        assert_eq!((revoked, kept.len()), (6, 7), "{kept:?}");
+
+        // A rotated key is refused before its connections end, so none of them comes back.
+        live.forget(&a);
+        live.forget(&a_own);
+        disconnect_user(&state, &node_user("a"), PAGE)
+            .await
+            .unwrap();
+        assert_eq!(users().await, (0, kept.clone()));
+
+        live.forget(&b);
+        live.forget(&b_own);
+        disconnect_node(&state, "b").await.unwrap();
+        let (_, left) = users().await;
+        assert_eq!(left, kept[..1], "only the Hub's connection stays");
+        assert!(!left[0].1.starts_with("node-"));
     }
 
     /// Makes `bucket` as the Gateway does.
@@ -1448,6 +1619,7 @@ mod unit_tests {
             after: 0,
             batch: Some(8),
             max_bytes: None,
+            inbox: None,
         })
         .unwrap();
         client

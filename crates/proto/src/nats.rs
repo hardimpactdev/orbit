@@ -20,17 +20,18 @@ pub const ACCOUNT: &str = "ORBIT";
 /// The prefix of the `nats-server` system requests the Gateway may call through its account.
 pub const SERVER_REQUEST: &str = "$SYS.REQ.SERVER";
 
-/// The account-scoped `CONNZ` system request the Gateway calls to seed live node connections.
+/// The `CONNZ` system request scoped to [`ACCOUNT`]. The Hub reads every account through [`SERVER_REQUEST`]; the broker
+/// keeps this one for a Hub rolled back to a release that seeds its live node connections from it.
 pub const ACCOUNT_CONNZ: &str = "$SYS.REQ.ACCOUNT.ORBIT.CONNZ";
 
-/// The system advisory published whenever a client connects to [`ACCOUNT`].
-pub const CONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.CONNECT";
+/// Matches the system advisory published whenever a client connects to any account.
+pub const CONNECT_ADVISORY: &str = "$SYS.ACCOUNT.*.CONNECT";
 
-/// The system advisory published whenever a client disconnects from [`ACCOUNT`].
-pub const DISCONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.DISCONNECT";
+/// Matches the system advisory published whenever a client disconnects from any account.
+pub const DISCONNECT_ADVISORY: &str = "$SYS.ACCOUNT.*.DISCONNECT";
 
-/// Wildcard matching [`CONNECT_ADVISORY`] and [`DISCONNECT_ADVISORY`] on one ordered subscription.
-pub const ACCOUNT_ADVISORY_WILDCARD: &str = "$SYS.ACCOUNT.ORBIT.*";
+/// Matches what [`CONNECT_ADVISORY`] and [`DISCONNECT_ADVISORY`] match, on one ordered subscription.
+pub const ACCOUNT_ADVISORY_WILDCARD: &str = "$SYS.ACCOUNT.*.*";
 
 /// The JetStream limits of [`ACCOUNT`]. The memory cap keeps the account's streams from growing to the server's default,
 /// 75% of the host's RAM; a server whose own memory limit is lower refuses to start. Files keep no account cap
@@ -294,8 +295,20 @@ mod tests {
         assert!(text.contains("{ nkey: UGATEWAY, allowed_connection_types: [ STANDARD ] }"));
         assert!(text.contains("{ service: \"$SYS.REQ.SERVER.*.KICK\", accounts: [ORBIT] }"));
         assert!(text.contains("{ service: \"$SYS.REQ.ACCOUNT.ORBIT.CONNZ\", accounts: [ORBIT] }"));
-        assert!(text.contains("{ stream: \"$SYS.ACCOUNT.ORBIT.CONNECT\", accounts: [ORBIT] }"));
-        assert!(text.contains("{ stream: \"$SYS.ACCOUNT.ORBIT.DISCONNECT\", accounts: [ORBIT] }"));
+        assert!(
+            text.contains(
+                "{ service: { account: SYS, subject: \"$SYS.REQ.ACCOUNT.ORBIT.CONNZ\" } }"
+            )
+        );
+        for event in ["CONNECT", "DISCONNECT"] {
+            let subject = format!("$SYS.ACCOUNT.*.{event}");
+            assert!(text.contains(&format!("{{ stream: \"{subject}\", accounts: [ORBIT] }}")));
+            assert!(text.contains(&format!(
+                "{{ stream: {{ account: SYS, subject: \"{subject}\" }} }}"
+            )));
+        }
+        // An `ORBIT` export beside the wildcard would deliver its advisories twice.
+        assert!(!text.contains("$SYS.ACCOUNT.ORBIT."), "{text}");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Core NATS requests from nodes. The subscription pattern identifies the caller and
-//! the only reply capability given to the handler is bound to that caller's inbox.
+//! the only reply capability given to the handler is bound to that caller's inbox, or to
+//! the service reply `nats-server` made for a caller in another account.
 
 use std::future::{Future, ready};
 
@@ -16,7 +17,16 @@ pub struct NodeRequest {
     pub reply: NodeReply,
 }
 
-/// A single response to the validated inbox. Only this module can choose its destination.
+/// The longest protocol line `nats-server` takes (its default `max_control_line`, which Orbit's brokers keep). It closes
+/// the connection a longer one arrives on, and the Gateway's is shared.
+const MAX_CONTROL_LINE: usize = 4096;
+
+fn direct_get_subject(stream: &str) -> String {
+    format!("$JS.API.DIRECT.GET.{stream}")
+}
+
+/// A single response to the validated reply subject. Only this module can choose its destination, except for a direct get
+/// ([`NodeReply::direct_get_to`]).
 pub struct NodeReply {
     client: Client,
     inbox: Subject,
@@ -27,18 +37,31 @@ impl NodeReply {
         Ok(self.client.publish(self.inbox, payload).await?)
     }
 
-    /// Has `nats-server` answer on the inbox itself, with stored messages of `stream` that the direct get `request`
-    /// names. The caller must have checked that the node may read them.
-    pub async fn direct_get(
+    pub fn inbox(&self) -> &str {
+        &self.inbox
+    }
+
+    /// Whether the line that publishes a direct get on `stream` for `target` stays within [`MAX_CONTROL_LINE`], whatever
+    /// the size of its payload.
+    pub fn direct_get_fits(target: &str, stream: &str) -> bool {
+        let subject = direct_get_subject(stream);
+        format!("PUB {subject} {target} {}\r\n", u64::MAX).len() <= MAX_CONTROL_LINE
+    }
+
+    /// Has `nats-server` itself send `target` the stored messages of `stream` that the direct get `request` names. The
+    /// caller must have checked that the node may read them, that `target` is in its own inbox ([`subject::own_inbox`])
+    /// and that the request fits ([`Self::direct_get_fits`]).
+    pub async fn direct_get_to(
         &self,
+        target: &str,
         stream: &str,
         request: &impl serde::Serialize,
     ) -> anyhow::Result<()> {
         Ok(self
             .client
             .publish_with_reply(
-                format!("$JS.API.DIRECT.GET.{stream}"),
-                self.inbox.clone(),
+                direct_get_subject(stream),
+                target.to_owned(),
                 serde_json::to_vec(request)?.into(),
             )
             .await?)
@@ -177,14 +200,39 @@ pub fn test_message(subject: String, reply: Option<&str>, payload: Vec<u8>) -> M
     }
 }
 
+/// A request that skipped the inbox check of [`NodeRequests`].
+#[cfg(test)]
+pub(crate) fn unchecked(client: &Client, node: &str, reply: &str, payload: Vec<u8>) -> NodeRequest {
+    NodeRequest {
+        node: node.to_owned(),
+        payload: payload.into(),
+        headers: None,
+        reply: NodeReply {
+            client: client.clone(),
+            inbox: reply.to_owned().into(),
+        },
+    }
+}
+
+/// Whether `reply` is a concrete `_R_.<tokens>` subject, with which `nats-server` replaces the reply inbox of a request
+/// it takes from another account. It hands the answer to that request's own inbox and nowhere else.
+fn service_reply(reply: &str) -> bool {
+    reply
+        .strip_prefix("_R_.")
+        .is_some_and(|tokens| tokens.split('.').all(orbit_proto::is_subject_token))
+}
+
 fn checked(client: &Client, pattern: &str, msg: Message) -> Option<NodeRequest> {
     let (prefix, suffix) = pattern.split_once('*')?;
     let node = msg.subject.strip_prefix(prefix)?.strip_suffix(suffix)?;
-    let Some(inbox) = msg.reply.filter(|inbox| subject::own_inbox(node, inbox)) else {
+    let Some(inbox) = msg
+        .reply
+        .filter(|reply| subject::own_inbox(node, reply) || service_reply(reply))
+    else {
         tracing::warn!(
             node,
             endpoint = pattern,
-            "dropping node request without an owned reply inbox"
+            "dropping node request without an owned reply inbox or a service reply"
         );
         return None;
     };
@@ -320,6 +368,16 @@ mod tests {
             Some("$KV.orbit_presence.victim"),
             Some("_INBOX.other.abc"),
             Some("_INBOX.node.*"),
+            Some("_R_"),
+            Some("_R_."),
+            Some("_R_.*"),
+            Some("_R_.>"),
+            Some("_R_.x.>"),
+            Some("_R_..x"),
+            Some("_R_.x."),
+            Some("_R_.x y"),
+            Some("_R_x.y"),
+            Some("other._R_.x"),
         ]
         .into_iter()
         .map(|reply| test_message(topic.clone(), reply, vec![]))
@@ -364,6 +422,60 @@ mod tests {
             })
             .await;
         assert_eq!(calls.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn owned_inboxes_and_service_replies_are_admitted() {
+        let state = crate::AppState::offline().await;
+        let replies = ["_INBOX.node.abc", "_R_.yVQJgk", "_R_.yVQJgk.fP2en0"];
+        let messages =
+            replies.map(|reply| test_message(subject::power("orbit", "node"), Some(reply), vec![]));
+        let mut requests =
+            NodeRequests::fixture(&state.nats, subject::power_all("orbit"), messages);
+        for reply in replies {
+            let request = requests.next().await.unwrap();
+            assert_eq!(request.node, "node");
+            assert_eq!(request.reply.inbox(), reply);
+        }
+        assert!(requests.next().await.is_none());
+    }
+
+    /// Through a real `nats-server`: a node in its own account calls the Hub in `ORBIT` through a service import, and
+    /// the Hub's answer reaches the node's inbox.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_request_from_another_account_is_answered() {
+        let server = crate::bus::test_nats::Nats::start_with(
+            r#"accounts {
+              ORBIT { users: [ { user: hub, password: hub } ], exports: [ { service: "orbit.agent.*.power" } ] }
+              NODE_a {
+                users: [ { user: a, password: a } ]
+                imports: [ { service: { account: ORBIT, subject: "orbit.agent.a.power" } } ]
+              }
+            }"#,
+        )
+        .await;
+        let hub = server.connect_as("hub").await;
+        let mut requests = NodeRequests::subscribe(&hub, subject::power_all("orbit"))
+            .await
+            .unwrap();
+        hub.flush().await.unwrap();
+        let node = server.connect_as("a").await;
+        let answer = async {
+            let request = requests.next().await.unwrap();
+            assert_eq!(request.node, "a");
+            assert!(service_reply(request.reply.inbox()));
+            request.reply.bytes("pong".into()).await.unwrap();
+        };
+        let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                node.request(subject::power("orbit", "a"), "ping".into()),
+                answer
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply.unwrap().payload.as_ref(), b"pong");
     }
 
     #[tokio::test]
