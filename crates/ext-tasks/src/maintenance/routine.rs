@@ -163,6 +163,7 @@ fn draft(ecosystem: &str, commit: &str, findings: &str) -> ReadyTaskGroup {
         title: format!("Maintain {ecosystem} dependencies"),
         brief,
         review: "Confirm the lockfile changes address the listed findings and the Project checks pass.",
+        items: Vec::new(),
     }
 }
 

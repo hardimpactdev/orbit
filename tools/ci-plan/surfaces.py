@@ -291,8 +291,6 @@ CONN_FFI = "conn/crates/conn-ffi"
 # check, so it stays out of TRUSTED_PREFIXES and CHECK_JOBS. tools/check.sh compares its toolchain
 # pin with the server's and the release tools' tests read it, so it selects the server checks.
 SERVER_RELEASE_WORKFLOWS = (".github/workflows/conn-server-release.yml",)
-# Orbit's provider-releases reads the SDK pin at runtime, outside the compile-time include index.
-PROVIDER_SDK_LOCK = "conn/apps/server/helpers/sdk-host/package-lock.json"
 # Conn Server's release tools (gate, archive and manifest checks, signer, verifiers) and their Node
 # tests. No Cargo package, Conn build or CI check reads them; only their own suite does, together
 # with every workflow file (the runner and job rules in workflows.test.mjs). So they run that suite,
@@ -981,8 +979,6 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         if path.startswith("conn/apps/server/helpers/sdk-host/"):
             result.server = result.server_release = True
             result.server_packages.add("")
-            if path == PROVIDER_SDK_LOCK:
-                result.orbit_paths.add(path)
             hit = True
         if path.startswith("conn/apps/server/fixtures/sessions/"):
             result.decode_check = True

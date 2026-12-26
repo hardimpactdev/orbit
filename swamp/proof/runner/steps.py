@@ -1206,6 +1206,7 @@ import step_ops.process_egress  # noqa: E402, F401
 import step_ops.rollout_conn_server  # noqa: E402, F401
 import step_ops.private_network  # noqa: E402, F401
 import step_ops.github_fixture  # noqa: E402, F401
+import step_ops.provider_feeds  # noqa: E402, F401
 import step_ops.scripted_model  # noqa: E402, F401
 import step_ops.candidate_conn_server  # noqa: E402, F401
 import step_ops.php_bridge_http  # noqa: E402, F401

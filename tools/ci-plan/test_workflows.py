@@ -645,8 +645,8 @@ class WorkflowTests(unittest.TestCase):
         rust = {s.get("name"): s for s in self.jobs["rust"]["steps"]}
         nightly_clippy = rust_clippy["Core YAML nightly updater clippy"]
         nightly_tests = rust["Core YAML nightly updater tests"]
-        self.assertIn("cargo clippy --locked -p orbit-core-yaml --features nightly,provider-releases --bin core-yaml-nightly --bin provider-releases --tests -- -D warnings", nightly_clippy["run"])
-        self.assertIn("cargo test --locked -p orbit-core-yaml --features nightly,provider-releases --bin core-yaml-nightly --bin provider-releases", nightly_tests["run"])
+        self.assertIn("cargo clippy --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly --tests -- -D warnings", nightly_clippy["run"])
+        self.assertIn("cargo test --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly", nightly_tests["run"])
         self.assertNotIn("cargo run", nightly_clippy["run"])
         self.assertNotIn("cargo run", nightly_tests["run"])
         clippy_packages = rust_clippy["Clippy"]

@@ -161,6 +161,7 @@ pub fn routes(route: &mut Router) {
             scaleset::routes(route);
             nodes::routes(route);
             crate::node_maintenance::routes(route);
+            crate::provider_check::routes(route);
             node_access::routes(route);
             node_settings::routes(route);
             node_relocate::routes(route);

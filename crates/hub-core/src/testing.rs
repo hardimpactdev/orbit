@@ -26,6 +26,10 @@ pub struct CredentialFixture {
     pub reissue: fn(&dyn Host, i64) -> BoxFuture<'_, HostResult<()>>,
 }
 
+/// The bytes the AI Router's collector would have stored in `JetStream`, for tests without a NATS server.
+#[derive(Debug, Default)]
+pub struct SnapshotFixture(pub std::sync::Mutex<Option<Vec<u8>>>);
+
 /// The fixture's serving node. Laravel test requests use a loopback socket peer by default.
 pub const SERVING_NODE: &str = "gateway-host";
 pub const SERVING_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 44, 0, 7);

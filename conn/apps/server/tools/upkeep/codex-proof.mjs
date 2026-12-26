@@ -88,11 +88,11 @@ version and SHA-256 for the candidate. If equal, label the run as a historical p
 and use the previous stable release as control.
 
 Download and offline modes:
-  --from-state STATE_JSON  codex-proof.sh verifies the state checksum, exact pinned
-                           rust-v<version> GitHub asset URLs and SHA-256 digests, and
-                           downloads those exact URLs on the host before entering the
-                           offline loopback-only namespace (never queries releases/latest).
-  --cache-dir DIR          With --from-state, reuses verified <version>.tar.gz archives
+  --download               codex-proof.sh takes versions and SHA-256 digests, downloads the exact
+                           rust-v<version> GitHub assets on the host and checks them before
+                           entering the offline loopback-only namespace (never queries
+                           releases/latest).
+  --cache-dir DIR          With --download, reuses verified <version>.tar.gz archives
                            offline when present and downloads only missing ones.
   (7-argument mode)        Completely offline using two pre-downloaded verified
                            codex-package-x86_64-unknown-linux-musl.tar.gz archives;
@@ -131,12 +131,13 @@ Exit 1 reports sanitized observed proof mismatches (with scenario, kind, expecte
   after both releases complete setup, isolation, identity and cleanup.
 Exit 2 means setup, isolation, archive/binary integrity, identity, cleanup or an incomplete run failed.
 
-Use absolute paths for STATE_JSON, DIR, SERVER and ARCHIVE on a Linux x86_64 Orbit feature instance:
+Use absolute paths for DIR, SERVER and ARCHIVE on a Linux x86_64 Orbit feature instance:
 tools/upkeep/codex-proof.sh --self-test
 tools/upkeep/codex-proof.sh [--object-options|--catalog|--release-check] /abs/path/to/conn-server \\
   CONTROL_VERSION SHA256 /abs/path/to/control.tar.gz CANDIDATE_VERSION SHA256 /abs/path/to/candidate.tar.gz
 tools/upkeep/codex-proof.sh [--object-options|--catalog|--release-check] \\
-  --from-state /abs/path/to/state.json [--cache-dir /abs/path/to/cache] /abs/path/to/conn-server
+  --download [--cache-dir /abs/path/to/cache] /abs/path/to/conn-server \\
+  CONTROL_VERSION SHA256 CANDIDATE_VERSION SHA256
 tools/upkeep/codex-proof.sh --model ID --efforts LEVEL[,LEVEL...] --default-effort LEVEL \\
   /abs/path/to/conn-server VERSION SHA256 /abs/path/to/codex.tar.gz`);
 }
@@ -179,27 +180,15 @@ function expectedCodexUrl(version) {
   return `https://github.com/openai/codex/releases/download/rust-v${version}/codex-package-x86_64-unknown-linux-musl.tar.gz`;
 }
 
-function parseScannerState(filePath) {
-  const stat = fs.lstatSync(filePath);
-  assert.ok(stat.isFile() && stat.size > 0 && stat.size <= 65536, "small regular state file");
-  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-  assert.ok(parsed && typeof parsed === "object" && !Array.isArray(parsed), "state object");
-  assert.ok(parsed.linux_x86_64 && typeof parsed.linux_x86_64 === "object", "linux_x86_64 state");
-  assert.match(parsed.checksum ?? "", /^[a-f0-9]{64}$/, "state checksum format");
-  const digest = createHash("sha256").update(JSON.stringify(parsed.linux_x86_64)).digest("hex");
-  assert.equal(parsed.checksum, digest, "state checksum mismatch");
-  const codex = parsed.linux_x86_64.codex;
-  assert.ok(codex && typeof codex === "object", "missing codex state");
-  const parseEntry = (label, entry) => {
-    assert.ok(entry && typeof entry === "object", `missing codex ${label}`);
-    assert.match(entry.version ?? "", /^\d+\.\d+\.\d+$/, `invalid codex ${label} version`);
-    assert.equal(entry.url, expectedCodexUrl(entry.version), `non-official or moving codex ${label} URL`);
-    const match = /^sha256:([a-f0-9]{64})$/.exec(entry.integrity ?? "");
-    assert.ok(match, `invalid codex ${label} sha256 integrity`);
-    return { version: entry.version, sha256: match[1], url: entry.url };
+// The download pair as the launcher takes it. The URL always follows from the version.
+function parsePair([controlVersion, controlSha256, candidateVersion, candidateSha256]) {
+  const entry = (label, version, sha256) => {
+    assert.match(version ?? "", /^\d+\.\d+\.\d+$/, `invalid codex ${label} version`);
+    assert.match(sha256 ?? "", /^[a-f0-9]{64}$/, `invalid codex ${label} sha256`);
+    return { version, sha256, url: expectedCodexUrl(version) };
   };
-  const control = parseEntry("last_good", codex.last_good);
-  const candidate = parseEntry("seen", codex.seen);
+  const control = entry("control", controlVersion, controlSha256);
+  const candidate = entry("candidate", candidateVersion, candidateSha256);
   assert.ok(compareSemver(candidate.version, control.version) > 0, "candidate must be newer than control");
   return { control, candidate };
 }
@@ -209,9 +198,9 @@ if (args.length === 1 && args[0] === "--help") {
   usage();
   process.exit(0);
 }
-if (args.length === 2 && args[0] === "--read-state") {
+if (args.length === 5 && args[0] === "--read-pair") {
   try {
-    const { control, candidate } = parseScannerState(resolve(args[1]));
+    const { control, candidate } = parsePair(args.slice(1));
     process.stdout.write(
       `${control.version}\t${control.sha256}\t${control.url}\t${candidate.version}\t${candidate.sha256}\t${candidate.url}\n`,
     );
@@ -220,7 +209,7 @@ if (args.length === 2 && args[0] === "--read-state") {
     const label = error instanceof assert.AssertionError && !error.generatedMessage
       ? sanitizeReason(error.message)
       : (error?.name ?? "Error");
-    console.error(`Invalid scanner state: ${label}`);
+    console.error(`Invalid download pair: ${label}`);
     process.exit(2);
   }
 }
@@ -1447,38 +1436,16 @@ function negativeFixtures() {
   ).some((f) => f.kind === "invariant" && f.code === "responses-effort" && f.observed === "low"));
   console.log("Rejected seeded Persistent app-server boundary and Responses mapping mismatches");
 
-  // Seeded saved scanner state validation rejections (never accept moving latest or tampered checksum).
-  activeContext.scenario = "scanner-state";
-  const writeState = (name, linuxObj, checksumOverride) => {
-    const file = join(root, `${name}.json`);
-    const checksum = checksumOverride ?? createHash("sha256").update(JSON.stringify(linuxObj)).digest("hex");
-    fs.writeFileSync(file, JSON.stringify({ linux_x86_64: linuxObj, checksum }));
-    return file;
-  };
-  const validLinux = {
-    codex: {
-      last_good: { version: "0.177.1", url: expectedCodexUrl("0.177.1"), integrity: `sha256:${"1".repeat(64)}` },
-      seen: { version: "0.177.4", url: expectedCodexUrl("0.177.4"), integrity: `sha256:${"2".repeat(64)}` },
-    },
-  };
-  const parsedValid = parseScannerState(writeState("state-valid", validLinux));
-  assert.equal(parsedValid.control.version, "0.177.1");
-  assert.equal(parsedValid.candidate.version, "0.177.4");
-  assert.throws(() => parseScannerState(writeState("state-bad-sum", validLinux, "0".repeat(64))), /state checksum mismatch/);
-  assert.throws(() => parseScannerState(writeState("state-latest", {
-    codex: {
-      last_good: validLinux.codex.last_good,
-      seen: {
-        version: "0.177.4",
-        url: "https://github.com/openai/codex/releases/latest/download/codex-package-x86_64-unknown-linux-musl.tar.gz",
-        integrity: `sha256:${"2".repeat(64)}`,
-      },
-    },
-  })), /non-official or moving/);
-  assert.throws(() => parseScannerState(writeState("state-equal", {
-    codex: { last_good: validLinux.codex.last_good, seen: validLinux.codex.last_good },
-  })), /candidate must be newer/);
-  console.log("Rejected tampered scanner state, moving latest URL and non-advancing versions");
+  // Seeded download pair rejections: a moving version, a malformed digest and a candidate that is not newer.
+  activeContext.scenario = "download-pair";
+  const [one, two] = ["1".repeat(64), "2".repeat(64)];
+  const pair = parsePair(["0.177.1", one, "0.177.4", two]);
+  assert.deepEqual(pair.candidate, { version: "0.177.4", sha256: two, url: expectedCodexUrl("0.177.4") });
+  assert.equal(pair.control.version, "0.177.1");
+  assert.throws(() => parsePair(["0.177.1", one, "latest", two]), /invalid codex candidate version/);
+  assert.throws(() => parsePair(["0.177.1", one, "0.177.4", `sha256:${two}`]), /invalid codex candidate sha256/);
+  assert.throws(() => parsePair(["0.177.1", one, "0.177.1", one]), /candidate must be newer/);
+  console.log("Rejected a moving version, a malformed digest and a non-advancing download pair");
 }
 
 async function withDeadline(label, fn) {

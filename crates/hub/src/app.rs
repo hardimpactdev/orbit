@@ -72,6 +72,10 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
                 Ok(crate::hub_release::macos_signing::TestProofOverride::default())
             });
             services.singleton(|_| async { Ok(AutoDeployWake::default()) });
+            services.singleton(|_| async {
+                orbit_provider_releases::Feeds::from_env()
+                    .map_err(|error| laravel::Error::msg(error.to_string()))
+            });
             // The Actions observer; webhook and publication hints ask it for a refresh.
             services.singleton(|_| async { Ok(ActionsObserver::default()) });
             // A committed task publication asks the observer to refresh the published head.
@@ -1260,6 +1264,7 @@ mod tests {
             "ALTER TABLE nodes ADD COLUMN last_seen TEXT".to_owned(),
             "DROP TABLE tool_preferences".to_owned(),
             "DROP TABLE provider_approval".to_owned(),
+            "DROP TABLE provider_updates".to_owned(),
             "ALTER TABLE tools DROP COLUMN for_devices".to_owned(),
             "ALTER TABLE tools DROP COLUMN confirmed_intent".to_owned(),
             "ALTER TABLE tools DROP COLUMN pinned".to_owned(),

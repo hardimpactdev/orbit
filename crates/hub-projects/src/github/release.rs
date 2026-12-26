@@ -50,6 +50,14 @@ impl Settings {
         })
     }
 
+    /// The repository as a Project's `repository_identity` names it.
+    pub fn identity(&self) -> String {
+        format!(
+            "github.com/{}/{}",
+            self.repository.owner, self.repository.name
+        )
+    }
+
     pub fn matches_repository(&self, repository: &str) -> bool {
         repository.split_once('/').is_some_and(|(owner, name)| {
             self.repository.owner.eq_ignore_ascii_case(owner)

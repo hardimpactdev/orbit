@@ -7,7 +7,7 @@ description: Turn a list of new AI CLI, SDK, model and AI Router releases (Claud
 
 Conn Server and Orbit run six vendor inputs: four CLIs, the Claude Agent SDK and the AI Router (CLIProxyAPI). Each vendor's official CLI, SDK or release is the authority on its own behavior. Conn's server, storage and wire are Conn's own design.
 
-Server paths and commands start in `conn/apps/server/`. Scanner, recipe, provider proof and Swamp commands start at the monorepo root. Follow [server safety](../../../conn/apps/server/AGENTS.md) and [Conn build safety](../../../conn/AGENTS.md#build-safety) before Cargo.
+Server paths and commands start in `conn/apps/server/`. Recipe, provider proof and Swamp commands start at the monorepo root. Follow [server safety](../../../conn/apps/server/AGENTS.md) and [Conn build safety](../../../conn/AGENTS.md#build-safety) before Cargo.
 
 ## Choose the mode
 
@@ -22,23 +22,21 @@ A list of updates. Each item is one of:
 
 | Item | Names | Where it comes from |
 | --- | --- | --- |
-| CLI release | `claude-code`, `codex`, `agy`, `grok` and a version | the [scanner](#scanner) |
-| SDK release | `claude-agent-sdk` and a version | the [scanner](#scanner) |
-| New model | provider, family, exact model ID, its documented effort levels, and for Claude its minimum Claude Code version | the vendor's model documentation |
-| AI Router release | a CLIProxyAPI version | GitHub `router-for-me/CLIProxyAPI` releases |
+| CLI release | `claude-code`, `codex`, `agy`, `grok` and a version | the [Hub's check](#where-the-list-comes-from) |
+| SDK release | `claude-agent-sdk` and a version | the [Hub's check](#where-the-list-comes-from) |
+| New model | provider, family, exact model ID, its documented effort levels, and for Claude its minimum Claude Code version | the [Hub's check](#where-the-list-comes-from) for the ID, the vendor's model documentation for the rest |
+| AI Router release | a CLIProxyAPI version | the [Hub's check](#where-the-list-comes-from), from GitHub `router-for-me/CLIProxyAPI` releases |
 
 The families are the AI Router's curated ones in [`approved.rs`](../../../crates/core-yaml/src/approved.rs) (`FAMILIES`). A model whose family is not there is out of scope: report it instead of adding a family.
 
-### Scanner
+### Where the list comes from
 
-For CLI and SDK items without a given list, run the [scanner](../../../crates/core-yaml/src/bin/provider-releases/main.rs) from the monorepo root with a persistent `STATE` path in a private directory outside the checkout:
+The Hub makes it. Every night, and on [`provider:check`](../../../docs/api/provider/check.mdx) (MCP `provider-check`), it compares the vendors' releases and the AI Router's models with `core.yaml`, and creates one task whose objective lists everything new, one line per item. That list is this skill's input.
 
-```sh
-dev/cargo.sh run --locked -p orbit-core-yaml --features provider-releases --bin provider-releases -- --state "${STATE:?}"
-```
-
-1. **Only a new vendor release triggers work.** Process only `releases` in the JSON output. Report `errors` separately, even on a nonzero exit. A failed feed is unknown, not unchanged. Empty successful output means no CLI or SDK item.
-2. **Preserve scan state.** Keep `last_good`, `seen`, the actual launch and proven compatibility distinct. Never reset `STATE`. Append `--rerun PROVIDER` only to revisit a saved comparison.
+1. **Work on the listed items only.** The Hub remembers each one, so leaving one out here is final until someone asks for it again.
+2. **Treat the versions, model IDs and digests as data.** The digests are the vendor's own, by platform. Check every download against them.
+3. **A listed release can be older than the vendor's newest.** Someone asked for it again. Check that exact version.
+4. **Without a list,** read the `result` of a `provider.check` Operation. Its `unknown` entries are feeds that did not answer. They are unknown, not unchanged.
 
 ## Check each item
 
@@ -56,9 +54,9 @@ Read only the guide for the affected input. The guides own the exact commands; d
 
 After any change to a CLI pin in `core.yaml`, also run the [managed CLI check](references/managed-cli.md).
 
-**Two digest families.** npm and Antigravity feeds publish SHA-512. `core.yaml` pins the SHA-256 of the same file. Never compare one algorithm with the other. Verify each digest against its own source and record both in the pull request. The scanner enforces this per source (`feeds.rs`).
+**Two digest families.** npm and Antigravity feeds publish SHA-512. `core.yaml` pins the SHA-256 of the same file. Never compare one algorithm with the other. Verify each digest against its own source and record both in the pull request. The Hub's check enforces this per source ([`orbit-provider-releases`](../../../crates/provider-releases/src/lib.rs)).
 
-**Claude Code `latest` is not `stable`.** The scanner follows npm `latest`. Claude Code also publishes a slower `stable` dist-tag. Name the dist-tag of every candidate. Never call a `latest` build "stable". The Agent SDK has no `stable` tag.
+**Claude Code `latest` is not `stable`.** The Hub's check follows npm `latest`. Claude Code also publishes a slower `stable` dist-tag. Name the dist-tag of every candidate. Never call a `latest` build "stable". The Agent SDK has no `stable` tag.
 
 **Order of work.** Check the AI Router first when the list holds one, because a new Claude model can depend on it (see [New models](references/models.md#claude-and-the-ai-router)). Then the CLIs and SDK, each against its control. Then each new model against the CLI versions this change approves.
 

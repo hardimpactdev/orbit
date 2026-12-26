@@ -7,6 +7,7 @@ mod collector;
 mod command;
 mod compatibility;
 mod credentials;
+mod discovery;
 mod forwarding;
 mod grpc;
 mod lifecycle;
@@ -17,14 +18,14 @@ mod task_guard;
 pub use catalog::{resolve_model_family, task_model_family};
 pub use credentials::InstanceCredentials;
 #[cfg(feature = "test-fixtures")]
-pub use snapshot::SnapshotFixture;
+pub use orbit_hub_core::testing::SnapshotFixture;
 pub use task_guard::TaskPolicy;
 
 use futures::future::BoxFuture;
 use laravel::{container::Registrar, db::Migrations};
 use orbit_extension::{
     Api, ApprovedModel, ApprovedModels, EncryptedColumn, EncryptedTable, Extension, Host,
-    HostResult, Registry,
+    HostResult, NewModel, Registry,
 };
 
 const SLUG: &str = "ai-router";
@@ -127,6 +128,10 @@ impl Extension for AiRouter {
         models: &'a ApprovedModels,
     ) -> BoxFuture<'a, HostResult<Option<Vec<ApprovedModel>>>> {
         Box::pin(api::unreleased(models))
+    }
+
+    fn new_models(&self) -> BoxFuture<'_, HostResult<Option<Vec<NewModel>>>> {
+        Box::pin(discovery::new_models())
     }
 
     fn ai_router_url(&self) -> BoxFuture<'_, HostResult<Option<String>>> {

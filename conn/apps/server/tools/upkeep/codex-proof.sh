@@ -16,7 +16,7 @@ trap 'echo "Proof launcher failed" >&2; exit 2' ERR
 server=$(cd -- "${BASH_SOURCE[0]%/*}/../.." && pwd -P)
 
 mode=()
-state_file=""
+download=""
 cache_dir=""
 while (( $# > 0 )); do
   case $1 in
@@ -35,10 +35,9 @@ while (( $# > 0 )); do
       mode=(--model "$2" "$4" "$6")
       shift 6
       ;;
-    --from-state)
-      (( $# >= 2 )) || { echo "Missing state file after --from-state" >&2; exit 2; }
-      state_file=$2
-      shift 2
+    --download)
+      download=yes
+      shift
       ;;
     --cache-dir)
       (( $# >= 2 )) || { echo "Missing directory after --cache-dir" >&2; exit 2; }
@@ -98,31 +97,30 @@ stage_release() {
   /usr/bin/install -m 600 -- "$archive" "$input/$label.tar.gz"
 }
 
-if [[ ${mode[0]-} == --self-test && $# == 0 && -z $state_file && -z $cache_dir ]]; then
+if [[ ${mode[0]-} == --self-test && $# == 0 && -z $download && -z $cache_dir ]]; then
   args=()
-elif [[ ${mode[0]-} == --model && -z $state_file && -z $cache_dir && $# == 4 ]]; then
+elif [[ ${mode[0]-} == --model && -z $download && -z $cache_dir && $# == 4 ]]; then
   for file in "$1" "$4"; do
     [[ -f $file && ! -L $file ]] || { echo "Expected regular input files" >&2; exit 2; }
   done
   /usr/bin/install -m 700 -- "$1" "$input/conn-server"
   /usr/bin/install -m 600 -- "$4" "$input/pinned.tar.gz"
   args=(./conn-server "$2" "$3" pinned.tar.gz)
-elif [[ ${mode[0]-} != --self-test && ${mode[0]-} != --model && -n $state_file && $# == 1 ]]; then
-  [[ -f $state_file && ! -L $state_file ]] || { echo "Expected a regular state file" >&2; exit 2; }
+elif [[ ${mode[0]-} != --self-test && ${mode[0]-} != --model && -n $download && $# == 5 ]]; then
   [[ -f $1 && ! -L $1 ]] || { echo "Expected a regular Conn Server binary" >&2; exit 2; }
   if [[ -n $cache_dir ]]; then
     [[ -d $cache_dir && ! -L $cache_dir ]] || { echo "Expected a real cache directory" >&2; exit 2; }
   fi
-  state_line=$(
+  pair_line=$(
     /usr/bin/env -i HOME=/nonexistent PATH=/bin /opt/orbit-runtime/bin/node \
-      "$server/tools/upkeep/codex-proof.mjs" --read-state "$state_file"
+      "$server/tools/upkeep/codex-proof.mjs" --read-pair "${@:2}"
   )
-  IFS=$'\t' read -r ctrl_ver ctrl_sha ctrl_url cand_ver cand_sha cand_url <<< "$state_line"
+  IFS=$'\t' read -r ctrl_ver ctrl_sha ctrl_url cand_ver cand_sha cand_url <<< "$pair_line"
   /usr/bin/install -m 700 -- "$1" "$input/conn-server"
   stage_release control "$ctrl_ver" "$ctrl_sha" "$ctrl_url"
   stage_release candidate "$cand_ver" "$cand_sha" "$cand_url"
   args=(./conn-server "$ctrl_ver" "$ctrl_sha" control.tar.gz "$cand_ver" "$cand_sha" candidate.tar.gz)
-elif [[ ${mode[0]-} != --self-test && ${mode[0]-} != --model && -z $state_file && -z $cache_dir && $# == 7 ]]; then
+elif [[ ${mode[0]-} != --self-test && ${mode[0]-} != --model && -z $download && -z $cache_dir && $# == 7 ]]; then
   for file in "$1" "$4" "$7"; do
     [[ -f $file && ! -L $file ]] || { echo "Expected regular input files" >&2; exit 2; }
   done

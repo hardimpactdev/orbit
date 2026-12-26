@@ -73,6 +73,7 @@ async fn every_create_path_takes_the_next_number(_app: Application) {
             title: "Repair main".into(),
             brief: READY.into(),
             review: "Confirm main is green.",
+            items: Vec::new(),
         },
     )
     .await

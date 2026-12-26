@@ -203,6 +203,7 @@ Startup recovery also puts the records an interrupted Operation held into the st
 | `tool.apt_repository_add`, `tool.apt_repository_remove` | The repository is `failed`. |
 | `schedule.create`, `schedule.destroy` | A `provisioning` or `removing` Schedule is `failed`. |
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | The rule is `failed`. |
+| `provider.check` | Nothing changes. Its task and the items it remembers are one write, so both exist or neither does. |
 | any | A Process still `creating` without a resumed `instance.create` or `instance.deploy` is `failed`. |
 
 Protected-port `firewall.allow` repeats complete synchronously and record a succeeded Operation.

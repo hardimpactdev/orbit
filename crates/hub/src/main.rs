@@ -41,6 +41,7 @@ use orbit_hub_core::nats_auth;
 use orbit_hub_core::nats_config;
 use orbit_hub_core::objects;
 mod operations;
+mod provider_check;
 mod provider_rollout;
 use orbit_hub_core::pki;
 use orbit_hub_core::power_notices;
