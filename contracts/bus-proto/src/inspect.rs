@@ -17,7 +17,7 @@ pub struct Report {
     pub connections: Vec<Connection>,
     /// The nodes that count as online, the grace time included.
     pub nodes_online: Vec<String>,
-    /// Open streams, control streams excluded.
+    /// Open streams that last, control streams excluded. A call or a log counts at both of its ends.
     pub streams: u32,
     /// Open subscriptions, document and presence watches included.
     pub subscriptions: u32,

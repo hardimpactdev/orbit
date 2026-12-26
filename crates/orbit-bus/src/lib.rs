@@ -14,31 +14,39 @@ mod broker;
 mod connection;
 mod directory;
 mod quota;
+#[cfg(test)]
+#[expect(
+    unreachable_pub,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::unused_self,
+    reason = "the test helpers of the bulk lane: a panic is the assertion"
+)]
+#[path = "../../bulk/tests/support/mod.rs"]
+mod support;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use orbit_bulk_relay::{Relay, Rules};
 use orbit_bus_client::link::{Link, Tuning, quic_server};
 use orbit_bus_client::tls;
-use orbit_bus_proto::{Principal, Refusal, code, inspect};
+use orbit_bus_proto::{Principal, Refusal, code};
 use rustls_pki_types::CertificateDer;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
 use crate::broker::Broker;
-use crate::connection::RelayReport;
 use crate::directory::Store;
 pub use crate::quota::Quota;
 
 /// How long a client may take for the TLS and WebSocket handshakes.
 const HANDSHAKE: Duration = Duration::from_secs(10);
-/// The WSS connections at once, and the QUIC handshakes at once.
-const CONNECTIONS: usize = 4096;
+/// The handshakes at once, over both transports.
 const HANDSHAKES: usize = 512;
 
 /// The times and limits of a bus server.
@@ -50,6 +58,10 @@ pub struct Limits {
     pub conn_offline_grace: Duration,
     /// The longest a call may take, whatever its caller asks for.
     pub longest_call: Duration,
+    /// The connections at once, over both transports.
+    pub connections: usize,
+    /// The part of them that may belong to clients whom no certificate of the directory names, until they are let in.
+    pub unproven: usize,
     /// What each node and each user may use.
     pub quota: Quota,
     /// What the Hub may use.
@@ -64,6 +76,8 @@ impl Default for Limits {
             node_grace: Duration::from_secs(10),
             conn_offline_grace: Duration::from_secs(60),
             longest_call: Duration::from_secs(600),
+            connections: 4096,
+            unproven: 256,
             quota: Quota::CLIENT,
             hub_quota: Quota::HUB,
             tuning: Tuning::default(),
@@ -96,7 +110,7 @@ pub struct Config {
 pub struct RelayConfig {
     /// The TCP address it listens on.
     pub listen: SocketAddr,
-    /// What `orbit-hub bulk-relay-config` prints.
+    /// What `orbit-hub bulk-relay-config` prints. The directory's keys of the Hub count here, not the one in it.
     pub identity: orbit_bulk_relay::Config,
 }
 
@@ -144,8 +158,10 @@ impl Bus {
             anyhow::bail!("the certificate names no bus server");
         };
         let tls = tls::server(&config.root, &identity).map_err(anyhow::Error::msg)?;
+        let relay = config.relay.as_ref().map(|_| Relay::new(Rules::default()));
         let store = Store::new(&config.state_dir);
-        let broker = Broker::new(bus_id, limits, store).map_err(anyhow::Error::msg)?;
+        let broker =
+            Broker::new(bus_id, limits, store, relay.clone()).map_err(anyhow::Error::msg)?;
 
         let quic = quic_server(&tls, limits.tuning).map_err(anyhow::Error::msg)?;
         let endpoint = quinn::Endpoint::server(quic, config.quic)
@@ -153,15 +169,11 @@ impl Bus {
         let wss = listen(config.wss).await?;
         let mut listeners = JoinSet::new();
         let mut relay_address = None;
-        let mut relay: RelayReport = Arc::new(|| None);
-        if let Some(own) = config.relay {
-            let (identity, hub_key) = orbit_bulk_relay::load(&own.identity)?;
+        if let Some((own, relay)) = config.relay.zip(relay) {
+            let (identity, _) = orbit_bulk_relay::load(&own.identity)?;
             let listener = listen(own.listen).await?;
             relay_address = Some(listener.local_addr()?);
-            let running = orbit_bulk_relay::Relay::new(hub_key);
-            let shown = Arc::clone(&running);
-            relay = Arc::new(move || Some(relay_report(&shown)));
-            listeners.spawn(running.listen(listener, identity));
+            listeners.spawn(relay.listen(listener, identity));
         }
         let bus = Self {
             quic: endpoint.local_addr()?,
@@ -170,12 +182,8 @@ impl Bus {
             broker: Arc::clone(&broker),
             endpoint: endpoint.clone(),
             listeners: {
-                listeners.spawn(serve_quic(
-                    Arc::clone(&broker),
-                    endpoint,
-                    Arc::clone(&relay),
-                ));
-                listeners.spawn(serve_wss(broker, wss, tls.wss, relay));
+                listeners.spawn(serve_quic(Arc::clone(&broker), endpoint));
+                listeners.spawn(serve_wss(broker, wss, tls.wss));
                 listeners
             },
         };
@@ -193,6 +201,7 @@ impl Bus {
         self.listeners.abort_all();
         // One that does not answer is not waited for.
         let told = async {
+            self.broker.relay_ended().await;
             self.endpoint.wait_idle().await;
             for link in links {
                 link.flush().await;
@@ -216,30 +225,18 @@ async fn listen(address: SocketAddr) -> anyhow::Result<TcpListener> {
         .map_err(|e| anyhow::anyhow!("listen on TCP {address}: {e}"))
 }
 
-fn relay_report(relay: &orbit_bulk_relay::Relay) -> inspect::Relay {
-    let stats = relay.stats();
-    let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
-    inspect::Relay {
-        waiting: count(stats.waiting),
-        active: count(stats.active),
-        transfers: stats.transfers,
-        bytes: stats.bytes,
-    }
-}
-
 /// The leaf of what a client presented. The handshake refused everything longer.
 fn leaf(chain: Option<&[CertificateDer<'_>]>) -> Option<CertificateDer<'static>> {
     chain?.first().map(|leaf| leaf.clone().into_owned())
 }
 
-async fn serve_quic(broker: Arc<Broker>, endpoint: quinn::Endpoint, relay: RelayReport) {
-    let handshakes = Arc::new(Semaphore::new(HANDSHAKES));
+async fn serve_quic(broker: Arc<Broker>, endpoint: quinn::Endpoint) {
     while let Some(incoming) = endpoint.accept().await {
-        let Ok(handshake) = Arc::clone(&handshakes).try_acquire_owned() else {
+        let Ok(handshake) = Arc::clone(&broker.handshakes).try_acquire_owned() else {
             incoming.refuse();
             continue;
         };
-        let (broker, relay) = (Arc::clone(&broker), Arc::clone(&relay));
+        let broker = Arc::clone(&broker);
         tokio::spawn(async move {
             let remote = incoming.remote_address();
             let connection = match timeout(HANDSHAKE, incoming).await {
@@ -252,14 +249,7 @@ async fn serve_quic(broker: Arc<Broker>, endpoint: quinn::Endpoint, relay: Relay
                 .and_then(|chain| chain.downcast::<Vec<CertificateDer<'static>>>().ok())
                 .and_then(|chain| leaf(Some(&chain)));
             drop(handshake);
-            connection::serve(
-                broker,
-                Link::accepted_quic(connection),
-                certificate,
-                remote,
-                relay,
-            )
-            .await;
+            connection::serve(broker, Link::accepted_quic(connection), certificate, remote).await;
         });
     }
 }
@@ -268,25 +258,31 @@ async fn serve_wss(
     broker: Arc<Broker>,
     listener: TcpListener,
     tls: Arc<tokio_rustls::rustls::ServerConfig>,
-    relay: RelayReport,
 ) {
     let acceptor = TlsAcceptor::from(tls);
-    orbit_bulk::net::serve(listener, CONNECTIONS, move |tcp| {
-        let (broker, acceptor, relay) = (Arc::clone(&broker), acceptor.clone(), Arc::clone(&relay));
+    let most = broker.limits.connections + HANDSHAKES;
+    orbit_bulk::net::serve(listener, most, move |tcp| {
+        let (broker, acceptor) = (Arc::clone(&broker), acceptor.clone());
         async move {
             let Ok(remote) = tcp.peer_addr() else {
                 return;
+            };
+            let Ok(shaking) = Arc::clone(&broker.handshakes).try_acquire_owned() else {
+                return refused(&broker, remote, &"too many handshakes at once");
             };
             let tuning = broker.limits.tuning;
             let handshake = async {
                 let io = acceptor.accept(tcp).await.map_err(|e| e.to_string())?;
                 let certificate = leaf(io.get_ref().1.peer_certificates());
+                // What the kernel did not send yet when the connection is closed does not go out either.
+                let _ = io.get_ref().0.set_zero_linger();
                 let link = Link::accept_wss(io, tuning).await;
                 Ok::<_, String>((link.map_err(|e| e.to_string())?, certificate))
             };
             match timeout(HANDSHAKE, handshake).await {
                 Ok(Ok((link, certificate))) => {
-                    connection::serve(broker, link, certificate, remote, relay).await;
+                    drop(shaking);
+                    connection::serve(broker, link, certificate, remote).await;
                 }
                 Ok(Err(error)) => refused(&broker, remote, &error),
                 Err(error) => refused(&broker, remote, &error),

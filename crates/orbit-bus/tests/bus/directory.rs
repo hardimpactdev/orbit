@@ -164,7 +164,7 @@ async fn a_revocation_is_done_before_it_is_acknowledged() {
         let mut log = a.open_log("b.log", bytes("")).await.unwrap();
         assert_eq!(log.next().await.unwrap(), Some(bytes("line")));
         eventually("the call runs", async || {
-            hub.inspect().await.unwrap().streams == 5
+            hub.inspect().await.unwrap().streams == 7
         })
         .await;
 
@@ -187,6 +187,56 @@ async fn a_revocation_is_done_before_it_is_acknowledged() {
             stopped.load(Ordering::SeqCst)
         })
         .await;
+    }
+}
+
+/// A node that may no longer serve a subject answers nothing on it any more, although it stays connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_loses_the_right_to_serve_ends_its_calls_and_logs() {
+    for transport in BOTH {
+        let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
+        let bus = fleet.bus(dir.path(), limits()).await;
+        let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
+        let mut directory = fleet.directory(1, &[node("a"), node("b")]);
+        sync(&hub, &directory).await;
+        let a = fleet.connect(&node("a"), over(&bus, transport)).await;
+        let b = fleet.connect(&node("b"), over(&bus, transport)).await;
+        let before = connected(&a).await;
+        let _calls = a
+            .serve_calls("a.hang", async |_| std::future::pending().await)
+            .await
+            .unwrap();
+        let _logs = a
+            .serve_logs("a.log", async |_, log| {
+                while log.send(bytes("line")).await.is_ok() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut log = b.open_log("a.log", bytes("")).await.unwrap();
+        assert_eq!(log.next().await.unwrap(), Some(bytes("line")));
+        let caller = b.clone();
+        let call = tokio::spawn(async move { caller.call("a.hang", bytes(""), SOON).await });
+        eventually("the call runs", async || {
+            hub.inspect().await.unwrap().streams == 6
+        })
+        .await;
+
+        directory.version = 2;
+        let acl = directory.principals.get_mut(&node("a")).unwrap();
+        acl.subscribe.clear();
+        sync(&hub, &directory).await;
+        let report = hub.inspect().await.unwrap();
+        assert_eq!((report.streams, report.services), (0, 0));
+        assert_eq!(report.connections.len(), 3);
+        assert_eq!(code_of(call.await.unwrap()), code::SERVICE_LOST);
+        let ended = async { while let Ok(Some(_)) = log.next().await {} };
+        tokio::time::timeout(SOON, ended).await.unwrap();
+        assert_eq!(connected(&a).await, before);
+        let again = b.call("a.hang", bytes(""), SOON).await;
+        assert_eq!(code_of(again), code::NO_SERVICE);
     }
 }
 

@@ -15,7 +15,7 @@ use orbit_bulk::rendezvous::{Side, join};
 use orbit_bulk::session::BLOCK;
 use orbit_bulk::staging::Shelf;
 use orbit_bulk::ticket::Verified;
-use orbit_bulk_relay::Relay;
+use orbit_bulk_relay::{Relay, Rules};
 use support::{Fleet, Folder, Slow, content, flaky, node, stage};
 use tokio::net::TcpListener;
 
@@ -23,7 +23,11 @@ async fn relay(fleet: &Fleet) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let identity = fleet.identity(&Principal::Relay);
-    tokio::spawn(Relay::new(fleet.hub_key()).listen(listener, identity));
+    let rules = Rules {
+        hub_keys: [fleet.hub_key()].into(),
+        ..Rules::default()
+    };
+    tokio::spawn(Relay::new(rules).listen(listener, identity));
     address
 }
 

@@ -257,6 +257,39 @@ async fn a_retained_document_takes_no_write_of_an_earlier_writer() {
     assert_eq!((report.documents, report.counters.fenced), (1, 5));
 }
 
+/// The epoch is the directory's: nobody makes a document that no later writer can replace. And removing a document gives
+/// its room back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_can_neither_run_ahead_of_the_epoch_nor_run_out_of_removals() {
+    let mut limits = limits();
+    limits.quota.documents = 4;
+    let (_dir, _bus, [hub, a, _b], _fleet) = trio(limits, Transport::Quic).await;
+    let far = Generation::new(u64::MAX, u64::MAX);
+    for writer in [&a, &hub] {
+        let put = writer.put_retained("a.x", far, bytes("mine")).await;
+        assert_eq!(code_of(put), code::PROTOCOL);
+        assert_eq!(
+            code_of(writer.delete_retained("a.x", far).await),
+            code::PROTOCOL
+        );
+    }
+    let generation = Generation::new(1, 1);
+    for n in 0..20 {
+        let key = format!("a.{n}");
+        a.put_retained(&key, generation, bytes("on")).await.unwrap();
+        a.delete_retained(&key, generation).await.unwrap();
+    }
+    let late = a.put_retained("a.0", Generation::new(1, 0), bytes("late"));
+    assert_eq!(late.await, Err(Error::Fenced(generation)));
+    for n in 0..4 {
+        let key = format!("a.{n}");
+        a.put_retained(&key, generation, bytes("on")).await.unwrap();
+    }
+    let fifth = a.put_retained("a.4", generation, bytes("on")).await;
+    assert_eq!(code_of(fifth), code::QUOTA);
+    assert_eq!(hub.inspect().await.unwrap().documents, 4);
+}
+
 /// One node floods the bus with everything it can. It runs into its own limits, and its sibling notices nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flood_reaches_its_own_limits_and_nobody_elses() {

@@ -169,6 +169,15 @@ impl Link {
         }
     }
 
+    /// After [`Self::close`], waits until nothing that was queued can leave any more.
+    pub async fn cut(&self) {
+        match &*self.0 {
+            // Closing voided it.
+            Kind::Quic { .. } => {}
+            Kind::Wss(mux) => mux.0.cut().await,
+        }
+    }
+
     /// After [`Self::close`], waits until the other end was told, or for a second. A program that ends at once would
     /// leave it waiting for a sign of life.
     pub async fn flush(&self) {

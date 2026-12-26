@@ -33,7 +33,9 @@ async fn a_ticket_lets_its_user_in_until_it_ends() {
             (fleet.ticket("7", -1), code::TICKET_EXPIRED),
             (tampered.clone(), code::TICKET_INVALID),
             (transfer.clone(), code::TICKET_INVALID),
-            (ticket_by(&stranger, "7", 600), code::TICKET_INVALID),
+            (ticket_by(&stranger, "7", 1, 600), code::TICKET_INVALID),
+            (ticket_by(&fleet.hub_key, "7", 0, 600), code::TICKET_INVALID),
+            (ticket_by(&fleet.hub_key, "7", 2, 600), code::TICKET_INVALID),
             (fleet.ticket("9", 600), code::UNKNOWN_PRINCIPAL),
         ] {
             refused(&with(ticket, transport), expected).await;
@@ -69,6 +71,40 @@ async fn a_ticket_lets_its_user_in_until_it_ends() {
     sync(&hub, &directory).await;
     let report = hub.inspect().await.unwrap();
     assert_eq!(report.connections.len(), 1);
+}
+
+/// A Hub that was restored from a backup may have forgotten whom it revoked, and still have its key. Its new epoch ends
+/// every ticket of before, also one that is in use.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_epoch_ends_the_tickets_of_the_one_before() {
+    let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
+    let bus = fleet.bus(dir.path(), limits()).await;
+    let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
+    let mut directory = fleet.directory(1, &[user("7"), node("a")]);
+    sync(&hub, &directory).await;
+    let old = || Credentials::Ticket(fleet.ticket("7", 600));
+    let apps = BOTH.map(|transport| fleet.client(old(), over(&bus, transport)));
+    for app in &apps {
+        connected(app).await;
+    }
+    let a = fleet.connect(&node("a"), all(&bus)).await;
+    let before = connected(&a).await;
+
+    directory.fleet_epoch = 2;
+    sync(&hub, &directory).await;
+    let left = hub.inspect().await.unwrap().connections;
+    let left: Vec<_> = left.iter().map(|c| c.principal.as_str()).collect();
+    assert_eq!(left, ["hub", "node:a"]);
+    for app in &apps {
+        refused(app, code::TICKET_INVALID).await;
+    }
+    assert_eq!(connected(&a).await, before);
+
+    let new = ticket_by(&fleet.hub_key, "7", 2, 600);
+    let app = fleet.client(Credentials::Ticket(new), all(&bus));
+    connected(&app).await;
+    let renewed = app.refresh_ticket(fleet.ticket("7", 900)).await;
+    assert_eq!(code_of(renewed), code::TICKET_INVALID);
 }
 
 /// Without the Hub, people's apps stay connected and new ones come in only for a while. Nodes always do.

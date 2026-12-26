@@ -5,20 +5,23 @@
 //! fast as the other takes the bytes. What it copies is the ends' own mutual TLS, so it sees ciphertext only. It checks
 //! each ticket with the Hub's pinned public key and never talks to the Hub: a Hub that restarts disturbs no transfer.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use orbit_bulk::identity::Identity;
+use orbit_bulk::identity::{Certificate, Identity, Principal};
 use orbit_bulk::net::{self, BoxIo, HANDSHAKE, Io};
 use orbit_bulk::rendezvous::{Join, MEET, Reply, Side};
 use orbit_bulk::ticket::{Mode, Verified};
 use orbit_bulk::{Error, code};
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::time::Instant;
+use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::task::TaskTracker;
 
 /// The connections it holds, sources that wait for a destination included.
 const CONNECTIONS: usize = 512;
@@ -40,22 +43,92 @@ pub struct Config {
     pub hub_public_key: String,
 }
 
+/// Whom the relay serves. A server that runs one keeps it in step with its own directory ([`Relay::enforce`]).
+#[derive(Debug, Clone, Default)]
+pub struct Rules {
+    /// The Hub's ed25519 public keys that sign tickets.
+    pub hub_keys: BTreeSet<[u8; 32]>,
+    /// The nodes that transfer; none lets the tickets alone decide.
+    pub nodes: Option<BTreeSet<String>>,
+    /// SHA-256 of the DER of certificates that prove nothing any more.
+    pub revoked_certificates: BTreeSet<[u8; 32]>,
+}
+
+/// One connection that presented a good ticket.
+#[derive(Clone)]
+struct Member {
+    source: Principal,
+    dest: Principal,
+    certificate: [u8; 32],
+    signer: [u8; 32],
+    /// Tells the connection to end, because the rules do not admit it any more.
+    end: CancellationToken,
+    /// The connection is gone.
+    ended: CancellationToken,
+}
+
+impl Rules {
+    fn check(&self, member: &Member) -> Result<(), Error> {
+        let known = |end: &Principal| match (&self.nodes, end) {
+            (Some(nodes), Principal::Node(name)) => nodes.contains(name),
+            _ => true,
+        };
+        if !self.hub_keys.contains(&member.signer) {
+            return Err(Error::refused(
+                code::TICKET_INVALID,
+                "the Hub's key is gone",
+            ));
+        }
+        if self.revoked_certificates.contains(&member.certificate)
+            || !known(&member.source)
+            || !known(&member.dest)
+        {
+            return Err(Error::refused(code::WRONG_PEER, "the node was revoked"));
+        }
+        Ok(())
+    }
+}
+
+/// Held as long as a connection is.
+struct Pass {
+    relay: Arc<Relay>,
+    id: u64,
+    end: CancellationToken,
+    _ended: DropGuard,
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        self.relay.room().members.remove(&self.id);
+    }
+}
+
+/// A connection that was let in. Its bytes go before its pass does.
+struct Guest {
+    io: BoxIo,
+    pass: Pass,
+}
+
 /// A source that waits. `id` tells its own entry from a newer one of the same ticket.
 struct Waiting {
     id: u64,
-    hand_over: oneshot::Sender<BoxIo>,
+    hand_over: oneshot::Sender<Guest>,
 }
 
 #[derive(Default)]
 struct Room {
+    rules: Rules,
     next: u64,
+    members: HashMap<u64, Member>,
     sources: HashMap<String, Waiting>,
 }
 
 /// The relay's state: who waits, and how much runs.
 pub struct Relay {
-    hub_key: [u8; 32],
     room: Mutex<Room>,
+    closed: CancellationToken,
+    /// Every connection, from its handshake on.
+    tasks: TaskTracker,
     /// Changes whenever a source arrives.
     arrivals: watch::Sender<u64>,
     transfers: Semaphore,
@@ -76,12 +149,23 @@ pub struct Stats {
     pub bytes: u64,
 }
 
+impl std::fmt::Debug for Relay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Relay").finish_non_exhaustive()
+    }
+}
+
 impl Relay {
     #[must_use]
-    pub fn new(hub_key: [u8; 32]) -> Arc<Self> {
+    pub fn new(rules: Rules) -> Arc<Self> {
+        let room = Room {
+            rules,
+            ..Room::default()
+        };
         Arc::new(Self {
-            hub_key,
-            room: Mutex::default(),
+            room: Mutex::new(room),
+            closed: CancellationToken::new(),
+            tasks: TaskTracker::new(),
             arrivals: watch::Sender::new(0),
             transfers: Semaphore::new(TRANSFERS),
             begun: AtomicU64::new(0),
@@ -98,18 +182,46 @@ impl Relay {
         }
     }
 
+    /// Serves by `rules` from now on. Every connection they do not admit is told to end; each answered token is cancelled
+    /// once its connection is gone.
+    pub fn enforce(&self, rules: Rules) -> Vec<CancellationToken> {
+        let mut room = self.room();
+        room.rules = rules;
+        room.members
+            .values()
+            .filter(|member| room.rules.check(member).is_err())
+            .map(|member| {
+                member.end.cancel();
+                member.ended.clone()
+            })
+            .collect()
+    }
+
+    /// Ends every connection, and takes no new one.
+    pub fn close(&self) {
+        self.closed.cancel();
+        self.tasks.close();
+    }
+
+    /// Waits until every connection of a closed relay is gone.
+    pub async fn ended(&self) {
+        self.tasks.wait().await;
+    }
+
     /// Serves `listener` until it fails.
     pub async fn listen(self: Arc<Self>, listener: TcpListener, identity: Identity) {
         net::serve(listener, CONNECTIONS, move |stream| {
             let (relay, identity) = (Arc::clone(&self), identity.clone());
+            let running = self.tasks.token();
             async move {
                 let joined = async {
                     let (io, peer) = net::accept_secure(stream, &identity).await?;
                     relay.admit(Box::new(io), &peer).await
                 };
-                if let Err(error) = joined.await {
+                if let Some(Err(error)) = relay.closed.run_until_cancelled(joined).await {
                     tracing::info!(%error, "relay connection ended");
                 }
+                drop(running);
             }
         })
         .await;
@@ -121,37 +233,85 @@ impl Relay {
             .expect("the relay's room lock is not poisoned")
     }
 
+    /// Checks `text` with each of the Hub's keys and answers the one that signed it.
+    fn check(&self, text: &str) -> Result<(Verified, [u8; 32]), Error> {
+        let keys = self.room().rules.hub_keys.clone();
+        let mut refused = Error::refused(code::TICKET_INVALID, "no key of the Hub is known");
+        for key in keys {
+            match Verified::check(text, &key, orbit_bulk::now()) {
+                Ok(ticket) => return Ok((ticket, key)),
+                Err(error) if error.code() == Some(code::TICKET_INVALID) => refused = error,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(refused)
+    }
+
+    /// Lets a connection in when the rules admit it, under the lock that changes them.
+    fn enter(
+        self: &Arc<Self>,
+        ticket: &Verified,
+        signer: [u8; 32],
+        certificate: &Certificate,
+    ) -> Result<Pass, Error> {
+        let member = Member {
+            source: ticket.source.clone(),
+            dest: ticket.dest.clone(),
+            certificate: Sha256::digest(certificate).into(),
+            signer,
+            end: CancellationToken::new(),
+            ended: CancellationToken::new(),
+        };
+        let mut room = self.room();
+        room.rules.check(&member)?;
+        room.next += 1;
+        let id = room.next;
+        room.members.insert(id, member.clone());
+        Ok(Pass {
+            relay: Arc::clone(self),
+            id,
+            end: member.end,
+            _ended: member.ended.drop_guard(),
+        })
+    }
+
     /// Checks who joins which transfer before anything is copied.
-    async fn admit(
-        &self,
-        mut io: BoxIo,
-        peer: &[orbit_bulk::identity::Certificate],
-    ) -> Result<(), Error> {
+    async fn admit(self: &Arc<Self>, mut io: BoxIo, peer: &[Certificate]) -> Result<(), Error> {
         let join: Join = net::receive(&mut *io, HANDSHAKE).await?;
-        let checked =
-            Verified::check(&join.ticket, &self.hub_key, orbit_bulk::now()).and_then(|ticket| {
-                let end = match join.side {
-                    Side::Source => &ticket.source,
-                    Side::Dest => &ticket.dest,
-                };
-                if ticket.mode != Mode::PeerPull {
-                    Err(Error::refused(
-                        code::WRONG_DIRECTION,
-                        "a relay joins only two nodes",
-                    ))
-                } else if !end.presented(Some(peer)) {
-                    Err(Error::refused(
-                        code::WRONG_PEER,
-                        "the ticket names another node",
-                    ))
-                } else {
-                    Ok(ticket)
-                }
-            });
+        let checked = self.check(&join.ticket).and_then(|(ticket, signer)| {
+            let end = match join.side {
+                Side::Source => &ticket.source,
+                Side::Dest => &ticket.dest,
+            };
+            if ticket.mode != Mode::PeerPull {
+                return Err(Error::refused(
+                    code::WRONG_DIRECTION,
+                    "a relay joins only two nodes",
+                ));
+            }
+            let [certificate] = peer else {
+                return Err(Error::refused(code::WRONG_PEER, "no single certificate"));
+            };
+            if !end.presented(Some(peer)) {
+                return Err(Error::refused(
+                    code::WRONG_PEER,
+                    "the ticket names another node",
+                ));
+            }
+            let pass = self.enter(&ticket, signer, certificate)?;
+            Ok((ticket, pass))
+        });
         let joined = match (checked, join.side) {
             (Err(error), _) => Err((io, error)),
-            (Ok(ticket), Side::Source) => self.park(io, &ticket).await,
-            (Ok(ticket), Side::Dest) => self.meet(io, &ticket).await,
+            (Ok((ticket, pass)), side) => {
+                let guest = Guest { io, pass };
+                let joined = match side {
+                    Side::Source => self.park(guest, &ticket).await,
+                    Side::Dest => self.meet(guest, &ticket).await,
+                };
+                // Telling a slow end why holds up no change of the rules.
+                joined.map_err(|(guest, error)| (guest.io, error))
+            }
         };
         let Err((mut io, error)) = joined else {
             return Ok(());
@@ -168,7 +328,7 @@ impl Relay {
     }
 
     /// Holds a source until its destination arrives, then copies. A newer source of the same ticket takes its place.
-    async fn park(&self, mut source: BoxIo, ticket: &Verified) -> Result<(), (BoxIo, Error)> {
+    async fn park(&self, mut source: Guest, ticket: &Verified) -> Result<(), (Guest, Error)> {
         let (hand_over, arrives) = oneshot::channel();
         let id = {
             let mut room = self.room();
@@ -182,9 +342,11 @@ impl Relay {
         let left = u64::try_from(ticket.expires_at - orbit_bulk::now()).unwrap_or(0);
         let mut early = [0; 1];
         let arrived = tokio::select! {
+            biased;
+            () = source.pass.end.cancelled() => Err("the connection was revoked"),
             arrived = arrives => arrived.map_err(|_| "a newer connection took its place"),
             // A waiting source sends nothing, so any answer here is its end.
-            _ = source.read(&mut early) => Err("the source left"),
+            _ = source.io.read(&mut early) => Err("the source left"),
             () = tokio::time::sleep(Duration::from_secs(left)) => Err("the ticket expired"),
         };
         {
@@ -198,13 +360,21 @@ impl Relay {
             }
         }
         match arrived {
-            Ok(dest) => self.copy(source, dest, ticket).await,
+            Ok(dest) => {
+                let ends = [source.pass.end.clone(), dest.pass.end.clone()];
+                tokio::select! {
+                    biased;
+                    () = ends[0].cancelled() => Ok(()),
+                    () = ends[1].cancelled() => Ok(()),
+                    copied = self.copy(source, dest, ticket) => copied,
+                }
+            }
             Err(why) => Err((source, Error::Transport(why.into()))),
         }
     }
 
     /// Hands a destination to its waiting source, which may still be on its way back after a lost connection.
-    async fn meet(&self, dest: BoxIo, ticket: &Verified) -> Result<(), (BoxIo, Error)> {
+    async fn meet(&self, dest: Guest, ticket: &Verified) -> Result<(), (Guest, Error)> {
         let mut arrivals = self.arrivals.subscribe();
         let deadline = Instant::now() + MEET;
         let mut dest = dest;
@@ -219,10 +389,12 @@ impl Relay {
                 }
                 continue;
             }
-            if tokio::time::timeout_at(deadline, arrivals.changed())
-                .await
-                .is_err()
-            {
+            let arrived = tokio::time::timeout_at(deadline, arrivals.changed());
+            let Some(arrived) = dest.pass.end.run_until_cancelled(arrived).await else {
+                let gone = Error::Transport("the connection was revoked".into());
+                return Err((dest, gone));
+            };
+            if arrived.is_err() {
                 let absent = Error::refused(code::BUSY, "the source is not at the relay");
                 return Err((dest, absent));
             }
@@ -232,22 +404,22 @@ impl Relay {
     /// Tells both ends they met, then copies until one closes.
     async fn copy(
         &self,
-        mut source: BoxIo,
-        mut dest: BoxIo,
+        mut source: Guest,
+        mut dest: Guest,
         ticket: &Verified,
-    ) -> Result<(), (BoxIo, Error)> {
+    ) -> Result<(), (Guest, Error)> {
         let Ok(_slot) = self.transfers.try_acquire() else {
             let busy = || Error::refused(code::BUSY, "every relay slot is in use");
             let refusal = Reply::Refused {
                 code: code::BUSY.into(),
                 message: "every relay slot is in use".into(),
             };
-            let _ = net::send(&mut *dest, &refusal).await;
+            let _ = net::send(&mut *dest.io, &refusal).await;
             return Err((source, busy()));
         };
-        let mut told = net::send(&mut *source, &Reply::Joined).await;
+        let mut told = net::send(&mut *source.io, &Reply::Joined).await;
         if told.is_ok() {
-            told = net::send(&mut *dest, &Reply::Joined).await;
+            told = net::send(&mut *dest.io, &Reply::Joined).await;
         }
         if let Err(error) = told {
             return Err((source, error));
@@ -258,7 +430,7 @@ impl Relay {
             .saturating_add(ticket.max_bytes / 64)
             .saturating_add(1 << 20);
         self.begun.fetch_add(1, Ordering::Relaxed);
-        match splice(source, dest, cap, &self.copied).await {
+        match splice(source.io, dest.io, cap, &self.copied).await {
             Ok(bytes) => {
                 tracing::info!(ticket = %ticket.ticket_id, artifact = %ticket.artifact_id, bytes, "relayed a transfer");
             }

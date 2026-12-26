@@ -49,6 +49,8 @@ enum Kind {
     Stop = 3,
     /// The body is a number of bytes the sender may send on top.
     Credit = 4,
+    /// The stream begins. Ids go up in the order of these messages.
+    Open = 5,
 }
 
 impl Kind {
@@ -59,6 +61,7 @@ impl Kind {
             2 => Self::Reset,
             3 => Self::Stop,
             4 => Self::Credit,
+            5 => Self::Open,
             _ => return None,
         })
     }
@@ -105,6 +108,8 @@ struct State {
     outbox: VecDeque<Message>,
     /// What the outbox holds. The other end's credit alone does not bound it: that end may give credit and not read.
     outbox_bytes: usize,
+    /// The socket was given messages and did not take all of them yet. It stays as it was when the connection closed.
+    unflushed: bool,
     credit: i64,
     waiting_bytes: usize,
     owed: usize,
@@ -138,6 +143,10 @@ fn message(id: u32, kind: Kind, body: &[u8]) -> Message {
 
 const fn cost(frame: &Bytes) -> usize {
     OVERHEAD + frame.len()
+}
+
+fn credit(bytes: usize) -> [u8; 4] {
+    u32::try_from(bytes).unwrap_or(u32::MAX).to_be_bytes()
 }
 
 fn signed(bytes: usize) -> i64 {
@@ -186,6 +195,7 @@ impl Mux {
                 let next = state.outbox.pop_front();
                 state.outbox_bytes -= next.as_ref().map_or(0, Message::len);
                 if next.is_some() {
+                    state.unflushed = true;
                     self.credited.notify_waiters();
                 }
                 next
@@ -195,6 +205,12 @@ impl Mux {
                     return sink.feed(next).await;
                 }
                 sink.flush().await?;
+                {
+                    let mut state = self.state();
+                    if state.closed.is_none() {
+                        state.unflushed = false;
+                    }
+                }
                 tokio::select! {
                     () = self.outgoing.notified() => Ok(()),
                     _ = beat.tick() => sink.send(Message::Ping(Bytes::new())).await,
@@ -207,6 +223,10 @@ impl Mux {
         };
         if let Some(error) = failed {
             self.end(Error::lost(error));
+        }
+        if self.state().unflushed {
+            // A close frame would only leave after the frames that are void now.
+            return;
         }
         let mut reason = self.reason().to_string();
         reason.truncate(reason.floor_char_boundary(MAX_REASON));
@@ -224,6 +244,10 @@ impl Mux {
         let reason = loop {
             let next = tokio::select! {
                 () = self.closed.cancelled() => {
+                    if self.state().unflushed {
+                        // Reading on would flush what is void now.
+                        return;
+                    }
                     // Closing a socket with unread bytes would take the close frame back before the other end reads it.
                     let rest = async { while let Some(Ok(_)) = socket.next().await {} };
                     let _ = timeout(LINGER, rest).await;
@@ -294,17 +318,21 @@ impl Mux {
             }
             return Ok(());
         }
+        if kind == Kind::Open {
+            return self.admit(&mut state, id);
+        }
         if kind == Kind::Data {
             state.waiting_bytes += cost(&body);
             if state.waiting_bytes > self.tuning.connection_window + MAX_FRAME + OVERHEAD {
                 return Err(broken("more bytes than the connection's credit"));
             }
-            self.admit(&mut state, id);
+            self.settle(&mut state);
         }
         let Some(entry) = state.streams.get_mut(&id) else {
-            // The stream is over on this end.
+            // The stream is over on this end, or never began: its sender must not wait for anything.
             if kind == Kind::Data {
                 self.give_back(&mut state, None, cost(&body));
+                self.refuse(&mut state, id);
             }
             return Ok(());
         };
@@ -319,6 +347,8 @@ impl Mux {
                 entry.arrived.notify_one();
             }
             Kind::Data => self.give_back(&mut state, None, cost(&body)),
+            // The first end counts: a late reset does not take back what a finished stream sent.
+            Kind::Finish | Kind::Reset if entry.ended.is_some() => {}
             Kind::Finish | Kind::Reset => {
                 let mut void = 0;
                 if kind == Kind::Reset {
@@ -337,26 +367,31 @@ impl Mux {
                 entry.stopped = true;
                 self.credited.notify_waiters();
             }
-            Kind::Credit => {}
+            Kind::Credit | Kind::Open => {}
         }
         Ok(())
     }
 
-    /// Accepts the stream `id` when the other end just opened it.
-    fn admit(&self, state: &mut State, id: u32) {
-        let theirs = id != CONNECTION && id % 2 != state.next_id % 2;
-        if !theirs || id <= state.seen {
-            return;
+    /// Accepts the stream `id` that the other end opens.
+    fn admit(&self, state: &mut State, id: u32) -> Result<(), Refusal> {
+        if id % 2 == state.next_id % 2 || id <= state.seen {
+            return Err(Refusal::new(code::PROTOCOL, "a stream out of order"));
         }
         state.seen = id;
         if state.streams.len() >= self.tuning.max_streams {
-            self.notify(state, id, Kind::Reset, &[]);
-            self.notify(state, id, Kind::Stop, &[]);
-            return;
+            self.refuse(state, id);
+            return Ok(());
         }
         state.streams.insert(id, self.entry());
         state.accepted.push_back(id);
         self.opened.notify_one();
+        Ok(())
+    }
+
+    /// Tells the other end that stream `id` does not exist here, neither to read from nor to write to.
+    fn refuse(&self, state: &mut State, id: u32) {
+        self.notify(state, id, Kind::Reset, &[]);
+        self.notify(state, id, Kind::Stop, &[]);
     }
 
     fn entry(&self) -> Entry {
@@ -375,13 +410,9 @@ impl Mux {
 
     /// Gives the other end credit for `bytes` that no longer wait, of stream `id` when it goes on.
     fn give_back(&self, state: &mut State, id: Option<u32>, bytes: usize) {
-        let credit = |bytes: usize| u32::try_from(bytes).unwrap_or(u32::MAX).to_be_bytes();
         state.waiting_bytes = state.waiting_bytes.saturating_sub(bytes);
         state.owed += bytes;
-        if state.owed >= self.tuning.connection_window / 4 {
-            let owed = std::mem::take(&mut state.owed);
-            self.notify(state, CONNECTION, Kind::Credit, &credit(owed));
-        }
+        self.settle(state);
         if let Some(id) = id
             && let Some(entry) = state.streams.get_mut(&id)
         {
@@ -390,6 +421,17 @@ impl Mux {
                 let owed = std::mem::take(&mut entry.owed);
                 self.notify(state, id, Kind::Credit, &credit(owed));
             }
+        }
+    }
+
+    /// Gives the connection's credit back once it is worth a message. The more of the window waits in streams nobody
+    /// reads, the less that is: the other streams live on the rest alone.
+    fn settle(&self, state: &mut State) {
+        let window = self.tuning.connection_window;
+        let free = window.saturating_sub(state.waiting_bytes);
+        if state.owed > 0 && state.owed >= (window / 4).min(free / 2) {
+            let owed = std::mem::take(&mut state.owed);
+            self.notify(state, CONNECTION, Kind::Credit, &credit(owed));
         }
     }
 
@@ -417,6 +459,8 @@ impl Mux {
             .checked_add(2)
             .ok_or_else(|| Error::lost("the connection used up its streams"))?;
         state.streams.insert(id, self.entry());
+        // Announced here, under the lock that counts the ids: whichever stream sends first, they begin in order.
+        self.notify(&mut state, id, Kind::Open, &[]);
         Ok(self.halves(id))
     }
 
@@ -467,6 +511,14 @@ impl Mux {
             state.accepted.clear();
         }
         self.closed.cancel();
+    }
+
+    /// After [`Self::close`], waits until no frame can leave any more.
+    pub(crate) async fn cut(&self) {
+        let unflushed = self.state().unflushed;
+        if unflushed {
+            self.gone().await;
+        }
     }
 
     /// Waits until the socket of a closed connection is gone.
@@ -627,6 +679,175 @@ mod tests {
         (Mux::start(near, false, TUNING), far)
     }
 
+    /// What comes, or a failed test.
+    async fn soon<T>(comes: impl Future<Output = T>) -> T {
+        timeout(Duration::from_secs(60), comes)
+            .await
+            .expect("it never came")
+    }
+
+    fn open(id: u32) -> Message {
+        message(id, Kind::Open, &[])
+    }
+
+    /// Both ends of a connection.
+    async fn pair(tuning: Tuning) -> (Arc<Mux>, Arc<Mux>) {
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let near = WebSocketStream::from_raw_socket(near, Role::Server, Some(config())).await;
+        let far = WebSocketStream::from_raw_socket(far, Role::Client, Some(config())).await;
+        (
+            Mux::start(near, false, tuning),
+            Mux::start(far, true, tuning),
+        )
+    }
+
+    /// The first frame of a stream may come long after the ones of streams that were opened later.
+    #[tokio::test(start_paused = true)]
+    async fn streams_that_send_in_another_order_than_they_were_opened_all_arrive() {
+        let (near, far) = pair(Tuning::default()).await;
+        let (mut first, _first) = far.open().unwrap();
+        let (mut second, _second) = far.open().unwrap();
+        second.send(&Bytes::from_static(b"second")).await.unwrap();
+        let mut arrived = Vec::new();
+        for _ in 0..2 {
+            arrived.push(soon(near.accept()).await.unwrap().1);
+        }
+        assert_eq!(soon(arrived[1].recv()).await.unwrap().unwrap(), "second");
+        first.send(&Bytes::from_static(b"first")).await.unwrap();
+        assert_eq!(soon(arrived[0].recv()).await.unwrap().unwrap(), "first");
+
+        // Many tasks at once, each of which waits a different time before it sends.
+        let echo = Arc::clone(&near);
+        tokio::spawn(async move {
+            while let Ok((mut sender, mut receiver)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let frame = receiver.recv().await.unwrap().unwrap();
+                    sender.send(&frame).await.unwrap();
+                    sender.end(true);
+                });
+            }
+        });
+        let calls = (0..100u64).map(|n| {
+            let far = Arc::clone(&far);
+            tokio::spawn(async move {
+                let (mut sender, mut receiver) = far.open().unwrap();
+                tokio::time::sleep(Duration::from_millis(n * 37 % 100)).await;
+                let frame = Bytes::from(n.to_string());
+                sender.send(&frame).await.unwrap();
+                assert_eq!(receiver.recv().await.unwrap(), Some(frame));
+            })
+        });
+        for call in calls.collect::<Vec<_>>() {
+            soon(call).await.unwrap();
+        }
+    }
+
+    /// A frame of a stream that does not exist is answered, so that nobody waits for it. What a finished stream sent
+    /// before still counts.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_of_no_stream_is_refused_and_a_late_refusal_voids_nothing() {
+        let (_mux, mut far) = ends().await;
+        far.send(message(7, Kind::Data, b"lost")).await.unwrap();
+        for kind in [Kind::Reset, Kind::Stop] {
+            let answer = async {
+                loop {
+                    if let Message::Binary(answer) = far.next().await.unwrap().unwrap() {
+                        return answer;
+                    }
+                }
+            };
+            let answer = soon(answer).await;
+            assert_eq!(Message::Binary(answer), message(7, kind, &[]));
+        }
+
+        let (mux, mut far) = ends().await;
+        for message in [
+            open(1),
+            message(1, Kind::Data, b"kept"),
+            message(1, Kind::Finish, &[]),
+            message(1, Kind::Reset, &[]),
+        ] {
+            far.send(message).await.unwrap();
+        }
+        let (_sender, mut receiver) = mux.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(receiver.recv().await.unwrap().unwrap(), "kept");
+        assert_eq!(receiver.recv().await, Ok(None));
+    }
+
+    /// Streams that nobody reads hold more than three quarters of the connection's window. The rest still serves the
+    /// others without end, however the bytes that were read before are split.
+    #[tokio::test(start_paused = true)]
+    async fn paused_streams_never_stop_the_others() {
+        let tuning = Tuning {
+            max_streams: 64,
+            ..TUNING
+        };
+        let chunk = Bytes::from(vec![0; 64 * 1024 - OVERHEAD]);
+        // How many of the window's 64 chunks were read before, and how many are left free. With none left only the credit
+        // for what was read lets the healthy stream go on, and no read is to come that would give it.
+        for (read_before, left) in [(0, 2), (8, 2), (1, 0), (15, 0)] {
+            let (near, far) = pair(tuning).await;
+            let (mut healthy, _healthy) = far.open().unwrap();
+            let (_reader, mut reader) = near.accept().await.unwrap();
+            for _ in 0..read_before {
+                healthy.send(&chunk).await.unwrap();
+                reader.recv().await.unwrap().unwrap();
+            }
+            let mut paused = Vec::new();
+            for _ in 0..(64 - left - read_before) {
+                if paused.len() * 15 <= paused.iter().map(|(_, n)| n).sum::<usize>() {
+                    paused.push((far.open().unwrap(), 0));
+                }
+                let ((sender, _), sent) = paused.last_mut().unwrap();
+                sender.send(&chunk).await.unwrap();
+                *sent += 1;
+            }
+            let rounds = async {
+                for _ in 0..500 {
+                    healthy.send(&chunk).await.unwrap();
+                    reader.recv().await.unwrap().unwrap();
+                }
+            };
+            soon(rounds).await;
+            assert!(near.state().waiting_bytes > tuning.connection_window * 3 / 4 - (16 << 16));
+        }
+    }
+
+    /// A closed connection sends nothing that it did not send before, also when the socket was given it already.
+    #[tokio::test]
+    async fn a_closed_connection_flushes_no_frame() {
+        for (frames, read_first) in [(1, false), (3, false), (0, true)] {
+            let (near, far) = tokio::io::duplex(1024);
+            let near = WebSocketStream::from_raw_socket(near, Role::Server, Some(config())).await;
+            let mut far = WebSocketStream::from_raw_socket(far, Role::Client, Some(config())).await;
+            let mux = Mux::start(near, false, Tuning::default());
+            far.send(open(1)).await.unwrap();
+            let (mut sender, _receiver) = mux.accept().await.unwrap();
+            for _ in 0..frames {
+                sender.send(&Bytes::from(vec![7; 32 * 1024])).await.unwrap();
+            }
+            // The socket takes a first piece of the frame, and the far end does not read.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            mux.close(&Refusal::new(code::REVOKED, "gone"));
+            timeout(Duration::from_millis(500), mux.cut())
+                .await
+                .expect("the socket is dropped at once");
+            let mut closed = None;
+            while let Some(Ok(message)) = far.next().await {
+                match message {
+                    Message::Binary(frame) => assert!(frame.len() < 1024, "a void frame arrived"),
+                    Message::Close(reason) => closed = reason,
+                    _ => {}
+                }
+            }
+            // Only a connection that had nothing to send still says why it closed.
+            let reason = closed.map(|closed| closed.reason.to_string());
+            let expected = read_first.then(|| "bus.revoked: gone".to_owned());
+            assert_eq!(reason, expected, "{frames} frames");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_silent_end_is_lost_and_a_quiet_one_is_not() {
         let (mux, _far) = ends().await;
@@ -635,13 +856,7 @@ mod tests {
         assert_eq!(began.elapsed().as_secs(), TUNING.idle.as_secs());
         assert!(matches!(mux.reason(), Error::Lost(_)));
 
-        let (near, far) = tokio::io::duplex(64 * 1024);
-        let near = WebSocketStream::from_raw_socket(near, Role::Server, Some(config())).await;
-        let far = WebSocketStream::from_raw_socket(far, Role::Client, Some(config())).await;
-        let (near, far) = (
-            Mux::start(near, false, TUNING),
-            Mux::start(far, true, TUNING),
-        );
+        let (near, far) = pair(TUNING).await;
         assert!(timeout(TUNING.idle * 10, near.closed()).await.is_err());
         far.close(&Refusal::new(code::REVOKED, "gone"));
         near.closed().await;
@@ -652,7 +867,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_end_that_gives_credit_and_does_not_read_gets_a_full_window_at_most() {
         let (mux, mut far) = ends().await;
-        far.send(message(1, Kind::Data, b"open")).await.unwrap();
+        far.send(open(1)).await.unwrap();
         for id in [CONNECTION, 1].repeat(100) {
             let credit = message(id, Kind::Credit, &u32::MAX.to_be_bytes());
             far.send(credit).await.unwrap();
@@ -669,11 +884,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_end_that_breaks_a_limit_is_closed() {
         let large = vec![0; MAX_FRAME];
-        let floods: [Vec<Message>; 5] = [
-            // More than the stream's credit, more than the connection's, over streams that count and over ones that
-            // are past the limit, and what is no message at all.
-            (0..3).map(|_| message(1, Kind::Data, &large)).collect(),
+        let floods: [Vec<Message>; 8] = [
+            // More than the stream's credit, data after the end, streams out of order or of the wrong end, and what is no
+            // message at all.
+            std::iter::once(open(1))
+                .chain((0..3).map(|_| message(1, Kind::Data, &large)))
+                .collect(),
+            vec![open(3), open(1)],
+            vec![open(2)],
+            vec![open(CONNECTION)],
             vec![
+                open(1),
                 message(1, Kind::Data, b"x"),
                 message(1, Kind::Finish, &[]),
                 message(1, Kind::Data, b"x"),
@@ -698,6 +919,7 @@ mod tests {
         // A stream past the limit is given up; the others go on.
         let (mux, mut far) = ends().await;
         for id in [1, 3, 5] {
+            far.send(open(id)).await.unwrap();
             far.send(message(id, Kind::Data, b"hi")).await.unwrap();
         }
         for _ in 0..2 {

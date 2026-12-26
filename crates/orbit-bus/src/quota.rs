@@ -17,7 +17,7 @@ pub struct Quota {
     pub subscriptions: usize,
     /// Bytes that wait for the principal to read them. One sender may fill a quarter of it.
     pub waiting_bytes: usize,
-    /// Retained documents it wrote last, removed ones the bus still guards included.
+    /// Retained documents it wrote last.
     pub documents: usize,
     /// Their bytes.
     pub document_bytes: usize,
@@ -171,11 +171,6 @@ impl Held {
         self.usage.change(self.kind, self.amount, amount)?;
         self.amount = amount;
         Ok(())
-    }
-
-    /// Whether it counts for `usage`.
-    pub(crate) fn is_of(&self, usage: &Arc<Usage>) -> bool {
-        Arc::ptr_eq(&self.usage, usage)
     }
 }
 

@@ -9,27 +9,24 @@ use bytes::Bytes;
 use orbit_bus_client::link::{Link, Receiver, Sender};
 use orbit_bus_client::{Error, new_id, tls};
 use orbit_bus_proto::control::{Auth, FromBus, FromClient, Hello, HubPresence, Welcome};
-use orbit_bus_proto::directory::{PRESENCE, from_bytes, to_bytes};
+use orbit_bus_proto::directory::{CertificateDigest, PRESENCE, from_bytes, to_bytes};
 use orbit_bus_proto::stream::{Answer, Incoming, Open, ServiceKind};
 use orbit_bus_proto::ticket::Claims;
-use orbit_bus_proto::{Frame, Principal, Refusal, VERSION, code, inspect};
+use orbit_bus_proto::{Frame, Principal, Refusal, VERSION, code};
 use rustls_pki_types::CertificateDer;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
 use crate::broker::{Broker, Right, Session, TicketTerm};
-use crate::quota::Kind;
+use crate::quota::{Held, Kind};
 
 /// How long a client may take to say hello, and to open a stream it announced.
 const HELLO: Duration = Duration::from_secs(10);
 /// Refused publications a client is told about before the next ones go unsaid.
 const NOTICES: usize = 16;
-
-/// Reads the relay's state, when the server runs one.
-pub(crate) type RelayReport = Arc<dyn Fn() -> Option<inspect::Relay> + Send + Sync>;
 
 fn now() -> i64 {
     orbit_bulk::now()
@@ -41,14 +38,29 @@ fn protocol(error: impl std::fmt::Display) -> Refusal {
 
 /// Checks a ticket with the Hub's keys in the directory.
 fn check_ticket(broker: &Broker, ticket: &[u8]) -> Result<(Principal, TicketTerm), Refusal> {
-    let (claims, signer) = Claims::verify(ticket, &broker.hub_keys(), now())?;
+    let invalid = |why: &str| Refusal::new(code::TICKET_INVALID, why);
+    let held = broker.directory();
+    let directory = &held
+        .ok_or_else(|| invalid("the bus has no directory"))?
+        .content;
+    let (claims, signer) = Claims::verify(ticket, &directory.hub_keys, now())?;
     let user = Principal::ConnUser(claims.user);
     if !user.is_valid() {
-        return Err(Refusal::new(code::TICKET_INVALID, "the user has no id"));
+        return Err(invalid("the user has no id"));
     }
-    let expires_at = claims.expires_at;
-    Ok((user, TicketTerm { expires_at, signer }))
+    if claims.fleet_epoch != directory.fleet_epoch {
+        return Err(invalid("the ticket is of another epoch"));
+    }
+    let term = TicketTerm {
+        expires_at: claims.expires_at,
+        signer,
+        fleet_epoch: claims.fleet_epoch,
+    };
+    Ok((user, term))
 }
+
+/// Whom a certificate names, and its digest.
+type Proof = (Principal, CertificateDigest);
 
 /// Serves `link`, whose client presented `certificate`, until it ends.
 pub(crate) async fn serve(
@@ -56,33 +68,49 @@ pub(crate) async fn serve(
     link: Link,
     certificate: Option<CertificateDer<'static>>,
     remote: SocketAddr,
-    relay: RelayReport,
 ) {
-    let hello = async {
-        let (sender, mut receiver) = link.accept().await?;
-        let hello = receiver.recv::<Hello>().await?;
-        Ok::<_, Error>((sender, receiver, hello))
+    let full = |_| Refusal::new(code::QUOTA, "the bus has no room for another connection");
+    let enter = async {
+        let slot = broker.connections.try_acquire().map_err(full)?;
+        let proof: Option<Proof> = certificate.and_then(|own| {
+            tls::principal_of(&own).map(|principal| (principal, Sha256::digest(&own).into()))
+        });
+        // Until its hello a known client counts against its own limit, and everybody else against one they share. So
+        // clients that connect and say nothing never keep a known one out.
+        let known = proof
+            .as_ref()
+            .filter(|(name, own)| broker.admits(name, own));
+        let (counted, _unproven) = match known {
+            Some((name, _)) => {
+                let counted = broker.usage(name).take(Kind::Connections, 1)?;
+                (Some(counted), None)
+            }
+            None => (None, Some(broker.unproven.try_acquire().map_err(full)?)),
+        };
+        let hello = async {
+            let (sender, mut receiver) = link.accept().await?;
+            let hello = receiver.recv::<Hello>().await?;
+            Ok::<_, Error>((sender, receiver, hello))
+        };
+        let hello = timeout(HELLO, hello).await;
+        let hello = hello.map_err(|_| protocol("no hello in time"))?;
+        let (sender, receiver, hello) = hello.map_err(protocol)?;
+        let hello = hello.ok_or_else(|| protocol("no hello"))?.head;
+        let admitted = admit(&broker, &link, hello, proof, counted, remote)?;
+        Ok((slot, sender, receiver, admitted))
     };
-    let joined = match timeout(HELLO, hello).await {
-        Ok(Ok((sender, receiver, Some(hello)))) => {
-            admit(&broker, &link, hello.head, certificate, remote)
-                .map(|admitted| (sender, receiver, admitted))
-        }
-        Ok(Ok(_)) => Err(protocol("no hello")),
-        Ok(Err(error)) => Err(protocol(error)),
-        Err(_) => Err(protocol("no hello in time")),
-    };
-    let (mut control, publications, (session, hub, notices)) = match joined {
-        Ok(joined) => joined,
+    let (_slot, mut control, publications, admitted) = match enter.await {
+        Ok(entered) => entered,
         Err(refusal) => {
             tracing::info!(%remote, %refusal, "a connection was not let in");
+            broker.count_refusal(&refusal);
             broker.count_refused_connection();
             link.close(&refusal);
             return;
         }
     };
+    let (session, hub, notices, running) = admitted;
     tracing::info!(principal = %session.principal, connection = %session.id, transport = ?link.transport(), %remote, "a client connected");
-    let running = session.tasks.token();
     let hub_changes = broker.hub.subscribe();
     let welcome = FromBus::Welcome(Welcome {
         bus_id: broker.bus_id.clone(),
@@ -96,7 +124,7 @@ pub(crate) async fn serve(
         tokio::try_join!(
             tell(&mut control, hub, hub_changes, notices),
             publish(&broker, &session, publications),
-            accept(&broker, &session, &relay),
+            accept(&broker, &session),
         )
         .map(|_| ())
     };
@@ -110,16 +138,26 @@ pub(crate) async fn serve(
         worked = work => protocol(worked.err().unwrap_or_else(|| Error::Lost("it is over".into()))),
     };
     broker.leave(&session, &reason);
+    // Whoever waits for the connection's end finds nothing left that it held.
+    drop(session);
     drop(running);
 }
 
-type Admitted = (Arc<Session>, HubPresence, mpsc::Receiver<FromBus>);
+/// A connection that was let in, whether the Hub is there, what the client is told, and what keeps a revocation waiting
+/// until the connection is served no more.
+type Admitted = (
+    Arc<Session>,
+    HubPresence,
+    mpsc::Receiver<FromBus>,
+    TaskTrackerToken,
+);
 
 fn admit(
     broker: &Broker,
     link: &Link,
     hello: Hello,
-    certificate: Option<CertificateDer<'static>>,
+    proof: Option<Proof>,
+    counted: Option<Held>,
     remote: SocketAddr,
 ) -> Result<Admitted, Refusal> {
     if hello.version != VERSION {
@@ -128,25 +166,21 @@ fn admit(
             hello.version
         )));
     }
-    let (principal, certificate, ticket) = match hello.auth {
+    let (principal, certificate, ticket, counted) = match hello.auth {
         Auth::Certificate => {
-            let own = certificate
-                .and_then(|own| tls::principal_of(&own).map(|principal| (principal, own)));
-            let (principal, own) = own.ok_or_else(|| {
+            let (principal, own) = proof.ok_or_else(|| {
                 let none = "no certificate names a principal of the bus";
                 Refusal::new(code::UNAUTHENTICATED, none)
             })?;
-            (principal, Some(Sha256::digest(&own).into()), None)
+            (principal, Some(own), None, counted)
         }
         Auth::Ticket(ticket) => {
             let (user, term) = check_ticket(broker, &ticket)?;
-            (user, None, Some(term))
+            (user, None, Some(term), None)
         }
     };
     let usage = broker.usage(&principal);
-    let connection = usage
-        .take(Kind::Connections, 1)
-        .inspect_err(|refusal| broker.count_refusal(refusal))?;
+    let connection = counted.map_or_else(|| usage.take(Kind::Connections, 1), Ok)?;
     let (notices, told) = mpsc::channel(NOTICES);
     let session = Arc::new(Session {
         id: new_id().map_err(|error| Refusal::new(code::INTERNAL, error))?,
@@ -163,8 +197,10 @@ fn admit(
         tasks: TaskTracker::new(),
         _connection: connection,
     });
+    // From before it is let in, so that no revocation finds it without.
+    let running = session.tasks.token();
     let hub = broker.join(&session)?;
-    Ok((session, hub, told))
+    Ok((session, hub, told, running))
 }
 
 /// Waits until the client's ticket ends, or for ever without one.
@@ -220,17 +256,12 @@ async fn publish(broker: &Broker, session: &Session, mut from: Receiver) -> Resu
 }
 
 /// Answers every stream the client opens, each on its own.
-async fn accept(
-    broker: &Arc<Broker>,
-    session: &Arc<Session>,
-    relay: &RelayReport,
-) -> Result<(), Error> {
+async fn accept(broker: &Arc<Broker>, session: &Arc<Session>) -> Result<(), Error> {
     loop {
         let (sender, receiver) = session.link.accept().await?;
         let request = Request {
             broker: Arc::clone(broker),
             session: Arc::clone(session),
-            relay: Arc::clone(relay),
         };
         let answered = request.answer(sender, receiver);
         let closed = session.closed.clone();
@@ -244,7 +275,6 @@ async fn accept(
 struct Request {
     broker: Arc<Broker>,
     session: Arc<Session>,
-    relay: RelayReport,
 }
 
 /// How a stream ended: with a refusal to tell, or because an end left.
@@ -380,7 +410,7 @@ impl Request {
                 if !matches!(self.session.principal, Principal::Hub | Principal::Bus(_)) {
                     return Err(only_the_hub().into());
                 }
-                let report = broker.report((self.relay)());
+                let report = broker.report();
                 Frame::new(Answer::Reply, to_bytes(&report).map_err(protocol)?.into())
             }
         };
@@ -463,10 +493,9 @@ impl Request {
         };
         let from = &self.session.principal;
         let grant = self.broker.grant(&self.session, Right::Publish, &subject)?;
-        let service = self.broker.service(&subject, kind)?;
-        let theirs = &service.session;
-        // A revocation of the client that serves waits for this stream too.
-        let _running = theirs.tasks.token();
+        // It outlives everything below, so a change of whoever serves waits until nothing of it goes on here.
+        let serving = self.broker.service(&subject, kind)?;
+        let (theirs, gone) = (&serving.service.session, &serving.grant.end);
         let deadline = async {
             match limit {
                 Some(limit) => sleep(limit).await,
@@ -480,7 +509,7 @@ impl Request {
         let opened = async {
             let (mut to, back) = theirs.link.open().await?;
             let incoming = Incoming {
-                service: service.number,
+                service: serving.service.number,
                 subject,
                 from: from.clone(),
                 kind,
@@ -491,7 +520,7 @@ impl Request {
         // `_to` stays: dropped, it tells the client that serves that the caller left.
         let (_to, mut back) = unless(&grant.end, receiver, async {
             tokio::select! {
-                () = theirs.closed.cancelled() => Err(lost()),
+                () = gone.cancelled() => Err(lost()),
                 () = &mut deadline => Err(late()),
                 opened = opened => opened.map_err(|_| lost()),
             }
@@ -501,7 +530,7 @@ impl Request {
         loop {
             let frame = unless(&grant.end, receiver, async {
                 tokio::select! {
-                    () = theirs.closed.cancelled() => Err(lost()),
+                    () = gone.cancelled() => Err(lost()),
                     () = &mut deadline => Err(late()),
                     frame = back.recv_encoded() => frame.ok().flatten().ok_or_else(lost),
                 }
@@ -519,7 +548,7 @@ impl Request {
             unless(&grant.end, receiver, async {
                 tokio::select! {
                     // What a revoked client said does not go on.
-                    () = theirs.closed.cancelled() => Err(Ended::Lost),
+                    () = gone.cancelled() => Err(Ended::Lost),
                     sent = sender.send_encoded(&frame) => Ok(sent?),
                 }
             })
@@ -565,5 +594,61 @@ struct OnDrop<F: Fn()>(F);
 impl<F: Fn()> Drop for OnDrop<F> {
     fn drop(&mut self) {
         (self.0)();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orbit_bus_proto::directory::{Acl, Directory, Update};
+
+    use super::*;
+    use crate::Limits;
+    use crate::broker::tests::link;
+    use crate::directory::Store;
+
+    /// A revocation that comes right after a client was let in waits for the connection, which nothing serves yet.
+    #[tokio::test]
+    async fn a_revocation_never_overlooks_a_connection_that_just_came_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let broker = Broker::new("one".into(), Limits::default(), store, None).unwrap();
+        let node = Principal::Node("a".into());
+        let mut directory = Directory {
+            version: 1,
+            principals: [(node.clone(), Acl::default())].into(),
+            ..Directory::default()
+        };
+        let update = Update::Snapshot(directory.clone());
+        broker.sync(directory.stamp(), update).await.unwrap();
+        let hello = Hello {
+            version: VERSION,
+            session_id: new_id().unwrap(),
+            auth: Auth::Certificate,
+        };
+        let (proof, remote) = ((node, [1; 32]), ([127, 0, 0, 1], 1).into());
+        let counted = broker.usage(&proof.0).take(Kind::Connections, 1).unwrap();
+        let admitted = admit(
+            &broker,
+            &link().await,
+            hello,
+            Some(proof),
+            Some(counted),
+            remote,
+        );
+        let admitted = admitted.unwrap();
+
+        directory.version = 2;
+        directory.principals.clear();
+        let stamp = directory.stamp();
+        let syncing = Arc::clone(&broker);
+        let mut synced = tokio::spawn(async move {
+            let update = Update::Snapshot(directory);
+            syncing.sync(stamp, update).await
+        });
+        let early = timeout(Duration::from_millis(100), &mut synced).await;
+        assert!(early.is_err(), "it did not wait for the connection");
+        assert!(admitted.0.closed.is_cancelled());
+        drop(admitted);
+        assert_eq!(synced.await.unwrap(), Ok(Answer::Directory(stamp)));
     }
 }

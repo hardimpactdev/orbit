@@ -22,13 +22,17 @@ async fn main() -> anyhow::Result<()> {
     let (identity, hub_key) = orbit_bulk_relay::load(&config)?;
     let address = std::env::var("ORBIT_BULK_RELAY_LISTEN")
         .unwrap_or_else(|_| format!("0.0.0.0:{}", orbit_bulk::RELAY_PORT));
+    let rules = orbit_bulk_relay::Rules {
+        hub_keys: [hub_key].into(),
+        ..Default::default()
+    };
     let listener = TcpListener::bind(&address)
         .await
         .with_context(|| format!("listen on {address}"))?;
     tracing::info!(%address, "orbit-bulk-relay started");
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
-        () = orbit_bulk_relay::Relay::new(hub_key).listen(listener, identity) => {
+        () = orbit_bulk_relay::Relay::new(rules).listen(listener, identity) => {
             anyhow::bail!("the relay listener ended")
         }
         _ = terminate.recv() => Ok(()),

@@ -121,7 +121,7 @@ impl Fleet {
     }
 
     pub fn ticket(&self, user: &str, seconds: i64) -> Vec<u8> {
-        ticket_by(&self.hub_key, user, seconds)
+        ticket_by(&self.hub_key, user, 1, seconds)
     }
 
     /// A directory that lets each of `principals` do everything.
@@ -180,10 +180,11 @@ impl Fleet {
 }
 
 /// A ticket that `key` signs, the Hub's or a stranger's.
-pub fn ticket_by(key: &SigningKey, user: &str, seconds: i64) -> Vec<u8> {
+pub fn ticket_by(key: &SigningKey, user: &str, fleet_epoch: u64, seconds: i64) -> Vec<u8> {
     let claims = Claims {
         id: Id([1; 16]),
         user: user.into(),
+        fleet_epoch,
         issued_at: now() - 30,
         expires_at: now() + seconds,
     };

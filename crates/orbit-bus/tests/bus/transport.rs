@@ -1,11 +1,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use orbit_bus_client::Credentials;
 use orbit_bus_client::client::{Delivery, Document, Event, Presence};
 use orbit_bus_client::link::{Tuning, dial, quic_server};
 use orbit_bus_client::tls::{self, PerTransport};
 use orbit_bus_proto::stream::Generation;
-use orbit_bus_proto::{ALPN, Endpoint, Principal, Transport};
+use orbit_bus_proto::{ALPN, Endpoint, Principal, Transport, code};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, pem::PemObject as _};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -94,6 +95,65 @@ async fn wss_takes_over_when_udp_is_blocked() {
     assert_eq!(connected(&hub).await.transport, Transport::Wss);
     assert!(took >= Duration::from_millis(250), "{took:?}");
     assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+/// Clients that connect and never say who they are fill their own part of the server's room, over both transports
+/// together. Whoever has a certificate the directory knows still comes in.
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_strangers_keep_nobody_known_out() {
+    let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
+    let limits = orbit_bus::Limits {
+        connections: 5,
+        unproven: 2,
+        ..limits()
+    };
+    let bus = fleet.bus(dir.path(), limits).await;
+    let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
+    sync(&hub, &fleet.directory(1, &[node("a"), user("7")])).await;
+    // One stranger has no certificate, and one has one that the directory does not name.
+    let other = fleet.leaf(&node("b"));
+    let other = tls::Identity::from_pem(&other.certificate, &other.key).unwrap();
+    let nobody = tls::client(&fleet.root, None).unwrap();
+    let unknown = tls::client(&fleet.root, Some(&other)).unwrap();
+    let quic = &over(&bus, Transport::Quic)[0];
+    let wss = &over(&bus, Transport::Wss)[0];
+    let silent = [
+        dial(quic, &nobody, tuning()).await.unwrap(),
+        dial(wss, &unknown, tuning()).await.unwrap(),
+    ];
+    let refusal = |ended| match ended {
+        orbit_bus_client::Error::Refused(refusal) => refusal.code,
+        other => panic!("{other}"),
+    };
+    for (endpoint, tls) in [(quic, &unknown), (wss, &nobody)] {
+        let third = dial(endpoint, tls, tuning()).await.unwrap();
+        let ended = tokio::time::timeout(SOON, third.closed()).await.unwrap();
+        assert_eq!(refusal(ended), code::QUOTA);
+    }
+    let ticket = || Credentials::Ticket(fleet.ticket("7", 600));
+    refused(
+        &fleet.client(ticket(), over(&bus, Transport::Quic)),
+        code::QUOTA,
+    )
+    .await;
+    let known = [
+        fleet.connect(&node("a"), over(&bus, Transport::Quic)).await,
+        fleet.connect(&node("a"), over(&bus, Transport::Wss)).await,
+    ];
+    for link in &silent {
+        let ended = tokio::time::timeout(Duration::from_millis(50), link.closed());
+        assert!(
+            ended.await.is_err(),
+            "a stranger within the limit still has time"
+        );
+    }
+
+    // Everybody together: two strangers, the Hub and the node twice.
+    let sixth = fleet.start(&node("a"), over(&bus, Transport::Quic));
+    refused(&sixth, code::QUOTA).await;
+    drop((sixth, silent));
+    connected(&fleet.client(ticket(), all(&bus))).await;
+    drop(known);
 }
 
 /// TLS settings with a chain, as a node that forges one would make them. They check the other end in the ordinary way,
