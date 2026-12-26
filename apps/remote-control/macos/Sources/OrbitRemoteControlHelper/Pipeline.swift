@@ -575,6 +575,13 @@ final class VideoPipeline: @unchecked Sendable {
     private func applyConfiguration() {
         guard let display = displayProvider(displayID) else {
             sink?.pipelineSend(.error(code: "no_display", message: "no display to capture"))
+            // With no stream running nothing would try again: end the session, so it does not
+            // hold the display awake for a viewer that sees nothing. Not `videoFailed`: it would
+            // move to the main display, which is the one missing.
+            if captureAllowed, capture == nil {
+                connLog("video failed: no display to capture; closing the connection")
+                sink?.pipelineFailed("no display to capture")
+            }
             return
         }
         self.display = display

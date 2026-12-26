@@ -1261,6 +1261,19 @@ async fn lock_changes_reach_the_viewer_and_a_takeover_hears_the_current_state() 
     assert!(helper.quiet().await, "a new session needs no resume");
 }
 
+/// `count` pings 15 s apart, which is all an idle or parked viewer sends. The clock is paused only
+/// while time passes: a paused clock jumps ahead whenever the runtime waits for a socket.
+async fn only_ping(socket: &mut Socket, count: u64) {
+    for ts in 0..count {
+        tokio::time::pause();
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        tokio::time::resume();
+        send(socket, &ScreenClientMessage::Ping { ts: Some(ts) }).await;
+        let pong = ScreenServerMessage::Pong { ts: Some(ts) };
+        assert_eq!(next_json(socket).await, pong);
+    }
+}
+
 /// A viewer that drops off the network neither closes its socket nor sends anything. On a still
 /// desktop nothing else would end it, so silence does; one that only pings stays.
 #[tokio::test(flavor = "current_thread")]
@@ -1269,16 +1282,11 @@ async fn a_viewer_that_goes_quiet_lets_the_helper_go() {
     let helper = FakeHelper::listen(&server.socket_path());
     let mut socket = server.viewer().await;
     expect_start(&mut socket).await;
-    tokio::time::pause();
-    for ts in 0..5 {
-        tokio::time::sleep(Duration::from_secs(15)).await;
-        send(&mut socket, &ScreenClientMessage::Ping { ts: Some(ts) }).await;
-        let pong = ScreenServerMessage::Pong { ts: Some(ts) };
-        assert_eq!(next_json(&mut socket).await, pong);
-    }
+    only_ping(&mut socket, 5).await;
     assert!(server.hub().linked(), "an idle viewer that pings stays");
 
     // The socket stays open, unread, for the rest of the test.
+    tokio::time::pause();
     tokio::time::sleep(VIEWER_SILENCE + Duration::from_secs(1)).await;
     tokio::time::resume();
     helper.hung_up(1).await;
@@ -1719,14 +1727,7 @@ async fn udp_a_pause_retires_unreported_frames_until_the_resumed_epoch() {
     let _ = viewer.packet().await;
 
     // A parked viewer still pings.
-    tokio::time::pause();
-    for ts in 0..20 {
-        sleep(Duration::from_secs(15)).await;
-        send(&mut viewer.ws, &ScreenClientMessage::Ping { ts: Some(ts) }).await;
-        let pong = ScreenServerMessage::Pong { ts: Some(ts) };
-        assert_eq!(next_json(&mut viewer.ws).await, pong);
-    }
-    tokio::time::resume();
+    only_ping(&mut viewer.ws, 20).await;
     // The keepalive the viewer sends while paused changes nothing.
     viewer.socket.send(&viewer.offer.bind()).await.unwrap();
 

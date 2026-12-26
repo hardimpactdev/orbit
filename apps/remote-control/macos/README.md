@@ -227,7 +227,7 @@ When VideoToolbox invalidates the encoder or encoding keeps failing, video on a 
 moves to the main display with a fresh encoder. On the main display the encoder is rebuilt in
 place once, with a new epoch. If it fails again before it produces a frame, or no encoder can be
 created, the helper closes the connection so the viewer reconnects instead of watching a frozen
-picture. A stream that stops, or cannot start, starts again after 2 s, up to three times; then the
+picture. It does the same when there is no display to capture and no stream is running. A stream that stops, or cannot start, starts again after 2 s, up to three times; then the
 connection closes as well, on the main display and on a virtual one alike. Served connections use 1 MiB socket buffers each
 way, and launchd's `SIGTERM` removes any virtual display before the helper exits.
 

@@ -95,6 +95,17 @@ final class DisplayAwakeTests: XCTestCase {
         broken.waitUntil("the failed session ends") { broken.lock.observers == 0 }
         XCTAssertEqual(broken.power.releases.sorted(), [1, 2])
 
+        // No usable display, whether the viewer asks for a virtual one or not: the same, and
+        // without the viewer hanging up.
+        for mode in ["dynamic", "fixed"] {
+            let dark = try FakeMac(display: false)
+            let viewer = try dark.connect()
+            _ = try viewer.hello()
+            try viewer.send("configure", ["mode": mode, "logical_width": 800, "logical_height": 600])
+            dark.waitUntil("the \(mode) session ends") { dark.lock.observers == 0 }
+            XCTAssertEqual(dark.power.releases.sorted(), [1, 2], mode)
+        }
+
         // No Screen Recording: the session serves input, but nobody watches, also after a resume.
         let blind = try FakeMac(captureAllowed: false)
         let typist = try blind.connect()
@@ -212,7 +223,8 @@ final class DisplayAwakeTests: XCTestCase {
             locked: Bool = false,
             settle: DispatchTimeInterval = .seconds(60),
             captureAllowed: Bool = true,
-            encoder: Bool = true
+            encoder: Bool = true,
+            display: Bool = true
         ) throws {
             lock = Lock(locked)
             folder = NSTemporaryDirectory() + "awake-\(UUID().uuidString.prefix(8))"
@@ -231,7 +243,10 @@ final class DisplayAwakeTests: XCTestCase {
                             owner: owner,
                             encoderFactory: { codec, _, _, _, _ in encoder ? (Encoder(codec), noErr) : (nil, -1) },
                             displayProvider: { _ in
-                                DisplayGeometry(id: 1, logicalWidth: 1440, logicalHeight: 900, pixelWidth: 2880, pixelHeight: 1800)
+                                guard display else { return nil }
+                                return DisplayGeometry(
+                                    id: 1, logicalWidth: 1440, logicalHeight: 900, pixelWidth: 2880, pixelHeight: 1800
+                                )
                             },
                             virtualDisplays: Displays(),
                             captureFactory: { _, _ in Capture() }
@@ -294,9 +309,8 @@ final class DisplayAwakeTests: XCTestCase {
             open = false
         }
 
-        func send(_ type: String, ts: Int? = nil) throws {
-            var message: [String: Any] = ["type": type]
-            if let ts { message["ts"] = ts }
+        func send(_ type: String, _ fields: [String: Any] = [:]) throws {
+            let message = fields.merging(["type": type]) { $1 }
             let frame = try XCTUnwrap(Framing.frame(.json, payload: try JSONSerialization.data(withJSONObject: message)))
             guard frame.withUnsafeBytes({ write(fd, $0.baseAddress, $0.count) }) == frame.count else { throw Closed() }
         }
@@ -313,7 +327,7 @@ final class DisplayAwakeTests: XCTestCase {
         /// before. Returns `screen_locked` of each `hello` that came meanwhile.
         func sync() throws -> [Bool] {
             pings += 1
-            try send("ping", ts: pings)
+            try send("ping", ["ts": pings])
             var hellos: [Bool] = []
             while true {
                 let message = try next()
