@@ -23,7 +23,7 @@ The agent stores sleep state under `/var/lib/<prefix>/agent/power/<id>`. A sleep
 
 ## Transfer
 
-The archive is an instance-only Incus backup compressed with zstd and exported over the local Incus socket. It travels through the JetStream object store bucket `<prefix>-transfers` (`orbit_proto::subject::transfer_bucket`, max age 1 day), so the NATS server needs JetStream and room for one export (at most 16 GiB). The node needs `zstd` and a project that allows backups; the app-dev role sets up both. The Gateway waits up to 2 hours for an export or an import (`TRANSFER_ACTION_TIMEOUT`), since the agent gives each move up to an hour.
+The archive is an instance-only Incus backup compressed with zstd and exported over the local Incus socket. The source node stages it and the destination reads it over the bulk lane (`crates/bulk`), so each of the two nodes needs room for one export (at most 16 GiB). The node needs `zstd` and a project that allows backups; the app-dev role sets up both. The Gateway waits up to 2 hours for an export or an import (`TRANSFER_ACTION_TIMEOUT`), since the agent gives each move up to an hour.
 
 | Kind | Node | Params | Output |
 | --- | --- | --- | --- |
@@ -75,7 +75,7 @@ The Gateway subscribes to the stream's subject, redacts stored environment value
 | `apps/agent/src/commands/application_log.rs` | folded into `instance.logs` through the Laravel tail |
 | `apps/agent/src/commands/hibernation.rs` (`times`, marker) | `crates/agent/src/caddy/metrics.rs` and `crates/agent/src/wake/idle.rs` |
 | `gw:route_publication/caddy/routes.rs` (`container_wake`, `activation`) | `crates/agent/src/wake` (`wake.sock`) |
-| `gw:families/instance/transfer.rs` (digest-bound relay, 16 GiB) | `crates/agent/src/executor/instance/transfer.rs` (container export over the object store) |
+| `gw:families/instance/transfer.rs` (digest-bound relay, 16 GiB) | `crates/agent/src/executor/instance/transfer.rs` (container export over the bulk lane) |
 | `feat/gateway-rust-migration`: `apps/agent/crates/power/src/{incus,lib,tests}.rs` (project-scoped operation wait, `Incus::at`, the stopped-and-same-container check after a swap-full stop, `has_frozen_limits`) | `crates/power/src/{incus,lib,tests}.rs` |
 | `feat/gateway-rust-migration`: `apps/agent/crates/contract/src/redact.rs` (bare GitHub tokens, wrapped error-box pieces, JWTs, `redact_credentials`) and its corpus cases | `crates/redact/src/lib.rs`, `crates/redact/tests/redaction_cases.json` |
 

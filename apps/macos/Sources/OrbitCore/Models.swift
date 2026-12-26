@@ -261,11 +261,14 @@ public struct WhoAmIData: Codable, Sendable, Equatable {
     public let ip: String
     public let natsUrl: String
     public let subjectPrefix: String
+    /// The Hub's ed25519 public key, which the agent pins. A Hub from before the key answers none.
+    public var hubPublicKey: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case node, ip
         case natsUrl = "nats_url"
         case subjectPrefix = "subject_prefix"
+        case hubPublicKey = "hub_public_key"
     }
 }
 

@@ -6,11 +6,11 @@ license.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 orbit-atomic-file = { path = "../atomic-file" }
-async-nats.workspace = true
 base64.workspace = true
 flate2 = "1"
 futures.workspace = true
 hmac.workspace = true
+orbit-bulk = { path = "../bulk" }
 orbit-docker = { path = "../docker" }
 orbit-host = { path = "../host" }
 orbit-proto = { path = "../proto" }

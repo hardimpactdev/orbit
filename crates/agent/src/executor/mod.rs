@@ -5,6 +5,7 @@
 //! action module and add one arm to `dispatch`.
 
 pub(crate) mod accounts;
+pub mod bulk;
 pub mod bus;
 pub mod calls;
 mod cancellation;
@@ -66,7 +67,9 @@ pub struct Context {
     /// Names, ports and folders the role steps use.
     pub roles: roles::Settings,
     pub nats: Option<Nats>,
-    /// The NATS subject prefix (`ORBIT_SUBJECT_PREFIX`), which also names this node's object buckets.
+    /// This node's end of the bulk lane.
+    pub lane: Option<std::sync::Arc<orbit_agent::lane::Lane>>,
+    /// The NATS subject prefix (`ORBIT_SUBJECT_PREFIX`), which also names this node's subjects.
     pub subject_prefix: String,
     /// Host forwarding is enabled and app-dev is installed.
     pub model_forwarding: tokio::sync::watch::Sender<bool>,
@@ -116,6 +119,9 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_TASK_EXPORT => instance::publish::export(ctx, &req.params),
         action::INSTANCE_TASK_VERIFY => instance::publish::verify(ctx, &req.params),
         action::INSTANCE_TASK_MERGE_BASE => instance::publish::fetch_merge_base(ctx, &req.params),
+        action::BULK_OFFER => bulk::offer(ctx, &req.params),
+        action::BULK_FETCH => bulk::fetch(ctx, &req.params),
+        action::BULK_RELEASE => bulk::release(ctx, &req.params),
         action::PING => ping::ping(ctx, &req.params).map_err(ActionError::from),
         action::ROLE_ADD => role::add(ctx, &req.params),
         action::ROLE_REMOVE => role::remove(ctx, &req.params).map_err(ActionError::from),
@@ -393,6 +399,7 @@ pub(crate) mod tests {
                 },
             },
             nats: None,
+            lane: None,
             model_forwarding: tokio::sync::watch::Sender::new(false),
             websocket_enabled: tokio::sync::watch::Sender::new(false),
             websocket_ready: tokio::sync::watch::channel(false).1,

@@ -42,7 +42,7 @@ sequenceDiagram
     end
     GW-->>C: 200 OK<br/>node identity · credentials.nats_seed
     %%> What you get:
-    %%> - `data.node`, `data.ip`, `data.platform`, `data.agent` (`true`), `data.nats_url` (the effective broker agent URL), `data.subject_prefix`, and `credentials.nats_seed` (shown this once; starts with `SU`)
+    %%> - `data.node`, `data.ip`, `data.platform`, `data.agent` (`true`), `data.nats_url` (the effective broker agent URL), `data.subject_prefix`, `data.hub_public_key` (the Hub's ed25519 key the agent pins), and `credentials.nats_seed` (shown this once; starts with `SU`)
     %%> Next:
     %%> - install the seed as the file `ORBIT_NATS_CREDENTIALS` names (root, mode `0600`), write `agent.env`, and start `orbit-agent`; the first presence put marks the node online so `conn.host_session_issue` can mint held sessions
   end

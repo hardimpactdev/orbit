@@ -218,7 +218,13 @@ pub struct TransportPorts {
     /// `nats` node's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub broker_external: bool,
+    /// The TCP port each node's agent serves staged artifacts to its peers on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bulk: Option<NonZeroU16>,
 }
+
+/// The default of [`TransportPorts::bulk`].
+pub const BULK_PEER_PORT: NonZeroU16 = NonZeroU16::new(4460).expect("4460 is nonzero");
 
 impl TransportPorts {
     /// The floor for a node that has yet to receive transport configuration.
@@ -229,6 +235,7 @@ impl TransportPorts {
             realtime: None,
             wireguard: None,
             broker_external: false,
+            bulk: Some(BULK_PEER_PORT),
         }
     }
 }

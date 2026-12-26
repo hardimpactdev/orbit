@@ -173,6 +173,15 @@ pub const NATS_URL_VAR: &str = "ORBIT_NATS_URL";
 ///
 /// The file could not be read or published.
 pub fn persist_bootstrap_nats_url(path: &Path, url: &str) -> anyhow::Result<()> {
+    persist_bootstrap_var(path, NATS_URL_VAR, url)
+}
+
+/// Sets variable `name` in the bootstrap file, which keeps every other line and its mode, whole and synced.
+///
+/// # Errors
+///
+/// The file could not be read or published.
+pub fn persist_bootstrap_var(path: &Path, name: &str, value: &str) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     let (text, mode) = match std::fs::read_to_string(path) {
         Ok(text) => {
@@ -186,15 +195,15 @@ pub fn persist_bootstrap_nats_url(path: &Path, url: &str) -> anyhow::Result<()> 
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (String::new(), 0o600),
         Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
     };
-    let line = format!("{NATS_URL_VAR}={url}");
+    let line = format!("{name}={value}");
     let mut out = String::new();
     let mut written = false;
     for existing in text.lines() {
-        let names_url = existing
+        let names_it = existing
             .trim_start()
-            .strip_prefix(NATS_URL_VAR)
+            .strip_prefix(name)
             .is_some_and(|rest| rest.trim_start().starts_with('='));
-        if !names_url {
+        if !names_it {
             out.push_str(existing);
             out.push('\n');
         } else if !written {

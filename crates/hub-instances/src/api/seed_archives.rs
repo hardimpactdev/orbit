@@ -1,7 +1,6 @@
 //! `POST /seed-archives`: takes a seed archive, an Incus export of a container that becomes a Project's default
-//! (`seed_archive` on `POST /instances`), and keeps it in the Gateway's own `<prefix>-seed-archives` bucket, which no
-//! node may read. The create copies it into its node's own bucket ([`crate::objects`]), where that node's agent reads
-//! it. The body is the archive itself; the answer is its name, SHA-256 and size. The archive leaves the store once a
+//! (`seed_archive` on `POST /instances`), and keeps it in the Gateway's artifact store, where no node may read it. The
+//! create hands it to its node ([`crate::objects`]), whose agent then gets a ticket to read it. The body is the archive itself; the answer is its name, SHA-256 and size. The archive leaves the store once a
 //! create imported it, or after a day.
 
 use std::sync::{Arc, Mutex};
@@ -99,7 +98,9 @@ async fn upload(state: Inject<AppState>, body: Body) -> ApiResult<Response> {
     }
     let mut reader = (&prefix[..size]).chain(reader);
     let name = format!("seed-{}", uuid::Uuid::new_v4().simple());
-    if let Err(error) = crate::objects::put_seed_archive(&state, &name, &mut reader).await {
+    if let Err(error) =
+        crate::objects::put_seed_archive(&state, &name, &mut reader, SEED_ARCHIVE_LIMIT).await
+    {
         if tally.lock().expect("the tally lock is not poisoned").bytes > SEED_ARCHIVE_LIMIT {
             return Err(too_large());
         }

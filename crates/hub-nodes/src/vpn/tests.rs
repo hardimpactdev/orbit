@@ -420,7 +420,8 @@ async fn cluster_members_receive_reciprocal_lan_peers_including_macos_and_cluste
         "Hub must not push config to agentless macOS members"
     );
 
-    // Verify firewall.cluster_lan rules sent to shark: UDP 51820 from beast + nick, TCP 8480 & 8443 from Router beast.
+    // Verify firewall.cluster_lan rules sent to shark: UDP 51820 and TCP 4460 (bulk) from beast + nick, TCP 8480 &
+    // 8443 from Router beast.
     let shark_fw = runs
         .iter()
         .rfind(|r| r.node == "shark" && r.kind == action::FIREWALL_CLUSTER_LAN)
@@ -428,13 +429,15 @@ async fn cluster_members_receive_reciprocal_lan_peers_including_macos_and_cluste
     assert_eq!(
         shark_fw.params["allows"],
         json!([
+            {"source": "192.168.6.20", "protocol": "tcp", "port": 4460},
             {"source": "192.168.6.20", "protocol": "tcp", "port": 8443},
             {"source": "192.168.6.20", "protocol": "tcp", "port": 8480},
             {"source": "192.168.6.20", "protocol": "udp", "port": 51820},
+            {"source": "192.168.6.50", "protocol": "tcp", "port": 4460},
             {"source": "192.168.6.50", "protocol": "udp", "port": 51820},
         ])
     );
-    // Router beast gets UDP 51820 from shark + nick, and no self Caddy TCP rule.
+    // Router beast gets UDP 51820 and TCP 4460 from shark + nick, and no self Caddy TCP rule.
     let beast_fw = runs
         .iter()
         .rfind(|r| r.node == "beast" && r.kind == action::FIREWALL_CLUSTER_LAN)
@@ -442,7 +445,9 @@ async fn cluster_members_receive_reciprocal_lan_peers_including_macos_and_cluste
     assert_eq!(
         beast_fw.params["allows"],
         json!([
+            {"source": "192.168.6.40", "protocol": "tcp", "port": 4460},
             {"source": "192.168.6.40", "protocol": "udp", "port": 51820},
+            {"source": "192.168.6.50", "protocol": "tcp", "port": 4460},
             {"source": "192.168.6.50", "protocol": "udp", "port": 51820},
         ])
     );
@@ -594,7 +599,10 @@ async fn removing_cluster_member_sends_empty_cluster_lan_allows_to_remaining_mem
         .expect("a received initial firewall.cluster_lan");
     assert_eq!(
         initial.params["allows"],
-        json!([{"source": "192.168.6.11", "protocol": "udp", "port": 51820}])
+        json!([
+            {"source": "192.168.6.11", "protocol": "tcp", "port": 4460},
+            {"source": "192.168.6.11", "protocol": "udp", "port": 51820}
+        ])
     );
 
     clusters::remove_member(cluster_id, "b", Utc::now())
@@ -689,7 +697,10 @@ async fn failed_cluster_lan_firewall_order_retries_on_unchanged_refresh(app: App
         .expect("unchanged refresh must retry failed firewall.cluster_lan");
     assert_eq!(
         retry_fw.params["allows"],
-        json!([{"source": "192.168.6.22", "protocol": "udp", "port": 51820}])
+        json!([
+            {"source": "192.168.6.22", "protocol": "tcp", "port": 4460},
+            {"source": "192.168.6.22", "protocol": "udp", "port": 51820}
+        ])
     );
     let new_policy = store::settings().await.unwrap().unwrap().peer_policy;
     assert_ne!(new_policy, old_policy);

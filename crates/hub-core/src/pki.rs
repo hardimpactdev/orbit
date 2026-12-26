@@ -274,6 +274,34 @@ pub fn issue_server(
     Ok((cert.pem(), Zeroizing::new(pair.serialize_pem())))
 }
 
+/// A leaf certificate for a bulk lane principal under the Fleet Root CA, over the public key it holds (a PEM
+/// `PUBLIC KEY`). It serves and dials: both ends of a transfer present one.
+pub fn issue_bulk(
+    root: &Authority,
+    principal: &orbit_bulk::identity::Principal,
+    public_key: &str,
+    lifetime: TimeDelta,
+    now: DateTime<Utc>,
+) -> Result<String, Error> {
+    let public_key =
+        rcgen::SubjectPublicKeyInfo::from_pem(public_key).map_err(|e| Error::Key(e.to_string()))?;
+    let root_end = not_after(&parse(&der_of(&root.certificate)?)?)?;
+    let signer = Issuer::from_ca_cert_pem(&root.certificate, key_pair(&root.key)?)
+        .map_err(|e| Error::Certificate(e.to_string()))?;
+    let mut params = CertificateParams::new(vec![principal.dns_name()]).map_err(failed)?;
+    params.distinguished_name = name(&format!("bulk {principal}"));
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    params.use_authority_key_identifier_extension = true;
+    params.not_before = to_time(now - BACKDATE)?;
+    params.not_after = to_time((now + lifetime).min(root_end))?;
+    let cert = params.signed_by(&public_key, &signer).map_err(failed)?;
+    Ok(cert.pem())
+}
+
 /// Whether `pem` holds one TLS server leaf certificate and its matching private key, signed by
 /// `root_certificate`, matching `host` (DNS name or IP address), and valid at `now` with at least
 /// [`RENEW_DAYS`] days left (or until `root_certificate` expires when that is sooner).

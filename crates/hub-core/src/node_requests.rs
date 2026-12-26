@@ -17,16 +17,7 @@ pub struct NodeRequest {
     pub reply: NodeReply,
 }
 
-/// The longest protocol line `nats-server` takes (its default `max_control_line`, which Orbit's brokers keep). It closes
-/// the connection a longer one arrives on, and the Gateway's is shared.
-const MAX_CONTROL_LINE: usize = 4096;
-
-fn direct_get_subject(stream: &str) -> String {
-    format!("$JS.API.DIRECT.GET.{stream}")
-}
-
-/// A single response to the validated reply subject. Only this module can choose its destination, except for a direct get
-/// ([`NodeReply::direct_get_to`]).
+/// A single response to the validated reply subject. Only this module can choose its destination.
 pub struct NodeReply {
     client: Client,
     inbox: Subject,
@@ -35,36 +26,6 @@ pub struct NodeReply {
 impl NodeReply {
     pub async fn bytes(self, payload: Bytes) -> anyhow::Result<()> {
         Ok(self.client.publish(self.inbox, payload).await?)
-    }
-
-    pub fn inbox(&self) -> &str {
-        &self.inbox
-    }
-
-    /// Whether the line that publishes a direct get on `stream` for `target` stays within [`MAX_CONTROL_LINE`], whatever
-    /// the size of its payload.
-    pub fn direct_get_fits(target: &str, stream: &str) -> bool {
-        let subject = direct_get_subject(stream);
-        format!("PUB {subject} {target} {}\r\n", u64::MAX).len() <= MAX_CONTROL_LINE
-    }
-
-    /// Has `nats-server` itself send `target` the stored messages of `stream` that the direct get `request` names. The
-    /// caller must have checked that the node may read them, that `target` is in its own inbox ([`subject::own_inbox`])
-    /// and that the request fits ([`Self::direct_get_fits`]).
-    pub async fn direct_get_to(
-        &self,
-        target: &str,
-        stream: &str,
-        request: &impl serde::Serialize,
-    ) -> anyhow::Result<()> {
-        Ok(self
-            .client
-            .publish_with_reply(
-                direct_get_subject(stream),
-                target.to_owned(),
-                serde_json::to_vec(request)?.into(),
-            )
-            .await?)
     }
 
     pub async fn json(self, value: &impl serde::Serialize) -> anyhow::Result<()> {
@@ -197,20 +158,6 @@ pub fn test_message(subject: String, reply: Option<&str>, payload: Vec<u8>) -> M
         status: None,
         description: None,
         length: 0,
-    }
-}
-
-/// A request that skipped the inbox check of [`NodeRequests`].
-#[cfg(test)]
-pub(crate) fn unchecked(client: &Client, node: &str, reply: &str, payload: Vec<u8>) -> NodeRequest {
-    NodeRequest {
-        node: node.to_owned(),
-        payload: payload.into(),
-        headers: None,
-        reply: NodeReply {
-            client: client.clone(),
-            inbox: reply.to_owned().into(),
-        },
     }
 }
 
@@ -435,7 +382,7 @@ mod tests {
         for reply in replies {
             let request = requests.next().await.unwrap();
             assert_eq!(request.node, "node");
-            assert_eq!(request.reply.inbox(), reply);
+            assert_eq!(request.reply.inbox.as_str(), reply);
         }
         assert!(requests.next().await.is_none());
     }
@@ -464,7 +411,7 @@ mod tests {
         let answer = async {
             let request = requests.next().await.unwrap();
             assert_eq!(request.node, "a");
-            assert!(service_reply(request.reply.inbox()));
+            assert!(service_reply(&request.reply.inbox));
             request.reply.bytes("pong".into()).await.unwrap();
         };
         let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {

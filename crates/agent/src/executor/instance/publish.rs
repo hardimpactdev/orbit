@@ -6,7 +6,6 @@ use orbit_proto::{
     instance_publish::{
         Export, FetchMergeBase, HEAD_DRIFT, MAX_BUNDLE_BYTES, TaskCheckout, UPLOAD_TIMEOUT,
     },
-    object,
 };
 use serde_json::Value;
 
@@ -73,7 +72,7 @@ pub(in crate::executor) fn export(ctx: &Context, params: &Value) -> Result<Value
             "Could not transfer the reviewed branch from its node.",
         )
     };
-    let nats = ctx.nats.as_ref().ok_or_else(failed)?;
+    let lane = super::super::bulk::lane(ctx).map_err(|_| failed())?;
     let system = NodeSystem::new();
     let at = git_at(
         &project_of(&ctx.roles, checkout.instance_id)?,
@@ -94,25 +93,17 @@ pub(in crate::executor) fn export(ctx: &Context, params: &Value) -> Result<Value
     .map_err(git_failure)?;
     bundle_ensure(&system, &input).map_err(git_failure)?;
     checked(&system, &at, &checkout)?;
-    nats.runtime.block_on(async {
-        let mut reader = tokio::fs::File::open(&bundle).await.map_err(|_| failed())?;
-        let js = async_nats::jetstream::new(nats.client.clone());
-        let bucket = object::out_bucket(&ctx.subject_prefix, &ctx.node);
-        tokio::time::timeout(
-            UPLOAD_TIMEOUT,
-            object::write(
-                &js,
-                &bucket,
-                &object.to_string(),
-                &mut reader,
-                MAX_BUNDLE_BYTES,
-            ),
-        )
-        .await
-        .map_err(|_| failed())?
-        .map_err(|_| failed())?;
-        Ok(Value::Null)
-    })
+    lane.upload(
+        &object.to_string(),
+        &bundle,
+        MAX_BUNDLE_BYTES,
+        UPLOAD_TIMEOUT,
+    )
+    .map_err(|error| {
+        tracing::warn!(%error, "upload a reviewed branch");
+        failed()
+    })?;
+    Ok(Value::Null)
 }
 
 pub(in crate::executor) fn fetch_merge_base(

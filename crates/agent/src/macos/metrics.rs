@@ -562,6 +562,7 @@ mod tests {
         let wg = crate::macos::wireguard::WireGuardManager::new("");
         let lan_peers_trigger = wg.tunnel_up_notify();
         let ctx = MacContext {
+            hub_key: Default::default(),
             node: "mac".into(),
             state_dir: String::new(),
             primary_user: None,

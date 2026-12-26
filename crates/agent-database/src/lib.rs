@@ -323,22 +323,24 @@ pub fn server_destroy(
 // ---- database_server.transfer_* ----
 
 /// `database_server.transfer_export`: takes the server off the node, stops it and archives its stopped data volume.
-/// `send` writes the archive file into the node's out-bucket. See [`orbit_proto::action::DATABASE_SERVER_TRANSFER_EXPORT`].
+/// `stage` keeps the archive for the destination. See [`orbit_proto::action::DATABASE_SERVER_TRANSFER_EXPORT`].
 pub fn server_transfer_export(
     settings: &Settings<'_>,
     params: &Value,
-    send: impl FnOnce(&std::path::Path) -> Result<(), String>,
+    stage: impl FnOnce(
+        &dyn Fn(&std::path::Path) -> Result<(), String>,
+    ) -> Result<orbit_bulk::staging::Stored, String>,
 ) -> Result<Value, String> {
-    transfer::export(&transfer::Docker, settings, params, send)
+    transfer::export(&transfer::Docker, settings, params, stage)
 }
 
-/// `database_server.transfer_import`: `receive` reads the archive from the node's in-bucket into a new file and
-/// answers its SHA-256 and size; the verified archive becomes the data volume and the server runs on it as
+/// `database_server.transfer_import`: `receive` answers the archive it read from the source, with its SHA-256
+/// and size; the verified archive becomes the data volume and the server runs on it as
 /// [`server_create`] runs it. See [`orbit_proto::action::DATABASE_SERVER_TRANSFER_IMPORT`].
 pub fn server_transfer_import(
     settings: &Settings<'_>,
     params: &Value,
-    receive: impl FnOnce(&std::path::Path) -> Result<(String, u64), String>,
+    receive: impl FnOnce() -> Result<(std::path::PathBuf, orbit_bulk::staging::Stored), String>,
     bridge_gateway: impl FnOnce() -> Result<Option<Ipv4Addr>, String>,
     set_lan: impl Fn(&str, Option<LanListener>) -> Result<Option<Ipv4Addr>, String>,
 ) -> Result<Value, String> {

@@ -717,6 +717,7 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
     if let Err(error) = crate::presence::purge_node_state(&state, &node).await {
         tracing::warn!(%node, %error, "purging the node's state key after removal failed");
     }
+    state.artifacts.forget_node(&node);
     crate::vpn::refresh(&state).await;
     Ok(json!({
         "contacted": agent.is_some(),

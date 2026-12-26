@@ -61,6 +61,8 @@ pub struct MacContext {
     pub(crate) scaleset: Arc<scaleset::NativeRunner>,
     /// In-process WireGuard tunnel manager for the node's imported profile and dynamic Cluster LAN peers.
     pub wireguard: WireGuardManager,
+    /// The Hub's public key this Mac pinned; an order may pin the first one.
+    pub(crate) hub_key: orbit_agent::lane::HubKey,
     /// Notified after `node.wireguard_lan_peers` so the event-driven controller arms its one-shot settle deadline.
     pub lan_peers_trigger: Arc<Notify>,
 }
@@ -892,6 +894,13 @@ fn dispatch_order_with(
     let run_id = Uuid::new_v4();
     match kind {
         action::NODE_CONVERGE => {
+            if let Some(key) = params[orbit_proto::bulk::HUB_KEY_PARAM].as_str()
+                && let Err(error) = ctx
+                    .hub_key
+                    .pin(key, || super::config::save_hub_key(&ctx.state_dir, key))
+            {
+                return ActionResult::failure(run_id, ActionError::from(error));
+            }
             // The Hub's approved provider CLIs: the next state tick activates them ([`super::providers::converge`]).
             if let Some(set) = params.get("provider_clis").filter(|set| !set.is_null()) {
                 // A state tick that is activating the held set finishes first. It then neither switches back to a
@@ -2075,6 +2084,7 @@ async fn swap_when_drained<E: std::fmt::Display>(
 /// Platform hooks for macOS orders on the shared [`OrderConsumer`].
 struct MacOrderHandler {
     client: async_nats::Client,
+    lane: Arc<orbit_agent::lane::Lane>,
     prefix: String,
     ctx: Arc<MacContext>,
     changed: Arc<Notify>,
@@ -2228,15 +2238,9 @@ impl OrderHandler for MacOrderHandler {
             .await;
         }
         let ctx = Arc::clone(&self.ctx);
-        let sink = vmpal::JetStreamSink {
-            client: self.client.clone(),
-            runtime: tokio::runtime::Handle::current(),
-            prefix: self.prefix.clone(),
-            node: ctx.node.clone(),
-        };
-        let signing_objects = app_sign::JetStreamObjectChannel {
-            client: self.client.clone(),
-            runtime: tokio::runtime::Handle::current(),
+        let sink = vmpal::LaneSink(Arc::clone(&self.lane));
+        let signing_objects = app_sign::LaneObjectChannel {
+            lane: Arc::clone(&self.lane),
             prefix: self.prefix.clone(),
             node: ctx.node.clone(),
         };
@@ -2364,6 +2368,7 @@ impl OrderHandler for MacOrderHandler {
 #[allow(clippy::too_many_arguments)]
 pub async fn run_orders(
     client: async_nats::Client,
+    lane: Arc<orbit_agent::lane::Lane>,
     prefix: String,
     seal: Arc<SealKey>,
     ctx: Arc<MacContext>,
@@ -2384,6 +2389,7 @@ pub async fn run_orders(
         seal,
         receipts: JetStreamReceipts::new(js.clone(), prefix.clone(), ctx.node.clone()),
         handler: MacOrderHandler {
+            lane,
             client,
             prefix: prefix.clone(),
             ctx,
@@ -2456,6 +2462,7 @@ pub(super) mod tests {
             links: Arc::new(vmpal::Links::unused()),
             scaleset,
             wireguard,
+            hub_key: Default::default(),
             lan_peers_trigger,
         }
     }
@@ -3459,6 +3466,7 @@ pub(super) mod tests {
         let wireguard = WireGuardManager::new(&state_dir);
         let lan_peers_trigger = wireguard.tunnel_up_notify();
         let ctx = MacContext {
+            hub_key: Default::default(),
             node: "nick".into(),
             state_dir,
             primary_user: None,

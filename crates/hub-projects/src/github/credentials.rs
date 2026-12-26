@@ -146,16 +146,13 @@ mod tests {
                 [msg],
             );
             let request = requests.next().await?;
-            crate::objects::answer(
-                nats,
-                prefix,
-                Some((api, |api, node, request| {
-                    Box::pin(answer(api, node, request))
-                })),
+            let answered = crate::objects::answer(
+                None,
+                api,
+                |api, node, request| Box::pin(answer(api, node, request)),
                 &request,
-            )
-            .await
-            .unwrap()
+            );
+            Some(answered.await.unwrap())
         };
         for request in [
             relay("dev", "_INBOX.dev.a", request(shop, Some("a/other"))),
@@ -208,11 +205,9 @@ mod tests {
         let api = github.api.clone();
         let relay = laravel::task::spawn(async move {
             crate::objects::relay(
-                gateway,
-                "alt",
-                Some((&api, |api, node, request| {
-                    Box::pin(answer(api, node, request))
-                })),
+                None,
+                &api,
+                |api, node, request| Box::pin(answer(api, node, request)),
                 requests,
             )
             .await

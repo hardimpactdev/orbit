@@ -161,7 +161,8 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::INSTANCE_TRANSFER_RESTORE => INSTANCE_ACTION_TIMEOUT,
         action::INSTANCE_TASK_EXPORT => orbit_proto::instance_publish::EXPORT_TIMEOUT,
         action::INSTANCE_TASK_MERGE_BASE => Duration::from_mins(5),
-        action::INSTANCE_REPLICA
+        action::BULK_FETCH
+        | action::INSTANCE_REPLICA
         | action::INSTANCE_TRANSFER_EXPORT
         | action::INSTANCE_TRANSFER_IMPORT => TRANSFER_ACTION_TIMEOUT,
         action::PROCESS_CREATE
@@ -1475,6 +1476,7 @@ pub async fn send_order_receipt_outcome(
         ));
     }
     state.firewall_ports.configure_order(kind, &mut params.0)?;
+    crate::bulk::configure_order(kind, &mut params.0).await?;
     let timeout = order_timeout(kind, &params.0);
     if !state.node_states.reads_present_names(node) {
         former_names::apply(kind, &mut params.0);

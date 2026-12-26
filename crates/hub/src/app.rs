@@ -343,7 +343,11 @@ pub fn serve(
                     laravel::Error::msg(format!("managed inventory: {error:#}"))
                 })?;
                 ready.listen("managed inventory", crate::managed::serve(managed_requests));
-                // The relay serves node object reads and GitHub credentials.
+                let bulk = orbit_hub_core::bulk::start(&state)
+                    .await
+                    .map_err(|error| laravel::Error::msg(format!("bulk lane: {error:#}")))?;
+                ready.listen("bulk lane", bulk);
+                // The relay serves bulk tickets and certificates and GitHub credentials.
                 let node_requests =
                     crate::objects::node_requests(&state.nats, &state.subject_prefix)
                         .await
@@ -1316,6 +1320,7 @@ mod tests {
             "DROP TABLE hub_rename".to_owned(),
             "DROP TABLE hub_rename_history".to_owned(),
             "DROP TABLE hub_nats_user".to_owned(),
+            "DROP TABLE hub_signing_key".to_owned(),
             "DROP TABLE hub_broker_handoff".to_owned(),
             "DROP TABLE hub_broker_settings".to_owned(),
             "DROP INDEX node_roles_single_nats".to_owned(),

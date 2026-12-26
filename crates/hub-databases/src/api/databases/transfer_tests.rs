@@ -205,6 +205,9 @@ async fn a_transfer_moves_the_server_and_rebinds_its_instances(app: Application)
         moves(&s),
         vec![
             pair("db", action::DATABASE_SERVER_TRANSFER_EXPORT),
+            pair("db", action::BULK_OFFER),
+            pair("db2", action::BULK_FETCH),
+            pair("db", action::BULK_RELEASE),
             pair("db2", action::DATABASE_SERVER_TRANSFER_IMPORT),
             pair("db", action::INSTANCE_CONNECTION_ENVIRONMENT),
             pair("db", action::DATABASE_SERVER_TRANSFER_RETIRE),
@@ -218,11 +221,11 @@ async fn a_transfer_moves_the_server_and_rebinds_its_instances(app: Application)
     );
     let transfer = done["input"]["transfer"].as_str().unwrap();
     assert_eq!(runs[0].params["transfer"], transfer);
-    assert_eq!(
-        runs[0].params["bucket"],
-        orbit_proto::object::out_bucket(&s.subject_prefix, "db")
-    );
-    let import = &runs[1].params;
+    let import = &runs[4].params;
+    // The source offers the archive to the one node the ticket names, and drops it once that node holds it.
+    assert_eq!(runs[2].params["ticket"], runs[1].params["ticket"]);
+    assert_eq!(import["ticket"], runs[1].params["ticket"]);
+    assert_eq!(runs[3].params["artifact"], transfer);
     assert_eq!(import["slug"], "pg");
     assert_eq!(import["address"], "10.0.0.6");
     assert_eq!(import["password"], "pg-admin-secret");
@@ -230,19 +233,14 @@ async fn a_transfer_moves_the_server_and_rebinds_its_instances(app: Application)
     assert_eq!(import["bytes"], 4096);
     assert_eq!(import["transfer"], transfer);
     assert_eq!(
-        runs[2].order,
+        runs[5].order,
         format!("{op}.instance.connection-environment.instance-{instance}")
     );
-    let set = runs[2].params["environment"]["set"].as_array().unwrap();
+    let set = runs[5].params["environment"]["set"].as_array().unwrap();
     assert_eq!(set, &vec![json!({"key": "DB_HOST", "value": "10.0.0.6"})]);
-    let endpoints = &runs[2].params["access"]["endpoints"];
+    let endpoints = &runs[5].params["access"]["endpoints"];
     assert_eq!(endpoints, &json!([{"address": "10.0.0.6", "port": 5432}]));
-    // The archive was checked and copied into the destination's in-bucket, then left both buckets.
-    let objects = s.bus.agent().unwrap().object_moves().join("\n");
-    assert!(
-        objects.contains(&format!("(kept): {transfer}")),
-        "{objects}"
-    );
+    assert!(s.bus.agent().unwrap().object_moves().is_empty());
 
     let moved = server().await;
     assert_eq!(moved.node, "db2");
@@ -377,7 +375,12 @@ async fn a_failed_import_restores_the_source(app: Application) {
         moves(&s),
         vec![
             pair("db", action::DATABASE_SERVER_TRANSFER_EXPORT),
+            pair("db", action::BULK_OFFER),
+            pair("db2", action::BULK_FETCH),
+            pair("db", action::BULK_RELEASE),
             pair("db2", action::DATABASE_SERVER_TRANSFER_IMPORT),
+            pair("db2", action::BULK_RELEASE),
+            pair("db", action::BULK_RELEASE),
             pair("db2", action::DATABASE_SERVER_TRANSFER_RETIRE),
             pair("db", action::DATABASE_SERVER_TRANSFER_RESTORE),
         ]
@@ -385,12 +388,12 @@ async fn a_failed_import_restores_the_source(app: Application) {
     let runs = s.bus.agent().unwrap().runs();
     let op = done["id"].as_str().unwrap();
     assert_eq!(
-        runs[2].order,
+        runs[7].order,
         format!("{op}.database-server.transfer-retire.rollback")
     );
-    assert_eq!(runs[2].params["transfer"], done["input"]["transfer"]);
-    assert_eq!(runs[3].params["address"], "10.0.0.5");
-    assert_eq!(runs[3].params["transfer"], done["input"]["transfer"]);
+    assert_eq!(runs[7].params["transfer"], done["input"]["transfer"]);
+    assert_eq!(runs[8].params["address"], "10.0.0.5");
+    assert_eq!(runs[8].params["transfer"], done["input"]["transfer"]);
     let back = server().await;
     assert_eq!(back.node, "db");
     assert_eq!(back.status, "active");
@@ -416,7 +419,12 @@ async fn a_refused_destination_is_never_retired(app: Application) {
         moves(&s),
         vec![
             pair("db", action::DATABASE_SERVER_TRANSFER_EXPORT),
+            pair("db", action::BULK_OFFER),
+            pair("db2", action::BULK_FETCH),
+            pair("db", action::BULK_RELEASE),
             pair("db2", action::DATABASE_SERVER_TRANSFER_IMPORT),
+            pair("db2", action::BULK_RELEASE),
+            pair("db", action::BULK_RELEASE),
             pair("db", action::DATABASE_SERVER_TRANSFER_RESTORE),
         ]
     );

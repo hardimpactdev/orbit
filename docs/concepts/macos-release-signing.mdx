@@ -182,7 +182,7 @@ Every failure maps to a stable machine-readable code and canonical non-2xx HTTP 
 | `macos_signing.signer_outdated`, `macos_signing.signer_updating` | `503` | `mini` is swapping/updating or has not yet reported a fresh Agent `runtime_version` and confirmed digest matching the target commit or a safe descendant on `main`. |
 | `macos_signing.session_unavailable`, `macos_signing.identity_unavailable` | `503` | Active `primary_user` console session or unambiguous team `9SVJ4SYB9B` Developer ID identity is unavailable on `mini` (eligible for bounded automatic recovery). |
 | `operation.timed_out` | `504` | Input staging, repeat hashing, `mini` signing order, or signed output download exceeded its timeout budget. |
-| `macos_signing.input_unavailable`, `macos_signing.output_unavailable`, `macos_signing.output_failed` | `502` | JetStream object channel read/write, CI artifact download, or local retention write failed. |
+| `macos_signing.input_unavailable`, `macos_signing.output_unavailable`, `macos_signing.output_failed` | `502` | Artifact upload or download, CI artifact download, or local retention write failed. |
 | `macos_signing.sign_failed`, `macos_signing.verify_failed` | `502` | `codesign`, `ditto`, or post-signing verification failed on `mini`. |
 | `macos_signing.bad_receipt`, `macos_signing.output_mismatch` | `502` | Agent receipt failed static policy checks, signed archive bytes disagreed with receipt or format, or retained storage failed symlink/ownership/permission verification. |
 
@@ -202,7 +202,7 @@ Every failure maps to a stable machine-readable code and canonical non-2xx HTTP 
 | Spawned Hub Operation total timeout | 1,170 seconds (990 s order + 180 s Hub output download) |
 | Automatic environmental recovery schedule (`session_unavailable` / `identity_unavailable`) | `5m`, `15m`, `30m`, then `60m` capped; up to 48 retries (~46 hours) |
 | Private retention and staging storage | `<ORBIT_DB_dir>/macos-signing-retained` and `<ORBIT_DB_dir>/macos-signing-staging` (`0700` dirs, `0600` files, all ancestors checked) |
-| Private proof HTTP route timeout | 1,770 seconds (180 s body read + 180 s input staging + 180 s out-bucket setup + 1,170 s operation + 30 s cleanup + 30 s margin) |
+| Private proof HTTP route timeout | 1,770 seconds (180 s body read + 180 s input staging + 180 s upload setup + 1,170 s operation + 30 s cleanup + 30 s margin) |
 | Private proof Ed25519 approval freshness | At most 300 seconds old and at most 30 seconds ahead of Hub UTC clock |
 | Private proof hard expiry | `2026-12-18T17:00:00Z` |
 | Cleanup delete bound per temporary object | 15 seconds (bucket TTL expires any leftover after 24 hours) |

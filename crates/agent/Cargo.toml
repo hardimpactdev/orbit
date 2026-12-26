@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 orbit-proto = { path = "../proto", features = ["egress", "macos-signing-plist"] }
 orbit-atomic-file = { path = "../atomic-file" }
+orbit-bulk = { path = "../bulk" }
 orbit-command = { path = "../command" }
 orbit-git = { path = "../git" }
 orbit-redact = { path = "../redact" }
@@ -79,6 +80,7 @@ core-foundation = "0.10"
 orbit-agent-tools = { path = "../agent-tools" }
 
 [dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false }
 orbit-core-yaml = { path = "../core-yaml" }
 axum.workspace = true
 regex.workspace = true

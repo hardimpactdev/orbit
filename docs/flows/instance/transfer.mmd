@@ -3,7 +3,7 @@ sequenceDiagram
   %% command: instance:transfer
   %% kind: instance.transfer
   %% deviation: HTTP/MCP caller with {node} body replaces CLI downtime confirmation (--force) and WireGuard access grants
-  %% deviation: Incus container export/import through the nodes' own JetStream object store buckets (source out-bucket, Gateway copy, destination in-bucket read through the Gateway relay) replaces Swamp, pinned SSH, host-checkout tar/worktree checks, .env vault push, and setup-step reruns — the container carries its checkout, .env, Processes, and dependencies
+  %% deviation: Incus container export/import over the bulk lane (staged on the source, read by the destination with a signed ticket, directly or through a relay) replaces Swamp, pinned SSH, host-checkout tar/worktree checks, .env vault push, and setup-step reruns — the container carries its checkout, .env, Processes, and dependencies
   %% deviation: Whole-action orders over NATS JetStream (instance.transfer_export, instance.transfer_import, instance.wake, route.caddy_converge, instance.destroy, instance.transfer_restore) replace Swamp child workflows and CSR signing
   %% deviation: Accepts Idempotency-Key via HTTP header (409 operation.idempotency_conflict on mismatch)
   %% deviation: production Instances move between app-prod nodes with the same orders (flavor production), carrying the live release container, the instance-{id}-shared volume and the release state in one export; old, preparation and built snapshots stay behind
@@ -81,13 +81,25 @@ sequenceDiagram
       %%> What it does:
       %%> - wakes a frozen container through the power path (power lock, memory restore, swap limits closed, marker removed), stops it (downtime starts), discards power state
       %%> - drops the address `eth0` reserves on the source's bridge: Incus refuses to import a NIC that reserves an address outside the destination's subnet or one in use there
-      %%> - exports container (`incus export --instance-only --compression zstd`, at most 16 GiB) into its out-bucket `orbit-out-{source}`, publish only
+      %%> - exports container (`incus export --instance-only --compression zstd`, at most 16 GiB) into its transfer staging folder, immutable until `bulk.release` or the ticket's end
       S-->>GW: Receipt · sha256 · bytes
-      Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
-      %%> A restart between the copy and its record finds the source copy again, and keeps a destination copy whose size and digest match.
+      Note over GW: Sign a transfer ticket<br/>this export only · source to destination · size and digest · record it
+      GW->>S: bulk.offer order<br/>orbit.agent.{source}.orders · <op>.bulk.offer.offer
+      %%> What it does:
+      %%> - checks the ticket with the pinned Hub key, admits the destination's addresses to the bulk port, and waits at the ticket's relays
+      S-->>GW: Receipt
+      GW->>D: bulk.fetch order<br/>orbit.agent.{dest}.orders · <op>.bulk.fetch.fetch
+      %%> What it does:
+      %%> - reads the export from the source over mutual TLS (LAN, then WireGuard, then a relay) with the ticket
+      %%> - syncs each 4 MiB block before its BLAKE3 checkpoint, and resumes there after a lost connection or an agent restart
+      %%> - checks SHA-256 and byte length and holds the export
+      D-->>GW: Receipt
+      GW->>S: bulk.release order<br/><op>.bulk.release.fetch
+      S-->>GW: Receipt · staged export removed
+      %%> A Gateway that restarts goes on with the recorded ticket. The bytes never pass through it.
       GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
       %%> What it does:
-      %%> - reads the export from `orbit-in-{dest}` through the Gateway's object relay (`orbit.agent.{dest}.object`), verifies SHA-256 and byte length, ensures the Instance's ACL, and imports the container
+      %%> - checks the export it holds again (`instance.transfer_archive_mismatch`), ensures the Instance's ACL, and imports the container
       D->>GW: Require a current egress snapshot including the incoming Instance
       Note over D: Persist before starting the guest or fail import and roll back
       %%> - before the first start, writes the destination's bridge gateway and stored development mail target into the egress proxy files (`90-<prefix>-runtime.conf`, `90-<prefix>-runtime.sh`, apt `90<prefix>-egress`), FrankenPHP's `trusted_proxies` and `@node_https` (from `web`), and the mail proxy services
@@ -141,15 +153,27 @@ sequenceDiagram
       %%> What it does:
       %%> - drains the `live` release: disables its Schedule timers, waits for running Schedule runs to end, and stops its Processes
       %%> - points the Instance's `upstream` at no release, so its public Routes answer `503` and no visit wakes it (downtime starts), then wakes a sleeping `live` through the power path, stops it, and clears its `boot.autostart`
-      %%> - exports into its out-bucket `orbit-out-{source}`, as one object of at most 16 GiB (`instance.transfer_too_large`): the `live` release container, the shared volume `instance-{id}-shared`, and the release state (`live` link, `.release/inventory.json`, the live release's `.release/<container>.json`)
+      %%> - exports into its transfer staging folder, as one immutable artifact of at most 16 GiB (`instance.transfer_too_large`): the `live` release container, the shared volume `instance-{id}-shared`, and the release state (`live` link, `.release/inventory.json`, the live release's `.release/<container>.json`)
       %%> - leaves every source container and the shared volume in place; `old`, `prepare-instance-{id}`, `built-*` snapshots, and the bare mirror do not move
       S-->>GW: Receipt · sha256 · bytes
-      Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
+      Note over GW: Sign a transfer ticket<br/>this export only · source to destination · size and digest · record it
+      GW->>S: bulk.offer order<br/>orbit.agent.{source}.orders · <op>.bulk.offer.offer
+      %%> What it does:
+      %%> - checks the ticket with the pinned Hub key, admits the destination's addresses to the bulk port, and waits at the ticket's relays
+      S-->>GW: Receipt
+      GW->>D: bulk.fetch order<br/>orbit.agent.{dest}.orders · <op>.bulk.fetch.fetch
+      %%> What it does:
+      %%> - reads the export from the source over mutual TLS (LAN, then WireGuard, then a relay) with the ticket
+      %%> - syncs each 4 MiB block before its BLAKE3 checkpoint, and resumes there after a lost connection or an agent restart
+      %%> - checks SHA-256 and byte length and holds the export
+      D-->>GW: Receipt
+      GW->>S: bulk.release order<br/><op>.bulk.release.fetch
+      S-->>GW: Receipt · staged export removed
       GW->>D: instance.transfer_import order (flavor: production)<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
       D->>GW: Require a current egress snapshot including the incoming Instance
       Note over D: Persist before starting the guest or fail import and roll back
       %%> What it does:
-      %%> - reads the export through the Gateway's object relay, verifies SHA-256 and byte length (`instance.transfer_archive_mismatch`), and refuses a shared volume, Instance folder, or release container it did not make (`instance.transfer_destination_exists`)
+      %%> - checks the export it holds again (`instance.transfer_archive_mismatch`), and refuses a shared volume, Instance folder, or release container it did not make (`instance.transfer_destination_exists`)
       %%> - imports `instance-{id}-shared` into the releases pool and the `live` release container into `orbit-releases`, writes `/var/lib/orbit/production/{id}/` with the `live` link, `.release/inventory.json` (with no `old`), and `.release/<container>.json`, and verifies the release's artifact digest against it
       %%> - writes the `.env` rendered for the destination node, installs the production Process units and Schedule timers disabled, starts the release, and reserves the address the destination's bridge gives it
       %%> - checks readiness: `HEAD` equals the live commit, FrankenPHP runs without PCOV or PHP Data Bridge, and `/up` or `/` answers three consecutive exact `200`s within 60 s (`deployment.not_ready`)
@@ -211,7 +235,19 @@ sequenceDiagram
       %%> - checks the web release (staging and workspace volumes, workspace and shared mounts, no Processes or Schedules of its own), then drains it as for a single-node release
       %%> - exports the release container, `instance-{id}-shared`, the writable `workspace-{id}-<short sha>` volume, and the release state as one object of at most 16 GiB
       S-->>GW: Receipt · sha256 · bytes
-      Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
+      Note over GW: Sign a transfer ticket<br/>this export only · source to destination · size and digest · record it
+      GW->>S: bulk.offer order<br/>orbit.agent.{source}.orders · <op>.bulk.offer.offer
+      %%> What it does:
+      %%> - checks the ticket with the pinned Hub key, admits the destination's addresses to the bulk port, and waits at the ticket's relays
+      S-->>GW: Receipt
+      GW->>D: bulk.fetch order<br/>orbit.agent.{dest}.orders · <op>.bulk.fetch.fetch
+      %%> What it does:
+      %%> - reads the export from the source over mutual TLS (LAN, then WireGuard, then a relay) with the ticket
+      %%> - syncs each 4 MiB block before its BLAKE3 checkpoint, and resumes there after a lost connection or an agent restart
+      %%> - checks SHA-256 and byte length and holds the export
+      D-->>GW: Receipt
+      GW->>S: bulk.release order<br/><op>.bulk.release.fetch
+      S-->>GW: Receipt · staged export removed
       GW->>W: instance.split_worker_cutover order (quiesce_previous, exposed_services)<br/><op>.instance.split-worker-cutover.worker-rebind
       %%> What it does:
       %%> - binds the worker's SSR and Nightwatch proxy devices to its address toward the destination with the same host ports, and points their LAN firewall rules at the destination only

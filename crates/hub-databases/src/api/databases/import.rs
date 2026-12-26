@@ -1,7 +1,6 @@
 //! `database:import`: the caller uploads a PostgreSQL or MySQL dump (`.sql` or gzipped) as the request body; the
-//! Gateway streams it into the server node's in-bucket `<prefix>-in-<node>` ([`crate::objects`]), which only that node
-//! reads (through the Gateway's object relay), computing its SHA-256 and size as it goes, then sends one long
-//! `database.import` order. The agent loads the dump on its own order task, keeps the order alive with progress
+//! Gateway streams it into its artifact store ([`crate::objects`]) for the server's node, which alone gets a ticket to
+//! read it, computing its SHA-256 and size as it goes, then sends one long `database.import` order. The agent loads the dump on its own order task, keeps the order alive with progress
 //! acknowledgements, and answers the load's result as the receipt. The job holds the server fence, the database and the
 //! object until the receipt arrives or the import's budget is spent; the object is deleted at the end, whatever the
 //! outcome.
@@ -9,7 +8,7 @@
 //! The Operation's result and error codes follow Orbit's `DatabaseImport::outcome`: success answers
 //! `{"exit_code": 0, "bytes_read", "tables"}`; a refusal or failure is `database.not_empty`,
 //! `database.import_login_failed`, `database.import_file_refused` or `database.import_failed`, its message ending in
-//! the `database_state`. The dump is never held whole in memory or written to the Gateway's disk.
+//! the `database_state`. The dump is never held whole in memory, and the node writes it to no disk.
 
 use crate::operations::JobError;
 
@@ -200,10 +199,16 @@ pub(super) async fn import(
     };
     let import = uuid::Uuid::new_v4().simple().to_string();
     let object = format!("{import}{}", if gzip { ".sql.gz" } else { ".sql" });
-    let bucket = orbit_proto::object::in_bucket(&state.subject_prefix, &server.node);
-    if let Err(err) = crate::objects::put_for_node(&state, &server.node, &object, &mut upload).await
+    if let Err(err) = crate::objects::put_for_node(
+        &state,
+        &server.node,
+        &object,
+        orbit_bulk::ticket::Kind::DatabaseDump,
+        &mut upload,
+        DUMP_MAX,
+    )
+    .await
     {
-        // A partial object went with the failed put, or leaves with the bucket's age limit.
         return Err(if upload.too_large {
             too_large()
         } else if upload.failed {
@@ -213,7 +218,7 @@ pub(super) async fn import(
         });
     }
     let (size, sha256) = (upload.size, upload.sha256_hex());
-    let dump = json!({"bucket": bucket, "name": object, "size": size, "sha256": sha256});
+    let dump = json!({"name": object, "size": size, "sha256": sha256});
     params["import"] = json!(import);
     params["dump"] = dump.clone();
     let input = json!({

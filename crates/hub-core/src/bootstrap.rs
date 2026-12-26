@@ -189,6 +189,9 @@ impl SshBootstrap {
             .map(serde_json::to_vec)
             .transpose()
             .map_err(|error| format!("encode WireGuard peer input: {error}"))?;
+        let hub_public_key = crate::db::hub_key::public_key()
+            .await
+            .map_err(|error| format!("read the Hub's signing key: {error}"))?;
         let host_key = ssh::scan(&endpoint, &target.ssh_host_fingerprint, deadline).await?;
         let script = script(&Script {
             settings: &self.settings,
@@ -198,6 +201,7 @@ impl SshBootstrap {
             seed_len: nats_seed.len(),
             wireguard_len: wg_bytes.as_ref().map(Vec::len),
             gateway_epoch: chrono::Utc::now().timestamp(),
+            hub_public_key: &hub_public_key,
         });
         let mut sends = vec![
             (SEND_CREDENTIALS, Payload::Bytes(nats_seed.as_bytes())),
@@ -370,6 +374,8 @@ pub struct Script<'a> {
     pub wireguard_len: Option<usize>,
     /// Gateway UTC Unix timestamp at SSH bootstrap start, used for the read-only host clock check.
     pub gateway_epoch: i64,
+    /// The Hub's ed25519 public key, which the node pins.
+    pub hub_public_key: &'a str,
 }
 
 /// POSIX shell helpers ported from `apps/agent/src/commands/node_bootstrap.rs` and `os_release.rs`
@@ -525,8 +531,12 @@ pub fn script(s: &Script) -> String {
     let firewall_ports =
         serde_json::to_string(&s.settings.firewall_ports).expect("transport ports serialize");
     let mut env = format!(
-        "ORBIT_FIREWALL_PORTS='{firewall_ports}'\nORBIT_NATS_URL={}\nORBIT_NODE={}\nORBIT_SUBJECT_PREFIX={}\nORBIT_NATS_CREDENTIALS=/etc/{p}/nats.nkey\nORBIT_NAME_PREFIX={p}\nORBIT_AGENT_UNIT={p}-agent.service",
-        s.settings.agent_nats_url, s.target.name, s.settings.subject_prefix,
+        "ORBIT_FIREWALL_PORTS='{firewall_ports}'\nORBIT_NATS_URL={}\nORBIT_NODE={}\nORBIT_SUBJECT_PREFIX={}\nORBIT_NATS_CREDENTIALS=/etc/{p}/nats.nkey\nORBIT_NAME_PREFIX={p}\nORBIT_AGENT_UNIT={p}-agent.service\n{key_var}={hub_key}",
+        s.settings.agent_nats_url,
+        s.target.name,
+        s.settings.subject_prefix,
+        key_var = orbit_proto::bulk::HUB_KEY_VAR,
+        hub_key = s.hub_public_key,
     );
     if let Some(iface) = &s.settings.wireguard_interface {
         env.push_str(&format!("\nORBIT_WIREGUARD_INTERFACE={iface}"));
@@ -812,6 +822,7 @@ mod tests {
             seed_len: 58,
             wireguard_len: None,
             gateway_epoch: 1_765_800_000,
+            hub_public_key: "HUB-KEY",
         })
     }
 
@@ -857,6 +868,7 @@ mod tests {
             seed_len: 58,
             wireguard_len: None,
             gateway_epoch: 1_765_800_000,
+            hub_public_key: "HUB-KEY",
         });
         assert!(s.contains("ORBIT_NATS_URL=tls://10.8.0.1:4323\n"));
         assert!(
@@ -898,10 +910,10 @@ mod tests {
         assert!(!s.contains("-runtime"));
         assert!(s.contains("EnvironmentFile=/etc/orbit-alt/agent.env"));
         assert!(s.contains(
-            "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_SUBJECT_PREFIX=alt\nORBIT_NATS_CREDENTIALS=/etc/orbit-alt/nats.nkey\nORBIT_NAME_PREFIX=orbit-alt\nORBIT_AGENT_UNIT=orbit-alt-agent.service'"
+            "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_SUBJECT_PREFIX=alt\nORBIT_NATS_CREDENTIALS=/etc/orbit-alt/nats.nkey\nORBIT_NAME_PREFIX=orbit-alt\nORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_HUB_PUBLIC_KEY=HUB-KEY'"
         ));
         assert!(s.contains(
-            r#"ORBIT_FIREWALL_PORTS='\''{"nats":4222,"agent_nats":4222,"realtime":null,"wireguard":51820}'\''"#
+            r#"ORBIT_FIREWALL_PORTS='\''{"nats":4222,"agent_nats":4222,"realtime":null,"wireguard":51820,"bulk":4460}'\''"#
         ));
         assert!(s.contains(
             r#"put "/var/lib/$p/agent/role-settings.json" 0600 '{"caddy_http_port":8080,"caddy_https_port":8443}'"#
@@ -1215,7 +1227,7 @@ mod tests {
         let mut t = target();
         t.instance_proxy = Some("http://10.253.0.1:3128".into());
         assert!(render_for(&t).contains(
-            "ORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_INSTANCE_PROXY=http://10.253.0.1:3128'"
+            "ORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_HUB_PUBLIC_KEY=HUB-KEY\nORBIT_INSTANCE_PROXY=http://10.253.0.1:3128'"
         ));
     }
 
@@ -1231,9 +1243,10 @@ mod tests {
             seed_len: 58,
             wireguard_len: Some(123),
             gateway_epoch: 1_765_800_000,
+            hub_public_key: "HUB-KEY",
         });
         assert!(out.contains(
-            "ORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_WIREGUARD_INTERFACE=orbit'"
+            "ORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_HUB_PUBLIC_KEY=HUB-KEY\nORBIT_WIREGUARD_INTERFACE=orbit'"
         ));
         assert!(out.contains(
             "echo orbit:send-wireguard\n  head -c 123 | dd of=\"$wg_tmp\" oflag=nofollow status=none"

@@ -1,5 +1,6 @@
 //! Task publication services exposed only through the typed extension Host.
 
+use orbit_bulk::ticket::Kind;
 use orbit_extension::{HostResult, PublishedPullRequest, Refusal, ReviewedPullRequest};
 use orbit_proto::{
     action,
@@ -160,10 +161,18 @@ pub(crate) async fn export(state: &AppState, id: i64, commit: Commit) -> HostRes
     operations::require_online(state, &target.node)
         .await
         .map_err(node_failure)?;
-    objects::ensure_out_bucket(state, &target.node)
-        .await
-        .map_err(|_| failure())?;
     let object = Uuid::new_v4();
+    let name = object.to_string();
+    objects::expect_upload(
+        state,
+        &target.node,
+        &name,
+        Kind::TaskBundle,
+        MAX_BUNDLE_BYTES,
+        false,
+    )
+    .await
+    .map_err(|_| failure())?;
     let result = operations::send_action(
         state,
         &target.node,
@@ -175,7 +184,6 @@ pub(crate) async fn export(state: &AppState, id: i64, commit: Commit) -> HostRes
         }),
     )
     .await;
-    let name = object.to_string();
     if let Err(error) = result {
         objects::delete(state, objects::Place::Out(&target.node), &name).await;
         return Err(node_failure(error));

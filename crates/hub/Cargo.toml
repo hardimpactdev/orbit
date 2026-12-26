@@ -10,6 +10,7 @@ name = "orbit-hub"
 path = "src/main.rs"
 
 [dependencies]
+orbit-bulk = { path = "../bulk" }
 orbit-hub-core = { path = "../hub-core" }
 orbit-hub-routes = { path = "../hub-routes" }
 orbit-hub-processes = { path = "../hub-processes" }

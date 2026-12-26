@@ -12,7 +12,7 @@ cases:
     batch: fresh-fleet
     covers:
       - "POST /api/v1/seed-archives refuses an empty body with 422 validation.failed"
-      - "POST /api/v1/seed-archives refuses non-archive bytes before writing to JetStream object storage"
+      - "POST /api/v1/seed-archives refuses non-archive bytes before writing to the artifact store"
     summary: Empty and plain-text uploads are refused with 422 validation.failed.
     act:
       - api:

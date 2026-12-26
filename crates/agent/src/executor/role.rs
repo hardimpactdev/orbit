@@ -265,6 +265,7 @@ pub fn seed_role_settings_if_missing(
 /// `dns` goes through its orbit-dns install ([`roles::dns::apply`]), never the step runner: with no `"dns"` pin (the
 /// Gateway's enrollment sends none) it starts nothing and the role is recorded; the Technician never serves port 53.
 pub fn add(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    super::bulk::pin_hub_key(ctx, params)?;
     add_with(ctx, params, super::firewall::sync)
 }
 

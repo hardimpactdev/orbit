@@ -2320,7 +2320,7 @@ async fn delete_staged_object_bounded(state: &AppState, node: &str, name: &str) 
         tracing::warn!(
             object = name,
             timeout_secs = OBJECT_CLEANUP_TIMEOUT.as_secs(),
-            "timed out deleting staged iOS input object; it will expire by bucket max_age"
+            "timed out deleting staged iOS input object; it will expire in a day"
         );
     }
 }
@@ -2786,10 +2786,11 @@ where
         let mut cursor = std::io::Cursor::new(extracted.payload);
         let put_result = tokio::time::timeout(
             TRANSFER_TIMEOUT,
-            objects::put_verified_for_node(
+            objects::put_for_node(
                 ctx.gateway,
                 ctx.target_node,
                 object_key.as_str(),
+                orbit_bulk::ticket::Kind::IosDelivery,
                 &mut cursor,
                 ctx.max_inner_bytes,
             ),
@@ -2810,7 +2811,7 @@ where
                     commit = %ctx.input.source_commit,
                     delay_secs = delay.as_secs(),
                     message = %msg,
-                    "transient failure staging CI iOS unsigned ZIP into delivery host object bucket; backing off"
+                    "transient failure staging CI iOS unsigned ZIP for the delivery host; backing off"
                 );
                 let _ = record_operation_transient(
                     ctx.operation_id,
@@ -2829,7 +2830,7 @@ where
                 staging_guard.disarm();
                 drop(claim);
                 let msg = format!(
-                    "timed out staging CI iOS unsigned ZIP into {} object bucket after {}s",
+                    "timed out staging CI iOS unsigned ZIP for {} after {}s",
                     ctx.target_node,
                     TRANSFER_TIMEOUT.as_secs()
                 );

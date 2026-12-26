@@ -957,6 +957,7 @@ async fn whoami(state: Inject<AppState>, caller: Option<Extension<access::Caller
         "online": state.presence.is_online(&n.name),
         "nats_url": state.broker.agent_url(),
         "subject_prefix": state.subject_prefix.as_ref(),
+        "hub_public_key": db::hub_key::public_key().await?,
     })))
 }
 
@@ -1058,6 +1059,7 @@ async fn self_enroll(
             "agent": updated.agent,
             "nats_url": state.broker.agent_url(),
             "subject_prefix": state.subject_prefix.as_ref(),
+            "hub_public_key": db::hub_key::public_key().await?,
         }),
         &nats_seed,
     ))

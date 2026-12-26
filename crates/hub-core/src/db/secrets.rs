@@ -36,6 +36,7 @@ const CORE_TABLES: &[EncryptedTable] = &[
     EncryptedTable::new("github_personal_tokens", &[Text("token")]),
     EncryptedTable::new("github_oauth_states", &[Text("pkce_verifier")]),
     EncryptedTable::new("fleet_ca", &[Text("private_key")]),
+    EncryptedTable::new("hub_signing_key", &[Text("private_key")]),
     EncryptedTable::new("node_pki", &[Text("private_key")]),
     EncryptedTable::new("project_schedules", &[Json("spec")]),
     EncryptedTable::new("apt_repositories", &[Json("auth")]),

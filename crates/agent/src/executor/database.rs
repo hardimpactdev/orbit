@@ -1,14 +1,14 @@
-//! Connects database actions to the node's bridge, firewall policy and object store.
+//! Connects database actions to the node's bridge, firewall policy and bulk lane.
 
-use std::io::Write as _;
 use std::net::Ipv4Addr;
-use std::path::Path;
 
-use orbit_agent_database::{LanListener, Settings, import::ImportNode};
+use orbit_agent_database::import::{Download, ImportNode};
+use orbit_agent_database::{LanListener, Settings};
+use orbit_bulk::staging::Stored;
+use orbit_bulk::{Error, code};
 use orbit_firewall::policy::LanDatabase;
 use orbit_proto::ActionError;
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 
 use super::{Context, firewall, roles::access};
 
@@ -46,67 +46,56 @@ fn set_lan(
     firewall::set_lan_database(&ctx.roles, slug, listener).map(|bound| bound.map(|at| at.address))
 }
 
-/// `database_server.transfer_export`: the archive goes into this node's out-bucket `bucket` (publish only), which the
-/// Gateway made, as object `transfer`.
+/// `database_server.transfer_export`: the archive is staged as artifact `transfer` for the destination.
 pub fn server_transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let bucket = params["bucket"].as_str().unwrap_or_default();
-    if bucket != orbit_proto::object::out_bucket(&ctx.subject_prefix, &ctx.node) {
-        return Err("params.bucket is not this node's out-bucket".into());
-    }
+    let lane = super::bulk::lane(ctx)?;
     let transfer = params["transfer"].as_str().unwrap_or_default();
-    let nats = ctx
-        .nats
-        .as_ref()
-        .ok_or("NATS is not available on this agent")?;
-    orbit_agent_database::server_transfer_export(&settings(ctx), params, |file| {
-        nats.runtime.block_on(async {
-            let mut reader = tokio::fs::File::open(file)
-                .await
-                .map_err(|e| format!("open the volume archive: {e}"))?;
-            let js = async_nats::jetstream::new(nats.client.clone());
-            tokio::time::timeout(
-                orbit_proto::database_limits::SERVER_TRANSFER,
-                orbit_proto::object::write(
-                    &js,
-                    bucket,
-                    transfer,
-                    &mut reader,
-                    orbit_proto::database_limits::SERVER_TRANSFER_BYTES,
-                ),
-            )
-            .await
-            .map_err(|_| "database.server_transfer_send_failed: the upload exceeded its deadline")?
-            .map(drop)
-            .map_err(|e| format!("database.server_transfer_send_failed: {e}"))
+    orbit_agent_database::server_transfer_export(&settings(ctx), params, |archive| {
+        lane.stage(
+            transfer,
+            orbit_proto::database_limits::SERVER_TRANSFER_BYTES,
+            |file| archive(file).map_err(Error::Local),
+        )
+        .map_err(|e| match e {
+            Error::Local(message) => message,
+            e if e.code() == Some(code::TOO_LARGE) => {
+                format!("database.server_transfer_too_large: {e}")
+            }
+            e => e.to_string(),
         })
     })
 }
 
-/// `database_server.transfer_import`: the archive comes from this node's in-bucket through the Gateway's object relay.
+/// `database_server.transfer_import`: the archive comes from the source with the Gateway's `ticket`.
 pub fn server_transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let nats = ctx
-        .nats
-        .as_ref()
-        .ok_or("NATS is not available on this agent")?;
-    let transfer = params["transfer"].as_str().unwrap_or_default();
-    orbit_agent_database::server_transfer_import(
+    let lane = super::bulk::lane(ctx)?;
+    let text = |name: &str| params[name].as_str().unwrap_or_default().to_owned();
+    let expected = Stored {
+        sha256: text("sha256"),
+        bytes: params["bytes"].as_u64().unwrap_or_default(),
+    };
+    let imported = orbit_agent_database::server_transfer_import(
         &settings(ctx),
         params,
-        |file| {
-            nats.runtime.block_on(async {
-                tokio::time::timeout(
-                    orbit_proto::database_limits::SERVER_TRANSFER,
-                    receive(ctx, &nats.client, transfer, file),
-                )
-                .await
-                .map_err(|_| {
-                    "database.server_transfer_receive_failed: the download exceeded its deadline"
-                })?
+        || {
+            lane.receive(
+                &text("ticket"),
+                &expected,
+                orbit_proto::database_limits::SERVER_TRANSFER,
+            )
+            .map(|file| (file, expected.clone()))
+            .map_err(|e| match e.code() {
+                Some(code::DIGEST_MISMATCH | code::WRONG_ARTIFACT) => {
+                    format!("database.server_transfer_archive_mismatch: {e}")
+                }
+                _ => format!("database.server_transfer_receive_failed: {e}"),
             })
         },
         || access::bridge_gateway(&ctx.roles),
         |slug, listener| set_lan(ctx, slug, listener),
-    )
+    );
+    lane.discard(&text("transfer"));
+    imported
 }
 
 /// The node refusals of `database_server.transfer_import` the Gateway and its clients branch on: a slug the node already
@@ -145,51 +134,20 @@ pub fn server_transfer_restore(ctx: &Context, params: &Value) -> Result<Value, S
     )
 }
 
-/// Reads object `transfer` through the Gateway's object relay into the new private file `file`, at most
-/// [`orbit_proto::database_limits::SERVER_TRANSFER_BYTES`], and answers its SHA-256 and size.
-async fn receive(
-    ctx: &Context,
-    client: &async_nats::Client,
-    transfer: &str,
-    file: &Path,
-) -> Result<(String, u64), String> {
-    let mut object =
-        orbit_proto::object::Reader::new(client.clone(), &ctx.subject_prefix, &ctx.node, transfer);
-    let mut out = orbit_agent_database::server::private_file(file)
-        .map_err(|e| format!("create {}: {e}", file.display()))?;
-    let mut hash = Sha256::new();
-    let mut bytes = 0u64;
-    while let Some(chunk) = object
-        .next()
-        .await
-        .map_err(|e| format!("database.server_transfer_receive_failed: {e}"))?
-    {
-        bytes += chunk.len() as u64;
-        if bytes > orbit_proto::database_limits::SERVER_TRANSFER_BYTES {
-            return Err(
-                "database.server_transfer_archive_mismatch: the archive is longer than sent".into(),
-            );
-        }
-        hash.update(&chunk);
-        out.write_all(&chunk)
-            .map_err(|e| format!("write the volume archive: {e}"))?;
-    }
-    out.sync_all()
-        .map_err(|e| format!("write the volume archive: {e}"))?;
-    let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    Ok((digest, bytes))
-}
-
 pub fn import(ctx: &Context, params: &Value) -> Result<Value, String> {
-    orbit_agent_database::import::import(
-        &ImportNode {
-            nats: ctx.nats.as_ref().map(|nats| (&nats.client, &nats.runtime)),
-            subject_prefix: &ctx.subject_prefix,
-            node: &ctx.node,
-            postgres_port: ctx.roles.postgres_port,
-        },
-        params,
-    )
+    let download = ctx.lane.as_ref().map(|lane| {
+        let lane = std::sync::Arc::clone(lane);
+        let download: Download = std::sync::Arc::new(move |name, dump, sink| {
+            lane.stream(name, dump, orbit_proto::database_limits::IMPORT_LOAD, sink)
+                .map_err(|e| e.to_string())
+        });
+        download
+    });
+    let node = ImportNode {
+        download,
+        postgres_port: ctx.roles.postgres_port,
+    };
+    orbit_agent_database::import::import(&node, params)
 }
 
 #[cfg(test)]

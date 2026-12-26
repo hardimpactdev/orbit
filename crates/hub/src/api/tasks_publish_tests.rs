@@ -20,8 +20,8 @@ use orbit_hub_projects::github::actions::observe::{ActionsObserver, ORBIT};
 use orbit_proto::{
     ActionError, action,
     conn::{Event, Observation, ReceiptFile},
-    instance_publish::{Export, HEAD_DRIFT, MAX_BUNDLE_BYTES, TaskCheckout},
-    object, rpc,
+    instance_publish::{Export, HEAD_DRIFT, TaskCheckout},
+    rpc,
 };
 use serde_json::{Value, json};
 
@@ -132,7 +132,7 @@ impl Git {
 
     fn order(
         &self,
-        nats: &async_nats::Client,
+        store: &crate::objects::Store,
         kind: &str,
         params: &Value,
     ) -> Result<Value, ActionError> {
@@ -188,24 +188,7 @@ impl Git {
                     ],
                 );
                 let bytes = std::fs::read(bundle).unwrap();
-                let js = async_nats::jetstream::new(nats.clone());
-                let bucket = object::out_bucket(orbit_proto::DEFAULT_SUBJECT_PREFIX, NODE);
-                let runtime = tokio::runtime::Handle::current();
-                std::thread::spawn(move || {
-                    runtime.block_on(async move {
-                        object::write(
-                            &js,
-                            &bucket,
-                            &export.object.to_string(),
-                            &mut bytes.as_slice(),
-                            MAX_BUNDLE_BYTES,
-                        )
-                        .await
-                        .unwrap();
-                    })
-                })
-                .join()
-                .unwrap();
+                store.uploaded(NODE, &export.object.to_string(), &bytes);
                 Ok(Value::Null)
             }
             action::INSTANCE_TASK_VERIFY => {
@@ -571,9 +554,9 @@ async fn live_nats_tasks_publication_publishes_the_checked_draft_before_review()
             state.task_git_remote = Some(git.remote.clone());
             state.nats = nats.clone();
             let agent = bus::fake::Agent::new({
-                let nats = nats.clone();
+                let store = state.artifacts.clone();
                 let git = Arc::clone(&git);
-                move |kind, params| git.order(&nats, kind, params)
+                move |kind, params| git.order(&store, kind, params)
             });
             state.bus =
                 Arc::new(bus::Bus::new(nats.clone(), &state.subject_prefix).with_agent(agent));
@@ -582,10 +565,6 @@ async fn live_nats_tasks_publication_publishes_the_checked_draft_before_review()
     app.scope(async || {
         let (s, project) = ready(&app).await;
         s.bus.setup().await.unwrap();
-        let state = app.resolve::<AppState>().await;
-        crate::objects::bucket(&state.nats, object::out_bucket(&state.subject_prefix, NODE))
-            .await
-            .unwrap();
         let now = chrono::Utc::now();
         db::insert_node(NODE, "10.44.0.42", &["app-dev".into()], now)
             .await

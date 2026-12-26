@@ -100,7 +100,18 @@ The Gateway and every agent meet on one NATS server, which admits no anonymous c
 - A node pulls and acknowledges only its own orders, publishes only its own receipts, and puts only its own presence and node state keys. It cannot read another node's orders or speak for another node.
 - A removed node, or a node whose credentials were replaced, is refused when its session ends, within an hour.
 
-Files that move between nodes (Instance transfer exports, seed archives and database dumps) go through two buckets per node that the Gateway makes. A node writes its exports into its own out-bucket and can only add to it. It reads what the Gateway put in its own in-bucket only by asking the Gateway, which answers on that node's private reply subject. A node has no NATS read access to any stored file, not even its own: NATS sends a read's answer wherever the request asks, so a node that could read stored bytes could send them to another node's subjects. No node can make, change or empty a bucket, or reach another node's files.
+A node has no NATS access to any stored file: files take the bulk lane below.
+
+### Files between nodes
+
+Files that move between nodes or between a node and the Hub (Instance and database server exports, seed archives, database dumps, task bundles, signing and iOS archives) never pass through NATS. They take the bulk lane: TCP with mutual TLS under the Fleet Root CA.
+
+- **Tickets.** The Hub signs a ticket with its ed25519 key for each file: its name, source, destination, direction, size limit, SHA-256 when known, and an end three hours later. Both ends and the relay check it with the Hub's public key, which each node pins at enrollment or at its first converge, before they read or write a byte. A node that pinned one key refuses a converge that names another.
+- **Certificates.** A node makes a key in memory and asks the Hub on its own NATS subject to certify it for a day. The certificate names the node, so a ticket is of no use to another one.
+- **Between two nodes.** The source stages the file, immutable. The destination dials the source's LAN address, then its WireGuard address, and then meets it at a relay from `ORBIT_BULK_RELAYS`. The source's firewall admits only that destination to port 4460, and only while the ticket is offered.
+- **Between a node and the Hub.** The Hub keeps the file in `artifacts` beside its database and serves it on port 4461 (`ORBIT_BULK_LISTEN`, `ORBIT_BULK_ENDPOINT`). A node gets a ticket only for a file the Hub keeps for it or expects from it. A signed macOS archive can be written once: its name is used up by the first upload.
+- **Resuming.** Files move in blocks of 4 MiB. The receiver syncs a block to disk before it records the block's BLAKE3 digest, and goes on after the last recorded block when the connection breaks or its agent restarts. It checks the SHA-256 of the whole file before anything uses it.
+- **The relay.** `orbit-bulk-relay` is a service of its own on port 4462. It copies encrypted bytes between the two ends of a ticket, writes none of them to disk, and does not need the Hub while it runs.
 
 Each order's params travel sealed to the node's seal key: an X25519 key pair the agent makes the first time it starts (`/var/lib/orbit/agent/seal.key`, root only). Its first presence put reports the public half and the Gateway records it once. Database passwords, websocket app secrets and every other param are never plain text on NATS, and a sealed order opens only for the node, kind, order and expiry it was made for. To replace a lost seal key, call [`node:credentials`](/api/node/credentials); the node's next presence put records its new key.
 

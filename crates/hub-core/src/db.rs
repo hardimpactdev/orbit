@@ -26,6 +26,7 @@ pub mod extensions;
 pub mod firewall;
 pub mod github;
 pub mod github_auth;
+pub mod hub_key;
 pub mod hub_names;
 pub mod hub_rename;
 pub mod idempotency;

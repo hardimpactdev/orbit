@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane O icon=database pill=stores tone=green
   %% lane A icon=server pill=executes tone=amber
   %% lane PG icon=database pill=target tone=purple
-  %% deviation: HTTP / MCP caller uploads dump in HTTP body streamed to JetStream object store instead of --file=PATH owned by node SSH user — eliminates host-file path checks and SSH file staging
+  %% deviation: HTTP / MCP caller uploads dump in HTTP body streamed to the Gateway's artifact store instead of --file=PATH owned by node SSH user — eliminates host-file path checks and SSH file staging
   participant C as HTTP / MCP<br/>API · MCP tools
   %% deviation: plain orbit-gateway and one long JetStream database.import order dialing server private address replace docker.container.read and database.dump.load.* (ADR 0271)
   participant G as Gateway<br/>orbit-gateway
@@ -34,7 +34,7 @@ sequenceDiagram
   else admitted
     G->>O: Stream body as {import}.sql[.gz]<br/>sniff gzip · count bytes · SHA-256
     %%> What it does:
-    %%> - streams chunks straight into the server node's in-bucket `orbit-in-{node}` without buffering whole in memory or writing to disk
+    %%> - streams the body into the Gateway's artifact store for the server's node, a file only that node gets a ticket for, without buffering it whole in memory
     alt upload or store fails
       G->>O: Delete partial object
       G--xC: Error reply<br/>400 · 413 · 503
@@ -47,14 +47,14 @@ sequenceDiagram
       %%> - HTTP `202 Accepted` with the Operation record; poll `operation:show` until terminal
       G->>A: Order database.import<br/>&lt;op&gt;.database.import.0 on orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes one sealed JetStream order with `driver`, `import`, server private `address`, `port`, owner login, and `dump` metadata (`bucket`, `name`, `size`, `sha256`) (62-minute budget)
+      %%> - publishes one sealed JetStream order with `driver`, `import`, server private `address`, `port`, owner login, and `dump` metadata (`name`, `size`, `sha256`) (62-minute budget)
       %%> - the agent runs it on its own order task and sends a progress acknowledgement every 10 s, so the order is never sent again while it loads and other orders on the node keep running
       A->>PG: Verify login, identity and emptiness<br/>PG: owner & OID · MySQL TLS: UUID & sql_mode
       %%> Checks:
       %%> - PostgreSQL: proves unprivileged database ownership, records `oid:postmaster_start` binding, and confirms zero relations outside system schemas (`database.not_empty`)
       %%> - MySQL (TLS required): proves `CURRENT_USER()` matches `'<owner>@%'`, `DATABASE()` matches, zero global privileges, roles or grants on the `mysql` schema, records `@@server_uuid`, `@@max_allowed_packet`, and `@@SESSION.sql_mode`, and confirms zero tables/views (`database.not_empty`)
-      %%> - opens the dump object through the Gateway's object relay (`orbit.agent.{node}.object`), which answers only on the node's own inbox; a missing object is `database.import_file_refused`
-      A->>O: Stream dump through the Gateway relay into the statement splitter<br/>gunzip · verify size and SHA-256
+      %%> - asks the Gateway for a ticket to the dump and reads it over the bulk lane; a missing dump is `database.import_file_refused`
+      A->>O: Stream dump over the bulk lane into the statement splitter<br/>gunzip · verify size and SHA-256
       A->>PG: Load statements<br/>PG: 1 tx + COPY · MySQL: DELIMITER + sql_mode
       %%> Rules:
       %%> - 3,600 s hard limit including rollback/recount; never shells out to `psql` or `mysql`

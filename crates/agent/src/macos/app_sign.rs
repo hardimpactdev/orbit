@@ -60,11 +60,9 @@ use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -288,57 +286,35 @@ impl ToolRunner for SystemToolRunner {
     }
 }
 
-/// Shared NATS JetStream object channels for `macos.app_sign` (in-bucket read, out-bucket write).
+/// The Hub's artifact store as `macos.app_sign` uses it: read the input, write the signed output once.
 pub(crate) trait ObjectChannel {
     /// Returns the out-bucket name (`<prefix>-out-<node>`) reported in the receipt.
     fn out_bucket(&self) -> String;
 
-    /// Streams `object` from `<prefix>-in-<node>` into `dest`, capping at `limit` bytes, returning
+    /// Downloads `object`, which the Hub keeps for this node, into `dest`, capping at `limit` bytes, returning
     /// `(bytes_written, sha256_hex)`.
     fn download(&self, object: &str, dest: &Path, limit: u64) -> Result<(u64, String), String>;
 
-    /// Streams `src` into `<prefix>-out-<node>` under `object`, capping at `limit` bytes, returning
+    /// Uploads `src` to the Hub under `object`, capping at `limit` bytes, returning
     /// `(bytes_written, sha256_hex)`.
     fn upload(&self, object: &str, src: &Path, limit: u64) -> Result<(u64, String), String>;
 }
 
-/// Synchronous file adapter for `orbit_proto::object::write_once` without requiring `tokio`'s `fs`
-/// feature.
-struct SyncFileReader(File);
-
-impl tokio::io::AsyncRead for SyncFileReader {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        _cx: &mut TaskContext<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let slice = buf.initialize_unfilled();
-        match self.0.read(slice) {
-            Ok(n) => {
-                buf.advance(n);
-                Poll::Ready(Ok(()))
-            }
-            Err(err) => Poll::Ready(Err(err)),
-        }
-    }
-}
-
-/// Real JetStream object channel bridging the blocking order thread to NATS in/out buckets.
-pub(crate) struct JetStreamObjectChannel {
-    pub(crate) client: async_nats::Client,
-    pub(crate) runtime: tokio::runtime::Handle,
+/// The Hub's artifact store over the bulk lane, for the blocking order thread.
+pub(crate) struct LaneObjectChannel {
+    pub(crate) lane: std::sync::Arc<orbit_agent::lane::Lane>,
     pub(crate) prefix: String,
     pub(crate) node: String,
 }
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<JetStreamObjectChannel>();
+    assert_send_sync::<LaneObjectChannel>();
     assert_send_sync::<SystemToolRunner>();
     assert_send_sync::<RunControls>();
 };
 
-impl ObjectChannel for JetStreamObjectChannel {
+impl ObjectChannel for LaneObjectChannel {
     fn out_bucket(&self) -> String {
         object::out_bucket(&self.prefix, &self.node)
     }
@@ -351,44 +327,22 @@ impl ObjectChannel for JetStreamObjectChannel {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(dest)
             .map_err(|_| "failed to create local input archive file".to_owned())?;
-        let mut reader = object::Reader::new(self.client.clone(), &self.prefix, &self.node, name);
-        let mut hasher = Sha256::new();
-        let mut total = 0u64;
-        self.runtime.block_on(async {
-            tokio::time::timeout(TRANSFER_TIMEOUT, async {
-                while let Some(chunk) = reader
-                    .next()
-                    .await
-                    .map_err(|_| "failed to read input archive from object relay".to_owned())?
-                {
-                    total = total
-                        .checked_add(chunk.len() as u64)
-                        .ok_or_else(|| "input archive size overflow".to_owned())?;
-                    if total > limit {
-                        return Err(format!("input archive exceeded limit of {limit} bytes"));
-                    }
-                    hasher.update(&chunk);
-                    out.write_all(&chunk)
-                        .map_err(|_| "failed to write local input archive".to_owned())?;
-                }
-                Ok::<(), String>(())
-            })
-            .await
-            .map_err(|_| "input archive download timed out".to_owned())?
-        })?;
-        out.sync_all()
-            .map_err(|_| "failed to sync local input archive".to_owned())?;
-        Ok((total, hex_digest(&hasher.finalize())))
+        let (path, received) = self
+            .lane
+            .download(name, limit, TRANSFER_TIMEOUT)
+            .map_err(|e| format!("failed to download the input archive: {e}"))?;
+        let copied = File::open(path)
+            .and_then(|mut file| io::copy(&mut file, &mut out))
+            .and_then(|bytes| out.sync_all().map(|()| bytes));
+        self.lane.discard(name);
+        match copied {
+            Ok(bytes) if bytes == received.bytes => Ok((received.bytes, received.sha256)),
+            _ => Err("failed to write local input archive".into()),
+        }
     }
 
     fn upload(&self, name: &str, src: &Path, limit: u64) -> Result<(u64, String), String> {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(src)
-            .map_err(|_| "failed to open signed archive before upload".to_owned())?;
-        let meta = file
-            .metadata()
+        let meta = fs::symlink_metadata(src)
             .map_err(|_| "failed to stat signed archive before upload".to_owned())?;
         if !meta.file_type().is_file() {
             return Err("signed archive is not a regular file".into());
@@ -399,21 +353,11 @@ impl ObjectChannel for JetStreamObjectChannel {
                 meta.len()
             ));
         }
-        let mut reader = SyncFileReader(file);
-        let js = async_nats::jetstream::new(self.client.clone());
-        let bucket = self.out_bucket();
-        let written = self.runtime.block_on(async {
-            tokio::time::timeout(
-                TRANSFER_TIMEOUT,
-                object::write_once(&js, &bucket, name, &mut reader, limit),
-            )
-            .await
-            .map_err(|_| "signed archive upload timed out".to_owned())?
-            .map_err(|_| {
-                "signed archive upload failed (output key conflict or transport error; send a fresh signing order)".to_owned()
-            })
-        })?;
-        Ok((written.bytes, written.sha256))
+        // The Hub takes one upload under this name, ever.
+        self.lane
+            .upload(name, src, limit, TRANSFER_TIMEOUT)
+            .map(|stored| (stored.bytes, stored.sha256))
+            .map_err(|e| format!("signed archive upload failed (send a fresh signing order): {e}"))
     }
 }
 

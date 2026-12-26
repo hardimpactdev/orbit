@@ -29,6 +29,7 @@ pub mod docker;
 #[cfg(feature = "egress")]
 pub mod egress;
 pub use development_mail::{DevelopmentMail, MAILPIT_SMTP_PORT, MAILPIT_UI, MailTarget};
+pub mod bulk;
 pub mod firewall;
 pub mod github_credentials;
 pub mod health_check;
@@ -461,6 +462,14 @@ pub const INGRESS_CUTOVER_TIMEOUT: std::time::Duration = std::time::Duration::fr
 pub mod action {
     /// Answers with the hostname and uptimes.
     pub const PING: &str = "ping";
+    /// Params [`super::bulk::Offer`]. The node serves a staged artifact to the destination its ticket names, directly and
+    /// at the ticket's relays, until the ticket expires or [`BULK_RELEASE`].
+    pub const BULK_OFFER: &str = "bulk.offer";
+    /// Params [`super::bulk::Fetch`]. The node reads the artifact its ticket names from the source, resuming at the last
+    /// checkpoint, and holds it verified. The source may then drop its copy before this node uses its own.
+    pub const BULK_FETCH: &str = "bulk.fetch";
+    /// Params [`super::bulk::Release`]. Removes a staged or received artifact and its offer.
+    pub const BULK_RELEASE: &str = "bulk.release";
     /// Params `{"role": ...}`. Applies a role to the node.
     pub const ROLE_ADD: &str = "role.add";
     /// Params `{"role": ...}`. Takes a role off the node.
@@ -864,6 +873,9 @@ pub mod action {
     /// Every action kind the Gateway sends to an agent.
     pub const ALL: &[&str] = &[
         PING,
+        BULK_OFFER,
+        BULK_FETCH,
+        BULK_RELEASE,
         ROLE_ADD,
         ROLE_REMOVE,
         NODE_REMOVE,
@@ -1121,7 +1133,8 @@ pub mod subject {
         format!("{prefix}.logs.{node}.{stream}")
     }
 
-    /// `<prefix>.agent.<node>.object`: the node's requests to the Gateway for object chunks or GitHub credentials.
+    /// `<prefix>.agent.<node>.object`: the node's requests to the Gateway for bulk tickets and certificates or
+    /// GitHub credentials.
     /// The Gateway answers only on the node's own inbox.
     pub fn object_read(prefix: &str, node: &str) -> String {
         format!("{prefix}.agent.{node}.object")
@@ -1133,12 +1146,12 @@ pub mod subject {
         format!("{prefix}.agent.{node}.rpc")
     }
 
-    /// Wildcard that matches every node's object relay requests.
+    /// Wildcard that matches those requests of every node.
     pub fn object_read_all(prefix: &str) -> String {
         format!("{prefix}.agent.*.object")
     }
 
-    /// The node an object relay subject names, or None when the subject is not one.
+    /// The node such a subject names, or None when the subject is not one.
     pub fn object_read_node<'a>(prefix: &str, subject: &'a str) -> Option<&'a str> {
         subject
             .strip_prefix(prefix)?
@@ -1620,8 +1633,8 @@ mod tests {
         });
         assert!(serde_json::from_value::<firewall::FirewallRule>(rule).is_err());
 
-        let chunk: object::ReadRequest = read(json!({"name": "transfer-1", "after": 0}));
-        assert_eq!(chunk.name, "transfer-1");
+        let offer: bulk::Offer = read(json!({"ticket": "t", "from": []}));
+        assert_eq!(offer.ticket, "t");
         let expand: storage::PoolExpandRequest = read(json!({"size": 1}));
         assert_eq!(expand.size, 1);
         let credential: github_credentials::Request =

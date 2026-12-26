@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+orbit-bulk = { path = "../bulk" }
 orbit-hub-core = { path = "../hub-core" }
 orbit-proto = { path = "../proto" }
 orbit-extension = { path = "../extension" }

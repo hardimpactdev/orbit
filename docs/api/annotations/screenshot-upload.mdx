@@ -20,7 +20,7 @@ curl -s -X PUT "$GATEWAY/api/v1/annotations/12/screenshot?environment_id=env-acm
 
 ## Behavior
 
-- **Storage**: The Hub keeps the file in a directory beside its database, `<data_dir>/annotation-assets/`, and its metadata in the database. It never uses the transfer object store, whose objects expire after a day.
+- **Storage**: The Hub keeps the file in a directory beside its database, `<data_dir>/annotation-assets/`, and its metadata in the database. It never uses the artifact store, whose files expire after a day.
 - **Streaming**: The body is read as it arrives and never buffered whole. The Gateway's 2 MiB request limit does not apply: the ceiling is 8 MiB (8,388,608 bytes), and the chunk that would pass it is refused before it is written.
 - **Checked images**: The Gateway reads the format and the dimensions from the image's own header: PNG `IHDR`, JPEG `SOFn`, WebP `VP8 `, `VP8L` or `VP8X`. The bytes must match the declared type, and the image must end whole: PNG `IEND`, JPEG `EOI`, or exactly the WebP `RIFF` length. The answer holds what the Gateway measured, never what the client declared.
 - **Nothing left behind**: A refused, cut or dropped upload leaves no file.

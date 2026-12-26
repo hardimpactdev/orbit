@@ -149,6 +149,7 @@ impl GatewayPorts {
             realtime: self.realtime,
             wireguard: Some(self.wireguard),
             broker_external: self.broker_external,
+            bulk: Some(orbit_proto::firewall::BULK_PEER_PORT),
         }
     }
 

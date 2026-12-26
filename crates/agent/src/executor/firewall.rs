@@ -41,6 +41,8 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// Key prefix for ephemeral LAN peer grants owned by replica relay sessions.
 /// Dropped at agent startup because relay sockets cannot survive a restart.
 pub(crate) const REPLICA_LAN_PEER_PREFIX: &str = "replica:";
+/// The peers an offered bulk artifact admits to the bulk port, each `bulk:<artifact>:<address>` ([`super::bulk`]).
+pub(super) const BULK_LAN_PEER_PREFIX: &str = "bulk:";
 
 /// The `inet` table the agent owns for this name prefix.
 pub fn table(prefix: &str) -> String {
@@ -587,6 +589,7 @@ impl<N: Copy> HostFirewall<'_, N> {
             realtime: ports.realtime,
             wireguard: ports.wireguard,
             broker_external: false,
+            bulk: Some(orbit_proto::firewall::BULK_PEER_PORT),
         }))
     }
 
@@ -1225,6 +1228,18 @@ pub(super) fn set_lan_peer(
     peer: LanPeerPort,
 ) -> Result<Option<LanPeerPort>, String> {
     HostFirewall::system(settings).set_lan_peer(key, Some(peer))
+}
+
+/// The port this node serves staged artifacts on: the Hub's transport ports, as this node holds them.
+pub(super) fn bulk_port(settings: &roles::Settings) -> NonZeroU16 {
+    HostFirewall::system(settings)
+        .load()
+        .ok()
+        .flatten()
+        .and_then(|config| config.transport_ports)
+        .or(settings.firewall_ports)
+        .and_then(|ports| ports.bulk)
+        .unwrap_or(orbit_proto::firewall::BULK_PEER_PORT)
 }
 
 /// Removes a previously registered private-LAN peer rule for `key`.
@@ -1926,6 +1941,7 @@ pub(crate) mod tests {
             host.restore(|| Ok(PolicyMode::Enforce)).unwrap();
             let expected = TransportPorts {
                 realtime: realtime.and_then(NonZeroU16::new),
+                bulk: Some(orbit_proto::firewall::BULK_PEER_PORT),
                 ..test_ports()
             };
             let stored = host.configured().unwrap();
@@ -2016,6 +2032,7 @@ pub(crate) mod tests {
             realtime: NonZeroU16::new(4254),
             wireguard: NonZeroU16::new(51821),
             broker_external: false,
+            bulk: NonZeroU16::new(4470),
         }
     }
 

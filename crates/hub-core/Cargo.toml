@@ -8,6 +8,8 @@ license.workspace = true
 # AES-256-GCM for Hub backups; already in Cargo.lock through laravel-rust-core.
 aes-gcm = "0.11"
 orbit-ai-forwarder = { path = "../ai-forwarder" }
+orbit-atomic-file = { path = "../atomic-file" }
+orbit-bulk = { path = "../bulk" }
 orbit-command = { path = "../command" }
 orbit-broker-inspect = { path = "../broker-inspect" }
 orbit-extension = { path = "../extension" }

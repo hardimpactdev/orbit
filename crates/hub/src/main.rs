@@ -139,6 +139,19 @@ fn main() -> ExitCode {
             }
         };
     }
+    // `orbit-hub bulk-relay-config` prints the private config file of a new `orbit-bulk-relay`.
+    if std::env::args().nth(1).as_deref() == Some("bulk-relay-config") {
+        return match bulk_relay_config() {
+            Ok(config) => {
+                println!("{config}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("orbit-hub: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // `orbit-hub actions-preflight` reads the installed GitHub App's Actions and webhook grant once, read-only.
     if std::env::args().nth(1).as_deref() == Some("actions-preflight") {
         return match actions_preflight(std::env::args().skip(2).collect()) {
@@ -261,6 +274,27 @@ fn import_documents_dispatches_offline_through_the_extension_registry() {
     let error = run_offline_command(command(), &db_path, vec!["--dry-run".into()]).unwrap_err();
     assert!(error.to_string().contains("--source-db"));
     assert!(!db_path.exists());
+}
+
+/// `bulk-relay-config`: a certificate and key for a bulk relay under the Fleet Root CA in ORBIT_DB, and the Hub's public
+/// key, as one JSON line. It holds a private key: write it to a file only the relay reads. Run it again to renew the
+/// certificate, which lasts a year.
+fn bulk_relay_config() -> anyhow::Result<String> {
+    let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
+    orbit_hub_core::state::refuse_competing_database(db_path.as_ref())?;
+    let app = app::tool(&db_path, Some(access::WireGuardNetwork::from_env()?));
+    let config = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(app.scope(async || {
+            app::check_key()?;
+            app::migrate().await?;
+            orbit_hub_core::bulk::relay_config()
+                .await
+                .map_err(|e| laravel::Error::msg(format!("{e:#}")))
+        }))
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(config.to_string())
 }
 
 const FLEET_CA_USAGE: &str = "usage: orbit-hub fleet-ca generate [--replace]

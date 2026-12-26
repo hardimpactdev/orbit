@@ -18,6 +18,7 @@ pub struct Config {
     pub hub_hosts: access::HubHosts,
     /// Gateway and transport ports parsed from the configured addresses.
     pub firewall_ports: firewall::GatewayPorts,
+    pub bulk: crate::bulk::Settings,
     pub serving: Option<Serving>,
     pub node_add_timeout_secs: i64,
     pub domain_suffix: String,
@@ -226,6 +227,7 @@ impl Config {
             trusted_proxies,
             hub_hosts,
             firewall_ports,
+            bulk: crate::bulk::Settings::from_env(serving.as_ref().map(|s| s.address))?,
             serving,
             node_add_timeout_secs: var("ORBIT_NODE_ADD_TIMEOUT_SECS", "600")
                 .parse()
@@ -500,6 +502,9 @@ pub struct AppState {
     pub admission_signals: crate::extensions::AdmissionSignals,
     /// Hub annotation screenshots, under `<data_dir>/annotation-assets/` beside the database.
     pub screenshots: crate::objects::screenshots::Store,
+    /// The artifacts on their way between the Hub and the nodes.
+    pub artifacts: crate::objects::Store,
+    pub bulk: Arc<crate::bulk::Settings>,
     /// Optional wake hook invoked when declarative `manager = "orbit"` macOS apps are enrolled or
     /// manually updated (`force = true` bypasses the 15-minute coalescing cooldown).
     pub orbit_app_delivery_wake: Option<Arc<dyn Fn(AppState, bool) + Send + Sync>>,
@@ -622,6 +627,8 @@ impl AppState {
             screenshots: crate::objects::screenshots::Store::beside(std::path::Path::new(
                 &config.db_path,
             )),
+            artifacts: crate::objects::Store::beside(std::path::Path::new(&config.db_path)),
+            bulk: Arc::new(config.bulk.clone()),
             orbit_app_delivery_wake: None,
             orbit_ios_delivery_wake: None,
         })
@@ -691,6 +698,11 @@ impl AppState {
                     uuid::Uuid::new_v4().simple()
                 ),
             )),
+            artifacts: crate::objects::Store::new(std::env::temp_dir().join(format!(
+                "orbit-test-artifacts-{}",
+                uuid::Uuid::new_v4().simple()
+            ))),
+            bulk: Arc::default(),
             orbit_app_delivery_wake: None,
             orbit_ios_delivery_wake: None,
         }

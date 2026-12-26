@@ -95,8 +95,9 @@ struct Params {
 
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
 /// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}, "fleet_root_ca"?: PEM,
-/// "dns"?: {commit, sha256, url}, "nats"?: broker config, "mail_target"?: {address, port}}`.
+/// "dns"?: {commit, sha256, url}, "nats"?: broker config, "mail_target"?: {address, port}, "hub_public_key"?: base64url}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
+    super::bulk::pin_hub_key(ctx, params)?;
     converge_with_post_app_dev(
         ctx,
         params,

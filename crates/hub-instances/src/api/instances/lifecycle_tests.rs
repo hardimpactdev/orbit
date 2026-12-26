@@ -605,25 +605,35 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
         .position(|x| *x == ("b", action::INSTANCE_WAKE))
         .unwrap();
     assert!(import_at < env_at && env_at < wake_at, "{kinds:?}");
-    // The export goes into the source's out-bucket; the Gateway copies it to the destination's in-bucket, which the
-    // destination reads through the relay. The source's copy goes only once the copy is recorded, and the destination's
-    // once imported.
-    let p = &s.subject_prefix;
+    // The source stages the export and offers it to the one node the ticket names; the destination gets the same ticket. No byte passes through the Gateway.
     let export_at = kinds
         .iter()
         .position(|x| *x == ("a", action::INSTANCE_TRANSFER_EXPORT))
         .unwrap();
-    assert_eq!(runs[export_at].params["bucket"], format!("{p}-out-a"));
-    assert!(runs[import_at].params.get("bucket").is_none());
     let transfer = runs[export_at].params["transfer"].as_str().unwrap();
+    let position = |kind| kinds.iter().position(|x| *x == ("a", kind)).unwrap();
+    let (offer_at, release_at) = (position(action::BULK_OFFER), position(action::BULK_RELEASE));
+    let fetch_at = kinds.iter().position(|x| *x == ("b", action::BULK_FETCH));
+    let fetch_at = fetch_at.unwrap();
+    // The source drops the export before the destination makes room for the container.
+    let order = [export_at, offer_at, fetch_at, release_at, import_at];
+    assert!(order.is_sorted(), "{kinds:?}");
+    assert_eq!(runs[release_at].params["artifact"], transfer);
+    let ticket = runs[import_at].params["ticket"].as_str().unwrap();
+    assert_eq!(runs[offer_at].params["ticket"], ticket);
+    assert_eq!(runs[fetch_at].params["ticket"], ticket);
+    let key = db::hub_key::signing_key().await.unwrap().verifying_key();
+    let ticket =
+        orbit_bulk::ticket::Verified::check(ticket, &key.to_bytes(), orbit_bulk::now()).unwrap();
+    assert_eq!(ticket.artifact_id, transfer);
     assert_eq!(
-        agent.object_moves(),
-        vec![
-            format!("{p}-out-a -> {p}-in-b (kept): {transfer}"),
-            format!("{p}-out-a -> deleted: {transfer}"),
-            format!("{p}-in-b -> deleted: {transfer}"),
-        ]
+        (&ticket.source, &ticket.dest),
+        (
+            &orbit_bulk::identity::Principal::Node("a".into()),
+            &orbit_bulk::identity::Principal::Node("b".into())
+        )
     );
+    assert!(agent.object_moves().is_empty());
     // The wake on the destination keeps the address the import reported, not the source's.
     assert_eq!(runs[wake_at].params["address"], "10.253.1.20");
     // The destination writes its own gateway into FrankenPHP's configuration: the import names the web folders.
@@ -1174,7 +1184,7 @@ fn failing_transfer_app() -> Application {
                 action::INSTANCE_TRANSFER_EXPORT if transfer.starts_with("fail-export") => {
                     Err(orbit_proto::ActionError::coded(
                         "instance.transfer_send_failed",
-                        "the bucket is gone",
+                        "the disk is full",
                     ))
                 }
                 action::INSTANCE_TRANSFER_EXPORT => {
@@ -1265,15 +1275,11 @@ async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application)
             .find(|r| r.kind == action::INSTANCE_TRANSFER_RESTORE && r.params["transfer"] == name)
             .unwrap();
         assert_eq!(restore.params["address"], "10.253.0.20", "{name}");
-        // The export leaves both nodes' buckets.
-        let p = &s.subject_prefix;
-        let moves = agent.object_moves();
-        for gone in [
-            format!("{p}-in-b -> deleted: {name}"),
-            format!("{p}-out-a -> deleted: {name}"),
-        ] {
-            assert!(moves.contains(&gone), "{name}: {moves:?}");
-        }
+        // The source drops the staged export.
+        let released = agent.runs().into_iter().any(|r| {
+            r.node == "a" && r.kind == action::BULK_RELEASE && r.params["artifact"] == name
+        });
+        assert!(released, "{name}");
         assert_eq!(
             idb::get(id).await.unwrap().unwrap().power,
             "awake",
@@ -3010,14 +3016,19 @@ async fn a_failed_production_transfer_restores_the_source_release(app: Applicati
         kinds,
         [
             ("p1", action::INSTANCE_TRANSFER_EXPORT),
+            ("p1", action::BULK_OFFER),
+            ("p2", action::BULK_FETCH),
+            ("p1", action::BULK_RELEASE),
             ("p2", action::INSTANCE_TRANSFER_IMPORT),
+            ("p2", action::BULK_RELEASE),
+            ("p1", action::BULK_RELEASE),
             ("p2", action::INSTANCE_DESTROY),
             ("p1", action::INSTANCE_TRANSFER_RESTORE),
         ],
         "{kinds:?}"
     );
-    assert_eq!(ran[2].2["flavor"], "production");
-    let restore = &ran[3].2;
+    assert_eq!(ran[7].2["flavor"], "production");
+    let restore = &ran[8].2;
     assert_eq!(restore["flavor"], "production");
     assert_eq!(restore["transfer"], name);
     assert_eq!(restore["address"], "10.253.0.9");
@@ -3027,15 +3038,10 @@ async fn a_failed_production_transfer_restores_the_source_release(app: Applicati
         restore["routes"],
         json!([{"domain": "shop.example.com", "publication": "public"}])
     );
-    // The export leaves both nodes' buckets.
-    let p = &s.subject_prefix;
-    let moves = agent.object_moves();
-    for gone in [
-        format!("{p}-in-p2 -> deleted: {name}"),
-        format!("{p}-out-p1 -> deleted: {name}"),
-    ] {
-        assert!(moves.contains(&gone), "{moves:?}");
-    }
+    // The source drops the staged export.
+    let released = |r: &crate::bus::fake::Run| r.node == "p1" && r.kind == action::BULK_RELEASE;
+    let release = agent.runs().into_iter().find(released).unwrap();
+    assert_eq!(release.params["artifact"], name);
     let kept = idb::get(id).await.unwrap().unwrap();
     assert_eq!(kept.node, "p1");
     assert_eq!(kept.container.as_deref(), Some("instance-1-111111111111"));

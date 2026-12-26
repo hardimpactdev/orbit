@@ -52,7 +52,7 @@ use serde_json::Value;
 pub(crate) use cli::VmpalCommand;
 // The Linux build of this module has no order consumer to hold a sink.
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
-pub(crate) use export::{BundleSink, JetStreamSink};
+pub(crate) use export::{BundleSink, LaneSink};
 use git::Origin;
 pub(crate) use guest::{HostSource, VmGuest};
 #[cfg(all(test, target_os = "macos"))]

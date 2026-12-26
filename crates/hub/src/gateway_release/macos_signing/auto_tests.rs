@@ -2267,10 +2267,11 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
     record_serving().await;
     let (_dir, db_path) = private_test_db_dir();
 
-    // 1. Gateway with no NATS object store attached: staging `put_verified_for_node` fails with
+    // 1. Gateway whose artifact store cannot be written: staging `put_for_node` fails with
     //    `SignError::TransferFailed { code: INPUT_UNAVAILABLE }` strictly BEFORE any keyed
     //    Operation is admitted in SQLite.
-    let gateway_no_store = (*state(&app).await).clone();
+    let mut gateway_no_store = (*state(&app).await).clone();
+    gateway_no_store.artifacts = orbit_hub_core::objects::Store::new("/dev/null/artifacts".into());
     register_mini(
         &gateway_no_store,
         true,

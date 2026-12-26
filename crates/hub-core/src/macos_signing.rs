@@ -54,6 +54,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use data_encoding::HEXLOWER;
+use orbit_bulk::ticket::Kind;
 use orbit_proto::action;
 use orbit_proto::ios_delivery::MACOS_IOS_DELIVERY_CAPABILITY;
 pub use orbit_proto::macos_signing::{
@@ -4421,10 +4422,11 @@ where
         .unwrap_or_else(|| format.max_input_bytes());
     let written = match tokio::time::timeout(timeouts.transfer, async {
         let mut checked_input = sniff_archive_reader(input, format).await?;
-        objects::put_verified_for_node(
+        objects::put_for_node(
             state,
             &signing_node,
             input_object.as_str(),
+            Kind::MacosSigning,
             &mut checked_input,
             input_limit,
         )
@@ -4510,7 +4512,15 @@ where
 
     match tokio::time::timeout(
         timeouts.transfer,
-        objects::ensure_out_bucket(state, &signing_node),
+        // The Mac writes the signed archive once: a second upload under the name is refused, whatever became of the first.
+        objects::expect_upload(
+            state,
+            &signing_node,
+            output_object.as_str(),
+            Kind::MacosSigning,
+            format.max_output_bytes(),
+            true,
+        ),
     )
     .await
     {
@@ -4539,7 +4549,7 @@ where
             .await;
             staging_guard.disarm();
             return Err(SignError::TimedOut(format!(
-                "timed out preparing signing out-bucket after {}s",
+                "timed out preparing the signing upload after {}s",
                 timeouts.transfer.as_secs()
             )));
         }
@@ -5135,7 +5145,7 @@ async fn delete_object_bounded(state: &AppState, place: Place<'_>, name: &str, t
         tracing::warn!(
             object = name,
             timeout_secs = timeout.as_secs(),
-            "timed out deleting macOS signing transfer object; it will expire by bucket max_age"
+            "timed out deleting macOS signing transfer object; it will expire in a day"
         );
     }
 }

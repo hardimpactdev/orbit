@@ -1,0 +1,228 @@
+use orbit_bulk::ticket::Ticket;
+
+use super::*;
+
+const NODE: &str = "mini";
+
+fn store() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join(DIR));
+    (dir, store)
+}
+
+fn stored(bytes: &[u8]) -> Stored {
+    Stored {
+        sha256: HEXLOWER.encode(&Sha256::digest(bytes)),
+        bytes: bytes.len() as u64,
+    }
+}
+
+/// A ticket for the upload `name`, as the Hub signs it for `NODE`.
+fn ticket(id: &str, name: &str, write_once: bool) -> Verified {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    let now = orbit_bulk::now();
+    let ticket = Ticket {
+        v: Ticket::version(),
+        ticket_id: id.into(),
+        artifact_id: name.into(),
+        kind: Kind::MacosSigning,
+        mode: Mode::HubUpload,
+        write_once,
+        source: Principal::Node(NODE.into()),
+        dest: Principal::Hub,
+        sha256: None,
+        max_bytes: 100,
+        issued_at: now,
+        expires_at: now + 60,
+        peer_endpoints: Vec::new(),
+        relay_endpoints: Vec::new(),
+    };
+    Verified::check(&ticket.sign(&key), &key.verifying_key().to_bytes(), now).unwrap()
+}
+
+fn expect(store: &Store, name: &str, write_once: bool) {
+    let expectation = Expectation {
+        kind: Kind::MacosSigning,
+        limit: 100,
+        write_once,
+    };
+    store.expect(NODE, name, &expectation).unwrap();
+}
+
+fn refusal<T>(result: Result<T, Error>) -> String {
+    match result {
+        Err(Error::Refused { code, .. }) => code,
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("the upload was admitted"),
+    }
+}
+
+fn write(store: &Store, ticket: &Verified, bytes: &[u8]) {
+    let mut upload = store.receive(NODE, ticket, &stored(bytes)).unwrap();
+    upload.accept(Block::new(bytes.to_vec())).unwrap();
+    upload.finish().unwrap();
+}
+
+fn read(store: &Store, name: &str) -> Vec<u8> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    let (mut file, _) = store.shelf(Place::Out(NODE)).open(name).unwrap();
+    file.read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn a_write_once_name_takes_one_upload_and_never_another() {
+    let (_dir, store) = store();
+    let name = "sign-out-0000001";
+    let first = ticket("t1", name, true);
+    assert_eq!(
+        refusal(store.receive(NODE, &first, &stored(b"a"))),
+        code::MISSING
+    );
+    expect(&store, name, true);
+    write(&store, &first, b"signed");
+    // The same upload again, after its answer was lost, writes nothing. Nothing else gets in.
+    let again = store.receive(NODE, &first, &stored(b"signed")).unwrap();
+    assert_eq!(again.offset(), 6);
+    drop(again);
+    for (ticket, bytes) in [
+        (ticket("t2", name, true), &b"signed"[..]),
+        (ticket("t1", name, true), b"other!"),
+        (ticket("t2", name, true), b"other!"),
+    ] {
+        assert_eq!(
+            refusal(store.receive(NODE, &ticket, &stored(bytes))),
+            code::WRITE_ONCE
+        );
+    }
+    assert_eq!(read(&store, name), b"signed");
+    // Taken by the Hub, the name stays used: neither a ticket nor a new expectation opens it again.
+    store.remove(Place::Out(NODE), name).unwrap();
+    assert!(store.receive(NODE, &first, &stored(b"signed")).is_err());
+    let expectation = Expectation {
+        kind: Kind::MacosSigning,
+        limit: 100,
+        write_once: true,
+    };
+    assert_eq!(
+        refusal(store.expect(NODE, name, &expectation)),
+        code::WRITE_ONCE
+    );
+}
+
+#[test]
+fn an_interrupted_write_once_upload_belongs_to_its_ticket() {
+    let (_dir, store) = store();
+    let name = "sign-out-0000001";
+    expect(&store, name, true);
+    let first = ticket("t1", name, true);
+    drop(store.receive(NODE, &first, &stored(b"signed")).unwrap());
+    let other = ticket("t2", name, true);
+    assert_eq!(
+        refusal(store.receive(NODE, &other, &stored(b"signed"))),
+        code::WRITE_ONCE
+    );
+    write(&store, &first, b"signed");
+    assert_eq!(read(&store, name), b"signed");
+}
+
+#[test]
+fn a_write_once_upload_with_the_wrong_digest_uses_its_name_up() {
+    let (_dir, store) = store();
+    let name = "sign-out-0000001";
+    expect(&store, name, true);
+    let first = ticket("t1", name, true);
+    let mut upload = store.receive(NODE, &first, &stored(b"signed")).unwrap();
+    upload.accept(Block::new(b"forged".to_vec())).unwrap();
+    assert_eq!(refusal(upload.finish()), code::DIGEST_MISMATCH);
+    drop(upload);
+    assert!(store.receive(NODE, &first, &stored(b"signed")).is_err());
+    assert!(store.shelf(Place::Out(NODE)).get(name).unwrap().is_none());
+}
+
+#[test]
+fn another_upload_replaces_a_partial_one_but_never_a_stored_one() {
+    let (_dir, store) = store();
+    let name = "bundle-0001";
+    expect(&store, name, false);
+    drop(
+        store
+            .receive(NODE, &ticket("t1", name, false), &stored(b"first"))
+            .unwrap(),
+    );
+    write(&store, &ticket("t2", name, false), b"second");
+    assert_eq!(
+        refusal(store.receive(NODE, &ticket("t3", name, false), &stored(b"third"))),
+        code::WRITE_ONCE
+    );
+    assert_eq!(read(&store, name), b"second");
+}
+
+#[test]
+fn two_connections_never_write_one_upload() {
+    let (_dir, store) = store();
+    expect(&store, "bundle-0001", false);
+    let ticket = ticket("t1", "bundle-0001", false);
+    let writing = store.receive(NODE, &ticket, &stored(b"abc")).unwrap();
+    assert_eq!(
+        refusal(store.receive(NODE, &ticket, &stored(b"abc"))),
+        code::BUSY
+    );
+    drop(writing);
+    assert!(store.receive(NODE, &ticket, &stored(b"abc")).is_ok());
+}
+
+#[tokio::test]
+async fn an_artifact_is_kept_for_its_node_alone() {
+    let (_dir, store) = store();
+    let put = store
+        .put(
+            Place::In("a"),
+            "dump.sql.gz",
+            Kind::DatabaseDump,
+            &mut &b"dump"[..],
+            4,
+        )
+        .await
+        .unwrap();
+    assert_eq!(put, stored(b"dump"));
+    assert_eq!(
+        store.kept("a", "dump.sql.gz").unwrap(),
+        (Kind::DatabaseDump, stored(b"dump"))
+    );
+    assert_eq!(refusal(store.kept("b", "dump.sql.gz")), code::MISSING);
+    for data in [&b""[..], b"dump+"] {
+        let place = Place::In("a");
+        let error = store
+            .put(place, "dump-0002", Kind::DatabaseDump, &mut &data[..], 4)
+            .await
+            .unwrap_err();
+        assert!(error.contains("must hold 1 to 4 bytes"), "{error}");
+    }
+    assert!(store.kept("a", "dump-0002").is_err());
+    store.forget_node("a");
+    assert!(store.kept("a", "dump.sql.gz").is_err());
+}
+
+#[tokio::test]
+async fn a_seed_archive_is_read_only_by_the_node_it_was_handed_to() {
+    let (_dir, store) = store();
+    store
+        .put(
+            Place::SeedArchives,
+            "seed-0001",
+            Kind::SeedArchive,
+            &mut &b"seed"[..],
+            9,
+        )
+        .await
+        .unwrap();
+    assert!(store.kept("a", "seed-0001").is_err());
+    store.link_seed("a", "seed-0001").unwrap();
+    store.link_seed("a", "seed-0001").unwrap();
+    assert_eq!(store.kept("a", "seed-0001").unwrap().1, stored(b"seed"));
+    assert!(store.kept("b", "seed-0001").is_err());
+    store.remove(Place::In("a"), "seed-0001").unwrap();
+    store.link_seed("b", "seed-0001").unwrap();
+}

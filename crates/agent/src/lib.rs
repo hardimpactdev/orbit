@@ -20,6 +20,7 @@ mod test_nats;
 
 pub mod dependencies;
 pub mod lan_controller;
+pub mod lane;
 pub mod pins;
 pub mod provider_cli;
 #[cfg(target_os = "linux")]

@@ -2,10 +2,11 @@
 //! another database node (the `database/server-transfer` chart).
 //!
 //! 1. `database_server.transfer_export` on the source: the server leaves the node's active servers file and its
-//!    container stops, the write boundary for PostgreSQL, MySQL and Valkey alike. The archive of the stopped volume goes
-//!    into the source's out-bucket. The Gateway checks its size and digest and copies it into the destination's
-//!    in-bucket ([`crate::objects::copy_export`]); the source's copy goes once the copy is recorded.
-//! 2. `database_server.transfer_import` on the destination: the verified archive becomes the data volume and the server
+//!    container stops, the write boundary for PostgreSQL, MySQL and Valkey alike. The archive of the stopped volume is
+//!    staged there, immutable. The Gateway signs a ticket for exactly that archive and has the source offer it
+//!    (`bulk.offer`, [`crate::bulk`]). `bulk.fetch` has the destination read it from the source, directly or through a
+//!    relay; then `bulk.release` drops the source's copy.
+//! 2. `database_server.transfer_import` on the destination: the archive it holds becomes the data volume and the server
 //!    runs there as `database_server.create` runs it, admin login and version verified.
 //! 3. The ownership switch: the server records the destination's node and addresses and its previous status, in one
 //!    transaction that records `forward.switch`.
@@ -13,7 +14,7 @@
 //!    ([`crate::operations::attach::rerender`]): its `.env` and container access point at the new address.
 //! 5. `database_server.transfer_retire` on the source: the stopped container and the old volume go.
 //!
-//! A failure before the switch moves nothing: the archive leaves both buckets, the destination retires what the import
+//! A failure before the switch moves nothing: the source drops the staged archive, the destination retires what the import
 //! made, and `database_server.transfer_restore` starts the source again on its untouched volume. After the switch the
 //! destination takes writes, so the transfer never goes back: each remaining step records itself and is tried again
 //! with fresh order ids, and fails as `database.server_transfer_incomplete` when every attempt fails.
@@ -50,13 +51,20 @@ use crate::{
 /// Recorded before the export is sent: from here on a rollback starts the source again.
 const STEP_EXPORT_STARTED: &str = "forward.export_started";
 const STEP_EXPORT: &str = "forward.export";
-const STEP_COPY: &str = "forward.copy";
+/// The signed offer, recorded before it is sent: a resumed transfer goes on with the ticket the source holds.
+const STEP_OFFER: &str = "forward.offer";
+const STEP_OFFERED: &str = "forward.offered";
+/// Recorded before the destination is asked to read the archive, so a rollback drops what it received.
+const STEP_FETCH_STARTED: &str = "forward.fetch_started";
+/// The destination holds the archive and the source dropped it.
+const STEP_FETCH: &str = "forward.fetch";
 /// Recorded before the import is sent, so a lost answer still retires whatever the destination made.
 const STEP_IMPORT_STARTED: &str = "forward.import_started";
 const STEP_IMPORT: &str = "forward.import";
 /// Recorded in the ownership switch's transaction: from here on the transfer only goes forward.
 const STEP_SWITCH: &str = "forward.switch";
 const STEP_ROLLBACK_START: &str = "rollback.start";
+const STEP_ROLLBACK_RELEASE: &str = "rollback.release";
 const STEP_ROLLBACK_RETIRE: &str = "rollback.retire";
 const STEP_ROLLBACK_RESTORE: &str = "rollback.restore";
 
@@ -79,7 +87,7 @@ pub struct Plan {
     pub destination: String,
     /// The destination's private address, which the server publishes on there.
     pub address: String,
-    /// The archive's object name in the nodes' buckets.
+    /// The staged archive's name.
     pub transfer: String,
     /// The server's status before admission, which it gets back.
     pub previous: String,
@@ -155,7 +163,7 @@ pub(super) async fn start(
             source: server.node.clone(),
             destination: body.node.clone(),
             address: address.to_string(),
-            // The archive's object name, recorded with the Operation so a resumed job uses the same one.
+            // The staged archive's name, recorded with the Operation so a resumed job uses the same one.
             transfer: uuid::Uuid::new_v4().simple().to_string(),
             previous,
             instance_ids,
@@ -277,20 +285,15 @@ async fn server_params(plan: &Plan, node: &str, address: &str) -> Result<Value, 
     server_params_on(&server, node, address, password.as_str()).await
 }
 
-/// The export, its verified copy and the import, then the switch.
+/// The export, its offer and download, and the import, then the switch.
 async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
     let exported = match load_step(STEP_EXPORT).await? {
         Some(done) => done,
         None => {
             operations::require_online(state, &plan.source).await?;
             operations::require_online(state, &plan.destination).await?;
-            crate::objects::ensure_out_bucket(state, &plan.source).await?;
             let mut params = plan.named();
             params["transfer"] = json!(plan.transfer);
-            params["bucket"] = json!(orbit_proto::object::out_bucket(
-                &state.subject_prefix,
-                &plan.source
-            ));
             record_step(STEP_EXPORT_STARTED, &json!({})).await?;
             let out = send_step(
                 state,
@@ -310,38 +313,42 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
     let sha256 = exported["sha256"]
         .as_str()
         .ok_or("export: the answer has no sha256")?;
-    if load_step(STEP_COPY).await?.is_none() {
-        // The archive stays in the source's out-bucket until the copy is recorded: a restart in between finds it, and
-        // accepts a copy already in the destination's in-bucket once its size and digest match.
-        let expected = crate::objects::Expected { bytes, sha256 };
-        crate::objects::copy_export(
-            state,
-            &plan.source,
-            &plan.destination,
-            &plan.transfer,
-            expected,
-        )
-        .await
-        .map_err(|e| {
-            JobError::coded("database.server_transfer_send_failed", format_args!("{e}"))
-        })?;
-        record_step(STEP_COPY, &json!({})).await?;
+    let artifact = crate::bulk::PeerArtifact {
+        kind: orbit_bulk::ticket::Kind::DatabaseServerArchive,
+        name: &plan.transfer,
+        sha256,
+        bytes,
+        source: &plan.source,
+        dest: &plan.destination,
+    };
+    let offer = match load_step(STEP_OFFER).await? {
+        Some(offer) => offer,
+        None => {
+            let offer = json!(crate::bulk::peer_offer(state, artifact).await?);
+            record_step(STEP_OFFER, &offer).await?;
+            offer
+        }
+    };
+    if load_step(STEP_OFFERED).await?.is_none() {
+        send_step(state, &plan.source, action::BULK_OFFER, "0", offer.clone()).await?;
+        record_step(STEP_OFFERED, &json!({})).await?;
+    }
+    if load_step(STEP_FETCH).await?.is_none() {
+        operations::require_online(state, &plan.destination).await?;
+        record_step(STEP_FETCH_STARTED, &json!({})).await?;
+        let ticket = &offer["ticket"];
+        crate::bulk::fetch(state, artifact, ticket, "database.server_transfer", "0").await?;
+        record_step(STEP_FETCH, &json!({})).await?;
     }
     let imported = match load_step(STEP_IMPORT).await? {
         Some(done) => done,
         None => {
-            // The copy is recorded: the archive leaves the source's out-bucket.
-            crate::objects::delete(
-                state,
-                crate::objects::Place::Out(&plan.source),
-                &plan.transfer,
-            )
-            .await;
             operations::require_online(state, &plan.destination).await?;
             let mut params = server_params(plan, &plan.destination, &plan.address).await?;
             params["transfer"] = json!(plan.transfer);
             params["sha256"] = json!(sha256);
             params["bytes"] = json!(bytes);
+            params["ticket"] = offer["ticket"].clone();
             record_step(STEP_IMPORT_STARTED, &json!({})).await?;
             let out = send_step(
                 state,
@@ -352,12 +359,6 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
             )
             .await?;
             record_step(STEP_IMPORT, &out).await?;
-            crate::objects::delete(
-                state,
-                crate::objects::Place::In(&plan.destination),
-                &plan.transfer,
-            )
-            .await;
             out
         }
     };
@@ -551,7 +552,7 @@ async fn finish_rollback(state: &AppState, plan: &Plan, rollback: Rollback) -> J
     }
 }
 
-/// Puts the server back on the source: the archive leaves both buckets, the destination retires what the import made,
+/// Puts the server back on the source: the staged archive goes, the destination retires what the import made,
 /// and the source starts the server again on its untouched volume. The server gets back its previous status.
 async fn roll_back(
     state: &AppState,
@@ -559,18 +560,21 @@ async fn roll_back(
     exported: bool,
     imported: bool,
 ) -> Result<(), JobError> {
-    crate::objects::delete(
-        state,
-        crate::objects::Place::In(&plan.destination),
-        &plan.transfer,
-    )
-    .await;
-    crate::objects::delete(
-        state,
-        crate::objects::Place::Out(&plan.source),
-        &plan.transfer,
-    )
-    .await;
+    if exported && load_step(STEP_ROLLBACK_RELEASE).await?.is_none() {
+        // The archive leaves both nodes. An import that ended removed the destination's already. An order id names no
+        // node, so each node's release is its own step.
+        if load_step(STEP_FETCH_STARTED).await?.is_some() {
+            crate::bulk::release(
+                state,
+                &plan.destination,
+                &plan.transfer,
+                "rollback-destination",
+            )
+            .await;
+        }
+        crate::bulk::release(state, &plan.source, &plan.transfer, "rollback-source").await;
+        record_step(STEP_ROLLBACK_RELEASE, &json!({})).await?;
+    }
     if imported && load_step(STEP_ROLLBACK_RETIRE).await?.is_none() {
         send_step(
             state,

@@ -6264,7 +6264,7 @@
         "tags": [
           "Annotations"
         ],
-        "description": "Streams the owner thread's annotation's one screenshot into the Hub's screenshot store, a directory beside the Gateway database (`<data_dir>/annotation-assets/`), never the expiring transfer object store. The body is the image itself, at most 8 MiB (8,388,608 bytes), read as it arrives and never buffered whole: the Gateway's 2 MiB request limit does not apply. `Content-Type` declares `image/png`, `image/jpeg` or `image/webp`; the Gateway reads the format and the dimensions from the image's own header (PNG `IHDR`, JPEG `SOFn`, WebP `VP8 `/`VP8L`/`VP8X`), refuses a declared type the bytes do not match, and refuses an image that ends before its trailer (PNG `IEND`, JPEG `EOI`, WebP `RIFF` length). A refused or cut upload leaves no file. The same access as reading the annotation is checked before the first byte is stored and again, with the annotation's ownership and removal, in the transaction that publishes it. An annotation holds one screenshot and it is never replaced: the same bytes again (the same SHA-256) answer the stored screenshot with `meta.replayed` and store nothing, so a retry needs no `Idempotency-Key` (a valid one is accepted and not stored); other bytes are `409 annotation_asset.conflict`. Once the annotation's task or subtask is archived (`task:archive`), its screenshot is gone and every upload, even of the same bytes, is `409 annotations.task_archived`. Hub backups hold the screenshot's metadata, not its file. HTTP only, never an MCP tool. Activity keeps no input.",
+        "description": "Streams the owner thread's annotation's one screenshot into the Hub's screenshot store, a directory beside the Gateway database (`<data_dir>/annotation-assets/`), never the expiring artifact store. The body is the image itself, at most 8 MiB (8,388,608 bytes), read as it arrives and never buffered whole: the Gateway's 2 MiB request limit does not apply. `Content-Type` declares `image/png`, `image/jpeg` or `image/webp`; the Gateway reads the format and the dimensions from the image's own header (PNG `IHDR`, JPEG `SOFn`, WebP `VP8 `/`VP8L`/`VP8X`), refuses a declared type the bytes do not match, and refuses an image that ends before its trailer (PNG `IEND`, JPEG `EOI`, WebP `RIFF` length). A refused or cut upload leaves no file. The same access as reading the annotation is checked before the first byte is stored and again, with the annotation's ownership and removal, in the transaction that publishes it. An annotation holds one screenshot and it is never replaced: the same bytes again (the same SHA-256) answer the stored screenshot with `meta.replayed` and store nothing, so a retry needs no `Idempotency-Key` (a valid one is accepted and not stored); other bytes are `409 annotation_asset.conflict`. Once the annotation's task or subtask is archived (`task:archive`), its screenshot is gone and every upload, even of the same bytes, is `409 annotations.task_archived`. Hub backups hold the screenshot's metadata, not its file. HTTP only, never an MCP tool. Activity keeps no input.",
         "parameters": [
           {
             "$ref": "#/components/parameters/OrbitInstance"
@@ -14672,7 +14672,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Streams a plain or gzipped PostgreSQL or MySQL dump body (1 byte to 4 GiB, up to 1 hour upload timeout) into the server node's in-bucket `<prefix>-in-<node>` with its SHA-256, starts a `database.import` Operation that sends one long `database.import` order, and deletes the object when the load ends or its 62-minute budget is spent.",
+        "description": "Streams a plain or gzipped PostgreSQL or MySQL dump body (1 byte to 4 GiB, up to 1 hour upload timeout) into the Gateway's artifact store for the server's node with its SHA-256, starts a `database.import` Operation that sends one long `database.import` order, and deletes the object when the load ends or its 62-minute budget is spent.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -14762,7 +14762,7 @@
             }
           },
           "503": {
-            "description": "The Gateway could not store the dump in the JetStream object store (`database.import_store_unavailable`).",
+            "description": "The Gateway could not store the dump in its artifact store (`database.import_store_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -23149,7 +23149,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Takes an Incus export (`incus export --instance-only`) of a container that becomes a Project's default, and keeps it in the transfer object store for a day. `POST /api/v1/instances` with `seed_archive` set to the answer creates the default from it, adopting an existing seed. At most 16 GiB.",
+        "description": "Takes an Incus export (`incus export --instance-only`) of a container that becomes a Project's default, and keeps it in the Gateway's artifact store for a day. `POST /api/v1/instances` with `seed_archive` set to the answer creates the default from it, adopting an existing seed. At most 16 GiB.",
         "requestBody": {
           "required": true,
           "content": {
@@ -23196,7 +23196,7 @@
             }
           },
           "503": {
-            "description": "The object store is not reachable (`seed_archive.store_unavailable`).",
+            "description": "The archive could not be stored (`seed_archive.store_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -28296,7 +28296,8 @@
                         "agent",
                         "online",
                         "nats_url",
-                        "subject_prefix"
+                        "subject_prefix",
+                        "hub_public_key"
                       ],
                       "properties": {
                         "node": {
@@ -28319,6 +28320,10 @@
                         },
                         "subject_prefix": {
                           "type": "string"
+                        },
+                        "hub_public_key": {
+                          "type": "string",
+                          "description": "The Hub's ed25519 public key, unpadded base64url. The agent pins it to check what the Hub signs."
                         }
                       }
                     }
@@ -28379,7 +28384,8 @@
                         "platform",
                         "agent",
                         "nats_url",
-                        "subject_prefix"
+                        "subject_prefix",
+                        "hub_public_key"
                       ],
                       "properties": {
                         "node": {
@@ -28399,6 +28405,10 @@
                         },
                         "subject_prefix": {
                           "type": "string"
+                        },
+                        "hub_public_key": {
+                          "type": "string",
+                          "description": "The Hub's ed25519 public key, unpadded base64url. The agent pins it to check what the Hub signs."
                         }
                       }
                     },

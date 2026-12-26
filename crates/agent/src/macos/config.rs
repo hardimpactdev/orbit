@@ -37,6 +37,9 @@ pub struct SavedConfig {
     pub subject_prefix: Option<String>,
     #[serde(default)]
     pub primary_user: Option<String>,
+    /// The Hub's ed25519 public key this Mac pinned, unpadded base64url.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_public_key: Option<String>,
     #[serde(default = "default_true")]
     pub auto_maintain: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +53,7 @@ impl Default for SavedConfig {
             nats_url: None,
             subject_prefix: None,
             primary_user: None,
+            hub_public_key: None,
             auto_maintain: true,
             ci_scaleset: None,
         }
@@ -106,6 +110,13 @@ pub fn save(state_dir: &str, cfg: &SavedConfig) -> Result<(), String> {
         .map_err(|e| format!("replace {}: {e}", p.display()))
 }
 
+/// Stores the Hub's public key in the config file, and nothing else of the running daemon's settings.
+pub fn save_hub_key(state_dir: &str, key: &str) -> Result<(), String> {
+    let mut cfg = load(state_dir).map_err(|e| format!("{e:#}"))?;
+    cfg.hub_public_key = Some(key.to_owned());
+    save(state_dir, &cfg)
+}
+
 /// Writes the node's NATS nkey seed privately (mode `0600`), validating it first. The old seed stays in place until
 /// the new one replaces it whole.
 pub fn write_nats_seed(state_dir: &str, seed: &str) -> Result<PathBuf, String> {
@@ -157,6 +168,23 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), format!("{second}\n"));
         assert_eq!(mode(path), 0o600);
         assert_eq!(fs::read_dir(state_dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_pinned_hub_key_joins_the_stored_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_str().unwrap();
+        let cfg = SavedConfig {
+            node: Some("mac".into()),
+            ..SavedConfig::default()
+        };
+        save(state_dir, &cfg).unwrap();
+        save_hub_key(state_dir, "KEY").unwrap();
+        let pinned = SavedConfig {
+            hub_public_key: Some("KEY".into()),
+            ..cfg
+        };
+        assert_eq!(load(state_dir).unwrap(), pinned);
     }
 
     #[test]

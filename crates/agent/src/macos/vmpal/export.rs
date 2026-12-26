@@ -1,9 +1,9 @@
-//! `instance.task_export`: the reviewed task branch as a Git bundle in the node's NATS JetStream out-bucket.
+//! `instance.task_export`: the reviewed task branch as a Git bundle in the Gateway's artifact store.
 //!
 //! Git builds the bundle inside the guest and `vmpal cp` brings it to a private host folder. The host then holds the bundle
 //! to the Linux executor's rules before anything leaves the node: at most 16 MiB, a header that names the task branch at
 //! the reviewed commit, and a guest checkout that still matches before and after. The Gateway's `task_publish.rs` reads
-//! the object unchanged. The host folder and the guest copy are removed on every path.
+//! the artifact unchanged. The host folder and the guest copy are removed on every path.
 
 use std::io::Read as _;
 use std::path::Path;
@@ -11,7 +11,6 @@ use std::path::Path;
 use orbit_git::bundle_header;
 use orbit_proto::ActionError;
 use orbit_proto::instance_publish::{Export, MAX_BUNDLE_BYTES, UPLOAD_TIMEOUT};
-use orbit_proto::object;
 use serde_json::Value;
 
 use super::git::{bundle_failed, checked, parse};
@@ -32,7 +31,7 @@ size=$(( $(/usr/bin/wc -c < "$out") ))
 [ "$size" -le "$4" ]
 "#;
 
-/// Where a verified bundle goes: the node's JetStream out-bucket.
+/// Where a verified bundle goes: the Gateway's artifact store.
 pub(crate) trait BundleSink {
     /// Stores `bundle` as the object `object`.
     ///
@@ -41,28 +40,18 @@ pub(crate) trait BundleSink {
     fn upload(&self, object: &str, bundle: &[u8]) -> Result<(), String>;
 }
 
-/// The node's out-bucket, written from a blocking order thread.
-pub(crate) struct JetStreamSink {
-    pub(crate) client: async_nats::Client,
-    pub(crate) runtime: tokio::runtime::Handle,
-    pub(crate) prefix: String,
-    pub(crate) node: String,
-}
+/// The Gateway's artifact store, written over the bulk lane from a blocking order thread.
+pub(crate) struct LaneSink(pub(crate) std::sync::Arc<orbit_agent::lane::Lane>);
 
-impl BundleSink for JetStreamSink {
+impl BundleSink for LaneSink {
     fn upload(&self, name: &str, bundle: &[u8]) -> Result<(), String> {
-        let js = async_nats::jetstream::new(self.client.clone());
-        let bucket = object::out_bucket(&self.prefix, &self.node);
-        let mut reader = bundle;
-        self.runtime.block_on(async {
-            tokio::time::timeout(
-                UPLOAD_TIMEOUT,
-                object::write(&js, &bucket, name, &mut reader, MAX_BUNDLE_BYTES),
-            )
-            .await
-            .map_err(|_| "the upload timed out".to_owned())?
+        // The verified bytes, not the guest's file: that one could change after the check.
+        let mut file = tempfile::NamedTempFile::new().map_err(|e| format!("bundle: {e}"))?;
+        std::io::Write::write_all(&mut file, bundle).map_err(|e| format!("bundle: {e}"))?;
+        self.0
+            .upload(name, file.path(), MAX_BUNDLE_BYTES, UPLOAD_TIMEOUT)
             .map(drop)
-        })
+            .map_err(|e| e.to_string())
     }
 }
 

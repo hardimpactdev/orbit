@@ -2,12 +2,12 @@
 //! owner, through sqlx. Ported from the old Orbit agent's `sql_load.rs` on `feat/gateway-rust-migration`.
 //!
 //! One long order: the action checks the input, logs in as the owner, proves the database is the one Orbit recorded and
-//! empty, opens the dump through the Gateway's object relay, loads it and answers the result as the order's receipt. It
+//! empty, opens the dump the Gateway keeps for this node, loads it and answers the result as the order's receipt. It
 //! runs on its own order task, which keeps the order alive with progress acknowledgements, so a load of up to an hour
 //! never holds up another order on the node. A refusal before the load answers with `database_state: unchanged`.
 //!
-//! The dump streams from the object store through the statement splitter into the session: no copy is held in memory
-//! or written to disk. Its size and SHA-256 must match what the Gateway admitted; a mismatch at the end fails the load
+//! The dump streams over the bulk lane through the statement splitter into the session: no copy is held in memory or
+//! written to disk. A connection that breaks resumes at the last block the load took. Its size and SHA-256 must match what the Gateway admitted; a mismatch at the end fails the load
 //! before the commit. The load is one transaction with a hard limit of [`LOAD_LIMIT`], its rollback and recount
 //! included, so it always ends with a result. The result carries counts and an error code and line, never names, text
 //! or data.
@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use orbit_bulk::Error;
+use orbit_bulk::session::{Block, Sink};
+use orbit_bulk::staging::Stored;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -40,17 +43,17 @@ const RECOUNT: Duration = Duration::from_secs(60);
 const CHECK: Duration = Duration::from_secs(10);
 /// PostgreSQL's statement cap (one protocol message is at most 1 GB).
 const PG_CAP: usize = 256 * 1024 * 1024;
-/// How many object chunks wait between the download and the load.
-const CHUNKS: usize = 16;
-/// How long the object stream may send no chunk before the load stops: the load reads it on its own thread, where the
-/// load's deadline cannot interrupt a wait.
-const STALL: Duration = Duration::from_secs(60);
+/// How long the first block of the dump may take: the ticket, the connection and the block.
+const OPEN: Duration = Duration::from_secs(60);
+/// How many blocks wait between the download and the load.
+const CHUNKS: usize = 1;
+/// How long the download may bring no block before the load stops, a Hub restart included: the load reads it on its own
+/// thread, where the load's deadline cannot interrupt a wait.
+const STALL: Duration = Duration::from_secs(150);
 
-/// Where the Gateway put the dump: an object in this node's in-bucket (`bucket`, which the agent reads only through the
-/// Gateway's object relay), its size and its SHA-256 (hex).
+/// The dump the Gateway keeps for this node: its name, its size and its SHA-256 (hex).
 #[derive(Deserialize)]
 struct DumpObject {
-    bucket: String,
     name: String,
     size: u64,
     sha256: String,
@@ -129,14 +132,6 @@ fn valid_key(key: &str) -> bool {
     key.len() == 32 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// A JetStream bucket name.
-fn valid_bucket(bucket: &str) -> bool {
-    (1..=127).contains(&bucket.len())
-        && bucket
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
 /// Orbit's dump file name rule (`DatabaseImport::PATH`, one path part): letters, digits, `_`, `.` and `-`, ending in
 /// `.sql` or `.sql.gz`.
 fn valid_object(name: &str) -> bool {
@@ -195,7 +190,7 @@ fn check(input: &StartInput) -> Result<Driver, String> {
         return Err("params.username is not a valid login".into());
     }
     session::check_password(driver, &input.password)?;
-    if !valid_bucket(&dump.bucket) || !valid_object(&dump.name) || !valid_sha256(&dump.sha256) {
+    if !valid_object(&dump.name) || !valid_sha256(&dump.sha256) {
         return Err("params.dump is not one object with its SHA-256".into());
     }
     if dump.size == 0 || dump.size > DUMP_MAX {
@@ -206,30 +201,27 @@ fn check(input: &StartInput) -> Result<Driver, String> {
     Ok(driver)
 }
 
+/// Downloads the artifact of a name, size and digest into a sink. It blocks until the sink holds it all.
+pub type Download = Arc<dyn Fn(&str, &Stored, DumpSink) -> Result<(), String> + Send + Sync>;
+
 /// Node settings for a database import.
-pub struct ImportNode<'a> {
-    pub nats: Option<(&'a async_nats::Client, &'a tokio::runtime::Handle)>,
-    pub subject_prefix: &'a str,
-    pub node: &'a str,
+pub struct ImportNode {
+    /// Downloads a dump the Gateway keeps for this node; none without a connection to the Gateway.
+    pub download: Option<Download>,
     pub postgres_port: u16,
 }
 
 /// Loads one dump and answers its result. A refusal before the load (the login, the database's identity, a database
 /// with tables, the dump) answers with `database_state: unchanged`.
-pub fn import(node: &ImportNode<'_>, params: &Value) -> Result<Value, String> {
+pub fn import(node: &ImportNode, params: &Value) -> Result<Value, String> {
     let input: StartInput = serde_json::from_value(params.clone()).map_err(|_| {
         "params must hold import, address, database, username, password and dump".to_string()
     })?;
     let driver = check(&input)?;
-    let (client, runtime) = node
-        .nats
-        .ok_or("the agent has no NATS connection for the dump")?;
-    let source = DumpSource {
-        client: client.clone(),
-        runtime: runtime.clone(),
-        prefix: node.subject_prefix.to_owned(),
-        node: node.node.to_owned(),
-    };
+    let download = node
+        .download
+        .as_ref()
+        .ok_or("the agent has no connection to the Gateway for the dump")?;
     let address = session::address(&json!({"address": input.address}))?;
     let port = input.port.unwrap_or(match driver {
         Driver::Pgsql => node.postgres_port,
@@ -240,10 +232,10 @@ pub fn import(node: &ImportNode<'_>, params: &Value) -> Result<Value, String> {
         address,
         port,
     };
-    Ok(run_load(&input, target, &source, Instant::now() + LOAD_LIMIT).json())
+    Ok(run_load(&input, target, download, Instant::now() + LOAD_LIMIT).json())
 }
 
-/// The dump as the object store streams it: chunks from a download thread, checked against the admitted size and
+/// The dump as the bulk lane streams it: chunks from a download thread, checked against the admitted size and
 /// SHA-256. A mismatch is a read error at the end, before the load commits.
 struct ObjectReader {
     chunks: mpsc::Receiver<Result<Vec<u8>, ()>>,
@@ -307,62 +299,65 @@ impl Read for ObjectReader {
     }
 }
 
-/// Where the dump comes from: this node's in-bucket, read through the Gateway's object relay as this node.
-struct DumpSource {
-    client: async_nats::Client,
-    runtime: tokio::runtime::Handle,
-    prefix: String,
-    node: String,
+/// Hands each verified block of the dump to the load. The load stops reading when it ends.
+pub struct DumpSink {
+    blocks: mpsc::SyncSender<Result<Vec<u8>, ()>>,
+    opened: Option<mpsc::Sender<bool>>,
+    taken: u64,
 }
 
-/// Opens the object through the Gateway's object relay on the agent's runtime and streams it from a thread of its own.
-/// Answers once the relay answered with the first chunk. The reader checks the admitted size and SHA-256 and waits for
-/// no chunk past `deadline`.
+impl Sink for DumpSink {
+    fn offset(&self) -> u64 {
+        self.taken
+    }
+
+    fn accept(&mut self, block: Block) -> Result<(), Error> {
+        if let Some(opened) = self.opened.take() {
+            let _ = opened.send(true);
+        }
+        let length = block.bytes.len() as u64;
+        self.blocks
+            .send(Ok(block.bytes))
+            .map_err(|_| Error::Local("the load ended".into()))?;
+        self.taken += length;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), Error> {
+        // The reader checks the whole dump's size and digest before the load commits.
+        Ok(())
+    }
+}
+
+/// Downloads the dump on a thread of its own and answers once its first block arrived. The reader checks the admitted
+/// size and SHA-256 and waits for no block past `deadline`.
 fn open_object(
-    source: &DumpSource,
+    download: &Download,
     dump: &DumpObject,
     deadline: Instant,
 ) -> Result<(ObjectReader, Arc<AtomicU64>), ()> {
     let (opened, open_result) = mpsc::channel();
-    let (sender, chunks) = mpsc::sync_channel(CHUNKS);
-    let client = source.client.clone();
-    let runtime = source.runtime.clone();
-    let (prefix, node, name) = (
-        source.prefix.clone(),
-        source.node.clone(),
-        dump.name.clone(),
-    );
+    let (blocks, chunks) = mpsc::sync_channel(CHUNKS);
+    let sink = DumpSink {
+        blocks: blocks.clone(),
+        opened: Some(opened),
+        taken: 0,
+    };
+    let (download, name) = (Arc::clone(download), dump.name.clone());
+    let stored = Stored {
+        sha256: dump.sha256.clone(),
+        bytes: dump.size,
+    };
     std::thread::Builder::new()
         .name("database-dump".to_owned())
         .spawn(move || {
-            runtime.block_on(async move {
-                let mut reader = orbit_proto::object::Reader::new(client, &prefix, &node, &name);
-                let Ok(Ok(first)) = tokio::time::timeout(CHECK, reader.next()).await else {
-                    let _ = opened.send(false);
-                    return;
-                };
-                if opened.send(true).is_err() {
-                    return;
-                }
-                let mut next = first;
-                loop {
-                    let Some(chunk) = next else { return };
-                    // A blocking send on this thread of its own; the load stops reading when it ends.
-                    if sender.send(Ok(chunk.to_vec())).is_err() {
-                        return;
-                    }
-                    next = match tokio::time::timeout(STALL, reader.next()).await {
-                        Ok(Ok(chunk)) => chunk,
-                        Ok(Err(_)) | Err(_) => {
-                            let _ = sender.send(Err(()));
-                            return;
-                        }
-                    };
-                }
-            });
+            if let Err(error) = download(&name, &stored, sink) {
+                tracing::warn!(%error, "the database dump download failed");
+                let _ = blocks.send(Err(()));
+            }
         })
         .map_err(drop)?;
-    if open_result.recv_timeout(CHECK + Duration::from_secs(1)) != Ok(true) {
+    if open_result.recv_timeout(OPEN) != Ok(true) {
         return Err(());
     }
     let read = Arc::new(AtomicU64::new(0));
@@ -687,7 +682,7 @@ async fn load_items(session: &mut Session, dump: &mut Dump) -> Result<(), Stop> 
 }
 
 /// The load on the order's thread, on a runtime of its own; `hard` bounds it all. Answers the final result.
-fn run_load(input: &StartInput, target: Target, source: &DumpSource, hard: Instant) -> Answer {
+fn run_load(input: &StartInput, target: Target, download: &Download, hard: Instant) -> Answer {
     let Ok(answer) = session::block_on(async {
         let opened = tokio::time::timeout(
             CHECK,
@@ -714,7 +709,7 @@ fn run_load(input: &StartInput, target: Target, source: &DumpSource, hard: Insta
             return Answer::not_empty(before);
         }
         let deadline = hard.checked_sub(RECOUNT).unwrap_or(hard);
-        let Ok((object, read)) = open_object(source, &input.dump, deadline) else {
+        let Ok((object, read)) = open_object(download, &input.dump, deadline) else {
             session.close().await;
             return file_refused();
         };
@@ -873,7 +868,7 @@ mod tests {
 
     fn params() -> Value {
         json!({"import": "0123456789abcdef0123456789abcdef", "address": "10.0.0.5", "database": "shop", "username": "shop",
-            "password": "pw", "dump": {"bucket": "orbit-database-dumps", "name": "shop.sql.gz", "size": 10,
+            "password": "pw", "dump": {"name": "shop.sql.gz", "size": 10,
             "sha256": "ab".repeat(32)}})
     }
 
@@ -908,7 +903,6 @@ mod tests {
             ("/password", json!("a\nb")),
             ("/dump/name", json!("../shop.sql")),
             ("/dump/name", json!("shop.dump")),
-            ("/dump/bucket", json!("a.b")),
             ("/dump/sha256", json!("AB".repeat(32))),
             ("/dump/size", json!(0)),
             ("/dump/size", json!(DUMP_MAX + 1)),
@@ -1054,11 +1048,9 @@ mod tests {
         assert_eq!(splitter.next_item().unwrap_err().message(), "read failed");
     }
 
-    fn ctx() -> ImportNode<'static> {
+    fn ctx() -> ImportNode {
         ImportNode {
-            nats: None,
-            subject_prefix: "orbit",
-            node: "test",
+            download: None,
             postgres_port: 5432,
         }
     }
@@ -1141,11 +1133,11 @@ mod tests {
     }
 
     #[test]
-    fn an_import_needs_the_nats_connection() {
+    fn an_import_needs_the_gateway() {
         let ctx = ctx();
         assert_eq!(
             import(&ctx, &params()),
-            Err("the agent has no NATS connection for the dump".into())
+            Err("the agent has no connection to the Gateway for the dump".into())
         );
     }
 }

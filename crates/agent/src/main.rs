@@ -114,6 +114,8 @@ pub struct Config {
     pub agent_unit: String,
     pub roles: executor::roles::Settings,
     pub hibernation: wake::idle::Settings,
+    /// `ORBIT_HUB_PUBLIC_KEY`: the Hub's ed25519 public key. A node from before the key pins it at its next converge.
+    pub hub_public_key: Option<[u8; 32]>,
 }
 
 #[cfg(target_os = "linux")]
@@ -137,6 +139,13 @@ impl Config {
             subject_prefix: var("ORBIT_SUBJECT_PREFIX", DEFAULT_SUBJECT_PREFIX),
             agent_unit: var("ORBIT_AGENT_UNIT", DEFAULT_AGENT_UNIT),
             hibernation: wake::idle::Settings::from_env(&get)?,
+            hub_public_key: get(orbit_proto::bulk::HUB_KEY_VAR)
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| {
+                    orbit_proto::bulk::parse_hub_key(&text)
+                        .context("ORBIT_HUB_PUBLIC_KEY must be the Hub's base64url public key")
+                })
+                .transpose()?,
         })
     }
 
@@ -561,8 +570,28 @@ async fn serve() -> anyhow::Result<()> {
         facts,
         connected.clone(),
     ));
-    // A seed download the last run cut off left its archive behind; no order runs yet.
-    executor::instance::sweep_seed_archives(&config.roles.state);
+    // The bulk lane: the offers a former run stored go on, and peers with a ticket may dial in. No order runs yet.
+    let lane = orbit_agent::lane::Lane::new(
+        &config.node,
+        client.clone(),
+        &config.subject_prefix,
+        orbit_agent::lane::HubKey::new(config.hub_public_key),
+        std::path::Path::new(&config.roles.state),
+    );
+    {
+        let (lane, roles) = (std::sync::Arc::clone(&lane), config.roles.clone());
+        tokio::task::spawn_blocking(move || executor::bulk::resume(&lane, &roles))
+            .await
+            .context("resume the bulk offers")?;
+    }
+    if let Some(listener) = executor::bulk::bind(&config.roles) {
+        let lane = std::sync::Arc::clone(&lane);
+        orbit_bulk::runtime().spawn(async move {
+            if let Err(error) = lane.listen(listener).await {
+                tracing::error!(%error, "the bulk port closed");
+            }
+        });
+    }
     // Reconcile any interrupted owned CI runner containers by durable exact identity only.
     executor::scaleset::reconcile_on_startup(&config.roles);
     // The results journal: `ORBIT_AGENT_JOURNAL`, or `journal` in the agent's state folder.
@@ -586,6 +615,7 @@ async fn serve() -> anyhow::Result<()> {
             client: client.clone(),
             runtime: tokio::runtime::Handle::current(),
         }),
+        lane: Some(lane),
         subject_prefix: config.subject_prefix.clone(),
         websocket_enabled,
         websocket_ready,
@@ -878,6 +908,7 @@ mod tests {
 
         let config = Config {
             hibernation: wake::idle::Settings::default(),
+            hub_public_key: None,
             nats_url: format!("nats://127.0.0.1:{closed_port}"),
             nats_credentials: nkey_path,
             node: "n1".into(),

@@ -203,6 +203,7 @@ impl Bus {
     /// Makes the orders and receipts streams and the Gateway's receipts consumer, or keeps them. A receipts consumer
     /// under its former name is kept too: the release that started this Hub may still switch back to one that reads it.
     pub async fn setup(&self) -> anyhow::Result<jetstream::consumer::PullConsumer> {
+        self.retire_object_buckets().await?;
         let work_queue = |name: String, subjects: String| js_stream::Config {
             name,
             subjects: vec![subjects],
@@ -394,6 +395,35 @@ impl Bus {
         }
     }
 
+    /// Deletes the object buckets of a Hub from before the bulk lane. Artifacts take the lane now ([`crate::bulk`]):
+    /// nothing reads or writes a bucket, and its stream would stay on the broker's disk for good.
+    async fn retire_object_buckets(&self) -> anyhow::Result<()> {
+        use futures::TryStreamExt as _;
+        let names: Vec<String> = self
+            .js
+            .stream_names()
+            .try_collect()
+            .await
+            .map_err(|e| anyhow::anyhow!("list the streams: {e}"))?;
+        for name in names.iter().filter(|name| self.is_object_bucket(name)) {
+            self.js
+                .delete_stream(name)
+                .await
+                .map_err(|e| anyhow::anyhow!("delete {name}: {e}"))?;
+            tracing::info!(stream = %name, "deleted a retired object bucket");
+        }
+        Ok(())
+    }
+
+    fn is_object_bucket(&self, stream: &str) -> bool {
+        stream
+            .strip_prefix("OBJ_")
+            .and_then(|bucket| bucket.strip_prefix(&*self.prefix))
+            .is_some_and(|rest| {
+                rest == "-seed-archives" || rest.starts_with("-in-") || rest.starts_with("-out-")
+            })
+    }
+
     /// Deletes the stored orders of `node`, so that no agent takes them any more.
     pub async fn drop_orders(&self, node: &str) -> Result<(), String> {
         let subject = subject::orders(&self.prefix, node);
@@ -408,8 +438,8 @@ impl Bus {
         Ok(())
     }
 
-    /// Deletes what the broker keeps under the name of a node that no longer has it: its orders and their consumer, its
-    /// two object buckets and its reported state. What is not there is skipped; any other failure is reported, so that
+    /// Deletes what the broker keeps under the name of a node that no longer has it: its orders and their consumer, and
+    /// its reported state. What is not there is skipped; any other failure is reported, so that
     /// a repeat finishes the rest.
     pub async fn forget_node(&self, client: &async_nats::Client, node: &str) -> Result<(), String> {
         let name = stream::node_consumer(node);
@@ -428,22 +458,6 @@ impl Bus {
             Err(e) if missing_consumer(&e) => {}
             Err(e) => return Err(format!("consumer {name}: {e}")),
         }
-        for bucket in [
-            orbit_proto::object::in_bucket(&self.prefix, node),
-            orbit_proto::object::out_bucket(&self.prefix, node),
-        ] {
-            // The object store's own lookup hides why it failed, so ask for its stream.
-            match self.js.get_stream(format!("OBJ_{bucket}")).await {
-                Ok(_) => {
-                    self.js
-                        .delete_object_store(&bucket)
-                        .await
-                        .map_err(|e| format!("delete object bucket {bucket}: {e}"))?;
-                }
-                Err(e) if missing_stream(&e) => {}
-                Err(e) => return Err(format!("object bucket {bucket}: {e}")),
-            }
-        }
         self.drop_orders(node).await?;
         crate::presence::purge_node_state_on(client, &self.prefix, node)
             .await
@@ -460,6 +474,9 @@ impl Bus {
         let deadline = tokio::time::Instant::now() + wait;
         let rx = self.wait_for(node, &order.id);
         let _forget = Forget(self, &order.id);
+        // One id per send: a retry of the store within it keeps the id, so JetStream stores the order once. A resumed job that
+        // sends the same order again gets a new one: with the order id alone JetStream would drop it as a duplicate of the
+        // order the agent already took, and the agent's journal would never answer it.
         let msg_id = send_msg_id(&order.id);
         // While the Gateway cannot reach NATS the order is not stored yet; it keeps trying until
         // the action's deadline, as a request waited for its answer.
@@ -900,19 +917,6 @@ where
             other => return other,
         }
     }
-}
-
-/// The message id of one [`Bus::send`]: the order id and a nonce. A retry of the store within one
-/// send keeps it, so JetStream stores the order once. A later send of the same order, as when a
-/// resumed job sends its step again after a restart, gets a new one: with the order id alone
-/// JetStream would drop that send as a duplicate of the order the agent already took and
-/// acknowledged, and the agent's journal would never answer it.
-fn missing_stream(error: &jetstream::context::GetStreamError) -> bool {
-    matches!(
-        error.kind(),
-        jetstream::context::GetStreamErrorKind::JetStream(e)
-            if e.error_code() == jetstream::ErrorCode::STREAM_NOT_FOUND
-    )
 }
 
 fn missing_consumer(error: &jetstream::context::ConsumerInfoError) -> bool {
@@ -1485,23 +1489,6 @@ mod tests {
     use super::{test_nats::Nats, *};
     use serde_json::json;
 
-    /// Cleaning up after a node skips what the broker says is not there. A lookup it does not answer, as on a busy
-    /// broker, may hide a bucket, so it fails and is repeated.
-    #[test]
-    fn only_the_brokers_own_answer_makes_a_bucket_missing() {
-        use jetstream::context::{GetStreamError, GetStreamErrorKind};
-        let answered = |code: u64| {
-            let error = json!({"code": 404, "err_code": code, "description": "d"});
-            let error: jetstream::Error = serde_json::from_value(error).unwrap();
-            missing_stream(&GetStreamError::new(GetStreamErrorKind::JetStream(error)))
-        };
-        assert!(answered(10059), "stream not found");
-        assert!(!answered(10008), "JetStream temporarily unavailable");
-        assert!(!missing_stream(&GetStreamError::new(
-            GetStreamErrorKind::Request
-        )));
-    }
-
     fn nak(verdict: &Verdict) -> Option<Duration> {
         match verdict {
             Verdict::Nak(delay) => Some(*delay),
@@ -1714,6 +1701,37 @@ mod tests {
         .unwrap()
         .await
         .unwrap();
+    }
+
+    /// A Hub that starts over the bulk lane's predecessor deletes its fleet's object buckets, and no other stream.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_setup_deletes_only_this_fleets_object_buckets() {
+        use futures::TryStreamExt as _;
+        let nats = Nats::start().await;
+        let js = jetstream::new(nats.connect().await);
+        for bucket in [
+            "orbit-in-a",
+            "orbit-out-a",
+            "orbit-seed-archives",
+            "orbit-alt-out-a",
+            "orbit-docs",
+        ] {
+            js.create_object_store(jetstream::object_store::Config {
+                bucket: bucket.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        Bus::new(nats.connect().await, "orbit")
+            .setup()
+            .await
+            .unwrap();
+        let mut left: Vec<String> = js.stream_names().try_collect().await.unwrap();
+        left.retain(|name| name.starts_with("OBJ_"));
+        left.sort();
+        assert_eq!(left, ["OBJ_orbit-alt-out-a", "OBJ_orbit-docs"]);
     }
 
     /// Another node uses an order's id as its `Nats-Msg-Id` first, and the agent's own receipt is stored twice, as after

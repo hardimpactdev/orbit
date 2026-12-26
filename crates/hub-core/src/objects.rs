@@ -1,133 +1,470 @@
-//! Objects between the Gateway and the nodes ([`orbit_proto::object`]). The Gateway makes every bucket and is the only
-//! one that moves an object from one bucket to another:
+//! The Hub's artifact store: seed archives, database dumps, task bundles, signing and iOS archives, as files under
+//! `<data dir>/artifacts`. They move to and from nodes over the bulk lane ([`crate::bulk`]), never through NATS.
 //!
-//! - a node writes its Instance exports into its own out-bucket, publish only;
-//! - the Gateway checks such an object and copies it into the receiving node's in-bucket ([`hand_over`]);
-//! - a node reads its in-bucket only through the object relay ([`serve_node_requests`]), which checks each request and
-//!   has `nats-server` send a window of chunks to the node's own inbox, so no chunk passes through the Gateway.
+//! - [`Place::In`]: what the Hub hands one node. Only that node gets a ticket to read it.
+//! - [`Place::Out`]: what one node hands the Hub. The Hub first says which name it expects ([`expect_upload`]); a node
+//!   can write nothing else.
+//! - [`Place::SeedArchives`]: uploaded seed archives, which no node reads. [`hand_over`] links one into a node's place.
 //!
-//! `instance.transfer` hands the source's export to the destination; a seed archive goes from the Gateway's
-//! `<prefix>-seed-archives` bucket to the node that creates the default; `database:import` puts the dump straight into
-//! the server node's in-bucket. No node can read another node's objects, make or change a bucket, or have stored bytes
-//! sent to a subject of its choosing.
+//! A stored artifact never changes: an upload under its name is refused. A write-once name (`macos.app_sign`) is used up
+//! by the first ticket that writes to it, also when that upload failed or its artifact was deleted.
 
 pub mod screenshots;
 
+use std::collections::HashSet;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::node_requests::{NodeReply, NodeRequest, NodeRequests};
 use async_nats::HeaderMap;
-use async_nats::jetstream::{
-    self,
-    object_store::{Config, ObjectStore},
-};
+use data_encoding::HEXLOWER;
+use orbit_bulk::session::{Block, Depot, Sink};
+use orbit_bulk::staging::{Incoming, Shelf, Stored};
+use orbit_bulk::ticket::{Kind, Mode, Verified};
+use orbit_bulk::{Error, code, identity::Principal};
 use orbit_proto::{github_credentials, object, subject};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::AppState;
+use crate::node_requests::{NodeRequest, NodeRequests};
 
-/// An object nobody took leaves its bucket after a day (an abandoned transfer, a Gateway that stopped mid-import).
+/// An artifact nobody took leaves the store after a day (an abandoned transfer, a Hub that stopped mid-import). Longer
+/// than any ticket lives, so a used write-once name is never forgotten while a ticket could still name it.
 pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The chunk size of the objects the Gateway writes: one message to the node each, under NATS's default 1 MiB payload limit.
-const CHUNK: usize = 512 * 1024;
-
-/// How many relay requests the Gateway answers at once.
+/// How many node requests the Hub answers at once.
 const RELAY_CONCURRENCY: usize = 16;
 
-/// The most chunks and bytes one relay request has sent to a node.
-const WINDOW_CHUNKS: u32 = 16;
-const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+/// The store's directory under the Hub's data directory.
+const DIR: &str = "artifacts";
+/// In an upload's folder: what the Hub expects there ([`Expectation`]).
+const EXPECTED: &str = "expected.json";
+/// In the folder of an artifact for a node: its [`Kind`].
+const KIND: &str = "kind.json";
+/// In an upload's folder: the first upload that wrote there ([`Claim`]).
+const CLAIM: &str = "claim.json";
 
-/// `<prefix>-seed-archives`: the Gateway's own bucket for uploaded seed archives. No node may use it.
-pub fn seed_archive_bucket(prefix: &str) -> String {
-    format!("{prefix}-seed-archives")
+/// What a node may write under one name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Expectation {
+    kind: Kind,
+    limit: u64,
+    write_once: bool,
 }
 
-/// The bucket `name`, made when it does not exist yet. Only the Gateway makes buckets.
-pub async fn bucket(client: &async_nats::Client, name: String) -> Result<ObjectStore, String> {
-    let js = jetstream::new(client.clone());
-    if let Ok(store) = js.get_object_store(&name).await {
-        return Ok(store);
+/// Which upload a name belongs to.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Claim {
+    ticket_id: String,
+    artifact: Stored,
+}
+
+/// Where an artifact is.
+#[derive(Debug, Clone, Copy)]
+pub enum Place<'a> {
+    In(&'a str),
+    Out(&'a str),
+    SeedArchives,
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+impl Place<'_> {
+    /// The name the fake agent of the tests knows the place by.
+    fn bucket(self, prefix: &str) -> String {
+        match self {
+            Self::In(node) => object::in_bucket(prefix, node),
+            Self::Out(node) => object::out_bucket(prefix, node),
+            Self::SeedArchives => format!("{prefix}-seed-archives"),
+        }
     }
-    js.create_object_store(Config {
-        bucket: name.clone(),
-        description: Some("Orbit objects on their way to or from a node".into()),
-        max_age: MAX_AGE,
-        ..Default::default()
-    })
-    .await
-    .map_err(|e| format!("object bucket {name}: {e}"))
 }
 
-/// Makes node `node`'s out-bucket when it does not exist yet, so the node can write into it.
-pub async fn ensure_out_bucket(state: &AppState, node: &str) -> Result<(), String> {
+/// The artifacts on the Hub's disk.
+#[derive(Debug, Clone)]
+pub struct Store {
+    root: PathBuf,
+    /// The uploads that are being written. Two connections never write one file.
+    writing: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl Store {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            writing: Arc::default(),
+        }
+    }
+
+    /// The store beside the database `db_path`.
+    pub fn beside(db_path: &Path) -> Self {
+        Self::new(db_path.parent().unwrap_or(Path::new("")).join(DIR))
+    }
+
+    fn shelf(&self, place: Place<'_>) -> Shelf {
+        Shelf::new(match place {
+            Place::In(node) => self.root.join("in").join(node),
+            Place::Out(node) => self.root.join("out").join(node),
+            Place::SeedArchives => self.root.join("seed"),
+        })
+    }
+
+    /// Writes 1 to `limit` bytes of `data` as artifact `name`. A failed write leaves nothing.
+    async fn put(
+        &self,
+        place: Place<'_>,
+        name: &str,
+        kind: Kind,
+        data: &mut (impl AsyncRead + Unpin),
+        limit: u64,
+    ) -> Result<Stored, String> {
+        self.sweep();
+        let draft = self.shelf(place).draft(name).map_err(|e| e.to_string())?;
+        write_json(&draft.path().with_file_name(KIND), &kind).map_err(|e| e.to_string())?;
+        let failed = |e: std::io::Error| format!("store object {name}: {e}");
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(draft.path())
+            .await
+            .map_err(failed)?;
+        let (mut sha256, mut bytes) = (Sha256::new(), 0u64);
+        let mut buffer = vec![0; 256 * 1024];
+        loop {
+            let n = data.read(&mut buffer).await.map_err(failed)?;
+            if n == 0 {
+                break;
+            }
+            bytes += n as u64;
+            if bytes > limit {
+                break;
+            }
+            sha256.update(&buffer[..n]);
+            file.write_all(&buffer[..n]).await.map_err(failed)?;
+        }
+        if bytes == 0 || bytes > limit {
+            return Err(format!("object {name} must hold 1 to {limit} bytes"));
+        }
+        file.flush().await.map_err(failed)?;
+        let stored = Stored {
+            sha256: HEXLOWER.encode(&sha256.finalize()),
+            bytes,
+        };
+        let sealed = stored.clone();
+        tokio::task::spawn_blocking(move || draft.seal(&sealed))
+            .await
+            .map_err(|e| format!("store object {name}: {e}"))?
+            .map_err(|e| e.to_string())?;
+        Ok(stored)
+    }
+
+    /// Expects one upload named `name` from `node`.
+    fn expect(&self, node: &str, name: &str, expectation: &Expectation) -> Result<(), Error> {
+        self.sweep();
+        let shelf = self.shelf(Place::Out(node));
+        if shelf.dir(name)?.exists() {
+            return Err(Error::refused(code::WRITE_ONCE, "the name was used before"));
+        }
+        write_json(&shelf.make_dir(name)?.join(EXPECTED), expectation)
+    }
+
+    /// What the Hub expects from `node` under `name`, for a ticket to write it.
+    pub(crate) fn expected(&self, node: &str, name: &str) -> Result<(Kind, u64, bool), Error> {
+        let dir = self.shelf(Place::Out(node)).dir(name)?;
+        let e: Expectation = read_json(&dir.join(EXPECTED))?
+            .ok_or_else(|| Error::refused(code::MISSING, "the Hub expects no such upload"))?;
+        Ok((e.kind, e.limit, e.write_once))
+    }
+
+    /// What the Hub keeps for `node` under `name`, for a ticket to read it.
+    pub(crate) fn kept(&self, node: &str, name: &str) -> Result<(Kind, Stored), Error> {
+        let shelf = self.shelf(Place::In(node));
+        let kind = read_json(&shelf.dir(name)?.join(KIND))?;
+        kind.zip(shelf.get(name)?)
+            .ok_or_else(|| Error::refused(code::MISSING, "the Hub keeps no such artifact"))
+    }
+
+    /// Lets `node` read the seed archive `name` too, without copying its bytes.
+    fn link_seed(&self, node: &str, name: &str) -> Result<(), Error> {
+        let shelf = self.shelf(Place::In(node));
+        shelf.link(&self.shelf(Place::SeedArchives), name)?;
+        write_json(&shelf.dir(name)?.join(KIND), &Kind::SeedArchive)
+    }
+
+    /// Opens the upload `ticket` allows. The first ticket that writes claims the name; the same upload continues it, and
+    /// another one is refused once the artifact is stored or its name is write-once.
+    fn receive(&self, node: &str, ticket: &Verified, artifact: &Stored) -> Result<Upload, Error> {
+        let name = &ticket.artifact_id;
+        let (_, limit, write_once) = self.expected(node, name)?;
+        if write_once != ticket.write_once || artifact.bytes > limit {
+            return Err(Error::refused(
+                code::TICKET_INVALID,
+                "the ticket is not for the upload the Hub expects",
+            ));
+        }
+        let shelf = self.shelf(Place::Out(node));
+        let dir = shelf.dir(name)?;
+        let writing = Writing::start(self, dir.clone())?;
+        let claim = Claim {
+            ticket_id: ticket.ticket_id.clone(),
+            artifact: artifact.clone(),
+        };
+        let earlier: Option<Claim> = read_json(&dir.join(CLAIM))?;
+        let stored = shelf.get(name)?;
+        let same = earlier.as_ref().is_some_and(|earlier| *earlier == claim);
+        if !same && (stored.is_some() || (write_once && earlier.is_some())) {
+            return Err(Error::refused(
+                code::WRITE_ONCE,
+                "another upload used this name; a stored artifact never changes",
+            ));
+        }
+        // The same upload again after its last answer was lost: nothing is written.
+        let sink = if same && stored.as_ref() == Some(artifact) {
+            None
+        } else if same && write_once && !dir.join("data").exists() {
+            return Err(Error::refused(code::WRITE_ONCE, "the name was used before"));
+        } else {
+            if !same {
+                write_json(&dir.join(CLAIM), &claim)?;
+            }
+            Some(shelf.incoming(name, artifact.clone())?)
+        };
+        Ok(Upload {
+            total: artifact.bytes,
+            sink,
+            used_up: write_once.then_some((dir, claim)),
+            _writing: writing,
+        })
+    }
+
+    fn remove(&self, place: Place<'_>, name: &str) -> Result<(), Error> {
+        let shelf = self.shelf(place);
+        let used: Option<Claim> = match place {
+            Place::Out(node) if matches!(self.expected(node, name), Ok((_, _, true))) => {
+                read_json(&shelf.dir(name)?.join(CLAIM))?
+            }
+            _ => None,
+        };
+        shelf.remove(name)?;
+        match used {
+            // The name stays used up until the sweep: no ticket for it outlives that.
+            Some(claim) => write_json(&shelf.make_dir(name)?.join(CLAIM), &claim),
+            None => Ok(()),
+        }
+    }
+
+    /// Stores `bytes` as if `node` had uploaded them.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn uploaded(&self, node: &str, name: &str, bytes: &[u8]) {
+        let draft = self.shelf(Place::Out(node)).draft(name).expect("a draft");
+        std::fs::write(draft.path(), bytes).expect("a written draft");
+        draft.commit(bytes.len() as u64).expect("a stored upload");
+    }
+
+    /// Removes what was kept for or taken from a node that no longer has its name.
+    pub fn forget_node(&self, node: &str) {
+        for side in ["in", "out"] {
+            let dir = self.root.join(side).join(node);
+            if let Err(error) = std::fs::remove_dir_all(&dir)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%error, dir = %dir.display(), "remove a node's artifacts");
+            }
+        }
+    }
+
+    /// Removes what nobody took for a day. Runs before each new artifact and at the Hub's start, so nothing polls.
+    pub fn sweep(&self) {
+        let mut shelves = vec![self.shelf(Place::SeedArchives)];
+        for side in ["in", "out"] {
+            let Ok(nodes) = std::fs::read_dir(self.root.join(side)) else {
+                continue;
+            };
+            shelves.extend(nodes.flatten().map(|node| Shelf::new(node.path())));
+        }
+        for shelf in shelves {
+            if let Err(error) = shelf.sweep(MAX_AGE) {
+                tracing::warn!(%error, "sweep the artifact store");
+            }
+        }
+    }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, Error> {
+    let failed = |e: String| Error::Local(format!("read {}: {e}", path.display()));
+    match std::fs::read(path) {
+        Ok(body) => serde_json::from_slice(&body)
+            .map(Some)
+            .map_err(|e| failed(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(failed(e.to_string())),
+    }
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<(), Error> {
+    let failed = |e: String| Error::Local(format!("write {}: {e}", path.display()));
+    let body = serde_json::to_vec(value).map_err(|e| failed(e.to_string()))?;
+    orbit_atomic_file::publish_file(path, &body, 0o600).map_err(|e| failed(e.to_string()))
+}
+
+/// Holds one upload's folder while a connection writes it.
+#[derive(Debug)]
+struct Writing {
+    all: Arc<Mutex<HashSet<PathBuf>>>,
+    dir: PathBuf,
+}
+
+impl Writing {
+    fn start(store: &Store, dir: PathBuf) -> Result<Self, Error> {
+        let all = Arc::clone(&store.writing);
+        let free = all
+            .lock()
+            .expect("the upload lock is not poisoned")
+            .insert(dir.clone());
+        if free {
+            Ok(Self { all, dir })
+        } else {
+            Err(Error::refused(
+                code::BUSY,
+                "another connection still writes this artifact",
+            ))
+        }
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.all
+            .lock()
+            .expect("the upload lock is not poisoned")
+            .remove(&self.dir);
+    }
+}
+
+/// One upload's way into the store.
+struct Upload {
+    total: u64,
+    /// None when the artifact is stored already.
+    sink: Option<Incoming>,
+    /// The folder and claim of a write-once name, which outlive a failed upload.
+    used_up: Option<(PathBuf, Claim)>,
+    _writing: Writing,
+}
+
+impl Sink for Upload {
+    fn offset(&self) -> u64 {
+        self.sink.as_ref().map_or(self.total, Sink::offset)
+    }
+
+    fn accept(&mut self, block: Block) -> Result<(), Error> {
+        match &mut self.sink {
+            Some(sink) => sink.accept(block),
+            None => Err(Error::refused(code::WRITE_ONCE, "the artifact is stored")),
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), Error> {
+        let Some(sink) = &mut self.sink else {
+            return Ok(());
+        };
+        let finished = sink.finish();
+        if finished.is_err()
+            && let Some((dir, claim)) = &self.used_up
+        {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| Error::Local(format!("create {}: {e}", dir.display())))?;
+            write_json(&dir.join(CLAIM), claim)?;
+        }
+        finished
+    }
+}
+
+impl Depot for Store {
+    fn source(&self, ticket: &Verified) -> Result<(File, Stored), Error> {
+        match (&ticket.mode, &ticket.dest) {
+            (Mode::HubDownload, Principal::Node(node)) => {
+                self.shelf(Place::In(node)).open(&ticket.artifact_id)
+            }
+            _ => Err(Error::refused(code::WRONG_DIRECTION, "not a Hub download")),
+        }
+    }
+
+    fn sink(&self, ticket: &Verified, artifact: &Stored) -> Result<Box<dyn Sink>, Error> {
+        match (&ticket.mode, &ticket.source) {
+            (Mode::HubUpload, Principal::Node(node)) => {
+                Ok(Box::new(self.receive(node, ticket, artifact)?))
+            }
+            _ => Err(Error::refused(code::WRONG_DIRECTION, "not a Hub upload")),
+        }
+    }
+}
+
+/// Lets `node` upload one artifact named `name`, 1 to `limit` bytes. The node asks for its ticket when it has the bytes.
+pub async fn expect_upload(
+    state: &AppState,
+    node: &str,
+    name: &str,
+    kind: Kind,
+    limit: u64,
+    write_once: bool,
+) -> Result<(), String> {
     #[cfg(any(test, feature = "test-fixtures"))]
     if state.bus.agent().is_some() {
         return Ok(());
     }
-    bucket(&state.nats, object::out_bucket(&state.subject_prefix, node))
-        .await
-        .map(drop)
+    let expectation = Expectation {
+        kind,
+        limit,
+        write_once,
+    };
+    state
+        .artifacts
+        .expect(node, name, &expectation)
+        .map_err(|e| e.to_string())
 }
 
-/// Stores an upload in the Gateway's seed archive bucket.
+/// Stores an uploaded seed archive.
 pub async fn put_seed_archive(
     state: &AppState,
     name: &str,
-    data: &mut (impl tokio::io::AsyncRead + Unpin),
+    data: &mut (impl AsyncRead + Unpin),
+    limit: u64,
 ) -> Result<(), String> {
-    let source = seed_archive_bucket(&state.subject_prefix);
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
+        let source = Place::SeedArchives.bucket(&state.subject_prefix);
         let bytes = tokio::io::copy(data, &mut tokio::io::sink())
             .await
             .map_err(|error| error.to_string())?;
         agent.object_moved(format!("{source}: {name} ({bytes} bytes)"));
         return Ok(());
     }
-    let store = bucket(&state.nats, source).await?;
-    put(&store, name, data).await
+    state
+        .artifacts
+        .put(Place::SeedArchives, name, Kind::SeedArchive, data, limit)
+        .await
+        .map(drop)
 }
 
-/// Stores `data` as object `name` in node `node`'s in-bucket, in chunks the relay has sent to it.
+/// Streams 1 to `limit` bytes of `data` to the store as `name`, for `node` to read, and answers its size and SHA-256. A
+/// failed write leaves nothing.
 pub async fn put_for_node(
     state: &AppState,
     node: &str,
     name: &str,
-    data: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> Result<(), String> {
-    put_in(&state.nats, &state.subject_prefix, node, name, data).await
-}
-
-/// Streams `data` (bounded to `1..=limit` bytes) into node `node`'s in-bucket as `name`, computes its
-/// immutable size and SHA-256, and verifies the stored object metadata matches before returning.
-///
-/// Any failed, empty, oversized, or mismatched upload removes the object from the bucket.
-pub async fn put_verified_for_node(
-    state: &AppState,
-    node: &str,
-    name: &str,
-    data: &mut (impl tokio::io::AsyncRead + Unpin),
+    kind: Kind,
+    data: &mut (impl AsyncRead + Unpin),
     limit: u64,
 ) -> Result<object::Written, String> {
-    use data_encoding::HEXLOWER;
-    use sha2::{Digest as _, Sha256};
-    use std::io;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-    use tokio::io::{AsyncRead, ReadBuf};
-
-    if !object::is_out_name(name) {
-        return Err(format!("object name {name} is not one valid subject token"));
-    }
     if limit == 0 {
         return Err("object transfer limit must be positive".into());
     }
-
-    let target = object::in_bucket(&state.subject_prefix, node);
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
-        use tokio::io::AsyncReadExt as _;
+        let target = Place::In(node).bucket(&state.subject_prefix);
         let mut bytes = Vec::new();
         data.take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
@@ -142,167 +479,31 @@ pub async fn put_verified_for_node(
         agent.object_moved(format!("{target}: {name} ({len} bytes)"));
         return Ok(object::Written { bytes: len, sha256 });
     }
-
-    struct BoundedHasher<'a, R> {
-        inner: &'a mut R,
-        limit: u64,
-        bytes: u64,
-        sha256: Sha256,
-        too_large: bool,
-    }
-
-    impl<R: AsyncRead + Unpin> AsyncRead for BoundedHasher<'_, R> {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            let this = self.get_mut();
-            let before = buf.filled().len();
-            match Pin::new(&mut *this.inner).poll_read(cx, buf) {
-                Poll::Ready(Ok(())) => {
-                    let added = &buf.filled()[before..];
-                    this.bytes = this.bytes.saturating_add(added.len() as u64);
-                    if this.bytes > this.limit {
-                        this.too_large = true;
-                        return Poll::Ready(Err(io::Error::other("object exceeds transfer limit")));
-                    }
-                    this.sha256.update(added);
-                    Poll::Ready(Ok(()))
-                }
-                other => other,
-            }
-        }
-    }
-
-    let store = bucket(&state.nats, target.clone()).await?;
-    let mut reader = BoundedHasher {
-        inner: data,
-        limit,
-        bytes: 0,
-        sha256: Sha256::new(),
-        too_large: false,
-    };
-    if let Err(err) = put(&store, name, &mut reader).await {
-        if reader.too_large {
-            return Err(format!("object {name} must hold 1 to {limit} bytes"));
-        }
-        return Err(err);
-    }
-    if reader.bytes == 0 {
-        drop_object(&store, name).await;
-        return Err(format!("object {name} must hold 1 to {limit} bytes"));
-    }
-    let written = object::Written {
-        bytes: reader.bytes,
-        sha256: HEXLOWER.encode(&reader.sha256.finalize()),
-    };
-    let info = store
-        .info(name)
-        .await
-        .map_err(|e| format!("read object {name} in {target}: {e}"))?;
-    let expected = Expected {
-        bytes: written.bytes,
-        sha256: &written.sha256,
-    };
-    if !holds_expected(&info, name, expected) {
-        drop_object(&store, name).await;
-        return Err(format!(
-            "stored object {name} in {target} does not match the uploaded size and digest"
-        ));
-    }
-    Ok(written)
+    let stored = state
+        .artifacts
+        .put(Place::In(node), name, kind, data, limit)
+        .await?;
+    Ok(object::Written {
+        bytes: stored.bytes,
+        sha256: stored.sha256,
+    })
 }
 
-pub async fn put_in(
-    nats: &async_nats::Client,
-    prefix: &str,
-    node: &str,
-    name: &str,
-    data: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> Result<(), String> {
-    let store = bucket(nats, object::in_bucket(prefix, node)).await?;
-    put(&store, name, data).await
-}
-
-async fn put(
-    store: &ObjectStore,
-    name: &str,
-    data: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> Result<(), String> {
-    let meta = jetstream::object_store::ObjectMetadata {
-        name: name.to_owned(),
-        chunk_size: Some(CHUNK),
-        ..Default::default()
-    };
-    if let Err(e) = store.put(meta, data).await {
-        drop_object(store, name).await;
-        return Err(format!("store object {name}: {e}"));
-    }
-    Ok(())
-}
-
-/// Where an object comes from: a node's out-bucket, or the Gateway's seed archive bucket.
-#[derive(Debug, Clone, Copy)]
-pub enum Source<'a> {
-    Out(&'a str),
-    SeedArchives,
-}
-
-/// Where an object is: a node's in- or out-bucket, or the Gateway's seed archive bucket.
-#[derive(Debug, Clone, Copy)]
-pub enum Place<'a> {
-    In(&'a str),
-    Out(&'a str),
-    SeedArchives,
-}
-
-impl Place<'_> {
-    fn bucket(self, prefix: &str) -> String {
-        match self {
-            Self::In(node) => object::in_bucket(prefix, node),
-            Self::Out(node) => object::out_bucket(prefix, node),
-            Self::SeedArchives => seed_archive_bucket(prefix),
-        }
-    }
-}
-
-/// Copies object `name` into node `to`'s in-bucket. An object from a node's out-bucket is checked first
-/// ([`written_by_node`]) and leaves the out-bucket once copied; a seed archive stays until [`delete`] takes it.
-pub async fn hand_over(
-    state: &AppState,
-    from: Source<'_>,
-    to: &str,
-    name: &str,
-) -> Result<(), String> {
-    let place = match from {
-        Source::Out(node) => Place::Out(node),
-        Source::SeedArchives => Place::SeedArchives,
-    };
-    let source = place.bucket(&state.subject_prefix);
-    // Tests: the fake agent stands in for the object store.
+/// Lets node `to` read the seed archive `name`. The upload stays until [`delete`] takes it; no byte is copied.
+pub async fn hand_over_seed(state: &AppState, to: &str, name: &str) -> Result<(), String> {
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
-        let target = object::in_bucket(&state.subject_prefix, to);
+        let (source, target) = (
+            Place::SeedArchives.bucket(&state.subject_prefix),
+            Place::In(to).bucket(&state.subject_prefix),
+        );
         agent.object_moved(format!("{source} -> {target}: {name}"));
         return Ok(());
     }
-    let from_store = bucket(&state.nats, source.clone()).await?;
-    let check = matches!(from, Source::Out(_));
-    copy_to_node(
-        &state.nats,
-        &state.subject_prefix,
-        &from_store,
-        check,
-        &source,
-        to,
-        name,
-    )
-    .await?;
-    if matches!(from, Source::Out(_)) {
-        drop_object(&from_store, name).await;
-    }
-    Ok(())
+    state
+        .artifacts
+        .link_seed(to, name)
+        .map_err(|e| e.to_string())
 }
 
 /// An export's size and lowercase hexadecimal SHA-256, as the node that wrote it reported them.
@@ -312,178 +513,62 @@ pub struct Expected<'a> {
     pub sha256: &'a str,
 }
 
-/// Copies node `from`'s export `name` into node `to`'s in-bucket and leaves it in `from`'s out-bucket: the caller
-/// deletes it ([`delete`]) only once it durably recorded the copy, so a Gateway restart between the copy and that record
-/// still finds the export. An object already in `to`'s in-bucket with the expected size and digest is the copy an
-/// interrupted run made: it stays and nothing is copied again. The source must match `expected` too, and so must the
-/// copy once written.
-pub async fn copy_export(
-    state: &AppState,
-    from: &str,
-    to: &str,
-    name: &str,
-    expected: Expected<'_>,
-) -> Result<(), String> {
-    let source = object::out_bucket(&state.subject_prefix, from);
-    let target = object::in_bucket(&state.subject_prefix, to);
-    // Tests: the fake agent stands in for the object store.
-    #[cfg(any(test, feature = "test-fixtures"))]
-    if let Some(agent) = state.bus.agent() {
-        agent.object_moved(format!("{source} -> {target} (kept): {name}"));
-        return Ok(());
-    }
-    let target_store = bucket(&state.nats, target.clone()).await?;
-    if let Ok(info) = target_store.info(name).await
-        && holds_expected(&info, name, expected)
-    {
-        return Ok(());
-    }
-    let from_store = bucket(&state.nats, source.clone()).await?;
-    let info = from_store
-        .info(name)
-        .await
-        .map_err(|e| format!("read object {name}: {e}"))?;
-    written_by_node(&info, &source, name)?;
-    if !holds_expected(&info, name, expected) {
-        return Err(format!(
-            "object.refused: {name} in {source} is not the export the node reported"
-        ));
-    }
-    copy_to_node(
-        &state.nats,
-        &state.subject_prefix,
-        &from_store,
-        false,
-        &source,
-        to,
-        name,
-    )
-    .await?;
-    let copied = target_store
-        .info(name)
-        .await
-        .map_err(|e| format!("read object {name} in {target}: {e}"))?;
-    if !holds_expected(&copied, name, expected) {
-        drop_object(&target_store, name).await;
-        return Err(format!(
-            "the copy of {name} in {target} does not match the export the node reported"
-        ));
-    }
-    Ok(())
-}
-
-/// Whether `info` describes a whole, plain object `name` of the expected size and SHA-256.
-fn holds_expected(
-    info: &jetstream::object_store::ObjectInfo,
-    name: &str,
-    expected: Expected<'_>,
-) -> bool {
-    use base64::Engine as _;
-    use std::fmt::Write as _;
-
-    let link = info.options.as_ref().is_some_and(|o| o.link.is_some());
-    if info.deleted || link || info.name != name || info.size as u64 != expected.bytes {
-        return false;
-    }
-    let Some(raw) = info
-        .digest
-        .as_deref()
-        .and_then(|d| d.strip_prefix("SHA-256="))
-        .and_then(|d| base64::engine::general_purpose::URL_SAFE.decode(d).ok())
-    else {
-        return false;
-    };
-    let mut hex = String::with_capacity(raw.len() * 2);
-    for byte in raw {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex == expected.sha256
-}
-
-/// Copies object `name` from `from` (the bucket `source`) into node `to`'s in-bucket; `check` the metadata first when a
-/// node wrote it.
-pub async fn copy_to_node(
-    nats: &async_nats::Client,
-    prefix: &str,
-    from: &ObjectStore,
-    check: bool,
-    source: &str,
-    to: &str,
-    name: &str,
-) -> Result<(), String> {
-    if check {
-        let info = from
-            .info(name)
-            .await
-            .map_err(|e| format!("read object {name}: {e}"))?;
-        written_by_node(&info, source, name)?;
-    }
-    let mut reader = from
-        .get(name)
-        .await
-        .map_err(|e| format!("read object {name}: {e}"))?;
-    put_in(nats, prefix, to, name, &mut reader).await
-}
-
-/// Takes one bounded object from the authenticated source node's out-bucket.
+/// Takes one bounded artifact `node` uploaded. It leaves the store, also when it is refused.
 pub async fn take_node_object(
     state: &AppState,
     node: &str,
     name: &str,
     limit: u64,
 ) -> Result<Vec<u8>, String> {
-    use tokio::io::AsyncReadExt as _;
+    let read = read_upload(state, node, name, limit).await;
+    delete(state, Place::Out(node), name).await;
+    read.map(|(bytes, _)| bytes).map_err(|e| e.to_string())
+}
 
-    let source = object::out_bucket(&state.subject_prefix, node);
-    let store = bucket(&state.nats, source.clone()).await?;
-    let info = store.info(name).await.map_err(|error| error.to_string())?;
-    written_by_node(&info, &source, name)?;
-    let result = async {
-        if info.size as u64 > limit {
-            return Err("The node's object exceeds the transfer limit.".into());
+/// The bytes of an upload, checked against the digest it was stored with.
+async fn read_upload(
+    state: &AppState,
+    node: &str,
+    name: &str,
+    limit: u64,
+) -> Result<(Vec<u8>, Stored), TakeVerifiedError> {
+    let shelf = state.artifacts.shelf(Place::Out(node));
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        let (file, stored) = shelf
+            .open(&name)
+            .map_err(|e| TakeVerifiedError::Unavailable(format!("read object {name}: {e}")))?;
+        if stored.bytes > limit {
+            return Err(TakeVerifiedError::Refused(
+                "the node's object exceeds the transfer limit".into(),
+            ));
         }
         let mut bytes = Vec::new();
-        let reader = store.get(name).await.map_err(|error| error.to_string())?;
-        reader
-            .take(limit + 1)
+        file.take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
-            .await
-            .map_err(|error| error.to_string())?;
-        if bytes.len() != info.size {
-            return Err("The node's object does not match the recorded size.".into());
+            .map_err(|e| TakeVerifiedError::Unavailable(format!("read object {name}: {e}")))?;
+        if bytes.len() as u64 != stored.bytes
+            || HEXLOWER.encode(&Sha256::digest(&bytes)) != stored.sha256
+        {
+            return Err(TakeVerifiedError::Mismatch(format!(
+                "object {name} changed in the store"
+            )));
         }
-        Ok(bytes)
-    }
-    .await;
-    drop_object(&store, name).await;
-    result
+        Ok((bytes, stored))
+    })
+    .await
+    .map_err(|e| TakeVerifiedError::Unavailable(e.to_string()))?
 }
 
-/// Whether the metadata a node wrote names exactly its own object: a node writes the metadata itself, and the object
-/// store client follows the bucket, chunk subject and link it names. A link or another bucket would have the Gateway
-/// read an object the node may not read.
-fn written_by_node(
-    info: &jetstream::object_store::ObjectInfo,
-    bucket: &str,
-    name: &str,
-) -> Result<(), String> {
-    let link = info.options.as_ref().is_some_and(|o| o.link.is_some());
-    if info.name != name || info.bucket != bucket || info.nuid != name || link || info.deleted {
-        return Err(format!(
-            "object.refused: the metadata of {name} in {bucket} names another object"
-        ));
-    }
-    Ok(())
-}
-
-/// Why [`take_verified_node_object`] rejected an object from a node's out-bucket.
+/// Why [`take_verified_node_object`] rejected an upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TakeVerifiedError {
-    /// The object was not found in the node's out-bucket or could not be read.
+    /// The node uploaded nothing under the name, or it could not be read.
     Unavailable(String),
-    /// The object metadata failed node-ownership validation or exceeded the allowed transfer limit.
+    /// The name or size is not allowed.
     Refused(String),
-    /// The object's recorded or actual byte length or SHA-256 digest did not match `expected`.
+    /// The upload's length or SHA-256 is not the expected one.
     Mismatch(String),
 }
 
@@ -497,9 +582,8 @@ impl std::fmt::Display for TakeVerifiedError {
 
 impl std::error::Error for TakeVerifiedError {}
 
-/// Takes one bounded object from the authenticated source node's out-bucket, verifying ownership metadata,
-/// exact byte length, and actual SHA-256 digest of the downloaded bytes. Always deletes the object from the
-/// out-bucket, even when verification fails.
+/// Takes one bounded artifact `node` uploaded and checks its exact length and SHA-256. It leaves the store, also when a
+/// check fails.
 pub async fn take_verified_node_object(
     state: &AppState,
     node: &str,
@@ -507,10 +591,6 @@ pub async fn take_verified_node_object(
     expected: Expected<'_>,
     limit: u64,
 ) -> Result<Vec<u8>, TakeVerifiedError> {
-    use data_encoding::HEXLOWER;
-    use sha2::{Digest as _, Sha256};
-    use tokio::io::AsyncReadExt as _;
-
     if !object::is_out_name(name) {
         return Err(TakeVerifiedError::Refused(format!(
             "object name {name} is not one valid subject token"
@@ -522,20 +602,24 @@ pub async fn take_verified_node_object(
             expected.bytes
         )));
     }
-    if expected.sha256.len() != 64
-        || !expected
-            .sha256
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if !orbit_bulk::valid_sha256(expected.sha256) {
         return Err(TakeVerifiedError::Refused(
             "expected SHA-256 must be 64 lowercase hexadecimal characters".into(),
         ));
     }
+    let matches = |bytes: u64, sha256: &str| {
+        bytes == expected.bytes
+            && crate::api::constant_time_eq(sha256.as_bytes(), expected.sha256.as_bytes())
+    };
+    let mismatch = || {
+        TakeVerifiedError::Mismatch(format!(
+            "object {name} from {node} did not match expected size/digest"
+        ))
+    };
 
-    let source = object::out_bucket(&state.subject_prefix, node);
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
+        let source = Place::Out(node).bucket(&state.subject_prefix);
         let Some(bytes) = agent.take_object(&source, name) else {
             return Err(TakeVerifiedError::Unavailable(format!(
                 "object {name} is missing from {source}"
@@ -547,98 +631,46 @@ pub async fn take_verified_node_object(
                 "the node's object exceeds the transfer limit".into(),
             ));
         }
-        let actual_sha = HEXLOWER.encode(&Sha256::digest(&bytes));
-        if bytes.len() as u64 != expected.bytes
-            || !crate::api::constant_time_eq(actual_sha.as_bytes(), expected.sha256.as_bytes())
-        {
-            return Err(TakeVerifiedError::Mismatch(format!(
-                "object {name} in {source} did not match expected size/digest"
-            )));
-        }
-        return Ok(bytes);
+        let sha256 = HEXLOWER.encode(&Sha256::digest(&bytes));
+        return if matches(bytes.len() as u64, &sha256) {
+            Ok(bytes)
+        } else {
+            Err(mismatch())
+        };
     }
 
-    let store = bucket(&state.nats, source.clone())
-        .await
-        .map_err(TakeVerifiedError::Unavailable)?;
-    let info = store
-        .info(name)
-        .await
-        .map_err(|error| TakeVerifiedError::Unavailable(format!("read object {name}: {error}")))?;
-    let result = async {
-        written_by_node(&info, &source, name).map_err(TakeVerifiedError::Refused)?;
-        if info.size as u64 > limit {
-            return Err(TakeVerifiedError::Refused(
-                "the node's object exceeds the transfer limit".into(),
-            ));
-        }
-        if !holds_expected(&info, name, expected) {
-            return Err(TakeVerifiedError::Mismatch(format!(
-                "object {name} in {source} metadata did not match expected size/digest"
-            )));
-        }
-        let mut bytes = Vec::new();
-        let reader = store
-            .get(name)
-            .await
-            .map_err(|error| TakeVerifiedError::Unavailable(error.to_string()))?;
-        reader
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|error| TakeVerifiedError::Unavailable(error.to_string()))?;
-        let actual_sha = HEXLOWER.encode(&Sha256::digest(&bytes));
-        if bytes.len() as u64 != expected.bytes
-            || !crate::api::constant_time_eq(actual_sha.as_bytes(), expected.sha256.as_bytes())
-        {
-            return Err(TakeVerifiedError::Mismatch(format!(
-                "object {name} in {source} bytes did not match expected size/digest"
-            )));
-        }
+    let read = read_upload(state, node, name, limit).await;
+    delete(state, Place::Out(node), name).await;
+    let (bytes, stored) = read?;
+    if matches(stored.bytes, &stored.sha256) {
         Ok(bytes)
+    } else {
+        Err(mismatch())
     }
-    .await;
-    drop_object(&store, name).await;
-    result
 }
 
-/// Deletes object `name` from `place`; a failure is only logged, as the object leaves after [`MAX_AGE`] anyway.
+/// Deletes artifact `name` from `place`; a failure is only logged, as the artifact leaves after [`MAX_AGE`] anyway.
 pub async fn delete(state: &AppState, place: Place<'_>, name: &str) {
-    let source = place.bucket(&state.subject_prefix);
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
+        let source = place.bucket(&state.subject_prefix);
         agent.delete_object(&source, name);
         agent.object_moved(format!("{source} -> deleted: {name}"));
         return;
     }
-    match bucket(&state.nats, source).await {
-        Ok(store) => drop_object(&store, name).await,
-        Err(err) => {
-            tracing::warn!(%err, object = name, "object delete failed; it expires in a day");
-        }
-    }
-}
-
-async fn drop_object(store: &ObjectStore, name: &str) {
-    if let Err(err) = store.delete(name).await {
+    if let Err(err) = state.artifacts.remove(place, name) {
         tracing::warn!(%err, object = name, "object delete failed; it expires in a day");
     }
 }
 
-/// The node's publish-scoped Core NATS relay for object chunks and GitHub credentials, on the subscription
+/// Answers the nodes' requests for bulk certificates and tickets and for GitHub credentials, on the subscription
 /// [`node_requests`] made.
 pub async fn serve_node_requests(
     state: AppState,
     credentials: Credentials,
     requests: NodeRequests,
 ) -> anyhow::Result<()> {
-    relay(
-        state.nats.clone(),
-        &state.subject_prefix,
-        Some((&state.github_api, credentials)),
-        requests,
-    )
-    .await
+    relay(Some(&state), &state.github_api, credentials, requests).await
 }
 
 pub async fn node_requests(
@@ -648,162 +680,51 @@ pub async fn node_requests(
     NodeRequests::subscribe(nats, subject::object_read_all(prefix)).await
 }
 
-#[cfg(any(test, feature = "test-fixtures"))]
-pub async fn serve(nats: async_nats::Client, prefix: String) -> anyhow::Result<()> {
-    let requests = node_requests(&nats, &prefix).await?;
-    relay(nats, &prefix, None, requests).await
-}
-
 pub async fn relay(
-    nats: async_nats::Client,
-    prefix: &str,
-    github: Option<(&str, Credentials)>,
+    state: Option<&AppState>,
+    github_api: &str,
+    credentials: Credentials,
     mut requests: NodeRequests,
 ) -> anyhow::Result<()> {
-    let nats = &nats;
     requests
         .serve(RELAY_CONCURRENCY, |request| async move {
-            match answer(nats, prefix, github, &request).await? {
-                Some((headers, payload)) => request.reply.with_headers(headers, payload).await,
-                None => Ok(()),
-            }
+            let (headers, payload) = answer(state, github_api, credentials, &request).await?;
+            request.reply.with_headers(headers, payload).await
         })
         .await;
     anyhow::bail!("node relay subscription ended")
 }
 
-/// The headers and bytes for a validated relay request; None when `nats-server` sends the answer, a window of chunks.
+/// The headers and bytes for a validated node request.
 pub async fn answer(
-    nats: &async_nats::Client,
-    prefix: &str,
-    github: Option<(&str, Credentials)>,
+    state: Option<&AppState>,
+    github_api: &str,
+    credentials: Credentials,
     msg: &NodeRequest,
-) -> anyhow::Result<Option<(HeaderMap, axum::body::Bytes)>> {
+) -> anyhow::Result<(HeaderMap, axum::body::Bytes)> {
     let node = &msg.node;
+    let mut headers = HeaderMap::new();
     if let Some(version) = msg
         .headers
         .as_ref()
         .and_then(|headers| headers.get(github_credentials::REQUEST_HEADER))
     {
         let response = match (
-            github,
             version.as_str() == github_credentials::VERSION,
             serde_json::from_slice::<github_credentials::Request>(&msg.payload),
         ) {
-            (Some((api, credentials)), true, Ok(request)) => credentials(api, node, request).await,
+            (true, Ok(request)) => credentials(github_api, node, request).await,
             _ => github_credentials::Reply::Unavailable,
         };
-        let mut headers = HeaderMap::new();
         headers.insert(
             github_credentials::REQUEST_HEADER,
             github_credentials::VERSION,
         );
-        let payload = serde_json::to_vec(&response)?.into();
-        return Ok(Some((headers, payload)));
+        return Ok((headers, serde_json::to_vec(&response)?.into()));
     }
-    let status = |s: &str| {
-        let mut h = HeaderMap::new();
-        h.insert(object::STATUS_HEADER, s);
-        Ok(Some((h, axum::body::Bytes::new())))
-    };
-    let Ok(request) = serde_json::from_slice::<object::ReadRequest>(&msg.payload) else {
-        return status(object::FAILED);
-    };
-    if let Some(batch) = request.batch {
-        let bucket = object::in_bucket(prefix, node);
-        let stream = format!("OBJ_{bucket}");
-        let target = request.inbox.as_deref().unwrap_or(msg.reply.inbox());
-        if !subject::own_inbox(node, target) || !NodeReply::direct_get_fits(target, &stream) {
-            return status(object::FAILED);
-        }
-        let Ok(info) = own_object(nats, &bucket, &request.name).await else {
-            return status(object::MISSING);
-        };
-        let Some(from) = first_after(request.after).filter(|_| info.chunks > 0) else {
-            return status(object::END);
-        };
-        let window = window(&bucket, &info.nuid, from, batch, request.max_bytes);
-        msg.reply.direct_get_to(target, &stream, &window).await?;
-        return Ok(None);
-    }
-    match read_chunk(nats, prefix, node, &request).await {
-        Ok(Some((seq, payload))) => {
-            let mut h = HeaderMap::new();
-            h.insert(object::SEQ_HEADER, seq.to_string().as_str());
-            Ok(Some((h, payload)))
-        }
-        Ok(None) => status(object::END),
-        Err(Missing) => status(object::MISSING),
-    }
-}
-
-struct Missing;
-
-/// The metadata of object `name` in a node's in-bucket `bucket`. A deleted object or a link to another one is missing.
-async fn own_object(
-    nats: &async_nats::Client,
-    bucket: &str,
-    name: &str,
-) -> Result<jetstream::object_store::ObjectInfo, Missing> {
-    let store = jetstream::new(nats.clone())
-        .get_object_store(bucket)
-        .await
-        .map_err(|_| Missing)?;
-    let info = store.info(name).await.map_err(|_| Missing)?;
-    if info.deleted || info.options.as_ref().is_some_and(|o| o.link.is_some()) {
-        return Err(Missing);
-    }
-    Ok(info)
-}
-
-/// The direct get for the chunks `nuid` of `bucket` from stream sequence `from` on, within the relay's caps. NATS reads
-/// a 0 as no limit, so neither cap may be one.
-fn window(
-    bucket: &str,
-    nuid: &str,
-    from: u64,
-    batch: u32,
-    max_bytes: Option<u64>,
-) -> serde_json::Value {
-    serde_json::json!({
-        "batch": batch.clamp(1, WINDOW_CHUNKS),
-        "max_bytes": max_bytes.unwrap_or(WINDOW_BYTES).clamp(1, WINDOW_BYTES),
-        "seq": from,
-        "next_by_subj": object::chunk_subject(bucket, nuid),
-    })
-}
-
-/// The first chunk of object `request.name` in node `node`'s in-bucket stored after `request.after`, with its stream
-/// sequence; None past the last chunk.
-async fn read_chunk(
-    nats: &async_nats::Client,
-    prefix: &str,
-    node: &str,
-    request: &object::ReadRequest,
-) -> Result<Option<(u64, axum::body::Bytes)>, Missing> {
-    let name = object::in_bucket(prefix, node);
-    let info = own_object(nats, &name, &request.name).await?;
-    let stream = jetstream::new(nats.clone())
-        .get_stream(format!("OBJ_{name}"))
-        .await
-        .map_err(|_| Missing)?;
-    // No stream sequence follows `u64::MAX`: the read is past the last chunk, never back at the first.
-    let Some(from) = first_after(request.after) else {
-        return Ok(None);
-    };
-    match stream
-        .direct_get_next_for_subject(format!("$O.{name}.C.{}", info.nuid), Some(from))
-        .await
-    {
-        Ok(message) => Ok(Some((message.sequence, message.payload))),
-        Err(e) if e.kind() == jetstream::stream::DirectGetErrorKind::NotFound => Ok(None),
-        Err(_) => Err(Missing),
-    }
-}
-
-/// The first stream sequence a chunk read after `after` starts from; none past the last possible sequence.
-fn first_after(after: u64) -> Option<u64> {
-    after.checked_add(1)
+    let state = state.ok_or_else(|| anyhow::anyhow!("no artifact store answers {node}"))?;
+    let reply = crate::bulk::answer(state, node, &msg.payload).await;
+    Ok((headers, serde_json::to_vec(&reply)?.into()))
 }
 
 pub type Credentials = for<'a> fn(
@@ -813,585 +734,4 @@ pub type Credentials = for<'a> fn(
 ) -> futures::future::BoxFuture<'a, github_credentials::Reply>;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_chunk_read_after_the_last_sequence_ends_instead_of_wrapping() {
-        assert_eq!(first_after(0), Some(1));
-        assert_eq!(first_after(41), Some(42));
-        assert_eq!(first_after(u64::MAX), None);
-    }
-
-    #[test]
-    fn the_relay_answers_only_on_the_nodes_own_inbox() {
-        assert!(subject::own_inbox("a", "_INBOX.a.x1y2"));
-        assert!(!subject::own_inbox("a", "_INBOX.a"));
-        assert!(!subject::own_inbox("a", "_INBOX.a."));
-        assert!(!subject::own_inbox("a", "_INBOX.ab.x1"));
-        assert!(!subject::own_inbox("a", "_INBOX.b.x1"));
-        assert!(!subject::own_inbox("a", "alt.agent.b.orders"));
-    }
-
-    /// A subject of `len` bytes in node `a`'s inbox.
-    fn inbox_of(len: usize) -> String {
-        format!("{:x<len$}", "_INBOX.a.")
-    }
-
-    /// The longest target whose direct get stays within the 4096 bytes `nats-server` takes as one line, with room for a
-    /// payload size of 20 digits.
-    fn longest_target() -> usize {
-        4096 - "PUB $JS.API.DIRECT.GET.OBJ_alt-in-a  \r\n".len() - 20
-    }
-
-    /// Window targets outside node `a`'s inbox, no single subject in it, or too long for a direct get.
-    fn refused_targets() -> Vec<String> {
-        let mut targets = [
-            "_INBOX.b.x1",
-            "_INBOX.a",
-            "_INBOX.ab.x1",
-            "_INBOX.a.*",
-            "_INBOX.a.>",
-            "alt.agent.b.orders",
-            "$JS.API.STREAM.DELETE.OBJ_alt-in-a",
-            "_R_.x",
-            "",
-        ]
-        .map(String::from)
-        .to_vec();
-        targets.extend([inbox_of(longest_target() + 1), inbox_of(8 * 1024)]);
-        targets
-    }
-
-    /// What [`answer`] refuses a window for `target` with, as the request's `inbox` and as its bare reply subject.
-    async fn refusals(nats: &async_nats::Client, target: &str) -> [Option<String>; 2] {
-        let named = sent_to("dump-0001", target);
-        let bare = read("dump-0001", Some(8), None);
-        let mut refusals = [None, None];
-        for (refusal, (request, reply)) in refusals
-            .iter_mut()
-            .zip([(named, "_INBOX.a.reply"), (bare, target)])
-        {
-            let payload = serde_json::to_vec(&request).unwrap();
-            let request = crate::node_requests::unchecked(nats, "a", reply, payload);
-            let answer = answer(nats, "alt", None, &request).await.unwrap();
-            *refusal = answer.and_then(|(headers, payload)| {
-                assert!(payload.is_empty());
-                Some(headers.get(object::STATUS_HEADER)?.to_string())
-            });
-        }
-        refusals
-    }
-
-    #[tokio::test]
-    async fn a_window_for_a_refused_target_fails() {
-        let state = AppState::offline().await;
-        for target in &refused_targets() {
-            let failed = Some(object::FAILED.to_owned());
-            assert_eq!(
-                refusals(&state.nats, target).await,
-                [failed.clone(), failed],
-                "{target:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_resumed_copy_keeps_only_an_object_of_the_expected_size_and_digest() {
-        use base64::Engine as _;
-        use sha2::Digest as _;
-
-        let bytes = b"export";
-        let sha = sha2::Sha256::digest(bytes);
-        let hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
-        let digest = format!(
-            "SHA-256={}",
-            base64::engine::general_purpose::URL_SAFE.encode(sha)
-        );
-        let info = |v: serde_json::Value| {
-            serde_json::from_value::<jetstream::object_store::ObjectInfo>(v).unwrap()
-        };
-        let whole = serde_json::json!({"name": "t1", "bucket": "alt-in-b", "nuid": "N1",
-            "size": bytes.len(), "chunks": 1, "digest": digest});
-        let expected = Expected {
-            bytes: bytes.len() as u64,
-            sha256: &hex,
-        };
-        assert!(holds_expected(&info(whole.clone()), "t1", expected));
-        for (key, value) in [
-            ("size", serde_json::json!(bytes.len() - 1)),
-            ("digest", serde_json::json!("SHA-256=AAAA")),
-            ("digest", serde_json::Value::Null),
-            ("name", serde_json::json!("t2")),
-            ("deleted", serde_json::json!(true)),
-            (
-                "options",
-                serde_json::json!({"link": {"bucket": "alt-in-c", "name": "t1"}}),
-            ),
-        ] {
-            let mut other = whole.clone();
-            other[key] = value;
-            assert!(!holds_expected(&info(other), "t1", expected), "{key}");
-        }
-        let other_sha = "0".repeat(64);
-        assert!(!holds_expected(
-            &info(whole),
-            "t1",
-            Expected {
-                sha256: &other_sha,
-                ..expected
-            }
-        ));
-    }
-
-    #[test]
-    fn metadata_a_node_wrote_must_name_its_own_object() {
-        let info = |v: serde_json::Value| {
-            serde_json::from_value::<jetstream::object_store::ObjectInfo>(v).unwrap()
-        };
-        let own = serde_json::json!({"name": "op-00000001", "bucket": "alt-out-a",
-            "nuid": "op-00000001", "size": 3, "chunks": 1});
-        assert!(written_by_node(&info(own.clone()), "alt-out-a", "op-00000001").is_ok());
-        for (key, value) in [
-            ("bucket", serde_json::json!("alt-in-b")),
-            ("nuid", serde_json::json!("ABCDEF")),
-            ("name", serde_json::json!("op-00000002")),
-            ("deleted", serde_json::json!(true)),
-            (
-                "options",
-                serde_json::json!({"link": {"bucket": "alt-in-b", "name": "dump.sql"}}),
-            ),
-        ] {
-            let mut other = own.clone();
-            other[key] = value;
-            assert!(
-                written_by_node(&info(other), "alt-out-a", "op-00000001").is_err(),
-                "{key}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_window_never_leaves_the_relays_caps() {
-        let caps = |batch, max_bytes| {
-            let get = window("alt-in-a", "N1", 42, batch, max_bytes);
-            assert_eq!(get["seq"], 42);
-            assert_eq!(get["next_by_subj"], "$O.alt-in-a.C.N1");
-            (
-                get["batch"].as_u64().unwrap(),
-                get["max_bytes"].as_u64().unwrap(),
-            )
-        };
-        assert_eq!(caps(8, Some(1024)), (8, 1024));
-        assert_eq!(caps(0, None), (1, 4_194_304));
-        assert_eq!(caps(1, Some(0)), (1, 1));
-        assert_eq!(caps(17, Some(4_194_305)), (16, 4_194_304));
-        assert_eq!(caps(u32::MAX, Some(u64::MAX)), (16, 4_194_304));
-    }
-
-    /// A broker with the auth callout and the relay, a node `a` and what the relay asks of `nats-server` for it.
-    struct Relay {
-        live: crate::nats_auth::tests::Live,
-        a: async_nats::Client,
-        b: async_nats::Client,
-        /// Node `a`'s requests on its relay subject.
-        requests: async_nats::Subscriber,
-        /// Every direct get on `a`'s in-bucket, the relay's metadata reads included.
-        gets: async_nats::Subscriber,
-    }
-
-    impl Relay {
-        async fn start() -> Self {
-            let (a, b) = (nkeys::KeyPair::new_user(), nkeys::KeyPair::new_user());
-            let live = crate::nats_auth::tests::Live::start(&[("a", &a), ("b", &b)]).await;
-            let relay = node_requests(&live.gateway, "alt").await.unwrap();
-            tokio::spawn(super::relay(live.gateway.clone(), "alt", None, relay));
-            // The test watches on a connection of its own, so the relay's traffic can be measured.
-            let watch = live.gateway_again().await;
-            let requests = watch.subscribe("alt.agent.a.object").await.unwrap();
-            let gets = watch
-                .subscribe("$JS.API.DIRECT.GET.OBJ_alt-in-a")
-                .await
-                .unwrap();
-            watch.flush().await.unwrap();
-            live.gateway.flush().await.unwrap();
-            Self {
-                a: live.node("a", &a).await,
-                b: live.node("b", &b).await,
-                live,
-                requests,
-                gets,
-            }
-        }
-
-        async fn put(&self, name: &str, data: &[u8]) {
-            put_in(&self.live.gateway, "alt", "a", name, &mut &data[..])
-                .await
-                .unwrap();
-        }
-
-        /// The windows the relay triggered since the last call, with their reply subjects.
-        async fn windows(&mut self) -> Vec<(serde_json::Value, String)> {
-            let mut windows = Vec::new();
-            while let Some(get) = soon(&mut self.gets).await {
-                let body: serde_json::Value = serde_json::from_slice(&get.payload).unwrap();
-                if body.get("batch").is_some() {
-                    windows.push((body, get.reply.unwrap().to_string()));
-                }
-            }
-            windows
-        }
-
-        async fn requested(&mut self) -> usize {
-            let mut requests = 0;
-            while soon(&mut self.requests).await.is_some() {
-                requests += 1;
-            }
-            requests
-        }
-
-        /// Node `a`'s request with `reply` as its reply subject.
-        async fn ask(&self, request: &object::ReadRequest, reply: &str) {
-            let payload = serde_json::to_vec(request).unwrap();
-            self.a
-                .publish_with_reply("alt.agent.a.object", reply.to_owned(), payload.into())
-                .await
-                .unwrap();
-        }
-    }
-
-    async fn soon(messages: &mut async_nats::Subscriber) -> Option<async_nats::Message> {
-        use futures::StreamExt as _;
-        tokio::time::timeout(Duration::from_millis(500), messages.next())
-            .await
-            .ok()
-            .flatten()
-    }
-
-    fn read(name: &str, batch: Option<u32>, max_bytes: Option<u64>) -> object::ReadRequest {
-        object::ReadRequest {
-            name: name.into(),
-            after: 0,
-            batch,
-            max_bytes,
-            inbox: None,
-        }
-    }
-
-    /// A read of one window that names `inbox` for its chunks.
-    fn sent_to(name: &str, inbox: &str) -> object::ReadRequest {
-        object::ReadRequest {
-            inbox: Some(inbox.into()),
-            ..read(name, Some(8), None)
-        }
-    }
-
-    fn header(message: &async_nats::Message, name: &str) -> Option<String> {
-        let headers = message.headers.as_ref()?;
-        headers.get(name).map(|v| v.as_str().to_owned())
-    }
-
-    /// Through a real `nats-server` with the callout: a node without any JetStream read permission downloads an object
-    /// of several windows with one relay request each. `nats-server` sends the chunks to the node's own inbox, and none
-    /// of their bytes leave through the Gateway. A node that asks for single chunks still gets them.
-    #[tokio::test]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_a_node_downloads_windows_the_gateway_never_copies() {
-        use sha2::Digest as _;
-        use std::sync::atomic::Ordering;
-        let mut relay = Relay::start().await;
-        let data: Vec<u8> = (0..10_000_000u32).map(|i| (i % 251) as u8).collect();
-        relay.put("dump-0001", &data).await;
-        relay.windows().await;
-        let sent = || {
-            let statistics = relay.live.gateway.statistics();
-            statistics.out_bytes.load(Ordering::Relaxed)
-        };
-        let before = sent();
-        let mut reader = object::Reader::new(relay.a.clone(), "alt", "a", "dump-0001");
-        let (mut bytes, mut sha256) = (0, sha2::Sha256::new());
-        while let Some(chunk) = reader.next().await.unwrap() {
-            bytes += chunk.len();
-            sha256.update(&chunk);
-        }
-        assert_eq!(bytes, data.len());
-        assert_eq!(sha256.finalize(), sha2::Sha256::digest(&data));
-        let copied = sent() - before;
-        assert!(copied < 64 * 1024, "the Gateway sent {copied} bytes");
-        // 20 chunks of 512 KiB, 8 to a window.
-        assert_eq!(relay.requested().await, 3);
-        let windows = relay.windows().await;
-        assert_eq!(windows.len(), 3);
-        for (get, reply) in &windows {
-            assert_eq!(get["batch"], 8);
-            assert_eq!(get["max_bytes"], 4_194_304);
-            assert!(subject::own_inbox("a", reply), "{reply}");
-        }
-
-        // The frames of one window are nats-server's own.
-        let mut inbox = relay.a.subscribe("_INBOX.a.raw").await.unwrap();
-        relay
-            .ask(&read("dump-0001", Some(2), None), "_INBOX.a.raw")
-            .await;
-        for _ in 0..2 {
-            let chunk = soon(&mut inbox).await.unwrap();
-            assert!(header(&chunk, "Nats-Sequence").is_some());
-            assert_eq!(header(&chunk, object::SEQ_HEADER), None);
-            assert_eq!(chunk.payload.len(), CHUNK);
-        }
-        let end = soon(&mut inbox).await.unwrap();
-        assert_eq!(end.status.map(|s| s.as_u16()), Some(204));
-        assert_eq!(header(&end, "Nats-Num-Pending").as_deref(), Some("18"));
-
-        // An agent that knows no windows: one chunk per request, sent by the relay.
-        relay.windows().await;
-        let (mut request, mut single) = (read("dump-0001", None, None), Vec::new());
-        loop {
-            let payload = serde_json::to_vec(&request).unwrap();
-            let answer = relay
-                .a
-                .request("alt.agent.a.object", payload.into())
-                .await
-                .unwrap();
-            let Some(seq) = header(&answer, object::SEQ_HEADER) else {
-                let status = header(&answer, object::STATUS_HEADER);
-                assert_eq!(status.as_deref(), Some(object::END));
-                break;
-            };
-            request.after = seq.parse().unwrap();
-            single.extend_from_slice(&answer.payload);
-        }
-        assert!(single == data, "read {} of {}", single.len(), data.len());
-        assert!(relay.windows().await.is_empty());
-        assert_eq!(relay.live.violations(), Vec::<String>::new());
-    }
-
-    /// The relay triggers a direct get only for an object the node may read, only within its caps and only to the
-    /// node's own inbox.
-    #[tokio::test]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_a_refused_window_never_reaches_the_direct_get() {
-        let mut relay = Relay::start().await;
-        relay.put("dump-0001", b"SELECT 1;").await;
-        relay.put("empty-0001", b"").await;
-        relay.put("gone-0001", b"gone").await;
-        let store = bucket(&relay.live.gateway, "alt-in-a".into())
-            .await
-            .unwrap();
-        store.delete("gone-0001").await.unwrap();
-        let target = store.info("dump-0001").await.unwrap();
-        store.add_link("link-0001", &target).await.unwrap();
-        relay.windows().await;
-
-        // Another node's inbox, its orders, and subjects that are no inbox.
-        let mut stolen = relay.b.subscribe("_INBOX.b.>").await.unwrap();
-        let mut orders = relay
-            .live
-            .gateway
-            .subscribe("alt.agent.b.orders")
-            .await
-            .unwrap();
-        relay.live.gateway.flush().await.unwrap();
-        for reply in [
-            "_INBOX.b.x1",
-            "alt.agent.b.orders",
-            "_INBOX.a",
-            "_INBOX.ab.x1",
-        ] {
-            relay.ask(&read("dump-0001", Some(8), None), reply).await;
-        }
-        assert_eq!(relay.requested().await, 4);
-        assert!(relay.windows().await.is_empty());
-        assert!(soon(&mut stolen).await.is_none());
-        assert!(soon(&mut orders).await.is_none());
-
-        // Objects the relay refuses or ends itself.
-        let mut inbox = relay.a.subscribe("_INBOX.a.raw").await.unwrap();
-        let past = object::ReadRequest {
-            after: u64::MAX,
-            ..read("dump-0001", Some(8), None)
-        };
-        for (request, status) in [
-            (read("absent-0001", Some(8), None), object::MISSING),
-            (read("gone-0001", Some(8), None), object::MISSING),
-            (read("link-0001", Some(8), None), object::MISSING),
-            (read("empty-0001", Some(8), None), object::END),
-            (past, object::END),
-        ] {
-            relay.ask(&request, "_INBOX.a.raw").await;
-            let answer = soon(&mut inbox).await.unwrap();
-            assert_eq!(
-                header(&answer, object::STATUS_HEADER).as_deref(),
-                Some(status),
-                "{request:?}"
-            );
-        }
-        assert!(relay.windows().await.is_empty());
-
-        // What a node asks for never lifts the caps.
-        for (batch, max_bytes, caps) in [
-            (0, None, (1, 4_194_304)),
-            (8, Some(0), (8, 1)),
-            (u32::MAX, Some(u64::MAX), (16, 4_194_304)),
-        ] {
-            relay
-                .ask(&read("dump-0001", Some(batch), max_bytes), "_INBOX.a.raw")
-                .await;
-            let chunk = soon(&mut inbox).await.unwrap();
-            assert_eq!(&chunk.payload[..], b"SELECT 1;");
-            let end = soon(&mut inbox).await.unwrap();
-            assert_eq!(end.status.map(|s| s.as_u16()), Some(204));
-            let windows = relay.windows().await;
-            assert_eq!(windows.len(), 1);
-            assert_eq!(windows[0].0["batch"], caps.0);
-            assert_eq!(windows[0].0["max_bytes"], caps.1);
-            assert_eq!(windows[0].1, "_INBOX.a.raw");
-        }
-    }
-
-    /// Chunks go to the inbox the request names and the relay's own answers to its reply subject. An agent that names no
-    /// inbox gets both on its reply subject.
-    #[tokio::test]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_a_window_goes_to_the_named_inbox_and_a_status_to_the_reply_subject() {
-        let mut relay = Relay::start().await;
-        let data: Vec<u8> = (0..10_000_000u32).map(|i| (i % 251) as u8).collect();
-        relay.put("dump-0001", &data).await;
-        let mut chunks = relay.a.subscribe("_INBOX.a.chunks").await.unwrap();
-        let mut replies = relay.a.subscribe("_INBOX.a.reply").await.unwrap();
-        relay.windows().await;
-
-        // Every window of the object, on the inbox that `named` or else the reply subject gives.
-        for named in [Some("_INBOX.a.chunks"), None] {
-            let (inbox, other) = match named {
-                Some(_) => (&mut chunks, &mut replies),
-                None => (&mut replies, &mut chunks),
-            };
-            let mut request = object::ReadRequest {
-                inbox: named.map(Into::into),
-                ..read("dump-0001", Some(8), None)
-            };
-            let (mut got, mut windows) = (Vec::new(), 0);
-            loop {
-                relay.ask(&request, "_INBOX.a.reply").await;
-                windows += 1;
-                let end = loop {
-                    let message = soon(inbox).await.unwrap();
-                    let Some(seq) = header(&message, "Nats-Sequence") else {
-                        break message;
-                    };
-                    request.after = seq.parse().unwrap();
-                    got.extend_from_slice(&message.payload);
-                };
-                assert_eq!(end.status.map(|s| s.as_u16()), Some(204));
-                if header(&end, "Nats-Num-Pending").as_deref() == Some("0") {
-                    break;
-                }
-            }
-            assert!(got == data, "{named:?}: {} of {}", got.len(), data.len());
-            assert_eq!(windows, 3, "{named:?}");
-            assert!(soon(inbox).await.is_none(), "{named:?}");
-            assert!(soon(other).await.is_none(), "{named:?}");
-        }
-        assert_eq!(relay.windows().await.len(), 6);
-
-        // The relay's own answers.
-        let past = object::ReadRequest {
-            after: u64::MAX,
-            ..sent_to("dump-0001", "_INBOX.a.chunks")
-        };
-        let absent = sent_to("absent-0001", "_INBOX.a.chunks");
-        let mut malformed = serde_json::to_value(&absent).unwrap();
-        malformed["after"] = "x".into();
-        for (request, status) in [
-            (serde_json::to_value(&absent).unwrap(), object::MISSING),
-            (serde_json::to_value(&past).unwrap(), object::END),
-            (malformed, object::FAILED),
-        ] {
-            let payload = request.to_string().into();
-            relay
-                .a
-                .publish_with_reply("alt.agent.a.object", "_INBOX.a.reply", payload)
-                .await
-                .unwrap();
-            let answer = soon(&mut replies).await.unwrap();
-            assert_eq!(
-                header(&answer, object::STATUS_HEADER).as_deref(),
-                Some(status)
-            );
-        }
-        assert!(soon(&mut replies).await.is_none());
-        assert!(soon(&mut chunks).await.is_none());
-        assert!(relay.windows().await.is_empty());
-        assert_eq!(relay.live.violations(), Vec::<String>::new());
-    }
-
-    /// A window for a subject outside the node's inbox, or for one too long for a direct get, fails on the reply subject
-    /// before any direct get, the relay's own metadata read included. The Gateway keeps its connection.
-    #[tokio::test]
-    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_a_window_for_a_refused_target_dispatches_no_direct_get() {
-        let mut relay = Relay::start().await;
-        relay.put("dump-0001", b"SELECT 1;").await;
-        relay.windows().await;
-        let mut own = relay.a.subscribe("_INBOX.a.>").await.unwrap();
-        let mut stolen = relay.b.subscribe("_INBOX.b.>").await.unwrap();
-        relay.b.flush().await.unwrap();
-        let connects = || {
-            let statistics = relay.live.gateway.statistics();
-            statistics
-                .connects
-                .load(std::sync::atomic::Ordering::Relaxed)
-        };
-        let connected = connects();
-        for target in &refused_targets() {
-            relay
-                .ask(&sent_to("dump-0001", target), "_INBOX.a.reply")
-                .await;
-            let answer = soon(&mut own).await.unwrap();
-            assert_eq!(answer.subject.as_str(), "_INBOX.a.reply", "{target:?}");
-            assert_eq!(
-                header(&answer, object::STATUS_HEADER).as_deref(),
-                Some(object::FAILED),
-                "{target:?}"
-            );
-            // `NodeRequests` drops these as reply subjects, so they reach the relay's answer directly.
-            let failed = Some(object::FAILED.to_owned());
-            assert_eq!(
-                refusals(&relay.live.gateway, target).await,
-                [failed.clone(), failed],
-                "{target:?}"
-            );
-        }
-        // A reply subject the node's own request had room for, but a direct get has not.
-        let long = inbox_of(longest_target() + 1);
-        relay.ask(&read("dump-0001", Some(8), None), &long).await;
-        let answer = soon(&mut own).await.unwrap();
-        assert_eq!(answer.subject.as_str(), long);
-        assert_eq!(
-            header(&answer, object::STATUS_HEADER).as_deref(),
-            Some(object::FAILED)
-        );
-        relay.live.gateway.flush().await.unwrap();
-        assert!(soon(&mut relay.gets).await.is_none());
-        assert!(soon(&mut own).await.is_none());
-        assert!(soon(&mut stolen).await.is_none());
-
-        // Windows the relay grants next, the longest target included, arrive over the same connection.
-        for target in ["_INBOX.a.chunks", &inbox_of(longest_target())] {
-            relay
-                .ask(&sent_to("dump-0001", target), "_INBOX.a.reply")
-                .await;
-            let chunk = soon(&mut own).await.unwrap();
-            assert_eq!(chunk.subject.as_str(), target);
-            assert_eq!(&chunk.payload[..], b"SELECT 1;");
-            let end = soon(&mut own).await.unwrap();
-            assert_eq!(end.subject.as_str(), target);
-            assert_eq!(end.status.map(|s| s.as_u16()), Some(204));
-        }
-        assert_eq!(connects(), connected);
-        let windows = relay.windows().await;
-        assert_eq!(windows.len(), 2);
-        assert_eq!(windows[0].1, "_INBOX.a.chunks");
-    }
-}
+mod tests;

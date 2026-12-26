@@ -1272,7 +1272,8 @@ mod tests {
             assert_eq!(order.kind, orbit_proto::action::NODE_CONVERGE);
             let mut expected = json!({
                 "roles": [], "full": false, "settings": settings,
-                "transport_ports": state.firewall_ports.transport()
+                "transport_ports": state.firewall_ports.transport(),
+                "hub_public_key": crate::db::hub_key::public_key().await.unwrap(),
             });
             if enabled {
                 expected["host_identity"] = json!({

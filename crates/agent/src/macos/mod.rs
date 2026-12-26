@@ -288,6 +288,11 @@ async fn run() -> anyhow::Result<()> {
     {
         saved.primary_user = Some(u);
     }
+    if let Ok(key) = std::env::var(orbit_proto::bulk::HUB_KEY_VAR)
+        && !key.is_empty()
+    {
+        saved.hub_public_key = Some(key);
+    }
 
     let started_at: DateTime<Utc> = Utc::now();
     let wg = wireguard::WireGuardManager::new(&state_dir);
@@ -544,6 +549,12 @@ async fn serve(
         .subject_prefix
         .unwrap_or_else(|| DEFAULT_SUBJECT_PREFIX.into());
     let primary_user = enrolled.primary_user;
+    let hub_key = enrolled
+        .hub_public_key
+        .map(|key| {
+            orbit_proto::bulk::parse_hub_key(&key).context("the pinned Hub public key is malformed")
+        })
+        .transpose()?;
     let remote_control = ipc_state
         .remote_control
         .get_or_init(|| {
@@ -733,7 +744,16 @@ async fn serve(
     .with_udp(Arc::clone(&links), move |id| {
         nats::clone_ownership(user.as_deref(), id)
     });
+    let lane = orbit_agent::lane::Lane::new(
+        &node,
+        client.clone(),
+        &subject_prefix,
+        orbit_agent::lane::HubKey::new(hub_key),
+        Path::new(&state_dir),
+    );
+    lane.sweep();
     let ctx = Arc::new(nats::MacContext {
+        hub_key: lane.hub_key().clone(),
         node: node.clone(),
         state_dir: state_dir.clone(),
         primary_user,
@@ -1013,6 +1033,7 @@ async fn serve(
 
     let _orders_loop = AbortOnDrop(tokio::spawn({
         let client = client.clone();
+        let lane = Arc::clone(&lane);
         let prefix = subject_prefix;
         let seal = Arc::clone(&seal);
         let ctx = Arc::clone(&ctx);
@@ -1022,6 +1043,7 @@ async fn serve(
             loop {
                 if let Err(err) = nats::run_orders(
                     client.clone(),
+                    Arc::clone(&lane),
                     prefix.clone(),
                     Arc::clone(&seal),
                     Arc::clone(&ctx),
@@ -1181,6 +1203,7 @@ mod tests {
         let wg = wireguard::WireGuardManager::new("/tmp/orbit-mac-unused");
         let lan_peers_trigger = wg.tunnel_up_notify();
         let ctx = nats::MacContext {
+            hub_key: Default::default(),
             node: "nick".into(),
             state_dir: "/tmp/orbit-mac-unused".into(),
             primary_user: None,
@@ -1261,6 +1284,7 @@ mod tests {
             node: Some("nick".into()),
             nats_url: Some("nats://10.44.0.2:4222".into()),
             subject_prefix: Some("orbit".into()),
+            hub_public_key: None,
             primary_user: Some("nckrtl".into()),
             auto_maintain: true,
             ci_scaleset: None,
@@ -1649,6 +1673,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
             node: Some("mac-test".into()),
             nats_url: Some(format!("nats://127.0.0.1:{port}")),
             subject_prefix: Some("orbit".into()),
+            hub_public_key: None,
             primary_user: Some("daemon".into()),
             auto_maintain: false,
             ci_scaleset: None,

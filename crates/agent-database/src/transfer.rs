@@ -4,11 +4,10 @@
 //!
 //! PostgreSQL, MySQL and Valkey servers share one layout: one container and one data volume. A stopped container is
 //! the consistent write boundary for all three, so one path moves them all and no engine dumps SQL. The source takes
-//! the server off its active servers file, stops the container and archives the stopped volume; the agent writes the
-//! archive into its own out-bucket. The Gateway checks it and copies it into the destination's in-bucket; the
-//! destination reads it back through the Gateway's object relay, checks the same SHA-256 and size, restores the volume
-//! and runs the server as `database_server.create` does on a kept volume. The object I/O is the agent's: these actions
-//! take it as closures.
+//! the server off its active servers file, stops the container and archives the stopped volume, which the agent stages
+//! for the destination. The destination reads it from the source with the Gateway's ticket, checks the same SHA-256 and
+//! size, restores the volume and runs the server as `database_server.create` does on a kept volume. The transfer itself
+//! is the agent's: these actions take it as closures.
 //!
 //! An import that the agent's restart cut off runs again under the same order: what it finds under its own claim it
 //! discards and restores again. A finished import writes its receipt before the claim goes, so an order that comes
@@ -17,9 +16,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use orbit_bulk::staging::Stored;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
 use super::server::{self as database, Driver, Server};
 use super::{Settings, str_param, valid_slug};
@@ -100,16 +99,11 @@ fn transfer_param(params: &Value) -> Result<&str, String> {
     Ok(transfer)
 }
 
-/// `<state>/transfers`, where an archive waits while it moves.
+/// `<state>/transfers`, which also holds the claim and receipt of each server's import.
 fn transfers(state: &str) -> Result<PathBuf, String> {
     let dir = Path::new(state).join("transfers");
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     Ok(dir)
-}
-
-/// `<state>/transfers/database-server-<transfer>.tar`: the archive's file on this node while it moves.
-pub fn archive_file(state: &str, transfer: &str) -> Result<PathBuf, String> {
-    Ok(transfers(state)?.join(format!("database-server-{transfer}.tar")))
 }
 
 /// `<state>/transfers/database-server-<slug>.import`: the transfer whose import is making this server here. Written
@@ -135,41 +129,17 @@ fn publish(path: &Path, body: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-/// A file's SHA-256 and size.
-pub fn digest(path: &Path) -> Result<(String, u64), String> {
-    use std::io::Read as _;
-    let mut file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0u8; 256 * 1024];
-    let mut bytes = 0u64;
-    loop {
-        let n = file
-            .read(&mut buffer)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        bytes += n as u64;
-        hash.update(&buffer[..n]);
-    }
-    Ok((hex(&hash.finalize()), bytes))
-}
-
-/// Lowercase hexadecimal.
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 // ---- database_server.transfer_export ----
 
-/// Params `{driver, slug, transfer}`; the agent checks `bucket`. Takes the server off the active servers file, so a
-/// reboot does not start it again, stops its container and archives the stopped volume. `send` writes the archive into
-/// the out-bucket. The container and its volume stay for a restore or the retire. Answers `{transfer, sha256, bytes}`.
+/// Params `{driver, slug, transfer}`. Takes the server off the active servers file, so a reboot does not start it again,
+/// stops its container and archives the stopped volume. `stage` has the archive written to a file it names and keeps it,
+/// immutable, for the destination. The container and its volume stay for a restore or the retire. Answers
+/// `{transfer, sha256, bytes}`.
 pub(crate) fn export(
     host: &impl Host,
     settings: &Settings<'_>,
     params: &Value,
-    send: impl FnOnce(&Path) -> Result<(), String>,
+    stage: impl FnOnce(&dyn Fn(&Path) -> Result<(), String>) -> Result<Stored, String>,
 ) -> Result<Value, String> {
     let server = named_server(settings, params)?;
     let transfer = transfer_param(params)?;
@@ -177,22 +147,8 @@ pub(crate) fn export(
         active.remove(&server.slug);
     })?;
     host.stop(&server)?;
-    let file = archive_file(settings.state, transfer)?;
-    let _ = fs::remove_file(&file);
-    let result = host
-        .archive(&server, &file)
-        .and_then(|()| digest(&file))
-        .and_then(|(sha256, bytes)| {
-            if bytes > orbit_proto::database_limits::SERVER_TRANSFER_BYTES {
-                return Err(format!(
-                    "database.server_transfer_too_large: the volume archive holds {bytes} bytes"
-                ));
-            }
-            send(&file)?;
-            Ok(json!({"transfer": transfer, "sha256": sha256, "bytes": bytes}))
-        });
-    let _ = fs::remove_file(&file);
-    result
+    let staged = stage(&|file| host.archive(&server, file))?;
+    Ok(json!({"transfer": transfer, "sha256": staged.sha256, "bytes": staged.bytes}))
 }
 
 // ---- database_server.transfer_import ----
@@ -222,15 +178,15 @@ fn expected(params: &Value) -> Result<Expected<'_>, String> {
     })
 }
 
-/// Params: `database_server.create`'s and `{transfer, sha256, bytes}`. `receive` reads the archive into a new file
-/// and answers its SHA-256 and size; `start` runs the server on the restored volume as `database_server.create` does
+/// Params: `database_server.create`'s and `{transfer, sha256, bytes}`. `receive` answers the received
+/// archive's file, SHA-256 and size; `start` runs the server on the restored volume as `database_server.create` does
 /// and records it active. A failure after the claim removes what this import made: the server's containers, its
 /// volume, its LAN listener and its active entry.
 pub(crate) fn import(
     host: &impl Host,
     settings: &Settings<'_>,
     params: &Value,
-    receive: impl FnOnce(&Path) -> Result<(String, u64), String>,
+    receive: impl FnOnce() -> Result<(PathBuf, Stored), String>,
     start: impl FnOnce() -> Result<Value, String>,
     clear_lan: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<Value, String> {
@@ -253,11 +209,9 @@ pub(crate) fn import(
         host.discard(&server)?;
     }
     publish(&claim, want.transfer.as_bytes())?;
-    let file = archive_file(settings.state, want.transfer)?;
-    let _ = fs::remove_file(&file);
-    let made = receive(&file)
-        .and_then(|(sha256, bytes)| {
-            if sha256 != want.sha256 || bytes != want.bytes {
+    let made = receive()
+        .and_then(|(file, received)| {
+            if received.sha256 != want.sha256 || received.bytes != want.bytes {
                 return Err("database.server_transfer_archive_mismatch: the received archive is not the one that was sent".into());
             }
             host.restore(&server, &file)
@@ -271,7 +225,6 @@ pub(crate) fn import(
             .map_err(|e| e.to_string())?;
             publish(&receipt, &body).map(|()| answer)
         });
-    let _ = fs::remove_file(&file);
     match made {
         Ok(answer) => {
             let _ = fs::remove_file(&claim);
@@ -369,16 +322,14 @@ fn imported_by(state: &str, slug: &str, transfer: &str) -> Result<bool, String> 
 
 // ---- database_server.transfer_restore ----
 
-/// Params: `database_server.create`'s and `{transfer}`. Drops the archive file an export left and has `start` run the
-/// source server again on its untouched volume, verified and recorded active as `database_server.create` does.
+/// Params: `database_server.create`'s and `{transfer}`. Has `start` run the source server again on its untouched volume, verified and recorded active as `database_server.create` does.
 pub(crate) fn restore(
     settings: &Settings<'_>,
     params: &Value,
     start: impl FnOnce() -> Result<Value, String>,
 ) -> Result<Value, String> {
     named_server(settings, params)?;
-    let transfer = transfer_param(params)?;
-    let _ = fs::remove_file(archive_file(settings.state, transfer)?);
+    transfer_param(params)?;
     start()
 }
 
@@ -465,6 +416,13 @@ mod tests {
             )
             .unwrap();
         }
+        /// An archive file with its digest and size, as the agent answers it.
+        fn staged(&self, bytes: &[u8]) -> (PathBuf, Stored) {
+            let file = self.dir.path().join("archive");
+            fs::write(&file, bytes).unwrap();
+            let stored = Stored::of(&mut fs::File::open(&file).unwrap(), 1 << 20).unwrap();
+            (file, stored)
+        }
         fn leftovers(&self) -> Vec<String> {
             fs::read_dir(self.dir.path().join("transfers"))
                 .map(|entries| {
@@ -480,8 +438,8 @@ mod tests {
     const TRANSFER: &str = "op-0123456789";
 
     fn import_params(archive: &[u8]) -> Value {
-        let (sha256, bytes) = (hex(&Sha256::digest(archive)), archive.len());
-        json!({"driver": "pgsql", "slug": "main-pg", "transfer": TRANSFER, "sha256": sha256, "bytes": bytes})
+        let stored = Node::new().staged(archive).1;
+        json!({"driver": "pgsql", "slug": "main-pg", "transfer": TRANSFER, "sha256": stored.sha256, "bytes": stored.bytes})
     }
 
     /// Every engine leaves its active entry before its container stops, and its stopped volume
@@ -504,13 +462,15 @@ mod tests {
                 &host,
                 &node.settings(),
                 &json!({"driver": driver, "slug": slug, "transfer": TRANSFER}),
-                |file| {
+                |write| {
                     assert!(
                         node.active().is_empty(),
                         "the server left the active file first"
                     );
+                    let (file, stored) = node.staged(b"volume bytes");
+                    write(&file).unwrap();
                     *sent.borrow_mut() = Some(fs::read(file).unwrap());
-                    Ok(())
+                    Ok(stored)
                 },
             )
             .unwrap();
@@ -522,7 +482,7 @@ mod tests {
                 ]
             );
             assert_eq!(sent.into_inner().unwrap(), b"volume bytes");
-            assert_eq!(answer["sha256"], hex(&Sha256::digest(b"volume bytes")));
+            assert_eq!(answer["sha256"], node.staged(b"volume bytes").1.sha256);
             assert_eq!(answer["bytes"], 12);
             assert_eq!(answer["transfer"], TRANSFER);
             assert!(node.leftovers().is_empty(), "{:?}", node.leftovers());
@@ -560,13 +520,7 @@ mod tests {
                 &host,
                 &node.settings(),
                 &params,
-                |file| {
-                    fs::write(file, &host.archive).unwrap();
-                    Ok((
-                        hex(&Sha256::digest(&host.archive)),
-                        host.archive.len() as u64,
-                    ))
-                },
+                || Ok(node.staged(&host.archive)),
                 || {
                     host.log("start");
                     Ok(json!({"version": "18.1"}))
@@ -589,9 +543,13 @@ mod tests {
     /// An archive whose digest or size differs is refused before anything is restored or started.
     #[test]
     fn import_refuses_an_archive_that_is_not_the_one_sent() {
+        let good = Node::new().staged(b"volume bytes").1;
         for received in [
-            ("0".repeat(64), 12),
-            (hex(&Sha256::digest(b"volume bytes")), 11),
+            Stored {
+                sha256: "0".repeat(64),
+                ..good.clone()
+            },
+            Stored { bytes: 11, ..good },
         ] {
             let node = Node::new();
             let host = Fake {
@@ -602,7 +560,7 @@ mod tests {
                 &host,
                 &node.settings(),
                 &import_params(&host.archive),
-                |_| Ok(received.clone()),
+                || Ok((PathBuf::new(), received.clone())),
                 || unreachable!("no start"),
                 |_| Ok(()),
             )
@@ -626,7 +584,7 @@ mod tests {
             &host,
             &node.settings(),
             &import_params(b"x"),
-            |_| unreachable!("nothing is received"),
+            || unreachable!("nothing is received"),
             || unreachable!("no start"),
             |_| unreachable!("the LAN listener is not the import's"),
         )
@@ -657,10 +615,7 @@ mod tests {
             &host,
             &node.settings(),
             &import_params(&host.archive),
-            |file| {
-                fs::write(file, &host.archive).unwrap();
-                Ok(digest(file).unwrap())
-            },
+            || Ok(node.staged(&host.archive)),
             || Ok(json!({})),
             |_| Ok(()),
         )
@@ -687,10 +642,7 @@ mod tests {
             &host,
             &node.settings(),
             &import_params(&host.archive),
-            |file| {
-                fs::write(file, &host.archive).unwrap();
-                Ok(digest(file).unwrap())
-            },
+            || Ok(node.staged(&host.archive)),
             || {
                 node.set_active("main-pg");
                 Err("database.version_mismatch: expected 18".into())
@@ -728,10 +680,7 @@ mod tests {
             &host,
             &node.settings(),
             &import_params(&host.archive),
-            |file| {
-                fs::write(file, &host.archive).unwrap();
-                Ok(digest(file).unwrap())
-            },
+            || Ok(node.staged(&host.archive)),
             || unreachable!("no start"),
             |_| Ok(()),
         )
@@ -829,12 +778,10 @@ mod tests {
         }
     }
 
-    /// The restore drops a leftover archive and starts the source server again through the create path.
+    /// The restore starts the source server again through the create path.
     #[test]
     fn restore_starts_the_source_again_on_its_untouched_volume() {
         let node = Node::new();
-        let file = archive_file(node.settings().state, TRANSFER).unwrap();
-        fs::write(&file, b"partial").unwrap();
         let started = RefCell::new(false);
         restore(
             &node.settings(),
@@ -846,7 +793,6 @@ mod tests {
         )
         .unwrap();
         assert!(started.into_inner());
-        assert!(!file.exists());
     }
 
     #[test]
@@ -858,7 +804,7 @@ mod tests {
             json!({"driver": "pgsql", "slug": "../x", "transfer": TRANSFER}),
             json!({"driver": "sqlite", "slug": "main-pg", "transfer": TRANSFER}),
         ] {
-            assert!(export(&host, &node.settings(), &params, |_| Ok(())).is_err());
+            assert!(export(&host, &node.settings(), &params, |_| unreachable!()).is_err());
         }
         assert!(host.events().is_empty());
         let mut bad = import_params(b"x");
@@ -868,7 +814,7 @@ mod tests {
                 &host,
                 &node.settings(),
                 &bad,
-                |_| unreachable!(),
+                || unreachable!(),
                 || unreachable!(),
                 |_| Ok(())
             )

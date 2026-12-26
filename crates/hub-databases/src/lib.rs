@@ -14,7 +14,7 @@
 pub mod api;
 pub mod operations;
 pub use orbit_hub_core::{
-    AppState, access, bootstrap, bus, converge, db, extensions, firewall, lan, locks, logs,
+    AppState, access, bootstrap, bulk, bus, converge, db, extensions, firewall, lan, locks, logs,
     nats_auth, objects, pki, power_notices, presence, realtime, redact, release_alerts, secret,
     ssh, validation,
 };

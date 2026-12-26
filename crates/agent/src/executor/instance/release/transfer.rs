@@ -538,6 +538,8 @@ pub struct StageParams {
     pub transfer: String,
     pub sha256: String,
     pub bytes: u64,
+    /// The Gateway's ticket for the source's export.
+    pub ticket: String,
     /// The live commit the Gateway records; the export must carry it.
     pub commit: String,
     /// The live release's artifact digest the Gateway records; the release must carry it.
@@ -1165,7 +1167,7 @@ mod tests {
     fn stage_params() -> Value {
         json!({
             "flavor": "production", "instance_id": 4, "transfer": "op-transfer-1", "sha256": "a".repeat(64),
-            "bytes": 10, "commit": SHA, "artifact": format!("sha256:{}", "b".repeat(64)),
+            "bytes": 10, "ticket": "t", "commit": SHA, "artifact": format!("sha256:{}", "b".repeat(64)),
             "application": "/srv/workspace", "web": {"root": "/srv/workspace/public", "application": "/srv/workspace"},
             "routes": [{"domain": "shop.orbit", "publication": "public"}], "health_path": "/up",
             "environment": "APP_KEY=x\n", "processes": [], "schedules": [], "access": {},

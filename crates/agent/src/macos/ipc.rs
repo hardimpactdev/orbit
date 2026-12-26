@@ -687,6 +687,13 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
             let user = req.params["primary_user"]
                 .as_str()
                 .ok_or("params.primary_user is required")?;
+            let hub_public_key = req.params["hub_public_key"].as_str().map(str::to_owned);
+            if hub_public_key
+                .as_deref()
+                .is_some_and(|key| orbit_proto::bulk::parse_hub_key(key).is_none())
+            {
+                return Err("params.hub_public_key is malformed".into());
+            }
             let account = host::resolve_unprivileged_user(user)?;
             let updated = {
                 let mut saved = state.saved.lock().map_err(|_| "config lock poisoned")?;
@@ -698,6 +705,7 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
                     nats_url: Some(nats_url),
                     subject_prefix: Some(subject_prefix),
                     primary_user: Some(account.name),
+                    hub_public_key,
                     auto_maintain: saved.auto_maintain,
                     ci_scaleset: saved.ci_scaleset.clone(),
                 };
@@ -717,6 +725,10 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
             let mut saved = state.saved.lock().map_err(|_| "config lock poisoned")?;
             let updated = SavedConfig {
                 auto_maintain: enabled,
+                // A converge may have pinned it since the daemon started.
+                hub_public_key: config::load(&state.state_dir)
+                    .map_err(|e| format!("{e:#}"))?
+                    .hub_public_key,
                 ..saved.clone()
             };
             config::save(&state.state_dir, &updated)?;

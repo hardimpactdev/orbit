@@ -510,8 +510,8 @@ async fn stage_source(node: &str) -> Result<Value, JobError> {
     Ok(json!({"project": project, "instance": instance}))
 }
 
-/// Copies an uploaded seed archive from the Gateway's bucket into `node`'s in-bucket, where only that node reads it
-/// (through the object relay). The upload stays until the create succeeded, so a retry copies it again.
+/// Hands an uploaded seed archive to `node`, which alone gets a ticket to read it. The upload stays until the create
+/// succeeded, so a retry hands it over again.
 async fn seed_archive_on_node(
     state: &AppState,
     node: &str,
@@ -521,7 +521,7 @@ async fn seed_archive_on_node(
         .as_str()
         .ok_or("seed_archive: no name")?
         .to_owned();
-    crate::objects::hand_over(state, crate::objects::Source::SeedArchives, node, &name)
+    crate::objects::hand_over_seed(state, node, &name)
         .await
         .map_err(|e| JobError::coded("instance.seed_archive_missing", format_args!("{e}")))?;
     Ok(())

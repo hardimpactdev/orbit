@@ -1,7 +1,7 @@
 # Swamp proof cases for Slice 2 `database` family: `database:import`.
 # Ported from hardimpactdev/orbit swamp/proof/database/import.cases.yaml.
 # Adapted to Orbit: POST /api/v1/database-connections/{database}/import streams SQL/gzip dumps through
-# JetStream object store to the agent's database.import action; drops MySQL/local-file-path/signed-order cases.
+# the Gateway's artifact store and the bulk lane to the agent's database.import action; drops MySQL/local-file-path/signed-order cases.
 command: database:import
 chart: database/import
 target: app-dev

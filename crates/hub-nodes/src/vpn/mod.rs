@@ -22,7 +22,7 @@ use std::num::NonZeroU16;
 use chrono::Utc;
 use futures::future::join_all;
 use orbit_proto::action;
-use orbit_proto::firewall::{ClusterLanAllow, ClusterLanProtocol, ClusterLanRules};
+use orbit_proto::firewall::{BULK_PEER_PORT, ClusterLanAllow, ClusterLanProtocol, ClusterLanRules};
 use orbit_proto::lan_route::{LanPeer, WireGuardLanPeers};
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use orbit_proto::state::wireguard_peer_input_digest;
@@ -468,6 +468,8 @@ fn cluster_lan_peers(
 
 /// Inbound LAN allow rules for each Cluster member with a private `lan_ip`:
 /// - UDP on `listen_port` from every other Cluster member's `lan_ip`;
+/// - TCP on the bulk port from every other Cluster member's `lan_ip`, where it serves staged artifacts to the node a
+///   signed ticket names;
 /// - TCP on the member's effective Caddy HTTP and HTTPS ports from the Cluster Router's `lan_ip`.
 fn cluster_lan_allows(
     nodes: &[db::Node],
@@ -499,15 +501,21 @@ fn cluster_lan_allows(
             .collect();
         for &(member, _) in &members {
             let mut allows = BTreeSet::new();
-            if let Some(port) = wg_port {
-                for &(other, other_lan) in &members {
-                    if other.name != member.name {
-                        allows.insert(ClusterLanAllow {
-                            source: other_lan,
-                            protocol: ClusterLanProtocol::Udp,
-                            port,
-                        });
-                    }
+            for &(other, other_lan) in &members {
+                if other.name == member.name {
+                    continue;
+                }
+                allows.insert(ClusterLanAllow {
+                    source: other_lan,
+                    protocol: ClusterLanProtocol::Tcp,
+                    port: BULK_PEER_PORT,
+                });
+                if let Some(port) = wg_port {
+                    allows.insert(ClusterLanAllow {
+                        source: other_lan,
+                        protocol: ClusterLanProtocol::Udp,
+                        port,
+                    });
                 }
             }
             let caddy_http = member

@@ -1,0 +1,30 @@
+# The bulk relay as its own service. Its config holds a private key; make it on the Hub's host, readable by the relay only:
+#   orbit-hub bulk-relay-config > /etc/orbit/bulk-relay.json   (0640 root:orbit-bulk-relay)
+# Then name the relay to the Hub with ORBIT_BULK_RELAYS=<ip>:4462. Restart the relay after a new config.
+[Unit]
+Description=Orbit bulk relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orbit-bulk-relay
+Group=orbit-bulk-relay
+Environment=ORBIT_BULK_RELAY_CONFIG=/etc/orbit/bulk-relay.json
+Environment=ORBIT_BULK_RELAY_LISTEN=0.0.0.0:4462
+ExecStart=/opt/orbit-bulk-relay/bin/orbit-bulk-relay
+Restart=always
+RestartSec=2
+# It never writes a file: nothing on this host is writable to it.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=512M
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

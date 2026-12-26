@@ -1,7 +1,7 @@
 sequenceDiagram
   %% command: database:server:transfer
   %% kind: database_server.transfer
-  %% deviation: cold Docker volume export/import through the nodes' own JetStream object store buckets (source out-bucket, Gateway copy, destination in-bucket read through the Gateway relay) moves PostgreSQL, MySQL, and Valkey servers in one path; no per-engine SQL dump
+  %% deviation: cold Docker volume export/import over the bulk lane (staged on the source, read by the destination with a signed ticket, directly or through a relay) moves PostgreSQL, MySQL, and Valkey servers in one path; no per-engine SQL dump
   %% deviation: whole-action orders over NATS JetStream (database_server.transfer_export, database_server.transfer_import, instance.connection_environment, database_server.transfer_retire, database_server.transfer_restore) with journaled receipts
   %% not built yet: hot replication transfer and whole database role relocation
   autonumber
@@ -34,13 +34,25 @@ sequenceDiagram
     %%> What it does:
     %%> - drops the slug from the node's active servers file, so a reboot does not start the server again
     %%> - stops the server's container: the cold stop is the write boundary for PostgreSQL, MySQL, and Valkey alike (downtime starts)
-    %%> - archives the stopped data volume `<prefix>-<slug>-data` into its out-bucket `orbit-out-{source}`, publish only; the volume itself stays untouched
+    %%> - archives the stopped data volume `<prefix>-<slug>-data` into its transfer staging folder, immutable until `bulk.release` or the ticket's end; the volume itself stays untouched
     S-->>GW: Receipt · sha256 · bytes
-    Note over GW: Copy the archive<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · drop the source copy
+    Note over GW: Sign a transfer ticket<br/>this archive only · source to destination · size and digest · record it
+    GW->>S: bulk.offer order<br/>orbit.agent.{source}.orders · <op>.bulk.offer.0
+    %%> What it does:
+    %%> - checks the ticket with the pinned Hub key, admits the destination's addresses to the bulk port, and waits at the ticket's relays
+    S-->>GW: Receipt
+    GW->>D: bulk.fetch order<br/>orbit.agent.{dest}.orders · <op>.bulk.fetch.0
+    %%> What it does:
+    %%> - reads the archive from the source over mutual TLS (LAN, then WireGuard, then a relay) with the ticket
+    %%> - syncs each 4 MiB block before its BLAKE3 checkpoint, and resumes there after a lost connection or an agent restart
+    %%> - checks SHA-256 and byte length and holds the archive
+    D-->>GW: Receipt
+    GW->>S: bulk.release order<br/><op>.bulk.release.0
+    S-->>GW: Receipt · staged archive removed
     GW->>D: database_server.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.database-server.transfer-import.0
     %%> What it does:
     %%> - refuses when a container or volume for the slug already exists on the destination (`database.server_transfer_destination_exists`)
-    %%> - reads the archive from `orbit-in-{dest}` through the Gateway's object relay (`orbit.agent.{dest}.object`) and verifies SHA-256 and byte length (`database.server_transfer_archive_mismatch`)
+    %%> - checks the archive it holds again (`database.server_transfer_archive_mismatch`)
     %%> - restores `<prefix>-<slug>-data`, pulls the pinned image, starts the permanent container on the destination's private address and Instance bridge, and verifies the admin login and engine version
     %%> - adds the slug to the destination's active servers file
     %%> - when a step fails, removes the container and the volume this import made

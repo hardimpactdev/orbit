@@ -24,7 +24,7 @@ The request must originate at the node's WireGuard address. The private response
 - **Platform**: `linux` and `macos` are admitted. Any other platform, including `ipados`, returns `422` (`validation.failed`).
 - **What stays on the node record**: name, `host`, `wireguard_ip`, WireGuard public key, `lan_ip`, roles, `node_access` grants, `conn_node_environments` (including `is_primary_agent`), held sessions, and `metrics_exporters`. Orbit does not SSH, does not run `node.setup`, and does not change WireGuard or VPN peers.
 - **What changes**: `agent` becomes `true`, a fresh public `nats_key` is stored, `seal_key` is cleared so the next presence put binds the running agent's seal, and the core `orbit-agent` Tool row is inserted if missing.
-- **After you install the seed**: start `orbit-agent` with `ORBIT_NODE`, `ORBIT_NATS_URL`, `ORBIT_SUBJECT_PREFIX`, and `ORBIT_NATS_CREDENTIALS` pointing at the seed file (root, mode `0600`). The first presence put marks the node online. Host Conn session issue (`conn.host_session_issue`) then works for clients that hold a grant to this node.
+- **After you install the seed**: start `orbit-agent` with `ORBIT_NODE`, `ORBIT_NATS_URL`, `ORBIT_SUBJECT_PREFIX`, `ORBIT_HUB_PUBLIC_KEY` (the answer's `hub_public_key`, which the agent pins to check what the Hub signs), and `ORBIT_NATS_CREDENTIALS` pointing at the seed file (root, mode `0600`). The first presence put marks the node online. Host Conn session issue (`conn.host_session_issue`) then works for clients that hold a grant to this node.
 
 ## Adopt Technician on an existing agentless Linux node
 
@@ -105,7 +105,8 @@ if [[ $action == enroll ]]; then
   jq -er '.data |
     "ORBIT_NATS_URL=\(.nats_url)",
     "ORBIT_NODE=\(.node)",
-    "ORBIT_SUBJECT_PREFIX=\(.subject_prefix)"' "$tmp/response" > "$tmp/agent.env"
+    "ORBIT_SUBJECT_PREFIX=\(.subject_prefix)",
+    "ORBIT_HUB_PUBLIC_KEY=\(.hub_public_key)"' "$tmp/response" > "$tmp/agent.env"
   cat >> "$tmp/agent.env" <<'EOF'
 ORBIT_NATS_CREDENTIALS=/etc/orbit/nats.nkey
 ORBIT_NAME_PREFIX=orbit

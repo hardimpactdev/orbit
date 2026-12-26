@@ -1852,6 +1852,9 @@ fn database_server_transfer_resumes_after_a_restart_mid_import() {
                 kinds,
                 [
                     action::DATABASE_SERVER_TRANSFER_EXPORT,
+                    action::BULK_OFFER,
+                    action::BULK_FETCH,
+                    action::BULK_RELEASE,
                     action::DATABASE_SERVER_TRANSFER_IMPORT,
                     action::INSTANCE_CONNECTION_ENVIRONMENT,
                     action::DATABASE_SERVER_TRANSFER_RETIRE,
@@ -2324,6 +2327,9 @@ fn every_order_kind_sent_by_the_gateway_seals_all_secret_fields_on_the_wire() {
                     | action::VPN_CONVERGE
             ) {
                 expected["transport_ports"] = json!(state.firewall_ports.transport());
+            }
+            if matches!(*kind, action::NODE_CONVERGE | action::ROLE_ADD) {
+                expected["hub_public_key"] = json!(db::hub_key::public_key().await.unwrap());
             }
             assert_eq!(run.params, expected);
         }

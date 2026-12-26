@@ -1,11 +1,12 @@
 //! `instance.transfer`: moves a development Instance's container to another app-dev node (Orbit's `instance:transfer`
 //! chart, with Swamp replaced by NATS; ported from `gw:families/instance/transfer.rs`'s step order).
 //!
-//! 1. `instance.transfer_export` on the source: the container stops and its export goes into the source's out-bucket.
-//!    The Gateway checks it and copies it into the destination's in-bucket ([`crate::objects`]): no node reads another
-//!    node's objects. The source's copy goes only once the copy is recorded; a resumed copy keeps a destination object
-//!    whose size and digest match the export.
-//! 2. `instance.transfer_import` on the destination: the export becomes a started container there.
+//! 1. `instance.transfer_export` on the source: the container stops and its export is staged there, immutable. The
+//!    Gateway signs a ticket for exactly that export and has the source offer it (`bulk.offer`, [`crate::bulk`]).
+//!    `bulk.fetch` has the destination read it from the source, directly or through a relay, resuming at its last
+//!    checkpoint; then `bulk.release` drops the source's copy, before the import needs room for the container. The
+//!    bytes never pass through the Gateway.
+//! 2. `instance.transfer_import` on the destination: the export it holds becomes a started container.
 //! 3. `instance.connection_environment` on the destination: re-renders `.env` and network access (ACL and `/etc/hosts`)
 //!    for the destination node (`php:NativeInstanceTransferIntent.php:33-52`).
 //! 4. `instance.wake` on the destination: waits until the Instance serves.
@@ -95,7 +96,13 @@ const PRODUCTION_FLAVOR: &str = "production";
 
 // Operation step keys recorded in `operation_steps`.
 const STEP_EXPORT: &str = "forward.export";
-const STEP_COPY: &str = "forward.copy";
+/// The signed offer, recorded before it is sent: a resumed transfer goes on with the ticket the source holds.
+const STEP_OFFER: &str = "forward.offer";
+const STEP_OFFERED: &str = "forward.offered";
+/// Recorded before the destination is asked to read the export, so a rollback drops what it received.
+const STEP_FETCH_STARTED: &str = "forward.fetch_started";
+/// The destination holds the export and the source dropped it.
+const STEP_FETCH: &str = "forward.fetch";
 /// Recorded before sending `instance.transfer_import` to the destination so a timeout, lost reply,
 /// or failure before `STEP_IMPORT` is written always rolls back with an idempotent destination
 /// `instance.destroy` before waking the source.
@@ -115,6 +122,7 @@ const STEP_ROLLBACK_START: &str = "rollback.start";
 const STEP_ROLLBACK_RECORDS: &str = "rollback.records";
 const STEP_ROLLBACK_CONVERGE_DEST: &str = "rollback.converge.destination";
 const STEP_ROLLBACK_CONVERGE_SOURCE: &str = "rollback.converge.source";
+const STEP_ROLLBACK_RELEASE: &str = "rollback.release";
 const STEP_ROLLBACK_DESTROY: &str = "rollback.destroy";
 const STEP_ROLLBACK_RESTORE: &str = "rollback.restore";
 const STEP_ROLLBACK_WAKE: &str = "rollback.wake";
@@ -132,7 +140,7 @@ pub struct Plan {
     pub instance_id: i64,
     pub source: String,
     pub destination: String,
-    /// The export's object name in the nodes' buckets: the Operation id.
+    /// The staged export's name: the Operation id.
     pub transfer: String,
     /// The container and address on the source, to record again after a failure.
     pub container: String,
@@ -382,7 +390,7 @@ async fn require_private_destination(plan: &Plan) -> Result<(), JobError> {
     })
 }
 
-/// Every reversible step: the export, its copy, the import, the destination's environment and wake, the Conn port on
+/// Every reversible step: the export, its offer and download, the import, the destination's environment and wake, the Conn port on
 /// the destination; then the records move in one transaction that also records `STEP_CUTOVER`. Answers the held
 /// cluster routing, so the destination's Routes publish before any other change reads the moved records.
 async fn before_cutover<'a>(
@@ -421,41 +429,56 @@ async fn before_cutover<'a>(
         None => {
             require_online(state, &plan.source).await?;
             require_online(state, &plan.destination).await?;
-            crate::objects::ensure_out_bucket(state, &plan.source).await?;
             let out = send_step(
                 state,
                 &plan.source,
                 action::INSTANCE_TRANSFER_EXPORT,
                 "export",
-                plan.split_web(plan.flavored(json!({"instance_id": id, "transfer": plan.transfer,
-                    "bucket": orbit_proto::object::out_bucket(&state.subject_prefix, &plan.source)}))),
+                plan.split_web(
+                    plan.flavored(json!({"instance_id": id, "transfer": plan.transfer})),
+                ),
             )
             .await?;
             record_step(STEP_EXPORT, &out).await?;
             out
         }
     };
-    if load_step(STEP_COPY).await?.is_none() {
-        let expected = crate::objects::Expected {
-            bytes: exported["bytes"]
-                .as_u64()
-                .ok_or("export: the answer has no bytes")?,
-            sha256: exported["sha256"]
-                .as_str()
-                .ok_or("export: the answer has no sha256")?,
-        };
-        // The export stays in the source's out-bucket until the copy is recorded: a restart in between finds it, and
-        // accepts a copy already in the destination's in-bucket once its size and digest match.
-        crate::objects::copy_export(
+    let artifact = crate::bulk::PeerArtifact {
+        kind: orbit_bulk::ticket::Kind::InstanceExport,
+        name: &plan.transfer,
+        sha256: exported["sha256"]
+            .as_str()
+            .ok_or("export: the answer has no sha256")?,
+        bytes: exported["bytes"]
+            .as_u64()
+            .ok_or("export: the answer has no bytes")?,
+        source: &plan.source,
+        dest: &plan.destination,
+    };
+    let offer = match load_step(STEP_OFFER).await? {
+        Some(offer) => offer,
+        None => {
+            let offer = json!(crate::bulk::peer_offer(state, artifact).await?);
+            record_step(STEP_OFFER, &offer).await?;
+            offer
+        }
+    };
+    if load_step(STEP_OFFERED).await?.is_none() {
+        send_step(
             state,
             &plan.source,
-            &plan.destination,
-            &plan.transfer,
-            expected,
+            action::BULK_OFFER,
+            "offer",
+            offer.clone(),
         )
-        .await
-        .map_err(|e| JobError::coded("instance.transfer_send_failed", format_args!("{e}")))?;
-        record_step(STEP_COPY, &json!({})).await?;
+        .await?;
+        record_step(STEP_OFFERED, &json!({})).await?;
+    }
+    if load_step(STEP_FETCH).await?.is_none() {
+        record_step(STEP_FETCH_STARTED, &json!({})).await?;
+        let ticket = &offer["ticket"];
+        crate::bulk::fetch(state, artifact, ticket, "instance.transfer", "fetch").await?;
+        record_step(STEP_FETCH, &json!({})).await?;
     }
     // `.env` and network access (ACL and `/etc/hosts`) rendered for the destination node
     // (`php:NativeInstanceTransferIntent.php:33-52`): a production import installs them, a development Instance takes
@@ -466,18 +489,11 @@ async fn before_cutover<'a>(
     let imported = match load_step(STEP_IMPORT).await? {
         Some(done) => done,
         None => {
-            // The copy is recorded: the export leaves the source's out-bucket.
-            crate::objects::delete(
-                state,
-                crate::objects::Place::Out(&plan.source),
-                &plan.transfer,
-            )
-            .await;
             // The destination writes its own bridge gateway into the container's egress, web and mail files, so it
             // needs the web server's folders.
             // `web` goes only for a Project that serves web: admission refused an agent that does not take it.
             let mut import = json!({"instance_id": id, "transfer": plan.transfer,
-                "sha256": exported["sha256"], "bytes": exported["bytes"]});
+                "sha256": exported["sha256"], "bytes": exported["bytes"], "ticket": offer["ticket"]});
             let web = super::instances::web(&i, &p);
             if let Some(release) = &plan.production {
                 import = plan.split_web(plan.flavored(import));
@@ -521,9 +537,6 @@ async fn before_cutover<'a>(
             )
             .await?;
             record_step(STEP_IMPORT, &out).await?;
-            // The destination imported the export: it leaves the destination's in-bucket.
-            let imported = crate::objects::Place::In(&plan.destination);
-            crate::objects::delete(state, imported, &plan.transfer).await;
             out
         }
     };
@@ -1118,13 +1131,21 @@ async fn roll_back(
         }
         cluster.refresh().await?;
     }
-    // The export leaves both nodes' buckets.
-    let (destination, source) = (
-        crate::objects::Place::In(&plan.destination),
-        crate::objects::Place::Out(&plan.source),
-    );
-    crate::objects::delete(state, destination, &plan.transfer).await;
-    crate::objects::delete(state, source, &plan.transfer).await;
+    // The export leaves both nodes. An import that ended removed the destination's already.
+    if load_step(STEP_ROLLBACK_RELEASE).await?.is_none() {
+        // An order id names no node: each node's release is its own step.
+        if load_step(STEP_FETCH_STARTED).await?.is_some() {
+            crate::bulk::release(
+                state,
+                &plan.destination,
+                &plan.transfer,
+                "rollback-destination",
+            )
+            .await;
+        }
+        crate::bulk::release(state, &plan.source, &plan.transfer, "rollback-source").await;
+        record_step(STEP_ROLLBACK_RELEASE, &json!({})).await?;
+    }
     if imported && load_step(STEP_ROLLBACK_DESTROY).await?.is_none() {
         send_step(
             state,
