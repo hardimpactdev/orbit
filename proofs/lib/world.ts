@@ -595,27 +595,31 @@ async function images(w: World) {
   );
 }
 
-async function provision(w: World) {
-  createNetwork(w);
-  if (nested(w)) maskApparmor(w);
-  const connServer = nested(w) && devNodes(w).length > 0;
-  if (!w.cidr) {
-    if (connServer) w.connServer = resolveConnServer();
-    await enrolledWorld(w);
-    await timed(w, "snapshot", () => disks(w, false));
-    return;
-  }
-  const found = golden.inventory();
+const needsConnServer = (w: World) => nested(w) && devNodes(w).length > 0;
+
+// Whether a template is ready to clone. It also gives the world its Conn Server: the one a template holds, unless the
+// environment chooses another. Only a world that must be baked asks for a newer one.
+export function warm(w: World, found: golden.Inventory, env: Record<string, string | undefined> = process.env) {
   const usable = () => {
     w.golden = golden.recipe(w, spec(w));
     return golden.complete(w, found);
   };
-  const warm =
-    connServer && !process.env.WORLD_CONN_SERVER_COMMIT
-      ? golden.connServers(w, found).some((pin) => ((w.connServer = pin), usable()))
-      : false;
-  if (!warm && connServer) w.connServer = resolveConnServer();
-  if (!warm && !usable())
+  if (!needsConnServer(w)) return usable();
+  if (!env.WORLD_CONN_SERVER_COMMIT && golden.connServers(w, found).some((pin) => ((w.connServer = pin), usable()))) return true;
+  w.connServer = resolveConnServer(env);
+  return usable();
+}
+
+async function provision(w: World) {
+  createNetwork(w);
+  if (nested(w)) maskApparmor(w);
+  if (!w.cidr) {
+    if (needsConnServer(w)) w.connServer = resolveConnServer();
+    await enrolledWorld(w);
+    await timed(w, "snapshot", () => disks(w, false));
+    return;
+  }
+  if (!warm(w, golden.inventory()))
     await timed(w, "bake", async () => {
       await enrolledWorld(w);
       // The version directories belong to one candidate. Every clone lays out its own.

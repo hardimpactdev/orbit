@@ -3,6 +3,8 @@
 name: Live proofs
 on:
   pull_request:
+    # The runner's own check takes no other action.
+    types: [opened, synchronize]
     paths:
       - "crates/**"
       - "proofs/**"
@@ -57,6 +59,8 @@ jobs:
     timeout-minutes: 120
     outputs:
       digest: ${{ steps.pack.outputs.digest }}
+      conn_server_commit: ${{ steps.conn_server.outputs.commit }}
+      conn_server_sha256: ${{ steps.conn_server.outputs.sha256 }}
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -73,6 +77,14 @@ jobs:
         with:
           bun-version: 1.4.3
       - run: bun test ./proofs/offline/
+      # Once and with a token. The proof machines have none, and GitHub gives them few requests without it.
+      - name: Find the newest Conn Server
+        id: conn_server
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bun -e 'const { commit, sha256 } = (await import("./proofs/lib/apps.ts")).resolveConnServer();
+          console.log("commit=" + commit + "\nsha256=" + sha256)' >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: proofs-spike
@@ -187,6 +199,9 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           RUST_LIVE: ${{ matrix.shard == 1 && '--rust-live' || '' }}
+          # Only for a world without a template. One with a template keeps the Conn Server it was baked with.
+          WORLD_CONN_SERVER_FALLBACK_COMMIT: ${{ needs.build.outputs.conn_server_commit }}
+          WORLD_CONN_SERVER_FALLBACK_SHA256: ${{ needs.build.outputs.conn_server_sha256 }}
         run: |
           rm -rf "$PROOF_OUT"
           bun proofs/run.ts --world all --shard "$SHARD/2" --world-slots 3 ${RUST_LIVE:+"$RUST_LIVE"} --out "$PROOF_OUT"

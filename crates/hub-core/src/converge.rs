@@ -96,6 +96,9 @@ pub struct NodeStates {
     transport_ports: Option<TransportPorts>,
 }
 
+/// How far a Node's clock can be ahead of the Hub's while both are synchronized.
+const CLOCK_SKEW: TimeDelta = TimeDelta::seconds(30);
+
 impl NodeStates {
     /// Creates a report store that compares nodes with the Hub's configured transport ports.
     pub fn with_transport_ports(transport_ports: TransportPorts) -> Self {
@@ -112,6 +115,9 @@ impl NodeStates {
     /// The previous state can be a converge receipt that already held the same content. Reads show a Mac's Screen and
     /// device platform status from its last report alone ([`Self::reported`]), so a status new to those reports is a
     /// change too: no event went out for the receipt.
+    ///
+    /// A report that a newer converge receipt holds back is kept as the last report only, so nothing else in it is a
+    /// change.
     pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) -> bool {
         let digest = content_digest(&state);
         let mut reports = self
@@ -125,16 +131,17 @@ impl NodeStates {
             .write()
             .expect("node state write lock is not poisoned");
         let shown = |state: &NodeState| (state.remote_control, state.devices);
-        let changed = previous.is_none_or(|old| old.digest != received.digest)
+        // A report has the time its reading began, so one that began before a converge can arrive after the receipt
+        // of it. A time further ahead of the Hub's than synchronized clocks differ came
+        // from a wrong clock and holds nothing back.
+        let late = previous.is_some_and(|held| {
+            received.state.observed_at < held.state.observed_at
+                && held.state.observed_at <= received_at + CLOCK_SKEW
+        });
+        let changed = (!late && previous.is_none_or(|old| old.digest != received.digest))
             || reported
                 .get(&received.state.node)
                 .is_none_or(|old| shown(&old.state) != shown(&received.state));
-        // A report has the time its reading began, so one that began before a converge can arrive after the receipt
-        // of it. A time ahead of the Hub's came from a wrong clock and holds nothing back.
-        let late = previous.is_some_and(|held| {
-            received.state.observed_at < held.state.observed_at
-                && held.state.observed_at <= received_at
-        });
         reported.insert(received.state.node.clone(), received.clone());
         drop(reported);
         if !late {
@@ -3023,6 +3030,44 @@ mod tests {
         states.record(state(3600, "ahead"), at(10));
         states.record(state(11, "corrected"), at(12));
         assert_eq!(states.latest("n1").unwrap().settings, "corrected");
+    }
+
+    #[test]
+    fn a_held_back_report_is_no_change_and_a_clock_slightly_ahead_still_holds_it_back() {
+        let now = Utc::now();
+        let at = |seconds| now + TimeDelta::seconds(seconds);
+        let state = |seconds, settings: &str| {
+            let mut state = observed();
+            state.observed_at = at(seconds);
+            state.settings = settings.into();
+            state
+        };
+        // The Hub reads the late report at second 5. The receipt's time is from the Node's clock.
+        for (receipt, held) in [(5, true), (6, true), (35, true), (36, false)] {
+            let states = NodeStates::default();
+            assert!(states.record(state(0, "before"), at(0)));
+            states.record_receipt(state(receipt, "converged"), at(4));
+            assert_eq!(
+                states.record(state(receipt - 2, "before"), at(5)),
+                !held,
+                "{receipt}"
+            );
+            let expected = if held { "converged" } else { "before" };
+            assert_eq!(states.latest("n1").unwrap().settings, expected, "{receipt}");
+        }
+
+        // Reads show a Mac's Screen and device status from the last report, so a new one there still counts.
+        let states = NodeStates::default();
+        states.record(state(0, "before"), at(0));
+        states.record_receipt(state(4, "converged"), at(4));
+        let mut late = state(2, "before");
+        late.devices = Some(NodeDevices {
+            ios: Some(orbit_proto::state::DevicePlatformStatus::Ready),
+            android: None,
+        });
+        assert!(states.record(late.clone(), at(5)));
+        assert!(!states.record(late, at(6)));
+        assert_eq!(states.latest("n1").unwrap().settings, "converged");
     }
 
     #[test]

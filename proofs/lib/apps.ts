@@ -70,31 +70,29 @@ export function selectLatestConnServer(assets: ReleaseAsset[]): {
 
 let cachedConnServer: ConnServerPin | undefined;
 
+// The Conn Server the environment chooses, else its fallback for a world that must be baked, else the newest one.
 export function resolveConnServer(env: Record<string, string | undefined> = process.env): ConnServerPin {
-  const envCommit = env.WORLD_CONN_SERVER_COMMIT?.trim();
-  const envSha = env.WORLD_CONN_SERVER_SHA256?.trim();
-  if (envCommit || envSha) {
-    if (!envCommit || !envSha) {
-      throw Error("WORLD_CONN_SERVER_COMMIT and WORLD_CONN_SERVER_SHA256 must both be set");
-    }
-    return validateConnServerPin(envCommit, envSha);
+  for (const name of ["WORLD_CONN_SERVER", "WORLD_CONN_SERVER_FALLBACK"]) {
+    const commit = env[name + "_COMMIT"]?.trim();
+    const sha256 = env[name + "_SHA256"]?.trim();
+    if (!commit && !sha256) continue;
+    if (!commit || !sha256) throw Error(`${name}_COMMIT and ${name}_SHA256 must both be set`);
+    return validateConnServerPin(commit, sha256);
   }
   if (cachedConnServer) return cachedConnServer;
-  const repo = "hardimpactdev/orbit";
-  const release = JSON.parse(
-    command(["curl", "-fsSL", "-H", "Accept: application/vnd.github+json", `https://api.github.com/repos/${repo}/releases/tags/builds-main`]),
-  ) as { id: number };
+  const token = env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim();
+  // Every user can read the arguments of a process, so the token goes in as input.
+  const api = (path: string) =>
+    JSON.parse(
+      command(
+        ["curl", "-fsSL", "-H", "Accept: application/vnd.github+json", "-H", "@-", "https://api.github.com/repos/hardimpactdev/orbit/" + path],
+        token ? `Authorization: Bearer ${token}\n` : "",
+      ),
+    );
+  const release = api("releases/tags/builds-main") as { id: number };
   const assets: ReleaseAsset[] = [];
   for (let page = 1; page <= 10; page++) {
-    const batch = JSON.parse(
-      command([
-        "curl",
-        "-fsSL",
-        "-H",
-        "Accept: application/vnd.github+json",
-        `https://api.github.com/repos/${repo}/releases/${release.id}/assets?per_page=100&page=${page}`,
-      ]),
-    ) as ReleaseAsset[];
+    const batch = api(`releases/${release.id}/assets?per_page=100&page=${page}`) as ReleaseAsset[];
     assets.push(...batch);
     if (batch.length < 100) break;
   }

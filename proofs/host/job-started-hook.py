@@ -28,6 +28,10 @@ def refusal(env):
     if name == "workflow_dispatch":
         people = [NCKRTL]
     elif name == "pull_request":
+        # Anyone who can push a branch can add other triggers to its workflow, and then wait until an allowed account
+        # closes or labels the pull request. Only these two actions come from the account that offers the code.
+        if event.get("action") not in ("opened", "synchronize"):
+            return f"the pull request action {event.get('action')}"
         people = [NCKRTL, TASKS]
         pull = event["pull_request"]
         if pull["head"]["repo"]["full_name"] != REPOSITORY:

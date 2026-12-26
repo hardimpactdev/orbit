@@ -1,6 +1,6 @@
 import "./env";
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { parseConnServerSidecar, resolveConnServer, selectLatestConnServer, validateConnServerPin } from "../lib/apps";
@@ -20,7 +20,7 @@ test("the shards together run every proof and the Rust tests once, against one b
   expect(proof.needs).toBe("build");
   expect(proof.steps.some((s: any) => /proofs\/build\.ts|lib\/(live|conn-server)\.ts/.test(s.run ?? ""))).toBe(false);
   const { env } = proof.steps[position("proof", "Run the live proofs")];
-  expect(env).toEqual({ SHARD: "${{ matrix.shard }}", RUST_LIVE: "${{ matrix.shard == 1 && '--rust-live' || '' }}" });
+  expect(env).toMatchObject({ SHARD: "${{ matrix.shard }}", RUST_LIVE: "${{ matrix.shard == 1 && '--rust-live' || '' }}" });
   // Take the arguments as the step's own shell passes them.
   const dir = mkdtempSync(tmpdir() + "/shards-");
   try {
@@ -87,6 +87,10 @@ test("Conn Server pin resolution validates strict hex tuples and sidecars offlin
     sha256: digest,
   });
   expect(() => resolveConnServer({ WORLD_CONN_SERVER_COMMIT: commit })).toThrow();
+  const fallback = { WORLD_CONN_SERVER_FALLBACK_COMMIT: "f".repeat(40), WORLD_CONN_SERVER_FALLBACK_SHA256: "e".repeat(64) };
+  expect(resolveConnServer(fallback)).toEqual({ commit: "f".repeat(40), sha256: "e".repeat(64) });
+  expect(resolveConnServer({ ...fallback, WORLD_CONN_SERVER_COMMIT: commit, WORLD_CONN_SERVER_SHA256: digest }).commit).toBe(commit);
+  expect(() => resolveConnServer({ ...fallback, WORLD_CONN_SERVER_FALLBACK_SHA256: "" })).toThrow("FALLBACK_COMMIT and");
   expect(() => validateConnServerPin("not-a-sha", digest)).toThrow();
   expect(() => validateConnServerPin(commit, "bad;rm -rf /")).toThrow();
   expect(parseConnServerSidecar(`${digest}  ${filename}\n`, filename)).toBe(digest);
@@ -145,6 +149,43 @@ test("the Conn Server and the Rust tests are built where the next step packs the
     };
     expect(folder({ ...workflow.env, ...jobs.build.env, ...build.env })).toBe(resolve("target", made));
     expect(folder({ WORLD_BIN: "/given" })).toBe("/given/" + made);
+  }
+});
+
+test("one step with a token finds the Conn Server that every world without a template gets", () => {
+  const name = "Find the newest Conn Server";
+  const find = jobs.build.steps[position("build", name)];
+  expect(find.env).toEqual({ GH_TOKEN: "${{ github.token }}" });
+  const output = (key: string) => `\${{ steps.${find.id}.outputs.${key} }}`;
+  expect(jobs.build.outputs).toMatchObject({ conn_server_commit: output("commit"), conn_server_sha256: output("sha256") });
+  const { env } = jobs.proof.steps[position("proof", "Run the live proofs")];
+  const pins = Object.entries({ ...workflow.env, ...jobs.proof.env, ...env }).filter(([key]) => key.startsWith("WORLD_"));
+  // Not WORLD_CONN_SERVER_COMMIT, which would bake every template again.
+  expect(pins).toEqual([
+    ["WORLD_CONN_SERVER_FALLBACK_COMMIT", "${{ needs.build.outputs.conn_server_commit }}"],
+    ["WORLD_CONN_SERVER_FALLBACK_SHA256", "${{ needs.build.outputs.conn_server_sha256 }}"],
+  ]);
+
+  const [commit, digest] = ["c".repeat(40), "d".repeat(64)];
+  const file = `conn-server-${commit}-linux-x86_64.tar.gz`;
+  const assets = [{ name: file, state: "uploaded", size: 9 }, { name: file + ".sha256", state: "uploaded", size: 9, browser_download_url: "https://example.invalid/sidecar" }];
+  for (const [token, sent] of [[{ GH_TOKEN: "one" }, "one"], [{ GITHUB_TOKEN: "two" }, "two"], [{}, undefined]] as const) {
+    const dir = mkdtempSync(tmpdir() + "/newest-");
+    try {
+      writeFileSync(dir + "/assets", JSON.stringify(assets));
+      // It writes down each request with what came in as input.
+      const curl = `#!/bin/sh\necho "$* <$(cat)>" >>"${dir}/calls"\ncase "$*" in *sidecar*) echo "${digest}  ${file}";; *assets*) cat "${dir}/assets";; *) echo '{"id":7}';; esac\n`;
+      writeFileSync(dir + "/curl", curl, { mode: 0o755 });
+      symlinkSync(process.execPath, dir + "/bun");
+      const run = Bun.spawnSync(["bash", "-e", "-c", find.run], { env: { PATH: dir + ":/usr/bin:/bin", GITHUB_OUTPUT: dir + "/output", ...token } });
+      expect(run.stderr.toString()).toBe("");
+      expect(readFileSync(dir + "/output", "utf8")).toBe(`commit=${commit}\nsha256=${digest}\n`);
+      const calls = readFileSync(dir + "/calls", "utf8").trim().split("\n");
+      const input = sent ? `<Authorization: Bearer ${sent}>` : "<>";
+      expect(calls.map((call) => [call.includes("api.github.com"), call.slice(call.lastIndexOf("<"))])).toEqual([[true, input], [true, input], [false, "<>"]]);
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
   }
 });
 

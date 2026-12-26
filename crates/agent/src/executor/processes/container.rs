@@ -207,6 +207,7 @@ impl Programs for Container {
 fail() { printf '%s\n' "$1"; exit 99; }
 case "$1" in
     start) systemctl enable --no-reload --quiet -- "$2" >/dev/null || fail start
+           systemctl reset-failed -- "$2" 2>/dev/null || :
            systemctl start -- "$2" >/dev/null || fail start ;;
     stop) systemctl disable --no-reload --quiet -- "$2" >/dev/null || fail stop
           systemctl stop -- "$2" >/dev/null || fail stop ;;
@@ -471,7 +472,10 @@ activate() {
             systemctl disable --no-reload --quiet -- "$unit" >/dev/null && systemctl stop -- "$unit" >/dev/null
         fi
     else
-        systemctl enable --no-reload --quiet -- "$unit" >/dev/null && systemctl restart -- "$unit" >/dev/null
+        systemctl enable --no-reload --quiet -- "$unit" >/dev/null || return
+        # A Process that kept dying has used up systemd's starts, and this one is asked for.
+        systemctl reset-failed -- "$unit" 2>/dev/null || :
+        systemctl restart -- "$unit" >/dev/null
     fi
 }
 if ! activate; then
@@ -622,7 +626,7 @@ fn changing_a_container_process_uses_one_exec() {
         ("systemd-analyze", "#!/bin/sh\nexit 0\n"),
         (
             "systemctl",
-            "#!/bin/sh\necho \"$*\" >>\"$0.log\"\nif [ \"$1\" = is-active ]; then echo active; fi\n",
+            "#!/bin/sh\necho \"$*\" >>\"$0.log\"\nif [ \"$1\" = is-active ]; then echo active; fi\n[ \"$1\" != reset-failed ]\n",
         ),
     ] {
         let path = bin.join(name);
@@ -671,6 +675,13 @@ fn changing_a_container_process_uses_one_exec() {
     );
     assert_eq!(updated["changed"], true);
     assert_eq!(updated["state"], "active");
+    // Its earlier starts must not count against one that is asked for, and systemd may have none to forget.
+    let last_calls = |expected: [&str; 4]| {
+        let log = fs::read_to_string(bin.join("systemctl.log")).expect("systemctl calls");
+        let verbs: Vec<_> = log.lines().filter_map(|l| l.split(' ').next()).collect();
+        assert!(verbs.ends_with(&expected), "{verbs:?}");
+    };
+    last_calls(["enable", "reset-failed", "restart", "is-active"]);
     let before = calls.load(Ordering::Relaxed);
     let restarted = Container::control_unit(
         &mut node,
@@ -680,15 +691,16 @@ fn changing_a_container_process_uses_one_exec() {
     )
     .expect("restart the Process");
     assert_eq!(restarted, "active");
-    // Its earlier starts must not count against the one that is asked for.
-    let log = fs::read_to_string(bin.join("systemctl.log")).expect("systemctl calls");
-    let verbs: Vec<_> = log.lines().filter_map(|l| l.split(' ').next()).collect();
-    assert!(verbs.ends_with(&["enable", "reset-failed", "restart", "is-active"]));
+    last_calls(["enable", "reset-failed", "restart", "is-active"]);
     assert_eq!(
         calls.load(Ordering::Relaxed) - before,
         1,
         "container exec calls for one restart"
     );
+    let unit = "orbit-process-7-queue.service";
+    let started = Container::control_unit(&mut node, Control::Start, 7, unit);
+    assert_eq!(started.expect("start the Process"), "active");
+    last_calls(["enable", "reset-failed", "start", "is-active"]);
     assert!(
         fs::read_to_string(node.units.join("orbit-process-7-queue.service"))
             .expect("the live unit")

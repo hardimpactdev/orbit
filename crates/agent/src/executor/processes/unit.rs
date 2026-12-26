@@ -623,12 +623,14 @@ pub fn control<P: Programs, F: Files>(
         return Err(ProcessError::NotFound { step: step.into() });
     }
     match control {
-        Control::Start => node.must("systemctl", &["enable", "--now", unit], step, fail)?,
+        Control::Start => {
+            node.clear_failures(unit);
+            node.must("systemctl", &["enable", "--now", unit], step, fail)?
+        }
         Control::Stop => node.must("systemctl", &["disable", "--now", unit], step, fail)?,
         Control::Restart => {
             node.must("systemctl", &["enable", unit], "restart-enable", fail)?;
-            // A Process that kept dying has used up systemd's starts, and this one is asked for.
-            node.run("systemctl", &["reset-failed", unit]);
+            node.clear_failures(unit);
             node.must("systemctl", &["restart", unit], step, fail)?
         }
     };
@@ -811,6 +813,12 @@ impl<P: Programs, F: Files> Node<P, F> {
         (enabled, active)
     }
 
+    /// Lets a Process that kept dying, and so used up systemd's starts, start when it is asked for. systemd refuses this
+    /// for a unit it has not loaded, which has no starts to forget.
+    fn clear_failures(&mut self, unit: &str) {
+        self.run("systemctl", &["reset-failed", unit]);
+    }
+
     fn desired_state(&mut self, unit: &str, desired: Desired) -> Output {
         if desired == Desired::Stopped {
             return self.run("systemctl", &["disable", "--now", unit]);
@@ -819,6 +827,7 @@ impl<P: Programs, F: Files> Node<P, F> {
         if !enable.ok() {
             return enable;
         }
+        self.clear_failures(unit);
         self.run("systemctl", &["restart", unit])
     }
 }

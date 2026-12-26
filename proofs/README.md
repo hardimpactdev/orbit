@@ -91,7 +91,7 @@ Keep `--world-slots 3` at this size. With four, eight worlds start at once and s
 Only `nckrtl` and `orbit-nckrtl[bot]` can start it, from a branch of this repository. Two checks say so, both by account number:
 
 1. The workflow's own condition, on every job.
-2. The runner's hook, [job-started-hook.py](host/job-started-hook.py). A pull request can change the workflow but not this file, so it is the one that protects the machine.
+2. The runner's hook, [job-started-hook.py](host/job-started-hook.py). A pull request can change the workflow but not this file, so it is the one that protects the machine. It takes a pull request only when it is opened or pushed to: otherwise a collaborator could push a workflow that waits until `nckrtl` closes or labels the pull request.
 
 The runner takes only a `.sh` file as its hook, hence [job-started-hook.sh](host/job-started-hook.sh). GitHub still runs the `always()` steps of a job whose hook failed, so for a refused job that file also kills the runner's worker. For an accepted one it runs the runner's earlier hook, if there was one.
 
@@ -162,7 +162,7 @@ A golden world is one enrolled world per topology and slot, stopped and snapshot
 
 What a golden world does reuse is the result of enrollment by an earlier candidate. Its recipe key therefore covers the topology, base image, Conn Server, subnet and the sources that shape enrollment (`inputs` in [lib/golden.ts](lib/golden.ts)). A change to any of them, or seven days of age, bakes a new one. If you change enrollment code outside that list, add it there, or run once without `ORBIT_PROOF_GOLDEN`.
 
-A golden world keeps the Conn Server it was baked with, because every Conn merge publishes a new one. Set `WORLD_CONN_SERVER_COMMIT` and `WORLD_CONN_SERVER_SHA256` to choose another.
+A golden world keeps the Conn Server it was baked with, because every Conn merge publishes a new one. Set `WORLD_CONN_SERVER_COMMIT` and `WORLD_CONN_SERVER_SHA256` to choose another. With `WORLD_CONN_SERVER_FALLBACK_COMMIT` and `WORLD_CONN_SERVER_FALLBACK_SHA256`, only a world that must be baked gets the given one. CI sets these. Without them such a world asks GitHub for the newest, with `GH_TOKEN` or `GITHUB_TOKEN` if one is set. GitHub allows an address few requests without a token.
 
 The nested pools need Btrfs. A golden topology therefore keeps one loop-file Btrfs pool per slot, `golden-<topology>-<slot>`, where clones and resets are subvolume snapshots. Do not replace them with block volumes on the ZFS pool. OpenZFS handles every zvol change of a zpool in one thread, which waits without a limit when a zvol it must remove is in use again. Parallel worlds then stall for minutes, and so does every other Incus project on that zpool.
 

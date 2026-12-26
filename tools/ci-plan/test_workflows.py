@@ -801,6 +801,8 @@ class WorkflowTests(unittest.TestCase):
     def test_the_proof_machines_are_reached_only_by_two_authors(self):
         workflow = load("proofs-spike.yml")
         self.assertEqual(set(workflow["on"]), {"pull_request", "workflow_dispatch"})
+        # On any other action the sender is not the one who offers the code, and the machine refuses it.
+        self.assertEqual(workflow["on"]["pull_request"]["types"], ["opened", "synchronize"])
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertFalse(workflow["concurrency"]["cancel-in-progress"])
         text = (WORKFLOWS / "proofs-spike.yml").read_text()

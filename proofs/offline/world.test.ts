@@ -6,7 +6,7 @@ import { statSync, readFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSy
 import { tmpdir } from "node:os";
 import { parse } from "../world";
 import { members, readWorld, command, volumePool, type World } from "../lib/incus";
-import { verifyProcess, disks, down, enroll, losetup, manage, runnerForwarding } from "../lib/world";
+import { verifyProcess, disks, down, enroll, losetup, manage, runnerForwarding, warm } from "../lib/world";
 
 import { diagnostic, serialize } from "../lib/diagnostics";
 import { natsServer, pinnedNats, runtimeNats } from "../lib/nats";
@@ -593,6 +593,34 @@ test("a template keeps its own Conn Server pin and only its own slot offers one"
   }
   expect(connServers(goldenWorld, found)).toEqual([pin("b"), pin("a")]);
   expect(connServers({ ...goldenWorld, topology: "transfer-dev" }, found)).toEqual([]);
+});
+
+test("a fallback Conn Server is for a world that must be baked and never replaces a template's own", () => {
+  const pin = (c: string) => ({ commit: c.repeat(40), sha256: c.repeat(64) });
+  const world = { ...goldenWorld, golden: undefined, image_fingerprint: "e".repeat(64), cidr: subnet("app") } as World;
+  const own = { ...world, connServer: pin("a") };
+  const found = template({ ...own, golden: recipe(own, spec(own)) } as World, new Date().toISOString());
+  found.instances[0].config["user.proof-golden-conn-server"] = pin("a").commit + ":" + pin("a").sha256;
+  const empty = { instances: [], volumes: [] };
+  const env = (name: string, c: string) => ({ [name + "_COMMIT"]: pin(c).commit, [name + "_SHA256"]: pin(c).sha256 });
+  const fallback = env("WORLD_CONN_SERVER_FALLBACK", "b");
+  for (const [inventory, given, isWarm, connServer] of [
+    [found, fallback, true, "a"],
+    [empty, fallback, false, "b"],
+    // A template of another recipe is no use, so its pin is not either.
+    [{ ...found, volumes: [] }, fallback, false, "b"],
+    [found, { ...fallback, ...env("WORLD_CONN_SERVER", "c") }, false, "c"],
+    [found, env("WORLD_CONN_SERVER", "a"), true, "a"],
+  ] as const) {
+    const w = { ...world };
+    expect(warm(w, inventory as Inventory, given)).toBe(isWarm);
+    expect(w.connServer).toEqual(pin(connServer));
+    expect(w.golden).toBe(recipe(w, spec(w)));
+  }
+  // A world without the Conn Server asks for none.
+  const plain = { ...w, topology: "control", image_fingerprint: "e".repeat(64), cidr: subnet("control") } as World;
+  expect(warm(plain, empty, {})).toBe(false);
+  expect(plain.connServer).toBeUndefined();
 });
 
 test("prune removes superseded, expired, abandoned and retired templates but never a current or running bake", () => {

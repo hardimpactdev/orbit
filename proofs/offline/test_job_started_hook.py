@@ -17,9 +17,10 @@ MEMBER = {"id": 4242, "type": "User", "login": "member"}
 OTHER_BOT = {"id": 49699333, "type": "Bot", "login": "dependabot[bot]"}
 
 
-def job(event_name="pull_request", author=NCKRTL, actor=NCKRTL, again=None, head=REPOSITORY, association="OWNER"):
+def job(event_name="pull_request", author=NCKRTL, actor=NCKRTL, again=None, head=REPOSITORY, association="OWNER", action="synchronize"):
     event = {"repository": {"full_name": REPOSITORY}, "sender": dict(actor)}
     if event_name.startswith("pull_request"):
+        event["action"] = action
         event["pull_request"] = {"user": dict(author), "head": {"repo": {"full_name": head}}, "author_association": association}
     env = {
         "GITHUB_REPOSITORY": REPOSITORY,
@@ -57,7 +58,9 @@ class JobStartedHookTests(unittest.TestCase):
 
     def test_the_two_allowed_authors_get_in(self):
         for name, allowed in {
-            "nckrtl's own pull request": job(),
+            "nckrtl opens a pull request": job(action="opened"),
+            "nckrtl pushes to it": job(),
+            "a task opens a pull request": job(author=TASKS, actor=TASKS, action="opened"),
             "a task's pull request": job(author=TASKS, actor=TASKS, association="NONE"),
             "nckrtl pushes to a task's pull request": job(author=TASKS),
             "a task pushes to nckrtl's pull request": job(actor=TASKS),
@@ -101,6 +104,16 @@ class JobStartedHookTests(unittest.TestCase):
                      "workflow_call", "repository_dispatch", "issue_comment", "release", ""):
             with self.subTest(name):
                 self.refused(*job(name), f"the event {name}")
+
+    def test_every_other_pull_request_action_is_refused_even_from_nckrtl(self):
+        for action in ("closed", "reopened", "edited", "labeled", "unlabeled", "assigned", "ready_for_review",
+                       "converted_to_draft", "review_requested", "auto_merge_enabled", "enqueued", "Opened", "", None):
+            for author in (NCKRTL, TASKS):
+                with self.subTest(action=action, author=author["login"]):
+                    self.refused(*job(author=author, action=action), f"the pull request action {action}")
+        event, env = job()
+        del event["action"]
+        self.refused(event, env, "the pull request action None")
 
     def test_one_borrowed_name_or_number_is_not_enough(self):
         for account in (NCKRTL, TASKS):
