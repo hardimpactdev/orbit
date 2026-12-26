@@ -2086,7 +2086,7 @@ esac
         for step in steps:
             if not step.deferred:
                 continue
-            self.assertEqual(step.deferred, check.DEFERRED_REASON)
+            self.assertTrue(step.deferred.startswith(check.DEFERRED_REASON), step)
             job, flag = {
                 "hub-inventory": ("tooling", "hub_inventory"),
                 "orbit-docs": ("docs", "docs"),
@@ -2253,7 +2253,7 @@ esac
             args.diff = "HEAD~1..HEAD"
             self.assertEqual(check.changed_paths(args), sorted([old, new]))
 
-    def test_only_direct_orbit_crates_run_clippy_and_tests_defer_to_ci(self):
+    def test_only_direct_orbit_crates_run_clippy_and_unit_tests(self):
         projects = "crates/hub-projects/src/github/actions/mod.rs"
         proto = "crates/proto/src/lib.rs"
         for paths, direct in (
@@ -2273,7 +2273,9 @@ esac
                 self.assertEqual(info["orbit_packages"], packages)
                 self.assertEqual(info["orbit_clippy_packages"], direct)
                 orbit_local = [s for s in steps if s.group == "orbit" and not s.deferred and not s.needs]
-                self.assertEqual([s.label for s in orbit_local], ["fmt", "clippy"])
+                self.assertEqual([s.label for s in orbit_local], ["fmt", "clippy", check.DIRECT_TEST_LABEL])
+                self.assertEqual(orbit_local[2].argv, ["dev/cargo.sh", "test", "--locked",
+                                                       *(a for n in direct for a in ("-p", n)), "--lib", "--bins"])
                 self.assertEqual(orbit_local[1].argv, ["dev/cargo.sh", "clippy", "--locked",
                                                        *(a for n in direct for a in ("-p", n)), "--tests", "--", "-D", "warnings"])
                 orbit_deferred = {s.label for s in steps if s.group == "orbit" and s.deferred}
@@ -2285,6 +2287,59 @@ esac
                     ["dev/cargo.sh", "clippy", "--locked", *(a for n in omitted for a in ("-p", n)),
                      "--tests", "--", "-D", "warnings"], {"CARGO_INCREMENTAL": "0"}, deferred=check.DEFERRED_REASON))
                 self.assert_owners(paths, steps, {"rust", "rust-clippy", "nats"})
+
+    def direct_tests(self, *paths):
+        """The local unit test steps' arguments after `test --locked`, and the workspace test steps' reasons."""
+        steps, _ = self.cli_steps(*paths)
+        local = {s.group: (s.cwd, s.argv[s.argv.index("--locked") + 1:]) for s in steps
+                 if s.label == check.DIRECT_TEST_LABEL and not s.deferred}
+        reasons = {s.group: s.deferred for s in steps
+                   if s.group in check.DIRECT_TEST_WORKSPACES and s.label == "test"}
+        for s in steps:
+            if s.label in ("doctests", "live NATS tests"):
+                self.assertTrue(s.deferred or s.needs, s)
+        return local, reasons
+
+    def test_a_few_direct_crates_run_their_unit_tests_in_their_own_workspace(self):
+        redact, git, dns = "crates/redact/src/lib.rs", "crates/git/src/lib.rs", "crates/dns/src/main.rs"
+        hub, theme, github = "crates/hub/src/app.rs", "conn/crates/conn-theme/src/lib.rs", "contracts/github-pr/src/lib.rs"
+        for paths, expected in (
+            ([redact], {"orbit": (".", ["-p", "orbit-redact", "--lib", "--bins"])}),
+            ([redact, git, dns], {"orbit": (".", ["-p", "orbit-dns", "-p", "orbit-git", "-p", "orbit-redact",
+                                                  "--lib", "--bins"])}),
+            # Cargo refuses --lib for binary-only crates; orbit-hub's suite stays in hosted CI.
+            ([dns], {"orbit": (".", ["-p", "orbit-dns", "--bins"])}),
+            ([hub, redact], {"orbit": (".", ["-p", "orbit-redact", "--lib", "--bins"])}),
+            ([hub], {}),
+            ([theme], {"conn-core": ("conn", ["-p", "conn-theme", "--lib", "--bins"])}),
+            # An Orbit member too: tested once.
+            ([github], {"contracts": ("contracts", ["-p", "orbit-github-pr", "--lib", "--bins"])}),
+        ):
+            with self.subTest(paths=paths), patch.dict(os.environ, {"ORBIT_TEST_NATS_SERVER": "/bin/true"}):
+                local, reasons = self.direct_tests(*paths)
+                self.assertEqual(local, expected)
+                self.assertTrue(set(expected) <= set(reasons))
+                self.assertEqual(set(reasons.values()), {check.DEFERRED_REASON})
+
+    def test_wide_changes_defer_every_unit_test_with_the_reason(self):
+        crates = [f"crates/{name}/src/lib.rs" for name in ("redact", "git", "host", "power")]
+        theme = "conn/crates/conn-theme/src/lib.rs"
+        self.assertEqual(self.direct_tests(*crates)[0]["orbit"][1].count("-p"), check.DIRECT_TEST_LIMIT)
+        wide = "the change is cross-cutting"
+        for paths, reason in (
+            ([*crates, theme], "5 directly changed crates, over the limit of 4"),
+            (["Cargo.toml", crates[0]], wide), (["Cargo.lock", crates[0]], wide),
+            (["conn/Cargo.lock", theme], wide), (["contracts/Cargo.toml", crates[0]], wide),
+            (["tools/ci-plan/plan.py", crates[0]], None), (["tools/ci-plan/test_plan.py", crates[0]], wide),
+        ):
+            with self.subTest(paths=paths):
+                local, reasons = self.direct_tests(*paths)
+                self.assertEqual(local, {})
+                self.assertTrue(reasons)
+                for deferred in reasons.values():
+                    self.assertTrue(deferred.startswith(check.DEFERRED_REASON), deferred)
+                    if reason:
+                        self.assertEqual(deferred, f"{check.DEFERRED_REASON}: {reason}")
 
     def test_orbit_direct_clippy_includes_non_member_inputs_and_excludes_inert_sources(self):
         proto = "crates/proto/src/lib.rs"
@@ -2307,8 +2362,11 @@ esac
             with self.subTest(paths=paths):
                 steps, info = self.cli_steps(*paths)
                 full, original = check.plan(paths)
-                self.assertEqual([s for s in steps if s.group == "orbit"],
-                                 [s for s in check.task_check_profile(full) if s.group == "orbit"])
+                expected = [s for s in check.task_check_profile(full) if s.group == "orbit"]
+                if len(paths) > 1:
+                    test, = [s for s in expected if s.label == "test"]
+                    test.deferred += ": the change is cross-cutting"
+                self.assertEqual([s for s in steps if s.group == "orbit"], expected)
                 self.assertEqual(info["orbit_packages"], original["orbit_packages"])
                 self.assertNotIn("orbit_clippy_packages", info)
 
@@ -2320,6 +2378,7 @@ esac
             full, _ = check.plan([agent])
             self.assertEqual(steps, check.task_check_profile(full))
             self.assertNotIn("orbit_clippy_packages", info)
+            self.assertNotIn(check.DIRECT_TEST_LABEL, {s.label for s in steps})
 
     def test_trusted_only_keeps_tooling_and_defers_every_full_only_step(self):
         for path in ("tools/ci-plan/surfaces.py", "monorepo/check.py"):
@@ -2365,7 +2424,7 @@ esac
         steps, info = self.cli_steps("tools/ci-plan/plan.py", agent)
         direct, scoped = self.cli_steps(agent)
         self.assertEqual([s for s in steps if not s.deferred and s.group != "tooling"],
-                         [s for s in direct if not s.deferred])
+                         [s for s in direct if not s.deferred and s.label != check.DIRECT_TEST_LABEL])
         self.assertEqual(info["orbit_packages"], scoped["orbit_packages"])
         self.assertIn("orbit-agent", info["orbit_packages"])
         self.assertEqual(sum(s.group == "hub-inventory" and not s.deferred for s in steps), 3)
@@ -2377,7 +2436,8 @@ esac
         self.assertEqual(info["orbit_packages"], scoped["orbit_packages"])
         self.assertEqual(info["orbit_clippy_packages"], ["orbit-hub-projects"])
         self.assertEqual([s for s in steps if s.group == "orbit" and not s.deferred],
-                         [s for s in direct if s.group == "orbit" and not s.deferred])
+                         [s for s in direct if s.group == "orbit" and not s.deferred
+                          and s.label != check.DIRECT_TEST_LABEL])
         self.assertEqual([s for s in steps if s.label.startswith("reverse-dependent")],
                          [s for s in direct if s.label.startswith("reverse-dependent")])
         self.assertTrue(any(s.group == "tooling" and not s.deferred for s in steps))
@@ -2394,7 +2454,11 @@ esac
             with self.subTest(second=paths[1]):
                 steps, _ = self.cli_steps(*paths)
                 full, _ = check.plan(paths)
-                self.assertEqual(steps, check.task_check_profile(full))
+                expected = check.task_check_profile(full)
+                for step in expected:
+                    if step.group in check.DIRECT_TEST_WORKSPACES and step.label == "test":
+                        step.deferred += ": the change is cross-cutting"
+                self.assertEqual(steps, expected)
                 self.assertIn(("orbit", "clippy"), {(s.group, s.label) for s in steps if not s.deferred})
                 self.assertIn(("orbit", "test"), {(s.group, s.label) for s in steps if s.deferred})
 

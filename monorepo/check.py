@@ -803,8 +803,9 @@ def digest(rel: str) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else ""
 
 
-# --task-check (monorepo/task-check.sh): fast local lint/compile/static checks on Linux. Heavy Rust test
-# suites, multi-target/release builds, and negative proofs run on Hosted Draft PR CI's parallel runners
+# --task-check (monorepo/task-check.sh): fast local lint/compile/static checks on Linux, and the unit tests of a
+# few directly changed crates (add_direct_tests). Heavy Rust test suites, multi-target/release builds, and negative
+# proofs run on Hosted Draft PR CI's parallel runners
 # (`rust` shards, `nats` shards, `conn-server-checks`, `conn-server-ci`, `conn-checks`, `remote-control`).
 TASK_CHECK_DEFERRED = {
     ("api-contract", "contracts/check-hub-api.sh"),
@@ -823,6 +824,12 @@ LINUX_TASK_CHECK_DEFERRED_STEPS = {
     ("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)"),
 }
 DEFERRED_REASON = "deferred to hosted CI in --task-check mode"
+# The workspaces whose directly changed crates run their unit tests on Linux, by step group.
+DIRECT_TEST_WORKSPACES = {"orbit": ".", "conn-core": "conn", "contracts": "contracts"}
+DIRECT_TEST_LABEL = "unit tests of directly changed crates"
+DIRECT_TEST_LIMIT = 4  # directly changed crates, over all three workspaces
+# Too slow for a local check (over half of Orbit's test time), or outside CI's default test filter.
+HOSTED_TEST_PACKAGES = {"orbit-hub", ci_plan.PROOF}
 
 # --task-check on a Mac: a macOS task VM (two slots per host) runs macOS checks, Remote Control and the prose check
 # that a prose-only change selects. Every other step Linux can run is deferred to hosted Linux CI, which runs it for
@@ -893,6 +900,68 @@ def narrow_orbit(paths: set[str], steps: list[Step], info: dict, workspace: ci_p
         [*command("clippy", omitted), "--tests", "--", "-D", "warnings"],
         {"CARGO_INCREMENTAL": "0"}, deferred=DEFERRED_REASON,
     ))
+
+
+def workspace_wide(path: str) -> bool:
+    """Whether a path reaches every crate of a workspace in DIRECT_TEST_WORKSPACES, or the selector itself."""
+    folder, _, name = path.rpartition("/")
+    return (path.startswith("tools/ci-plan/") or path in ci_plan.CONFIG | ci_plan.TEST_CONFIG
+            or (folder or ".") in DIRECT_TEST_WORKSPACES.values() and name in surfaces.WORKSPACE_FILES)
+
+
+def direct_test_crates(paths: list[str], info: dict, groups, *, graphs, workspace) -> dict[str, dict[str, str]]:
+    """The directly changed crates of each step group, as {name: folder}; never their reverse dependents."""
+    crates = {}
+    if "orbit" in groups:
+        workspace = workspace if workspace is not None else _root_workspace()
+        orbit_paths = surfaces.select(set(paths), ROOT, graphs).orbit_paths
+        crates["orbit"] = {name: workspace.paths[name]
+                           for name in direct_orbit_packages(workspace, orbit_paths, info.get("orbit_packages", []))}
+    changed = [p for p in paths if not any(surfaces.match(p, pattern) for pattern in surfaces.CONTRACTS_INERT)]
+    if "conn-core" in groups:
+        graph = graphs() if callable(graphs) else graphs
+        crates["conn-core"] = {name: folder for folder, name in graph.members["conn-core"].items()
+                               if name in info.get("conn_core", ()) and any(p.startswith(folder + "/") for p in changed)}
+    if "contracts" in groups:
+        # The planner reads no graph of this workspace.
+        folders = (f"contracts/{member}" for member in
+                   ci_plan.read_toml(ROOT / "contracts/Cargo.toml")["workspace"]["members"])
+        crates["contracts"] = {ci_plan.read_toml(ROOT / folder / "Cargo.toml")["package"]["name"]: folder
+                               for folder in folders if any(p.startswith(folder + "/") for p in changed)}
+    return crates
+
+
+def add_direct_tests(paths: list[str], steps: list[Step], info: dict, *, graphs=None, workspace=None) -> None:
+    """Run the unit tests of a few directly changed crates beside each workspace's `test` step, which stays deferred:
+    hosted CI runs their integration tests and every reverse dependent. A wide change gets no local test step."""
+    tests = {s.group: s for s in steps
+             if s.group in DIRECT_TEST_WORKSPACES and s.label == "test" and not s.deferred and not s.needs}
+    if not tests:
+        return
+    crates, reason = {}, ""
+    if info.get("full") or "<workspace>" in info.get("conn_core", ()) or any(map(workspace_wide, paths)):
+        reason = "the change is cross-cutting"
+    else:
+        crates = direct_test_crates(paths, info, tests, graphs=graphs if graphs is not None else _root_graphs,
+                                    workspace=workspace)
+        count = len({name for group in crates.values() for name in group})
+        if count > DIRECT_TEST_LIMIT:
+            reason = f"{count} directly changed crates, over the limit of {DIRECT_TEST_LIMIT}"
+    for group, step in tests.items():
+        if reason:
+            step.deferred = f"{DEFERRED_REASON}: {reason}"
+            continue
+        # Some contracts crates are Orbit members too: their own workspace tests them once.
+        elsewhere = HOSTED_TEST_PACKAGES | (set(crates.get("contracts", ())) if group == "orbit" else set())
+        local = {name: folder for name, folder in crates[group].items() if name not in elsewhere}
+        if not local:
+            continue
+        # --lib errors on a selection of binary-only crates such as orbit-dns.
+        lib = ["--lib"] if any((ROOT / folder / "src/lib.rs").is_file() for folder in local.values()) else []
+        cargo = orbit_cargo() if group == "orbit" else ("cargo",)
+        steps.insert(steps.index(step), Step(
+            group, DIRECT_TEST_LABEL, step.cwd,
+            [*cargo, "test", "--locked", *package_args(sorted(local)), *lib, "--bins"], step.env))
 
 
 PROVIDER_PROOF_SUITES = ("ai-router-release", "managed-cli")
@@ -1001,8 +1070,9 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
 
 
 def task_check_profile(steps: list[Step]) -> list[Step]:
-    """The task check's selection. On Linux: keep fast fmt/clippy/fast-lint/static validators local and
-    defer heavy Rust test suites, flows, musl release builds, and hub-api negative proofs to Hosted CI.
+    """The task check's selection. On Linux: keep fast fmt/clippy/fast-lint/static validators and
+    add_direct_tests' steps local and defer heavy Rust test suites, flows, musl release builds, and hub-api
+    negative proofs to Hosted CI.
     On a Mac: defer checks outside MAC_TASK_CHECK_GROUPS and MAC_TASK_CHECK_STEPS. Either way a
     step this platform cannot run stays inapplicable with its own reason: there is nothing here to defer."""
     extra_deferred: list[Step] = []
@@ -1357,6 +1427,7 @@ def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
         if task_check:
             if IS_LINUX:
                 steps = linux_task_check_steps(paths, steps, info)
+                add_direct_tests(paths, steps, info)
             steps = task_check_profile(steps)
             info["deferred"] = [f"[{s.group}] {s.label}" for s in steps if s.deferred]
     except FileNotFoundError as error:
