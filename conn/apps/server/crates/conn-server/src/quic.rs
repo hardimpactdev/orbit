@@ -22,7 +22,10 @@ use tokio::{sync::mpsc, task::AbortHandle};
 use crate::{
     auth::AuthStore,
     http::{MAX_MESSAGE_BYTES, revoked},
-    session::{CLOSE_NORMAL, CLOSE_POLICY, SessionOptions},
+    session::{
+        CLOSE_NORMAL, CLOSE_POLICY, CLOSE_SERVICE_RESTART, CLOSE_SERVICE_RESTART_REASON,
+        SessionOptions, Shutdown,
+    },
     session_v3::{self, BinaryIncoming, V3Transport},
     table::{CallContext, MethodTable},
 };
@@ -33,6 +36,15 @@ pub const QUIC_ENV: &str = "CONN_QUIC";
 /// Optional explicit UDP port for the server's QUIC listener (`CONN_QUIC_PORT=<port>`).
 pub const QUIC_PORT_ENV: &str = "CONN_QUIC_PORT";
 
+/// Optional IP address the UDP socket binds instead of the HTTP listener's (`CONN_QUIC_HOST=<ip>`).
+pub const QUIC_HOST_ENV: &str = "CONN_QUIC_HOST";
+
+/// Optional only source IP address QUIC handshakes are accepted from
+/// (`CONN_QUIC_ALLOW_PEER=<ip>`).
+pub const QUIC_ALLOW_PEER_ENV: &str = "CONN_QUIC_ALLOW_PEER";
+
+/// How long [`QuicListener::stop`] waits for the close frames to reach the peers.
+const STOP_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const LANE_PREAMBLE_TIMEOUT: Duration = Duration::from_secs(5);
 const AUX_SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -55,6 +67,104 @@ pub fn configured_port() -> Option<u16> {
     std::env::var(QUIC_PORT_ENV).ok()?.trim().parse().ok()
 }
 
+/// Where the QUIC listener binds and whom it accepts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuicSettings {
+    /// UDP bind address; `None` binds the HTTP listener's.
+    pub host: Option<IpAddr>,
+    /// UDP port; `None` binds the HTTP listener's.
+    pub port: Option<u16>,
+    /// The only source address handshakes are accepted from; `None` accepts any.
+    pub allow_peer: Option<IpAddr>,
+}
+
+impl QuicSettings {
+    /// Reads `CONN_QUIC_HOST`, `CONN_QUIC_PORT` and `CONN_QUIC_ALLOW_PEER`.
+    ///
+    /// # Errors
+    /// `InvalidInput` when an address variable is set to anything but an IP address: neither
+    /// another bind address nor an open listener may stand in for it.
+    pub fn from_env() -> io::Result<Self> {
+        Ok(Self {
+            host: parse_ip(QUIC_HOST_ENV, std::env::var_os(QUIC_HOST_ENV))?,
+            port: configured_port(),
+            allow_peer: parse_ip(QUIC_ALLOW_PEER_ENV, std::env::var_os(QUIC_ALLOW_PEER_ENV))?,
+        })
+    }
+}
+
+fn parse_ip(name: &str, value: Option<std::ffi::OsString>) -> io::Result<Option<IpAddr>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .and_then(|text| text.trim().parse().ok())
+        .map(Some)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name} is not an IP address: {value:?}"),
+            )
+        })
+}
+
+/// The bound UDP endpoint, not accepting yet: clients wait until
+/// [`QuicListener::start_with_turn_hub`] serves it.
+#[derive(Debug)]
+pub struct QuicBinding {
+    endpoint: quinn::Endpoint,
+    info: QuicEndpointInfo,
+    local_addr: SocketAddr,
+    allow_peer: Option<IpAddr>,
+}
+
+impl QuicBinding {
+    /// Binds the QUIC endpoint with a pure-Rust `rcgen` certificate stored in `state_dir`, on
+    /// `http_addr` where `settings` names no other address or port. Port 0 takes a free port.
+    ///
+    /// # Errors
+    /// When the certificate cannot be read or written, or the address cannot be bound. A port in
+    /// use is an error: no other port is tried.
+    pub fn bind(
+        state_dir: &Path,
+        http_addr: SocketAddr,
+        settings: QuicSettings,
+    ) -> io::Result<Self> {
+        let (cert_der, key_der, cert_sha256) = load_or_create_cert(state_dir)?;
+        let server_config = build_server_config(cert_der, key_der)?;
+        let bind_addr = SocketAddr::new(
+            settings.host.unwrap_or(http_addr.ip()),
+            settings.port.unwrap_or(http_addr.port()),
+        );
+        let endpoint = quinn::Endpoint::server(server_config, bind_addr).map_err(|err| {
+            io::Error::new(err.kind(), format!("cannot bind udp {bind_addr}: {err}"))
+        })?;
+        let local_addr = endpoint.local_addr()?;
+        Ok(Self {
+            endpoint,
+            info: QuicEndpointInfo {
+                port: local_addr.port(),
+                cert_sha256,
+                alpn: QUIC_ALPN_STR.to_owned(),
+            },
+            local_addr,
+            allow_peer: settings.allow_peer,
+        })
+    }
+}
+
+/// What every connection of one listener shares.
+struct Shared {
+    table: Arc<MethodTable>,
+    auth: Arc<AuthStore>,
+    engine: Option<Arc<dyn conn_engine::Engine>>,
+    turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
+    environment_id: String,
+    shutdown: Option<Shutdown>,
+    last_peer_addr: Arc<Mutex<Option<SocketAddr>>>,
+}
+
 /// Running QUIC listener bound alongside the HTTP/WS server.
 pub struct QuicListener {
     endpoint: quinn::Endpoint,
@@ -74,9 +184,8 @@ impl std::fmt::Debug for QuicListener {
 }
 
 impl QuicListener {
-    /// Starts the `quinn` QUIC listener using a pure-Rust `rcgen` certificate stored in
-    /// `state_dir`. Runs the same [`MethodTable`], [`AuthStore`], and [`session_v3`] loop as
-    /// binary WS v3, routing frames across 3 prioritized QUIC streams.
+    /// Binds as the environment says ([`QuicSettings::from_env`]) and serves, without a turn hub
+    /// or a server shutdown to follow.
     pub fn start(
         state_dir: &Path,
         http_addr: SocketAddr,
@@ -85,87 +194,70 @@ impl QuicListener {
         engine: Option<Arc<dyn conn_engine::Engine>>,
         environment_id: String,
     ) -> io::Result<Self> {
-        Self::start_with_turn_hub(
-            state_dir,
-            http_addr,
+        let binding = QuicBinding::bind(state_dir, http_addr, QuicSettings::from_env()?)?;
+        Ok(Self::start_with_turn_hub(
+            binding,
             table,
             auth,
             engine,
             None,
             environment_id,
-        )
+            None,
+        ))
     }
 
-    /// Starts the `quinn` QUIC listener with an optional M2.3 [`conn_engine::ThreadActorHub`]
-    /// backing native `FetchTurns` and `SyncThread`.
+    /// Serves `binding`: the same [`MethodTable`], [`AuthStore`], and [`session_v3`] loop as
+    /// binary WS v3, routing frames across 3 prioritized QUIC streams. An optional M2.3
+    /// [`conn_engine::ThreadActorHub`] backs native `FetchTurns` and `SyncThread`. Every session
+    /// closes with `1012 service restart` once `shutdown` triggers.
     pub fn start_with_turn_hub(
-        state_dir: &Path,
-        http_addr: SocketAddr,
+        binding: QuicBinding,
         table: Arc<MethodTable>,
         auth: Arc<AuthStore>,
         engine: Option<Arc<dyn conn_engine::Engine>>,
         turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
         environment_id: String,
-    ) -> io::Result<Self> {
-        let (cert_der, key_der, cert_sha256) = load_or_create_cert(state_dir)?;
-        let server_config = build_server_config(cert_der, key_der)?;
-
-        let explicit_port = configured_port();
-        let desired_port = explicit_port.unwrap_or(http_addr.port());
-        let bind_addr = SocketAddr::new(http_addr.ip(), desired_port);
-        let endpoint = match quinn::Endpoint::server(server_config.clone(), bind_addr) {
-            Ok(ep) => ep,
-            Err(err)
-                if explicit_port.is_none()
-                    && desired_port != 0
-                    && err.kind() == io::ErrorKind::AddrInUse =>
-            {
-                let fallback = SocketAddr::new(http_addr.ip(), 0);
-                quinn::Endpoint::server(server_config, fallback)?
-            }
-            Err(err) => return Err(err),
-        };
-        let local_addr = endpoint.local_addr()?;
-        let info = QuicEndpointInfo {
-            port: local_addr.port(),
-            cert_sha256,
-            alpn: QUIC_ALPN_STR.to_owned(),
-        };
+        shutdown: Option<Shutdown>,
+    ) -> Self {
+        let QuicBinding {
+            endpoint,
+            info,
+            local_addr,
+            allow_peer,
+        } = binding;
         let last_peer_addr = Arc::new(Mutex::new(None));
+        let shared = Arc::new(Shared {
+            table,
+            auth,
+            engine,
+            turn_hub,
+            environment_id,
+            shutdown,
+            last_peer_addr: last_peer_addr.clone(),
+        });
         let accept_endpoint = endpoint.clone();
-        let peer_slot = last_peer_addr.clone();
         let task = tokio::spawn(async move {
             while let Some(incoming) = accept_endpoint.accept().await {
-                let table = table.clone();
-                let auth = auth.clone();
-                let engine = engine.clone();
-                let turn_hub = turn_hub.clone();
-                let environment_id = environment_id.clone();
-                let peer_slot = peer_slot.clone();
+                if !peer_allowed(allow_peer, incoming.remote_address().ip()) {
+                    incoming.refuse();
+                    continue;
+                }
+                let shared = shared.clone();
                 tokio::spawn(async move {
                     if let Ok(conn) = incoming.await {
-                        handle_connection(
-                            conn,
-                            table,
-                            auth,
-                            engine,
-                            turn_hub,
-                            environment_id,
-                            peer_slot,
-                        )
-                        .await;
+                        handle_connection(conn, &shared).await;
                     }
                 });
             }
         });
 
-        Ok(Self {
+        Self {
             endpoint,
             info,
             local_addr,
             task,
             last_peer_addr,
-        })
+        }
     }
 
     /// Endpoint discovery payload published under `"quic"` in `/.well-known/conn/environment`.
@@ -186,11 +278,22 @@ impl QuicListener {
         self.last_peer_addr.lock().ok().and_then(|slot| *slot)
     }
 
-    /// Stops accepting new QUIC connections and closes active ones cleanly.
-    pub fn stop(self) {
-        self.endpoint.close(0u32.into(), b"server shutdown");
+    /// Stops accepting new QUIC connections, closes the remaining ones with `1012 service
+    /// restart` and waits, at most [`STOP_FLUSH_TIMEOUT`], until the peers can have been told.
+    pub async fn stop(self) {
+        self.endpoint.close(
+            u32::from(CLOSE_SERVICE_RESTART).into(),
+            CLOSE_SERVICE_RESTART_REASON.as_bytes(),
+        );
+        let _ = tokio::time::timeout(STOP_FLUSH_TIMEOUT, self.endpoint.wait_idle()).await;
         self.task.abort();
     }
+}
+
+/// Whether a handshake from `peer` may go on. An IPv4 peer of a dual-stack socket counts as its
+/// IPv4 address.
+fn peer_allowed(allow_peer: Option<IpAddr>, peer: IpAddr) -> bool {
+    allow_peer.is_none_or(|allowed| allowed.to_canonical() == peer.to_canonical())
 }
 
 /// Loads `<state_dir>/quic-cert.der` and `quic-key.der`, or generates a fresh pure-Rust ECDSA
@@ -300,6 +403,10 @@ fn build_server_config(
     // saturated Bulk stream (Stream 2) cannot starve Urgent (Stream 0) or Realtime (Stream 1).
     transport.stream_receive_window((4u32 * 1024 * 1024).into());
     transport.receive_window((16u32 * 1024 * 1024).into());
+    // Stay at the 1200-byte UDP payload every QUIC path carries (RFC 9000, section 14): a path
+    // MTU found by probing turns into a black hole when WireGuard, cellular or a userspace proxy
+    // later carries less.
+    transport.mtu_discovery_config(None);
     server_config.transport_config(Arc::new(transport));
     // Allow seamless Wi-Fi <-> 5G / WireGuard IP-change connection migration.
     server_config.migration(true);
@@ -489,16 +596,9 @@ fn spawn_lane_reader(
     })
 }
 
-async fn handle_connection(
-    conn: quinn::Connection,
-    table: Arc<MethodTable>,
-    auth: Arc<AuthStore>,
-    engine: Option<Arc<dyn conn_engine::Engine>>,
-    turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
-    environment_id: String,
-    peer_slot: Arc<Mutex<Option<SocketAddr>>>,
-) {
-    if let Ok(mut slot) = peer_slot.lock() {
+async fn handle_connection(conn: quinn::Connection, shared: &Shared) {
+    let auth = &shared.auth;
+    if let Ok(mut slot) = shared.last_peer_addr.lock() {
         *slot = Some(conn.remote_address());
     }
 
@@ -584,7 +684,7 @@ async fn handle_connection(
 
     let auth_ok = ServerFrame::AuthOk {
         protocol_version: PROTOCOL_VERSION_V3,
-        environment_id,
+        environment_id: shared.environment_id.clone(),
     };
     let Ok(ok_bytes) = encode_frame(&auth_ok) else {
         return;
@@ -595,6 +695,8 @@ async fn handle_connection(
 
     let session_id = principal.session_id.clone();
     let _connected = auth.connect(&session_id);
+    // Shutdown waits for this session's close, as it does for a WebSocket's.
+    let _shutdown_guard = shared.shutdown.as_ref().map(Shutdown::track);
 
     let (urgent_out_tx, urgent_out_rx) = mpsc::channel::<Vec<u8>>(LANE_OUTBOX_CAPACITY);
     let (realtime_out_tx, realtime_out_rx) = mpsc::channel::<Vec<u8>>(LANE_OUTBOX_CAPACITY);
@@ -678,7 +780,7 @@ async fn handle_connection(
     let conn_for_revoke = conn.clone();
     let transport = QuicV3Transport {
         conn,
-        peer_slot,
+        peer_slot: shared.last_peer_addr.clone(),
         urgent_tx: urgent_out_tx,
         realtime_tx: realtime_out_tx,
         bulk_tx: bulk_out_tx,
@@ -700,15 +802,15 @@ async fn handle_connection(
             ..CallContext::default()
         },
         gate: None,
-        engine,
-        turn_hub,
-        shutdown: None,
+        engine: shared.engine.clone(),
+        turn_hub: shared.turn_hub.clone(),
+        shutdown: shared.shutdown.as_ref().map(Shutdown::watch),
     };
 
     tokio::select! {
-        _ = session_v3::run(transport, table, options) => {}
+        _ = session_v3::run(transport, shared.table.clone(), options) => {}
         _ = async {
-            revoked(&auth, &session_id).await;
+            revoked(auth, &session_id).await;
             conn_for_revoke.close(u32::from(CLOSE_POLICY).into(), b"access revoked");
         } => {}
     }
@@ -727,4 +829,48 @@ async fn send_auth_err(send: &mut quinn::SendStream, code: &str, message: &str) 
     // Wait briefly for the peer to ack the AuthErr stream FIN before CONNECTION_CLOSE.
     let _ = tokio::time::timeout(Duration::from_millis(100), send.stopped()).await;
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An address variable that holds no IP address stops the start; it never means "unset".
+    #[test]
+    fn an_address_variable_is_an_ip_address_or_an_error() {
+        let parse = |value: Option<&str>| parse_ip(QUIC_ALLOW_PEER_ENV, value.map(Into::into));
+        assert_eq!(parse(None).unwrap(), None);
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(parse(Some(" 192.0.2.1 ")).unwrap(), Some(ip));
+        for invalid in ["", "gateway.example", "192.0.2.1:3773", "192.0.2.0/24"] {
+            let error = parse(Some(invalid)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{invalid:?}");
+            assert!(error.to_string().contains(QUIC_ALLOW_PEER_ENV), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_dual_stack_socket_sees_an_ipv4_peer_as_itself() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        assert!(peer_allowed(None, ip("198.51.100.7")));
+        let allowed = Some(ip("192.0.2.1"));
+        assert!(peer_allowed(allowed, ip("192.0.2.1")));
+        assert!(peer_allowed(allowed, ip("::ffff:192.0.2.1")));
+        assert!(!peer_allowed(allowed, ip("192.0.2.2")));
+    }
+
+    /// No path MTU probing: UDP payloads stay at 1200 bytes.
+    #[test]
+    fn the_server_never_probes_the_path_mtu() {
+        let dir = std::env::temp_dir().join(format!("conn-quic-mtu-{}", conn_support::uuid_v4()));
+        let (cert, key, _) = load_or_create_cert(&dir).unwrap();
+        let config = build_server_config(cert, key).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let transport = format!("{:?}", config.transport);
+        assert!(transport.contains("initial_mtu: 1200"), "{transport}");
+        assert!(
+            transport.contains("mtu_discovery_config: None"),
+            "{transport}"
+        );
+    }
 }

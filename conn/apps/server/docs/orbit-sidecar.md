@@ -25,9 +25,12 @@ The engine applies `readOnly` and `never` after resolving the provider. Claude u
 - A session without the scope: `403` with `"requiredPermission": "orchestration:read"`.
 - Answers hold IDs, counts, times, model and provider names, error classes and codes, branch
   names, paths and commit subjects. They never hold message text, thread titles, error
-  messages or credentials. The server logs no token.
-- **One exception:** the task history export (section 4) holds the text of user messages,
-  assistant messages and proposed plans, and nothing else of the conversation. Its two
+  messages or credentials, except as the next two points say. The server logs no token.
+- **Config and provider refresh** (section 7) answer what `server.getConfig` and
+  `server.refreshProviders` answer the same scope: settings redacted for clients, and provider
+  status messages. Any session subject may call them.
+- **Observer session only:** the task history export (section 4) holds the text of user
+  messages, assistant messages and proposed plans, and nothing else of the conversation. Its two
   routes, `/export` and `/children`, also need the observer session: the session's
   `Principal.subject` must be `orbit-agent-conn-observe`, the read-only relay session
   `orbit-agent` holds. Any other session, a generic `orchestration:read` bearer or one with
@@ -322,3 +325,27 @@ profile, sends nothing either.
 | 200 | `{"answered":false,"sent":true,"reason":"..."}` | The CLI was asked and gave no answer within 120 seconds. The reason is redacted and at most 300 characters. |
 | 200 | `{"answered":false,"sent":false,"reason":"..."}` | Nothing was sent: this provider cannot prove the versions. |
 | 409 | `{"reason":"environment_mismatch"}` | The request names another Conn Server. |
+
+## 7. Config and provider refresh
+
+Two RPC methods over HTTP, for a process that holds no socket. Both need a bearer session with
+`orchestration:read`, from any subject.
+
+- `GET /api/orbit/config` answers `server.getConfig`: the `ServerConfig` object, with
+  `environment.environmentId`, `providers` and the redacted `settings`.
+- `POST /api/orbit/providers/refresh` runs `server.refreshProviders` and answers
+  `{"providers": [...]}` when the probes end. The JSON body is that method's input: `instanceId`,
+  `modelCatalogOnly`, `cwd`, `refreshModels`, `omitProviders`, `workspaceSnapshotsOnDemand` and
+  `usageLimitsCommand`, all optional. An empty body is `{}`.
+
+| Status | Body | When |
+| --- | --- | --- |
+| `401`, `403` | as in Read access | No valid session, or one without the scope. |
+| `400` | `"reason": "invalid_body"` | The body is not a JSON object. |
+| `502` | the method's error, such as `ProviderSetupError` | `refreshModels` failed for a provider. |
+| `500` | `"reason": "orbit_config_failed"` or `"orbit_providers_refresh_failed"` | The method failed; the cause is logged, never sent. |
+
+For one thread's state without a socket, `GET /api/orchestration/threads/{threadId}?bounded=1`
+(with `x-conn-orchestration-protocol: 2`) answers the snapshot item `orchestration.subscribeThread`
+opens with for `acceptBoundedSnapshot: true`: the newest window of history, with every provider
+session, unfinished run and unfinished subagent. An unknown thread is an empty `404`.

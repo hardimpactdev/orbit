@@ -284,6 +284,15 @@ pub async fn serve_with_instances(
         },
     };
     let addr = or_exit(listener.local_addr(), "cannot read the listening address");
+    // Bound here too, before the engine recovers any run: a server that cannot serve QUIC does not
+    // start, and `/health` and the descriptor never answer for one without the QUIC it promises.
+    let quic_binding = (!inert && crate::quic::enabled()).then(|| {
+        or_exit(
+            crate::quic::QuicSettings::from_env()
+                .and_then(|settings| crate::quic::QuicBinding::bind(&state_dir, addr, settings)),
+            "cannot start QUIC",
+        )
+    });
     let mut config = EngineConfig::new(state_dir.join("engine.sqlite"));
     config.projects = projects;
     config.scratch = scratch_dir;
@@ -483,28 +492,20 @@ pub async fn serve_with_instances(
             )
         });
     let table = Arc::new(method_table(&deps));
-    let quic_listener = if !inert && crate::quic::enabled() {
-        match crate::quic::QuicListener::start_with_turn_hub(
-            &state_dir,
-            addr,
+    let quic_listener = quic_binding.map(|binding| {
+        crate::quic::QuicListener::start_with_turn_hub(
+            binding,
             table.clone(),
             auth.clone(),
             Some(engine.clone()),
             turn_hub.clone(),
             environment.environment_id().to_owned(),
-        ) {
-            Ok(listener) => {
-                deps.quic = Some(listener.endpoint_info());
-                Some(listener)
-            }
-            Err(error) => {
-                eprintln!("conn-server: QUIC listener unavailable (falling back to WS): {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+            Some(shutdown.clone()),
+        )
+    });
+    deps.quic = quic_listener
+        .as_ref()
+        .map(crate::quic::QuicListener::endpoint_info);
     let state = AppState {
         table,
         auth: auth.clone(),
@@ -582,7 +583,8 @@ pub async fn serve_with_instances(
                 mcp.begin_stopping_remote_tasks();
             }
             // Stop accepting new HTTP requests and broadcast Close `1012 Service Restart` to all
-            // open WebSockets, then wait (tightly bounded) for HTTP and WS close frames to flush.
+            // open WebSockets and QUIC sessions, then wait (tightly bounded) for HTTP and the close
+            // frames to flush.
             shutdown.trigger();
             let _ = tokio::time::timeout(Duration::from_secs(1), async {
                 let _ = tokio::join!(&mut server, shutdown.wait_drained());
@@ -753,8 +755,9 @@ async fn stop_in_order(parts: StopParts<'_>) {
         laravel_app,
     } = parts;
     // Stop QUIC ingress before draining settlement/engine so no new QUIC RPC enters shutdown.
+    // Its bounded flush also carries the sessions' `1012` closes out before the process exits.
     if let Some(quic) = quic_listener {
-        quic.stop();
+        quic.stop().await;
     }
     // Settlement and compaction stop before the engine does, so neither dispatches into it.
     if let Some(settlement) = settlement {
@@ -1099,5 +1102,136 @@ mod retention_pass_tests {
         engine.shutdown().await;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod quic_startup_tests {
+    use std::{
+        io::{Read, Write},
+        net::{SocketAddr, TcpStream, UdpSocket},
+        process::{Child, Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+
+    /// Set in the child process that runs the server: the port it listens on.
+    const PORT: &str = "CONN_TEST_QUIC_STARTUP_PORT";
+    const DIR: &str = "CONN_TEST_QUIC_STARTUP_DIR";
+
+    /// One HTTP GET, or `None` when nothing answered it.
+    fn get(addr: SocketAddr, path: &str) -> Option<String> {
+        let mut stream = TcpStream::connect(addr).ok()?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let request = format!("GET {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).ok()?;
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        (!answer.is_empty()).then(|| String::from_utf8_lossy(&answer).into_owned())
+    }
+
+    /// This test again in a process of its own, where it runs the server: a refused start exits.
+    fn server(dir: &Path, port: u16, env: &[(&str, &str)]) -> Child {
+        Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "serve::quic_startup_tests::a_server_without_its_quic_never_answers_http",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dir)
+            .env(PORT, port.to_string())
+            .env(DIR, dir)
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the server process")
+    }
+
+    /// Polls `/health` and the descriptor until the server answers either or exits.
+    fn first_answer(child: &mut Child, addr: SocketAddr) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            for path in ["/health", "/.well-known/conn/environment"] {
+                if let Some(answer) = get(addr, path) {
+                    return Some(answer);
+                }
+            }
+            if child.try_wait().expect("server process").is_some() {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        panic!("the server neither answered nor exited");
+    }
+
+    /// A UDP port in use, or an address variable that is no IP address, ends the start before
+    /// HTTP answers. `CONN_QUIC=0` still serves HTTP, and advertises no QUIC.
+    #[test]
+    fn a_server_without_its_quic_never_answers_http() {
+        if let Ok(port) = std::env::var(PORT) {
+            let state_dir = PathBuf::from(std::env::var_os(DIR).expect("state folder"));
+            let options = ServeOptions {
+                listen: SocketAddr::from(([127, 0, 0, 1], port.parse().expect("port"))),
+                cwd: state_dir.clone(),
+                state_dir,
+                projects: Vec::new(),
+                label: None,
+                session_idle: Default::default(),
+                sdk_host: None,
+                scratch_dir: None,
+                model_manifest: Default::default(),
+                status_notifier: Default::default(),
+                mcp_tool_results: Default::default(),
+                activated_listener: None,
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(serve(options, Vec::new()));
+            return;
+        }
+        let taken = UdpSocket::bind("127.0.0.1:0").expect("occupied UDP port");
+        let addr = taken.local_addr().expect("address");
+        let dir = std::env::temp_dir().join(format!("conn-serve-quic-{}", conn_support::uuid_v4()));
+        std::fs::create_dir_all(&dir).expect("folder");
+
+        for (env, reason) in [
+            (vec![], "cannot bind udp"),
+            (vec![("CONN_QUIC_HOST", "gateway")], "CONN_QUIC_HOST"),
+            (
+                vec![("CONN_QUIC_ALLOW_PEER", "192.0.2.0/24")],
+                "CONN_QUIC_ALLOW_PEER",
+            ),
+        ] {
+            let mut child = server(&dir, addr.port(), &env);
+            assert_eq!(first_answer(&mut child, addr), None, "{reason}");
+            let output = child.wait_with_output().expect("output");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(
+                stderr.contains("cannot start QUIC") && stderr.contains(reason),
+                "{stderr}"
+            );
+        }
+
+        let mut child = server(&dir, addr.port(), &[("CONN_QUIC", "0")]);
+        let health = first_answer(&mut child, addr);
+        let descriptor = get(addr, "/.well-known/conn/environment");
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(health.is_some_and(|answer| answer.starts_with("HTTP/1.1 200")));
+        let descriptor = descriptor.expect("descriptor");
+        assert!(descriptor.contains("environmentId"), "{descriptor}");
+        assert!(!descriptor.contains("\"quic\""), "{descriptor}");
     }
 }

@@ -51,12 +51,12 @@ struct ActiveSockets {
     drained: tokio::sync::Notify,
 }
 
-/// Coordinates graceful server shutdown across HTTP and all open WebSockets:
-/// - [`Self::trigger`] notifies `axum::serve` and every open WebSocket handler to send RFC 6455
-///   Close `1012` (`"service restart"`) and flush cleanly.
+/// Coordinates graceful server shutdown across HTTP, all open WebSockets and all QUIC sessions:
+/// - [`Self::trigger`] notifies `axum::serve` and every open session to close with `1012`
+///   (`"service restart"`; an RFC 6455 Close on a WebSocket) and flush cleanly.
 /// - [`Self::track`] returns a [`ShutdownGuard`] held for the lifetime of each upgraded WebSocket
-///   task so [`Self::wait_drained`] returns immediately when idle and waits only until active
-///   sockets finish flushing their close frames.
+///   and authenticated QUIC session so [`Self::wait_drained`] returns immediately when idle and
+///   waits only until active sessions finish flushing their close frames.
 #[derive(Clone)]
 pub struct Shutdown {
     tx: tokio::sync::watch::Sender<bool>,
