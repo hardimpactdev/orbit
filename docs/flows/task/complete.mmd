@@ -68,12 +68,12 @@ sequenceDiagram
             I-->>G: Clean<br/>nothing unsaved
           else safety wake unspent and the Instance is busy or a parked Mac needs teardown steps
             G->>D: Record the pending teardown<br/>end · spent safety wake · wake request
-            G-)I: Wake it once without the task lock<br/>tasks.wake · within 60 s · see task/park-and-wake
+            G-)I: Request one wake without the task lock<br/>tasks.wake · 60 s after admission · see task/park-and-wake
             G--xC: Operation failed<br/>tasks.instance_waking
             %%> What it does:
             %%> - the Operation ends and lets go of the task lock; the wake runs as its own Operation, and its end takes the task lock again and runs `task:complete` once more as `tasks.complete`, which reads the awake Instance
             %%> - After the wake, Orbit retries a failed work read for up to 30 seconds in the resumed step. The first answer decides the check, including any unsaved or unknown work.
-            %%> - a wake that fails or does not end within 60 s keeps the Instance as unknown work and flags `needs_attention` `unsaved_work`; no retry, Hub start or later merge wakes it again for the same verb
+            %%> - A capacity wait keeps the request pending. The 60 s deadline covers the Instance wake call. A failed or timed out call holds unknown work and flags `needs_attention` `unsaved_work`. No retry spends another wake for the same verb.
             %%> - reading the task never wakes it
           else unsaved, unknown or unreadable work
             G->>D: Keep the Instance and flag it<br/>needs_attention unsaved_work · what was found

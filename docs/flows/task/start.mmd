@@ -226,7 +226,7 @@ sequenceDiagram
           G-->>C: Operation succeeded<br/>result.waiting · code · message
           %%> Result:
           %%> - `tasks.provision` ends and the task lock goes: nothing the task holds blocks the default's deploy, and the copy is never taken from a stale seed
-          %%> - only a start that was requested waits; a `todo` task nobody started is never picked up
+          %%> - Entering `todo` requests a start automatically. A seed wait resumes without another `task:start`.
           opt copy admission may have reopened
             I-)G: Copy admission may have reopened<br/>Project · after the change commits
             %%> What it does:
