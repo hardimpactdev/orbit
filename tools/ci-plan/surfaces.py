@@ -324,6 +324,9 @@ RELEASE_TOOL_WORKFLOWS = ".github/workflows/"
 # the scripts' inputs and both docs sites. test_surfaces checks that the project files never name
 # them. Everything else under conn/apps/ios/ selects the iOS checks.
 IOS_DOCS = ("conn/apps/ios/*.md", "conn/apps/ios/docs/*.md", "conn/apps/ios/scripts/thread-qa/README.md")
+# The repository skills' Markdown, which agents read and no CI job does. Exact shapes only: a skill's
+# scripts and configuration (scripts/*.py, agents/openai.yaml) are not prose.
+AGENT_SKILL_DOCS = (".agents/skills/*/SKILL.md", ".agents/skills/*/references/*.md")
 # Paths that no check reads. Each entry is deliberate; anything unlisted is conservative.
 CONN_INERT = (
     "conn/*.md", "conn/LICENSE", "conn/t3.json", "conn/.gitignore",
@@ -361,8 +364,8 @@ def proofs_offline_input(path: str) -> bool:
 
 # Root CI jobs that check (not release). plan.py emits a subset; gate.py requires exactly it.
 def is_prose(path: str) -> bool:
-    """The exempt standalone prose: TRUSTED_PROSE and IOS_DOCS, which no CI job reads."""
-    return path in TRUSTED_PROSE or any(match(path, pattern) for pattern in IOS_DOCS)
+    """The exempt standalone prose: TRUSTED_PROSE, IOS_DOCS and AGENT_SKILL_DOCS, which no CI job reads."""
+    return path in TRUSTED_PROSE or any(match(path, pattern) for pattern in IOS_DOCS + AGENT_SKILL_DOCS)
 
 
 CHECK_JOBS = ("lint", "rust", "rust-clippy", "nats", "macos-agent", "macos-ipc", "remote-control", "screen-helpers", "docs",
