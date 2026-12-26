@@ -528,8 +528,9 @@ fn map_api_rate_limit(limit: orbit_github_api::RateLimit) -> RateLimit {
     }
 }
 
-/// Context kept before `##[error]` when looking for a panic/assertion head buried above a long backtrace.
-const ERROR_CONTEXT_WINDOW: usize = 32 * 1024;
+/// Context kept before `##[error]` when looking for a panic/assertion head buried above a long backtrace
+/// or above the output of test targets that ran after the failed one.
+const ERROR_CONTEXT_WINDOW: usize = 128 * 1024;
 
 /// Keep a rolling tail and one snapshot so post-job cleanup cannot displace the failure.
 struct JobLogTail {
@@ -718,63 +719,161 @@ fn whole_line_start(bytes: &[u8], max: usize) -> usize {
         .map_or(bytes.len(), |offset| before + offset + 1)
 }
 
-/// Keep the redacted tail up to `max` bytes, or — when a long backtrace pushed the actual panic,
+/// Keep the redacted tail up to `max` bytes, or — when later output pushed the actual panic,
 /// assertion, or compiler error above the tail cut — pair that diagnostic head with the tail.
+/// Failures the tail already holds whole are never cut to make room for the head.
 fn excerpt_with_diagnostic_head(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }
     let tail_start = whole_line_start(text.as_bytes(), max);
+    let tail = &text[tail_start..];
     if max < 512 || tail_start == 0 {
-        return text[tail_start..].to_owned();
+        return tail.to_owned();
     }
-    let Some(anchor) = last_diagnostic_line_start(&text[..tail_start]) else {
-        return text[tail_start..].to_owned();
+    let Some(anchor) = diagnostic_line_start(&text[..tail_start]) else {
+        return tail.to_owned();
     };
     const OMITTED: &str = "\n... [backtrace omitted] ...\n";
-    let Some(avail) = max.checked_sub(OMITTED.len()) else {
-        return text[tail_start..].to_owned();
+    let avail = max - OMITTED.len();
+    let tail_needs = first_failure_start(text, tail_start).map_or(0, |start| text.len() - start);
+    let head_budget = ((avail * 3) / 5).min(avail.saturating_sub(tail_needs));
+    let Some((head_start, head)) = diagnostic_head(text, anchor, head_budget) else {
+        return tail.to_owned();
     };
-    let head_start = prev_non_empty_line_start(text, anchor).unwrap_or(anchor);
-    let head_budget = (avail * 3) / 5;
-    let head = whole_lines_prefix(&text[head_start..], head_budget);
-    if head.is_empty() {
-        return text[tail_start..].to_owned();
-    }
-    let tail_budget = avail - head.len();
-    let end_start = whole_line_start(text.as_bytes(), tail_budget);
+    let end_start = whole_line_start(text.as_bytes(), avail - head.len());
     if end_start <= head_start + head.len() || end_start >= text.len() {
-        return text[tail_start..].to_owned();
+        return tail.to_owned();
     }
     format!("{head}{OMITTED}{}", &text[end_start..])
 }
 
-fn last_diagnostic_line_start(prefix: &str) -> Option<usize> {
-    const ANCHORS: &[&str] = &[
-        "panicked at ",
-        "assertion ",
-        "FAIL [",
-        "FAILURES:",
-        "test result: FAILED",
-        "error[E",
-        "Traceback (most recent call last):",
-    ];
-    let mut offset = 0;
-    let mut found = None;
-    for line in prefix.split_inclusive('\n') {
-        if ANCHORS.iter().any(|needle| line.contains(needle)) {
-            found = Some(offset);
-        }
-        offset += line.len();
-    }
-    found
+/// The start and text of the whole lines, at most `max` bytes, that say most about the failure whose diagnostic line
+/// starts at `anchor`. The lines above the cause are kept only when they push out neither the cause nor its message.
+fn diagnostic_head(text: &str, anchor: usize, max: usize) -> Option<(usize, &str)> {
+    let cause = cause_start(text, anchor);
+    let context = failure_start(text, cause);
+    let end_of_lines = |start: usize, count: usize| {
+        let lines = text[start..].split_inclusive('\n').take(count);
+        start + lines.map(str::len).sum::<usize>()
+    };
+    let with_message = end_of_lines(cause, 2);
+    let cause_alone = end_of_lines(cause, 1);
+    [
+        (context, with_message),
+        (cause, with_message),
+        (context, cause_alone),
+        (cause, cause_alone),
+        (anchor, end_of_lines(anchor, 1)),
+    ]
+    .into_iter()
+    .find_map(|(start, needed)| {
+        let head = whole_lines_prefix(&text[start..], max);
+        let needed = text[start..needed].trim_end_matches('\n').len();
+        (!head.is_empty() && head.len() >= needed).then_some((start, head))
+    })
 }
 
-fn prev_non_empty_line_start(text: &str, line_start: usize) -> Option<usize> {
+/// Lines that state a failure's cause.
+const CAUSES: &[&str] = &[
+    "panicked at ",
+    "assertion ",
+    "error[E",
+    "Traceback (most recent call last):",
+];
+
+/// The last diagnostic line of the most specific kind in `prefix`: a cause, else the name of a failed test, else a
+/// summary. Test runners print summaries last, so the kind decides before the position does.
+fn diagnostic_line_start(prefix: &str) -> Option<usize> {
+    const KINDS: [&[&str]; 4] = [
+        CAUSES,
+        &["FAIL ["],
+        &["FAILURES:", "failures:"],
+        &["test result: FAILED"],
+    ];
+    let mut found = [None; KINDS.len()];
+    for (offset, line) in lines_with_offsets(prefix) {
+        if let Some(kind) = KINDS.iter().position(|needles| contains_any(line, needles)) {
+            found[kind] = Some(offset);
+        }
+    }
+    found.into_iter().flatten().next()
+}
+
+/// Where the first failure whose cause lies at or after `from` starts, with the lines above it that are there too: its
+/// header or context, and the one that names its target.
+fn first_failure_start(text: &str, from: usize) -> Option<usize> {
+    lines_with_offsets(&text[from..])
+        .filter(|(_, line)| contains_any(line, CAUSES))
+        .map(|(offset, _)| cause_start(text, from + offset))
+        .find(|cause| *cause >= from)
+        .map(|cause| {
+            let start = failure_start(text, cause);
+            if start >= from { start } else { cause }
+        })
+        .map(|start| {
+            previous_line(text, start)
+                .filter(|(above, line)| *above >= from && !is_blank(line))
+                .map_or(start, |(above, _)| above)
+        })
+}
+
+/// The panic line when the diagnostic line at `anchor` is the message under it, else `anchor`.
+fn cause_start(text: &str, anchor: usize) -> usize {
+    const PANIC: &str = "panicked at ";
+    let line = text[anchor..].lines().next().unwrap_or_default();
+    match previous_line(text, anchor) {
+        Some((above, panic)) if panic.contains(PANIC) && !line.contains(PANIC) => above,
+        _ => anchor,
+    }
+}
+
+/// Where the failure whose cause starts at `cause` begins: the `---- <test> stdout ----` header above it, or else the
+/// non-empty line directly above.
+fn failure_start(text: &str, cause: usize) -> usize {
+    // Newer Rust versions print an empty line between the header and the panic.
+    let mut below = cause;
+    while let Some((above, line)) = previous_line(text, below) {
+        if !is_blank(line) {
+            let header = line.contains("---- ") && line.trim_end().ends_with(" stdout ----");
+            return if header || below == cause {
+                above
+            } else {
+                cause
+            };
+        }
+        below = above;
+    }
+    cause
+}
+
+fn contains_any(line: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| line.contains(needle))
+}
+
+fn lines_with_offsets(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut next = 0;
+    text.split_inclusive('\n').map(move |line| {
+        let offset = next;
+        next += line.len();
+        (offset, line)
+    })
+}
+
+/// The line above the one that starts at `line_start`, with its own start.
+fn previous_line(text: &str, line_start: usize) -> Option<(usize, &str)> {
     let before = text.get(..line_start)?.strip_suffix('\n')?;
-    let prev_start = before.rfind('\n').map_or(0, |idx| idx + 1);
-    let prev = &before[prev_start..];
-    (!prev.trim().is_empty()).then_some(prev_start)
+    let start = before.rfind('\n').map_or(0, |idx| idx + 1);
+    Some((start, &before[start..]))
+}
+
+/// Whether a log line is empty but for the timestamp GitHub puts before every line.
+fn is_blank(line: &str) -> bool {
+    let line = line.trim();
+    line.is_empty()
+        || (!line.contains(char::is_whitespace)
+            && line.ends_with('Z')
+            && chrono::DateTime::parse_from_rfc3339(line).is_ok())
 }
 
 fn whole_lines_prefix(text: &str, max: usize) -> &str {
