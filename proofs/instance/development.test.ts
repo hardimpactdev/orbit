@@ -351,6 +351,21 @@ cat "$1"`, "agent");
         facts.push({ phpactor: { default: source.id, feature: feature.id, fingerprint: original } });
       }
 
+      // One node address and port leads to the running Conn Server over TCP and over UDP, for QUIC.
+      function connProxies() {
+        const proxy = (device: string, key: string) =>
+          exec(w, node, ["incus", "--project", "orbit-instances", "config", "device", "get", feature.container, device, key]);
+        const listen = proxy("conn", "listen");
+        expect(listen).toMatch(/^tcp:[0-9.]+:[0-9]+$/);
+        expect(proxy("conn-udp", "listen")).toBe(listen.replace("tcp:", "udp:"));
+        expect(proxy("conn-udp", "connect")).toBe("udp:127.0.0.1:3773");
+        at(feature, `pid=$(systemctl show --property=MainPID --value conn-server.service)
+test "$pid" -gt 0
+if grep -zFxq CONN_QUIC=0 /proc/$pid/environ; then exit 1; fi
+grep -q ' 0100007F:0EBD ' /proc/net/udp # 127.0.0.1:3773`);
+        facts.push({ conn_proxies: { feature: feature.id, listen } });
+      }
+
       // The running Conn Server's PATH and both runtime paths must select the same release.
       function claude() {
         const { packages } = Bun.YAML.parse(readFileSync("crates/core-yaml/core.yaml", "utf8")) as { packages: Record<string, { version: string }> };
@@ -445,6 +460,7 @@ incus --project orbit-instances export ${stage} ${archive} --instance-only --com
         ["logs", logs],
         ["teardowns", teardowns],
         ["indexed seed", indexed],
+        ["Conn Server over TCP and UDP", connProxies],
         ["pinned Claude", claude],
         ["adopted seed", adopted],
       ] as const)

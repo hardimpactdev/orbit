@@ -7,8 +7,8 @@
 //!   no active release, and fails closed with the same named error on a node with none. Writes `conn-server.service`
 //!   run by `agent` on the container's loopback port 3773 with a state folder of the Instance's
 //!   own, starts/restarts the service against the host's canonical pinned binary, removes legacy
-//!   `/opt/conn-server` inside the guest once running from the host mount, publishes the `conn`
-//!   proxy device, and adds the workspace as its project once. Answers `{environment_id, version}`.
+//!   `/opt/conn-server` inside the guest once running from the host mount, publishes the `conn` (TCP) and
+//!   `conn-udp` (QUIC) proxy devices, and adds the workspace as its project once. Answers `{environment_id, version}`.
 //! - Before a copy's first start ([`prepare_copy`]): the copy's own proxy port and unit. The seed holds its default's, and
 //!   two proxies on one port would stop the copy's start.
 //! - `/etc/orbit/instance` ([`Conn::orbit_instance_file`]): the Instance's Orbit Project and identity, which Conn Server
@@ -52,8 +52,10 @@ use crate::executor::{Context, instance_lock};
 
 /// The server's port inside the container, on loopback only.
 pub const PORT: u16 = 3773;
-/// The Incus proxy device that publishes the server on the node.
+/// The Incus proxy device that publishes the server's HTTP on the node.
 pub const DEVICE: &str = "conn";
+/// The Incus proxy device that publishes the server's QUIC on the same node address and port.
+pub const DEVICE_UDP: &str = "conn-udp";
 pub(crate) const UNIT: &str = "conn-server.service";
 pub(super) const UNIT_PATH: &str = "/etc/systemd/system/conn-server.service";
 pub(crate) const SOCKET_UNIT: &str = "conn-server.socket";
@@ -290,6 +292,20 @@ impl Conn {
             ("connect".into(), format!("tcp:127.0.0.1:{PORT}")),
         ])
     }
+
+    fn udp_device(&self) -> BTreeMap<String, String> {
+        udp_device_at(self.address())
+    }
+}
+
+/// The `conn-udp` device that forwards QUIC from `address` on the node to the server.
+fn udp_device_at(address: SocketAddrV4) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("type".into(), "proxy".into()),
+        ("bind".into(), "host".into()),
+        ("listen".into(), format!("udp:{address}")),
+        ("connect".into(), format!("udp:127.0.0.1:{PORT}")),
+    ])
 }
 
 /// A label of lowercase letters, digits, dots and inner hyphens.
@@ -312,8 +328,8 @@ pub fn socket_unit() -> String {
 
 /// The unit that runs the server as `agent` from `<runtime_root>/conn-server/current/conn-server`.
 ///
-/// The Incus proxy device (`conn`) only forwards TCP (`tcp:127.0.0.1:3773`), so `CONN_QUIC=0`
-/// stops the guest server from binding or advertising an unreachable loopback UDP listener.
+/// The server binds HTTP and QUIC on loopback port 3773. The proxy devices `conn` (TCP) and `conn-udp` (UDP)
+/// publish both on the node.
 #[cfg(test)]
 pub fn unit(s: &roles::Settings, id: u64, conn: &Conn) -> String {
     unit_for_mode(s, id, conn, false)
@@ -348,7 +364,6 @@ pub fn unit_for_mode(s: &roles::Settings, id: u64, conn: &Conn, socket_activatio
          Requires={requires}\n\n\
          [Service]\nUser={USER}\nEnvironment=HOME={HOME}\nEnvironment=XDG_RUNTIME_DIR=/run/user/{AGENT_UID}\n\
          Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true\nEnvironment=CARGO_BUILD_JOBS={CARGO_BUILD_JOBS}\n\
-         Environment=CONN_QUIC=0\n\
          WorkingDirectory={WORKSPACE}\nOOMPolicy=continue\n\
          ExecStart={binary} serve --host 127.0.0.1 --port {PORT} --base-dir {state} --label {label} --no-browser\n\
          {ready}\nTimeoutStartSec=60\n\
@@ -449,18 +464,63 @@ pub fn prepare_copy(
     publish(project, name, conn)
 }
 
-/// The proxy device `conn` at `conn`'s node address and port: a copy's or a moved container's own.
+/// The proxy devices `conn` and `conn-udp` at `conn`'s node address and port: a copy's or a moved container's own.
 pub fn publish(project: &str, name: &str, conn: &Conn) -> Result<(), String> {
+    publish_at(project, name, conn, None)
+}
+
+fn publish_at(
+    project: &str,
+    name: &str,
+    conn: &Conn,
+    socket: Option<String>,
+) -> Result<(), String> {
+    // UDP first: a client that reads the server's QUIC offer over TCP can then use it.
+    ensure_device(project, name, DEVICE_UDP, conn.udp_device(), socket.clone())?;
+    ensure_device(project, name, DEVICE, conn.device(), socket)
+}
+
+fn ensure_device(
+    project: &str,
+    name: &str,
+    device: &str,
+    config: BTreeMap<String, String>,
+    socket: Option<String>,
+) -> Result<(), String> {
     orbit_incus::device_ensure(&DeviceRequest {
         project: project.into(),
         instance: name.into(),
-        device: DEVICE.into(),
-        config: Some(conn.device()),
+        device: device.into(),
+        config: Some(config),
         timeout_ms: 30_000,
+        socket,
         ..DeviceRequest::default()
     })
     .map(drop)
     .map_err(incus_error)
+}
+
+/// Gives an Instance published before `conn-udp` existed that device, at the address its `conn` device holds.
+fn backfill_udp(project: &str, name: &str) -> Result<(), String> {
+    let read = incus::read(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
+    backfill_udp_at(project, name, &read, None)
+}
+
+/// Adds or corrects `conn-udp` from `read`, and never writes `conn`. An Instance without `conn` publishes nothing.
+fn backfill_udp_at(
+    project: &str,
+    name: &str,
+    read: &incus::ExpandedInstance,
+    socket: Option<String>,
+) -> Result<(), String> {
+    let Some(address) = published_address(read) else {
+        return Ok(());
+    };
+    let wanted = udp_device_at(address);
+    if read.expanded_devices.get(DEVICE_UDP) == Some(&wanted) {
+        return Ok(());
+    }
+    ensure_device(project, name, DEVICE_UDP, wanted, socket)
 }
 
 fn write_file_if_changed(
@@ -825,6 +885,16 @@ pub(crate) fn rewrite_unit_ready(unit_text: &str) -> Option<String> {
     (updated != unit_text).then_some(updated)
 }
 
+/// Removes the `Environment=CONN_QUIC=0` that units carried while the node forwarded only TCP, preserving every
+/// other line verbatim. Returns `Some(updated)` only if the unit changed.
+pub(crate) fn rewrite_unit_quic(unit_text: &str) -> Option<String> {
+    let updated: String = unit_text
+        .split_inclusive('\n')
+        .filter(|segment| segment.trim_end_matches('\n') != "Environment=CONN_QUIC=0")
+        .collect();
+    (updated != unit_text).then_some(updated)
+}
+
 /// Rewrites `[Unit]` `After=` and `Requires=` lines in `conn-server.service` to add or remove
 /// `conn-server.socket`, preserving every other line verbatim.
 /// Returns `Some(updated)` only if the unit changed.
@@ -941,8 +1011,8 @@ pub(crate) fn unit_has_socket_activation(unit_text: &str) -> bool {
 }
 
 /// Migrates a container's `conn-server.service` unit in place (without starting or restarting the
-/// container) if its `ExecStart` still points at legacy `/opt/conn-server/current/conn-server` or its
-/// `ExecStartPost` asks another path than `/health`.
+/// container) if its `ExecStart` still points at legacy `/opt/conn-server/current/conn-server`, its
+/// `ExecStartPost` asks another path than `/health` or it turns QUIC off.
 /// When `socket_activation` is `Some(enabled)`, also converges `conn-server.socket` and the
 /// service's `[Unit]` dependency lines to match `enabled`.
 /// Returns `Ok(true)` if any unit file was modified.
@@ -970,6 +1040,10 @@ pub(super) fn migrate_unit_for_mode(
         service_changed = true;
     }
     if let Some(updated) = rewrite_unit_ready(&text) {
+        text = updated;
+        service_changed = true;
+    }
+    if let Some(updated) = rewrite_unit_quic(&text) {
         text = updated;
         service_changed = true;
     }
@@ -1093,16 +1167,9 @@ fn service_started(project: &str, name: &str) -> Result<chrono::DateTime<chrono:
     conn_guest::systemd_time(out.trim()).ok_or_else(|| "conn.station_changed".into())
 }
 
-// Inspect only the two managed values. Never return the process environment.
-fn service_path(project: &str, name: &str, root: &str) -> Result<(u32, bool), String> {
-    let out = exec(
-        project,
-        name,
-        15,
-        &[
-            "sh",
-            "-c",
-            r#"
+/// Prints the main process id of unit `$1` and `current` when it runs with the runtime `$2`'s `PATH` and `SHELL` and
+/// without the retired `CONN_QUIC=0`, else `old`. It inspects only these values and never prints the environment.
+const SERVICE_ENVIRONMENT_SCRIPT: &str = r#"
 set -eu
 pid=$(systemctl show --property=MainPID --value -- "$1")
 test "$pid" -gt 0
@@ -1111,13 +1178,20 @@ test -r "$env"
 status=current
 grep -zq "^PATH=$2/bin:" "$env" || { test "$?" -eq 1; status=old; }
 grep -zFxq "SHELL=$2/conn-login" "$env" || { test "$?" -eq 1; status=old; }
+if grep -zFxq "CONN_QUIC=0" "$env"; then status=old; else test "$?" -eq 1; fi
 echo "$pid $status"
-"#,
-            "sh",
-            UNIT,
-            root,
-        ],
-    )?;
+"#;
+
+fn service_environment(project: &str, name: &str, root: &str) -> Result<(u32, bool), String> {
+    service_environment_with(root, |argv| exec(project, name, 15, argv))
+}
+
+/// The server's main process id and whether its live environment is the one its unit now sets.
+fn service_environment_with(
+    root: &str,
+    run: impl FnOnce(&[&str]) -> Result<String, String>,
+) -> Result<(u32, bool), String> {
+    let out = run(&["sh", "-c", SERVICE_ENVIRONMENT_SCRIPT, "sh", UNIT, root])?;
     let (pid, status) = out.trim().split_once(' ').ok_or("conn.station_changed")?;
     let pid = pid.parse::<u32>().map_err(|_| "conn.station_changed")?;
     match status {
@@ -1127,13 +1201,14 @@ echo "$pid $status"
     }
 }
 
-pub(super) fn requires_path_adoption(
+/// Whether the running server still holds an old process environment, which only an idle restart replaces.
+pub(super) fn requires_environment_adoption(
     s: &roles::Settings,
     project: &str,
     name: &str,
 ) -> Result<bool, String> {
     Ok(running_service_exe(project, name)?.is_some()
-        && !service_path(project, name, &roles::runtime::root(s))?.1)
+        && !service_environment(project, name, &roles::runtime::root(s))?.1)
 }
 
 fn is_socket_unit_active(project: &str, name: &str) -> bool {
@@ -1483,11 +1558,12 @@ pub(crate) fn container_run(project: &str, name: &str) -> Option<String> {
 }
 
 /// Reconciles a running container's `conn-server.service` against the host's active Conn Server:
-/// 1. Rewrites legacy `/opt/conn-server/current/conn-server` `ExecStart=` in place and runs
-///    non-disruptive `systemctl daemon-reload`.
-/// 2. Compares `/proc/$MainPID/exe` against the host's resolved active Conn Server binary and checks
-///    whether systemd socket activation (`conn-server.socket`) matches the binary's capability.
-/// 3. If older or socket activation needs cutover/rollback, probes for active turns (fail-closed):
+/// 1. Adds the `conn-udp` device if it is missing or differs ([`backfill_udp`]), rewrites an outdated unit in
+///    place ([`migrate_unit_for_mode`]) and runs non-disruptive `systemctl daemon-reload`.
+/// 2. Compares `/proc/$MainPID/exe` against the host's resolved active Conn Server binary, checks
+///    whether systemd socket activation (`conn-server.socket`) matches the binary's capability, and checks the
+///    process environment ([`SERVICE_ENVIRONMENT_SCRIPT`]).
+/// 3. If older, its environment is old or socket activation needs cutover/rollback, probes for active turns (fail-closed):
 ///    defers restart if busy or probe fails; only when confirmed idle (`active_turns == 0`),
 ///    converges `conn-server.socket` if needed and restarts seamlessly (`systemctl restart` once
 ///    socket-activated), verifies health, and removes legacy `/opt/conn-server` if present.
@@ -1508,6 +1584,7 @@ pub(super) fn reconcile_running_conn_server(
     let expected_exe = expected_path.to_string_lossy();
     let socket_supported = binary_supports_socket_activation(&expected_path);
     let client = Local::default();
+    backfill_udp(project, name)?;
     if migrate_unit_if_needed(&client, s, project, name)? || needs_daemon_reload {
         exec(project, name, 30, &["systemctl", "daemon-reload"])?;
     }
@@ -1525,13 +1602,13 @@ pub(super) fn reconcile_running_conn_server(
     };
     let process = active_exe
         .as_ref()
-        .map(|_| service_path(project, name, &runtime_root))
+        .map(|_| service_environment(project, name, &runtime_root))
         .transpose()?;
-    let path_current = process.is_none_or(|(_, current)| current);
+    let environment_current = process.is_none_or(|(_, current)| current);
     let (decision, probe_error) = decide_conn_server_reconcile_with_socket(
         active_exe.as_deref(),
         &expected_exe,
-        socket_converged && path_current,
+        socket_converged && environment_current,
         || probe_active_turns(s, project, name, id, active_exe.as_deref()),
     );
     match decision {
@@ -1543,11 +1620,13 @@ pub(super) fn reconcile_running_conn_server(
         }
         ReconcileDecision::RestartNow => {
             if running_service_exe(project, name)? != active_exe
-                || Some(service_path(project, name, &runtime_root)?) != process
+                || Some(service_environment(project, name, &runtime_root)?) != process
             {
                 return Err("conn.station_changed".into());
             }
-            if !path_current && socket_converged {
+            if !environment_current && socket_converged {
+                // An earlier pass may have rewritten the unit and ended before systemd read it.
+                exec(project, name, 30, &["systemctl", "daemon-reload"])?;
                 exec(project, name, 65, &["systemctl", "try-restart", "--", UNIT])?;
             } else if socket_supported {
                 if socket_converged {
@@ -1610,7 +1689,7 @@ pub(super) fn reconcile_running_conn_server(
                 exec(project, name, 65, &["systemctl", "start", "--", UNIT])?;
             }
             conn_guest::answers(published(project, name)?)?;
-            let (pid, current) = service_path(project, name, &runtime_root)?;
+            let (pid, current) = service_environment(project, name, &runtime_root)?;
             if !current || process.is_some_and(|(old, _)| old == pid) {
                 return Err("conn.provider_path_pending".into());
             }
@@ -2192,7 +2271,8 @@ fn converge_inactive_conn_server(s: &roles::Settings, project: &str, name: &str)
 }
 
 /// Reconciles a resumed Conn Server or starts an inactive one, then checks that it answers on its
-/// published address. The wake order already holds the Instance lock.
+/// published address. The wake order already holds the Instance lock. The `conn-udp` device comes first, so it is
+/// there before a server that starts here offers QUIC.
 pub(super) fn ensure_ready(
     s: &roles::Settings,
     project: &str,
@@ -2200,6 +2280,7 @@ pub(super) fn ensure_ready(
     id: u64,
     conn_servers: &conn_guest::DeferredConnServerSet,
 ) -> Result<(), String> {
+    backfill_udp(project, name).map_err(|error| format!("conn.unready: {error}"))?;
     ensure_ready_with(
         conn_servers,
         (project, name),
@@ -2212,6 +2293,45 @@ pub(super) fn ensure_ready(
         |argv| exec(project, name, 75, argv),
         || conn_guest::answers(published(project, name)?),
     )
+}
+
+/// Reconciles the Conn Server of a container that a wake resumed: `node.converge` skips a frozen one, so it still runs
+/// as it was before an update of the node. A busy Conn Server joins the background sweep.
+pub(super) fn reconcile_resumed(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    conn_servers: &conn_guest::DeferredConnServerSet,
+) -> Result<(), String> {
+    reconcile_recorded(conn_servers, (project, name), || {
+        let outcome = reconcile_running_conn_server(s, project, name, id, false);
+        (outcome, container_run(project, name))
+    })
+    .map(drop)
+}
+
+/// Runs `reconcile` and records its outcome for the background sweep and the node's report.
+pub(super) fn reconcile_recorded(
+    conn_servers: &conn_guest::DeferredConnServerSet,
+    (project, name): (&str, &str),
+    reconcile: impl FnOnce() -> (Result<ConnServerReconcileOutcome, String>, Option<String>),
+) -> Result<ConnServerReconcileOutcome, String> {
+    let (outcome, run) = reconcile();
+    record_conn_server_outcome(
+        conn_servers,
+        project,
+        name,
+        outcome.as_ref().map_err(String::as_str),
+        run,
+    );
+    outcome
+}
+
+/// Before a wake boots a stopped container: its current unit and its `conn-udp` device.
+pub(super) fn prepare_boot(s: &roles::Settings, project: &str, name: &str) -> Result<(), String> {
+    migrate_stopped_unit(s, project, name)?;
+    backfill_udp(project, name)
 }
 
 fn ensure_ready_with(
@@ -2234,14 +2354,7 @@ fn ensure_ready_with(
         None => true,
         Some(_) => {
             // A frozen process can outlive a change to the host's active Conn Server.
-            let (outcome, run) = reconcile();
-            record_conn_server_outcome(
-                conn_servers,
-                project,
-                name,
-                outcome.as_ref().map_err(String::as_str),
-                run,
-            );
+            let outcome = reconcile_recorded(conn_servers, (project, name), reconcile);
             match outcome.map_err(unready)? {
                 // The service stopped between the wake and reconciliation probes.
                 ConnServerReconcileOutcome::NotRunning => true,
@@ -2282,7 +2395,7 @@ fn published_address(read: &incus::ExpandedInstance) -> Option<SocketAddrV4> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use orbit_agent::conn_guest::session_id;
 
     use super::*;
@@ -2914,7 +3027,6 @@ mod tests {
             "Environment=XDG_RUNTIME_DIR=/run/user/2750",
             "Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true",
             "Environment=CARGO_BUILD_JOBS=2",
-            "Environment=CONN_QUIC=0",
         ] {
             assert!(
                 u.lines().any(|entry| entry == line),
@@ -3123,6 +3235,77 @@ mod tests {
                 ("connect".into(), "tcp:127.0.0.1:3773".into()),
             ])
         );
+        assert_eq!(
+            conn().udp_device(),
+            BTreeMap::from([
+                ("type".into(), "proxy".into()),
+                ("bind".into(), "host".into()),
+                ("listen".into(), "udp:10.44.0.10:4801".into()),
+                ("connect".into(), "udp:127.0.0.1:3773".into()),
+            ])
+        );
+    }
+
+    const GUEST: &str = "/1.0/instances/instance-7?project=p";
+
+    fn guest_devices(fake: &orbit_incus::fake::Fake) -> Value {
+        fake.doc(GUEST).unwrap()["devices"].clone()
+    }
+
+    fn device_writes(fake: &orbit_incus::fake::Fake) -> usize {
+        fake.calls().iter().filter(|c| c.method == "PUT").count()
+    }
+
+    #[test]
+    fn publish_moves_both_proxies_to_the_instances_own_address_once() {
+        let fake = orbit_incus::fake::Fake::new();
+        // A copy or an import holds the devices of the container it came from.
+        let old = Conn {
+            port: 4700,
+            ..conn()
+        };
+        let eth0 = json!({"type": "nic", "network": "br0"});
+        fake.insert(
+            GUEST,
+            json!({"devices": {"eth0": eth0, "conn": old.device(), "conn-udp": old.udp_device()}}),
+        );
+        let wanted =
+            json!({"eth0": eth0, "conn": conn().device(), "conn-udp": conn().udp_device()});
+        for _ in 0..2 {
+            publish_at("p", "instance-7", &conn(), Some(fake.socket())).unwrap();
+            assert_eq!(guest_devices(&fake), wanted);
+            assert_eq!(device_writes(&fake), 2, "a repeat only reads");
+        }
+    }
+
+    #[test]
+    fn backfill_adds_or_corrects_only_conn_udp_at_the_published_address() {
+        let stale = Conn {
+            port: 4700,
+            ..conn()
+        };
+        for held in [None, Some(stale.udp_device()), Some(conn().udp_device())] {
+            let fake = orbit_incus::fake::Fake::new();
+            let mut devices = BTreeMap::from([(DEVICE.to_owned(), conn().device())]);
+            let current = held == Some(conn().udp_device());
+            devices.extend(held.map(|device| (DEVICE_UDP.to_owned(), device)));
+            fake.insert(GUEST, json!({"devices": devices}));
+            let read = incus::ExpandedInstance {
+                expanded_devices: devices,
+                ..Default::default()
+            };
+            backfill_udp_at("p", "instance-7", &read, Some(fake.socket())).unwrap();
+            assert_eq!(
+                guest_devices(&fake),
+                json!({"conn": conn().device(), "conn-udp": conn().udp_device()})
+            );
+            assert_eq!(device_writes(&fake), usize::from(!current));
+        }
+        // Without a `conn` device there is no address to publish at.
+        let fake = orbit_incus::fake::Fake::new();
+        let read = incus::ExpandedInstance::default();
+        backfill_udp_at("p", "instance-7", &read, Some(fake.socket())).unwrap();
+        assert!(fake.calls().is_empty());
     }
 
     #[test]
@@ -3541,8 +3724,8 @@ mod tests {
         let fake = orbit_incus::fake::Fake::new();
         let client = Local::at(&fake.socket());
         let s = roles::tests::settings("orbit");
-        let legacy = "[Service]\nExecStart=/opt/conn-server/current/conn-server serve --base-dir /home/agent/.conn/instance-7 --label a.b --no-browser\n";
-        let expected = "[Service]\nExecStart=/usr/bin/env PATH=/opt/orbit-runtime/bin:${PATH} SHELL=/opt/orbit-runtime/conn-login /opt/orbit-runtime/conn-server/current/conn-server serve --base-dir /home/agent/.conn/instance-7 --label a.b --no-browser\n";
+        let legacy = "[Service]\nEnvironment=CONN_QUIC=0\nEnvironment=CUSTOM=1\nExecStart=/opt/conn-server/current/conn-server serve --base-dir /home/agent/.conn/instance-7 --label a.b --no-browser\n";
+        let expected = "[Service]\nEnvironment=CUSTOM=1\nExecStart=/usr/bin/env PATH=/opt/orbit-runtime/bin:${PATH} SHELL=/opt/orbit-runtime/conn-login /opt/orbit-runtime/conn-server/current/conn-server serve --base-dir /home/agent/.conn/instance-7 --label a.b --no-browser\n";
         let url = "/1.0/instances/instance-7/files?project=orbit-instances&path=%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service HTTP/1.0";
         let get_reply = format!(
             "HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0644\r\nContent-Length: {}\r\n\r\n{legacy}",
@@ -3695,6 +3878,85 @@ mod tests {
         assert!(unit_has_socket_activation(&activated));
         assert!(!unit_has_socket_activation(&legacy));
         assert!(!legacy.contains(SOCKET_UNIT));
+        assert!(!sock.contains("ListenDatagram"), "{sock}");
+        for unit in [&activated, &legacy] {
+            assert!(!unit.contains("CONN_QUIC"), "{unit}");
+        }
+    }
+
+    #[test]
+    fn rewrite_unit_quic_removes_only_the_retired_line_and_is_idempotent() {
+        let kept = "[Service]\nEnvironment=HOME=/home/agent\nEnvironment=CONN_QUIC_PORT=4000\nEnvironment=CUSTOM=1\n# Environment=CONN_QUIC=0 was here\nExecStart=/bin/true\n\n[Install]\nWantedBy=multi-user.target";
+        let old = kept.replace(
+            "Environment=CUSTOM=1\n",
+            "Environment=CONN_QUIC=0\nEnvironment=CUSTOM=1\n",
+        );
+        assert_eq!(rewrite_unit_quic(&old).as_deref(), Some(kept));
+        assert_eq!(rewrite_unit_quic(kept), None);
+    }
+
+    /// Runs [`SERVICE_ENVIRONMENT_SCRIPT`] against a live process that holds `quic` in its environment.
+    pub(in super::super) fn live_environment_is_current(quic: Option<&str>) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = "/opt/orbit-runtime";
+        let mut server = std::process::Command::new("/bin/sleep");
+        server
+            .arg("60")
+            .env_clear()
+            .env("PATH", format!("{root}/bin:/usr/bin:/bin"))
+            .env("SHELL", format!("{root}/conn-login"));
+        if let Some(value) = quic {
+            server.env("CONN_QUIC", value);
+        }
+        let mut server = server.spawn().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let systemctl = bin.path().join("systemctl");
+        std::fs::write(&systemctl, format!("#!/bin/sh\necho {}\n", server.id())).unwrap();
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let answer = service_environment_with(root, |argv| {
+            let out = std::process::Command::new(argv[0])
+                .args(&argv[1..])
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        });
+        server.kill().unwrap();
+        server.wait().unwrap();
+        let (pid, current) = answer.unwrap();
+        assert_eq!(pid, server.id());
+        current
+    }
+
+    #[test]
+    fn a_server_running_with_quic_off_restarts_only_when_idle() {
+        assert!(live_environment_is_current(None));
+        assert!(live_environment_is_current(Some("1")));
+        let current = live_environment_is_current(Some("0"));
+        assert!(!current);
+
+        // The binary and the socket are up to date: only the live environment asks for the restart.
+        let decide = |probe: Result<TurnActivity, String>| {
+            decide_conn_server_reconcile_with_socket(Some(ACTIVE_EXE), ACTIVE_EXE, current, || {
+                probe
+            })
+            .0
+        };
+        assert_eq!(
+            decide(Ok(TurnActivity::Idle)),
+            ReconcileDecision::RestartNow
+        );
+        assert_eq!(
+            decide(Ok(TurnActivity::Active(1))),
+            ReconcileDecision::DeferBusy(1)
+        );
+        assert_eq!(
+            decide(Err("timeout".into())),
+            ReconcileDecision::DeferProbeFailed
+        );
     }
 
     #[test]

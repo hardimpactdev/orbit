@@ -62,7 +62,7 @@ sequenceDiagram
     G->>N: Publish instance.create order<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - reads each database in `databases` and its server (`operation.target_busy` when one is no longer `active`, `database.network_unavailable` without a reachable address) and puts their `<PREFIX>_*` keys and the container's network ACL set in the order's `attachments`
-    %%> - confirms the target node is online and publishes one sealed whole-action `instance.create` order (`<op>.instance.create.0`, 90 min timeout; runs Orbit's `instance.run_steps` and `instance.start` as its `steps` and `start` phases, and configures Conn Server on loopback published via Incus proxy device `conn`)
+    %%> - confirms the target node is online and publishes one sealed whole-action `instance.create` order (`<op>.instance.create.0`, 90 min timeout; runs Orbit's `instance.run_steps` and `instance.start` as its `steps` and `start` phases, and configures Conn Server on loopback published via the Incus proxy devices `conn` (TCP) and `conn-udp` (UDP, for QUIC) on the same node address and port)
     opt Remote development copy
       G->>D: Recheck the selected destination and current verified generation
       G->>N: Include its immutable replica identity in the create order
