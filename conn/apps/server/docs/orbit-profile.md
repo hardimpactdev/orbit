@@ -1345,7 +1345,6 @@ counted as a separate profile row.
 | `GET /ws` | yes | client RPC WebSocket upgrade |
 | `GET /api/assets/:token/*name` | yes | signed assets, including HTML renders |
 | `POST /api/attachments/upload/:token` | yes | attachment upload |
-| `GET /api/preview-stream/ws` | yes | authenticated browser stream |
 | `POST /api/device-command` | yes | one typed action of the command `device_open` returned, from this machine only |
 | `POST /mcp` | yes | MCP requests |
 | `DELETE /mcp` | yes | MCP session close |

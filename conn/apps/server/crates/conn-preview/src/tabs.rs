@@ -11,9 +11,6 @@ use tokio::time::Instant;
 
 mod desktop;
 mod profiles;
-mod viewer;
-pub use crate::screencast::Frame as ViewerFrame;
-pub use viewer::{ADMISSION_REFUSED, Output as ViewerOutput, Viewer};
 
 const HOST_IDLE: Duration = Duration::from_secs(5 * 60);
 
@@ -36,13 +33,9 @@ struct Tab {
     title: Option<String>,
     loading: bool,
     dialog: Value,
-    viewers: Vec<String>,
-    cast: Option<crate::screencast::Screencast>,
-    controller: Option<String>,
-    generation: u64,
+    /// Tells a running operation about the pending dialog, and by closing that the tab is gone.
     control: watch::Sender<Value>,
     viewport: Value,
-    fill_size: Option<Value>,
     appearance: String,
     console_entries: std::collections::VecDeque<Value>,
     network_entries: std::collections::VecDeque<Value>,
@@ -268,10 +261,7 @@ impl Preview {
             state
                 .tabs
                 .iter()
-                .filter(|t| {
-                    t.viewers.is_empty()
-                        && t.used.elapsed() >= Duration::from_millis(spec.agent_tab_idle_ms)
-                })
+                .filter(|t| t.used.elapsed() >= Duration::from_millis(spec.agent_tab_idle_ms))
                 .map(|t| (t.thread.clone(), t.id.clone()))
                 .collect::<Vec<_>>()
         };
@@ -361,11 +351,6 @@ impl Preview {
             if !tab.dialog.is_null() && operation != "dialog" && operation != "close" {
                 return Err(Error("A browser dialog is pending. Read preview_status and resolve it with preview_dialog.".into()));
             }
-            if !matches!(operation, "snapshot" | "waitFor" | "dialog") && tab.controller.is_some() {
-                return Err(Error(
-                    "A human controls this browser tab. Wait until they release control.".into(),
-                ));
-            }
             if operation == "close" && tab.owner.is_none() {
                 return Err(Error(
                     "This tab has no agent owner. Ask the user to close it in the browser panel."
@@ -387,17 +372,12 @@ impl Preview {
         } else {
             Some(action.lock().await)
         };
-        {
-            let state = lock(&self.0.state);
-            let tab = state
-                .tabs
-                .iter()
-                .find(|t| t.id == id)
-                .ok_or_else(|| Error("The preview tab is closed.".into()))?;
-            if tab.controller.is_some() && !matches!(operation, "snapshot" | "waitFor") {
-                return Err(Error("A human controls this tab.".into()));
-            }
-        }
+        let mut control = lock(&self.0.state)
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.control.subscribe())
+            .ok_or_else(|| Error("The preview tab is closed.".into()))?;
         let send =
             |method: &'static str, params: Value| browser.send(method, params, Some(&session));
         let trace = if (operation == "navigate"
@@ -410,17 +390,6 @@ impl Preview {
         } else {
             None
         };
-        let mut handoff = {
-            let state = lock(&self.0.state);
-            state
-                .tabs
-                .iter()
-                .find(|t| t.id == id)
-                .map(|t| t.control.subscribe())
-                .ok_or_else(|| Error("The preview tab is closed.".into()))?
-        };
-        let control_generation = handoff.borrow().get("generation").cloned();
-        let mut dialogs = handoff.clone();
         let operation_future = async {
             match operation {
                 "close" => {
@@ -694,7 +663,7 @@ impl Preview {
                     send("Page.handleJavaScriptDialog",json!({"accept":input.get("accept").and_then(Value::as_bool).unwrap_or(false),"promptText":input.get("promptText").and_then(Value::as_str).unwrap_or_default()})).await?;
                     if let Some(tab) = lock(&self.0.state).tabs.iter_mut().find(|t| t.id == id) {
                         tab.dialog = Value::Null;
-                        let _ = tab.control.send(viewer::control_message(tab));
+                        let _ = tab.control.send(control_message(tab));
                     }
                     let _ = crate::page::utility(
                         &browser,
@@ -733,18 +702,19 @@ impl Preview {
         } else {
             tokio::select! {
                 result = operation_future => result,
-                () = async {
+                // A click that opens a dialog is done: the page answers nothing until it is resolved.
+                interrupted = async {
                     loop {
-                        if dialogs.borrow().get("dialog").is_some_and(|v| !v.is_null()) { break; }
-                        if dialogs.changed().await.is_err() { break; }
+                        if operation == "click"
+                            && control.borrow().get("dialog").is_some_and(|v| !v.is_null())
+                        {
+                            break Ok(json!({}));
+                        }
+                        if control.changed().await.is_err() {
+                            break Err(Error("The preview tab is closed.".into()));
+                        }
                     }
-                }, if operation == "click" => Ok(json!({})),
-                () = async {
-                    loop {
-                        if handoff.changed().await.is_err() { break; }
-                        if handoff.borrow().get("generation") != control_generation.as_ref() { break; }
-                    }
-                } => Err(Error("A human controls this tab.".into())),
+                } => interrupted,
             }
         };
         if let Some(trace) = trace {
@@ -782,11 +752,11 @@ impl Preview {
             }
             return status;
         };
-        let mut status = json!({"available":true,"visible":!tab.viewers.is_empty(),"tabId":tab.id,"url":tab.url,"title":if tab.dialog.is_null(){tab.title.clone()}else{None},"loading":tab.loading,"control":{"owner":if tab.controller.is_some(){"human"}else if tab.owner.is_some(){"agent"}else{"unclaimed"},"ownedByCaller":tab.owner.as_deref()==Some(agent),"generation":tab.generation},"dialog":tab.dialog,"fileChooser":tab.chooser.as_ref().map(|chooser|json!({"multiple":chooser.multiple,"accept":chooser.accept})),"viewportSetting":tab.snapshot.get("viewport"),"viewport":tab.viewport,"downloads":[],"profiles":profile.0});
+        let mut status = json!({"available":true,"visible":false,"tabId":tab.id,"url":tab.url,"title":if tab.dialog.is_null(){tab.title.clone()}else{None},"loading":tab.loading,"control":{"owner":if tab.owner.is_some(){"agent"}else{"unclaimed"},"ownedByCaller":tab.owner.as_deref()==Some(agent),"generation":0},"dialog":tab.dialog,"fileChooser":tab.chooser.as_ref().map(|chooser|json!({"multiple":chooser.multiple,"accept":chooser.accept})),"viewportSetting":tab.snapshot.get("viewport"),"viewport":tab.viewport,"downloads":[],"profiles":profile.0});
         if let Some(default) = profile.1 {
             status["defaultProfileId"] = json!(default);
         }
-        status["tabs"]=json!(state.tabs.iter().filter(|t|t.thread==thread).map(|t|json!({"tabId":t.id,"url":t.url,"owner":if t.controller.is_some(){"human"}else if t.owner.is_some(){"agent"}else{"unclaimed"},"ownedByCaller":t.owner.as_deref()==Some(agent),"visible":!t.viewers.is_empty()})).collect::<Vec<_>>());
+        status["tabs"]=json!(state.tabs.iter().filter(|t|t.thread==thread).map(|t|json!({"tabId":t.id,"url":t.url,"owner":if t.owner.is_some(){"agent"}else{"unclaimed"},"ownedByCaller":t.owner.as_deref()==Some(agent),"visible":false})).collect::<Vec<_>>());
         status
     }
     async fn open(&self, thread: &str, agent: &str, input: Value) -> Result<Value, Error> {
@@ -833,12 +803,6 @@ impl Preview {
                 }
                 if !tab.dialog.is_null() {
                     return Err(Error("A browser dialog is pending. Read preview_status and resolve it with preview_dialog.".into()));
-                }
-                if tab.controller.is_some() {
-                    return Err(Error(
-                        "A human controls this browser tab. Wait until they release control."
-                            .into(),
-                    ));
                 }
             }
             if input.get("url").is_some() || input.get("target").is_some() {
@@ -985,7 +949,11 @@ impl Preview {
             state.tabs.push(Tab {
                 thread: thread.into(),
                 id: id.clone(),
-                owner: if input.get("_unclaimed").and_then(Value::as_bool)==Some(true){None}else{Some(agent.into())},
+                owner: if input.get("_unclaimed").and_then(Value::as_bool) == Some(true) {
+                    None
+                } else {
+                    Some(agent.into())
+                },
                 host: key,
                 target,
                 session: session.clone(),
@@ -994,21 +962,18 @@ impl Preview {
                 title: None,
                 loading: false,
                 dialog: Value::Null,
-                viewers:vec![],cast:None,
-                controller:None,
-                generation:0,
-                control:watch::channel(json!({"type":"control","canOperate":true,"controller":"agent","generation":0,"dialog":null})).0,
-                fill_size:None,
+                control: watch::channel(json!({"dialog":null})).0,
                 viewport: json!({"width":1280,"height":800}),
                 appearance: "system".into(),
-                console_entries:std::collections::VecDeque::new(),
-                network_entries:std::collections::VecDeque::new(),
-                timeline:std::collections::VecDeque::new(),filled:std::collections::VecDeque::new(),
+                console_entries: std::collections::VecDeque::new(),
+                network_entries: std::collections::VecDeque::new(),
+                timeline: std::collections::VecDeque::new(),
+                filled: std::collections::VecDeque::new(),
                 snapshot: snapshot.clone(),
                 used: Instant::now(),
-                action:Arc::new(AsyncMutex::new(())),
-                chooser:None,
-                recording:None,
+                action: Arc::new(AsyncMutex::new(())),
+                chooser: None,
+                recording: None,
                 loaded,
                 browser: browser.clone(),
             });
@@ -1195,7 +1160,7 @@ impl Preview {
                 .iter()
                 .find(|t| t.thread == thread && t.id == id)
                 .ok_or_else(|| Error("The preview tab does not exist.".into()))?;
-            let (width, height) = viewport_dimensions(&setting, tab.fill_size.as_ref())?;
+            let (width, height) = viewport_dimensions(&setting)?;
             (tab.browser.clone(), tab.session.clone(), width, height)
         };
         browser
@@ -1241,21 +1206,17 @@ impl Preview {
         Ok(snapshot)
     }
 }
-fn viewport_dimensions(setting: &Value, fill: Option<&Value>) -> Result<(u64, u64), Error> {
+fn control_message(tab: &Tab) -> Value {
+    json!({"dialog":tab.dialog})
+}
+fn viewport_dimensions(setting: &Value) -> Result<(u64, u64), Error> {
     let invalid = || Error("Invalid preview viewport setting.".into());
     let tag = setting
         .get("_tag")
         .and_then(Value::as_str)
         .ok_or_else(invalid)?;
     if tag == "fill" {
-        return Ok((
-            fill.and_then(|v| v.get("width"))
-                .and_then(Value::as_u64)
-                .unwrap_or(1280),
-            fill.and_then(|v| v.get("height"))
-                .and_then(Value::as_u64)
-                .unwrap_or(800),
-        ));
+        return Ok((1280, 800));
     }
     let limits = &spec()?.viewport_limits;
     if !matches!(tag, "freeform" | "preset") {
@@ -1338,7 +1299,7 @@ fn find_tab<'a>(
             .iter()
             .enumerate()
             .filter(|(_, t)| t.thread == thread && (!own || t.owner.as_deref() == Some(agent)))
-            .max_by_key(|(_, t)| (!t.viewers.is_empty(), t.used))
+            .max_by_key(|(_, t)| t.used)
             .map(|(index, _)| index)?;
         state.tabs.get_mut(index)
     }
@@ -1520,7 +1481,7 @@ fn handle_event(
         }
         _ => {}
     }
-    let _ = tab.control.send(viewer::control_message(tab));
+    let _ = tab.control.send(control_message(tab));
     if changed {
         let snapshot = update_snapshot(tab);
         publish(inner, state, "navigated", &snapshot);
@@ -1976,12 +1937,8 @@ impl Preview {
                 title:page.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
                 loading:page.get("loading").and_then(Value::as_bool).unwrap_or(false),
                 dialog:Value::Null,
-                viewers:vec![],cast:None,
-                controller:None,
-                generation:0,
-                control:watch::channel(json!({"type":"control","canOperate":true,"controller":"agent","generation":0,"dialog":null})).0,
+                control:watch::channel(json!({"dialog":null})).0,
                 viewport:json!({"width":1280,"height":800}),
-                fill_size:None,
                 appearance:"system".into(),
                 console_entries:std::collections::VecDeque::new(),
                 network_entries:std::collections::VecDeque::new(),
@@ -2205,6 +2162,83 @@ mod tests {
                 .unwrap();
             assert!(preview.status("t", "a", None)["fileChooser"].is_null());
         }
+        preview.shutdown().await;
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+    /// Runs `operation` while the browser never answers `method`, and `then` once it asked.
+    async fn while_stuck(
+        preview: &Preview,
+        root: &std::path::Path,
+        method: &str,
+        (operation, input): (&str, Value),
+        then: impl Future<Output = ()>,
+    ) -> Result<Value, Error> {
+        let held = root.join(format!("hang-{method}"));
+        std::fs::write(&held, "").unwrap();
+        let stuck = async {
+            while !root.join(format!("pending-{method}")).exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            std::fs::remove_file(&held).unwrap();
+            then.await;
+        };
+        let both = async { tokio::join!(preview.invoke("t", "a", operation, input), stuck) };
+        tokio::time::timeout(Duration::from_secs(5), both)
+            .await
+            .expect("the operation ends without the browser's answer")
+            .0
+    }
+    #[tokio::test]
+    async fn a_dialog_or_a_closed_tab_ends_an_operation_the_page_never_answers() {
+        let root =
+            std::env::temp_dir().join(format!("conn-preview-dialog-{}", conn_support::uuid_v4()));
+        let preview = Preview::with_fixture(
+            root.clone(),
+            std::path::absolute("tests/fake-chrome.py").unwrap(),
+        );
+        preview.invoke("t", "a", "open", json!({})).await.unwrap();
+        let (browser, session, mut control) = {
+            let state = lock(&preview.0.state);
+            let tab = state.tabs.first().unwrap();
+            (
+                tab.browser.clone(),
+                tab.session.clone(),
+                tab.control.subscribe(),
+            )
+        };
+        let click = ("click", json!({"locator":"#leave"}));
+        let dialog = async {
+            browser
+                .send("Fixture.dialog", json!({}), Some(&session))
+                .await
+                .unwrap();
+        };
+        assert_eq!(
+            while_stuck(&preview, &root, "Page.getFrameTree", click, dialog)
+                .await
+                .unwrap(),
+            json!({})
+        );
+        let pending = json!({"type":"confirm","message":"Leave?","defaultValue":""});
+        assert_eq!(control.borrow_and_update()["dialog"], pending);
+        assert_eq!(preview.status("t", "a", None)["dialog"], pending);
+
+        preview
+            .invoke("t", "a", "dialog", json!({"accept":true}))
+            .await
+            .unwrap();
+        assert!(control.has_changed().unwrap());
+        assert!(control.borrow_and_update()["dialog"].is_null());
+
+        let evaluate = ("evaluate", json!({"expression":"0"}));
+        let close = async { preview.close("t", None).await.unwrap() };
+        assert_eq!(
+            while_stuck(&preview, &root, "Runtime.evaluate", evaluate, close)
+                .await
+                .unwrap_err()
+                .0,
+            "The preview tab is closed."
+        );
         preview.shutdown().await;
         let _ = tokio::fs::remove_dir_all(root).await;
     }

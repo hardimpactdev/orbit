@@ -11,8 +11,6 @@ mod device_command;
 mod hooks;
 pub mod mcp;
 mod orbit;
-pub(crate) mod preview;
-pub(crate) mod preview_tunnel;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -21,6 +19,4 @@ pub fn router() -> Router<AppState> {
         .merge(device_command::router())
         .merge(hooks::router())
         .merge(orbit::router())
-        .merge(preview::router())
-        .merge(preview_tunnel::router())
 }

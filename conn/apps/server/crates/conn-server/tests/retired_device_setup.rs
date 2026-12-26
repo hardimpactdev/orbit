@@ -1,6 +1,7 @@
 //! The real binary starts on an empty home and on one from the time Conn Server had its own device
 //! hosts. Neither start runs ssh, npm or a device tool, which stubs on the login shell's `PATH`
 //! would record; the old start removes only what Conn wrote to reach devices without the Hub.
+//! Neither serves a retired device or preview route.
 #![cfg(unix)]
 #![expect(clippy::unwrap_used, reason = "integration test harness")]
 
@@ -26,6 +27,9 @@ const TOOLS: [&str; 7] = [
     "xcrun",
     "agent-device",
 ];
+
+/// What turns `Connection: close` into a WebSocket handshake.
+const UPGRADE: &str = ", upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
 
 struct TempDir(PathBuf);
 
@@ -100,15 +104,17 @@ impl Server {
         server
     }
 
-    fn status(&self, request: &str) -> String {
+    /// The status of one request. `upgrade` asks for a WebSocket, as the retired clients did.
+    fn status(&self, request: &str, upgrade: bool) -> String {
         let mut stream = TcpStream::connect(&self.address).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
         write!(
             stream,
-            "{request} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            self.address
+            "{request} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close{}\r\n\r\n",
+            self.address,
+            if upgrade { UPGRADE } else { "" }
         )
         .unwrap();
         let mut answer = String::new();
@@ -146,11 +152,21 @@ fn check(root: &Path, home: &Path, folder: [&str; 2]) {
         "GET /api/device-hub/api/devices",
         "GET /api/device-hub/vendor/serve-sim/helper/SAME/stream.mjpeg",
         "POST /api/device-hub/vendor/serve-emu/api/screenshot?device=emulator-5554",
+        "GET /api/preview/tunnel?port=1",
+        "GET /api/preview-stream/ws?threadId=t&tabId=t",
     ] {
-        assert_eq!(server.status(request), "404", "{request}");
+        for upgrade in [false, true] {
+            let status = server.status(request, upgrade);
+            assert_eq!(status, "404", "{request}, upgrade: {upgrade}");
+        }
     }
     assert_eq!(
-        server.status("POST /api/device-command"),
+        server.status("GET /ws?orchestrationProtocol=2", true),
+        "401",
+        "the one WebSocket route stays, for a caller that proves its session"
+    );
+    assert_eq!(
+        server.status("POST /api/device-command", false),
         "401",
         "the agents' command stays, for a caller that proves its session"
     );
