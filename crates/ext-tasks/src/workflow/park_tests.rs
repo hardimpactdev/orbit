@@ -160,6 +160,7 @@ async fn a_running_check_keeps_the_task_awake(_app: Application) {
             handoff: 1,
             commit: commit(BASE),
             operation: Some(Uuid::new_v4()),
+            corrected: false,
         };
     })
     .await;
@@ -894,6 +895,7 @@ async fn a_check_failed_task_parks_and_wakes_on_task_start(_app: Application) {
             handoff,
             commit: commit(HEAD),
             operation: None,
+            corrected: false,
         };
     })
     .await;

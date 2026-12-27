@@ -1462,7 +1462,11 @@ impl Machine for Container<'_> {
     fn address(&mut self) -> Result<String, ActionError> {
         let address = address(&self.project, &self.name)?;
         let t = Instant::now();
-        crate::executor::roles::egress::owners::refresh(&self.ctx.roles);
+        crate::executor::roles::egress::owners::refresh_instance(
+            &self.ctx.roles,
+            &self.project,
+            &self.name,
+        );
         tracing::info!(owner_ms = t.elapsed().as_millis(), "address refreshed");
         Ok(address)
     }

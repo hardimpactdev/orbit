@@ -67,8 +67,10 @@ pub fn plain_path(path: &str) -> bool {
         })
 }
 
-/// A project name as one percent-encoded query value: every byte but the unreserved ones is encoded.
-pub(crate) fn encoded(project: &str) -> String {
+/// A project or instance name as one percent-encoded query value or path part: every byte but the unreserved ones is
+/// encoded.
+#[must_use]
+pub fn encoded(project: &str) -> String {
     project.bytes().fold(String::new(), |mut text, byte| {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
             text.push(char::from(byte));

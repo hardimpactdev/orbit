@@ -466,6 +466,9 @@ enum Step {
         commit: Commit,
         #[serde(default)]
         operation: Option<Uuid>,
+        /// The one correction of this handoff was sent: [`ActiveAgent::nudged`] while no implementer turn is active.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        corrected: bool,
     },
     Approved(Commit),
 }
@@ -474,8 +477,9 @@ enum Step {
 struct ActiveAgent {
     id: i64,
     candidate: Option<Commit>,
-    /// The one correction of this handoff was sent, for whichever defects it had. Only a new [`ActiveAgent`] has a fresh
-    /// one: the turn after an accepted handoff, or a new round. A wake, a restart, `task:start` and a retry keep it.
+    /// The one correction of this handoff was sent, for whichever receipt, worktree or objective defects it had. The
+    /// delivery's check ([`Step::Checking`]) and every repair of it keep it. Only a passed check or a new round has a
+    /// fresh one. A wake, a restart, `task:start` and a retry keep it.
     nudged: bool,
     /// The implementer's correction is queued or under way and no settle has decided it yet: a retry of the interrupted
     /// turn resumes that handoff only.
@@ -873,7 +877,21 @@ impl ActiveAgent {
                 }
             }
             Transition::Nudge(diagnosis) | Transition::MissingReceipt(diagnosis) => {
-                Some(diagnosis.clone())
+                let named = self
+                    .handoffs
+                    .iter()
+                    .rev()
+                    .filter_map(|id| evidence.receipts.iter().find(|(name, _)| name == id))
+                    .find(|(_, file)| *file != ReceiptFile::Missing)
+                    .and_then(|(_, file)| receipt::named_commit(file));
+                Some(match (checkout, named) {
+                    (Some(Handoff::Read { head, .. }), Some(named)) if *head != named => format!(
+                        "{diagnosis}; it names commit {}, but HEAD is {}",
+                        named.as_str(),
+                        head.as_str()
+                    ),
+                    _ => diagnosis.clone(),
+                })
             }
             _ => return decided,
         };
@@ -1040,7 +1058,10 @@ impl ActiveAgent {
                             return valid;
                         }
                         Err(reason) if diagnosis.is_none() && *file != ReceiptFile::Missing => {
-                            diagnosis = Some(receipt::bounded(&format!("receipt {id}: {reason}")));
+                            diagnosis = Some(receipt::clip(
+                                &format!("receipt {id}: {reason}"),
+                                receipt::MAX_DEFECTS,
+                            ));
                         }
                         Err(_) => {}
                     }
@@ -1142,11 +1163,7 @@ fn decide(
     }: Contract<'_>,
 ) -> Result<Transition, String> {
     let id = id.to_owned();
-    let delivery = || {
-        let delivery = receipt::read::<Delivery>(file)?;
-        delivery.validate_objectives(objectives)?;
-        Ok(delivery)
-    };
+    let delivery = || Delivery::read(file, objectives);
     match candidate {
         _ if mode == ObserveMode::InteractiveEditing => {
             delivery().map(|delivery| Transition::InteractiveEnded(Some((id, delivery))))
@@ -1745,7 +1762,21 @@ async fn resume_repair(
     let Some(prompt) = repair_prompt(group, workflow).await? else {
         return Ok(false);
     };
+    // The start after an objective failure gives no new Project repairs either: only one that stopped on them does.
+    let project = match workflow.pending_check() {
+        Some(pending) if failed_objective(group.id, &pending).await? => (
+            workflow.check_failures,
+            workflow.last_failed_check_commit.clone(),
+            workflow.same_failed_commit_streak,
+        ),
+        _ => (0, None, 0),
+    };
     queue_repair(group, workflow, prompt).await?;
+    (
+        workflow.check_failures,
+        workflow.last_failed_check_commit,
+        workflow.same_failed_commit_streak,
+    ) = project;
     Ok(true)
 }
 
@@ -1784,6 +1815,7 @@ async fn repair_prompt(group: &Row, workflow: &Workflow) -> HostResult<Option<St
         )
     } else if workflow.check_failures >= 3
         || workflow.same_failed_commit_streak >= SAME_COMMIT_CHECK_FAILURE_LIMIT
+        || failed_objective(task, &pending).await?
     {
         let message = group
             .attention
@@ -1806,7 +1838,20 @@ async fn repair_prompt(group: &Row, workflow: &Workflow) -> HostResult<Option<St
     Ok(Some(prompt))
 }
 
-/// Failed checks and rejected verdicts both return to the same implementer in the current round.
+/// Whether the latest check of the pending delivery failed an objective, so running it again needs a new commit first.
+pub(crate) async fn failed_objective(task: i64, pending: &PendingCheck) -> HostResult<bool> {
+    Ok(task_checks::observation(task, task, &pending.commit)
+        .await?
+        .is_some_and(|check| {
+            check.handoff == pending.handoff_id
+                && check.status == "failed"
+                && check.failure.as_deref() == Some("check")
+                && !check.objective_results.is_empty()
+        }))
+}
+
+/// Failed checks and rejected verdicts both return to the same implementer in the current round. The repair of a check
+/// hands off the same work, so a spent correction stays spent.
 async fn queue_repair(group: &Row, workflow: &mut Workflow, prompt: String) -> HostResult<()> {
     let prompt = with_merge_round(prompt, workflow.merge_round.as_ref());
     let prompt = with_fixup(group.id, prompt, workflow.feedback_source.as_deref()).await?;
@@ -1820,6 +1865,9 @@ async fn queue_repair(group: &Row, workflow: &mut Workflow, prompt: String) -> H
         workflow.pins(),
     )
     .await?;
+    if let Step::Agent(active) = &mut next.step {
+        active.nudged = workflow.corrected();
+    }
     next.conflict_implementer = workflow.conflict_implementer.take();
     next.merge_round = workflow.merge_round.take();
     next.conflict_prior_approved = workflow.conflict_prior_approved;
@@ -3345,6 +3393,7 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                 handoff,
                 commit: receipt.candidate_commit,
                 operation: None,
+                corrected: active.nudged,
             };
         }
         Transition::InteractiveEnded(delivery) => {
@@ -3401,6 +3450,7 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                     handoff,
                     commit,
                     operation: None,
+                    corrected: false,
                 };
             } else {
                 check_attention(
@@ -3806,6 +3856,7 @@ impl Workflow {
             handoff,
             commit,
             operation,
+            ..
         } = &self.step
         else {
             return None;
@@ -3818,6 +3869,17 @@ impl Workflow {
             feedback_base: self.feedback_base.clone(),
             rejected: self.review.rejected.clone(),
         })
+    }
+
+    /// Whether the delivery in check already had the one correction of its handoff.
+    fn corrected(&self) -> bool {
+        matches!(
+            self.step,
+            Step::Checking {
+                corrected: true,
+                ..
+            }
+        )
     }
 
     fn in_round(&self) -> bool {
@@ -3946,13 +4008,33 @@ pub(crate) async fn publication_retry(task: &Row) -> HostResult<bool> {
     Ok(failed_publication(task.id).await?.retries)
 }
 
+/// The published delivery's assumptions for the pull request text. Each is one line of an indented code block, so GitHub
+/// reads no markup, mention or issue reference in it.
+fn assumptions_text(lines: &[String]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from("\n\nReversible assumptions of this delivery:\n");
+    for line in lines {
+        let _ = write!(text, "\n    {line}");
+    }
+    text
+}
+
 /// Only a passing check of the pending delivery may open an automated draft.
 pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequest>> {
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(None);
     };
     let Some(delivery) = workflow.review.delivery else {
-        return approved_review(task).await;
+        let Some(mut review) = approved_review(task).await? else {
+            return Ok(None);
+        };
+        if let Some(check) = task_checks::observation(task, task, &review.commit).await? {
+            let lines = store::assumptions(task, check.handoff, &check.commit).await?;
+            review.body.push_str(&assumptions_text(&lines));
+        }
+        return Ok(Some(review));
     };
     let commit = workflow.publication_candidate().ok_or_else(stale_check)?;
     let group = tasks::find(task).await?;
@@ -3975,8 +4057,9 @@ pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequ
         draft: true,
         title: group.title,
         body: format!(
-            "Orbit task #{task}. Local checks passed on {}. Hosted checks and independent review are pending.",
-            commit.as_str()
+            "Orbit task #{task}. Local checks passed on {}. Hosted checks and independent review are pending.{}",
+            commit.as_str(),
+            assumptions_text(&store::assumptions(task, delivery, commit).await?)
         ),
         pull_request: None,
     }))
@@ -6232,52 +6315,62 @@ async fn settle_check(
                 1
             };
             let repeated_same_commit = same_streak >= SAME_COMMIT_CHECK_FAILURE_LIMIT;
-            let name = if checked.objective_results.is_empty() {
-                "Project"
-            } else {
-                "task"
-            };
-            let message = if unchanged {
-                if repeated_same_commit {
-                    format!(
-                        "{NOTHING_CHANGED} The delivery named {} twice consecutively without advancing HEAD.",
-                        commit.as_str()
-                    )
-                } else {
-                    format!(
-                        "{NOTHING_CHANGED} The delivery named {} again.",
-                        commit.as_str()
-                    )
+            let group = tasks::find(task).await?;
+            let defect = task_checks::objective_defect(group.objectives.as_deref(), &checked);
+            let corrected = workflow.corrected();
+            let sha = commit.as_str();
+            let message = match &defect {
+                _ if unchanged && repeated_same_commit => format!(
+                    "{NOTHING_CHANGED} The delivery named {sha} twice consecutively without advancing HEAD."
+                ),
+                _ if unchanged => {
+                    format!("{NOTHING_CHANGED} The delivery named {sha} again.")
                 }
-            } else if repeated_same_commit {
-                format!(
-                    "The {name} check on {} failed twice consecutively with the same unchanged commit (exit code {}).",
-                    commit.as_str(),
+                Some(defect) if repeated_same_commit => format!(
+                    "The task check on {sha} failed twice consecutively with the same unchanged commit: {defect}."
+                ),
+                Some(defect) if corrected => format!(
+                    "The task check on {sha} failed after the one correction of its handoff: {defect}."
+                ),
+                Some(defect) => format!("The task check on {sha} failed: {defect}."),
+                None if repeated_same_commit => format!(
+                    "The Project check on {sha} failed twice consecutively with the same unchanged commit (exit code {}).",
                     checked.exit_code
-                )
-            } else {
-                format!(
-                    "The {name} check on {} exited with code {}.",
-                    commit.as_str(),
+                ),
+                None => format!(
+                    "The Project check on {sha} exited with code {}.",
                     checked.exit_code
-                )
+                ),
             };
-            // ADR 0223 gives the implementer up to three consecutive repair attempts per task,
-            // but submitting the exact same failing HEAD SHA twice consecutively fails fast so
-            // unchanged-commit loops cannot burn four full rounds.
-            if workflow.check_failures < 3 && !repeated_same_commit {
-                let group = tasks::find(task).await?;
+            // ADR 0223 gives the implementer up to three consecutive repairs of a failed Project check. A failed
+            // objective gets the one correction its handoff shares with receipt and worktree defects instead, and
+            // neither budget spends or resets the other. Submitting the exact same failing HEAD SHA twice
+            // consecutively fails fast, so unchanged-commit loops cannot burn either.
+            let spent = if defect.is_some() {
+                corrected
+            } else {
+                workflow.check_failures >= 3
+            };
+            if !spent && !repeated_same_commit {
                 let prompt = if unchanged {
                     refusal_prompt(task, &commit).await?
                 } else {
-                    let mut repair =
-                        format!("{message} Fix the failure and deliver a new commit.\n");
+                    let mut repair = if defect.is_some() {
+                        format!(
+                            "{message} Orbit sends one correction for a handoff, and this is it. Fix the failure of every objective named here in this turn, commit, and deliver a new commit with evidence for every objective ID.\n"
+                        )
+                    } else {
+                        format!("{message} Fix the failure and deliver a new commit.\n")
+                    };
                     let observation =
                         task_checks::Observation::live(handoff, &commit, run, &Ok(checked));
                     context::evidence(&mut repair, &observation);
                     repair
                 };
-                let failures = workflow.check_failures + 1;
+                let failures = workflow.check_failures + u8::from(defect.is_none());
+                if let Step::Checking { corrected, .. } = &mut workflow.step {
+                    *corrected |= defect.is_some();
+                }
                 queue_repair(&group, &mut workflow, prompt).await?;
                 workflow.check_failures = failures;
                 workflow.last_failed_check_commit = Some(commit);
@@ -7800,6 +7893,7 @@ pub(crate) async fn interactive_finish(
                     },
                     commit: plan.commit.clone(),
                     operation: None,
+                    corrected: false,
                 };
                 store::state(plan.agent_id, AgentState::Done).await?;
                 recompute_attention(task).await?;
@@ -7865,6 +7959,7 @@ pub(crate) async fn interactive_finish(
                     handoff: candidate.handoff,
                     commit: candidate.commit.clone(),
                     operation: None,
+                    corrected: false,
                 };
                 store::state(agent_id, AgentState::Done).await?;
                 recompute_attention(task).await?;
