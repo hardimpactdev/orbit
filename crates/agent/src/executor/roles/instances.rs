@@ -141,6 +141,12 @@ pub fn zfs_arc_conf(s: &Settings) -> String {
     format!("/etc/modprobe.d/{}-instances-zfs.conf", s.prefix)
 }
 
+/// The APT preferences file that pinned an older Incus build at a priority that allows downgrades. The role no longer
+/// writes it, so converging removes it.
+pub fn legacy_incus_apt_pin(s: &Settings) -> String {
+    format!("/etc/apt/preferences.d/{}-incus", s.prefix)
+}
+
 /// The bridge name for `prefix`: the prefix without hyphens, cut to fit Linux's 15-character
 /// interface names, then `inst0` (`orbitinst0` with the plain prefix, as in Orbit).
 pub fn bridge_for_prefix(prefix: &str) -> String {
@@ -1130,6 +1136,9 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         Step::Packages(vec!["ca-certificates".into(), "curl".into()]),
         fetch(&pins::INCUS_BASE_DEB, base.clone()),
         fetch(&pins::INCUS_CLIENT_DEB, client.clone()),
+        Step::Remove {
+            path: legacy_incus_apt_pin(s),
+        },
         Step::IncusInstall {
             vm: incus_deb(s, "incus"),
             base,
@@ -4177,6 +4186,53 @@ mod tests {
                 if packages.iter().any(|name| name == "zstd")))
             );
         }
+    }
+
+    #[test]
+    fn both_app_roles_remove_the_prefixed_legacy_apt_pin_right_before_incus() {
+        for (prefix, pin) in [
+            ("orbit", "/etc/apt/preferences.d/orbit-incus"),
+            ("alt", "/etc/apt/preferences.d/alt-incus"),
+        ] {
+            for flavor in [Flavor::Development, Flavor::Production] {
+                let steps = install(&settings(prefix), flavor);
+                let incus = steps
+                    .iter()
+                    .position(|step| matches!(step, Step::IncusInstall { .. }))
+                    .expect("Incus install");
+                assert_eq!(steps[incus - 1], Step::Remove { path: pin.into() });
+                let removed: Vec<_> = steps
+                    .iter()
+                    .filter_map(|step| match step {
+                        Step::Remove { path } if path.starts_with("/etc/apt/") => Some(path),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(removed, [pin]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stale_legacy_apt_pin_drifts_until_removed_and_leaves_its_neighbors() {
+        use crate::executor::roles::{Run, check};
+        let dir = tempfile::tempdir().unwrap();
+        let name = legacy_incus_apt_pin(&settings("alt"));
+        let pin = dir.path().join(Path::new(&name).file_name().unwrap());
+        let neighbor = dir.path().join("orbit-incus");
+        std::fs::write(&pin, "Package: incus\n").unwrap();
+        std::fs::write(&neighbor, "Package: incus\n").unwrap();
+        let steps = [Step::Remove {
+            path: pin.to_str().unwrap().to_owned(),
+        }];
+        let drift = || check::drift(&steps, &check::Facts::default());
+        assert_eq!(drift().len(), 1);
+        for changed in [true, false] {
+            let report = Run::default().steps(&steps).unwrap();
+            assert_eq!(report[0]["changed"], changed);
+            assert!(drift().is_empty());
+        }
+        assert!(!pin.exists() && neighbor.exists());
     }
 
     #[test]
