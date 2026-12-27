@@ -7191,8 +7191,15 @@ async fn tasks_show_delivery_revisions_on_a_top_level_read_only(app: Application
     for stage in ["pr", "queue", "merge"] {
         assert_eq!(state(first, stage), "superseded", "{stage}");
     }
-    for stage in ["review", "checks", "preview", "deployment", "verification"] {
+    for stage in ["review", "checks", "deployment", "verification"] {
         assert_eq!(state(first, stage), "not_applicable", "{stage}");
+    }
+    // Nothing was recorded about these revisions, which is no claim that they have no UI.
+    for revision in [first, second] {
+        assert_eq!(
+            revision["stages"]["preview"],
+            json!({"state": "unverified", "detail": "No preview result was recorded for this revision.", "url": null, "at": null})
+        );
     }
     assert_eq!(
         (&second["revision"], &second["current"]),
@@ -7201,7 +7208,6 @@ async fn tasks_show_delivery_revisions_on_a_top_level_read_only(app: Application
     assert_eq!(state(second, "merge"), "passed");
     assert_eq!(second["stages"]["merge"]["detail"], json!("c".repeat(40)));
     assert_eq!(state(second, "pr"), "passed");
-    assert_eq!(state(second, "preview"), "not_applicable");
     assert_eq!(state(second, "deployment"), "pending");
     assert_eq!(state(second, "verification"), "pending");
 

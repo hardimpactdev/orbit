@@ -9,6 +9,8 @@
 //! - Agents: `GET /tasks/{task}/agents` (`task:agent:list`).
 //! - History: `GET /tasks/{task}/history` (`task:history`) pages a task's attempts with their temporary conversation
 //!   history and its availability; see [`evidence::history`].
+//! - UI preview evidence: `GET /tasks/{task}/previews/{commit}` (`task:preview`) and its images
+//!   (`task:preview:image`), HTTP only; see [`evidence::preview`].
 //! - Role models: `PUT /tasks/{task}/models/{role}` (`task:model-set`); see [`roles`].
 //! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete`, `/request-changes` (`task:request-changes`),
 //!   `/resolve-conflicts` (`task:resolve-conflicts`) and `/wake` (`task:wake`).
@@ -225,6 +227,16 @@ impl Extension for Tasks {
         route.get("task:show", "/tasks/{task}", show_route);
         route.get("task:agent:list", "/tasks/{task}/agents", agents_route);
         route.get("task:history", "/tasks/{task}/history", history_route);
+        route.peer_page(
+            "task:preview",
+            "/tasks/{task}/previews/{commit}",
+            evidence::preview::page_route,
+        );
+        route.peer_get(
+            "task:preview:image",
+            "/tasks/{task}/previews/{commit}/images/{image}",
+            evidence::preview::image_route,
+        );
         route.patch("task:update", "/tasks/{task}", update_route);
         route.delete("task:destroy", "/tasks/{task}", destroy_route);
         route.post("task:archive", "/tasks/{task}/archive", archive_route);
@@ -350,7 +362,7 @@ impl Extension for Tasks {
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 5] = [
+        static WORK: [ScheduledWork; 6] = [
             ScheduledWork {
                 period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
                 tick: || Box::pin(workflow::reconcile_active_turns_tick()),
@@ -375,6 +387,10 @@ impl Extension for Tasks {
                 // Check the durable week slot on the same cadence as observation.
                 period: std::time::Duration::from_hours(1),
                 tick: || Box::pin(maintenance::routine::tick()),
+            },
+            ScheduledWork {
+                period: std::time::Duration::from_hours(24),
+                tick: || Box::pin(evidence::preview::expire(Utc::now())),
             },
         ];
         &WORK

@@ -4,6 +4,7 @@
 //! 1. Resolve the workspace and the application folder physically; the folder must be inside the workspace.
 //! 2. Read the checkout: the delivery's commit at HEAD, on its branch when the order names one, with a clean work tree.
 //! 3. On a merge round, the candidate must be a new commit holding both the prior PR head and the pinned base.
+//!    When the order names a preview base, classify the pull request's changed paths for its UI preview.
 //! 4. Run the Project command, if any, as the task agent's account. Offer it a private report file, then read and remove it.
 //! 5. Run objective commands in order until the first failure. Verify the checkout after each command.
 //!
@@ -20,6 +21,7 @@ use orbit_proto::instance_check::{
 };
 
 use orbit_proto::instance_check::REPORTING_COMMANDS;
+use orbit_proto::preview::Preview;
 
 /// The most output an answer carries, from the end.
 pub const OUTPUT_BYTES: usize = 16 * 1024;
@@ -94,6 +96,10 @@ pub trait Steps {
     /// Whether `candidate` holds both of `round`'s parents. A parent the checkout does not hold is `false`; Git or the
     /// host failing to answer is an error.
     fn merged(&self, round: &MergeRound, candidate: &Commit) -> Result<bool, ActionError>;
+    /// Every path the pull request `base`...`candidate` changes, or `None` when they cannot be read.
+    fn changed_paths(&self, _base: &Commit, _candidate: &Commit) -> Option<Vec<String>> {
+        None
+    }
     /// Runs `command` in `folder` as the task agent's account: its exit status and the end of its combined output. An
     /// error when it could not be run to an exit status (the host, a timeout).
     fn run(
@@ -231,6 +237,7 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
             exit_code: 1,
             output: output_text(text.as_bytes()),
             report: None,
+            preview: None,
         });
     }
     if let Some(round) = &order.merge_round
@@ -244,8 +251,19 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
             exit_code: 1,
             output: MERGE_ROUND_REFUSED.into(),
             report: None,
+            preview: None,
         });
     }
+    steps.checkpoint()?;
+    // The candidate is at HEAD and clean here. Read once, whatever the commands below answer.
+    let preview = order.preview_base.as_ref().and_then(|base| {
+        let paths = steps.changed_paths(base, &order.candidate_commit)?;
+        Some(Preview::of(
+            base,
+            &order.candidate_commit,
+            paths.iter().map(String::as_str),
+        ))
+    });
     steps.checkpoint()?;
     let (project_code, output, report) = match &order.command {
         Some(command) => run_command(steps, &folder, command, deadline)?,
@@ -268,7 +286,10 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
         if order.command.is_some() || !results.is_empty() {
             let drift = steps.read()?.drift(commit, branch);
             if !drift.is_empty() {
-                return Ok(finish(project, output, report, &drift, results));
+                return Ok(Checked {
+                    preview,
+                    ..finish(project, output, report, &drift, results)
+                });
             }
         }
         let directory = objective.directory.as_deref().unwrap_or(".");
@@ -320,7 +341,10 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
     steps.checkpoint()?;
     let after = steps.read()?.drift(commit, branch);
     remaining(deadline)?;
-    Ok(finish(project, output, report, &after, results))
+    Ok(Checked {
+        preview,
+        ..finish(project, output, report, &after, results)
+    })
 }
 
 /// The answer: the command's status, output and report, failed and with what changed appended when it left the
@@ -353,6 +377,7 @@ fn finish(
         exit_code,
         output: output_text(&output),
         report,
+        preview: None,
     }
 }
 

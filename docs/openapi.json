@@ -26221,6 +26221,345 @@
         }
       }
     },
+    "/api/v1/tasks/{task}/previews/{commit}": {
+      "get": {
+        "operationId": "task-preview",
+        "summary": "Open a revision's UI preview evidence",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "What was seen of the running app at one commit of an automated Linux task: every captured view with its screenshot, or why there is none. The `preview` stage on `task:show`, the delivery receipt and the pull request all link to this one page. A browser that accepts `text/html` gets the page, any other caller the same facts as JSON. A link on another site, such as the pull request, may open it as a top-level navigation; it cannot be framed. Needs Hub access. The task's own Instance may read it too, vouched for by its node, so that its reviewer can. Reads stored records only. HTTP only, never an MCP tool.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
+          {
+            "name": "task",
+            "in": "path",
+            "required": true,
+            "description": "The task ID.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "commit",
+            "in": "path",
+            "required": true,
+            "description": "The revision's full commit SHA.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The evidence of the revision.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                },
+                "description": "Shared caches never keep it."
+              }
+            },
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "task_id",
+                        "commit",
+                        "state",
+                        "detail",
+                        "at",
+                        "superseded_by",
+                        "affected",
+                        "paths",
+                        "views"
+                      ],
+                      "properties": {
+                        "task_id": {
+                          "type": "integer"
+                        },
+                        "commit": {
+                          "type": "string"
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "verified",
+                            "unverified",
+                            "infra_unavailable",
+                            "not_applicable"
+                          ],
+                          "description": "As the revision's `preview` stage on `task:show`."
+                        },
+                        "detail": {
+                          "type": "string",
+                          "description": "Why, in a fixed sentence. Never console output."
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "superseded_by": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "The latest published revision, when it replaced this one."
+                        },
+                        "affected": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ],
+                          "description": "How many changed files a web view renders. `null` while the diff is unknown."
+                        },
+                        "paths": {
+                          "type": "array",
+                          "maxItems": 50,
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "The first of them."
+                        },
+                        "views": {
+                          "type": "array",
+                          "maxItems": 12,
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "image",
+                              "view",
+                              "action",
+                              "url",
+                              "sha256",
+                              "width",
+                              "height"
+                            ],
+                            "properties": {
+                              "image": {
+                                "type": "integer",
+                                "description": "The view's number, for `task:preview:image`."
+                              },
+                              "view": {
+                                "type": "string"
+                              },
+                              "action": {
+                                "type": "string"
+                              },
+                              "url": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "description": "The path of its screenshot, or `null` without one."
+                              },
+                              "sha256": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "width": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "height": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller has no Hub access, or is an Instance other than the task's own. An Instance call the Hub cannot vouch for is `instance_caller.refused`. A cross-site browser request is `peer.origin_forbidden`, except a top-level navigation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No preview result was recorded for this commit of the task (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The extension is off (`extension.disabled`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{task}/previews/{commit}/images/{image}": {
+      "get": {
+        "operationId": "task-preview-image",
+        "summary": "Download a screenshot of a revision",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "One screenshot of a revision's UI preview evidence, as a PNG without metadata. Access is that of `task:preview`. The screenshots go when the task is archived or destroyed, or 90 days after it ended; the recorded result stays. HTTP only, never an MCP tool.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/OrbitInstance"
+          },
+          {
+            "name": "task",
+            "in": "path",
+            "required": true,
+            "description": "The task ID.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "commit",
+            "in": "path",
+            "required": true,
+            "description": "The revision's full commit SHA.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$"
+            }
+          },
+          {
+            "name": "image",
+            "in": "path",
+            "required": true,
+            "description": "The view's number in the evidence, from 1.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 12
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The PNG.",
+            "headers": {
+              "ETag": {
+                "description": "The bytes' SHA-256 in lowercase hex, quoted.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[0-9a-f]{64}\"$"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                },
+                "description": "Shared caches never keep it."
+              }
+            },
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller has no Hub access, or is an Instance other than the task's own. An Instance call the Hub cannot vouch for is `instance_caller.refused`. A cross-site browser request is `peer.origin_forbidden`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The revision has no such screenshot, or it was removed (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The extension is off (`extension.disabled`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tasks/{task}/start": {
       "parameters": [
         {
@@ -30873,7 +31212,7 @@
         "name": "X-Orbit-Instance",
         "in": "header",
         "required": false,
-        "description": "Send once with a single node proof in `X-Orbit-Model-Forwarder`, signed by the calling WireGuard Node. Use a positive decimal Instance ID without a sign or leading zeros. The Instance must be active and awake on that Node. The Node's access checks still apply. The caller can name only the Instance's own Conn environment and access only annotations filed for that Instance. Other environments and individual annotations outside that Instance return 404.",
+        "description": "Send once with a single node proof in `X-Orbit-Model-Forwarder`, signed by the calling WireGuard Node. Use a positive decimal Instance ID without a sign or leading zeros. The Instance must be active and awake on that Node. The Node's access checks still apply. On `task:preview` and `task:preview:image` the caller reads only its Instance's own task. On annotation operations the caller can name only the Instance's own Conn environment and access only annotations filed for that Instance. Other environments and individual annotations outside that Instance return 404.",
         "schema": {
           "type": "integer",
           "format": "int64",
@@ -39955,7 +40294,10 @@
                             "failed",
                             "blocked",
                             "superseded",
-                            "not_applicable"
+                            "not_applicable",
+                            "verified",
+                            "unverified",
+                            "infra_unavailable"
                           ],
                           "description": "The stage's state."
                         },
@@ -40001,7 +40343,10 @@
                             "failed",
                             "blocked",
                             "superseded",
-                            "not_applicable"
+                            "not_applicable",
+                            "verified",
+                            "unverified",
+                            "infra_unavailable"
                           ],
                           "description": "The stage's state."
                         },
@@ -40047,7 +40392,10 @@
                             "failed",
                             "blocked",
                             "superseded",
-                            "not_applicable"
+                            "not_applicable",
+                            "verified",
+                            "unverified",
+                            "infra_unavailable"
                           ],
                           "description": "The stage's state."
                         },
@@ -40073,7 +40421,7 @@
                           "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
                         }
                       },
-                      "description": "The interactive task's live private preview, `active` with its `url`; otherwise `not_applicable`."
+                      "description": "What was seen of the running app at this commit. An interactive task's live private preview is `active` with its `url`. An automated Linux delivery is `verified` once every captured view has its screenshot, `unverified` without that proof, `infra_unavailable` when the browser or the app could not run, and `not_applicable` when its diff touches no web view. `detail` says why and `url` opens the revision's evidence. It is informational: missing proof holds nothing. Never taken over from another commit. Every other task is `not_applicable`."
                     },
                     "pr": {
                       "type": "object",
@@ -40093,7 +40441,10 @@
                             "failed",
                             "blocked",
                             "superseded",
-                            "not_applicable"
+                            "not_applicable",
+                            "verified",
+                            "unverified",
+                            "infra_unavailable"
                           ],
                           "description": "The stage's state."
                         },
@@ -40139,7 +40490,10 @@
                             "failed",
                             "blocked",
                             "superseded",
-                            "not_applicable"
+                            "not_applicable",
+                            "verified",
+                            "unverified",
+                            "infra_unavailable"
                           ],
                           "description": "The stage's state."
                         },
@@ -40185,7 +40539,10 @@
                             "failed",
                             "blocked",
                             "superseded",
-                            "not_applicable"
+                            "not_applicable",
+                            "verified",
+                            "unverified",
+                            "infra_unavailable"
                           ],
                           "description": "The stage's state."
                         },
@@ -40231,7 +40588,10 @@
                             "failed",
                             "blocked",
                             "superseded",
-                            "not_applicable"
+                            "not_applicable",
+                            "verified",
+                            "unverified",
+                            "infra_unavailable"
                           ],
                           "description": "The stage's state."
                         },
@@ -40277,7 +40637,10 @@
                             "failed",
                             "blocked",
                             "superseded",
-                            "not_applicable"
+                            "not_applicable",
+                            "verified",
+                            "unverified",
+                            "infra_unavailable"
                           ],
                           "description": "The stage's state."
                         },
@@ -42835,6 +43198,47 @@
                   "type": "array",
                   "items": {
                     "$ref": "#/components/schemas/TaskObjectiveEvidence"
+                  }
+                },
+                "preview": {
+                  "type": "object",
+                  "description": "What was seen of the running app at `commit`, equal to the `preview` stage of that revision in `delivery_revisions`. Absent for an interactive task and on a macOS runner.",
+                  "required": [
+                    "state",
+                    "detail",
+                    "url",
+                    "at"
+                  ],
+                  "properties": {
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "verified",
+                        "unverified",
+                        "infra_unavailable",
+                        "not_applicable"
+                      ]
+                    },
+                    "detail": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "url": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The revision's evidence (`task:preview`)."
+                    },
+                    "at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    }
                   }
                 }
               }

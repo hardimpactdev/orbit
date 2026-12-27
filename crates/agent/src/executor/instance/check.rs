@@ -170,6 +170,23 @@ impl Steps for Instance<'_> {
         }
     }
 
+    fn changed_paths(&self, base: &Commit, candidate: &Commit) -> Option<Vec<String>> {
+        let range = [base, candidate].map(|commit| commit.as_str().to_owned());
+        let read = HistoryInput::new(self.workspace, vec![HistoryQuery::ChangedPaths(range)])
+            .and_then(|input| history_read(&NodeSystem::new(), &input.at(self.at.clone())));
+        match read.map(|history| history.answers.into_iter().next()) {
+            Ok(Some(Answer::Paths(paths))) => Some(paths),
+            Ok(_) => None,
+            Err(failure) => {
+                tracing::warn!(
+                    code = failure.code,
+                    "Could not read the candidate's changed paths"
+                );
+                None
+            }
+        }
+    }
+
     fn run(
         &self,
         folder: &str,
@@ -345,7 +362,7 @@ mod tests {
     use orbit_agent::task_check::{self, AFTER_FAIL_HEADING, AFTER_PASS_HEADING, BEFORE_HEADING};
     use orbit_proto::{
         ActionError,
-        instance_check::{Check, Checked},
+        instance_check::{Check, Checked, Commit},
     };
     use serde_json::json;
 
@@ -426,6 +443,46 @@ mod tests {
             exec: &local,
         };
         task_check::check(&instance, order)
+    }
+
+    /// The Linux check reads the whole pull request once, whatever its command answers, and says when it could not.
+    #[test]
+    fn the_checked_diff_classifies_the_pull_requests_ui() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let base = repository(root);
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::write(root.join("web/view.tsx"), "one\ntwo\nthree\nfour\n").unwrap();
+        git(root, &["add", "web/view.tsx"]);
+        git(root, &["commit", "-qm", "view"]);
+        let view = git(root, &["rev-parse", "HEAD"]);
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        git(root, &["mv", "web/view.tsx", "tests/view.tsx"]);
+        git(root, &["commit", "-qm", "move"]);
+        let moved = git(root, &["rev-parse", "HEAD"]);
+        let checked = |from: Option<&str>, command: &str| {
+            let mut order = order(root, &moved, Some("task"), command);
+            order.preview_base = from.map(|from| Commit::parse(from).unwrap());
+            check_with(root, "/nonexistent", &order).unwrap()
+        };
+        // Out of the web folder is a change to the UI: the old path is gone from it.
+        for command in ["true", "exit 7"] {
+            let preview = checked(Some(&view), command).preview.unwrap();
+            assert_eq!(
+                (preview.affected, preview.paths),
+                (1, vec!["web/view.tsx".to_owned()])
+            );
+            assert_eq!(
+                (preview.base.as_str(), preview.commit.as_str()),
+                (view.as_str(), moved.as_str())
+            );
+        }
+        // Over the whole pull request the view never existed.
+        assert_eq!(checked(Some(&base), "true").preview.unwrap().affected, 0);
+        // An unread diff is unknown and leaves the check as it is. Nothing is read when nobody asks.
+        let unread = checked(Some(&"1".repeat(40)), "true");
+        assert_eq!((unread.exit_code, unread.preview), (0, None));
+        assert_eq!(checked(None, "true").preview, None);
     }
 
     fn check(workspace: &Path, commit: &str, branch: Option<&str>, command: &str) -> Checked {

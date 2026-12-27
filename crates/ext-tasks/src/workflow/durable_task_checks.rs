@@ -93,6 +93,7 @@ fn checked(exit_code: i64, output: &str) -> Checked {
         exit_code,
         output: output.into(),
         report: None,
+        preview: None,
     }
 }
 
@@ -266,6 +267,7 @@ async fn dispatch_policy_failed_check_keeps_named_steps_and_redacted_tail(_app: 
                         {"group": "orbit", "step": "cart tests", "result": "failed", "failure": "check"}
                     ]
                 })).unwrap()),
+                preview: None,
             })
         }
     ).await;
@@ -347,6 +349,7 @@ async fn durable_task_checks_the_reviewer_gets_the_check_before_its_row_is_kept(
         exit_code: 0,
         output: "12 passed".into(),
         report: Some(passing_report()),
+        preview: None,
     });
     let settled = Box::pin(tasks::transaction(Box::pin(settle_check(
         group.id,
@@ -393,6 +396,7 @@ async fn durable_task_checks_keep_the_reviewers_observation(_app: Application) {
                 exit_code: 0,
                 output: output.clone(),
                 report: Some(passing_report()),
+                preview: None,
             })
         },
     )
@@ -413,6 +417,7 @@ async fn durable_task_checks_keep_the_reviewers_observation(_app: Application) {
             exit_code: 0,
             output,
             report: Some(passing_report()),
+            preview: None,
         }),
     );
     let kept = task_checks::observation(group.id, group.id, &sha(1))

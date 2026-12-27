@@ -753,6 +753,25 @@ pub struct CheckCommands {
     pub project: Option<String>,
     /// Saved objective commands in position order, including checked items.
     pub objectives: Vec<orbit_proto::instance_check::ObjectiveCommand>,
+    /// The pinned base of the pull request, to classify the candidate's UI against.
+    pub preview_base: Option<orbit_proto::instance_check::Commit>,
+}
+
+/// A screenshot the Hub may keep: a whole PNG without metadata.
+#[derive(Clone)]
+pub struct PreviewPng {
+    /// The PNG's bytes.
+    pub bytes: Vec<u8>,
+    /// Pixels.
+    pub width: u32,
+    /// Pixels.
+    pub height: u32,
+}
+
+impl fmt::Debug for PreviewPng {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PreviewPng({}x{})", self.width, self.height)
+    }
 }
 
 impl fmt::Debug for CheckCommands {
@@ -760,6 +779,7 @@ impl fmt::Debug for CheckCommands {
         f.debug_struct("CheckCommands")
             .field("project_configured", &self.project.is_some())
             .field("objectives", &self.objectives.len())
+            .field("preview_base", &self.preview_base)
             .finish()
     }
 }
@@ -953,6 +973,14 @@ pub trait Host: Transactions {
         merge_round: Option<orbit_proto::instance_check::MergeRound>,
         order_operation: Option<Uuid>,
     ) -> BoxFuture<'_, HostResult<orbit_proto::instance_check::Checked>>;
+    /// Takes a screenshot an Instance's node wrote for its preview capture: verified against the size and SHA-256 the node
+    /// reported, checked as one whole PNG, and stripped of everything that does not draw it. The node's object is gone
+    /// afterwards, whatever the answer.
+    fn take_preview_image<'a>(
+        &'a self,
+        instance: i64,
+        image: &'a orbit_proto::preview::CapturedImage,
+    ) -> BoxFuture<'a, HostResult<PreviewPng>>;
     /// Fetches the pinned default-branch commit into an active restricted Instance from its node.
     fn prepare_task_merge(
         &self,

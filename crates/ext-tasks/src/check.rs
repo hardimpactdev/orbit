@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    SLUG, publish, store, task_checks, tasks, wake,
+    SLUG,
+    evidence::preview,
+    publish, store, task_checks, tasks, wake,
     workflow::{self, PendingCheck},
 };
 
@@ -143,6 +145,7 @@ pub(crate) fn start(
         let lock = host.try_lock(SLUG, &format!("check:{task}"))?;
         let worker = Arc::clone(host);
         let unchanged = refusal(task, &pending).await?;
+        let preview_base = preview::base(&group, &pending).await?;
         let run = task_checks::Run {
             kind: task_checks::Kind::of(command.as_deref(), &objectives),
             refusal: unchanged,
@@ -164,7 +167,7 @@ pub(crate) fn start(
                 lock,
                 Box::pin(async move {
                     let started = Instant::now();
-                    let result = if let Some(output) = unchanged {
+                    let mut result = if let Some(output) = unchanged {
                         Ok(Checked {
                             objective_results: vec![],
                             project_exit_code: None,
@@ -172,6 +175,7 @@ pub(crate) fn start(
                             exit_code: 1,
                             output: output.into(),
                             report: None,
+                            preview: None,
                         })
                     } else {
                         worker
@@ -181,12 +185,20 @@ pub(crate) fn start(
                                 orbit_extension::CheckCommands {
                                     project: command,
                                     objectives,
+                                    preview_base: preview_base.clone(),
                                 },
                                 merge_round,
                                 order_operation,
                             )
                             .await
                     };
+                    // Before the check settles: the reviewer's prompt and the publication read it.
+                    if let (Ok(checked), Some(base), None) = (&mut result, &preview_base, unchanged)
+                    {
+                        let found = checked.preview.take();
+                        let revision = (handoff_id, &commit, base);
+                        preview::record(&*worker, task, instance, revision, found).await;
+                    }
                     if matches!(&result, Err(error) if error.code == rpc::CANCELLED) {
                         return result.map(|_| OperationOutput::default());
                     }

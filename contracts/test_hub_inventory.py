@@ -893,6 +893,9 @@ class RealTree(unittest.TestCase):
             if served == "annotation-reassign":
                 expected |= {"conn-orbit", "conn-orbit allowlist"}
             self.assertEqual({c["client"] for c in ops[served]["callers"]}, expected, served)
+        # A task reviewer opens the UI evidence of its checked commit through the same Conn Server client.
+        for served in ("task-preview", "task-preview-image"):
+            self.assertEqual({c["client"] for c in ops[served]["callers"]}, {"conn-server orbit_link"}, served)
         # 6A-4: project:update gained its first in-tree client, conn-orbit's Project icon edit; 4E-2: task:archive,
         # the Desktop tasks panel's Archive task. 5B: task:brief-review is a manual operation with no
         # in-tree client. 5A-5b: task:create gained its first in-tree client, conn-orbit's Backlog draft Save and

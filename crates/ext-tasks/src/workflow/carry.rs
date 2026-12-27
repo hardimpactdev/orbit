@@ -593,6 +593,7 @@ pub(crate) async fn settle_pushed(
             return Ok(None);
         };
         pull.commit = head.clone();
+        crate::evidence::preview::moved(task, &planned.previous, head).await?;
         publish::moved(task, &pull).await?;
         match &mut workflow.step {
             Step::Approved(commit) => *commit = head.clone(),

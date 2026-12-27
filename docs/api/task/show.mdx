@@ -35,6 +35,7 @@ Each list in `evidence` is oldest first.
 - `checks[].objective_results` lists results in objective position order. Match each `id` to a saved objective. Each command reports `status` (`passed` or `failed`), `exit_code`, elapsed `seconds` and `output` (the last 2 KiB of redacted combined output). A check that ran no objectives has an empty list.
 - `checks[].deliverables` lists historical command results in declaration order. Each has an `id`, `command`, `status` (`passed`, `failed`, `covered` or `not_run`), `seconds` and the command’s own `exit_code` (`null` for a timeout or a command that did not run). A command that exits zero but changes the checkout fails. Checks without command results return an empty list.
 - `deliveries`: each delivery receipt, with the `reported_checks` the implementer says it ran and its `verification_summary`. The Hub did not run `reported_checks`; `checks` holds the checks it ran.
+- `deliveries[].preview`: what was seen of the running app at that commit, the same as the revision's [`preview` stage](#ui-preview). Absent for interactive tasks and on macOS runners.
 - `reviews`: each review receipt with its verdict and that verdict's own fields.
 - `findings`: every blocking finding a reviewer raised, including ones a later round resolved.
 - `conversations`: every Conn conversation the task's agents ran in, each with its own latest `usage` and `line_diff`. A correction or conflict round's new conversation does not erase an earlier one.
@@ -72,18 +73,35 @@ A top-level task's `hub` reports four facts that change independently: the task'
 
 `delivery_revisions` lists every revision of a top-level task that Orbit published: the first publication, and each correction or conflict round that put a new commit on its pull request. Each entry has `revision` (from 1), `commit`, `published_at`, `current` (true on the latest only) and `stages`. The read builds it from the Hub's records only: it never asks GitHub and never wakes the task instance. A task published before the Hub kept every revision lists only its latest one.
 
-`stages` always holds the same eight stages. Each has a `state` (`passed`, `active`, `pending`, `failed`, `blocked`, `superseded` or `not_applicable`), and a `detail`, `url` and `at` that are `null` when they do not apply.
+`stages` always holds the same eight stages. Each has a `state` (`passed`, `active`, `pending`, `failed`, `blocked`, `superseded` or `not_applicable`; `preview` also has `verified`, `unverified` and `infra_unavailable`), and a `detail`, `url` and `at` that are `null` when they do not apply.
 
 | Stage | States |
 | --- | --- |
 | `review` | The latest review receipt for the commit: `passed` (approved, with `at`), `failed` (changes requested) or `blocked` on historical receipts. `not_applicable` when no review of the commit was recorded. |
 | `checks` | On the current revision, a red GitHub check recorded on the commit is `failed`, with the check's name in `detail`. Otherwise the latest check the Hub ran on the delivered commit: `passed`, `failed` (also refused or errored) or `pending` (unverified). With no check, `pending` while the current revision's pull request is open, otherwise `not_applicable`. |
-| `preview` | `active` with its `url` only for the current revision of an interactive task that has not ended and shows a live `interactive.preview`. Otherwise `not_applicable`. |
+| `preview` | For an interactive task, `active` with its `url` only for the current revision of a task that has not ended and shows a live `interactive.preview`, otherwise `not_applicable`. For an automated Linux task, what was seen of the running app at the commit: see [UI preview](#ui-preview). `not_applicable` on a macOS runner. |
 | `pr` | `superseded` for an earlier revision. On the current one: `passed` once merged, `failed` when the task was cancelled or the pull request was last seen closed unmerged, otherwise `active` with the pull request `url`. |
 | `queue` | `superseded` for an earlier revision. `passed` once merged, `not_applicable` when the task was cancelled or the Project has `auto_merge` off, `blocked` when GitHub dequeued the commit or the last queue admission was refused (`detail` says why), otherwise `pending`. |
 | `merge` | `superseded` for an earlier revision. `passed` once merged, with the merge commit in `detail`; `not_applicable` for a cancelled task; otherwise `pending`. |
 | `deployment` | `not_applicable` for an earlier revision, a cancelled task, or a merge recorded without its merge commit. `passed` when a verified deployment is recorded (`detail` is the release), `failed` when it failed or was rolled back, otherwise `pending`. |
 | `verification` | `not_applicable` as for `deployment`. `passed` only when a verified deployment settled (`detail` is the release commit), `failed` when it failed or was rolled back, otherwise `pending`. |
+
+### UI preview
+
+Orbit compares each automated Linux delivery with the pinned base of its pull request once, beside the check. Every revision keeps the result of its own commit. An approval can be [carried](/concepts/tasks#updates-from-the-default-branch) to a later commit, but screenshots never are.
+
+| `state` | Meaning |
+| --- | --- |
+| `verified` | A capture of exactly this commit showed every view, and the Hub holds each screenshot. |
+| `unverified` | The change touches the UI, or its diff is unknown, and there is no complete proof: no capture ran, it failed, or a screenshot is missing. A revision from before Orbit recorded previews is `unverified` too. |
+| `infra_unavailable` | The browser runtime, the app or a service it needs was not there. |
+| `not_applicable` | The complete diff touches no web view. |
+
+`detail` says why in a fixed sentence and `url` opens the revision's evidence: every captured view, its action and its screenshot on one page. The task's reviewer sees the same evidence, and the pull request links the same page. The page needs Hub access.
+
+Preview proof is informational. Missing proof is no reason to request changes and holds no merge. A defect that someone observes still counts.
+
+Orbit accepts captures but does not take them on its own yet, so a UI change is `unverified` for now. Screenshots are kept without metadata, at most 12 per revision and 3 MiB each. They go when the task is archived or destroyed, or 90 days after it ended. A result that loses its screenshots becomes `unverified`.
 
 A merged pull request never implies a deployment or its verification, and a missing preview implies nothing about either. A merged task whose Project has no production or default Instance, so nothing deploys it, keeps `deployment` and `verification` at `pending`.
 

@@ -6,6 +6,7 @@
 
 pub(crate) mod delivery;
 pub(crate) mod history;
+pub(crate) mod preview;
 
 use orbit_extension::HostResult;
 use serde_json::{Value, json};
@@ -21,6 +22,7 @@ use crate::{
 /// receipts and findings, and the conversations of its own `per_subtask` agents: a group-wide agent's usage is not
 /// one subtask's.
 pub(crate) async fn of(group: i64, work: Option<i64>) -> HostResult<Value> {
+    let task = crate::tasks::find(group).await?;
     let mut deliveries = Vec::new();
     let mut reviews = Vec::new();
     let mut findings = Vec::new();
@@ -46,6 +48,10 @@ pub(crate) async fn of(group: i64, work: Option<i64>) -> HostResult<Value> {
                     "verification_summary": receipt["verification_summary"],
                     "created_at": handoff.created_at,
                 });
+                // The same result as the revision's `preview` stage, for the same commit.
+                if let Some(evidence) = preview::of(&task, &handoff.commit).await? {
+                    delivery["preview"] = json!(evidence.stage());
+                }
                 if let Some(reports) = receipt.get("objective_evidence") {
                     delivery["objective_evidence"] = reports.clone();
                 }

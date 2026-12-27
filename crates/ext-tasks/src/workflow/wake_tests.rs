@@ -135,6 +135,7 @@ pub(super) struct CheckCall {
     pub(super) candidate: Commit,
     pub(super) command: Option<String>,
     pub(super) objectives: Vec<orbit_proto::instance_check::ObjectiveCommand>,
+    pub(super) preview_base: Option<Commit>,
     pub(super) merge_round: Option<MergeRound>,
     /// The Operation whose first order the check sent again, if any.
     pub(super) order_operation: Option<Uuid>,
@@ -254,6 +255,10 @@ pub(crate) struct Fake {
     pub(crate) environments: Mutex<HashMap<String, ConnEnvironmentAccess>>,
     pub(super) check_calls: Mutex<Vec<CheckCall>>,
     pub(super) check_results: Mutex<std::collections::VecDeque<HostResult<Checked>>>,
+    /// The preview screenshots in the node's out-bucket. Taking one removes it.
+    pub(super) preview_images: Mutex<std::collections::HashMap<Uuid, Vec<u8>>>,
+    /// The body of each pull request it opened or updated.
+    pub(super) pull_request_bodies: Mutex<Vec<String>>,
     pub(super) check_entered: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(super) check_gates: Mutex<std::collections::VecDeque<Option<Arc<tokio::sync::Notify>>>>,
     /// The receipt files in the task checkout by handoff ID, and the handoff IDs read, in order.
@@ -895,6 +900,7 @@ impl Host for Fake {
         let orbit_extension::CheckCommands {
             project: command,
             objectives,
+            preview_base,
         } = commands;
         let entered = self.check_entered.lock().unwrap().clone();
         let gate = self.check_gates.lock().unwrap().pop_front().flatten();
@@ -904,6 +910,7 @@ impl Host for Fake {
             candidate,
             command,
             objectives,
+            preview_base,
             merge_round,
             order_operation,
         });
@@ -924,9 +931,27 @@ impl Host for Fake {
                     exit_code: 0,
                     output: String::new(),
                     report: None,
+                    preview: None,
                 })
             })?;
             Ok(checked)
+        })
+    }
+
+    fn take_preview_image<'a>(
+        &'a self,
+        _instance: i64,
+        image: &'a orbit_proto::preview::CapturedImage,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::PreviewPng>> {
+        let png = self.preview_images.lock().unwrap().remove(&image.object);
+        Box::pin(async move {
+            self.called("take_preview_image");
+            png.map(|bytes| orbit_extension::PreviewPng {
+                bytes,
+                width: 1,
+                height: 1,
+            })
+            .ok_or_else(|| Refusal::conflict("tasks.preview_unavailable", "gone"))
         })
     }
 
@@ -1125,6 +1150,7 @@ impl Host for Fake {
             if let Some(refusal) = self.publish_refusal.lock().unwrap().clone() {
                 return Err(refusal);
             }
+            self.pull_request_bodies.lock().unwrap().push(review.body);
             Ok(PublishedPullRequest {
                 pull_request: TaskPullRequest {
                     number: 7,
@@ -4671,6 +4697,9 @@ mod task_history_capture;
 #[path = "cancel_pull_request.rs"]
 mod cancel_pull_request;
 
+#[path = "preview_tests.rs"]
+mod preview_tests;
+
 #[path = "publication_tests.rs"]
 mod publication_tests;
 
@@ -5771,6 +5800,7 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
                 exit_code: 0,
                 output: format!("TOKEN={marker}\n42 checks passed"),
                 report: None,
+                preview: None,
             }),
         );
         let workflow = queue_with(

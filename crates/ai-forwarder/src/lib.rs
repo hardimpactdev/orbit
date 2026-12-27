@@ -195,6 +195,31 @@ fn annotation_route(method: &Method, uri: &Uri) -> bool {
     )
 }
 
+/// The UI evidence of the Instance's own task, read only and without a query. The Hub checks whose task it is.
+fn preview_route(method: &Method, uri: &Uri) -> bool {
+    let number = |text: &str| {
+        (1..=18).contains(&text.len())
+            && !text.starts_with('0')
+            && text.bytes().all(|b| b.is_ascii_digit())
+    };
+    let commit = |text: &str| {
+        matches!(text.len(), 40 | 64)
+            && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let Some(rest) = uri.path().strip_prefix("/api/v1/tasks/") else {
+        return false;
+    };
+    *method == Method::GET
+        && uri.query().is_none()
+        && match rest.split('/').collect::<Vec<_>>()[..] {
+            [task, "previews", sha] => number(task) && commit(sha),
+            [task, "previews", sha, "images", image] => {
+                number(task) && commit(sha) && number(image)
+            }
+            _ => false,
+        }
+}
+
 /// The model request forms accepted by both the node and the relay.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -256,10 +281,40 @@ pub fn route<'a>(method: &Method, uri: &'a Uri) -> Option<Route<'a>> {
 mod tests {
     use hyper::{Method, Uri};
 
-    use super::{Route, route};
+    use super::{Route, preview_route, route};
 
     fn models(uri: &'static str) -> bool {
         route(&Method::GET, &Uri::from_static(uri)) == Some(Route::Models)
+    }
+
+    #[test]
+    fn only_preview_reads_of_one_revision_pass_the_door() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let allowed = |method: &Method, path: &str| {
+            preview_route(method, &path.replace("SHA", sha).parse().unwrap())
+        };
+        for path in [
+            "/api/v1/tasks/7/previews/SHA",
+            "/api/v1/tasks/7/previews/SHA/images/2",
+        ] {
+            assert!(allowed(&Method::GET, path), "{path}");
+            for method in [Method::POST, Method::PUT, Method::DELETE, Method::HEAD] {
+                assert!(!allowed(&method, path), "{method} {path}");
+            }
+        }
+        for path in [
+            "/api/v1/tasks/7",
+            "/api/v1/tasks/7/history",
+            "/api/v1/tasks/7/previews",
+            "/api/v1/tasks/7/previews/main",
+            "/api/v1/tasks/7/previews/SHA/",
+            "/api/v1/tasks/7/previews/SHA?x=1",
+            "/api/v1/tasks/07/previews/SHA",
+            "/api/v1/tasks/7/previews/SHA/images/0",
+            "/api/v1/tasks/7/previews/SHA/images/../1",
+        ] {
+            assert!(!allowed(&Method::GET, path), "{path}");
+        }
     }
 
     #[test]

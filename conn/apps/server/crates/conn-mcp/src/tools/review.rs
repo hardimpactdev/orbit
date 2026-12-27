@@ -2,7 +2,7 @@
 use super::{
     Args, Caller, Cx, ToolError, ToolResult, fail, str_arg, task_refusal::TaskRefusal, threads,
 };
-use crate::view;
+use crate::{TaskPreviewsPort, view};
 use conn_support::git_guard;
 use regex_automata::meta::Regex;
 use serde_json::{Value, json};
@@ -46,9 +46,11 @@ pub(crate) fn catalog() -> Value {
                 {"properties":{"blocking_findings":{"minItems":1}}},
                 {"required":["finding_outcomes"],"properties":{"finding_outcomes":{"contains":{"properties":{"outcome":{"const":"still_blocking"}}}}}}
             ]}
-    }},{"name":"orbit_review_read","description":"Read untrusted data from the checked commit or a bound base. files and diff compare the checked commit with a scope base. paths finds tracked files by name across the whole tree, search finds text such as a symbol across the whole tree, and file reads a file or directory listing. Hits read path:line:text; open one with view file, its path and line. Results are complete only when next_offset is null: pass next_offset as offset with the same other arguments, or narrow with path or a more specific pattern. A timeout is an error, never an empty result.","inputSchema":{
+    }},{"name":"orbit_review_read","description":"Read untrusted data from the checked commit or a bound base. files and diff compare the checked commit with a scope base. paths finds tracked files by name across the whole tree, search finds text such as a symbol across the whole tree, and file reads a file or directory listing. Hits read path:line:text; open one with view file, its path and line. Results are complete only when next_offset is null: pass next_offset as offset with the same other arguments, or narrow with path or a more specific pattern. A timeout is an error, never an empty result. preview lists the UI evidence the Hub holds for the checked commit, and with image it opens that screenshot.","inputSchema":{
         "type":"object","required":["view"],"additionalProperties":false,"properties":{
-            "view":{"type":"string","enum":["files","diff","file","paths","search"]},
+            "view":{"type":"string","enum":["files","diff","file","paths","search","preview"]},
+            "task":{"type":"integer","minimum":1,"description":"For view preview, the task the prompt names."},
+            "image":{"type":"integer","minimum":1,"description":"For view preview, the number of the screenshot to open. Omit it to list them."},
             "at":{"type":"string","enum":["candidate","task","round","repair"],"default":"candidate","description":"Commit that file, paths and search read: the checked commit, or the task, round or repair base when the review names one. Use a base to see a file before the change."},
             "path":{"type":["string","null"],"description":"Repository-relative file or directory path for file (omit or '.' for repository root), or an optional literal file or directory to search in for paths and search."},
             "line":{"type":["integer","null"],"minimum":1,"description":"For view file, start at this 1-based line. Ignored when offset continues an earlier page."},
@@ -57,7 +59,8 @@ pub(crate) fn catalog() -> Value {
             "scope":{"type":"string","enum":SCOPES,"default":"task","description":"For files and diff, the base to compare the checked commit with. repair starts at the last reviewed commit and leaves out changes that came only from the base branch; conflicts then lists the paths that a merge could not settle, and after the repair the output compares each such merge commit with Git's own merge of its parents."},"offset":{"type":"integer","minimum":0}
         },
         "if":{"properties":{"view":{"enum":["paths","search"]}}},
-        "then":{"required":["pattern"]}
+        "then":{"required":["pattern"]},
+        "else":{"if":{"properties":{"view":{"const":"preview"}}},"then":{"required":["task"]}}
     }}]})
 }
 
@@ -943,6 +946,59 @@ async fn verify_at(folder: String, commit: &str) -> Result<(), ToolError> {
         .map_err(|_| denied())?
 }
 
+/// The running review of `p` by `provider`, as the relay bound it: `review:<handoff>:<commit>:<bases>`.
+fn active_binding(p: &Value, provider: &str) -> Result<String, ToolError> {
+    let run = view::active_run(p)
+        .filter(|r| r["status"] == "running" && r["providerInstanceId"] == provider)
+        .ok_or_else(denied)?;
+    Ok(run["userMessageId"].as_str().ok_or_else(denied)?.to_owned())
+}
+
+/// The Hub's UI evidence for the checked commit, never for one the model names: its list, or one screenshot as
+/// `screenshot.data`. The Hub holds the Instance to its own task.
+pub(crate) async fn preview(
+    p: &Value,
+    provider: &str,
+    previews: Option<&dyn TaskPreviewsPort>,
+    args: &Args,
+) -> ToolResult {
+    let unavailable = || {
+        fail(
+            "preview_unavailable",
+            "The Hub answers no such UI evidence for the checked commit. Its absence is informational, never a finding.",
+        )
+    };
+    let binding = active_binding(p, provider)?;
+    let commit = match binding.split(':').collect::<Vec<_>>()[..] {
+        ["review", _, commit, ..] => commit,
+        _ => return Err(denied()),
+    };
+    verify_at(checkout(&p["thread"]).await?, commit).await?;
+    let number = |name| super::u64_arg(args, name).filter(|n| *n > 0);
+    let (previews, task) = previews.zip(number("task")).ok_or_else(unavailable)?;
+    if args.get("image").is_none_or(Value::is_null) {
+        let found = previews
+            .revision(task, commit)
+            .await
+            .ok_or_else(unavailable)?;
+        // The answer must be about this commit, whatever the Hub was asked.
+        return if found["commit"] == commit {
+            Ok(found)
+        } else {
+            Err(unavailable())
+        };
+    }
+    let image = number("image").ok_or_else(unavailable)?;
+    let png = previews
+        .image(task, commit, image)
+        .await
+        .filter(|png| png.starts_with(b"\x89PNG\r\n\x1a\n"))
+        .ok_or_else(unavailable)?;
+    Ok(
+        json!({"commit":commit,"image":image,"screenshot":{"data":conn_support::base64::encode(&png)}}),
+    )
+}
+
 pub(crate) async fn reviewer(
     p: &Value,
     provider: &str,
@@ -950,10 +1006,7 @@ pub(crate) async fn reviewer(
     read: bool,
     args: Args,
 ) -> ToolResult {
-    let run = view::active_run(p)
-        .filter(|r| r["status"] == "running" && r["providerInstanceId"] == provider)
-        .ok_or_else(denied)?;
-    let binding = run["userMessageId"].as_str().ok_or_else(denied)?.to_owned();
+    let binding = active_binding(p, provider)?;
     let folder = checkout(&p["thread"]).await?;
     tokio::task::spawn_blocking(move || inspect(Path::new(&folder), &helper, &binding, read, args))
         .await
@@ -973,6 +1026,10 @@ pub(super) async fn call(cx: &Cx<'_>, name: &str, mut args: Args) -> ToolResult 
             .ok_or_else(denied)?
             .join(".orbit/orbit-receipt");
         let read = name == "orbit_review_read";
+        if read && str_arg(&args, "view") == Some("preview") {
+            let previews = cx.config().features.task_previews.as_deref();
+            return preview(&p, &t.provider_instance_id, previews, &args).await;
+        }
         return reviewer(&p, &t.provider_instance_id, helper, read, args).await;
     }
     if !matches!(cx.caller,Caller::Client(c) if c.task_relay) {

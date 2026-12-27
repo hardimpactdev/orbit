@@ -7,7 +7,7 @@
 //! - exactly one well-formed header: a positive decimal without sign or leading zero;
 //! - the WireGuard caller node signed the forwarding proof, the same check the model relay makes ([`forwarder`]);
 //! - the Instance exists and runs on that node;
-//! - the route is an annotation route ([`ROUTES`]), or a device route ([`DEVICE_ROUTES`]) from a Linux host.
+//! - the route is an annotation route or a task preview read ([`ROUTES`]), or a device route ([`DEVICE_ROUTES`]) from a Linux host.
 //!
 //! The header only narrows. The call still acts as its node ([`super::Caller`]) under every access check that node
 //! meets, and the handlers narrow it further to the Instance ([`InstanceCaller`]). A header the Hub cannot vouch
@@ -24,7 +24,7 @@ use crate::db::{
 /// The header that names the Instance a call is vouched for.
 pub const HEADER: &str = "x-orbit-instance";
 
-/// The annotation operations an Instance caller may reach.
+/// The annotation operations an Instance caller may reach, and the UI evidence of the task it belongs to.
 pub const ROUTES: &[&str] = &[
     "annotation:create",
     "annotation:list",
@@ -36,6 +36,8 @@ pub const ROUTES: &[&str] = &[
     "annotation:delete",
     "annotation:screenshot:upload",
     "annotation:screenshot:download",
+    "task:preview",
+    "task:preview:image",
 ];
 
 /// The device operations an Instance caller on a Linux host may reach: discovery, and the token its host spends on the

@@ -921,6 +921,29 @@ impl HubOwner<'_> {
     }
 }
 
+/// `task:preview` and `task:preview:image`: the UI evidence of this Instance's own task. The services door vouches for the
+/// Instance and the Hub answers for no other task. Why a read failed stays here.
+impl conn_mcp::TaskPreviewsPort for HubAnnotationClient {
+    fn revision(&self, id: u64, sha: &str) -> conn_engine::BoxFuture<'_, Option<Value>> {
+        let sent = Sent::default();
+        let found = self.call("GET", format!("/api/v1/tasks/{id}/previews/{sha}"), sent);
+        Box::pin(async move { found.await.ok() })
+    }
+
+    fn image(&self, id: u64, sha: &str, n: u64) -> conn_engine::BoxFuture<'_, Option<Vec<u8>>> {
+        let sent = Sent::default();
+        let png = self.call(
+            "GET",
+            format!("/api/v1/tasks/{id}/previews/{sha}/images/{n}"),
+            sent,
+        );
+        Box::pin(async move {
+            let png: HubUpload = png.await.ok()?;
+            (png.content_type == "image/png").then_some(png.bytes)
+        })
+    }
+}
+
 /// The Hub's HTTP annotation routes (`/api/v1/annotations`), as Conn Server calls them for the
 /// Orbit Project its Instance serves: intake, list, claim, complete, release, update (PATCH),
 /// reassign, screenshot upload and download, and delete.

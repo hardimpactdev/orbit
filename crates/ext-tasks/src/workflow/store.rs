@@ -554,6 +554,11 @@ pub(super) async fn review_base(
     }
 }
 
+/// The commit the task Instance started from.
+pub(crate) async fn starting_commit(task: i64) -> HostResult<Option<Commit>> {
+    Ok(checkout(task).await?.and_then(|copy| copy.base))
+}
+
 /// The task Instance's checkout as the Hub records it: its branch, the commit it started from, its effective
 /// root (the Instance's, else its Project's), and the macOS node and `VMPal` template it was cloned on, which a Linux
 /// Instance does not have. `None` before the task has an Instance.

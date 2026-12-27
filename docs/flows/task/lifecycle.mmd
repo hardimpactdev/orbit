@@ -144,6 +144,11 @@ sequenceDiagram
       G->>I: Back to the implementer<br/>reason · last findings · failed check counted
     else a new commit or no recorded starting commit
       G->>I: tasks.check · verify clean branch and candidate<br/>run Project task_check if configured
+      %%> UI preview of an automated Linux task:
+      %%> - the order names the pinned base of the pull request: the target commit of a conflict round, the base an earlier delivery used, or the commit the Instance started from. The Agent reads the complete diff from there once and reports the web files it touches. An older result of the same delivery is kept
+      %%> - known backend-only work is `not_applicable` and starts nothing else. A UI change, or a diff that cannot be read, is `unverified` until a capture of exactly this commit shows every view. A missing browser, app or service is `infra_unavailable`
+      %%> - the Hub takes each captured PNG from the node's own bucket by its size and SHA-256, removes its metadata and keeps it with the result in `task_previews`, before the check settles. A screenshot that is missing, damaged, too large or not stored proves nothing
+      %%> - the result changes neither the check nor any admission
       %%> - Recovery preflight only verifies the checkout. Verify the clean checkout, branch, commit and any merge ancestry. Run the Project check if configured. Keep its own exit code and report.
       loop While checks pass, take saved commands in position order, including checked items
         I->>I: Resolve the directory inside the workspace and run or reuse a verified command
@@ -172,6 +177,7 @@ sequenceDiagram
         end
         G->>I: Fresh independent read-only review · reviewing<br/>checked commit · ordered objectives · verified results
         %%> - Include the Project result, named steps when available and each command's ID, command, status, exit code and duration. A resend keeps the saved prompt. A review rebuilt from the stored check keeps the objective results and omits the Project output tail.
+        %%> The prompt states the candidate's UI preview result. `orbit_review_read` with `view: preview` opens its screenshots through the services door, which lets an Instance read only its own task's (`task:preview`). Missing proof alone is informational: never a finding or a reason to withhold approval. An observed defect stays reviewable.
         %%> Each checked candidate is reviewed in a fresh reviewer conversation. Only a retry of the same review keeps it. Recovery replaces an unrestricted conversation before sending work and ignores superseded replies.
         %%> The reviewer pages through changed files and patches with `orbit_review_read`. It finds tracked files by name or text across the whole candidate and reads them there or at a bound base. The task base, current round and last rejection or approval before a CI repair define the available comparisons and bases. A first review traces callers and consumers before its verdict. A repair review consults them only to check the repair. Only `orbit_review_receipt` can submit a structured verdict for the handoff and exact HEAD. Shell commands, file changes and delegation are denied. Unsupported review access flags `turn_failed`. A temporary Agent outage keeps the pending dispatch and its automatic retry.
         %%> The first review of a delivery loop covers the whole change and numbers every blocker F1, F2 and so on, each with a condition a later reviewer can observe. Each later review gets exactly the findings still unresolved and the changes since the last reviewed commit. It decides every listed finding as resolved or still blocking, and adds only regressions the repair introduced or exposed, under fresh IDs.

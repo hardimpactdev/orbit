@@ -113,7 +113,7 @@ def documented(doc: dict, problems: list[str]) -> list[dict]:
 # --- source registrations ---------------------------------------------------------------------------------------
 
 REGISTER = re.compile(
-    r"\.(get|post|put|patch|delete|peer_get|private_route_authorization)\(\s*(\"[^\"]+\"|[A-Z][A-Z0-9_]*)\s*,", re.S)
+    r"\.(get|post|put|patch|delete|peer_get|peer_page|private_route_authorization)\(\s*(\"[^\"]+\"|[A-Z][A-Z0-9_]*)\s*,", re.S)
 DEFINED = re.compile(r"\.defined\(\s*&\s*(?:[a-z_]+::)*([a-z_]+)::OPERATION\b", re.S)
 CONST = re.compile(r"\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&str\s*=\s*\"([^\"]+)\"")
 ALIAS = re.compile(r"\b([a-z_]+)\s+as\s+([a-z_]+)\b")

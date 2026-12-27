@@ -1,0 +1,46 @@
+sequenceDiagram
+  %% command: task:preview
+  %% scope: the private evidence of one revision's UI preview, `task:preview` and `task:preview:image`. How a delivery gets its result is in `task/lifecycle`
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane S icon=server pill=instance tone=amber
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as Browser / HTTP<br/>pull request · task · receipt link
+  participant S as Conn Server<br/>the task's reviewer
+  participant G as Hub<br/>tasks extension
+  participant D as Database<br/>task_previews · task_preview_views
+  alt a person opens the link
+    C->>G: task:preview<br/>GET /api/v1/tasks/{task}/previews/{commit}
+    %%> Request:
+    %%> - a browser that accepts `text/html` gets one page with every view and its screenshot. Any other caller gets the same facts as JSON
+    %%> - a link on another site may open the page as a top-level navigation to the Hub's own name. A frame, a script or an image request from another site is refused (`403 peer.origin_forbidden`), and so is a cross-site navigation to an image
+  else the reviewer opens it with orbit_review_read
+    S->>G: The same reads through the services door<br/>node proof · X-Orbit-Instance
+    %%> Request:
+    %%> - Conn Server takes the commit from the review's binding, never from the model
+    %%> - the door admits only these two reads, without a query
+  end
+  Note over G: Authenticate and check the caller<br/>switch · Hub access · or the task's own Instance
+  %%> Checks:
+  %%> - WireGuard peer identity (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
+  %%> - Hub access, or a vouched call from the Instance the task is bound to (`403 node_access.required`). A vouched Instance reads its own task only, even when its node has Hub access
+  alt refused
+    G--xC: Error reply<br/>403 · 409 · 422
+  else admitted
+    G->>D: Read the result of this commit<br/>one that proves it, else the latest
+    %%> What it does:
+    %%> - reads stored records only: no node, Conn Server, GitHub or wake
+    %%> - an image is served only while its bytes match the SHA-256 recorded with it
+    alt nothing recorded for this commit, or no such screenshot
+      G--xC: Error reply<br/>404 not_found
+    else found
+      G-->>C: 200 OK<br/>page or JSON · PNG for an image
+      %%> Returns:
+      %%> - the state, a fixed reason, each view and action, the changed web files, and the later revision when one replaced this commit
+      %%> - missing proof carries an informational label
+      %%> - `Cache-Control: private, no-cache`. The page allows no script and no frame
+      %%> Cleanup:
+      %%> - the screenshots go with `task:archive`, with the task or its Project, or 90 days after the task ended. The result stays until the task goes and then reads `unverified`
+    end
+  end

@@ -8,6 +8,7 @@ use serde_json::json;
 
 use super::{history::History, store};
 use crate::{
+    evidence::preview::{self, Evidence},
     receipt::{FindingId, Inventory},
     runner::{self, Runner},
     store::{self as tasks_store, Row},
@@ -76,6 +77,8 @@ pub(super) struct Facts {
     pub prior_approved: Option<Commit>,
     /// What the Hub's check verified on the candidate, on a review turn.
     pub check: Option<Observation>,
+    /// What was seen of the running app at the candidate, on a review turn of an automated Linux task.
+    pub preview: Option<Evidence>,
     pub round: bool,
     pub orbit: bool,
 }
@@ -120,6 +123,10 @@ pub(super) async fn gather(
         (Some(candidate), None) => task_checks::observation(group.id, group.id, candidate).await?,
         _ => None,
     };
+    let preview = match candidate {
+        Some(candidate) => preview::of(group, candidate.as_str()).await?,
+        None => None,
+    };
     // A provisioned Instance keeps its platform whatever the runner configuration says now
     // (`lifecycle::provision`); only a task without one reads the configuration.
     let (runner, branch, base, root) = match checkout {
@@ -144,6 +151,7 @@ pub(super) async fn gather(
         unresolved: findings,
         prior_approved,
         check,
+        preview,
         round: pins.round,
         orbit,
     })
@@ -184,6 +192,9 @@ pub(super) fn render(facts: &Facts) -> String {
     out.push_str(&facts.unresolved);
     if let Some(candidate) = &facts.candidate {
         observations(&mut out, candidate, facts.check.as_ref());
+        if let Some(preview) = &facts.preview {
+            preview.brief(&mut out);
+        }
     }
     if facts.runner.is_none() && facts.candidate.is_none() {
         out.push_str("- Network: HTTP and HTTPS leave only through the egress proxy in HTTP_PROXY and HTTPS_PROXY. There is no DNS, and sudo drops the proxy environment except for apt.\n");

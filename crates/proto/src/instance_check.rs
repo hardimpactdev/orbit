@@ -99,6 +99,10 @@ pub struct Check {
     /// older agents ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// The pinned commit the pull request's diff starts at, when the Hub wants the candidate's UI classified
+    /// ([`Checked::preview`]). Omitted when it does not, such as for an interactive task or a macOS runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_base: Option<Commit>,
 }
 
 /// The check's exit status and redacted output tail.
@@ -122,6 +126,14 @@ pub struct Checked {
         deserialize_with = "lenient_report"
     )]
     pub report: Option<CheckReport>,
+    /// Which web views the candidate's complete diff touches, and what a capture showed. `None` when the order named no
+    /// [`Check::preview_base`] or the diff could not be read: an unknown diff never means that there is no UI.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::preview::lenient"
+    )]
+    pub preview: Option<crate::preview::Preview>,
 }
 
 /// The heading when a passing command left the checkout changed, which fails the check.
@@ -401,6 +413,7 @@ mod tests {
             exit_code: 2,
             output: "tail".into(),
             report: Some(setup_report()),
+            preview: None,
         };
         let wire = serde_json::to_value(&checked).unwrap();
         assert_eq!(wire["report"]["status"], "setup_failure");

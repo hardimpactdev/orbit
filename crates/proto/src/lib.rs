@@ -53,6 +53,7 @@ pub mod nats;
 pub mod nested_fleet;
 pub mod object;
 pub mod pki;
+pub mod preview;
 pub mod production;
 pub mod provider_cli;
 pub mod provider_template;

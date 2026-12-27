@@ -11,6 +11,7 @@
 //! the server node's in-bucket. No node can read another node's objects, make or change a bucket, or have stored bytes
 //! sent to a subject of its choosing.
 
+pub mod previews;
 pub mod screenshots;
 
 use std::time::Duration;

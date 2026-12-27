@@ -342,7 +342,11 @@ async fn call(
             }
             json!({"content":content,"structuredContent":value,"isError":false})
         }
-        Ok(mut value) if name == "device_screenshot" => {
+        // A device's screen, or the UI evidence a task reviewer opened.
+        Ok(mut value)
+            if name == "device_screenshot"
+                || (name == "orbit_review_read" && value.get("screenshot").is_some()) =>
+        {
             let data = value
                 .get_mut("screenshot")
                 .and_then(Value::as_object_mut)

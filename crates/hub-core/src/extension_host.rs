@@ -969,6 +969,7 @@ impl<S: Resources> Host for HubHost<S> {
         let orbit_extension::CheckCommands {
             project: command,
             objectives,
+            preview_base,
         } = commands;
         Box::pin(async move {
             outside_transaction()?;
@@ -1008,6 +1009,7 @@ impl<S: Resources> Host for HubHost<S> {
                 objectives,
                 merge_round,
                 branch: instance.branch.clone(),
+                preview_base,
             };
             let kind = orbit_proto::action::INSTANCE_CHECK;
             let output = match order_operation {
@@ -1042,6 +1044,45 @@ impl<S: Resources> Host for HubHost<S> {
             };
             let checked: Checked = serde_json::from_value(output).map_err(|_| invalid())?;
             Ok(checked)
+        })
+    }
+
+    fn take_preview_image<'a>(
+        &'a self,
+        id: i64,
+        image: &'a orbit_proto::preview::CapturedImage,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::PreviewPng>> {
+        Box::pin(async move {
+            use crate::objects::TakeVerifiedError as Taken;
+
+            outside_transaction()?;
+            let instance = instances::get(id).await.map_err(db_error)?.ok_or_else(|| {
+                Refusal::conflict(
+                    "tasks.preview_unavailable",
+                    "The capture's Instance is gone.",
+                )
+            })?;
+            let png = crate::objects::previews::take(&self.state, &instance.node, image)
+                .await
+                .map_err(|error| {
+                    // The object's name and bucket stay in this log line.
+                    tracing::warn!(instance = id, %error, "Could not take a preview screenshot");
+                    match error {
+                        Taken::Unavailable(_) => Refusal::conflict(
+                            "tasks.preview_unavailable",
+                            "The screenshot did not reach the Hub.",
+                        ),
+                        Taken::Refused(_) | Taken::Mismatch(_) => Refusal::conflict(
+                            "tasks.preview_refused",
+                            "The screenshot is not the whole PNG its capture reported.",
+                        ),
+                    }
+                })?;
+            Ok(orbit_extension::PreviewPng {
+                bytes: png.bytes,
+                width: png.width,
+                height: png.height,
+            })
         })
     }
 

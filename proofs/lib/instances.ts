@@ -40,8 +40,11 @@ export function repository(w: World, name: string) {
 }
 
 // The Hub's own records, read beside the running Hub.
-export const records = (w: World, sql: string) =>
-  JSON.parse(exec(w, "gateway", ["sqlite3", "-readonly", "-json", "/var/lib/orbit/hub.db", sql]) || "[]") as any[];
+const database = (w: World, options: string[], sql: string) =>
+  exec(w, "gateway", ["sqlite3", ...options, "/var/lib/orbit/hub.db", sql]);
+export const records = (w: World, sql: string) => JSON.parse(database(w, ["-readonly", "-json"], sql) || "[]") as any[];
+// For a fact that nothing on this world can make yet. It waits for the Hub's own writes.
+export const store = (w: World, sql: string) => void database(w, ["-cmd", ".timeout 10000"], sql);
 
 // Projects and development Instances, on top of the steps every lifecycle proof repeats.
 export function instances(w: World, observations: Observations) {

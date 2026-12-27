@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
-import { api } from "../lib/api";
+import { createHash } from "node:crypto";
+import { api, request } from "../lib/api";
 import { candidateConnServer } from "../lib/conn-server";
 import { matches, record, section } from "../lib/evidence";
 import { exec, until } from "../lib/incus";
-import { inside, instances, records } from "../lib/instances";
+import { inside, instances, records, store } from "../lib/instances";
 import { restartHub } from "../lib/lifecycle";
 import { approved, claude, routerKeys, scriptedModel, taskModels } from "../lib/models";
-import { brief, tasks } from "../lib/tasks";
+import { brief, objective, tasks } from "../lib/tasks";
 import { githubApp, taskRecords, taskSettings } from "./records";
 
 const node = "dev";
@@ -233,6 +234,52 @@ test(
         expect(api(w, "/instances/" + own).status).toBe(404);
       });
 
+      await section(observations, "an automated delivery says who saw its UI", async () => {
+        const seen = scriptedModel(w, "finish", 8118);
+        ok("POST", "/ai-router", { cliproxy_url: seen.url, ...routerKeys });
+        const body = { project_id: shop.id, title: "Proof automated task", brief: brief("The proof page lacks PROOF-EDIT-A."), objectives: [objective] };
+        const { id } = ok("POST", "/tasks", body, { status: 201 }).data;
+        ok("PATCH", "/tasks/" + id, { status: "todo" });
+        await until("the automated task's copy", 240, () => task(id).instance_id !== null && show(task(id).instance_id).status === "active");
+        inside(w, node, show(task(id).instance_id).container, "touch /srv/workspace/.git/orbit-proof-release");
+        await until("the checked delivery", 240, () => task(id).evidence.checks.length === 1);
+        const delivery = () => task(id).evidence.deliveries[0];
+        const { commit, preview } = delivery();
+        // The change is a web page, and no capture ran: the Hub says so and blocks nothing.
+        expect(task(id).evidence.checks[0]).toMatchObject({ status: "passed", commit });
+        const url = `https://hub.orbit/api/v1/tasks/${id}/previews/${commit}`;
+        expect(preview).toEqual({ state: "unverified", detail: "No screenshots were taken. The change touches 1 web file.", url, at: expect.any(String) });
+        const at = `/tasks/${id}/previews/${commit}`;
+        const page = () => request(w, at, "GET", undefined, { headers: ["Accept: text/html"] });
+        const bare = page();
+        expect([bare.status, bare.headers["content-type"], bare.headers["cache-control"]]).toEqual([200, "text/html; charset=utf-8", "private, no-cache"]);
+        for (const text of ["Unverified (informational)", "Missing preview proof is informational.", "public/orbit-proof.html", commit]) expect(bare.text).toContain(text);
+        expect(bare.text).not.toContain("<img");
+
+        // Nothing captures by itself yet, so the rows of a finished capture stand in for one: two views of this commit.
+        const pixel = "89504e470d0a1a0a0000000d49484452000000010000000108000000003a7e9b550000000a49444154789c636000000002000148afa4710000000049454e44ae426082";
+        const sha256 = createHash("sha256").update(Buffer.from(pixel, "hex")).digest("hex");
+        const row = (position: number, view: string) => `INSERT INTO task_preview_views (preview_id, position, view, action, sha256, width, height, png) SELECT id, ${position}, '${view}', 'Open the page', '${sha256}', 1, 1, x'${pixel}' FROM task_previews WHERE task_id = ${id};`;
+        const state = `UPDATE task_previews SET state = 'verified', detail = '2 views captured on this commit.' WHERE task_id = ${id};`;
+        store(w, row(1, "/orbit-proof.html") + row(2, "/") + state);
+        expect(delivery().preview).toMatchObject({ state: "verified", url });
+        // The one link opens both views, and each screenshot is served whole and private.
+        const shown = page().text;
+        expect(shown).not.toContain("informational");
+        for (const n of [1, 2]) {
+          expect(shown).toContain(`src="/api/v1${at}/images/${n}"`);
+          const image = request(w, `${at}/images/${n}`);
+          expect([image.status, image.headers["content-type"], image.headers.etag]).toEqual([200, "image/png", `"${sha256}"`]);
+        }
+        // Another commit has no such evidence. Neither has a node without Hub access.
+        refuse([[404, "not_found", "GET", `/tasks/${id}/previews/${missing}`], [404, "not_found", "GET", `${at}/images/3`]]);
+        expect(api(w, at, "GET", undefined, { as: node }).status).toBe(403);
+        facts.push({ preview: { commit, url } });
+        await cancel(id);
+        // The evidence outlives the copy it was made in.
+        expect(page().status).toBe(200);
+      });
+
       await section(observations, "a failed turn keeps its typed reason", async () => {
         // The provider refuses the request itself, so nothing passes by waiting and Orbit does not try again.
         const refusing = scriptedModel(w, "refused", 8116);
@@ -289,5 +336,5 @@ test(
         outcomes.push({ id: "tasks", lane: "LIVE", status: "cancelled", code: "only the default is left" });
       });
     }, { restarts: true }),
-  900_000,
+  1_020_000,
 );

@@ -6,7 +6,9 @@
 
 use std::sync::Arc;
 
-use conn_mcp::{AnnotationsPort, PanelsPort, ScheduledTasksPort, SecretsPort, TestLoginsPort};
+use conn_mcp::{
+    AnnotationsPort, PanelsPort, ScheduledTasksPort, SecretsPort, TaskPreviewsPort, TestLoginsPort,
+};
 
 /// The concrete feature services built once in `serve::feature_services` and shared by
 /// `Deps`, `EngineHooks` and `/mcp`.
@@ -20,7 +22,7 @@ pub struct ServerFeatures {
     pub scheduled_tasks: Option<crate::services::scheduled::ScheduledTasks>,
     /// Annotations; without it the annotation methods and tools are not served.
     pub annotations: Option<crate::services::annotations::Annotations>,
-    /// Owner deliveries also reach Conn Servers without an Instance or managed checkout.
+    /// The Hub, for owner deliveries and a task reviewer's UI evidence. Owner deliveries also reach Conn Servers without an Instance or managed checkout.
     pub annotation_delivery: Option<crate::orbit_link::HubAnnotationClient>,
     /// Shared by `secrets.answerRequest` and the agent secret tools.
     pub secrets: Option<crate::services::secrets::SecretRequests>,
@@ -45,6 +47,10 @@ impl ServerFeatures {
                 .annotations
                 .clone()
                 .map(|store| Arc::new(store) as Arc<dyn AnnotationsPort>),
+            task_previews: self
+                .annotation_delivery
+                .clone()
+                .map(|hub| Arc::new(hub) as Arc<dyn TaskPreviewsPort>),
             secrets: self
                 .secrets
                 .clone()

@@ -29,6 +29,9 @@ sequenceDiagram
     %%> - Keep the checked commit. Use task:start outside conflict rounds and task:resolve-conflicts for a conflict repair. A retry never substitutes another pull request.
   else pushed
     G->>GH: Open or update the pull request<br/>tasks.pr_ready
+    %%> UI preview:
+    %%> - the body of an automated Linux task's pull request ends in one section about exactly the pushed commit: its preview state, a fixed reason, each captured view and action, and a link to the revision's private evidence (`task:preview`). A later publication replaces the section. No screenshot goes to GitHub
+    %%> - missing proof is labelled informational and holds nothing
     %%> Checks:
     %%> - GitHub can briefly return the previous head after a push. If the head still differs after three more reads, the step refuses with `tasks.pull_request_head_mismatch`
     %%> - a revision updates only the recorded open pull request. A closed or replaced pull request fails with `tasks.pull_request_not_open`
@@ -67,6 +70,7 @@ sequenceDiagram
           %%> - The Hub replays every added merge of the target without a conflict and gets exactly the same tree. For a rebased series it also compares and replays each commit, with its author and message.
           %%> - Start-time guidance, trusted feedback, a correction, a conflict round, changed objectives, a later or rejecting review, an unsupported history, a missing object or a failed fetch goes to the reviewer.
           G->>D: Carry the approval once to this exact head · no reviewer turn, review receipt or round
+          %%> - Screenshots stay with the commit they show. The new head has its own preview result.
           %%> - Bind the original receipt, objectives, task, pull request, bases and both heads. Check them again in the same transaction. A retry or restart finds the saved result.
           %%> - Hosted CI still runs on this head. Join it as for any approved draft below. If an objective requires_hosted_ci, the Hub first verifies the Actions jobs of this head itself, whether CI is green or red. A missing check, a commit status or another App's check never counts for them. A failure another provider reports first waits with `tasks.pr_merge.ci_not_green`. It starts no repair, spends no round and holds nothing.
         end

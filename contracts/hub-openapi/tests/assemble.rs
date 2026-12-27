@@ -801,7 +801,10 @@ fn delivery_revisions_is_derived_and_optional() {
             "failed",
             "blocked",
             "superseded",
-            "not_applicable"
+            "not_applicable",
+            "verified",
+            "unverified",
+            "infra_unavailable"
         ])
     );
 

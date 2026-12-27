@@ -117,7 +117,7 @@ pub use host::{
     DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart, DockerVolume, Elsewhere,
     GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock, HostResult,
     InstanceFacts, LinuxTaskNode, MacRunner, NodeFacts, OperationFacts, OperationOutput,
-    OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, PublishedPullRequest,
+    OperationStatus, PreviewPng, PrivateRouteTls, ProcessFacts, ProjectFacts, PublishedPullRequest,
     RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts, RoutePublication, RouteTarget,
     Secret, StartProcess, TaskPageAsk, TaskPageFacts, TaskPullRequest, TaskTurnStatus,
     Transactions,
@@ -146,6 +146,14 @@ impl Caller {
         }
     }
 }
+
+/// The Instance an admitted request is narrowed to: its host node forwarded the call and vouched for it. Such a request
+/// may read only what belongs to that Instance, whatever its node may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VouchedInstance(pub i64);
+
+/// The Hub's private HTTPS origin, for a link a person opens.
+pub const HUB_ORIGIN: &str = "https://hub.orbit";
 
 /// A refusal with an HTTP status and an error code, such as an enable check that is not met yet. The Hub renders
 /// it as its error envelope, `{"error": {"code", "message"}}`.

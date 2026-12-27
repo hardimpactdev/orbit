@@ -384,6 +384,9 @@ async fn publish(
     // A revision goes to the pull request the task already published, never to a new one.
     let previous = pull_request(task).await?;
     review.pull_request = previous.as_ref().map(|pull| pull.number);
+    review.body =
+        crate::evidence::preview::body(&tasks::find(task).await?, &review.commit, &review.body)
+            .await?;
     let expected_head = previous.as_ref().map(|pull| pull.commit.clone());
     let instance = store::task_instance(task)
         .await?

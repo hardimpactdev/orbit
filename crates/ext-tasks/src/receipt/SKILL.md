@@ -61,6 +61,12 @@ These views read the candidate. Set `at` to `task`, `round` or `repair` to read
 the base of a scope the prompt names, such as a file before the change or one
 the change deleted. The answer names the `commit` it read.
 
+The prompt states the candidate's UI preview. View `preview` with the `task` it
+names lists the captured views of the checked commit, and `image` opens one
+screenshot. Missing, unverified or unavailable preview proof is informational:
+never a finding, a change request or a reason to withhold approval. A defect
+you observe in the code or a screenshot stays reviewable.
+
 On a first review, trace each changed name, file and contract to its callers
 and consumers before you give one comprehensive verdict. On a repair review or a
 post-approval CI fix, use these views only to check the repair, its

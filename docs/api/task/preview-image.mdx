@@ -1,0 +1,34 @@
+---
+title: "task:preview:image"
+sidebarTitle: "task:preview:image"
+openapi: "/openapi.json GET /api/v1/tasks/{task}/previews/{commit}/images/{image}"
+description: "Download one screenshot of a revision's UI preview evidence."
+---
+
+Answers one screenshot of a revision as a PNG. `image` is the view's number in [`task:preview`](/api/task/preview).
+
+```bash
+curl -s -o cart.png "$HUB/api/v1/tasks/12/previews/0123456789abcdef0123456789abcdef01234567/images/1"
+```
+
+## Behavior
+
+- **Access**: The same as [`task:preview`](/api/task/preview). A browser loads it only from the Hub's own page.
+- **Content**: The Hub keeps only what draws the image. Text, EXIF and other metadata are removed before it is stored.
+- **Headers**: `ETag` is the quoted SHA-256 of the bytes, and `Cache-Control` is `private, no-cache`.
+- **Cleanup**: The screenshots go when the task is archived or destroyed, or 90 days after it ended.
+
+This operation is HTTP only. No MCP tool offers it.
+
+## Flow
+
+<div className="flow-at" data-chart="task/preview"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`, `instance_caller.refused` | Unknown WireGuard peer, a cross-site request, no Hub access, or an Instance that the task does not belong to. |
+| `404` | `not_found` | The revision has no such screenshot, or it was removed. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `422` | `validation_failed` | Invalid task ID. |

@@ -35,7 +35,7 @@ use crate::{
     CredentialDecision, InstanceCredential, NODE_PROOF, PORT, RELAY_PATH, Route, Snapshot,
     TaskGuardClient, TaskGuardDecision, annotation_route, authenticate,
     devices::{self, Caller, DeviceRoute, Devices, Refused},
-    route,
+    preview_route, route,
     task_guard::{CredentialVerifier, TaskGuards},
 };
 
@@ -696,7 +696,9 @@ impl Forwarder {
 
     async fn forward(&self, request: Request<Incoming>, peer: IpAddr) -> Response<Body> {
         let (parts, body) = request.into_parts();
-        let annotation = annotation_route(&parts.method, &parts.uri);
+        // Both go to the Hub as they are, on the Instance's behalf.
+        let annotation =
+            annotation_route(&parts.method, &parts.uri) || preview_route(&parts.method, &parts.uri);
         let device = self.devices.as_ref().and_then(|devices| {
             devices::route(&parts.method, &parts.uri).map(|route| (devices, route))
         });

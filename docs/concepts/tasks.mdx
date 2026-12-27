@@ -95,6 +95,10 @@ When CI is already red, one repair request carries the CI failures and the block
 
 Interactive tasks start review after [Finish](/api/task/finish) and publish after approval. The same review rounds apply.
 
+#### UI preview evidence
+
+For an automated task on Linux, the check also finds out whether the complete change touches a web view or panel. If it does not, the preview is `not_applicable` and nothing else runs. If it does, the delivery is `unverified` until a capture of exactly that commit shows every view. The reviewer, the delivery receipt and the pull request show the same result and link the same page of screenshots. Missing proof is informational: it never blocks a review or a merge. See [UI preview](/api/task/show#ui-preview).
+
 #### Updates from the default branch
 
 A clean update from the default branch keeps the approval. Orbit carries it to the new commit without another review in two cases:

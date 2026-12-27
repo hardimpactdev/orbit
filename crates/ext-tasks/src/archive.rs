@@ -13,6 +13,9 @@
 //! the commit (`Host::drain_annotation_purge`); a leftover is retried at the next drain and at Hub startup. From
 //! then on the Hub refuses annotation writes that name the task or a subtask with `annotations.task_archived`.
 //!
+//! The screenshots of the task's UI previews go in the same transaction; each recorded result stays and no longer counts
+//! as verified.
+//!
 //! The database refuses every export write once a task is archived (the `*_archived_*` triggers), inside the write's
 //! own transaction, so an export racing the archive either lands first and is purged with the rest, or is refused.
 //! Orbit never archives a task by itself.
@@ -237,6 +240,7 @@ pub(crate) async fn archive_in_transaction(
             .await
             .map_err(crate::database_error)?;
     }
+    crate::evidence::preview::purge(id).await?;
     purge_annotations(host, id).await?;
     Ok(Archived::Now)
 }

@@ -50,6 +50,30 @@ fn rig_linked(
     )
 }
 
+/// The Hub's evidence of task 7 only: one screenshot, which names the commit it shows.
+struct FakePreviews;
+
+fn preview_png(commit: &str) -> Vec<u8> {
+    [b"\x89PNG\r\n\x1a\n".as_slice(), commit.as_bytes()].concat()
+}
+
+impl crate::TaskPreviewsPort for FakePreviews {
+    fn revision(&self, task: u64, commit: &str) -> conn_engine::BoxFuture<'_, Option<Value>> {
+        let found = (task == 7).then(|| json!({"commit":commit,"state":"verified"}));
+        Box::pin(async move { found })
+    }
+
+    fn image(
+        &self,
+        task: u64,
+        commit: &str,
+        image: u64,
+    ) -> conn_engine::BoxFuture<'_, Option<Vec<u8>>> {
+        let found = (task == 7 && image == 1).then(|| preview_png(commit));
+        Box::pin(async move { found })
+    }
+}
+
 fn rig_provider(
     name: &str,
     on: bool,
@@ -100,6 +124,7 @@ fn rig_provider(
         clone_repository: None,
         thread_filings: Some(Arc::new(filings.clone())),
         features: crate::Features {
+            task_previews: Some(Arc::new(FakePreviews)),
             preview: Some(conn_preview::tabs::Preview::new(dir.clone())),
             panels: Some(Arc::new(panels.clone())),
             test_logins: Some(Arc::new(test_logins.clone())),
@@ -1366,6 +1391,51 @@ async fn task_review_boundary_launch_replay_and_tool_scope() {
         .ok("orbit_review_read", json!({"view":"diff"}))
         .await;
     assert!(patch["text"].as_str().unwrap().contains("+candidate"));
+    // The reviewer opens the UI evidence of the checked commit, which no argument can change.
+    let listed = reviewer
+        .ok("orbit_review_read", json!({"view":"preview","task":7}))
+        .await;
+    assert_eq!(listed["commit"], commit);
+    let arguments = json!({"view":"preview","task":7,"image":1,"commit":base});
+    let opened = reviewer
+        .request(
+            "tools/call",
+            json!({"name":"orbit_review_read","arguments":arguments}),
+        )
+        .await["result"]
+        .clone();
+    assert_eq!(opened["isError"], false, "{opened}");
+    assert_eq!(opened["structuredContent"]["commit"], commit);
+    let image = &opened["content"][1];
+    assert_eq!(
+        (&image["type"], &image["mimeType"]),
+        (&json!("image"), &json!("image/png"))
+    );
+    assert_eq!(
+        image["data"],
+        conn_support::base64::encode(&preview_png(&commit))
+    );
+    assert!(
+        !opened["structuredContent"].to_string().contains("data"),
+        "{opened}"
+    );
+    // Another task, a missing image and a missing task open nothing.
+    for arguments in [
+        json!({"view":"preview","task":8}),
+        json!({"view":"preview","task":7,"image":2}),
+        json!({"view":"preview","task":7,"image":0}),
+        json!({"view":"preview"}),
+    ] {
+        let refused = reviewer
+            .request(
+                "tools/call",
+                json!({"name":"orbit_review_read","arguments":arguments}),
+            )
+            .await["result"]
+            .clone();
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(refused.to_string().contains("informational"), "{refused}");
+    }
     gate.add_permits(1);
     for name in [
         "delegate_task",

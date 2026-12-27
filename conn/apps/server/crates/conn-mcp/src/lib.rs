@@ -45,7 +45,7 @@ pub use peers::{LinkInfo, PeerCall, PeerFailure, PeerLimits, PeerSender, Peers};
 pub use ports::{
     AnnotationViewer, AnnotationsPort, ClaimCheck, PanelPortError, PanelsPort,
     ScheduledTaskRunOutcome, ScheduledTaskUpsertError, ScheduledTasksPort, SecretPermit,
-    SecretsPort, TestLoginsPort,
+    SecretsPort, TaskPreviewsPort, TestLoginsPort,
 };
 pub use tools::devices::DeviceCommandError;
 pub use transport::Reply;
@@ -63,6 +63,8 @@ pub struct Features {
     pub scheduled_tasks: Option<Arc<dyn ScheduledTasksPort>>,
     /// Annotations; without it the annotation tools answer that they are not served.
     pub annotations: Option<Arc<dyn AnnotationsPort>>,
+    /// The Hub's UI evidence a task reviewer opens; without it `orbit_review_read` has no previews.
+    pub task_previews: Option<Arc<dyn TaskPreviewsPort>>,
     /// Shared by `secrets.answerRequest` and the agent secret tools.
     pub secrets: Option<Arc<dyn SecretsPort>>,
     pub test_logins: Option<Arc<dyn TestLoginsPort>>,
@@ -79,6 +81,7 @@ impl std::fmt::Debug for Features {
             .field("devices", &self.devices.is_some())
             .field("scheduled_tasks", &self.scheduled_tasks.is_some())
             .field("annotations", &self.annotations.is_some())
+            .field("task_previews", &self.task_previews.is_some())
             .field("secrets", &self.secrets.is_some())
             .field("test_logins", &self.test_logins.is_some())
             .field("panels", &self.panels.is_some())

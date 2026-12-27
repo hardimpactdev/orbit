@@ -216,6 +216,7 @@ pub(super) async fn run_check(task: i64) -> Option<Refusal> {
         exit_code: i64::from(refused.is_some()),
         output: refused.unwrap_or("ok").into(),
         report: None,
+        preview: None,
     });
     let run = task_checks::Run {
         kind: task_checks::Kind::Command,
@@ -387,6 +388,7 @@ async fn consecutive_identical_sha_check_failures_fail_fast(_app: Application) {
         exit_code: 1,
         output: "tests failed".into(),
         report: None,
+        preview: None,
     });
     let err = settle_check(
         same.id,
@@ -410,6 +412,7 @@ async fn consecutive_identical_sha_check_failures_fail_fast(_app: Application) {
         exit_code: 1,
         output: "tests failed again".into(),
         report: None,
+        preview: None,
     });
     let err = settle_check(
         same.id,
@@ -442,6 +445,7 @@ async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: App
             exit_code: 1,
             output: format!("failure {n}"),
             report: None,
+            preview: None,
         });
         assert!(
             settle_check(
@@ -467,6 +471,7 @@ async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: App
         exit_code: 1,
         output: "failure 4".into(),
         report: None,
+        preview: None,
     });
     assert!(
         settle_check(
@@ -1375,6 +1380,7 @@ async fn task_start_after_an_exhausted_repair_streak_sends_a_new_implementer_tur
             exit_code: 1,
             output: "tests failed".into(),
             report: None,
+            preview: None,
         });
         settle_check(
             group.id,

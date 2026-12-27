@@ -24,6 +24,10 @@ pub struct ToolInput {
 
 /// One API operation: its name (`node:list`), method and full path. The MCP tools are these, one each.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is an independent fact about the route"
+)]
 pub struct Operation {
     /// The operation name from the API contract.
     pub name: &'static str,
@@ -37,6 +41,8 @@ pub struct Operation {
     pub extension: Option<&'static str>,
     /// Whether an extension route admits any authenticated peer to its handler's own access check.
     pub peer: bool,
+    /// Whether a person may follow a link to this route from another site, such as a pull request.
+    pub page: bool,
     /// Whether this route records API Activity.
     pub audit: bool,
     /// Input supplied by the extension until the route is documented in `OpenAPI`.
@@ -217,6 +223,25 @@ impl<'a> Api<'a> {
         self.route.get(uri, handler);
     }
 
+    /// Registers a page a person opens from a link elsewhere, with [`Api::peer_get`]'s rules. The Hub admits a browser's
+    /// top-level navigation to it from another site and still refuses every other cross-site request. The handler must
+    /// forbid framing and scripts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside an extension's routes.
+    #[track_caller]
+    pub fn peer_page<H: Handler<T>, T: 'static>(
+        &mut self,
+        name: &'static str,
+        uri: &str,
+        handler: H,
+    ) {
+        self.peer_get(name, uri, handler);
+        let operation = self.operations.last_mut().expect("just registered");
+        operation.page = true;
+    }
+
     /// Registers an authorization check for an inbound private Route and exposes it as an MCP read.
     /// The handler applies its own peer access check. Per-request proxy checks do not record Activity.
     ///
@@ -264,6 +289,7 @@ impl<'a> Api<'a> {
             tool: true,
             extension: self.extension,
             peer: false,
+            page: false,
             audit: true,
             tool_input: None,
         });

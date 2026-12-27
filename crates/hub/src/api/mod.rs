@@ -71,6 +71,8 @@ mod scaleset_tests;
 #[cfg(test)]
 mod secret_json_tests;
 #[cfg(test)]
+mod task_preview_tests;
+#[cfg(test)]
 mod tasks_extension_tests;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -242,6 +244,9 @@ async fn vouch_instance_caller(
             if let Some(caller) = request.extensions_mut().get_mut::<Caller>() {
                 caller.idempotency_scope = instance.idempotency_scope(&caller.idempotency_scope);
             }
+            request
+                .extensions_mut()
+                .insert(orbit_extension::VouchedInstance(instance.instance_id));
             request.extensions_mut().insert(instance);
             next.run(request).await
         }
@@ -276,7 +281,7 @@ async fn authorize_caller(state: &AppState, request: &Request) -> ApiResult<()> 
         )
     })?;
     // Even a simple cross-origin browser request can change records. Refuse it before dispatch.
-    if !browser_origin_allowed(request) {
+    if !browser_origin_allowed(request) && !page_navigation_allowed(request) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "peer.origin_forbidden",
@@ -306,6 +311,31 @@ fn browser_origin_allowed(request: &Request) -> bool {
             .extension::<crate::access::TrustedProxyForwarded>()
             .is_some(),
     )
+}
+
+/// Whether a browser opens one of the Hub's pages from a link on another site. The page that holds the link learns
+/// nothing from the answer: a top-level navigation replaces it, and a frame or a script's request is no navigation. The
+/// Hub's own name must still be asked for, so a rebound name opens nothing.
+fn page_navigation_allowed(request: &Request) -> bool {
+    let page = request
+        .current_route()
+        .and_then(|route| operation(request.method(), route.uri()))
+        .is_some_and(|op| op.page);
+    page && navigation_allowed(&crate::access::HubHosts::configured(), request.headers())
+}
+
+fn navigation_allowed(hosts: &crate::access::HubHosts, headers: &axum::http::HeaderMap) -> bool {
+    let only = |name: &str| {
+        let mut values = headers.get_all(name).iter();
+        match (values.next(), values.next()) {
+            (Some(value), None) => value.to_str().ok(),
+            _ => None,
+        }
+    };
+    only("sec-fetch-mode") == Some("navigate")
+        && only("sec-fetch-dest") == Some("document")
+        && !headers.contains_key(header::ORIGIN)
+        && only(header::HOST.as_str()).is_some_and(|host| hosts.allows(host))
 }
 
 pub(crate) fn request_origin_allowed(
@@ -422,6 +452,44 @@ mod origin_tests {
         }
         for host in ["hub.orbit.mesh", "evil.hub.orbit", "node.orbit", "hub.test"] {
             assert!(!admitted(host), "{host}");
+        }
+    }
+
+    /// A person opens a Hub page from a pull request. Nothing else a foreign page can send passes.
+    #[test]
+    fn only_a_top_level_navigation_opens_a_page_from_another_site() {
+        let allowed = |pairs: &[(&'static str, &str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.append(*name, value.parse().unwrap());
+            }
+            super::navigation_allowed(&HubHosts::for_suffix("orbit"), &headers)
+        };
+        let host = ("host", "hub.orbit");
+        let (mode, dest) = (
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-dest", "document"),
+        );
+        assert!(allowed(&[
+            host,
+            mode,
+            dest,
+            ("sec-fetch-site", "cross-site")
+        ]));
+        for refused in [
+            vec![("host", "rebound.example"), mode, dest],
+            vec![mode, dest],
+            vec![host, mode, ("sec-fetch-dest", "iframe")],
+            vec![
+                host,
+                ("sec-fetch-mode", "no-cors"),
+                ("sec-fetch-dest", "image"),
+            ],
+            vec![host, mode, dest, ("origin", "https://github.com")],
+            vec![host, mode, mode, dest],
+            vec![host],
+        ] {
+            assert!(!allowed(&refused), "{refused:?}");
         }
     }
 

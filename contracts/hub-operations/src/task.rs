@@ -180,7 +180,11 @@ pub struct DeliveryStages {
     /// The commit's checks: a red GitHub check recorded on the current head is `failed`; otherwise the latest check
     /// the Hub ran on the delivered commit (`passed`, `failed`, or `pending` while unverified).
     pub checks: DeliveryStage,
-    /// The interactive task's live private preview, `active` with its `url`; otherwise `not_applicable`.
+    /// What was seen of the running app at this commit. An interactive task's live private preview is `active` with its
+    /// `url`. An automated Linux delivery is `verified` once every captured view has its screenshot, `unverified` without
+    /// that proof, `infra_unavailable` when the browser or the app could not run, and `not_applicable` when its diff
+    /// touches no web view. `detail` says why and `url` opens the revision's evidence. It is informational: missing proof
+    /// holds nothing. Never taken over from another commit. Every other task is `not_applicable`.
     pub preview: DeliveryStage,
     /// The pull request: `active` while open, `passed` once merged, `failed` when closed unmerged or the task was
     /// cancelled, and `superseded` for an earlier revision.
@@ -232,6 +236,12 @@ pub enum DeliveryStageState {
     Superseded,
     /// The stage does not apply to this revision.
     NotApplicable,
+    /// Only `preview`: the running app was seen at this commit, and every screenshot is kept.
+    Verified,
+    /// Only `preview`: no complete proof that anyone saw the running app at this commit.
+    Unverified,
+    /// Only `preview`: the browser runtime, the app or a service it needs was not there.
+    InfraUnavailable,
 }
 
 /// One ordered acceptance criterion. Every new task requires a nonempty list.

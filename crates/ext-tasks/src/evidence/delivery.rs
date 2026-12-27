@@ -5,10 +5,11 @@
 //! delivery handoffs, the Hub's checks, the remembered pull request state and the task's own merge and deployment
 //! columns. It never asks GitHub and never wakes the task instance.
 //!
-//! Only the latest revision (`current`) has a live pull request, queue, merge, deployment, verification or preview; an
-//! earlier one keeps its own review and checks. A stage that cannot apply says `not_applicable`, and a merged pull
-//! request or a missing preview never implies a deployment or its verification. A merged task whose Project has no
-//! production Instance keeps `deployment` and `verification` `pending`: nothing deployed it.
+//! Only the latest revision (`current`) has a live pull request, queue, merge, deployment, verification or interactive
+//! preview; an earlier one keeps its own review, checks and recorded UI preview ([`super::preview`]). A stage that cannot
+//! apply says `not_applicable`, and a merged pull request or a missing preview never implies a deployment or its
+//! verification. A merged task whose Project has no production Instance keeps `deployment` and `verification` `pending`:
+//! nothing deployed it.
 
 use chrono::{DateTime, Utc};
 use orbit_extension::{Host, HostResult};
@@ -113,7 +114,7 @@ pub(crate) async fn revisions(
         let current = index + 1 == count;
         let review = review(task.id, &revision.commit).await?;
         let check = check(task.id, &revision.commit).await?;
-        let stages = stages(
+        let mut stages = stages(
             &revision,
             current,
             &facts,
@@ -121,6 +122,12 @@ pub(crate) async fn revisions(
             review.as_ref(),
             check.as_ref(),
         );
+        // Every revision keeps the result of its own commit. A live interactive preview stays as it is.
+        if stages.preview.state != State::Active
+            && let Some(evidence) = super::preview::of(task, &revision.commit).await?
+        {
+            stages.preview = evidence.stage();
+        }
         revisions.push(TaskDeliveryRevision {
             revision: u32::try_from(index + 1).unwrap_or(u32::MAX),
             commit: revision.commit.to_ascii_lowercase(),
@@ -150,7 +157,7 @@ fn time(t: Option<DateTime<Utc>>) -> Option<String> {
 }
 
 /// A stored time as RFC 3339; a time this side cannot read is shown as stored.
-fn rfc3339(stored: &str) -> String {
+pub(super) fn rfc3339(stored: &str) -> String {
     DateTime::parse_from_str(stored, "%F %T%.f%:z")
         .or_else(|_| DateTime::parse_from_rfc3339(stored))
         .map_or_else(
@@ -500,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn an_open_revision_waits_and_a_missing_preview_is_not_applicable() {
+    fn an_open_revision_waits_and_has_no_interactive_preview() {
         let s = stages(&revision(), true, &auto(), Some(&open_pull()), None, None);
         assert_eq!(
             states(&s),

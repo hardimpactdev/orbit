@@ -33,6 +33,7 @@ sequenceDiagram
     %%> What it does:
     %%> - records `archived_at` on the task
     %%> - deletes the message content and tool activity of every recorded conversation of the task: every agent, every subtask, every attempt including correction and conflict rounds, and every child thread captured under them
+    %%> - deletes the screenshots of the task's UI previews. Each recorded result stays, and one that was `verified` reads `unverified` from then on
     %%> - keeps the task record, each agent's and conversation's metadata, numeric usage and costs, line diffs, delivery and review receipts, findings, Hub checks, the pull request and the retained revision
     %%> - has the Hub purge every annotation bound to the task or one of its subtasks: records each ID in `archived_annotation_tasks`, empties each raw capture payload to `{}` (no `origin`, `app_bundle_id`, `panel_id` or `details`), deletes each `annotation_assets` row and queues its file in `annotation_purge_files`; the number, status, comment, summary, owner, binding and request receipts stay
     %%> - no file is unlinked inside the transaction, which can still roll back

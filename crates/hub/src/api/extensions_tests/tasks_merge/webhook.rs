@@ -1297,7 +1297,7 @@ async fn task_webhook_reactions_run_once_with_auto_merge_off() {
         );
         // One schedule for the pull request reconciliation, observation and maintenance alike.
         let tasks = crate::extensions::registry().find("tasks").unwrap();
-        assert_eq!(tasks.scheduled_work().len(), 5);
+        assert_eq!(tasks.scheduled_work().len(), 6);
         task_reactions_run_once(&app, &s, &github, task).await;
         // The Project admits no pull request to the merge queue.
         assert_eq!(

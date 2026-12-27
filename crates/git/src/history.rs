@@ -2,9 +2,9 @@
 //!
 //! Ported from `apps/agent/crates/git/src/history.rs` on `feat/gateway-rust-migration`, keeping the
 //! commit-graph queries used by Instance deploys (`holds`, `count`, `merge_base`, `is_ancestor`,
-//! `ref`) and adding `first_parent` for first-parent branch membership checks. The relay-bounded
-//! work-read queries (`changed_paths`, `reachable`, `common_paths`, `count_set`, `reached`) are
-//! left out until a caller needs them.
+//! `ref`), adding `first_parent` for first-parent branch membership checks, and `changed_paths` for
+//! the UI classification of a delivery. The relay-bounded work-read queries (`reachable`,
+//! `common_paths`, `count_set`, `reached`) are left out until a caller needs them.
 
 use std::path::Path;
 
@@ -88,6 +88,9 @@ pub enum Query {
         /// The commit the walk looks for.
         commit: String,
     },
+    /// Every path that differs between the merge base of two revisions and the second one, as a pull request shows it.
+    /// A move is its old and its new path.
+    ChangedPaths([String; 2]),
 }
 
 /// The answer to one query, in the same order as `queries`.
@@ -103,6 +106,8 @@ pub enum Answer {
     Commit(Option<String>),
     /// For `is_ancestor` and `first_parent`.
     Bool(bool),
+    /// For `changed_paths`. Bytes that are not UTF-8 are replaced.
+    Paths(Vec<String>),
 }
 
 /// What a history read answers.
@@ -155,7 +160,7 @@ fn check(query: &Query) -> Result<(), Failure> {
             .try_for_each(|value| commit(value).map(|_| ())),
         Query::Holds(_) => Err(invalid("a list names more than 5000 entries")),
         Query::Count { from, to } => operand(from).and_then(|()| operand(to)),
-        Query::MergeBase([x, y]) | Query::IsAncestor([x, y]) => {
+        Query::MergeBase([x, y]) | Query::IsAncestor([x, y]) | Query::ChangedPaths([x, y]) => {
             operand(x).and_then(|()| operand(y))
         }
         Query::Ref(value) => full_ref(value).map(|_| ()),
@@ -214,7 +219,45 @@ fn answer(system: &NodeSystem, repository: &Path, query: &Query) -> Result<Answe
             reference,
             commit: wanted,
         } => Answer::Bool(first_parent(system, repository, reference, wanted)?),
+        Query::ChangedPaths([from, to]) => {
+            Answer::Paths(changed_paths(system, repository, from, to)?)
+        }
     })
+}
+
+fn changed_paths(
+    system: &NodeSystem,
+    repository: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Vec<String>, Failure> {
+    let range = format!(
+        "{}...{}",
+        object(system, repository, from)?,
+        object(system, repository, to)?
+    );
+    let listed = system.bytes(
+        CODE,
+        repository,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--ignore-submodules=none",
+            "-z",
+            "--end-of-options",
+            &range,
+            "--",
+        ],
+    )?;
+    Ok(listed
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
 }
 
 /// The object a revision names: an object id as given, a ref resolved one level. A ref that names nothing fails.
@@ -419,6 +462,59 @@ mod tests {
                 Answer::Bool(false),
             ]
         );
+    }
+
+    #[test]
+    fn changed_paths_are_the_pull_requests_own_with_both_ends_of_a_move() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let repo = dir.path();
+        let write = |path: &str, text: &str| {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+            std::fs::write(path, text).expect("write");
+        };
+        let commit = |message: &str| {
+            git(repo, &["add", "-A"]);
+            git(repo, &["commit", "--quiet", "-m", message]);
+            git(repo, &["rev-parse", "HEAD"])
+        };
+        git(repo, &["init", "--quiet", "-b", "main"]);
+        write(
+            "web/view.tsx",
+            "a long enough body to be found as a rename\n",
+        );
+        write("web/gone.css", "x\n");
+        let base = commit("base");
+        git(repo, &["checkout", "--quiet", "-b", "task"]);
+        std::fs::create_dir_all(repo.join("lib")).expect("folder");
+        git(repo, &["mv", "web/view.tsx", "lib/view.tsx"]);
+        git(repo, &["rm", "--quiet", "web/gone.css"]);
+        write("with space\nand line.rs", "x\n");
+        let head = commit("task");
+        git(repo, &["checkout", "--quiet", "main"]);
+        write("upstream.html", "x\n");
+        let moved = commit("main moved on");
+        let system = NodeSystem::new();
+        let read = |from: &str| {
+            git_fixture!(
+                history_read,
+                &system,
+                &json!({"repository": repo, "budget_ms": 5000, "queries": [{"changed_paths": [from, head]}]}),
+            )
+        };
+        let expected = [
+            "lib/view.tsx",
+            "web/gone.css",
+            "web/view.tsx",
+            "with space\nand line.rs",
+        ];
+        // A base that moved on adds none of its own changes.
+        for from in [&base, &moved] {
+            let answers = read(from).expect("diff").answers;
+            assert_eq!(answers, [Answer::Paths(expected.map(str::to_owned).into())]);
+        }
+        // An unknown base is a failure, never an empty diff.
+        assert!(read("1111111111111111111111111111111111111111").is_err());
     }
 
     #[test]
