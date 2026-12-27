@@ -296,13 +296,12 @@ struct ConnComposerPill<Trailing: View>: View {
     /// The text field stays, so the keyboard does too.
     private var dictationControls: some View {
         HStack(spacing: 0) {
-            if case let .recording(since) = dictation.phase {
+            if dictation.phase == .recording {
                 HStack(spacing: 6) {
                     Circle().fill(theme.destructive).frame(width: 6, height: 6)
-                    TimelineView(.periodic(from: since, by: 1)) { context in
-                        let seconds = max(0, Int(context.date.timeIntervalSince(since)))
-                        Text("\(seconds / 60):\(String(format: "%02d", seconds % 60))")
-                            .monospacedDigit()
+                    // The captured audio's length, not the clock's: it stands still without audio.
+                    TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                        Text(dictation.elapsed).monospacedDigit()
                     }
                 }
                 .font(.system(size: 14))
@@ -353,7 +352,7 @@ struct ConnComposerPill<Trailing: View>: View {
     /// recording or transcribing sends the draft right after that.
     private func finishDictation(send: Bool) {
         if send { sendAfterDictation = true }
-        guard case .recording = dictation.phase else { return }
+        guard dictation.phase == .recording else { return }
         dictation.finish { text in
             let range = ComposerSelection.characterRange(selection, in: draft.text)
             let result = DictationInsertion.insert(text, into: draft.text, at: range)
