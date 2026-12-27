@@ -13,7 +13,7 @@ use std::io::{self, BufRead, ErrorKind, Read};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
@@ -48,6 +48,16 @@ pub struct LocalCommand<'a> {
 }
 
 type ReadOutput = Box<dyn FnOnce(&mut dyn BufRead) -> io::Result<Vec<u8>> + Send>;
+
+/// Why [`Local::exec_read_cancellable`] has no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecFailure {
+    /// What failed.
+    pub failure: Failure,
+    /// The exec's operation when the command may have got its input, and so may have run or still run. None when it
+    /// never did.
+    pub operation: Option<String>,
+}
 
 /// The readers of an exec's standard output and standard error; without one an output is read whole.
 #[derive(Default)]
@@ -328,24 +338,49 @@ impl Local {
     }
 
     /// Runs an exec whose two outputs each go through `read` until they end, so a command with more output than
-    /// `command.max_output` runs on when `read` keeps only a part of it.
+    /// `command.max_output` runs on when `read` keeps only a part of it. Incus has `launch` to connect the command, which
+    /// then has `limit` to end.
     ///
     /// # Errors
-    /// Returns an error for the same failures as [`Self::exec_read_stdout`] or when cancelled.
+    /// Returns an error for the same failures as [`Self::exec_read_stdout`] or when cancelled. It tells a command that
+    /// never got its input from one that may have run ([`ExecFailure::operation`]).
     pub fn exec_read_cancellable(
         &self,
         project: &str,
         name: &str,
         command: &LocalCommand<'_>,
-        deadline: Instant,
+        (launch, limit): (Duration, Duration),
         cancel: &OutputCancel,
         read: impl FnOnce(&mut dyn BufRead) -> io::Result<Vec<u8>> + Clone + Send + 'static,
-    ) -> Result<Executed, Failure> {
+    ) -> Result<Executed, ExecFailure> {
         let readers = Readers {
             stdout: Some(Box::new(read.clone())),
             stderr: Some(Box::new(read)),
         };
-        self.exec_with(project, name, command, deadline, Some(cancel), readers)
+        let connected = self
+            .connect_exec(project, name, command, Instant::now() + launch)
+            .map_err(|failure| ExecFailure {
+                failure,
+                operation: None,
+            })?;
+        let operation = connected.operation.clone();
+        let deadline = Instant::now() + limit;
+        self.run_connected(connected, command, deadline, Some(cancel), readers)
+            .map_err(|failure| ExecFailure {
+                failure,
+                operation: Some(operation),
+            })
+    }
+
+    /// Whether the exec `operation` ended by `deadline`: Incus then starts nothing more for it. What the command itself
+    /// started can still run.
+    #[must_use]
+    pub fn exec_ended(&self, operation: &str, deadline: Instant) -> bool {
+        match self.server.until(deadline).wait_result(operation) {
+            Ok(_) | Err(WaitError::Operation(_)) => true,
+            Err(WaitError::Response(failure)) => failure.code == crate::OPERATION_GONE,
+            Err(WaitError::Transport(_)) => false,
+        }
     }
 
     fn exec_with(
@@ -360,13 +395,26 @@ impl Local {
         if cancel.is_some_and(OutputCancel::is_cancelled) {
             return Err(output_error(&io::Error::other("exec was cancelled")));
         }
+        let connected = self.connect_exec(project, name, command, deadline)?;
+        self.run_connected(connected, command, deadline, cancel, readers)
+    }
+
+    /// Feeds a connected command and reads it to its end.
+    fn run_connected(
+        &self,
+        connected: Connected,
+        command: &LocalCommand<'_>,
+        deadline: Instant,
+        cancel: Option<&OutputCancel>,
+        readers: Readers,
+    ) -> Result<Executed, Failure> {
         let Connected {
             operation,
             mut control,
             stdin,
             stdout,
             stderr,
-        } = self.connect_exec(project, name, command, deadline)?;
+        } = connected;
         if let Err(error) = cancel.map_or(Ok(()), |cancel| {
             cancel.attach(stdout.get_ref())?;
             cancel.attach(stderr.get_ref())

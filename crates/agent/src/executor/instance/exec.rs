@@ -2,18 +2,22 @@
 //!
 //! The container must hold Incus's own mark of a restricted guest ([`RESTRICTED`]), whatever the order says. The command
 //! runs as `agent` with the environment a task check's command gets ([`agent_prefix`], [`runtime_path`]) and travels over
-//! standard input, so it is in no argument, log or error. [`SUPERVISE`] ends it inside the container when its time is
-//! up or when Incus ends the exec, so a cancelled order leaves nothing running.
+//! standard input, so it is in no argument, log or error.
+//!
+//! Each command runs in a systemd scope of its own ([`scope`]). The order keeps the Instance until that scope has
+//! stopped, so nothing the command started, in whatever session or as whatever user, runs beside the next order.
+//! [`SUPERVISE`] reports from inside the container how the command ended: Incus's own timing says nothing about it.
 
 use std::time::{Duration, Instant};
 
 use orbit_agent::task_check::{RESOLVE, resolved};
 use orbit_incus::{
-    Executed as Ran, InstanceQuery, InstanceRead, Local, LocalCommand, OutputCancel,
+    ExecFailure, Executed as Ran, InstanceQuery, InstanceRead, Local, LocalCommand, OutputCancel,
 };
 use orbit_proto::{
     ActionError,
     instance_exec::{Exec, Executed, KILL_AFTER_SECONDS, OUTPUT_BYTES, error_code},
+    rpc,
 };
 use serde_json::{Value, json};
 
@@ -31,31 +35,74 @@ use crate::executor::{cancellation, instance_lock};
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// How long resolving the working folder may take.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
-/// What Incus gets beside the command's own time and its kill, before it ends the exec itself.
-const EXEC_MARGIN: Duration = Duration::from_secs(20);
-/// How much of each output's end is read. The part before the answered tail is redacted with it, so a secret the read
-/// cuts is not answered in part.
+/// How much of each output's end is redacted. The part before the answered tail goes with it, so a secret the read cuts
+/// is not answered in part.
 const WINDOW: usize = 2 * OUTPUT_BYTES;
+/// How much of each output's end is read: the window and more than [`SUPERVISE`]'s report.
+const READ: usize = WINDOW + 256;
 
-/// Runs `$3` under `timeout`, for `$1` seconds and `$2` more after `SIGTERM`, and ends with its status. `timeout` leads
-/// the command's process group; what is left of that group when `timeout` ends is killed, as `timeout` alone may kill
-/// only its own child. `SIGTERM`, which `setpriv` has the kernel send when `runuser` is killed, ends the command as
-/// running out of time does. Job control's own messages stay out of the command's standard error.
+/// How long Incus and the container get for each part.
+#[derive(Clone, Copy)]
+struct Waits {
+    /// To connect an exec, before its command has its input.
+    launch: Duration,
+    /// Beside the command's own time, its kill included, before contact counts as lost.
+    margin: Duration,
+    /// To stop everything the command started.
+    stop: Duration,
+}
+
+const WAITS: Waits = Waits {
+    launch: Duration::from_secs(30),
+    margin: Duration::from_secs(KILL_AFTER_SECONDS as u64 + 20),
+    stop: Duration::from_secs(60),
+};
+
+/// Runs `$4` under `timeout`, for `$1` seconds and `$2` more after `SIGTERM`. `timeout` leads the command's process
+/// group; what is left of it when `timeout` ends is killed, as `timeout` alone may kill only its own child. `SIGTERM`,
+/// which `setpriv` has the kernel send when `runuser` is killed, ends the command as running out of time does.
+///
+/// Its last line on standard error is `$3`, the run's id, and how the command ended: `exit <status>` or `timeout`. A
+/// command can end with `timeout`'s own statuses, so [`WATCH`]'s word that it ended by itself comes first. Without that
+/// word 124 is the limit, and so is a kill once the time was up. Job control's own messages go nowhere.
 const SUPERVISE: &str = r#"
 set -m
-exec 4>&2 2>/dev/null
+exec 4>&2 2>/dev/null 5<> <(:)
+now() { read -r up _ < /proc/uptime; echo "$((10#${up/./}))"; }
 child= stopping=
 trap 'stopping=1; [ -z "$child" ] || kill -TERM "$child"' TERM
-/usr/bin/timeout --kill-after="$2" "$1" /bin/bash -ec "$3" "${@:4}" <&0 2>&4 4>&- &
+begun=$(now)
+/usr/bin/timeout --kill-after="$2" "$1" /bin/bash -c "$4" orbit-exec "${@:5}" <&0 &
 child=$!
-exec 4>&-
 [ -z "$stopping" ] || kill -TERM "$child"
 while :; do
   code=0
   wait "$child" || code=$?
   kill -0 "$child" || break
 done
+spent=$(($(now) - begun))
 kill -KILL -- "-$child"
+status= stopped=
+read -r -t 0.2 -u 5 status stopped
+if [ -n "$status" ] && [ -z "$stopped" ]; then
+  end="exit $status"
+elif [ "$code" = 124 ] || { [ "$code" = 137 ] && [ "$spent" -ge "$(($1 * 100))" ]; }; then
+  end=timeout
+else
+  end="exit ${status:-$code}"
+fi
+printf '\n%s %s\n' "$3" "$end" >&4
+exit "$code"
+"#;
+
+/// Runs `$1` and reports its status on descriptor 5, with `stopped` when `SIGTERM` came first. It outlives that signal, so
+/// the command keeps the time `timeout` gives it to end.
+const WATCH: &str = r#"
+stopped=
+trap 'stopped=stopped' TERM
+code=0
+/bin/bash -ec "$1" "$0" "${@:2}" 2>&4 4>&- 5>&- || code=$?
+printf '%s %s\n' "$code" "$stopped" >&5
 exit "$code"
 "#;
 
@@ -71,8 +118,28 @@ fn failed(detail: &str) -> ActionError {
     ActionError::coded(error_code::FAILED, detail)
 }
 
-fn argv(seconds: u32, profile: &str) -> Vec<String> {
-    let mut argv = agent_prefix();
+/// The systemd scope of the run `run`. It holds every process the command starts until each one ended.
+fn scope(run: &str) -> String {
+    format!("orbit-exec-{run}.scope")
+}
+
+/// The command's launch: as root into the run's scope, which stops with the grace the command's own limit gives, then
+/// into `agent` and [`SUPERVISE`].
+fn argv(run: &str, seconds: u32, profile: &str) -> Vec<String> {
+    let mut argv: Vec<String> = [
+        "/usr/bin/systemd-run",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--expand-environment=no",
+        "--description=Orbit instance.exec",
+        &format!("--unit={}", scope(run)),
+        &format!("--property=TimeoutStopSec={KILL_AFTER_SECONDS}"),
+        "--",
+    ]
+    .map(str::to_owned)
+    .into();
+    argv.extend(agent_prefix());
     argv.extend(
         [
             "/usr/bin/setpriv",
@@ -84,13 +151,21 @@ fn argv(seconds: u32, profile: &str) -> Vec<String> {
             "orbit-exec",
             &seconds.to_string(),
             &KILL_AFTER_SECONDS.to_string(),
+            run,
+            WATCH,
             LAUNCH,
-            "orbit-exec",
             profile,
         ]
         .map(str::to_owned),
     );
     argv
+}
+
+/// Stops the run's scope as root: `SIGTERM`, then `SIGKILL`. It returns once the scope is empty.
+fn stop_argv(run: &str) -> Vec<String> {
+    ["/usr/bin/systemctl", "stop", "--", &scope(run)]
+        .map(str::to_owned)
+        .into()
 }
 
 /// The container the command runs in, on the Incus behind `socket` (the node's own when absent).
@@ -99,6 +174,7 @@ struct Guest<'a> {
     project: &'a str,
     name: &'a str,
     profile: &'a str,
+    waits: Waits,
 }
 
 impl Guest<'_> {
@@ -135,25 +211,24 @@ impl Guest<'_> {
         argv: &[String],
         cwd: &str,
         stdin: Option<&[u8]>,
-        timeout: Duration,
+        limit: Duration,
         cancel: &OutputCancel,
-    ) -> Result<Ran, orbit_incus::Failure> {
-        // One byte over the window tells an output that was cut from one that just fits.
+    ) -> Result<Ran, ExecFailure> {
         let command = LocalCommand {
             argv,
             uid: 0,
             gid: 0,
             cwd,
             stdin,
-            max_output: WINDOW + 1,
+            max_output: READ,
         };
         self.local().exec_read_cancellable(
             self.project,
             self.name,
             &command,
-            Instant::now() + timeout,
+            (self.waits.launch, limit),
             cancel,
-            |reader| output_tail(reader, WINDOW + 1),
+            |reader| output_tail(reader, READ),
         )
     }
 
@@ -175,93 +250,169 @@ impl Guest<'_> {
             })
     }
 
+    /// Stops everything the run `run` started and answers whether that is certain. `operation` is its exec when that may
+    /// not have ended: Incus could still start it, so only a stop after its end counts. A cancel does not cut this short.
+    fn stop(&self, run: &str, operation: Option<&str>) -> bool {
+        let deadline = Instant::now() + self.waits.stop;
+        let argv = stop_argv(run);
+        let mut ended = operation.is_none();
+        loop {
+            let stop = self.exec(&argv, "/", None, self.waits.stop, &OutputCancel::default());
+            // 5: systemd holds no such scope, so nothing of it runs.
+            let stopped = stop.is_ok_and(|ran| matches!(ran.code, 0 | 5));
+            if ended && stopped {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            if !ended && let Some(operation) = operation {
+                let wait = Instant::now() + Duration::from_secs(5).min(self.waits.stop);
+                ended = self.local().exec_ended(operation, wait);
+            }
+            if !stopped {
+                std::thread::sleep(Duration::from_millis(500).min(self.waits.stop));
+            }
+        }
+    }
+
+    /// Runs the order while it holds the Instance, and gives the Instance back once nothing of the command is left.
     fn run(&self, order: &Exec, cancel: &OutputCancel) -> Result<Executed, ActionError> {
         let folder = order
             .folder()
             .ok_or_else(|| failed("The working folder lies outside the workspace."))?;
-        self.admit()?;
-        let folder = self.resolve(&folder, cancel)?;
-        let argv = argv(order.timeout_seconds, self.profile);
+        let _instance = instance_lock::hold_within(order.instance_id.unsigned_abs(), LOCK_WAIT)
+            .ok_or_else(|| {
+                ActionError::coded(
+                    "operation.target_busy",
+                    "Another order holds the Instance; nothing ran.",
+                )
+            })?;
+        let or_cancelled = |error: ActionError| {
+            if cancel.is_cancelled() {
+                rpc::cancelled()
+            } else {
+                error
+            }
+        };
+        self.admit().map_err(or_cancelled)?;
+        let folder = self.resolve(&folder, cancel).map_err(or_cancelled)?;
+        if cancel.is_cancelled() {
+            return Err(rpc::cancelled());
+        }
+        let run = uuid::Uuid::new_v4().simple().to_string();
+        let argv = argv(&run, order.timeout_seconds, self.profile);
         let limit = Duration::from_secs(order.timeout_seconds.into());
-        let backstop = limit + Duration::from_secs(KILL_AFTER_SECONDS.into()) + EXEC_MARGIN;
         let started = Instant::now();
         let ran = self.exec(
             &argv,
             &folder,
             Some(order.command.as_bytes()),
-            backstop,
+            limit + self.waits.margin,
             cancel,
         );
         let elapsed = started.elapsed();
-        settle(
-            ran.map(|ran| (ran.code, ran.stdout, ran.stderr)),
-            limit,
-            elapsed,
-        )
+        let failure = match ran {
+            Ok(ran) => {
+                let gone = self.stop(&run, None);
+                if let Some(end) = End::split(&ran.stderr, &run) {
+                    if !gone {
+                        tracing::warn!(
+                            instance = order.instance_id,
+                            "could not confirm that nothing of an instance.exec is left"
+                        );
+                    }
+                    return settle(&end, &ran.stdout, limit, elapsed);
+                }
+                if !gone {
+                    return Err(failed(
+                        "The command ended without a known status, and what it started may still run.",
+                    ));
+                }
+                failed("The command ended without a known status; it may have run.")
+            }
+            Err(ExecFailure {
+                operation: None, ..
+            }) => failed("Could not start the command in the Instance; nothing ran."),
+            Err(ExecFailure {
+                operation: Some(operation),
+                ..
+            }) => {
+                // Not even a cancel is over before the command is.
+                if !self.stop(&run, Some(&operation)) {
+                    return Err(failed(
+                        "Contact with the command was lost; it may have run and may still run.",
+                    ));
+                }
+                failed("Contact with the command was lost; it may have run and was stopped.")
+            }
+        };
+        Err(or_cancelled(failure))
     }
 }
 
-/// How the command ended after `elapsed`, from its exec's status, standard output and standard error.
+/// How the container says the command ended, and the command's own standard error before that.
+struct End<'a> {
+    /// Its exit status; `None` when its time was up.
+    exit_code: Option<i32>,
+    stderr: &'a [u8],
+}
+
+impl<'a> End<'a> {
+    /// Splits [`SUPERVISE`]'s report from `raw`, the end of the exec's standard error. None when there is no report.
+    fn split(raw: &'a [u8], run: &str) -> Option<Self> {
+        let mark = format!("\n{run} ");
+        let at = raw
+            .windows(mark.len())
+            .rposition(|part| part == mark.as_bytes())?;
+        let report = raw[at + mark.len()..].split(|byte| *byte == b'\n').next()?;
+        let exit_code = match std::str::from_utf8(report).ok()? {
+            "timeout" => None,
+            report => Some(report.strip_prefix("exit ")?.parse().ok()?),
+        };
+        Some(Self {
+            exit_code,
+            stderr: &raw[..at],
+        })
+    }
+}
+
+/// The answer for a command that ended as `end`.
 fn settle(
-    ran: Result<(i64, Vec<u8>, Vec<u8>), orbit_incus::Failure>,
+    end: &End<'_>,
+    stdout: &[u8],
     limit: Duration,
     elapsed: Duration,
 ) -> Result<Executed, ActionError> {
-    let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    let timed_out = |stdout, stderr, truncated| {
-        let executed = Executed {
-            exit_code: None,
-            timed_out: true,
-            stdout,
-            stderr,
-            truncated,
-            duration_ms,
-        };
-        Err(ActionError::coded(
+    let (stdout, cut_out) = tail(stdout);
+    let (stderr, cut_err) = tail(end.stderr);
+    let executed = Executed {
+        exit_code: end.exit_code,
+        timed_out: end.exit_code.is_none(),
+        stdout,
+        stderr,
+        truncated: cut_out || cut_err,
+        duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+    };
+    if executed.timed_out {
+        return Err(ActionError::coded(
             error_code::TIMEOUT,
             format_args!(
                 "The command ran longer than {} seconds and was killed.",
                 limit.as_secs()
             ),
         )
-        .with_details(json!(executed)))
-    };
-    match ran {
-        Ok((code, stdout, stderr)) => {
-            let (stdout, cut_out) = tail(&stdout);
-            let (stderr, cut_err) = tail(&stderr);
-            let truncated = cut_out || cut_err;
-            // `timeout`'s own statuses, which a command can also end with: only one that used up its time was stopped.
-            if matches!(code, 124 | 137) && elapsed >= limit {
-                return timed_out(stdout, stderr, truncated);
-            }
-            let exit_code = i32::try_from(code)
-                .map_err(|_| failed("The command ended without a known exit status."))?;
-            Ok(Executed {
-                exit_code: Some(exit_code),
-                timed_out: false,
-                stdout,
-                stderr,
-                truncated,
-                duration_ms,
-            })
-        }
-        // Incus ended the exec, and its outputs went with it.
-        Err(failure) if failure.code == orbit_incus::OPERATION_TIMEOUT => {
-            timed_out(String::new(), String::new(), true)
-        }
-        Err(_) => Err(failed(
-            "The connection to the command was lost; it may have run.",
-        )),
+        .with_details(json!(executed)));
     }
+    Ok(executed)
 }
 
-/// The redacted end of an output, at most [`OUTPUT_BYTES`], and whether anything before it was dropped. `raw` holds the
-/// output's last [`WINDOW`] bytes and one more when there were more.
+/// The redacted end of an output, at most [`OUTPUT_BYTES`], and whether the output held more than that before it was
+/// redacted. `raw` holds the output's end, more than [`WINDOW`] of it when something before it is missing.
 fn tail(raw: &[u8]) -> (String, bool) {
-    let mut truncated = raw.len() > WINDOW;
+    let mut truncated = raw.len() > OUTPUT_BYTES;
     let mut kept = raw;
-    if truncated {
+    if raw.len() > WINDOW {
         // The read may start inside a secret: skip to the next line, or the next word of a line longer than that.
         let head = &raw[..OUTPUT_BYTES];
         let start = head
@@ -286,7 +437,7 @@ fn tail(raw: &[u8]) -> (String, bool) {
 /// # Errors
 ///
 /// `validation.failed` for a request outside its bounds, `operation.target_busy` while another order holds the Instance,
-/// `operation.cancelled`, and the codes of [`error_code`].
+/// `operation.cancelled` once nothing of a cancelled command is left, and the codes of [`error_code`].
 pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     // The parser's message could quote the request, whose command may hold a secret.
     let order: Exec = serde_json::from_value(params.clone())
@@ -298,27 +449,16 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
         )
     })?;
     let id = order.instance_id.unsigned_abs();
-    let _instance = instance_lock::hold_within(id, LOCK_WAIT).ok_or_else(|| {
-        ActionError::coded(
-            "operation.target_busy",
-            "Another order holds the Instance; nothing ran.",
-        )
-    })?;
-    cancellation::checkpoint()?;
     let project = project_of(&ctx.roles, id)?;
     let guest = Guest {
         socket: None,
         project: &project,
         name: &container_name(id),
         profile: &runtime_profile(&ctx.roles.prefix),
+        waits: WAITS,
     };
     let signal = cancellation::signal().unwrap_or_default();
-    let done = guest.run(&order, &signal);
-    if done.is_err() {
-        // A command that ended before the signal keeps its answer.
-        cancellation::checkpoint()?;
-    }
-    done.map(|executed| json!(executed))
+    guest.run(&order, &signal).map(|executed| json!(executed))
 }
 
 #[cfg(test)]
@@ -335,12 +475,31 @@ mod tests {
 
     const SECRET: &str = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
 
-    fn order(command: &str) -> Exec {
-        serde_json::from_value(json!({"instance_id": 7, "command": command, "timeout_seconds": 5}))
+    /// Each test's own Instance id, as the agent holds one order per Instance.
+    fn order(id: i64, command: &str) -> Exec {
+        serde_json::from_value(json!({"instance_id": id, "command": command, "timeout_seconds": 5}))
             .unwrap()
     }
 
-    /// A container with `config` whose folder resolves to `folder` and whose command ends as `reply`, and the argvs it ran.
+    /// The run's id in a launch.
+    fn run_id(argv: &[String]) -> String {
+        let unit = argv
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--unit=orbit-exec-"));
+        unit.unwrap().strip_suffix(".scope").unwrap().to_owned()
+    }
+
+    /// The reply of a launch whose command ended as `end` says.
+    fn ended(argv: &[String], reply: &ExecReply, end: &str) -> ExecReply {
+        let mut reply = reply.clone();
+        reply
+            .stderr
+            .extend(format!("\n{} {end}\n", run_id(argv)).into_bytes());
+        reply
+    }
+
+    /// A container with `config` whose folder resolves to `folder` and whose command exits by itself as `reply`, and the
+    /// argvs it ran.
     fn guest(
         status: &str,
         config: &Value,
@@ -366,19 +525,40 @@ mod tests {
                     ..ExecReply::default()
                 };
             }
-            reply.clone()
+            if argv[0] == "/usr/bin/systemctl" {
+                return ExecReply::default();
+            }
+            ended(argv, &reply, &format!("exit {}", reply.code))
         });
         (incus, ran)
     }
 
+    fn restricted_guest() -> (Fake, Arc<Mutex<Vec<Vec<String>>>>) {
+        let restricted = json!({RESTRICTED: "true"});
+        guest("Running", &restricted, WORKSPACE, ExecReply::default())
+    }
+
     fn run_in(incus: &Fake, order: &Exec) -> Result<Executed, ActionError> {
+        run_with(incus, order, &OutputCancel::default())
+    }
+
+    fn run_with(
+        incus: &Fake,
+        order: &Exec,
+        cancel: &OutputCancel,
+    ) -> Result<Executed, ActionError> {
         Guest {
             socket: Some(&incus.socket()),
             project: "orbit-instances",
             name: "instance-7",
             profile: "/etc/profile.d/90-orbit-runtime.sh",
+            waits: Waits {
+                launch: Duration::from_secs(1),
+                margin: Duration::ZERO,
+                stop: Duration::from_secs(1),
+            },
         }
-        .run(order, &OutputCancel::default())
+        .run(order, cancel)
     }
 
     #[test]
@@ -394,7 +574,7 @@ mod tests {
                 stderr: b"API_SECRET=synthetic".to_vec(),
             },
         );
-        let mut wanted = order("echo synthetic-command; exit 7");
+        let mut wanted = order(910_001, "echo synthetic-command; exit 7");
         wanted.cwd = Some("app".into());
         let done = run_in(&incus, &wanted).unwrap();
         assert_eq!(
@@ -405,9 +585,14 @@ mod tests {
         assert_eq!(done.stderr, "API_SECRET=[REDACTED]");
 
         let ran = ran.lock().unwrap();
-        let argv = ran.last().unwrap();
+        let [_, argv, stop] = ran.as_slice() else {
+            panic!("a folder read, a launch and a stop: {ran:?}");
+        };
+        assert_eq!(*stop, stop_argv(&run_id(argv)));
+        assert_eq!(argv[0], "/usr/bin/systemd-run");
+        let user = argv.iter().position(|arg| arg == "--").unwrap() + 1;
         assert_eq!(
-            argv[..6],
+            argv[user..user + 6],
             [
                 "/usr/sbin/runuser",
                 "-u",
@@ -447,7 +632,7 @@ mod tests {
                 stderr: long("last err"),
             },
         );
-        let done = run_in(&incus, &order("true")).unwrap();
+        let done = run_in(&incus, &order(910_002, "true")).unwrap();
         assert_eq!((done.exit_code, done.truncated), (Some(0), true));
         for (text, end) in [(&done.stdout, "last out"), (&done.stderr, "last err")] {
             assert!(text.len() <= OUTPUT_BYTES && text.ends_with(end));
@@ -466,10 +651,13 @@ mod tests {
             ("Frozen", json!({RESTRICTED: "true"}), error_code::FAILED),
         ] {
             let (incus, ran) = guest(status, &config, WORKSPACE, ExecReply::default());
-            assert_eq!(run_in(&incus, &order("true")).unwrap_err().code(), code);
+            assert_eq!(
+                run_in(&incus, &order(910_003, "true")).unwrap_err().code(),
+                code
+            );
             assert!(ran.lock().unwrap().is_empty(), "{status} {config}");
         }
-        let absent = run_in(&Fake::new(), &order("true")).unwrap_err();
+        let absent = run_in(&Fake::new(), &order(910_003, "true")).unwrap_err();
         assert_eq!(absent.code(), error_code::FAILED);
     }
 
@@ -482,7 +670,7 @@ mod tests {
                 outside,
                 ExecReply::default(),
             );
-            let mut linked = order("true");
+            let mut linked = order(910_004, "true");
             linked.cwd = Some("link".into());
             assert_eq!(
                 run_in(&incus, &linked).unwrap_err().code(),
@@ -492,24 +680,138 @@ mod tests {
         }
     }
 
+    /// The container's word decides, however long the host took to hear it: every reply here comes after the limit.
     #[test]
-    fn instance_exec_tells_a_timeout_from_the_same_status_of_the_command() {
-        let ran = |code| Ok((code, b"TOKEN=synthetic".to_vec(), Vec::new()));
-        let limit = Duration::from_secs(5);
-        let (short, long) = (Duration::from_secs(4), Duration::from_millis(5100));
-        for code in [124, 137] {
-            assert_eq!(
-                settle(ran(code), limit, short).unwrap().exit_code,
-                i32::try_from(code).ok()
-            );
-            let error = settle(ran(code), limit, long).unwrap_err();
-            assert_eq!(error.code(), error_code::TIMEOUT);
-            let details: Executed =
-                serde_json::from_value(error.details().unwrap().clone()).unwrap();
-            assert_eq!((details.exit_code, details.timed_out), (None, true));
-            assert_eq!(details.stdout, "TOKEN=[REDACTED]");
+    fn instance_exec_takes_the_end_from_the_container_and_not_from_the_elapsed_time() {
+        let (limit, late) = (Duration::from_secs(1), Duration::from_secs(9));
+        let end = |report: &str| {
+            let raw = format!("TOKEN=synthetic\nr1 {report}\n");
+            let end = End::split(raw.as_bytes(), "r1").unwrap();
+            settle(&end, b"[KEY] => synthetic", limit, late)
+        };
+        for code in [0, 7, 124, 137] {
+            let done = end(&format!("exit {code}")).unwrap();
+            assert_eq!((done.exit_code, done.timed_out), (Some(code), false));
+            assert_eq!(done.stderr, "TOKEN=[REDACTED]");
         }
-        assert_eq!(settle(ran(0), limit, long).unwrap().exit_code, Some(0));
+        let error = end("timeout").unwrap_err();
+        assert_eq!(error.code(), error_code::TIMEOUT);
+        let details: Executed = serde_json::from_value(error.details().unwrap().clone()).unwrap();
+        assert_eq!((details.exit_code, details.timed_out), (None, true));
+        assert_eq!(
+            (details.stdout.as_str(), details.stderr.as_str()),
+            ("[KEY] => [REDACTED]", "TOKEN=[REDACTED]")
+        );
+        for unreported in ["", "\nr2 exit 0\n", "\nr1 exit x\n", "\nr1 gone\n"] {
+            assert!(
+                End::split(unreported.as_bytes(), "r1").is_none(),
+                "{unreported}"
+            );
+        }
+    }
+
+    #[test]
+    fn instance_exec_without_a_report_is_no_known_status() {
+        let (incus, ran) = restricted_guest();
+        incus.on_exec(move |_, argv| {
+            ran.lock().unwrap().push(argv.to_vec());
+            ExecReply {
+                stdout: format!("{WORKSPACE}\n{WORKSPACE}\n").into(),
+                ..ExecReply::default()
+            }
+        });
+        let error = run_in(&incus, &order(910_005, "true")).unwrap_err();
+        assert_eq!(error.code(), error_code::FAILED);
+        assert!(error.message().contains("it may have run"), "{error}");
+    }
+
+    /// Incus never connects the command, which therefore never gets its input.
+    #[test]
+    fn instance_exec_a_stalled_handshake_is_a_failed_launch_and_no_timeout() {
+        let (incus, ran) = restricted_guest();
+        incus.mute_next_exec("/usr/bin/systemd-run");
+        let error = run_in(&incus, &order(910_006, "synthetic-command")).unwrap_err();
+        assert_eq!(error.code(), error_code::FAILED);
+        assert!(error.message().contains("nothing ran"), "{error}");
+        assert!(error.details().is_none());
+        assert_eq!(ran.lock().unwrap().len(), 2, "there is nothing to stop");
+        assert!(
+            !incus
+                .exec_stdins()
+                .iter()
+                .any(|(_, _, stdin)| stdin == b"synthetic-command")
+        );
+    }
+
+    /// The command got its input and Incus never says how it ended, nor that it did.
+    #[test]
+    fn instance_exec_lost_contact_is_an_unknown_outcome_and_no_timeout() {
+        let (incus, ran) = restricted_guest();
+        incus.timeout_next_exec("/usr/bin/systemd-run");
+        let mut wanted = order(910_007, "true");
+        wanted.timeout_seconds = 1;
+        let error = run_in(&incus, &wanted).unwrap_err();
+        assert_eq!(error.code(), error_code::FAILED);
+        assert!(error.message().contains("may still run"), "{error}");
+        assert_eq!(ran.lock().unwrap().last().unwrap()[0], "/usr/bin/systemctl");
+    }
+
+    /// A cancel is answered, and the Instance free, only after the command's scope has stopped.
+    #[test]
+    fn instance_exec_cancel_holds_the_instance_until_the_command_is_gone() {
+        const ID: u64 = 910_008;
+        let (incus, _) = restricted_guest();
+        let cancel = Arc::new(OutputCancel::default());
+        let stops = Arc::new(Mutex::new(Vec::new()));
+        let (signal, seen) = (Arc::clone(&cancel), Arc::clone(&stops));
+        incus.on_exec(move |_, argv| {
+            match argv[0].as_str() {
+                // The cancel arrives while the command runs.
+                "/usr/bin/systemd-run" => signal.cancel(),
+                "/usr/bin/systemctl" => {
+                    // A command that ignores SIGTERM takes its grace.
+                    std::thread::sleep(Duration::from_millis(200));
+                    let held = instance_lock::try_hold(ID).is_none();
+                    seen.lock().unwrap().push((argv.to_vec(), held));
+                }
+                _ => {}
+            }
+            ExecReply {
+                stdout: format!("{WORKSPACE}\n{WORKSPACE}\n").into(),
+                ..ExecReply::default()
+            }
+        });
+        let wanted = order(i64::try_from(ID).unwrap(), "trap '' TERM; sleep 60");
+        let error = run_with(&incus, &wanted, &cancel).unwrap_err();
+        assert_eq!(error.code(), rpc::CANCELLED);
+        let stops = stops.lock().unwrap();
+        // The last stop came after the exec itself had ended.
+        assert!(
+            stops.len() >= 2 && stops.iter().all(|(_, held)| *held),
+            "{stops:?}"
+        );
+        assert!(instance_lock::try_hold(ID).is_some());
+    }
+
+    /// A cancel whose command cannot be stopped is no finished cancel.
+    #[test]
+    fn instance_exec_cancel_that_cannot_stop_the_command_says_so() {
+        let (incus, _) = restricted_guest();
+        let cancel = Arc::new(OutputCancel::default());
+        let signal = Arc::clone(&cancel);
+        incus.on_exec(move |_, argv| {
+            if argv[0] == "/usr/bin/systemd-run" {
+                signal.cancel();
+            }
+            ExecReply {
+                code: i64::from(argv[0] == "/usr/bin/systemctl"),
+                stdout: format!("{WORKSPACE}\n{WORKSPACE}\n").into(),
+                stderr: Vec::new(),
+            }
+        });
+        let error = run_with(&incus, &order(910_009, "true"), &cancel).unwrap_err();
+        assert_eq!(error.code(), error_code::FAILED);
+        assert!(error.message().contains("may still run"), "{error}");
     }
 
     #[test]
@@ -524,6 +826,14 @@ mod tests {
         // More than the tail but all of it read.
         let (text, truncated) = tail(&[b"start".as_slice(), &fits].concat());
         assert_eq!((text.len(), truncated), (OUTPUT_BYTES, true));
+
+        // Redaction shrinks the output to less than the tail, which held more all the same.
+        let line = format!("API_SECRET={}\n", "s".repeat(90));
+        let (text, truncated) = tail(line.repeat(400).as_bytes());
+        assert!(truncated && text.len() < OUTPUT_BYTES && !text.contains("sss"));
+        // The exact limit is no overflow, also when it shrinks.
+        let exact = &line.repeat(400).into_bytes()[..OUTPUT_BYTES];
+        assert!(!tail(exact).1);
 
         // The read starts inside a token, and redaction shrinks the rest to less than the tail.
         let line = format!("API_SECRET={}\n", "s".repeat(1000));
@@ -546,13 +856,17 @@ mod tests {
 
     /// Runs the order's argv here as the container would after `runuser` and `env`, from `setpriv`.
     fn supervised(seconds: u32, command: &str) -> std::process::Child {
-        let argv = argv(seconds, "/nonexistent/runtime.sh");
+        let argv = argv("r1", seconds, "/nonexistent/runtime.sh");
         let from = argv
             .iter()
             .position(|arg| arg == "/usr/bin/setpriv")
             .unwrap();
-        let mut child = Command::new(&argv[from])
-            .args(&argv[from + 1..])
+        spawn(&argv[from..], command)
+    }
+
+    fn spawn(argv: &[String], command: &str) -> std::process::Child {
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -563,40 +877,108 @@ mod tests {
         child
     }
 
-    #[test]
-    fn instance_exec_launcher_keeps_the_outputs_apart_and_ends_stragglers() {
-        let started = Instant::now();
-        let done = supervised(
-            30,
-            "echo out\necho err >&2\nif read -r _; then echo stdin; fi\nsleep 60 &\nexit 7",
-        )
-        .wait_with_output()
-        .unwrap();
-        // The straggler holds both outputs open, so their end shows it is gone.
-        assert!(started.elapsed() < Duration::from_secs(20));
-        assert_eq!(done.status.code(), Some(7));
-        assert_eq!(
-            (done.stdout, done.stderr),
-            (b"out\n".to_vec(), b"err\n".to_vec())
-        );
+    /// How a supervised command ended, with its outputs.
+    fn end_of(child: std::process::Child) -> (Option<i32>, String, String) {
+        let done = child.wait_with_output().unwrap();
+        let end = End::split(&done.stderr, "r1").expect("a report");
+        let text = |raw: &[u8]| String::from_utf8(raw.to_vec()).unwrap();
+        (end.exit_code, text(&done.stdout), text(end.stderr))
     }
 
     #[test]
-    fn instance_exec_launcher_stops_a_command_at_its_limit_and_when_its_parent_ends() {
-        let timed = supervised(1, "echo begun; sleep 60")
-            .wait_with_output()
-            .unwrap();
-        assert_eq!(timed.status.code(), Some(124));
-        assert_eq!(timed.stdout, b"begun\n");
+    fn instance_exec_launcher_keeps_the_outputs_apart_and_ends_stragglers() {
+        let started = Instant::now();
+        let done = end_of(supervised(
+            30,
+            "echo out\necho err >&2\nif read -r _; then echo stdin; fi\nsleep 60 &\nexit 7",
+        ));
+        // The straggler holds both outputs open, so their end shows it is gone.
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(done, (Some(7), "out\n".into(), "err\n".into()));
+    }
 
+    #[test]
+    fn instance_exec_launcher_reports_the_limit_apart_from_the_commands_own_status() {
+        for (command, code) in [
+            ("exit 124", 124),
+            ("exit 137", 137),
+            ("kill -KILL $$", 137),
+            ("exit 0", 0),
+        ] {
+            assert_eq!(end_of(supervised(30, command)).0, Some(code), "{command}");
+        }
+        // Also for a command that uses the time to end that SIGTERM leaves it.
+        for command in [
+            "echo begun; sleep 60",
+            "trap 'sleep 0.3; echo cleaned; exit 0' TERM; echo begun; sleep 60 & wait",
+        ] {
+            let (code, stdout, _) = end_of(supervised(1, command));
+            assert_eq!(code, None, "{command}");
+            assert!(stdout.starts_with("begun\n"));
+            assert_eq!(stdout.contains("cleaned"), command.contains("cleaned"));
+        }
+    }
+
+    #[test]
+    fn instance_exec_launcher_ends_with_its_parent() {
         // What the kernel sends once `runuser` is gone.
         let ended = supervised(30, "echo begun; sleep 60");
         std::thread::sleep(Duration::from_millis(500));
         let started = Instant::now();
         // SAFETY: signals this test's own child, which has not been waited for.
         unsafe { libc::kill(i32::try_from(ended.id()).unwrap(), libc::SIGTERM) };
-        let ended = ended.wait_with_output().unwrap();
+        let _ = ended.wait_with_output().unwrap();
         assert!(started.elapsed() < Duration::from_secs(20));
-        assert_ne!(ended.status.code(), Some(0));
+    }
+
+    /// The whole launch and stop as the container runs them. After the stop, nothing the command started writes any more,
+    /// whether it ignores `SIGTERM`, left the session or runs as root.
+    #[test]
+    #[ignore = "needs passwordless sudo, a systemd machine and the user agent"]
+    fn instance_exec_scope_stops_everything_a_cancelled_command_started() {
+        std::thread::scope(|cases| {
+            for wrap in [
+                (|writer| writer) as fn(String) -> String,
+                |writer| format!("setsid bash -c \"{writer}\" & wait"),
+                |writer| format!("sudo -n bash -c \"{writer}\""),
+            ] {
+                cases.spawn(move || stops_after_a_cancel(wrap));
+            }
+        });
+    }
+
+    /// Runs a writer that ignores `SIGTERM` inside `wrap`, cancels it and shows that it stopped.
+    fn stops_after_a_cancel(wrap: fn(String) -> String) {
+        let sudo = |argv: Vec<String>| [vec!["/usr/bin/sudo".into(), "-n".into()], argv].concat();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("written");
+        std::fs::write(&file, "").unwrap();
+        for path in [dir.path(), &file] {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o777);
+            std::fs::set_permissions(path, mode).unwrap();
+        }
+        let command = wrap(format!(
+            "trap '' TERM; while :; do echo x >> '{}'; sleep 0.05; done",
+            file.display()
+        ));
+        let size = || std::fs::metadata(&file).unwrap().len();
+        let run = uuid::Uuid::new_v4().simple().to_string();
+        let mut child = spawn(&sudo(argv(&run, 60, "/nonexistent/runtime.sh")), &command);
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(size() > 0, "{command} never wrote");
+        // As Incus does for a cancel: only its own child is killed, which is `runuser`.
+        let killed = Command::new("/usr/bin/sudo")
+            .args(["-n", "/usr/bin/pkill", "-KILL", "-f"])
+            .arg(format!("^/usr/sbin/runuser .* {run} "))
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        let stop = sudo(stop_argv(&run));
+        let stopped = Command::new(&stop[0]).args(&stop[1..]).status().unwrap();
+        assert!(matches!(stopped.code(), Some(0 | 5)), "{stopped}");
+        let at_stop = size();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(size(), at_stop, "{command} still writes");
+        let _ = child.wait();
     }
 }

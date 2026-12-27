@@ -103,7 +103,7 @@ pub use instance::{
 };
 pub use instance_profiles::instance_profiles_ensure;
 pub use instance_profiles::Input as ProfilesRequest;
-pub use local::{Local, LocalCommand, OutputCancel};
+pub use local::{ExecFailure, Local, LocalCommand, OutputCancel};
 pub use network::network_ensure;
 pub use network::Input as NetworkRequest;
 pub use pool::{
@@ -159,9 +159,6 @@ pub const OPERATION_GONE: &str = "incus.operation_gone";
 
 /// The Incus daemon's own socket when the input names none.
 pub const DEFAULT_SOCKET: &str = "/var/lib/incus/unix.socket";
-
-/// The code of a call or command that did not end by its deadline.
-pub const OPERATION_TIMEOUT: &str = api::TIMEOUT;
 
 /// A project, pool, instance, volume, snapshot, ACL or device name: one URL path part, never `.`, `..` or a separator.
 pub(crate) static NAME: LazyLock<Regex> =

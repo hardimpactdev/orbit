@@ -16,13 +16,13 @@ pub const DEFAULT_TIMEOUT_SECONDS: u32 = 600;
 pub const MAX_TIMEOUT_SECONDS: u32 = 3600;
 /// How long a command that ran out of time may take to end after `SIGTERM`, before `SIGKILL`.
 pub const KILL_AFTER_SECONDS: u32 = 10;
-/// What an order may take beside its command: the wait for the Instance, the checks before the launch, the kill and the
-/// exec's own margin.
-pub const MARGIN: Duration = Duration::from_secs(120);
+/// What an order may take beside its command: the wait for the Instance, the checks and the launch, the kill, and the
+/// wait until everything the command started is gone.
+pub const MARGIN: Duration = Duration::from_secs(240);
 
 /// The codes an `instance.exec` fails with.
 pub mod error_code {
-    /// The command could not be started, or its outcome is unknown. It may have run.
+    /// The command could not be started, or its outcome is unknown. The message says which.
     pub const FAILED: &str = "instance.exec_failed";
     /// The command ran out of time and was killed. The failure's details hold its [`Executed`](super::Executed).
     pub const TIMEOUT: &str = "instance.exec_timeout";

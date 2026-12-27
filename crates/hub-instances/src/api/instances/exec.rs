@@ -173,7 +173,7 @@ mod tests {
     fn executed(exit_code: Option<i32>, timed_out: bool) -> Value {
         json!({
             "exit_code": exit_code, "timed_out": timed_out, "truncated": false, "duration_ms": 12,
-            "stdout": "API_SECRET=synthetic", "stderr": "",
+            "stdout": "API_SECRET=synthetic\n[KEY] => synthetic", "stderr": "Basic YTpi",
         })
     }
 
@@ -272,7 +272,8 @@ mod tests {
         let op = finished(&s, id).await;
         assert_eq!(op["status"], "succeeded", "{op}");
         let mut result = executed(Some(7), false);
-        result["stdout"] = json!("API_SECRET=[REDACTED]");
+        result["stdout"] = json!("API_SECRET=[REDACTED]\n[KEY] => [REDACTED]");
+        result["stderr"] = json!("Basic [REDACTED]");
         assert_eq!(op["result"], result);
 
         let runs = s.bus.agent().unwrap().runs();
@@ -313,7 +314,11 @@ mod tests {
         assert_eq!(op["status"], "failed", "{op}");
         assert_eq!(op["error_code"], error_code::TIMEOUT);
         assert_eq!(op["result"]["timed_out"], true, "{op}");
-        assert_eq!(op["result"]["stdout"], "API_SECRET=[REDACTED]");
+        assert_eq!(
+            op["result"]["stdout"],
+            "API_SECRET=[REDACTED]\n[KEY] => [REDACTED]"
+        );
+        assert_eq!(op["result"]["stderr"], "Basic [REDACTED]");
     }
 
     #[laravel::test(app = hub)]

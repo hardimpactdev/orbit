@@ -20,11 +20,11 @@ curl -s -X POST "$HUB/api/v1/instances/42/exec" \
   - `command`: a Bash script of at most 16 KiB. It runs with `bash -e`, so it stops at its first failing command. Its standard input is empty.
   - `cwd`: a folder relative to the workspace, `.` by default. It cannot leave the workspace, also not through a link.
   - `timeout_seconds`: 1 to 3600, 600 by default.
-- **Execution (`instance.exec`)**: The Hub sends the command in a sealed order. `orbit-agent` checks that Incus marks the container as restricted, then runs the command through Incus as `agent`, with the runtime's `PATH` and no model key or other Orbit secret. Processes the command leaves running in its process group end with it.
+- **Execution (`instance.exec`)**: The Hub sends the command in a sealed order. `orbit-agent` checks that Incus marks the container as restricted, then runs the command through Incus as `agent`, with the runtime's `PATH` and no model key or other Orbit secret. It runs in a systemd scope of its own: everything it started ends with it, also what it put in the background.
 - **Result**: Poll [`operation:show`](/api/operation/show). Its `result` holds `exit_code`, `timed_out`, `stdout`, `stderr`, `truncated` and `duration_ms`. Each output keeps its last 32 KiB, with recognized credentials redacted.
   - A command that ends by itself gives a `succeeded` Operation, whatever its `exit_code`.
   - A command that runs out of time gets `SIGTERM`, then `SIGKILL` after 10 seconds. The Operation is `failed` with `instance.exec_timeout`, and `result` holds the output so far with `exit_code` `null`.
-- **Cancel**: [`operation:cancel`](/api/operation/cancel) ends the command the same way. The Operation becomes `cancelled` and keeps no output.
+- **Cancel**: [`operation:cancel`](/api/operation/cancel) ends the command the same way. The Operation stays `running`, and holds the Instance, until nothing of the command is left. Then it becomes `cancelled` and keeps no output. If the node cannot confirm that the command stopped, the Operation is `failed` with `instance.exec_failed` instead.
 - **Retry**: Send an `Idempotency-Key`. A repeated request returns the first Operation and never runs the command again. A new run needs a new key.
 - **Privacy**: The Operation and its activity never hold the command. The Operation keeps its SHA-256 digest (`command_sha256`) and length (`command_bytes`). Redaction finds known credential shapes only, so do not print secrets.
 
@@ -54,7 +54,7 @@ A `failed` Operation has one of these codes in `error_code`:
 | Code | Meaning | Did the command run? |
 | --- | --- | --- |
 | `instance.exec_timeout` | The command ran out of time and was killed. | Yes |
-| `instance.exec_failed` | The command could not be started, or the connection to it was lost. The message says which. | Maybe |
+| `instance.exec_failed` | The command could not be started, or contact with it was lost and its outcome is unknown. The message says whether nothing ran, and whether it may still run. | Maybe |
 | `instance.exec_interrupted` | `orbit-agent` stopped while the command ran. | Yes, in part or whole |
 | `instance.restricted_required` | Incus does not mark the container as restricted. | No |
 | `operation.target_busy` | Another order held the Instance on its node. | No |

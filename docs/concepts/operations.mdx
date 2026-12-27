@@ -78,7 +78,7 @@ For each step of an Operation, the Hub sends one whole-action order to the targe
 | 13 minutes 30 seconds (`prepare`) or 18 minutes 30 seconds (`deliver`) | `macos.ios_delivery` (10 minutes to prepare or 15 minutes to deliver, plus 3 minutes for cleanup and 30 seconds for delivery of the order) |
 | 15 minutes plus 5 per database and login | `database.create`, `database.register`, `database.test_clean`, `database.destroy` |
 | 30 minutes | `node.setup`, `role.add`, `role.remove`, `node.converge`, `tool.*`, `project.source`, `instance.rollback`, `instance.transfer_restore`, `process.install_instance_definitions` |
-| The command's `timeout_seconds` plus 2 minutes 30 seconds | `instance.exec` |
+| The command's `timeout_seconds` plus 4 minutes 30 seconds | `instance.exec` |
 | 90 minutes | `instance.create`, `instance.setup`, `instance.deploy`, `instance.destroy` (each runs a step list: up to 900 seconds a step and 3,600 seconds a list) |
 | 2 hours | `instance.transfer_export`, `instance.transfer_import` |
 

@@ -211,11 +211,11 @@ fn patterns() -> &'static Patterns {
             bearer: compile(
                 r#"(?i-u)\bBearer\s+(?:"[^"]*"|'[^']*'|[A-Za-z0-9][A-Za-z0-9._\-+/=]{7,})"#,
             ),
-            basic: compile(r"(?i-u)\b(Basic\s+)([A-Za-z0-9+/_-]{8,})={0,2}"),
+            basic: compile(r"(?i-u)\b(Basic\s+)([A-Za-z0-9+/_-]{2,})={0,2}"),
             // PHP's `print_r`, `var_dump` and array source: a quoted or bracketed key, `=>`, then the rest of the line
             // or, for `var_dump`, the typed value on the next one.
             arrow: compile(&format!(
-                r#"(?i-u)((?:\[\s*["']?|["'])(?:{PREFIX}*AUTHORIZATION|PHP_AUTH_PW|{keys})(?:["']?\s*\]|["'])[ \t]*=>[ \t]*)(?:\r?\n[ \t]*(?:string|int|float)\([^)\r\n]*\)[ \t]*)?(?:\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s][^\r\n]*|)"#
+                r#"(?i-u)((?:\[\s*["']?|["'])(?:{PREFIX}*AUTHORIZATION|PHP_AUTH_PW|KEYS?|{keys})(?:["']?\s*\]|["'])[ \t]*=>[ \t]*)(?:\r?\n[ \t]*(?:string|int|float)\([^)\r\n]*\)[ \t]*)?(?:\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s][^\r\n]*|)"#
             )),
             env: compile(&format!(
                 r#"(?i-u)\b({keys})\s*=\s*(?:"[^"]*"|'[^']*'|[^\s&#]+)"#
@@ -484,7 +484,10 @@ fn is_basic_login(encoded: &[u8]) -> bool {
             decoded.push(byte);
         }
     }
-    decoded.contains(&b':')
+    // Bits left over from the last byte are zero in valid base64, which few words are.
+    let whole = held < 6 && bits & ((1 << held) - 1) == 0;
+    whole
+        && decoded.contains(&b':')
         && std::str::from_utf8(&decoded).is_ok_and(|text| !text.chars().any(char::is_control))
 }
 
@@ -734,6 +737,10 @@ mod credential_tests {
                 "[\"DB_PASSWORD\"]=>\n  string(6) \"s3cr3t\"\n  [\"name\"]=>",
                 "[\"DB_PASSWORD\"]=>[REDACTED]\n  [\"name\"]=>",
             ),
+            (
+                "[KEY] => synthetic-value\n['key'] => synthetic\n[name] => web",
+                "[KEY] => [REDACTED]\n['key'] => [REDACTED]\n[name] => web",
+            ),
             // An empty value never takes the next line with it.
             (
                 "[API_TOKEN] => \n[APP_ENV] => local",
@@ -753,7 +760,20 @@ mod credential_tests {
             redact_credentials("sent Basic dXNlcjpzeW50aGV0aWMtcGFzcw== ok"),
             "sent Basic [REDACTED] ok"
         );
-        for prose in ["Basic authentication required", "basic instructions follow"] {
+        // `a:b`, `a:bc` and `a:`
+        for login in ["YTpi", "YTpiYw==", "YTpiYw", "YTo="] {
+            assert_eq!(
+                redact_credentials(&format!("Basic {login}, next")),
+                "Basic [REDACTED], next",
+                "{login}"
+            );
+        }
+        for prose in [
+            "Basic authentication required",
+            "basic instructions follow",
+            "Basic auth, basic plan: free, Basic usage of the tool",
+            "key=value [name] => web",
+        ] {
             assert_eq!(redact_credentials(prose), prose);
         }
     }

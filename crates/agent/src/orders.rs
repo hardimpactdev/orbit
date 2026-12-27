@@ -425,13 +425,13 @@ mod tests {
     fn finalized_instance_exec_redacts_success_and_timeout_details() {
         let executed = json!({
             "exit_code": null, "timed_out": true, "truncated": false, "duration_ms": 1000,
-            "stdout": "API_SECRET=synthetic\n[DB_PASSWORD] => synthetic",
-            "stderr": "Authorization: Bearer synthetic-value",
+            "stdout": "API_SECRET=synthetic\n[DB_PASSWORD] => synthetic\n[KEY] => synthetic-value",
+            "stderr": "Authorization: Bearer synthetic-value\nsent Basic YTpi and Basic YTpiYw==",
         });
         let clean = json!({
             "exit_code": null, "timed_out": true, "truncated": false, "duration_ms": 1000,
-            "stdout": "API_SECRET=[REDACTED]\n[DB_PASSWORD] => [REDACTED]",
-            "stderr": "Authorization: [REDACTED]",
+            "stdout": "API_SECRET=[REDACTED]\n[DB_PASSWORD] => [REDACTED]\n[KEY] => [REDACTED]",
+            "stderr": "Authorization: [REDACTED]\nsent Basic [REDACTED] and Basic [REDACTED]",
         });
         let id = uuid::Uuid::new_v4();
         let done = finalize(id, action::INSTANCE_EXEC, Ok(executed.clone()));
@@ -447,6 +447,14 @@ mod tests {
         assert!(!failed.ok);
         assert_eq!(failed.error_code.as_deref(), Some("instance.exec_timeout"));
         assert_eq!(failed.output, clean);
+        // The journal answers a resent order with the same clean text.
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        journal.put("op.1", action::INSTANCE_EXEC, &failed).unwrap();
+        assert_eq!(
+            journal.recall("op.1", action::INSTANCE_EXEC).unwrap(),
+            Recall::Answer(failed.clone())
+        );
         assert!(!failed.error.unwrap().contains("synthetic"));
     }
 
