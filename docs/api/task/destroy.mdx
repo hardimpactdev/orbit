@@ -19,6 +19,10 @@ curl -s -X DELETE "$HUB/api/v1/tasks/2"
 - **Reservation.** A null `instance_id` does not prove a task is unreserved. A reserved todo task refuses deletion with `409 tasks.provisioning`. Use [task:cancel](/api/task/cancel) to stop it. A top-level backlog task also takes cancellation instead of deletion.
 - **Dependencies.** After commit, Orbit emits `task.deleted` and rechecks waiting tasks. Dependants retain the deleted ID with a null status and show `blocker_ended`. Remove or replace the missing ID with [task:update](/api/task/update). Reuse of that ID cannot satisfy the dependency.
 
+## Flow
+
+<div className="flow-at" data-chart="task/destroy"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

@@ -39,6 +39,10 @@ Each agent carries its `turns`:
 - **Turns**: Each agent has `turns`, the provider instance, model and effort of every turn the Hub sent, oldest first. A turn keeps the selection it was sent with: a later [`task:model-set`](/api/task/model-set) or Project default change never rewrites it. A `refused` turn is the exception: when you send its `request_id` and prompt again, the retry replaces its selection with the one that is effective then, and the same record goes back through `pending` to `accepted` (see [Turn records and retries](/api/task/model-set#turn-records-and-retries)).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-agent-list` when `tasks` is enabled.
 
+## Flow
+
+<div className="flow-at" data-chart="task/agent-list"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

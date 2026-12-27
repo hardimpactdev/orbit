@@ -73,6 +73,8 @@ A run that Conn stopped, such as one a Conn Server restart cut off and continued
 
 A task that waits for a retry stays in its status, keeps its Instance and does not need attention. After the third retry fails, Orbit flags `turn_failed` and the idle task can park. Use [task:start](/api/task/start) to continue. Only a turn that ends well gives the task new automatic retries: a start or a wake alone does not. [task:insights](/api/task/task-insights#turn-failures) reports the reasons, retries and recoveries.
 
+<div className="flow-at" data-chart="task/turn-failure"></div>
+
 ### Wait for other tasks
 
 A task that builds on another task's work waits for it with `blocked_by`: a list of top-level task IDs, from any Project, set with [`task:create`](/api/task/create) or [`task:update`](/api/task/update). [`task:show`](/api/task/show) and [`task:list`](/api/task/list) return the list with each blocker's current status. A blocker is done only when it is `completed`, which needs a confirmed merge of its pull request. Orbit refuses with `422 validation_failed` a list that names the task itself, a subtask, an unknown task, an ID twice, or a task that already waits for this one, directly or through other tasks. An update replaces the whole list, and an empty list clears it. Changing `blocked_by` never changes the brief or its review.
@@ -110,7 +112,7 @@ The new commit still needs its own green CI, and the pull request keeps its draf
 
 A commit someone pushed on GitHub does not reach the task Instance. A later repair in that Instance starts from its own last delivery, and Orbit refuses to publish one that does not contain the pull request's head.
 
-<div className="flow-at" data-chart="task/lifecycle"></div>
+<div className="flow-at" data-chart="task/review"></div>
 
 ### The task instance lives until the pull request merges
 
@@ -249,6 +251,8 @@ The reviewer sees verified results by ID beside the Project result. [Task eviden
 
 When an older task is still open, Orbit converts a complete list of command deliverables into objectives once. It preserves the IDs, descriptions as titles, order, commands and working directories. Pending repairs continue on the task. The implementer and reviewer receive the repair’s review criteria in order. A check in progress stays linked to its delivery, and a rejection or approval stays linked to its original review receipt. If conversion would lose a check, including a command on a pending repair, Orbit blocks start or flags active work for attention and blocks checks, publication and merge. A late review cannot lift that hold. Archived groups, receipts and checks remain readable.
 
+<div className="flow-at" data-chart="task/check"></div>
+
 ### Receipts
 
 Each fixup, correction or conflict round gets a fresh reviewer conversation. Retries within the round keep that conversation. The reviewer uses `orbit_review_read` to inspect changed files and patches for the task, round and any repair since a rejection or since the approval of a head whose CI failed. It can also find any tracked file by name or text, including files the change does not touch, and read a file from the candidate or from one of those bases. A first review traces callers and consumers before its verdict. A repair review uses them only to check the repair. Shell commands, writes, Git changes and delegation are disabled. The reviewer submits a verdict with `orbit_review_receipt`. Conn checks the active handoff and exact checkout `HEAD`. If read-only access is unsupported, the task flags `turn_failed`. A temporary Agent outage keeps the pending turn for retry.
@@ -279,6 +283,8 @@ If uncommitted paths or the receipt are all that is wrong, the same agent gets o
 All defects of a handoff share that one correction: uncommitted paths, the receipt and an [objective command](#checks-before-review) that fails on the delivered commit. For a failed objective, the same agent fixes the work and delivers a new commit. If the correction was already spent, the task flags `check_failed` instead. A restart, a wake, `task:start`, a retry or the repair of a failed Project check does not allow another. If a correction of paths or the receipt stalls or fails, a retry resumes that handoff only and does not ask for the task's work again. A retry of an objective's correction continues the work. The handoff after a passed check, or a new round, has its own.
 
 Orbit sends no correction when it cannot safely ask for one, and flags `unsaved_work` at once. This happens when another branch or a detached `HEAD` is checked out, when a merge has unresolved conflicts or the Instance's Conn Server cannot rule that out yet, when a checkout cannot be read, when another repository inside the checkout, such as a submodule, holds work, when there are more than 100 paths or 16 KiB of names, or when a name looks like a credential. Interactive edits before Finish are exempt.
+
+<div className="flow-at" data-chart="task/deliver"></div>
 
 ### What to put in a task brief
 

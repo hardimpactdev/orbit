@@ -1,0 +1,45 @@
+sequenceDiagram
+  %% kind: tasks.check
+  %% internal: `tasks.check` is the Hub-internal Operation that verifies a delivered candidate commit, runs the configured Project `task_check`, and executes saved objective commands in position order before independent review
+  autonumber
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane I icon=server pill=instance tone=amber
+  participant G as Hub<br/>tasks extension
+  participant D as Database<br/>task records
+  participant I as Task Instance<br/>Conn Server · agents
+  G->>I: tasks.check · verify clean branch and candidate<br/>run Project task_check if configured
+  %%> What it does:
+  %%> - Recovery preflight only verifies the checkout. Verify the clean checkout, branch, commit and any merge ancestry. Run the Project check if configured. Keep its own exit code and report.
+  loop While checks pass, take saved commands in position order, including checked items
+    I->>I: Resolve the directory inside the workspace and run or reuse a verified command
+    %%> What it does:
+    %%> - Skip notes. Reject symlink escapes. Check for checkout drift between commands and at the end. Stop at the first failure, including a failed Project check. Keep Project timings on objective failure. In the same physical directory, reuse an identical command or equivalent standalone root task script with zero seconds and a coverage note.
+    %%> - A failing objective fails tasks.check even without a Project command. A timeout, launch error or incomplete or inconsistent evidence cannot pass.
+  end
+  I-->>G: Project result and ordered results through the first failure
+  G->>D: Save check metadata and objective results once<br/>ID · status · exit code · bounded redacted output · seconds
+  %%> What it does:
+  %%> - When a Hub restart interrupts `tasks.check`, recovery of a pending check reuses the first Operation's `instance.check` order ID, even across repeated restarts. The Agent finishes the running check or returns its journaled result. An interrupted Operation alone does not cancel the order. Keep raw logs out of the report.
+  alt Missing, duplicate or unknown result
+    G->>D: Record a check error and flag check_failed
+  else Project report declares a setup failure
+    G->>D: Keep the check for setup recovery<br/>no repair turn
+  else Second consecutive failure on the same commit, three failed Project repairs, or an objective failure after the handoff's correction
+    G->>D: Flag check_failed and stop<br/>keep the Instance and all its work · park
+    %%> What it does:
+    %%> - `task:start` gives the same worker a new turn with the failure. After an objective failure it gives back neither the correction nor any Project repair. After a Project failure or a refusal the count of Project repairs starts again.
+  else Project check failed
+    G->>I: Repair turn with the redacted output tail
+    %%> What it does:
+    %%> - Include the commit, exit code and named Project steps when available. Start no review. At most three in a row.
+  else objective failed
+    G->>D: Save the handoff's one correction as sent
+    G->>I: Same conversation<br/>failed objective ID · exit code · redacted output tail · IDs not run
+    %%> What it does:
+    %%> - The correction is the one that uncommitted work and receipt defects share (see `task/deliver`). A handoff that already had it stops as above. It asks the worker to fix the objective, commit and deliver again. No command runs again before that. When a stall or a failed turn interrupts it, a retry continues the work in the same conversation and the correction stays spent.
+    %%> - An objective command that passes but leaves the checkout changed counts as a failed objective.
+    %%> - Project repairs and the correction are separate budgets: neither spends or resets the other. A setup recovery spends neither.
+  else Check passed
+    Note over G,I: Checked commit advances to publication and independent review<br/>see task/review and task/publish-and-merge
+  end
