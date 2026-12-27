@@ -7,8 +7,8 @@ use laravel::db::Transaction;
 
 use super::{Result, hub_rename};
 
-/// The migration's name. A Hub binary that does not hold it cannot find the records it renames.
-pub const MIGRATION: &str = "2026_12_26_120000_hub_release_names";
+/// The last migration that renamed what the Hub reads. A Hub binary that does not hold it cannot read this Hub's database.
+pub const MIGRATION: &str = "2026_12_27_130000_scaleset_macos_agent_slot";
 
 /// The tables, index, columns and trigger under their present names.
 const SCHEMA: [&str; 11] = [

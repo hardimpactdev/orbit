@@ -695,3 +695,64 @@ fn ledger_reconciles_monotonically_reserves_in_flight_and_pins_missing_reset() {
             .is_ok()
     );
 }
+
+/// A server that takes the connection and never answers is given up after the idle limit, long before the limit of the
+/// whole request. The Hub's own transport is tested where it downloads (`orbit-hub-projects`, `release/assets.rs`).
+#[tokio::test]
+async fn a_silent_server_ends_at_the_idle_limit_not_at_the_request_timeout() {
+    use std::time::{Duration, Instant};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/asset", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            open.push(stream);
+        }
+    });
+    let started = Instant::now();
+    let error = GitHubApi::standalone()
+        .send(
+            RequestSpec::new("test", Method::GET, url.as_str())
+                .timeout(Duration::from_secs(600))
+                .idle_timeout(Duration::from_millis(200)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error, ApiError::Transport { timeout: true });
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// A proxy's error page is larger than the answer the caller allows for. It stays an answer with its status, cut
+/// short, while an oversized success is still refused.
+#[tokio::test]
+async fn an_error_page_over_the_body_limit_keeps_its_status() {
+    let app = Router::new().route(
+        "/{status}",
+        get(
+            async |axum::extract::Path(status): axum::extract::Path<u16>| {
+                (StatusCode::from_u16(status).unwrap(), "x".repeat(100_000))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let send = async |status: u16| {
+        GitHubApi::standalone()
+            .send(RequestSpec::new("test", Method::GET, format!("{api}/{status}")).body_limit(512))
+            .await
+    };
+    for status in [302, 404, 502, 503] {
+        let answer = send(status).await.unwrap();
+        assert_eq!(answer.status().as_u16(), status);
+        assert_eq!(
+            answer.into_body().len(),
+            crate::ledger::SECONDARY_LIMIT_BODY
+        );
+    }
+    assert_eq!(
+        send(200).await.unwrap_err(),
+        ApiError::BodyTooLarge { limit: 512 }
+    );
+}

@@ -392,6 +392,11 @@ pub trait Resources: Send + Sync + 'static {
     ) -> BoxFuture<'a, HostResult<Option<bool>>>;
 
     fn hub_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
+    fn hub_release_rolled_out<'a>(
+        &'a self,
+        project: i64,
+        commit: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>>;
 
     fn github_runner_registration<'a>(
         &'a self,
@@ -621,6 +626,14 @@ impl<S: Resources> Host for HubHost<S> {
 
     fn hub_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
         self.resources.hub_release_projects()
+    }
+
+    fn hub_release_rolled_out<'a>(
+        &'a self,
+        project: i64,
+        commit: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        self.resources.hub_release_rolled_out(project, commit)
     }
 
     fn recent_settled_deployments(

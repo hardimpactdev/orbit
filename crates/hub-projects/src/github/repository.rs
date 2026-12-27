@@ -9,7 +9,7 @@ use laravel::http::client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Credentials, GitHubError, Result, TokenError, ok_json, request, send, send_for_token};
+use super::{Credentials, GitHubError, Result, TokenError, request, send_for_token, token_json};
 
 /// A repository on github.com: owner and name, each GitHub's own characters only, so they go into a path as they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,14 +137,14 @@ pub(super) async fn installation_with_slug(
     if response.status() == 404 {
         return Err(GitHubError::NotInstalled.into());
     }
-    let installation = ok_json(&response)?;
+    let installation = token_json(&response)?;
     if installation["suspended_at"].is_string() {
         return Err(GitHubError::NotInstalled.into());
     }
     let id = installation["id"]
         .as_i64()
         .filter(|id| *id > 0)
-        .ok_or(GitHubError::Unavailable)?;
+        .ok_or(TokenError::Refused)?;
     let slug = installation["app_slug"]
         .as_str()
         .filter(|slug| {
@@ -163,12 +163,23 @@ pub async fn repository_read_token(
     repository: &Repository,
     permissions: &[&str],
 ) -> Result<String> {
+    Ok(mint_read_token(api, credentials, installation, repository, permissions).await?)
+}
+
+/// [`repository_read_token`], saying whether another try can help.
+pub(super) async fn mint_read_token(
+    api: &str,
+    credentials: &Credentials,
+    installation: i64,
+    repository: &Repository,
+    permissions: &[&str],
+) -> std::result::Result<String, TokenError> {
     let jwt = credentials.jwt()?;
     let grants: serde_json::Map<String, Value> = permissions
         .iter()
         .map(|name| ((*name).to_owned(), json!("read")))
         .collect();
-    let response = send(
+    let response = send_for_token(
         request(
             client::reqwest::Method::POST,
             api,
@@ -178,7 +189,8 @@ pub async fn repository_read_token(
         .json(json!({"repositories": [repository.name], "permissions": grants})),
     )
     .await?;
-    let token = read_token(&ok_json(&response)?, permissions, Utc::now())?;
+    let token = read_token(&token_json(&response)?, permissions, Utc::now())
+        .map_err(|_| TokenError::Refused)?;
     orbit_github_api::GitHubApi::resolve_current()
         .await
         .bind_token_installation(&token, installation);

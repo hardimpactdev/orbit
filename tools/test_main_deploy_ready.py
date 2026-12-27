@@ -412,6 +412,42 @@ class DeploymentTests(unittest.TestCase):
         self.assertTrue(dns)
         self.assertEqual(agent_base, "")
 
+    def test_a_compressed_hub_counts_and_a_pair_never_mixes_archive_and_binary(self):
+        archive = [{"name": f"orbit-hub-{HEAD}-linux-x86_64.tar.gz" + ext, "state": "uploaded", "size": 42}
+                   for ext in ("", ".sha256")]
+        agent = pair(AGENT, HEAD)
+        self.assertEqual(gate.missing_pairs(CHAIN, archive + agent, 900), {})
+        self.assertEqual(gate.missing_pairs(CHAIN, archive[:1] + pair(HUB, HEAD)[1:] + agent, 900), {HUB: 3})
+
+    def test_an_earlier_push_still_building_never_replaces_this_pushs_build(self):
+        # PARENT changed the Agent, passed its checks and is building it. HEAD changed only the Hub. Should PARENT fail
+        # after all, only HEAD can still publish an Agent for itself.
+        self.recent_runs = [{"id": 7, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}]
+        self.sha_runs = {PARENT: self.recent_runs}
+        self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
+        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
+               for ext in ("", ".sha256")]
+        env = {"PLAN_RELEASES": '["orbit-hub"]', "PLAN_RELEASE_PACKAGES": "{}", "PLAN_HUB_CHANGED": "true",
+               "GITHUB_SHA": HEAD}
+
+        def plan(assets):
+            self.assets.return_value = assets
+            out = io.StringIO()
+            with (patch.dict(gate.os.environ, env), contextlib.redirect_stdout(out),
+                  patch.object(gate.publishing, "enabled", return_value=True),
+                  patch.object(subprocess, "check_output", return_value="\n".join(CHAIN))):
+                gate.emit_supplement_plan()
+            return dict(line.split("=", 1) for line in out.getvalue().splitlines())
+
+        building = plan(OLD_PAIRS + dns)
+        self.assertEqual(json.loads(building["releases"]), [HUB, AGENT])
+        self.assertEqual((building["agent_changed"], building["supplement_agent_base"]), ("true", OLD))
+        self.assertFalse([p for p in self.api_paths if "runs" in p], "the plan asked for other runs")
+        # Once PARENT published its pair, it is not built again.
+        published = plan(OLD_PAIRS + dns + pair(AGENT, PARENT))
+        self.assertEqual(json.loads(published["releases"]), [HUB])
+        self.assertEqual(published["agent_changed"], "false")
+
     def test_supplement_plan_leaves_compatible_pairs_unchanged(self):
         dns_pair = [{"name": f"orbit-dns-{OLD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
                     for ext in ("", ".sha256")]

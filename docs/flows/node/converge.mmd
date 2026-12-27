@@ -66,7 +66,7 @@ sequenceDiagram
     %% path: target-busy
     GW--xC: Refused<br/>409 operation.target_busy · node.busy · operation.idempotency_conflict
     %%> Result:
-    %%> - an active synchronous node claim or incompatible node lifecycle, role, or duplicate converge Operation holds a target node (`operation.target_busy`), a role was left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`); no node is held
+    %%> - an active synchronous node claim or incompatible node lifecycle, role, or duplicate converge Operation holds a target node, or a Hub release is queued or running (`operation.target_busy`), a role was left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`); no node is held
     %%> - a template refresh for a node that is not an online Mac with its agent keys, `task_instances` on and the Tasks extension, or whose last report does not name the template exactly once, answers `node.busy`; a busy Mac is no refusal
   else admitted
     %% path: admitted

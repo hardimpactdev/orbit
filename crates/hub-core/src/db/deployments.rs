@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{Result, json, opt_time, sql, time, ts};
+use crate::release_assets::HUB_DOWNLOAD_UNAVAILABLE;
 
 /// How many finished rows an Instance keeps.
 pub const KEEP: i64 = 50;
@@ -287,7 +288,8 @@ macro_rules! instance_columns {
 }
 
 /// The live release Operation `operation` of kind `kind` settled as, once its record was filled in: `None` for any
-/// other Operation, a release of a non-live Instance, or a run that changed nothing that serves.
+/// other Operation, a release of a non-live Instance, or a run that changed nothing that serves. A Hub release whose
+/// binary could not be downloaded settles nothing either: automation tries that commit again.
 pub async fn settled(kind: &str, operation: &str) -> Result<Option<DeploymentSettled>> {
     use crate::operations::kinds::{HUB_RELEASE, INSTANCE_ROLLBACK, instances::DEPLOY};
     match kind {
@@ -302,9 +304,12 @@ pub async fn settled(kind: &str, operation: &str) -> Result<Option<DeploymentSet
         .map(|r| instance_settled(&r))
         .transpose()
         .map(Option::flatten),
-        HUB_RELEASE => sql("SELECT id, sha, trigger, previous, outcome, updated_at
-                                FROM hub_releases WHERE operation_id = ?1")?
+        HUB_RELEASE => sql(
+            "SELECT id, sha, trigger, previous, outcome, updated_at
+                                FROM hub_releases WHERE operation_id = ?1 AND error_code IS NOT ?2",
+        )?
         .bind(operation)
+        .bind(HUB_DOWNLOAD_UNAVAILABLE)
         .select_one()
         .await?
         .map(|r| release_settled(&r))
@@ -329,9 +334,11 @@ pub async fn recent_settled() -> Result<Vec<DeploymentSettled>> {
             OR (g.id > v.id AND ((g.trigger = 'deploy' AND g.outcome = 'switched_back')
                                  OR (g.trigger = 'rollback' AND g.outcome = 'verified')))
             OR g.id = (SELECT MAX(f.id) FROM hub_releases f
-                       WHERE f.trigger = 'deploy' AND f.outcome = 'failed' AND f.id > v.id)
+                       WHERE f.trigger = 'deploy' AND f.outcome = 'failed' AND f.id > v.id
+                         AND f.error_code IS NOT ?1)
          ORDER BY g.id",
     )?
+    .bind(HUB_DOWNLOAD_UNAVAILABLE)
     .select()
     .await?;
     for r in &releases {
@@ -610,18 +617,20 @@ mod tests {
             .await
             .unwrap();
         let mut events = Vec::new();
-        for (trigger, outcome) in [
-            ("deploy", "verified"),
-            ("deploy", "switched_back"),
-            ("deploy", "failed"),
-            ("rollback", "verified"),
-            ("rollback", "failed"),
+        for (trigger, outcome, error) in [
+            ("deploy", "verified", None),
+            ("deploy", "switched_back", None),
+            ("deploy", "failed", None),
+            ("rollback", "verified", None),
+            ("rollback", "failed", None),
+            // Nothing was judged: automation downloads that commit again.
+            ("deploy", "failed", Some(HUB_DOWNLOAD_UNAVAILABLE)),
         ] {
             let op = crate::operations::record("n1", HUB_RELEASE, json!({}))
                 .await
                 .unwrap();
-            sql("INSERT INTO hub_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)")
+            sql("INSERT INTO hub_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at, error_code)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)")
             .unwrap()
             .bind(op.id.to_string())
             .bind(&sha)
@@ -629,6 +638,7 @@ mod tests {
             .bind(&previous)
             .bind(outcome)
             .bind(ts(Utc::now()))
+            .bind(error)
             .statement()
             .await
             .unwrap();
@@ -672,6 +682,7 @@ mod tests {
                     sha.clone(),
                     previous.clone()
                 )),
+                None,
                 None,
             ]
         );

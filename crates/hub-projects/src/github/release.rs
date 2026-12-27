@@ -1,14 +1,16 @@
 mod assets;
 pub mod chromium;
+mod plan;
 pub mod signing;
 
-pub use assets::{Binary, Download, Platform};
+pub use assets::{Binary, DOWNLOAD_REFUSED, Download, Platform};
 pub use chromium::{
     ChromiumDiscovery, ChromiumInspection, ChromiumPinFile, ChromiumPinPolicy,
     ChromiumPublishError, ChromiumVerificationError, DownloadedUpstreamTarball,
     ExistingChromiumRelease, PublishedChromiumAsset, UpstreamDownloadError,
     VerifiedChromiumRelease,
 };
+pub use plan::Needs;
 pub use signing::{
     ArtifactDownloadError, CiPipelineContract, DownloadedArtifactZip, PipelineRevalidation,
     ProductContract, ProductDiscovery, SigningInspection, SigningProduct, SigningSettledWatermarks,
@@ -24,11 +26,19 @@ use laravel::http::{StatusCode, client::reqwest::Method};
 use super::checks::{RequiredCheckState, check_runs, valid_check_name, valid_sha};
 use super::repository::{CANDIDATES, Commit, repository_installation, repository_read_token};
 use super::{
-    Credentials, GitHubError, PAGE_SIZE, PAGES, Repository, Result, ok_json, request, send,
+    Credentials, GitHubError, PAGE_SIZE, PAGES, Repository, Result, ok_json, request,
+    request_with_accept, send,
 };
 
 pub const DEFAULT_REPOSITORY: &str = "hardimpactdev/orbit";
 pub const DEFAULT_CHECK: &str = "Required checks";
+/// CI's check that a main commit passed every test and that builds-main holds its Linux Hub and Agent. It decides
+/// alone whether a commit releases its Linux builds: [`DEFAULT_CHECK`] waits for the Apple signing inputs and says
+/// nothing about those pairs, so it only stands in on a commit whose workflow is from before this check. The run also
+/// carries the push's release plan ([`plan`]).
+pub const LINUX_CHECK: &str = "Linux deploy ready";
+/// The workflow that reports both checks.
+const WORKFLOW: &str = ".github/workflows/ci.yml";
 pub const BRANCH: &str = "main";
 pub const BUILDS_TAG: &str = "builds-main";
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -37,6 +47,7 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct Settings {
     repository: Repository,
     pub check: String,
+    plans: plan::Cache,
 }
 
 impl Settings {
@@ -47,6 +58,7 @@ impl Settings {
         Ok(Self {
             repository: Repository::parse(repository)?,
             check,
+            plans: plan::Cache::default(),
         })
     }
 
@@ -63,6 +75,12 @@ impl Settings {
             self.repository.owner.eq_ignore_ascii_case(owner)
                 && self.repository.name.eq_ignore_ascii_case(name)
         })
+    }
+
+    /// Whether a check run named `name` can release a build: the configured check, or for the default one also
+    /// [`LINUX_CHECK`].
+    pub fn releases_on(&self, name: &str) -> bool {
+        name == self.check || (self.check == DEFAULT_CHECK && name == LINUX_CHECK)
     }
 
     pub async fn inspect(
@@ -222,27 +240,66 @@ impl<'a> Source<'a> {
         deployed: Option<&str>,
         failed: &HashSet<String>,
     ) -> Result<Inspection> {
-        let builds = assets::Builds::open(self.settings, self.api, self.token.clone()).await?;
+        let builds = assets::Builds::open(self.settings, self.api, self.token.clone())
+            .await
+            .map_err(assets::lookup_error)?;
         newest_green(
             |start| async move { self.commits(&start).await },
             deployed,
             |sha| !failed.contains(sha) && builds.contains(binary, sha),
-            |sha| async move { self.passed(&sha).await },
+            |sha| async move { self.passed(binary, &sha).await },
             |sha, base| async move { self.descends_from(&sha, &base).await },
         )
         .await
     }
 
-    async fn passed(&self, sha: &str) -> Result<bool> {
-        let runs = check_runs(
-            self.api,
-            &self.token,
-            &self.settings.repository,
-            sha,
-            &self.settings.check,
+    /// Whether `sha` passed the check that releases its build of `binary`.
+    ///
+    /// By default that is [`LINUX_CHECK`], and [`DEFAULT_CHECK`] only on a commit whose own workflow proves that no such
+    /// run will ever come ([`Self::predates_linux_check`]). A run that is only missing is pending. A check the operator
+    /// chose stands alone, and so does [`DEFAULT_CHECK`] for the Conn Server, whose own publisher [`LINUX_CHECK`] says
+    /// nothing about.
+    async fn passed(&self, binary: Binary, sha: &str) -> Result<bool> {
+        let check = self.check_passed(sha, &self.settings.check).await?;
+        if matches!(binary, Binary::ConnServer(_)) || self.settings.check != DEFAULT_CHECK {
+            return Ok(check);
+        }
+        Ok(match self.check_state(sha, LINUX_CHECK).await? {
+            RequiredCheckState::Missing => check && self.predates_linux_check(sha).await?,
+            state => state == RequiredCheckState::Passed,
+        })
+    }
+
+    /// Whether the workflow that ran for `sha` has [`DEFAULT_CHECK`] and not yet [`LINUX_CHECK`]. A push runs the
+    /// workflow file of its own commit, which never changes, so unlike a missing check run this is proof. A file that is
+    /// not there, or that names neither check, proves nothing.
+    async fn predates_linux_check(&self, sha: &str) -> Result<bool> {
+        let path = format!("{}/contents/{WORKFLOW}", self.settings.repository.path());
+        let raw = "application/vnd.github.raw+json";
+        let reply = send(
+            request_with_accept(Method::GET, self.api, &path, raw)
+                .token(&self.token)
+                .query([("ref", sha)]),
         )
         .await?;
-        Ok(RequiredCheckState::of(&runs, sha, &self.settings.check) == RequiredCheckState::Passed)
+        if reply.status() == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if reply.status() != StatusCode::OK {
+            return Err(GitHubError::Unavailable);
+        }
+        let workflow = std::str::from_utf8(reply.body()).map_err(|_| GitHubError::Unavailable)?;
+        Ok(workflow.contains(&format!("name: {DEFAULT_CHECK}\n"))
+            && !workflow.contains(LINUX_CHECK))
+    }
+
+    async fn check_passed(&self, sha: &str, check: &str) -> Result<bool> {
+        Ok(self.check_state(sha, check).await? == RequiredCheckState::Passed)
+    }
+
+    async fn check_state(&self, sha: &str, check: &str) -> Result<RequiredCheckState> {
+        let runs = check_runs(self.api, &self.token, &self.settings.repository, sha, check).await?;
+        Ok(RequiredCheckState::of(&runs, sha, check))
     }
 
     async fn descends_from(&self, head: &str, base: &str) -> Result<bool> {
@@ -440,6 +497,115 @@ mod tests {
         }
     }
 
+    /// `HEAD` published every build. `LINUX_CHECK` alone decides about its Linux Hub and Agent as soon as it exists.
+    #[laravel::test(app = crate::app::testing)]
+    async fn the_linux_check_decides_and_required_checks_only_stand_in_where_it_never_existed() {
+        use laravel::http::client;
+        use serde_json::json;
+
+        const PASSED: (&str, Option<&str>) = ("completed", Some("success"));
+        const FAILED: (&str, Option<&str>) = ("completed", Some("failure"));
+        const PENDING: (&str, Option<&str>) = ("in_progress", None);
+        let hub = Binary::Hub;
+        let agent = Binary::Agent(Platform::LinuxX86_64);
+        let conn_server = Binary::ConnServer(Platform::LinuxX86_64);
+        let names = [hub, agent, conn_server].map(|binary| binary.asset(HEAD));
+        let assets = json!(
+            names
+                .iter()
+                .flat_map(|name| [name.clone(), format!("{name}.sha256")])
+                .enumerate()
+                .map(|(i, name)| json!({"name": name, "id": i, "size": 1, "state": "uploaded"}))
+                .collect::<Vec<_>>()
+        );
+        // The workflow files of a commit from before the check, and of this one.
+        let before = "jobs:\n  required:\n    name: Required checks\n    if: always()\n";
+        let current = include_str!("../../../../.github/workflows/ci.yml");
+        let (old, new) = (Some((200, before)), Some((200, current)));
+        for (check, binary, required, linux, workflow, green) in [
+            // It releases before the Apple signing inputs let Required checks finish.
+            (DEFAULT_CHECK, hub, PENDING, Some(PASSED), None, true),
+            (DEFAULT_CHECK, agent, PENDING, Some(PASSED), None, true),
+            (DEFAULT_CHECK, hub, FAILED, Some(PASSED), None, true),
+            // Required checks never override it.
+            (DEFAULT_CHECK, hub, PASSED, Some(PENDING), None, false),
+            (DEFAULT_CHECK, hub, PASSED, Some(FAILED), None, false),
+            (DEFAULT_CHECK, agent, PASSED, Some(FAILED), None, false),
+            // Proven to be from before the check.
+            (DEFAULT_CHECK, hub, PASSED, None, old, true),
+            (DEFAULT_CHECK, agent, PASSED, None, old, true),
+            (DEFAULT_CHECK, hub, FAILED, None, None, false),
+            // Its workflow has the check, so the run is still to come.
+            (DEFAULT_CHECK, hub, PASSED, None, new, false),
+            (DEFAULT_CHECK, agent, PASSED, None, new, false),
+            // No proof either way.
+            (DEFAULT_CHECK, hub, PASSED, None, Some((404, "{}")), false),
+            (
+                DEFAULT_CHECK,
+                hub,
+                PASSED,
+                None,
+                Some((200, "jobs: {}\n")),
+                false,
+            ),
+            // The Conn Server's own publisher is not part of it.
+            (DEFAULT_CHECK, conn_server, PASSED, Some(FAILED), None, true),
+            (
+                DEFAULT_CHECK,
+                conn_server,
+                PENDING,
+                Some(PASSED),
+                None,
+                false,
+            ),
+            // A check the operator chose stands alone.
+            ("Main deploy ready", hub, PASSED, Some(PASSED), None, false),
+            (LINUX_CHECK, hub, FAILED, Some(PASSED), None, true),
+        ] {
+            let run = |name: &str, (status, conclusion): (&str, Option<&str>)| {
+                json!({"name": name, "app": {"slug": "github-actions"}, "head_sha": HEAD, "status": status,
+                       "conclusion": conclusion})
+            };
+            let runs: Vec<_> = [run(DEFAULT_CHECK, required)]
+                .into_iter()
+                .chain(linux.map(|linux| run(LINUX_CHECK, linux)))
+                .collect();
+            let mut http = client::fake();
+            // Without one the case must not read it: a stray request fails the test.
+            if let Some((status, body)) = workflow {
+                http = http.with(
+                    &format!("*/repos/a/shop/contents/.github/workflows/ci.yml?ref={HEAD}"),
+                    client::response().status(status).body(body),
+                );
+            }
+            let _http = http
+                .with("*/repos/a/shop/releases/tags/builds-main", json!({"id": 7}))
+                .with("*/repos/a/shop/releases/7/assets?*", assets.clone())
+                .with(
+                    "*/repos/a/shop/commits?*",
+                    json!([{"sha": HEAD, "parents": []}]),
+                )
+                .with(
+                    &format!("*/commits/{HEAD}/check-runs?*"),
+                    json!({"total_count": runs.len(), "check_runs": runs}),
+                )
+                .prevent_stray_requests();
+            let settings = Settings::new("a/shop", check.into()).unwrap();
+            let source = Source {
+                settings: &settings,
+                api: "https://api.github.com",
+                token: "fixture".into(),
+            };
+            let found = source.inspect(binary, None, &HashSet::new()).await.unwrap();
+            assert_eq!(
+                found.green.is_some(),
+                green,
+                "{check} {binary:?} {required:?} {linux:?} {:?}",
+                workflow.map(|(status, _)| status)
+            );
+        }
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn selective_agent_build_survives_27_unbuilt_first_parents() {
         use laravel::http::client;
@@ -491,6 +657,11 @@ mod tests {
                 "total_count": 1, "check_runs": [{"name": DEFAULT_CHECK, "app": {"slug": "github-actions"},
                     "head_sha": GREEN, "status": "completed", "conclusion": "success"}]
             }))
+            // A commit from before the Linux check.
+            .with(
+                &format!("*/contents/.github/workflows/ci.yml?ref={GREEN}"),
+                client::response().body("    name: Required checks\n"),
+            )
             .with(&format!("*/compare/{DEPLOYED}...{GREEN}?*"), json!({
                 "base_commit": {"sha": DEPLOYED}, "merge_base_commit": {"sha": DEPLOYED}, "status": "ahead"
             }))
@@ -512,8 +683,8 @@ mod tests {
             assert_eq!(result.head, HEAD);
             assert_eq!(result.green.as_deref(), Some(GREEN));
         }
-        // Per binary: 1 release tag + 2 asset pages + 1 history + 1 check + 1 compare = 6 (12 total).
-        http.assert_sent_count(12);
+        // Per binary: 1 release tag + 2 asset pages + 1 history + 2 checks + 1 workflow + 1 compare = 8 (16 total).
+        http.assert_sent_count(16);
     }
 
     #[laravel::test(app = crate::app::testing)]
@@ -676,7 +847,7 @@ mod tests {
             json!({
                 "total_count": 1,
                 "check_runs": [{
-                    "name": DEFAULT_CHECK,
+                    "name": LINUX_CHECK,
                     "app": {"slug": "github-actions"},
                     "head_sha": sha,
                     "status": "completed",
@@ -778,6 +949,10 @@ mod tests {
             .with(
                 &format!("*/commits/{GREEN}/check-runs?*"),
                 passed_check(GREEN),
+            )
+            .with(
+                "*/contents/.github/workflows/ci.yml?*",
+                client::response().body("    name: Required checks\n"),
             )
             .prevent_stray_requests();
         let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();

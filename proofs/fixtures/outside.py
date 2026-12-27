@@ -168,10 +168,10 @@ class GitHub(Handler):
                 (i for i, row in enumerate(commits) if row["sha"] == start), len(commits))
             return self.reply(200, commits[at:at + 100])
         if check := re.fullmatch(r"/commits/([0-9a-f]{40})/check-runs", path):
-            return self.reply(200, {"total_count": 1, "check_runs": [{
-                "name": "Required checks", "head_sha": check[1], "status": "completed",
+            return self.reply(200, {"total_count": 2, "check_runs": [{
+                "name": name, "head_sha": check[1], "status": "completed",
                 "conclusion": "success", "app": {"slug": "github-actions"},
-            }]})
+            } for name in ("Required checks", "Linux deploy ready")]})
         if pair := re.fullmatch(r"/compare/([0-9a-f]{40})\.\.\.([0-9a-f]{40})", path):
             order = [row["sha"] for row in commits]
             base, head = pair[1], pair[2]

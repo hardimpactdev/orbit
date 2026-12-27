@@ -134,7 +134,6 @@ MIGRATIONS = (
     "crates/hub-core/database/migrations/2026_12_25_190000_hub_nats_user.rs",
     "crates/hub-core/database/migrations/2026_12_26_120000_hub_release_names.rs",
     "crates/hub-core/database/migrations/2026_12_27_130000_scaleset_macos_agent_slot.rs",
-    "crates/hub-core/database/migrations/2026_12_27_130100_stored_hub_names.rs",
 )
 
 ALLOWED = (

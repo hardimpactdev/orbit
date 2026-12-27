@@ -29,6 +29,14 @@ pub mod schema_migration;
 #[doc(hidden)]
 #[path = "../database/migrations/2026_12_18_120000_dns_role_on_vpn_owner.rs"]
 pub mod dns_role_migration;
+
+#[expect(
+    clippy::duplicate_mod,
+    reason = "Laravel registers the migration in a private module; a release that gives way puts its renames back"
+)]
+#[path = "../database/migrations/2026_12_27_130000_scaleset_macos_agent_slot.rs"]
+pub mod agent_slot_migration;
+
 /// Adds the optional GitHub App webhook subscription observation.
 pub const ADD_WEBHOOK_EVENTS: &str = "ALTER TABLE github_app ADD COLUMN webhook_events TEXT";
 

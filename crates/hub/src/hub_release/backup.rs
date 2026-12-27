@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
+use orbit_hub_core::db::hub_names;
 use rusqlite::{Connection, OpenFlags, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -64,7 +65,7 @@ pub(crate) async fn vacuum(destination: &Path) -> Result<()> {
 }
 
 /// The database a snapshot holds. Only one with the Hub's present names restores: a release from before them is never a
-/// target, and nothing copies the live release history under other names.
+/// target, and nothing copies the live release history and rollout under other names.
 fn saved_database(source: &Path) -> Result<PathBuf> {
     let database = source.join(DATABASE);
     ensure!(
@@ -73,8 +74,8 @@ fn saved_database(source: &Path) -> Result<PathBuf> {
     );
     let saved = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let present: bool = saved.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'hub_releases')",
-        [],
+        "SELECT EXISTS (SELECT 1 FROM migrations WHERE migration = ?1)",
+        [hub_names::MIGRATION],
         |row| row.get(0),
     )?;
     ensure!(
@@ -109,7 +110,7 @@ fn held_path(database: &Path, operation: Uuid) -> PathBuf {
     database.with_file_name(format!(".orbit-release-{operation}{HELD}"))
 }
 
-fn open_database(path: &Path) -> rusqlite::Result<Connection> {
+pub(super) fn open_database(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -486,16 +487,23 @@ mod tests {
             folder
         };
         let snapshot = folder("snapshot");
-        for (name, table, refusal) in [
+        for (name, migration, refusal) in [
             ("empty", None, Some("no retained database backup")),
-            ("earlier", Some("releases"), Some("records were renamed")),
-            ("present", Some("hub_releases"), None),
+            (
+                "earlier",
+                Some("2026_12_26_120000_hub_release_names"),
+                Some("records were renamed"),
+            ),
+            ("present", Some(hub_names::MIGRATION), None),
         ] {
             let source = folder(name);
-            if let Some(table) = table {
+            if let Some(migration) = migration {
                 Connection::open(source.join(DATABASE))
                     .unwrap()
-                    .execute_batch(&format!("CREATE TABLE {table} (id INTEGER)"))
+                    .execute_batch(&format!(
+                        "CREATE TABLE migrations (migration TEXT);
+                         INSERT INTO migrations VALUES ('{migration}')"
+                    ))
                     .unwrap();
             }
             let refused = check_restore(&source, &snapshot)

@@ -312,7 +312,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "A release is in progress (hub.release_in_progress), the Hub does not run from a managed release (hub.release_not_adopted), the requested release is already current (hub.release_already_current), or the binary or checksum is not published yet (hub.release_not_ready). Retry after publication. No Operation starts.",
+            "description": "A release is in progress (hub.release_in_progress), the Hub does not run from a managed release (hub.release_not_adopted), the requested release is already current (hub.release_already_current), a node converge is queued or running (operation.target_busy), or the binary or checksum is not published yet (hub.release_not_ready). Retry after publication. No Operation starts.",
             "content": {
               "application/json": {
                 "schema": {
@@ -497,7 +497,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "A release is in progress (hub.release_in_progress), the Hub does not run from a managed release (hub.release_not_adopted), the requested release is already current (hub.release_already_current), or the rollback target or requested backup is unavailable, or that release is from before the Hub's records were renamed (hub.release_not_prepared).",
+            "description": "A release is in progress (hub.release_in_progress), the Hub does not run from a managed release (hub.release_not_adopted), the requested release is already current (hub.release_already_current), a node converge is queued or running (operation.target_busy), or the rollback target or requested backup is unavailable, or that release is from before the Hub's records were renamed (hub.release_not_prepared).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2357,7 +2357,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another node lifecycle, role or converge Operation holds a target node (`operation.target_busy`), a target node has a role left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`). No node is converged.",
+            "description": "Another node lifecycle, role or converge Operation holds a target node or a Hub release is in progress (`operation.target_busy`), a target node has a role left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -13365,7 +13365,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another node lifecycle, role or converge Operation holds a target node (`operation.target_busy`), a target node has a role left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`). No node is converged.",
+            "description": "Another node lifecycle, role or converge Operation holds a target node or a Hub release is in progress (`operation.target_busy`), a target node has a role left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {

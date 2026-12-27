@@ -281,6 +281,8 @@ async fn send(request: PendingRequest) -> Result<Answer> {
 pub enum TokenError {
     /// GitHub's rate limit stops the installation lookup or the mint until this time.
     RateLimited(DateTime<Utc>),
+    /// GitHub turned the request down or its answer makes no sense: asking again gives the same.
+    Refused,
     /// Any other failure.
     Failed(GitHubError),
 }
@@ -294,7 +296,7 @@ impl From<GitHubError> for TokenError {
 impl From<TokenError> for GitHubError {
     fn from(error: TokenError) -> Self {
         match error {
-            TokenError::RateLimited(_) => Self::Unavailable,
+            TokenError::RateLimited(_) | TokenError::Refused => Self::Unavailable,
             TokenError::Failed(error) => error,
         }
     }
@@ -307,7 +309,11 @@ async fn send_for_token(request: PendingRequest) -> std::result::Result<Answer, 
         orbit_github_api::ApiError::RateLimited(limit) => TokenError::RateLimited(limit.retry_at),
         error => {
             tracing::warn!(%error, "GitHub request failed");
-            TokenError::Failed(GitHubError::Unavailable)
+            if transient_error(&error) {
+                TokenError::Failed(GitHubError::Unavailable)
+            } else {
+                TokenError::Refused
+            }
         }
     })?;
     match answer.rate_limit() {
@@ -528,6 +534,31 @@ fn classify_route(
     } else {
         ("github.rest", Priority::Critical, CachePolicy::Bypass)
     }
+}
+
+/// Whether GitHub, or its file storage, may answer differently next time: it was too slow, too busy or broken, or it
+/// limits the rate, which it also says with 403.
+fn transient_status(status: StatusCode, rate_limited: bool) -> bool {
+    rate_limited
+        || status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
+}
+
+/// Whether a request that got no answer may get one next time.
+fn transient_error(error: &orbit_github_api::ApiError) -> bool {
+    use orbit_github_api::ApiError;
+    matches!(error, ApiError::Transport { .. } | ApiError::RateLimited(_))
+}
+
+/// [`ok_json`] for the steps to an installation token.
+fn token_json(response: &Answer) -> std::result::Result<Value, TokenError> {
+    if transient_status(response.status(), response.rate_limit().is_some()) {
+        return Err(GitHubError::Unavailable.into());
+    }
+    ok_json(response).map_err(|_| TokenError::Refused)
 }
 
 /// The JSON of a 2xx answer.

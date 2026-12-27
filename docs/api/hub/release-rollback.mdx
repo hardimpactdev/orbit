@@ -7,7 +7,7 @@ description: "Roll back the Hub to a previous recorded release."
 
 Roll back the native Rust Hub binary to a previous release record.
 
-By default a rollback changes only the binary and keeps the current database. Send `restore_database: true` to also put back the database that was backed up when the previous release was replaced; the release history, automation settings and fleet rollout stay current. A release from before the Hub's records took their `hub_*` names cannot read its database or a backup of it, so a rollback to one answers `409 hub.release_not_prepared`.
+By default a rollback changes only the binary and keeps the current database. Send `restore_database: true` to also put back the database that was backed up when the previous release was replaced; the release history, automation settings and fleet rollout stay current. A release from before the last rename of the Hub's records cannot read its database or a backup of it, so a rollback to one answers `409 hub.release_not_prepared`, also with `restore_database`.
 
 To recover the Hub's data on a new host, [restore a Hub backup](/guides/restore-a-hub) instead.
 
@@ -27,5 +27,5 @@ curl -s -X POST "$HUB/api/v1/hub/releases/1/rollback"
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `409` | `hub.release_not_prepared` | The requested release is not the previous kept one, its requested backup is unavailable, or it cannot read the Hub's database. |
-| `409` | `operation.target_busy` or rollback conflict | Another Hub release Operation is running, or the target release cannot be rolled back to. |
+| `409` | `operation.target_busy` or rollback conflict | Another Hub release Operation is running, a node converge is queued or running, or the target release cannot be rolled back to. |
 | `422` | `validation.failed` | Invalid release identifier. |

@@ -18,6 +18,7 @@ axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
 data-encoding = "2"
+flate2 = "1"
 futures.workspace = true
 hmac.workspace = true
 laravel-rust.workspace = true
@@ -28,6 +29,7 @@ ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tar = { version = "0.4", default-features = false }
 tempfile.workspace = true
 time = "0.3"
 tokio = { workspace = true, features = ["process", "io-util", "fs"] }
