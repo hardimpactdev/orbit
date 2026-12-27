@@ -1,5 +1,6 @@
 //! Task admission with and without a merge queue on the base branch.
 
+use super::base_updates::Remote;
 use super::reconcile::{auto_merge_project, owner, standalone, tick};
 use super::webhook::{accepted, admission_refusal, operations};
 use super::*;
@@ -1006,6 +1007,158 @@ async fn a_refused_direct_merge_is_a_problem_until_a_new_head() {
         assert_eq!(problem().await, refused);
         publication(task, 61, MOVED).await;
         assert_eq!(problem().await, Value::Null);
+    })
+    .await;
+}
+
+/// A carried approval admits only its exact published head, and only on that head's own green CI. Every hold that keeps a
+/// reviewed head out keeps this one out too, for a manual and an automatic admission.
+#[tokio::test]
+async fn carried_review_requires_current_ci() {
+    for has_queue in [false, true] {
+        let remote = Remote::new();
+        let github = MockGitHub::default();
+        let app = merge_app_on(
+            Arc::clone(&github),
+            node_order,
+            None,
+            Some(remote.path().to_owned()),
+        );
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = base_updates::approved(&s, &github, &remote).await;
+            let head = remote.merge();
+            // CI passed on the approved head, and has not finished on its update.
+            github.lock().unwrap().known.insert(remote.approved, "success");
+            base_updates::show(&github, head, "pending");
+            github.lock().unwrap().no_merge_queue = !has_queue;
+
+            tick().await;
+            assert_eq!(base_updates::carries(task).await, [(head.to_owned(), "merge".to_owned())]);
+            assert_eq!(admission_refusal(&s, task).await, CI);
+            assert!(operations("tasks.pr_merge").await.is_empty());
+            denied(&app, &github, task, CI).await;
+            // Red CI refuses a manual admission; a tick would start a repair round, as on any published head.
+            base_updates::show(&github, head, "failure");
+            let queue = app.resolve::<dyn TaskMergeQueue>().await;
+            assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some(CI));
+            no_writes(&github);
+
+            // Green now, and each of the other gates still holds on its own.
+            base_updates::show(&github, head, "success");
+            base_updates::show(&github, remote.approved, "success");
+            denied(&app, &github, task, "tasks.pr_merge.review_required").await;
+            base_updates::show(&github, head, "success");
+            let set = |query: &'static str| async move {
+                db::sql(query).unwrap().bind(task).statement().await.unwrap();
+            };
+            for (hold, release) in [
+                (
+                    "UPDATE tasks SET objectives = json_set(objectives, '$[0].title', 'Other') WHERE id = ?1",
+                    "UPDATE tasks SET objectives = json_set(objectives, '$[0].title', 'Verify') WHERE id = ?1",
+                ),
+                (
+                    "UPDATE task_approval_carries SET pull_request = 62 WHERE task_id = ?1",
+                    "UPDATE task_approval_carries SET pull_request = 61 WHERE task_id = ?1",
+                ),
+                (
+                    "UPDATE tasks SET attention_reason = 'agent_question', attention_since = created_at WHERE id = ?1",
+                    "UPDATE tasks SET attention_reason = NULL, attention_since = NULL WHERE id = ?1",
+                ),
+                (
+                    "INSERT INTO task_feedback_fixups (task_id, source) VALUES (?1, 'review:17')",
+                    "DELETE FROM task_feedback_fixups WHERE task_id = ?1",
+                ),
+                (
+                    "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+                     SELECT task_id, work_id, agent_id, 'later', kind, 'later',
+                         json_object('verdict', 'changes_requested'), created_at
+                     FROM task_handoffs WHERE task_id = ?1 LIMIT 1",
+                    "DELETE FROM task_handoffs WHERE task_id = ?1 AND run_id = 'later'",
+                ),
+            ] {
+                set(hold).await;
+                denied(&app, &github, task, "tasks.pr_merge.review_required").await;
+                set(release).await;
+            }
+            // Someone retargets the pull request. The update was proven against main, so the same green head is no
+            // approved one for release, whether or not that branch has a queue.
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["base"]["ref"] = json!("release");
+            denied(&app, &github, task, "tasks.pr_merge.review_required").await;
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["base"]["ref"] = json!("main");
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+            denied(&app, &github, task, "tasks.pr_merge.not_ready").await;
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(false);
+            db::sql("INSERT INTO task_pull_state (project_id, pull_request, dequeued_sha, dequeued_reason)
+                     SELECT project_id, 61, ?2, 'MANUAL' FROM tasks WHERE id = ?1
+                     ON CONFLICT DO UPDATE SET dequeued_sha = excluded.dequeued_sha, dequeued_reason = 'MANUAL'")
+                .unwrap().bind(task).bind(head).statement().await.unwrap();
+            denied(&app, &github, task, "tasks.pr_merge.manually_dequeued").await;
+            set("UPDATE task_pull_state SET dequeued_sha = NULL, dequeued_reason = NULL WHERE ?1").await;
+
+            // Nothing holds it: one admission of exactly that head.
+            // The refused attempts above fill the page of listed Operations, so the newest one is the admission.
+            let refused = operations("tasks.pr_merge").await[0].id;
+            tick().await;
+            let admitted = operations("tasks.pr_merge").await[0].id;
+            assert_ne!(admitted, refused);
+            assert_eq!(settled(&app, admitted, task).await.status, db::Status::Succeeded);
+            if has_queue {
+                tick().await;
+                assert_eq!(enqueues(&github), [61]);
+                assert!(merges(&github).is_empty());
+            } else {
+                assert_eq!(merges(&github), [(61, head.to_owned())]);
+                assert!(enqueues(&github).is_empty());
+            }
+            assert!(s.bus.agent().unwrap().runs().iter().all(|run| run.kind != rpc::kind::TASK_TURN));
+        })
+        .await;
+    }
+}
+
+/// A pull request that is Ready already goes straight to admission, so the shared gate verifies hosted CI there too.
+#[tokio::test]
+async fn carried_ready_head_needs_verified_hosted_ci_for_admission() {
+    let remote = Remote::new();
+    let github = MockGitHub::default();
+    let app = merge_app_on(
+        Arc::clone(&github),
+        node_order,
+        None,
+        Some(remote.path().to_owned()),
+    );
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = base_updates::approved(&s, &github, &remote).await;
+        base_updates::needs_hosted_ci(task, &remote).await;
+        let head = remote.rebase();
+        // Another provider fails before Actions reports: no repair round starts on it.
+        base_updates::show(&github, head, "failure");
+        denied(&app, &github, task, CI).await;
+        assert_eq!(
+            base_updates::standing(task).await,
+            (head.to_owned(), head.to_owned())
+        );
+        base_updates::show(&github, head, "success");
+        // Every check and status is green, and none is an Actions job.
+        denied(&app, &github, task, CI).await;
+        assert_eq!(base_updates::hosted(task).await.as_deref(), Some("pending"));
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions = vec![("verify", "completed", Some("success"))];
+            gh.logs.insert("verify", Ok("verified".into()));
+            gh.run_head = Some(head);
+        }
+        assert_eq!(
+            tick_operation(&app, task).await.status,
+            db::Status::Succeeded
+        );
+        assert_eq!(
+            base_updates::hosted(task).await.as_deref(),
+            Some("verified")
+        );
+        assert_eq!(merges(&github), [(61, head.to_owned())]);
     })
     .await;
 }

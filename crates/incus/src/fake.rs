@@ -83,6 +83,20 @@ struct State {
     timeout_next_exec_argv0: Option<String>,
     /// When true, `DELETE /1.0/instances/...` fails with HTTP 500 instead of deleting the document.
     fail_instance_deletes: bool,
+    /// How the next request of this method and path fails, once.
+    fail_next: Option<(String, String, Fault)>,
+}
+
+/// How [`Fake::fail_next`] fails a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Fault {
+    /// Incus refuses the request with this HTTP status.
+    Refused(u16),
+    /// Incus starts an operation and no longer holds it when the caller waits, so its outcome is unknown.
+    LostWait,
+    /// Incus starts an operation and ends it as failed with this error.
+    Failed(String),
 }
 
 /// How [`Fake::on_exec`] answers one command: its exit code and outputs.
@@ -191,6 +205,7 @@ impl Fake {
             fail_next_start: None,
             timeout_next_exec_argv0: None,
             fail_instance_deletes: false,
+            fail_next: None,
         }));
         let shared = Arc::clone(&state);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -397,6 +412,15 @@ impl Fake {
     /// Panics if the internal mutex is poisoned.
     pub fn fail_instance_deletes(&self) {
         self.state.lock().expect("state").fail_instance_deletes = true;
+    }
+
+    /// Fails the next `method` request of `path` (without its query) as `fault` says, and changes nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn fail_next(&self, method: &str, path: &str, fault: Fault) {
+        self.state.lock().expect("state").fail_next = Some((method.into(), path.into(), fault));
     }
 
     /// Stores a guest file at the file `url` (`/1.0/instances/<name>/files?project=<p>&path=<path>`), as Incus would hold
@@ -620,6 +644,22 @@ fn answer(
     body: &Value,
     if_match: Option<&str>,
 ) -> FakeReply {
+    if let Some((_, _, fault)) = state
+        .fail_next
+        .take_if(|(on, path, _)| on == method && path == split_query(target).0)
+    {
+        return match fault {
+            Fault::Refused(status) => {
+                FakeReply::sync(status, json!({"error": "simulated refusal"}), None)
+            }
+            Fault::LostWait => FakeReply::async_op("/1.0/operations/lost".into(), Value::Null),
+            Fault::Failed(error) => {
+                let wait = json!({"status": "Failure", "status_code": 400, "err": error});
+                let (_, operation) = next_operation(state, wait);
+                FakeReply::async_op(operation, Value::Null)
+            }
+        };
+    }
     match method {
         "GET" => {
             let key = resolve_get_key(&state.docs, target);

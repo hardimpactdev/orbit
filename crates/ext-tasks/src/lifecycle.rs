@@ -9,9 +9,9 @@ use std::{
 use chrono::Utc;
 use orbit_ext_ai_router::{InstanceCredentials, TaskPolicy};
 use orbit_extension::{
-    AgentHomeFile, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED, InstanceFacts,
-    MacRunner, OperationFacts, OperationOutput, OperationStatus, ProjectFacts, Refusal,
-    RestrictedClone, RouteFacts, TaskPageFacts, task_merge::PullRequestState,
+    AgentHomeFile, Elsewhere, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED,
+    InstanceFacts, MacRunner, OperationFacts, OperationOutput, OperationStatus, ProjectFacts,
+    Refusal, RestrictedClone, RouteFacts, TaskPageFacts, task_merge::PullRequestState,
 };
 use orbit_proto::instance::{
     INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_REACHED, INSTANCE_VM_TEMPLATE_UNVERIFIED,
@@ -19,7 +19,7 @@ use orbit_proto::instance::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    SLUG, check, dependencies,
+    SLUG, check, dependencies, failover,
     model::{AttentionReason, TaskStatus},
     queue, runner,
     store::{self, Admission, Row},
@@ -519,14 +519,23 @@ fn waitable(
     }
 }
 
-/// Record intent once. Neither a draft nor a blocked task owns a provisioning reservation.
+/// Record intent once. Neither a draft nor a blocked task owns a provisioning reservation. A new request may move off a
+/// failed node once, whatever an earlier one did.
 pub(crate) async fn record_start_request(id: i64) -> HostResult<()> {
+    if request_again(id).await? {
+        failover::clear(id).await?;
+    }
+    Ok(())
+}
+
+/// Requests the start unless it already is. Answers whether it was not.
+async fn request_again(id: i64) -> HostResult<bool> {
     match store::start_record(id).await? {
         None => store::enqueue(id, &instance_name(id), Utc::now()).await?,
         Some(binding) if !binding.requested => store::request_start(id, Utc::now()).await?,
-        Some(_) => {}
+        Some(_) => return Ok(false),
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Keep a malformed saved task actionable without interrupting recovery of the rest of the queue.
@@ -671,6 +680,10 @@ pub(crate) async fn start(
     // starts with its own policy, not one a failed automatic attempt kept.
     store::drop_kept_start_policy(id).await?;
     crate::retries::clear(id).await?;
+    // Only a start request that ended is replaced: one that still waits keeps its failed node excluded.
+    if instance.is_none() && binding.is_none_or(|binding| !binding.requested) {
+        failover::clear(id).await?;
+    }
     let worker = Arc::clone(&host);
     host.start_operation_with_input(
         PROVISION,
@@ -958,20 +971,45 @@ pub(crate) async fn start_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()
     start_resumed(host, lock, id, Trigger::Resumed, None).await
 }
 
+/// Whether core would make the queued Linux start `id` wait now: read only, with no Operation. A free slot elsewhere
+/// cannot advance a wait, so core decides from the start's own copy or its Project's nodes. While the default's seed is in
+/// flight the start keeps its place too, because the seed's end wakes this queue. A changed runner and other refusals need
+/// the normal attempt.
+pub(crate) async fn linux_start_waits(host: &Arc<dyn Host>, id: i64) -> HostResult<bool> {
+    let (Some(task), Some(binding)) = (store::get(id).await?, store::start_record(id).await?)
+    else {
+        return Ok(false);
+    };
+    if !matches!(target(&**host, &task).await, Ok(Target::Linux { .. })) {
+        return Ok(false);
+    }
+    let excluded = failover::excluded_node(id).await?;
+    let placed = host
+        .check_linux_task_placement(task.project_id, &binding.name, excluded.as_deref())
+        .await;
+    Ok(placed
+        .is_err_and(|error| matches!(error.code, INSTANCE_TASK_CAPACITY_REACHED | SEED_IN_FLIGHT))
+        && check_start(&task, None).await.is_ok()
+        && matches!(
+            dependencies::gate(id, task.project_id).await,
+            Ok(dependencies::Gate::Clear)
+        ))
+}
+
 /// Starts one waiting Linux task from the FIFO capacity queue ([`queue`]). Awaits only the core
 /// admission decision (never the container build) so the FIFO worker preserves strict admission
-/// order without head-of-line blocking later tasks.
-pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
+/// order without head-of-line blocking later tasks. Answers whether the start keeps its place without an attempt.
+pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<bool> {
     let lock = host.lock(SLUG, &id.to_string()).await?;
     // A start whose blockers have not all completed leaves the queue and waits for them.
     if dependencies::held(host, id).await? {
-        return Ok(());
+        return Ok(false);
     }
     let Some(task) = store::get(id).await? else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(binding) = store::start_record(id).await? else {
-        return Ok(());
+        return Ok(false);
     };
     if tasks::status_of(&task)? != TaskStatus::Todo
         || !binding.requested
@@ -982,26 +1020,15 @@ pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostRes
             .as_ref()
             .is_none_or(|wait| wait.code != INSTANCE_TASK_CAPACITY_REACHED)
     {
-        return Ok(());
+        return Ok(false);
     }
-    // A free slot elsewhere cannot advance this wait. Leave the durable entry in place.
-    // Reserved copies, a changed runner and other refusals need the normal attempt.
-    if !binding.reserved
-        && matches!(target(&**host, &task).await, Ok(Target::Linux { .. }))
-        && let Err(error) = host.check_linux_task_placement(task.project_id).await
-        && error.code == INSTANCE_TASK_CAPACITY_REACHED
-        && check_start(&task, None).await.is_ok()
-        && matches!(
-            dependencies::gate(id, task.project_id).await,
-            Ok(dependencies::Gate::Clear)
-        )
-    {
-        return Ok(());
+    if linux_start_waits(host, id).await? {
+        return Ok(true);
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     start_resumed(host, lock, id, Trigger::LinuxDrain, Some(tx)).await?;
     let _ = rx.await;
-    Ok(())
+    Ok(false)
 }
 
 /// Releases the Linux FIFO drain handoff once core admission has either admitted the clone or
@@ -1163,6 +1190,13 @@ async fn attempt(
                 waiting,
             })
         }
+        // The start cannot move off its failed node, or failed there too: only a person starts it again.
+        Ok(Provisioned::Stopped(error)) => {
+            let end = Ending::Stopped(&**host);
+            end_wait(id, created_at, &owner, end, &error, None).await?;
+            admitted.signal();
+            Err(error)
+        }
         // A newer attempt or a cancel took the start: this attempt ends without a side effect.
         Err(error) if error.code == ATTEMPT_SUPERSEDED => {
             admitted.signal();
@@ -1175,7 +1209,11 @@ async fn attempt(
                     start_retry(&**host, id, &error, kept).await?
                 }
             };
-            end_wait(id, created_at, &owner, trigger, &error, retry).await?;
+            let end = match trigger {
+                Trigger::Requested => Ending::Caller,
+                Trigger::Resumed | Trigger::LinuxDrain => Ending::Flagged,
+            };
+            end_wait(id, created_at, &owner, end, &error, retry).await?;
             admitted.signal();
             Err(error)
         }
@@ -1277,7 +1315,8 @@ pub(crate) async fn retry_start(host: &Arc<dyn Host>, id: i64) -> HostResult<()>
     tasks::transaction(async {
         let task = group(id).await?;
         check_start(&task, None).await?;
-        record_start_request(id).await?;
+        // The same start request goes on, so a move off its failed node stays spent.
+        request_again(id).await?;
         if let Some(policy) = &policy {
             store::restore_start_policy(id, policy).await?;
         }
@@ -1315,13 +1354,26 @@ async fn turn_failed(
     .await
 }
 
+/// How a failed start ends.
+#[derive(Clone, Copy)]
+enum Ending<'a> {
+    /// Only the caller of `task:start` learns of it, from its Operation.
+    Caller,
+    /// The task needs attention.
+    Flagged,
+    /// The task needs attention, and no start follows by itself ([`Provisioned::Stopped`]). When core has no copy under
+    /// the reserved name, the reservation goes too, so the task is configurable again.
+    Stopped(&'a dyn Host),
+}
+
 /// Ends the request after a failure that waiting cannot fix. A resumed start has no caller, so the task needs
-/// attention. Only the attempt that still owns the start ends it, flags the task or schedules its retry.
+/// attention, as does one that cannot move off its failed node. Only the attempt that still owns the start ends it,
+/// flags the task or schedules its retry.
 async fn end_wait(
     id: i64,
     created_at: chrono::DateTime<Utc>,
     owner: &Owner,
-    trigger: Trigger,
+    end: Ending<'_>,
     error: &Refusal,
     retry: Option<StartRetry>,
 ) -> HostResult<()> {
@@ -1332,7 +1384,7 @@ async fn end_wait(
             None => store::StartPolicy::Clear,
         };
         let mut changed = store::end_request(id, kept).await?;
-        if trigger != Trigger::Requested {
+        if let Ending::Flagged | Ending::Stopped(_) = end {
             changed |= store::flag(
                 id,
                 AttentionReason::StartFailed,
@@ -1353,6 +1405,16 @@ async fn end_wait(
             }
             // A failure no wait fixes ends any retry the start waited for.
             None => crate::retries::done(id, crate::retries::RetryKind::Start).await?,
+        }
+        if let Ending::Stopped(host) = end
+            && let Some(task) = store::get(id).await?
+            && let Some(binding) = store::start_record(id).await?
+            && host
+                .instance_named(task.project_id, &binding.name)
+                .await?
+                .is_none()
+        {
+            changed |= store::release_reservation(id).await?;
         }
         if changed {
             tasks::publish(tasks::UPDATED, id).await?;
@@ -1381,6 +1443,9 @@ enum Provisioned {
     /// The task's Instance, and the attempt that still owns the start, for the first turn's handoff.
     Instance(i64, store::Attempt),
     Waiting(WaitingView),
+    /// The start is over: its copy failed on a confirmed node or provisioning failure and cannot take another, or took it
+    /// and failed again. No automatic retry follows, and the task needs attention with this evidence.
+    Stopped(Refusal),
 }
 
 async fn provision(
@@ -1521,6 +1586,32 @@ async fn provision(
         )
         .await;
     }
+    if runner.is_none() {
+        // A copy that failed while no attempt watched it, or a move a restart cut off. A failure older than this request
+        // retries in place, as the request asked.
+        let requested_at = store::task_instance(id).await?.and_then(|b| b.requested_at);
+        let outcome = fail_over(
+            host,
+            FailedStart {
+                id,
+                project,
+                name: &binding.name,
+                attempt: &attempt,
+                start: &start,
+            },
+            Seen::Found { requested_at },
+        )
+        .await?;
+        if let Some(outcome) = outcome {
+            return Ok(outcome);
+        }
+    }
+    let elsewhere = match runner {
+        None => failover::excluded_node(id)
+            .await?
+            .map(|node| elsewhere(id, node, &attempt)),
+        Some(_) => None,
+    };
     let mac_epoch = if runner.is_some() {
         queue::mac_epoch().await
     } else {
@@ -1607,6 +1698,7 @@ async fn provision(
                 files: receipt_files(),
                 runner: placement.clone(),
                 preview: target.interactive_web(),
+                elsewhere: elsewhere.clone(),
             })
             .await;
         let finished = match cloned {
@@ -1671,6 +1763,15 @@ async fn provision(
                 }));
             }
             Err(refusal) if placement.is_some() && local_capacity(refusal.code) => None,
+            Err(refusal) if elsewhere.is_some() && refusal.code != ATTEMPT_SUPERSEDED => {
+                return Ok(Provisioned::Stopped(stopped(
+                    failover::get(id).await?.as_ref(),
+                    &format!(
+                        "No other Linux task node took its start: {}",
+                        refusal.message
+                    ),
+                )));
+            }
             Err(refusal) => {
                 if placement.is_some()
                     && release_refused(&**host, id, project, &name, Some(&attempt)).await?
@@ -1738,6 +1839,20 @@ async fn provision(
         if placement.is_some() {
             fenced(id, &attempt, async { Ok(store::drop_slot(id).await?) }).await?;
             queue::wake(host).await;
+        } else if let Some(outcome) = fail_over(
+            host,
+            FailedStart {
+                id,
+                project,
+                name: &name,
+                attempt: &attempt,
+                start: &start,
+            },
+            Seen::Failed(&finished),
+        )
+        .await?
+        {
+            return Ok(outcome);
         }
         return Err(failed(finished));
     };
@@ -1754,6 +1869,184 @@ async fn provision(
         owner,
     )
     .await
+}
+
+/// The one other copy of a start that failed on `node`. Core admits it only while `attempt` still owns the start and has
+/// it to spend, in the same transaction.
+fn elsewhere(id: i64, node: String, attempt: &store::Attempt) -> Elsewhere {
+    let attempt = attempt.clone();
+    Elsewhere {
+        node,
+        admitted: Arc::new(move || {
+            let attempt = attempt.clone();
+            Box::pin(async move {
+                if !store::fence(id, &attempt).await? {
+                    return Err(superseded());
+                }
+                failover::claim(id).await
+            })
+        }),
+    }
+}
+
+/// A Linux start whose copy may have failed, and the attempt that owns it.
+#[derive(Clone, Copy)]
+struct FailedStart<'a> {
+    id: i64,
+    project: i64,
+    name: &'a str,
+    attempt: &'a store::Attempt,
+    start: &'a Start,
+}
+
+/// How an attempt met the failed copy.
+#[derive(Clone, Copy)]
+enum Seen<'a> {
+    /// Under the reserved name, before it asked core for a copy.
+    Found {
+        requested_at: Option<chrono::DateTime<Utc>>,
+    },
+    /// As the end of its own clone.
+    Failed(&'a OperationFacts),
+}
+
+/// Moves a Linux start off the node its copy failed on, once per start request ([`failover`]). Only a failure core
+/// confirms as the node's moves it, and only while another healthy eligible node exists. Core removes the failed copy
+/// first; then the start waits in the Linux FIFO queue like any other, with that node excluded, so no second path places
+/// a copy. `None` when the start goes on as usual: no copy failed, or its failure is no proof against the node.
+async fn fail_over(
+    host: &Arc<dyn Host>,
+    failed: FailedStart<'_>,
+    seen: Seen<'_>,
+) -> HostResult<Option<Provisioned>> {
+    let FailedStart {
+        id,
+        project,
+        name,
+        attempt,
+        ..
+    } = failed;
+    let moved = failover::get(id).await?;
+    let copy = host.instance_named(project, name).await?;
+    let copy = match (&moved, copy) {
+        // The start's other copy: whatever failed it, the start takes no third.
+        (Some(first), Some(copy)) if first.rolled_back => {
+            if copy.status != "failed" {
+                return Ok(None);
+            }
+            let error = match seen {
+                Seen::Failed(operation) => operation.error.as_deref(),
+                Seen::Found { .. } => None,
+            };
+            let reason = format!(
+                "Its one other copy, on node {}, failed too: {}",
+                copy.node,
+                error.unwrap_or("see its instance.create Operation.")
+            );
+            return Ok(Some(Provisioned::Stopped(stopped(moved.as_ref(), &reason))));
+        }
+        // Core admitted the other copy, and it is gone: the start had its attempt.
+        (Some(first), None) if first.claimed => {
+            return Ok(Some(Provisioned::Stopped(stopped(
+                moved.as_ref(),
+                "Its one other copy was removed before the task ran on it.",
+            ))));
+        }
+        // Core removed the failed copy, but a restart came before the start was queued again.
+        (Some(first), None) if !first.rolled_back => {
+            return queue_elsewhere(host, failed, first).await.map(Some);
+        }
+        (_, None) => return Ok(None),
+        (_, Some(copy)) => copy,
+    };
+    let Some(failure) = host.create_failure(copy.id).await? else {
+        return Ok(None);
+    };
+    if let Seen::Found { requested_at } = seen
+        && moved.is_none()
+        && requested_at.is_none_or(|requested| failure.started_at < requested)
+    {
+        return Ok(None);
+    }
+    let first = fenced(id, attempt, failover::record(id, &failure)).await?;
+    // Only a node that is ready now lets the failed copy go. A full one is: the queue waits for its slot.
+    if !host.other_linux_task_node(project, &failure.node).await? {
+        return Ok(Some(Provisioned::Stopped(stopped(
+            Some(&first),
+            "No other healthy Linux task node can take its start, so the failed copy stays.",
+        ))));
+    }
+    still_owns(id, attempt).await?;
+    if let Err(error) = remove_failed(&**host, project, name, copy.id).await {
+        return Ok(Some(Provisioned::Stopped(stopped(
+            Some(&first),
+            &format!(
+                "Orbit could not confirm that the failed copy is gone, so the start did not move: {}",
+                error.message
+            ),
+        ))));
+    }
+    queue_elsewhere(host, failed, &first).await.map(Some)
+}
+
+/// Removes failed copy `copy` through core, which answers only once its node confirmed the container is gone. Then no
+/// Instance may hold the start's reserved name.
+async fn remove_failed(host: &dyn Host, project: i64, name: &str, copy: i64) -> HostResult<()> {
+    if let Some(operation) = host.instance_destroy(copy).await? {
+        wait(host, operation).await?;
+    }
+    if host.instance_named(project, name).await?.is_some() {
+        return Err(reserved_mismatch(name));
+    }
+    Ok(())
+}
+
+/// Queues the start again behind the Linux starts that already wait, once its failed copy is gone. Its request, policy
+/// and reserved name stay; the reservation itself goes back, as for any start that waits for capacity.
+async fn queue_elsewhere(
+    host: &Arc<dyn Host>,
+    failed: FailedStart<'_>,
+    first: &failover::Failover,
+) -> HostResult<Provisioned> {
+    let id = failed.id;
+    let message = format!(
+        "{} The start waits for another Linux task node.",
+        first.evidence()
+    );
+    fenced(id, failed.attempt, async {
+        failover::rolled_back(id).await?;
+        store::wait_linux_capacity(
+            id,
+            INSTANCE_TASK_CAPACITY_REACHED,
+            &message,
+            failed.start.stored_text().as_deref(),
+            Utc::now(),
+        )
+        .await?;
+        store::return_to_queue(id).await?;
+        tasks::publish(tasks::UPDATED, id).await
+    })
+    .await?;
+    tracing::warn!(
+        task = id,
+        node = first.node,
+        cause = first.cause,
+        operation = first.operation,
+        "A task start leaves the node its copy failed on"
+    );
+    queue::wake_linux(host).await;
+    Ok(Provisioned::Waiting(WaitingView {
+        code: INSTANCE_TASK_CAPACITY_REACHED,
+        message,
+    }))
+}
+
+/// The refusal of a start that cannot move off its failed node, with the first failure and why it stops.
+fn stopped(first: Option<&failover::Failover>, reason: &str) -> Refusal {
+    let evidence = first.map_or_default(failover::Failover::evidence);
+    let reason = reason.trim_end().trim_end_matches('.');
+    let message = format!("{evidence} {reason}. Use task:start to try again.");
+    Refusal::conflict(INSTANCE_FAILED, message.trim_start())
 }
 
 /// A task's active, unbound copy and the macOS runner its start asked for, if any.
@@ -1775,8 +2068,8 @@ async fn ready(
     owner: &mut Owner,
 ) -> HostResult<Provisioned> {
     let base = recheck(host, id, copy, &attempt, owner).await?;
-    if let Some(waiting) = check_blockers(host, id, copy, &base, &attempt, owner).await? {
-        return Ok(Provisioned::Waiting(waiting));
+    if let Some(outcome) = check_blockers(host, id, copy, &base, &attempt, owner).await? {
+        return Ok(outcome);
     }
     still_owns(id, &attempt).await?;
     policy.apply(&**host, copy.instance).await?;
@@ -1785,7 +2078,7 @@ async fn ready(
         // A blocker added while the copy was made: the copy goes and the start waits for it.
         Err(refusal) if refusal.code == dependencies::BLOCKED => {
             return match check_blockers(host, id, copy, &base, &attempt, owner).await? {
-                Some(waiting) => Ok(Provisioned::Waiting(waiting)),
+                Some(outcome) => Ok(outcome),
                 None => Err(refusal),
             };
         }
@@ -1807,18 +2100,19 @@ async fn check_blockers(
     base: &ActualBase,
     attempt: &store::Attempt,
     owner: &mut Owner,
-) -> HostResult<Option<WaitingView>> {
+) -> HostResult<Option<Provisioned>> {
     let task = group(id).await?;
     let unknown = match dependencies::gate(id, task.project_id).await? {
         dependencies::Gate::Waiting { ids, ended } => {
-            let waiting = park_copy(host, id, copy, attempt, async {
+            let reason = "Another task must complete first, so Orbit removed it.";
+            let outcome = park_copy(host, id, copy, attempt, reason, async {
                 let task = group(id).await?;
                 let (message, freed) =
                     dependencies::hold(&task, &ids, ended.as_deref(), None).await?;
                 Ok((dependencies::BLOCKED, message, freed))
             })
             .await?;
-            return Ok(Some(waiting));
+            return Ok(Some(outcome));
         }
         dependencies::Gate::Unverifiable(message) => message,
         dependencies::Gate::Clear => {
@@ -1827,9 +2121,12 @@ async fn check_blockers(
             {
                 dependencies::Base::Contains => return Ok(None),
                 dependencies::Base::Behind(ids) => {
-                    let message =
-                        dependencies::behind_message(&ids, base.commit.as_deref().unwrap_or("?"));
-                    let waiting = park_copy(host, id, copy, attempt, async {
+                    let commit = base.commit.as_deref().unwrap_or("?");
+                    let message = dependencies::behind_message(&ids, commit);
+                    let reason = format!(
+                        "It started from {commit}, which does not contain the merge of a task this one waited for, so Orbit removed it."
+                    );
+                    let outcome = park_copy(host, id, copy, attempt, &reason, async {
                         let freed = store::park_start(
                             id,
                             dependencies::BASE_BEHIND,
@@ -1842,7 +2139,7 @@ async fn check_blockers(
                         Ok((dependencies::BASE_BEHIND, message.clone(), freed))
                     })
                     .await?;
-                    return Ok(Some(waiting));
+                    return Ok(Some(outcome));
                 }
                 dependencies::Base::Unknown(message) => message,
             }
@@ -1857,24 +2154,31 @@ async fn check_blockers(
 
 /// Removes the task's unbound copy and, while `attempt` still owns the start, parks the start with `park` in the same
 /// transaction as the fence: its request and reserved name stay, so the next signal clones again. The slot or Linux
-/// capacity the copy held goes back to its queue. A copy core cannot remove fails the attempt.
+/// capacity the copy held goes back to its queue. A copy core cannot remove fails the attempt. A start that already took
+/// its one other copy ([`failover`]) cannot clone again: it stops with `reason` instead of waiting.
 async fn park_copy(
     host: &Arc<dyn Host>,
     id: i64,
     copy: ActiveCopy<'_>,
     attempt: &store::Attempt,
+    reason: &str,
     park: impl Future<Output = HostResult<(&'static str, String, Option<String>)>> + Send,
-) -> HostResult<WaitingView> {
+) -> HostResult<Provisioned> {
     still_owns(id, attempt).await?;
     if let Some(operation) = host.instance_destroy(copy.instance).await? {
         wait(&**host, operation).await?;
+    }
+    if let Some(first) = failover::get(id).await?.filter(|first| first.claimed) {
+        queue::wake_linux(host).await;
+        let reason = format!("Its one other copy cannot run the task. {reason}");
+        return Ok(Provisioned::Stopped(stopped(Some(&first), &reason)));
     }
     let (code, message, freed) = fenced(id, attempt, park).await?;
     match (copy.runner, freed) {
         (_, Some(_)) | (Some(_), None) => queue::wake(host).await,
         (None, None) => queue::wake_linux(host).await,
     }
-    Ok(WaitingView { code, message })
+    Ok(Provisioned::Waiting(WaitingView { code, message }))
 }
 
 /// A task's copy that cannot run the task's first turn: a Linux copy of a previewed draft whose starting commit is
@@ -2850,9 +3154,12 @@ async fn finish(host: &dyn Host, operation: OperationFacts) -> HostResult<Operat
     }
 }
 
+/// The refusal of a start whose Instance Operation failed.
+pub(crate) const INSTANCE_FAILED: &str = "tasks.instance_operation_failed";
+
 fn failed(operation: OperationFacts) -> Refusal {
     Refusal::conflict(
-        "tasks.instance_operation_failed",
+        INSTANCE_FAILED,
         operation
             .error
             .unwrap_or_else(|| format!("{} failed.", operation.kind)),

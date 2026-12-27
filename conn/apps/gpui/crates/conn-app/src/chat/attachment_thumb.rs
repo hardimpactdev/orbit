@@ -14,7 +14,7 @@ use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, Hsla, Image, ImageFormat, ImageSource,
     InteractiveElement as _, IntoElement as _, ObjectFit, ParentElement as _, PathBuilder, Pixels,
     RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    SvgRenderer, Window, canvas, div, img, point, px,
+    SvgRenderer, TestSupportExt as _, Window, canvas, div, img, point, px,
 };
 
 use super::icons;
@@ -625,6 +625,7 @@ pub(super) fn staged_image_chip(
             chip = chip.child(
                 overlay()
                     .id(SharedString::from(format!("composer-att-retry-{local_id}")))
+                    .test_support()
                     .a11y_button(
                         SharedString::from(format!("composer.att.retry.{local_id}")),
                         "Retry upload",

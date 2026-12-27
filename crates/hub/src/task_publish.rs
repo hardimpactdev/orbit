@@ -1,6 +1,9 @@
 //! Task publication services exposed only through the typed extension Host.
 
-use orbit_extension::{HostResult, PublishedPullRequest, Refusal, ReviewedPullRequest};
+use orbit_extension::{
+    HostResult, PublishedPullRequest, Refusal, ReviewedPullRequest,
+    task_merge::{BaseUpdate, BaseUpdateVerdict},
+};
 use orbit_proto::{
     action,
     instance_check::{Commit, MergeRound},
@@ -234,6 +237,45 @@ pub(crate) async fn push(
         .await
     })
     .await
+}
+
+/// Proves a task pull request's update from objects fetched with a read-only token, never from its Instance.
+pub(crate) async fn prove_base_update(
+    state: &AppState,
+    project: i64,
+    update: BaseUpdate,
+) -> HostResult<BaseUpdateVerdict> {
+    let unavailable = || {
+        Refusal::conflict(
+            "tasks.base_update_unavailable",
+            "Could not read the pull request update from GitHub.",
+        )
+    };
+    let repository = crate::db::projects::get_project_by_id(project)
+        .await
+        .map_err(|_| unavailable())?
+        .as_ref()
+        .and_then(crate::github::token::project_repository)
+        .ok_or_else(unavailable)?;
+    let token = crate::github::token::repository_token(
+        &state.github_api,
+        &repository,
+        crate::github::Access::Read,
+    )
+    .await
+    .map_err(|_| unavailable())?;
+    let token = zeroize::Zeroizing::new(token.token);
+    let url = repository.https_url();
+    let remote = git_push::Remote::GitHub {
+        url: &url,
+        token: &token,
+    };
+    #[cfg(test)]
+    let remote = state
+        .task_git_remote
+        .as_deref()
+        .map_or(remote, git_push::Remote::Local);
+    git_push::base_update::prove(&update, remote).await
 }
 
 pub(crate) async fn ready(

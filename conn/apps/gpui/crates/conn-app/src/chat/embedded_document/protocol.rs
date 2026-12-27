@@ -507,7 +507,7 @@ pub(super) fn read_html_guest_message(data: &Value) -> Option<HtmlGuestMessage> 
     match object.get("method")?.as_str()? {
         "ui/notifications/size-changed" => {
             let height = params?.get("height")?.as_f64()?;
-            (height.is_finite() && height > 0.0)
+            (height.is_finite() && height >= 0.0)
                 .then_some(HtmlGuestMessage::ContentHeight(height as f32))
         }
         "ui/open-link" => {
@@ -1777,6 +1777,18 @@ mod tests {
             Some(HtmlGuestMessage::ContentHeight(321.5)),
             "height",
         );
+        for (height, wanted) in [
+            (0.0, Some(HtmlGuestMessage::ContentHeight(0.0))),
+            (-1.0, None),
+        ] {
+            assert_eq!(
+                read_html_guest_message(&json!({
+                    "jsonrpc": "2.0", "method": "ui/notifications/size-changed", "params": { "height": height }
+                })),
+                wanted,
+                "a page with nothing in its flow is {height} tall",
+            );
+        }
         assert_eq!(
             read_html_guest_message(&json!({
                 "jsonrpc": "2.0", "id": 4, "method": "ui/open-link", "params": { "url": "javascript:alert(1)" }

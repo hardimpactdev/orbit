@@ -19,7 +19,10 @@ use orbit_extension::{
     PublishedPullRequest, Refusal, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
     Secret, StartProcess, TaskPullRequest, TaskTurnStatus, Transactions,
     live::PendingEvent,
-    task_merge::{FeedbackAdmission, FeedbackSource, GitHubFeedback, TaskMergeQueue},
+    task_merge::{
+        BaseUpdate, BaseUpdateVerdict, FeedbackAdmission, FeedbackSource, GitHubFeedback,
+        TaskMergeQueue,
+    },
     testing::TestTransactions,
 };
 use orbit_proto::instance_check::{Checked, Commit, MergeRound};
@@ -44,6 +47,86 @@ pub(super) type HistoryAnswer = Arc<
         + Send
         + Sync,
 >;
+
+/// How core's create of a Linux copy ends.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CreateEnd {
+    Active,
+    /// Failed, with the node or provisioning cause core confirms, if any.
+    Failed(Option<&'static str>),
+}
+
+/// Core's one copy under a start's reserved name, on Linux nodes `dev` and `other`. A fresh copy goes on `dev` unless
+/// the start excludes it; a failed one is created again where it is.
+#[derive(Debug, Default)]
+pub(super) struct Placed {
+    pub(super) copy: Option<InstanceFacts>,
+    pub(super) failure: Option<orbit_extension::CreateFailure>,
+    /// How the next creates end, in order.
+    pub(super) ends: std::collections::VecDeque<CreateEnd>,
+    /// The node of each create, in order.
+    pub(super) created: Vec<String>,
+    /// How core refuses to say whether another node is ready, or that none is.
+    pub(super) elsewhere: Option<Result<bool, Refusal>>,
+    /// How core refuses a queued start that excludes a node.
+    pub(super) lost: Option<Refusal>,
+}
+
+impl Placed {
+    /// Creates the copy, as core does for a clone under its name.
+    fn create(&mut self, clone: &RestrictedClone) -> (i64, OperationFacts) {
+        let copies = i64::try_from(self.created.len()).unwrap();
+        let mut copy = self.copy.take().unwrap_or_else(|| InstanceFacts {
+            id: INSTANCE + copies,
+            project_id: clone.project,
+            node: if clone.elsewhere.as_ref().is_some_and(|e| e.node == "dev") {
+                "other".into()
+            } else {
+                "dev".into()
+            },
+            name: clone.name.clone(),
+            branch: Some(clone.name.clone()),
+            domain: None,
+            production: false,
+            restricted: true,
+            status: String::new(),
+            power: "awake".into(),
+            busy: false,
+            starting_commit: None,
+            vm_template: None,
+        });
+        self.created.push(copy.node.clone());
+        let end = self.ends.pop_front().expect("no further create");
+        let operation = Uuid::new_v4();
+        let failed = matches!(end, CreateEnd::Failed(_));
+        copy.status = if failed { "failed" } else { "active" }.into();
+        self.failure = match end {
+            CreateEnd::Failed(Some(cause)) => Some(orbit_extension::CreateFailure {
+                operation,
+                node: copy.node.clone(),
+                cause: cause.into(),
+                started_at: Utc::now(),
+            }),
+            CreateEnd::Failed(None) | CreateEnd::Active => None,
+        };
+        let facts = OperationFacts {
+            id: operation,
+            kind: "instance.create".into(),
+            node: copy.node.clone(),
+            status: if failed {
+                OperationStatus::Failed
+            } else {
+                OperationStatus::Succeeded
+            },
+            error: failed.then(|| format!("the create on {} broke", copy.node)),
+            error_code: failed.then(|| "operation.failed".into()),
+            input: Value::Null,
+        };
+        let id = copy.id;
+        self.copy = Some(copy);
+        (id, facts)
+    }
+}
 
 /// One `Host::instance_check` invocation recorded by [`Fake`].
 #[derive(Debug, Clone)]
@@ -115,12 +198,21 @@ pub(crate) struct Fake {
     operations: Mutex<Vec<Run>>,
     /// The expected remote ref for each push.
     push_heads: Mutex<Vec<Option<Commit>>>,
+    /// What the Git proof of a pull request update answers, while set, and each update it was asked for, in order.
+    pub(super) base_update: Mutex<Option<BaseUpdateVerdict>>,
+    pub(super) base_updates: Mutex<Vec<BaseUpdate>>,
     /// How GitHub refuses the next pull request publications, while set.
     publish_refusal: Mutex<Option<Refusal>>,
     /// How core refuses the next Instance destroys, while set.
-    destroy_refusal: Mutex<Option<Refusal>>,
+    pub(super) destroy_refusal: Mutex<Option<Refusal>>,
     /// Runs once before the next Instance destroy, while set: something that lands while a teardown runs.
-    before_destroy: Mutex<Option<BeforeDestroy>>,
+    pub(super) before_destroy: Mutex<Option<BeforeDestroy>>,
+    /// The names whose next placement checks core makes wait, in order; each is taken once.
+    pub(super) full_once: Mutex<Vec<String>>,
+    /// The name of each restricted clone core was asked for, in order.
+    pub(super) cloned_names: Mutex<Vec<String>>,
+    /// While set, core keeps the start's copy across clones, lookups and destroys.
+    pub(super) placed: Mutex<Option<Placed>>,
     /// How core refuses the next restricted clones, while set; otherwise the Project has no default Instance.
     pub(super) clone_refusal: Mutex<Option<Refusal>>,
     /// The restricted clones core was asked for.
@@ -701,7 +793,23 @@ impl Host for Fake {
         _project: i64,
         _name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<InstanceFacts>>> {
-        Box::pin(async { Ok(None) })
+        let placed = self.placed.lock().unwrap();
+        let copy = placed.as_ref().and_then(|placed| placed.copy.clone());
+        Box::pin(async move { Ok(copy) })
+    }
+
+    fn create_failure(
+        &self,
+        id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::CreateFailure>>> {
+        let failure = self.placed.lock().unwrap().as_ref().and_then(|placed| {
+            let failed = placed
+                .copy
+                .as_ref()
+                .is_some_and(|copy| copy.id == id && copy.status == "failed");
+            placed.failure.clone().filter(|_| failed)
+        });
+        Box::pin(async move { Ok(failure) })
     }
 
     fn vm_create_refused(&self, _id: i64) -> BoxFuture<'_, HostResult<bool>> {
@@ -960,15 +1068,10 @@ impl Host for Fake {
     }
 
     fn linux_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<LinuxTaskNode>>> {
-        let task_slots = *self.node_task_slots.lock().unwrap();
-        let occupied_slots = *self.awake_task_copies.lock().unwrap();
         Box::pin(async move {
             Ok(vec![LinuxTaskNode {
                 name: "dev".into(),
-                online: true,
                 task_instances: Some(true),
-                task_slots,
-                occupied_slots,
             }])
         })
     }
@@ -996,6 +1099,19 @@ impl Host for Fake {
             self.push_heads.lock().unwrap().push(expected_head);
             self.called("push_task_branch");
             Ok(())
+        })
+    }
+
+    fn prove_base_update(
+        &self,
+        _project: i64,
+        update: BaseUpdate,
+    ) -> BoxFuture<'_, HostResult<BaseUpdateVerdict>> {
+        Box::pin(async move {
+            self.base_updates.lock().unwrap().push(update);
+            self.base_update.lock().unwrap().clone().ok_or_else(|| {
+                Refusal::conflict("tasks.base_update_unavailable", "No Git objects.")
+            })
         })
     }
 
@@ -1028,14 +1144,45 @@ impl Host for Fake {
         unreachable!("restricted_instance")
     }
 
-    fn check_linux_task_placement(&self, _project: i64) -> BoxFuture<'_, HostResult<()>> {
-        Box::pin(async { Ok(()) })
+    fn check_linux_task_placement<'a>(
+        &'a self,
+        _project: i64,
+        name: &'a str,
+        excluded: Option<&'a str>,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        let mut full = self.full_once.lock().unwrap();
+        if let Some(at) = full.iter().position(|full| full == name) {
+            full.remove(at);
+            return Box::pin(async {
+                let code = orbit_extension::INSTANCE_TASK_CAPACITY_REACHED;
+                Err(Refusal::new(429, code, "No free slot."))
+            });
+        }
+        drop(full);
+        let refusal = excluded.and_then(|_| {
+            let placed = self.placed.lock().unwrap();
+            placed.as_ref().and_then(|placed| placed.lost.clone())
+        });
+        Box::pin(async move { refusal.map_or(Ok(()), Err) })
+    }
+
+    fn other_linux_task_node<'a>(
+        &'a self,
+        _project: i64,
+        _node: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        let answer = {
+            let placed = self.placed.lock().unwrap();
+            placed.as_ref().and_then(|placed| placed.elsewhere.clone())
+        };
+        Box::pin(async move { answer.unwrap_or(Ok(true)) })
     }
 
     fn instance_clone(
         &self,
         clone: RestrictedClone,
     ) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>> {
+        self.cloned_names.lock().unwrap().push(clone.name.clone());
         // A start reaches core's clone and fails there cleanly: no copy is made.
         self.clones
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1049,6 +1196,22 @@ impl Host for Fake {
             if let Some(gate) = gate {
                 entered.notify_one();
                 gate.notified().await;
+            }
+            // Core commits the caller's claim with a fresh copy, and never for a copy it already holds.
+            let fresh = {
+                let placed = self.placed.lock().unwrap();
+                placed.as_ref().is_some_and(|placed| placed.copy.is_none())
+            };
+            if refusal.is_none()
+                && fresh
+                && let Some(elsewhere) = &clone.elsewhere
+            {
+                tasks::transaction((elsewhere.admitted)()).await?;
+            }
+            if refusal.is_none()
+                && let Some(placed) = self.placed.lock().unwrap().as_mut()
+            {
+                return Ok(placed.create(&clone));
             }
             if succeeds && refusal.is_none() {
                 return Ok((
@@ -1082,6 +1245,9 @@ impl Host for Fake {
             }
             if let Some(refusal) = self.destroy_refusal.lock().unwrap().clone() {
                 return Err(refusal);
+            }
+            if let Some(placed) = self.placed.lock().unwrap().as_mut() {
+                placed.copy = None;
             }
             Ok(None)
         })
@@ -1828,6 +1994,29 @@ async fn feedback_round(host: &Arc<dyn Host>, group: &Row) {
         FeedbackAdmission::Recorded
     );
     dispatch_feedback(&**host, group.id).await.unwrap();
+}
+
+/// Waits until every background park and publication follow-up has ended, then wakes the task instance if one of them
+/// put it to sleep: a test goes on from a known state, whichever of the two came first.
+pub(super) async fn rested(fake: &Fake) {
+    crate::park::settled().await;
+    let running = || {
+        let operations = fake.operations.lock().unwrap();
+        operations
+            .iter()
+            .find(|run| run.facts.status == OperationStatus::Running)
+            .map(|run| run.facts.id)
+    };
+    // The park that started a sleep may run it itself, so its Operation can have no job left here and still go on.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(id) = running() {
+            fake.settle(id).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the background Operations end");
+    *fake.power.lock().unwrap() = "awake";
 }
 
 /// Waits for the background wake a step just requested to start and end, with every Operation it started.
@@ -4360,13 +4549,9 @@ async fn deferred_wake_claims_freed_slot_ahead_of_linux_queue_without_oversubscr
     wake::wake_deferred(&fake.host()).await.unwrap();
     wake::settled_claims().await;
 
-    // The deferred wake claimed the 1 freed slot immediately: `has_free_linux_task_slot` now
-    // reports `false` so `queue::drain_linux` cannot oversubscribe the node with a `todo` task.
-    assert!(
-        !crate::queue::has_free_linux_task_slot(&*fake.host())
-            .await
-            .unwrap()
-    );
+    // The deferred wake claimed the 1 freed slot immediately, and core hears of it while it decides on a queued start,
+    // so it cannot oversubscribe the node with a `todo` task.
+    assert_eq!(wake::claimed_on("dev").await, [INSTANCE]);
 
     gate.notify_one();
     woken(&fake).await;
@@ -4435,17 +4620,11 @@ fn is_eligible_linux_task_node_matches_unconfigured_fleet_fallback() {
     let unconfigured = vec![
         LinuxTaskNode {
             name: "dev-a".into(),
-            online: true,
             task_instances: None,
-            task_slots: Some(2),
-            occupied_slots: 0,
         },
         LinuxTaskNode {
             name: "dev-disabled".into(),
-            online: true,
             task_instances: Some(false),
-            task_slots: Some(2),
-            occupied_slots: 0,
         },
     ];
     assert!(crate::queue::is_eligible_linux_task_node(
@@ -4464,17 +4643,11 @@ fn is_eligible_linux_task_node_matches_unconfigured_fleet_fallback() {
     let opted_in = vec![
         LinuxTaskNode {
             name: "beast".into(),
-            online: true,
             task_instances: Some(true),
-            task_slots: Some(3),
-            occupied_slots: 0,
         },
         LinuxTaskNode {
             name: "unopted".into(),
-            online: true,
             task_instances: None,
-            task_slots: Some(2),
-            occupied_slots: 0,
         },
     ];
     assert!(crate::queue::is_eligible_linux_task_node(

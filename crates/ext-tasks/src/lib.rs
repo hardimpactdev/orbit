@@ -58,6 +58,7 @@ mod correction;
 mod correction_approval_migration;
 mod dependencies;
 mod evidence;
+mod failover;
 mod feedback;
 /// The migration that makes a fix-up's subtask nullable, for the test that it keeps every fix-up.
 #[cfg(test)]
@@ -391,6 +392,10 @@ impl Extension for Tasks {
             queue::wake_linux(&host).await;
             Ok(())
         })
+    }
+
+    fn claimed_linux_wakes<'a>(&'a self, node: &'a str) -> BoxFuture<'a, Vec<i64>> {
+        Box::pin(wake::claimed_on(node))
     }
 
     fn node_converged<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {

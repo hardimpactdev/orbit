@@ -2978,6 +2978,7 @@ fn restricted(project: i64, name: &str) -> orbit_extension::RestrictedClone {
         }],
         runner: None,
         preview: false,
+        elsewhere: None,
     }
 }
 

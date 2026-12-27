@@ -242,7 +242,7 @@ pub struct IsolatedSurface {
     /// the page holds no signed URL.
     page_url: String,
     /// Serves the host page; dropping it stops the server.
-    _page_server: Option<LocalPage>,
+    page_server: Option<LocalPage>,
     focus_handle: FocusHandle,
     #[cfg(any(test, feature = "test-support"))]
     last_release: Option<Point<Pixels>>,
@@ -321,6 +321,15 @@ fn runtime_phase(state: &WebRuntimeState) -> SurfacePhase {
     }
 }
 
+/// The phase while a start this surface waits for has not settled. The runtime still tells of
+/// its last failure until that start gets going, which is no failure of this one.
+fn pending_phase(state: &WebRuntimeState) -> SurfacePhase {
+    match state {
+        WebRuntimeState::Failed(_) => SurfacePhase::Starting,
+        state => runtime_phase(state),
+    }
+}
+
 fn initial_phase() -> SurfacePhase {
     match runtime_warmup::state() {
         WebRuntimeState::Running => SurfacePhase::Running,
@@ -390,7 +399,7 @@ impl IsolatedSurface {
             panel_clip: None,
             prefix: Rc::new(RefCell::new(prefix)),
             page_url,
-            _page_server: page_server,
+            page_server,
             focus_handle: cx.focus_handle(),
             #[cfg(any(test, feature = "test-support"))]
             last_release: None,
@@ -496,7 +505,7 @@ impl IsolatedSurface {
             panel_clip: Some(card_clip),
             prefix: Rc::new(RefCell::new(String::new())),
             page_url,
-            _page_server: None,
+            page_server: None,
             focus_handle: cx.focus_handle(),
             #[cfg(any(test, feature = "test-support"))]
             last_release: None,
@@ -791,6 +800,33 @@ impl IsolatedSurface {
         }
     }
 
+    /// Runs `code` once in the document this surface serves itself, also when Chromium reports
+    /// that document's load before its commit. The answer arrives when the script ran to its end;
+    /// the channel closes without one when it did not, or when there is no page to run it in.
+    pub fn run_in_host_page(&self, code: &str) -> futures::channel::oneshot::Receiver<()> {
+        let (completed, answer) = futures::channel::oneshot::channel();
+        if let (Some(view), Some(server)) = (self.view.borrow().as_ref(), &self.page_server) {
+            view.execute_in_origin(&server.origin(), code, move || {
+                let _ = completed.send(());
+            });
+        }
+        answer
+    }
+
+    /// The host page's address and origin.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn host_page_for_test(&self) -> Option<(String, String)> {
+        self.page_server
+            .as_ref()
+            .map(|server| (server.url(), server.origin()))
+    }
+
+    /// Whether Chromium is still being downloaded, which no page load can outrun.
+    #[must_use]
+    pub fn is_downloading(&self) -> bool {
+        matches!(self.phase, SurfacePhase::Downloading(_))
+    }
+
     /// Loads the host page again, which replaces everything the previous one held. Callbacks
     /// of the load before it no longer count.
     pub fn reload_page(&mut self, cx: &mut Context<'_, Self>) {
@@ -820,7 +856,7 @@ impl IsolatedSurface {
         } else {
             // The launch warm-up is normally under way; this joins it, or retries after a failure.
             runtime_warmup::begin(cx);
-            self.phase = runtime_phase(&runtime_warmup::state());
+            self.phase = pending_phase(&runtime_warmup::state());
             self.poll_runtime_ready(cx);
         }
         cx.notify();
@@ -858,7 +894,7 @@ impl IsolatedSurface {
                     _ => None,
                 };
                 let alive = this.update(cx, |surface, cx| {
-                    let phase = finished.clone().unwrap_or_else(|| runtime_phase(&state));
+                    let phase = finished.clone().unwrap_or_else(|| pending_phase(&state));
                     let ready = matches!(phase, SurfacePhase::Running);
                     if surface.phase != phase {
                         surface.phase = phase;
@@ -1636,6 +1672,18 @@ mod tests {
     use conn_ui::chrome::{CardClip, CardJoin};
     use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
     use gpui_kit::{Bounds, MouseButton, point};
+
+    #[test]
+    fn a_pending_start_does_not_show_the_failure_before_it() {
+        let failed = WebRuntimeState::Failed("the host was lost".into());
+        assert_eq!(pending_phase(&failed), SurfacePhase::Starting);
+        assert_eq!(
+            pending_phase(&WebRuntimeState::Downloading {
+                progress_percent: 40
+            }),
+            SurfacePhase::Downloading(40)
+        );
+    }
 
     #[test]
     fn canvas_pinch_still_reaches_the_surface_after_a_keyboard_shortcut() {
