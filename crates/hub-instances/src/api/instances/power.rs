@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::{extract::Path, response::Response};
 use laravel::container::Inject;
 use orbit_hub_shared_operations::instance_wake;
-use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
+use orbit_proto::instance::{AgentHomeFile, INSTANCE_VM_LIMIT_REACHED};
 use serde_json::json;
 
 use super::{active_unbusy, find};
@@ -47,7 +47,7 @@ async fn start(state: &AppState, id: &str, kind: &'static str) -> ApiResult<db::
         if kind == power::SLEEP {
             power::sleep(s, id).await
         } else {
-            power::wake(s, id, false).await
+            power::wake(s, id, None).await
         }
     });
     Ok(op)
@@ -85,7 +85,7 @@ pub(super) async fn wake_held(
     })
     .await?;
     match op {
-        Some(op) => Ok(run_wake(state, op, false)
+        Some(op) => Ok(run_wake(state, op, None)
             .await?
             .map_err(|error| error.message)),
         None => Ok(Ok(())),
@@ -100,8 +100,8 @@ const TASK_HOLD_WAIT: Duration = Duration::from_hours(2);
 /// waits for an Operation that holds the Instance to end, on the lock map, before it wakes; and the wake waits until the
 /// Instance's Conn Server answers, so the step's first turn, check or export is not refused. An Instance that is not
 /// asleep needs no wake. `503 instance.wake_failed` with the wake's error when it fails, and when the Instance stayed
-/// held for [`TASK_HOLD_WAIT`].
-pub async fn wake_for_task(state: &AppState, id: i64) -> ApiResult<()> {
+/// held for [`TASK_HOLD_WAIT`]. `files` are the current agent home files of a macOS task VM ([`power::wake`]).
+pub async fn wake_for_task(state: &AppState, id: i64, files: Vec<AgentHomeFile>) -> ApiResult<()> {
     let op = loop {
         if !ops::wait_until_free(state, id, &ops::busy_kinds(), TASK_HOLD_WAIT).await {
             return Err(wake_failed(format!(
@@ -123,7 +123,7 @@ pub async fn wake_for_task(state: &AppState, id: i64) -> ApiResult<()> {
     let Some(op) = op else {
         return Ok(());
     };
-    run_wake(state, op, true).await?
+    run_wake(state, op, Some(files)).await?
 }
 
 /// Starts putting awake task Instance `id` to sleep for Tasks (`task/park-and-wake`), freeze only: an `instance.sleep`
@@ -186,23 +186,23 @@ async fn record_wake(id: i64, for_task: bool) -> ApiResult<Option<db::Operation>
     ))
 }
 
-/// Runs recorded wake `op` and answers once it ended, with the wake's error when it failed. `conn`: the wake also waits
-/// for the Instance's Conn Server ([`power::wake`]).
+/// Runs recorded wake `op` and answers once it ended, with the wake's error when it failed. `task`: the wake is for a
+/// task step ([`power::wake`]).
 async fn run_wake(
     state: &AppState,
     op: db::Operation,
-    conn: bool,
+    task: Option<Vec<AgentHomeFile>>,
 ) -> ApiResult<Result<(), ApiError>> {
     let (op_id, instance) = (op.id, op.input["instance_id"].as_i64().unwrap_or_default());
     // The wake's end is a release of the lock map. A task step waits for the wake to end, however long the node takes
     // within its answer timeout; a request waits as long as a visit.
-    let wait = if conn {
+    let wait = if task.is_some() {
         orbit_hub_core::operations::POWER_ACTION_TIMEOUT + Duration::from_secs(15)
     } else {
         Duration::from_secs(power::READY_SECONDS + 15)
     };
     let mut ended = state.locks.releases(Some(wait));
-    operations::run(state, op, move |s| power::wake(s, instance, conn));
+    operations::run(state, op, move |s| power::wake(s, instance, task));
     loop {
         let op = db::get_operation(op_id)
             .await?

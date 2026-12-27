@@ -25,6 +25,7 @@ use orbit_extension::{
     },
     testing::TestTransactions,
 };
+use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::instance_check::{Checked, Commit, MergeRound};
 use uuid::Uuid;
 
@@ -159,6 +160,8 @@ pub(crate) struct Fake {
     pub(super) gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// The error the next wake fails with; `None` wakes the task instance.
     wake_error: Mutex<Option<String>>,
+    /// The agent home files each wake carried, in order.
+    pub(super) wake_files: Mutex<Vec<Vec<AgentHomeFile>>>,
     /// The code a freeze-only sleep refuses with; `None` puts the task instance to sleep.
     sleep_refusal: Mutex<Option<&'static str>>,
     /// While set, a freeze-only sleep waits for it, as one the node is still carrying out.
@@ -366,6 +369,11 @@ impl Fake {
         } else {
             Err(Refusal::conflict(code, "The task instance sleeps."))
         }
+    }
+
+    /// Makes the next wakes fail with `error`, or succeed again.
+    pub(super) fn fail_wakes(&self, error: Option<&str>) {
+        *self.wake_error.lock().unwrap() = error.map(str::to_owned);
     }
 
     /// Records a call; answers how often it was made.
@@ -1276,9 +1284,10 @@ impl Host for Fake {
         })
     }
 
-    fn instance_wake(&self, _id: i64) -> BoxFuture<'_, HostResult<()>> {
+    fn instance_wake(&self, _id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             self.called("instance_wake");
+            self.wake_files.lock().unwrap().push(files);
             let gate = self.gate.lock().unwrap().clone();
             if let Some(gate) = gate {
                 gate.notified().await;

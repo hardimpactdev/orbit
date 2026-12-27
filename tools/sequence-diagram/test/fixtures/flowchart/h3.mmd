@@ -8,7 +8,7 @@ flowchart BT
   end
   subgraph core["Core services"]
     subgraph api["API tier"]
-      gw[API gateway] --> authsvc[Auth service]
+      gw[API router] --> authsvc[Auth service]
       gw --> orders[Orders service]
       gw --> search[Search service]
       gw --> notif[Notification service]

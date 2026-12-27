@@ -72,6 +72,7 @@ fn client(
     )]
     let mut builder = Client::builder()
         .no_proxy()
+        .http1_only()
         .referer(false)
         .timeout(request.timeout)
         .redirect(Policy::custom(|attempt| {

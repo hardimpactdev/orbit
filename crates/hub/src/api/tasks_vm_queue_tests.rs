@@ -574,7 +574,7 @@ async fn mac_wakes_precede_starts_without_blocking_a_free_mac(app: Application) 
     .await
     .unwrap();
     let agent = s.bus.agent().unwrap();
-    agent.hold_kind(action::INSTANCE_WAKE);
+    agent.hold_kind(action::INSTANCE_WAKE_TASK);
     orbit_hub_core::extensions::vm_capacity_raised("studio")
         .await
         .unwrap();

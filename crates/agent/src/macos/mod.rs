@@ -1271,6 +1271,7 @@ mod tests {
             orbit_proto::action::INSTANCE_SLEEP,
             orbit_proto::action::INSTANCE_SLEEP_FROZEN,
             orbit_proto::action::INSTANCE_WAKE,
+            orbit_proto::action::INSTANCE_WAKE_TASK,
         ] {
             let result = nats::dispatch_order(&ctx, kind, &serde_json::json!({}));
             assert_eq!(

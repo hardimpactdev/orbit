@@ -31,7 +31,7 @@ Conn’s client and Server diagrams live under `conn/docs/flows/`. Paths below s
 
 Every file under `docs/flows/` is valid Mermaid `sequenceDiagram` syntax enhanced with two comment directives that `docs/flow.js` renders interactively:
 
-- **`%% lane <Id> icon=<name> pill=<label> tone=<color>`** styles a participant column. Supported icons: `desktop`, `mobile`, `browser`, `terminal`, `server`, `gateway`, `database`, `workflow`, `lsp`. Supported tones: `gray`, `blue`, `green`, `amber`, `purple`, `red`.
+- **`%% lane <Id> icon=<name> pill=<label> tone=<color>`** styles a participant column. Supported icons: `desktop`, `mobile`, `browser`, `terminal`, `server`, `database`, `workflow`, `lsp`, and a shield (`icon=gateway`). Supported tones: `gray`, `blue`, `green`, `amber`, `purple`, `red`.
 - **`%%> ...`** lines immediately after a message or `Note over` attach rich expandable details to that step (headings ending with `:`, bullet lists starting with `- `, and inline `` `code` `` spans).
 
 Place a chart on any `.mdx` page with:

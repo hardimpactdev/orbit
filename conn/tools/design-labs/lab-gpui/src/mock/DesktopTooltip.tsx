@@ -3,7 +3,7 @@ import { useEffect, useRef } from "react";
 /** One top-layer tooltip can cross the resizable panel and scroll boundaries. */
 export function DesktopTooltip() {
   const ref = useRef<HTMLDivElement>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- delegates hover and keyboard focus for the desktop shell
+  // Delegates hover and keyboard focus for the desktop shell
   useEffect(() => {
     const tip = ref.current!;
     const shell = tip.parentElement!;

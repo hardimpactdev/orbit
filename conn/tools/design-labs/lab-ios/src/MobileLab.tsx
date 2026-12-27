@@ -43,7 +43,7 @@ export function MobileLab() {
     [fit, setFit] = useState(1),
     [textSize, setTextSize] = useState(readTextSize),
     [keyboard, setKeyboard] = useState(false);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fit the whole phone, including its toolbar, in the preview viewport.
+  // Fit the whole phone, including its toolbar, in the preview viewport.
   useLayoutEffect(() => {
     const el = toolbar.current!;
     const resize = () =>
@@ -74,7 +74,7 @@ export function MobileLab() {
     url.launch === "setup" || url.launch === "downloading" || url.launch === "finalizing";
   const workspace =
     url.launch === "workspace" || url.launch === "offline" || (!!failure && url.device === "saved");
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- The lab clock stands in for Orbit discovery and cache initialization.
+  // The lab clock stands in for Orbit discovery and cache initialization.
   useEffect(() => {
     const phase = url.launch;
     if (!isTimedPhase(phase)) return;

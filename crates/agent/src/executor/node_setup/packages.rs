@@ -1,6 +1,6 @@
 //! Base package installation and narrowly suspended owned DNS.
 //!
-//! Ported from `apps/agent/src/commands/node_bootstrap.rs` (`feat/gateway-rust-migration`):
+//! Ported from `apps/agent/src/commands/node_bootstrap.rs` (the Rust migration branch):
 //! runs `apt-get update` and `apt-get install --no-upgrade --no-install-recommends` for Orbit's
 //! base packages (so already-installed held packages on shared nodes are never upgraded).
 //! When `apt-get update` fails and package-source hosts do not resolve, inspects

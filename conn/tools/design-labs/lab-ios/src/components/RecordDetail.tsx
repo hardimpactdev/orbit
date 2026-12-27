@@ -17,7 +17,7 @@ export function DetailField({
   return (
     <div className="ios-detail-field">
       <dt
-        // oxlint-disable-next-line t3code/no-native-title-tooltip -- lab hover labels the field icon when the text is hidden
+        // Lab hover labels the field icon when the text is hidden
         title={label}
       >
         <span className="ios-field-label">{label}</span>
@@ -88,7 +88,7 @@ export function RecordDetail<Tab extends keyof typeof sections>(
               key={id}
               type="button"
               className="m-wsbar-tab"
-              // oxlint-disable-next-line t3code/no-native-title-tooltip -- lab hover labels the icon-only tab
+              // Lab hover labels the icon-only tab
               title={sections[id].label}
               aria-label={sections[id].label}
               data-active={props.tab === id}

@@ -1,7 +1,7 @@
 //! `node.remove`: the node leaves the fleet.
 //!
 //! Order of steps (ported from Orbit's `apps/agent/src/commands/agent_footprint.rs` `remove` and
-//! `apps/gateway/app/Domain/Nodes/RustNodeRemovalPlan.php` `departing`):
+//! the old PHP Hub's `app/Domain/Nodes/RustNodeRemovalPlan.php` `departing`):
 //!
 //! 1. [`node_remove`] checks preconditions without touching the agent's state folder (`seal.key`,
 //!    `journal/`, config, credentials, or unit), so the executor bus can journal the result,

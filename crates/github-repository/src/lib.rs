@@ -323,6 +323,35 @@ impl RepositoryClient {
         self.pages(url, |page: Vec<Review>| Ok((page, None))).await
     }
 
+    /// Lists every file a pull request changes. Requires Pull requests read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the number is invalid or the read cannot be completed. GitHub lists at most 3,000 files, so
+    /// compare the count with [`PullRequest::changed_files`].
+    pub async fn pull_files(&self, number: u64) -> Result<Vec<PullFile>> {
+        let url = path(&self.repository, &["pulls", &pull_number(number)?, "files"])?;
+        self.pages(url, |page: Vec<PullFile>| Ok((page, None)))
+            .await
+    }
+
+    /// Reads a commit's tree and parents. Requires Contents read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SHA is invalid or GitHub answers for another commit.
+    pub async fn commit_object(&self, sha: &str) -> Result<CommitObject> {
+        if !valid_sha(sha) {
+            return Err(Error::Invalid("commit SHA"));
+        }
+        let url = path(&self.repository, &["git", "commits", sha])?;
+        let (_, commit): (_, CommitObject) = self.read(self.request(Method::GET, &url)).await?;
+        if commit.sha != sha {
+            return Err(Error::Response);
+        }
+        Ok(commit)
+    }
+
     /// Reads the bot account of the GitHub App with `slug`.
     ///
     /// # Errors
@@ -893,6 +922,40 @@ pub struct PullRequest {
     /// The commit GitHub's merge created on the base branch, once merged.
     #[serde(default)]
     pub merge_commit_sha: Option<String>,
+    /// How many files the PR changes. A list read omits it.
+    #[serde(default)]
+    pub changed_files: Option<usize>,
+}
+
+/// One file a pull request changes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct PullFile {
+    /// The path at the head, or the deleted path.
+    pub filename: String,
+    /// The path a renamed file had before.
+    #[serde(default)]
+    pub previous_filename: Option<String>,
+}
+
+/// A commit's tree and parents.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct CommitObject {
+    /// The commit SHA.
+    pub sha: String,
+    /// The tree the commit records.
+    pub tree: ObjectId,
+    /// The parents in order.
+    pub parents: Vec<ObjectId>,
+}
+
+/// A Git object ID.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct ObjectId {
+    /// The full SHA.
+    pub sha: String,
 }
 
 /// A PR's branch and commit as reported by GitHub.
@@ -932,7 +995,7 @@ pub struct Actor {
 }
 
 /// A required context, optionally restricted to its reporting GitHub App.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RequiredCheck {
     /// Check run name or commit status context.
     pub context: String,

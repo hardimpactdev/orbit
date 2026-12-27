@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/node/role-add.mmd
+  %% source: hardimpactdev/orbit (Rust migration branch): docs/cli/node/role-add.mmd
   %% command: node:role:add
   %% kind: node.role_add
   autonumber
@@ -86,7 +86,7 @@ sequenceDiagram
       %%> - on Instance hosts, the root agent publishes the bridge owner list at converge and refreshes it on create, destroy, start and stop. Both doors require a matching revision locked by a live Incus subscriber. Reconnection requires fresh inventory. The agent retries failed reads and running Instances awaiting DHCP without waiting for another lifecycle change. The services door requires a matching credential. If any allow list is active, a source that is neither an Instance nor the running image build, or an unavailable list, gets `403 egress.identity_unavailable` at the internet door. Otherwise public IPv4 remains available. Plain HTTP strips Orbit, proxy authorization and forwarding headers before direct or parent forwarding.
       %%> - routes every role download (packages, release Tools, APT signing keys, runtime archives) through the node's egress proxy when configured
       %%> - sends JetStream progress acks while running and stops at the first failing step, leaving completed changes in place
-      %%> - For app roles, install the pinned Incus base and client when the base is absent. Upgrade only a strictly older base, including held packages and the VM metapackage only if already installed, in one apt transaction. Keep equal, newer or unrecognized versions. After installation or upgrade, wait up to 60 seconds for Incus before configuring the host. A failed install or readiness check stops the role.
+      %%> - For app roles, first remove the legacy APT pin `/etc/apt/preferences.d/<prefix>-incus` if present. Then install the pinned Incus base and client when the base is absent. Upgrade only a strictly older base, including held packages and the VM metapackage only if already installed, in one apt transaction. Keep equal, newer or unrecognized versions. After installation or upgrade, wait up to 60 seconds for Incus before configuring the host. A failed install or readiness check stops the role.
       %%> - On a fresh `app-dev` node with an empty runtime and new Incus projects, the agent finishes host packages, Incus and profiles first. It builds the development image alongside two independent installs (runtime tools, and provider CLIs with PHP and Bun). All finish before live links and pruning. Step reports stay in plan order. Existing installations and `app-prod` keep serial execution.
       %%> - If a lane fails, the others finish (a built image stays), the role fails with the earliest failing step in plan order, and the retry runs serially.
       %%> - For app roles, a build container from the stock Ubuntu image runs the image's recipe through the node's egress proxy, stops and is published, compressed with `zstd`, into the node's own Incus as `orbit-instance-<12 hex>`, which the alias `orbit-instance` then names. A recipe that already has its image builds nothing. The image never leaves the node

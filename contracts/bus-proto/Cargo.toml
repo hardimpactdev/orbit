@@ -1,0 +1,30 @@
+[package]
+name = "orbit-bus-proto"
+description = "The wire format of Orbit's message bus (`orbit-bus`), over QUIC."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[features]
+# What the Hub signs and the bus checks. A client only carries a ticket and builds without the cryptography.
+authority = ["dep:ed25519-dalek", "dep:sha2"]
+
+[dependencies]
+bytes = "1"
+ed25519-dalek = { version = "2", default-features = false, optional = true }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = { version = "0.10", optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"

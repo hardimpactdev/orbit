@@ -132,7 +132,7 @@ const threads = [
   {
     id: "9d2f",
     title: "Fix flaky queue test",
-    project: "orbit-gateway",
+    project: "orbit-hub",
     status: "running",
     updated_at: "2026-11-25T09:12:44Z",
   },

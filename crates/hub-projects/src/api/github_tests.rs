@@ -146,6 +146,7 @@ async fn install_registers_the_webhook_manifest_through_the_callback(app: Applic
         manifest["hook_attributes"],
         json!({"url": "https://hooks.example/api/v1/github/webhook", "active": true})
     );
+    assert_eq!(manifest["default_permissions"]["actions"], "write");
     assert_eq!(manifest["default_permissions"]["checks"], "read");
     assert_eq!(manifest["default_permissions"]["administration"], "write");
     assert_eq!(manifest["default_permissions"]["issues"], "read");

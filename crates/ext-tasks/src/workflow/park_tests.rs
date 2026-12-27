@@ -1025,6 +1025,26 @@ async fn a_publish_failed_task_parks_and_cancels_after_one_safety_wake(_app: App
     );
 }
 
+/// Whoever takes the task lock after a failed publication can wait for its park: it counts before the lock is free.
+#[laravel::test(app = app)]
+async fn a_failed_publications_park_is_counted_before_the_task_lock_is_free(_app: Application) {
+    let group = task_with_instance().await;
+    approved(&group).await;
+    let fake = fake("awake").await;
+    *fake.publish_refusal.lock().unwrap() = Some(Refusal::conflict(
+        "tasks.publish_failed",
+        "GitHub rejected the push.",
+    ));
+    let host = fake.host();
+    publish::schedule(Arc::clone(&host), group.id);
+    while attention(&tasks::find(group.id).await.unwrap()).is_none() {
+        tokio::task::yield_now().await;
+    }
+    drop(host.lock(SLUG, &group.id.to_string()).await.unwrap());
+    park::settled().await;
+    assert_eq!(sleeps(&fake), 1, "{:?}", fake.calls());
+}
+
 #[laravel::test(app = app)]
 async fn a_parked_publish_failed_task_wakes_and_publishes_on_retry(_app: Application) {
     let group = task_with_instance().await;

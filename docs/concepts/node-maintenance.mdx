@@ -38,7 +38,7 @@ When one or more packages in `core.yaml` change, Orbit resolves the deduplicated
 | `orbit-agent` | `vpn-peers`, `agent-execution` | Inventory-only (managed as the core agent Tool) |
 | `reverb` | `websocket` | Inventory-only (digest-pinned OCI image) |
 
-When an app role runs its installation steps, a fresh Node gets `incus-base` and `incus-client`. If the installed base is older than the pin, Orbit upgrades both packages together, including the `incus` VM package only when already installed. Orbit explicitly permits apt to upgrade held packages in this transaction. Orbit leaves equal, newer and unrecognized upstream versions alone because Incus database changes are one-way.
+When an app role runs its installation steps, a fresh Node gets `incus-base` and `incus-client`. If the installed base is older than the pin, Orbit upgrades both packages together, including the `incus` VM package only when already installed. Orbit explicitly permits apt to upgrade held packages in this transaction. Orbit leaves equal, newer and unrecognized upstream versions alone because Incus database changes are one-way. Before this step, Orbit removes the legacy APT pin `/etc/apt/preferences.d/<prefix>-incus`, which could allow a downgrade. A Node that still has the file reports drift until it converges.
 
 ### Nightly workflow
 

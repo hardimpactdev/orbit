@@ -45,9 +45,9 @@
 #    tree's conn-orbit, and the previous ones, built from `git archive` with their own document
 #    (and the whole-document pin, openapi.source, they still carried; this tree has none):
 #    7f3878be (the last supported code before this change: conn-me, wake and the held session)
-#    and 662a67c4 (the held session's first Rust definition). Both name the shared definitions
-#    contracts/gateway-operations (this tree: contracts/hub-shared-operations), so their copies keep
-#    that folder and take this tree's answers there. They need those two commits in the clone
+#    and 662a67c4 (the held session's first Rust definition). Both keep the shared definitions
+#    in a folder of another name (this tree: contracts/hub-shared-operations), so their copies hold
+#    all of contracts/ and take this tree's answers in that folder. They need those two commits in the clone
 #    (hosted CI fetches just them, named by `--list-previous`); `--skip-previous` runs this tree
 #    only and says so.
 #
@@ -114,26 +114,34 @@ trap '[ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
 common_paths=(
   docs/openapi.json contracts/conn-me.json contracts/conn-profiles.json contracts/conn-session.json
   contracts/realtime-auth.json contracts/Cargo.toml contracts/Cargo.lock contracts/rust-toolchain.toml
-  contracts/github-pr contracts/hub-operations contracts/screen-transport contracts/target-notices
+  contracts/bus-client contracts/bus-proto contracts/github-pr contracts/hub-operations
+  contracts/screen-transport contracts/target-notices
   conn/Cargo.toml conn/Cargo.lock conn/rust-toolchain.toml conn/.cargo conn/crates conn/vendor
   conn/apps/server/Cargo.toml conn/apps/server/rust-toolchain.toml
   conn/apps/server/crates/conn-contract conn/apps/server/crates/conn-proto conn/apps/server/crates/conn-ws
 )
-# The generated client, the shared definitions and the exporter, by this tree's names and by the ones
-# previous_revs carry.
-previous_crate_rel=conn/apps/server/crates/conn-gateway-api
+# The generated client, the shared definitions and the exporter, by this tree's names.
 copy_paths=("${common_paths[@]}" "$crate_rel" contracts/hub-shared-operations contracts/hub-openapi)
-previous_paths=("${common_paths[@]}" "$previous_crate_rel" contracts/gateway-operations contracts/gateway-openapi)
-# conn_copy <name> [rev]: a copy of copy_paths from this tree, or of previous_paths from <rev>
-# through git archive.
+# previous_crate <rev>: the generated client's folder in a previous revision, which had another name:
+# the one server crate with a whole-document pin (openapi.source).
+previous_crate() {
+  local pins
+  pins=$(git -C "$repo" ls-tree -r --name-only "$1" -- conn/apps/server/crates/ | grep '/openapi\.source$') ||
+    fail "o: $1 has no generated client"
+  [ "$(wc -l <<<"$pins")" = 1 ] || fail "o: $1 has more than one generated client"
+  dirname "$pins"
+}
+# conn_copy <name> [rev]: a copy of copy_paths from this tree, or of the same parts of <rev> (its
+# generated client and all of contracts/) through git archive.
 # Prints the copy's root. Fresh mtimes (-m), so cargo rebuilds what it copied.
 conn_copy() {
-  local root="$work/$1" rev=${2:-} path present=()
+  local root="$work/$1" rev=${2:-} path client present=()
   mkdir -p "$root"
   if [ -z "$rev" ]; then
     (cd "$repo" && tar --exclude=target --exclude=node_modules -cf - "${copy_paths[@]}") | (cd "$root" && tar -xmf -)
   else
-    for path in "${previous_paths[@]}"; do
+    client=$(previous_crate "$rev") || exit 1
+    for path in "${common_paths[@]}" "$client" contracts; do
       git -C "$repo" cat-file -e "$rev:$path" 2>/dev/null && present+=("$path")
     done
     git -C "$repo" archive --format=tar "$rev" -- "${present[@]}" | (cd "$root" && tar -xmf -)
@@ -303,7 +311,10 @@ for consumer in "${consumers[@]}"; do
     add_optional "$dir" contracts/hub-shared-operations
   else
     dir=$(conn_copy "optional-${consumer:0:8}" "$consumer")
-    add_optional "$dir" contracts/gateway-operations
+    definitions=("$dir"/contracts/*-operations)
+    [ "${#definitions[@]}" = 1 ] && [ -d "${definitions[0]}" ] ||
+      fail "o: $consumer has no single folder of shared definitions"
+    add_optional "$dir" "${definitions[0]#"$dir/"}"
   fi
   # The consumer's own held-session, conn-me and wake caller tests, as many of them as it has.
   tests=()
@@ -314,8 +325,9 @@ for consumer in "${consumers[@]}"; do
   conn_orbit_in "$dir" "$work/o-$consumer.log" "${tests[@]}" ||
     { cat "$work/o-$consumer.log"; fail "o: $consumer's conn-orbit refused an optional addition"; }
   # A previous consumer still carries its whole-document pin (openapi.source); this tree has none.
-  if [ -f "$dir/$previous_crate_rel/openapi.source" ]; then
-    label="pin $(sed -n 's/^sha256 = "\(.\{12\}\).*/\1/p' "$dir/$previous_crate_rel/openapi.source")"
+  if [ "$consumer" != tree ]; then
+    pin="$dir/$(previous_crate "$consumer")/openapi.source"
+    label="pin $(sed -n 's/^sha256 = "\(.\{12\}\).*/\1/p' "$pin")"
   else
     label="document $(sha "$dir/docs/openapi.json" | cut -c1-12)"
   fi

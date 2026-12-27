@@ -291,6 +291,44 @@ async fn a_macos_clone_sends_the_typed_template_and_no_source(app: Application) 
     );
 }
 
+/// The wake of a task's VM is the kind that brings its tools up to the current receipt files. A teardown's safety wake
+/// names none, so it stays an ordinary wake that any agent runs.
+#[laravel::test(app = mac_app)]
+async fn a_task_wake_sends_the_current_files_to_a_macos_vm(app: Application) {
+    let s = state(&app).await;
+    mac_node(&s, NODE, "macos", true).await;
+    let project = project().await;
+    let (id, operation) = super::clone_restricted(&s, clone(project, NODE, "mac-base"))
+        .await
+        .unwrap();
+    super::tests::settle(&s, &json!({"id": operation.id.to_string()})).await;
+    let current = AgentHomeFile {
+        path: ".orbit/orbit-receipt".into(),
+        content: "current".into(),
+        executable: true,
+    };
+    for files in [vec![current], Vec::new()] {
+        idb::set_power(id, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        super::wake_for_task(&s, id, files.clone()).await.unwrap();
+        let runs = s.bus.agent().unwrap().runs();
+        let kind = if files.is_empty() {
+            action::INSTANCE_WAKE
+        } else {
+            action::INSTANCE_WAKE_TASK
+        };
+        let order = runs.last().unwrap();
+        assert_eq!(order.kind, kind);
+        assert_eq!(order.params["conn"], true);
+        assert_eq!(
+            order.params.get("agent_home_files"),
+            (!files.is_empty()).then(|| json!(files)).as_ref()
+        );
+        assert_eq!(idb::get(id).await.unwrap().unwrap().power, "awake");
+    }
+}
+
 #[laravel::test(app = mac_app)]
 async fn a_retried_clone_keeps_its_template(app: Application) {
     let s = state(&app).await;

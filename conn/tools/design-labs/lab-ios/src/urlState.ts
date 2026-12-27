@@ -194,7 +194,7 @@ function read(): LabUrlState {
 /** The lab's URL as React state; every change rewrites the query without a reload. */
 export function useLabUrlState() {
   const [state, setState] = useState(read);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the browser's back button changes the URL outside React
+  // The browser's back button changes the URL outside React
   useEffect(() => {
     const onPop = () => setState(read());
     window.addEventListener("popstate", onPop);
@@ -252,7 +252,7 @@ export function useLabUrlState() {
     },
     [state],
   );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Remember the open workspace route across launches of the preview.
+  // Remember the open workspace route across launches of the preview.
   useEffect(() => {
     const url = new URL(window.location.href);
     if (state.screen === "thread" && state.thread === IDLE_THREADS_AGENT_KEY &&

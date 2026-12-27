@@ -16,7 +16,7 @@ export function StatusDot(props: {
       style={{ background: props.ring }}
       role={props.label ? "img" : undefined}
       aria-label={props.label}
-      // oxlint-disable-next-line t3code/no-native-title-tooltip -- lab hover exposes the color-only status
+      // Lab hover exposes the color-only status
       title={props.label}
     >
       <span className="m-dot-core" data-state={props.state} />
@@ -34,7 +34,7 @@ export function WithStatusDot(props: {
   return (
     <span
       className="m-dot-host"
-      // oxlint-disable-next-line t3code/no-native-title-tooltip -- lab hover exposes the status across the icon
+      // Lab hover exposes the status across the icon
       title={props.label}
     >
       {props.children}
@@ -100,7 +100,7 @@ export function StatusBadge({ state, label }: { state: BadgeState; label?: strin
       data-state={state}
       role="img"
       aria-label={label ?? badge.label}
-      // oxlint-disable-next-line t3code/no-native-title-tooltip -- lab hover exposes the icon-only status
+      // Lab hover exposes the icon-only status
       title={label ?? badge.label}
       dangerouslySetInnerHTML={{ __html: glyph[badge.glyph]! }}
     />

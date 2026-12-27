@@ -78,7 +78,7 @@ function Feed(props: {
   readonly onReview: (selection: FileReviewSelection) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a thread opens at its newest message
+  // A thread opens at its newest message
   useLayoutEffect(() => {
     const node = ref.current;
     if (node && props.thread.entries.length) node.scrollTop = node.scrollHeight;

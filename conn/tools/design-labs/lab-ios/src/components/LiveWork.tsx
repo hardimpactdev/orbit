@@ -18,7 +18,7 @@ export function durationText(totalSeconds: number) {
 /** Conn mobile's `RunFoldWorking`: plain "Working for 59s", ticking once a second. */
 export function WorkingFold({ startSeconds }: { startSeconds: number }) {
   const [seconds, setSeconds] = useState(startSeconds);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the label ticks once a second
+  // The label ticks once a second
   useEffect(() => {
     const timer = setInterval(() => setSeconds((value) => value + 1), 1000);
     return () => clearInterval(timer);

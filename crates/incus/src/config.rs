@@ -1,6 +1,6 @@
 //! `incus.config.ensure`: set the given keys of one instance and do not clear omitted keys.
 //!
-//! Ported from `apps/agent/crates/incus/src/config.rs` (Orbit `feat/gateway-rust-migration`), extended
+//! Ported from `apps/agent/crates/incus/src/config.rs` (Orbit, the Rust migration branch), extended
 //! with the closed list of production release identity keys (`user.orbit.release.*`).
 
 use std::collections::BTreeMap;

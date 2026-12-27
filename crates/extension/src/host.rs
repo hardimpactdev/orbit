@@ -684,6 +684,13 @@ pub enum ConnEnvironmentAccess {
     Allowed,
 }
 
+fn actions_unavailable() -> Refusal {
+    Refusal::conflict(
+        "github.unavailable",
+        "GitHub Actions evidence is unavailable.",
+    )
+}
+
 /// A completed GitHub Actions check to match against the current workflow attempt.
 #[derive(Debug)]
 pub struct ActionCheck {
@@ -868,6 +875,37 @@ pub trait Host: Transactions {
                 "Hosted evidence is unavailable.",
             ))
         })
+    }
+    /// Reads what failed in the named jobs of `run`'s latest attempt on `head`, with the planner's scope when `run`
+    /// published one. Every job must belong to that attempt; a changed attempt or an incomplete read is an error.
+    fn github_failed_attempt(
+        &self,
+        _project: i64,
+        _repository_id: u64,
+        _head: orbit_proto::instance_check::Commit,
+        _run: u64,
+        _checks: Vec<crate::ci::FailedCheckRun>,
+    ) -> BoxFuture<'_, HostResult<crate::ci::FailedAttempt>> {
+        Box::pin(async { Err(actions_unavailable()) })
+    }
+    /// Looks for the same failures in the recent runs of other work, on demand and within the query's window.
+    fn github_failure_history(
+        &self,
+        _project: i64,
+        _repository_id: u64,
+        _query: crate::ci::FailureHistoryQuery,
+    ) -> BoxFuture<'_, HostResult<crate::ci::FailureHistory>> {
+        Box::pin(async { Err(actions_unavailable()) })
+    }
+    /// Asks GitHub once to run the failed jobs of one attempt again, with an `actions: write` token for this one
+    /// repository. An error means that nothing was sent; the caller never repeats a request GitHub may have taken.
+    fn github_rerun_failed_jobs(
+        &self,
+        _project: i64,
+        _repository_id: u64,
+        _rerun: crate::ci::FailedJobsRerun,
+    ) -> BoxFuture<'_, HostResult<crate::ci::RerunOutcome>> {
+        Box::pin(async { Err(actions_unavailable()) })
     }
     /// Reads the redacted end, at most `max_bytes`, of GitHub Actions job `job`'s log on the Project's GitHub App
     /// repository, whose GitHub repository ID is `repository_id`, with an `actions: read` token.
@@ -1070,7 +1108,10 @@ pub trait Host: Transactions {
     /// Wakes sleeping restricted Instance `id` for a step that needs it, as an `instance.wake` Operation. Waits first
     /// for any Operation that holds the Instance, then for the wake, and answers once the Instance is awake and its
     /// Conn Server answers. An Instance that is not asleep needs no wake. Refuses with the wake's error when it fails.
-    fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>>;
+    ///
+    /// `files` are the current [`RestrictedClone::files`]: a macOS VM's wake brings them and its Conn Server up to date
+    /// before it answers. Empty updates neither.
+    fn instance_wake(&self, id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>>;
     /// Starts putting awake restricted Instance `id` to sleep for Tasks, freeze only: an `instance.sleep` Operation whose
     /// container is frozen, or keeps running when its memory does not fit in swap (`instance.sleep_would_stop`); it is
     /// never stopped. Answers the running Operation, which holds the Instance until it ends ([`Host::wait_operation`]),

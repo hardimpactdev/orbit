@@ -335,7 +335,7 @@ impl Review {
     }
 
     /// Whether the reviewer used numbered findings or outcomes. A task Instance keeps the `orbit-receipt` it was
-    /// provisioned with, so an older one can only hand in findings without IDs.
+    /// provisioned with until a macOS one wakes, so an older one can only hand in findings without IDs.
     fn numbered(&self) -> bool {
         !self.outcomes().is_empty()
             || self

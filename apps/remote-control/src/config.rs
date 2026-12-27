@@ -332,7 +332,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let home = tempfile::tempdir().unwrap();
         let (vm, host) = (Paths::under(home.path()), Paths::host(home.path()));
-        let [factory, orbit] = vm.legacy_screen.as_slice() else {
+        let [conn_server, orbit] = vm.legacy_screen.as_slice() else {
             panic!("two old files")
         };
         let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
@@ -345,15 +345,15 @@ mod tests {
         // A host never takes Conn Server's switch. A VM does, without the old default socket.
         let old_socket = home.path().join(".conn/run/screen.sock");
         let text = serde_json::json!({"enabled": true, "socket_path": old_socket}).to_string();
-        std::fs::write(factory, text).unwrap();
+        std::fs::write(conn_server, text).unwrap();
         assert_eq!(migrate(&host), Ok(None));
-        assert_eq!(migrate(&vm), Ok(Some(factory.clone())));
+        assert_eq!(migrate(&vm), Ok(Some(conn_server.clone())));
         let on = ScreenConfig {
             enabled: true,
             socket_path: None,
         };
         assert_eq!(load_screen(&vm.screen), Ok(on));
-        assert!(!factory.exists());
+        assert!(!conn_server.exists());
         let dir = vm.screen.parent().unwrap();
         assert_eq!((mode(dir), mode(&vm.screen)), (0o700, 0o600));
 

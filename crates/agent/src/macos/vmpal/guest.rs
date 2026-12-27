@@ -13,9 +13,9 @@
 //! - `/srv/workspace`, writable by the guest account (the template maps `/srv` through `/etc/synthetic.conf`). It may
 //!   be absent or empty; `instance.create` makes it and checks the repository out there.
 //! - The signed Conn Server bundle in `~/Applications` with executable [`GUEST_CONN_USER_BINARY`]. At create time
-//!   the clone follows the host's released bundle. A missing user bundle fails creation. The per-user LaunchAgent
-//!   [`GUEST_CONN_LAUNCH_AGENT`], or [`GUEST_CONN_LEGACY_LAUNCH_AGENT`] in an older template, runs that executable on
-//!   `127.0.0.1:3773` with state in [`GUEST_CONN_STATE`]. A `<label>-reload` job beside it may watch `model.env`.
+//!   the clone follows the host's released bundle. A missing user bundle fails creation, and a
+//!   task's wake matches it again. The per-user LaunchAgent [`GUEST_CONN_LAUNCH_AGENT`], or
+//!   [`GUEST_CONN_LEGACY_LAUNCH_AGENT`] in an older template, runs that executable on `127.0.0.1:3773` with state in [`GUEST_CONN_STATE`]. A `<label>-reload` job beside it may watch `model.env`.
 //!   The job reads `~/.config/orbit/model.env` when it starts. Creation restarts it on fresh state. The state
 //!   folder's parent, `/opt/conn-server`, is owned by the guest account: the restart removes and recreates the state
 //!   folder (`0700`) without administrator rights, so every clone gets its own environment id and signing keys.

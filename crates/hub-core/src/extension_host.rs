@@ -16,6 +16,7 @@ use orbit_extension::{
     RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskPageAsk, TaskPageFacts,
     TaskTurnStatus, Transactions, live::PendingEvent,
 };
+use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use uuid::Uuid;
 
@@ -352,6 +353,29 @@ pub trait Resources: Send + Sync + 'static {
         checks: Vec<orbit_extension::ActionCheck>,
     ) -> BoxFuture<'_, HostResult<String>>;
 
+    fn github_failed_attempt(
+        &self,
+        project: i64,
+        repository_id: u64,
+        head: orbit_proto::instance_check::Commit,
+        run: u64,
+        checks: Vec<orbit_extension::ci::FailedCheckRun>,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::FailedAttempt>>;
+
+    fn github_failure_history(
+        &self,
+        project: i64,
+        repository_id: u64,
+        query: orbit_extension::ci::FailureHistoryQuery,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::FailureHistory>>;
+
+    fn github_rerun_failed_jobs(
+        &self,
+        project: i64,
+        repository_id: u64,
+        rerun: orbit_extension::ci::FailedJobsRerun,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::RerunOutcome>>;
+
     fn github_job_log_tail(
         &self,
         project: i64,
@@ -443,7 +467,7 @@ pub trait Resources: Send + Sync + 'static {
 
     fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
 
-    fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>>;
+    fn instance_wake(&self, id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>>;
 
     fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
 
@@ -539,6 +563,38 @@ impl<S: Resources> Host for HubHost<S> {
         self.resources
             .github_review_evidence(project, repository_id, head, checks)
     }
+    fn github_failed_attempt(
+        &self,
+        project: i64,
+        repository_id: u64,
+        head: orbit_proto::instance_check::Commit,
+        run: u64,
+        checks: Vec<orbit_extension::ci::FailedCheckRun>,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::FailedAttempt>> {
+        self.resources
+            .github_failed_attempt(project, repository_id, head, run, checks)
+    }
+
+    fn github_failure_history(
+        &self,
+        project: i64,
+        repository_id: u64,
+        query: orbit_extension::ci::FailureHistoryQuery,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::FailureHistory>> {
+        self.resources
+            .github_failure_history(project, repository_id, query)
+    }
+
+    fn github_rerun_failed_jobs(
+        &self,
+        project: i64,
+        repository_id: u64,
+        rerun: orbit_extension::ci::FailedJobsRerun,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ci::RerunOutcome>> {
+        self.resources
+            .github_rerun_failed_jobs(project, repository_id, rerun)
+    }
+
     fn github_job_log_tail(
         &self,
         project: i64,
@@ -1274,8 +1330,8 @@ impl<S: Resources> Host for HubHost<S> {
         self.resources.instance_destroy(id)
     }
 
-    fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>> {
-        self.resources.instance_wake(id)
+    fn instance_wake(&self, id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>> {
+        self.resources.instance_wake(id, files)
     }
 
     fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {

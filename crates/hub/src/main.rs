@@ -71,53 +71,101 @@ mod private_https;
 #[path = "../tests/support/vault.rs"]
 mod vault_tests;
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 use anyhow::Context;
 
+const UNKNOWN_COMMAND: &str = "unknown command: the first argument is not an orbit-hub command (not shown, it may hold a secret)";
+
+/// What one `orbit-hub` command line asks for.
+#[derive(Debug)]
+enum Command {
+    /// Boots the application, which migrates the database, and serves.
+    Serve,
+    Version,
+    ReleaseSwap,
+    HubRestore,
+    HubRename,
+    NatsConfig,
+    FleetCa,
+    ActionsPreflight,
+    BrokerProbe,
+    BrokerAdopt,
+    BrokerUnadopt,
+    /// A maintenance subcommand an extension registered.
+    Offline(orbit_extension::OfflineCommand),
+}
+
+impl Command {
+    /// Names the command of `args`, the command line after the program name. Anything unknown is refused here: the
+    /// framework reads its arguments only after it has booted the application, so after the migrations. A refusal is a
+    /// fixed text: the argument may be a misplaced `ORBIT_NATS_SEED=...`, and service logs keep stderr.
+    fn parse(args: &[OsString]) -> Result<Self, &'static str> {
+        let Some((name, rest)) = args.split_first() else {
+            return Ok(Self::Serve);
+        };
+        Ok(match name.to_str() {
+            Some("serve") if rest.is_empty() => Self::Serve,
+            Some("serve") => return Err("serve takes no arguments"),
+            Some("--version") => Self::Version,
+            Some(hub_release::SWAP_ARG) => Self::ReleaseSwap,
+            Some(hub_restore::COMMAND) => Self::HubRestore,
+            Some(hub_rename::COMMAND) => Self::HubRename,
+            Some("nats-config") => Self::NatsConfig,
+            Some("fleet-ca") => Self::FleetCa,
+            Some("actions-preflight") => Self::ActionsPreflight,
+            Some("broker-probe") => Self::BrokerProbe,
+            Some(broker_adopt::ADOPT) => Self::BrokerAdopt,
+            Some(broker_adopt::UNADOPT) => Self::BrokerUnadopt,
+            _ => match offline_command(name) {
+                Some(command) => Self::Offline(command),
+                None => return Err(UNKNOWN_COMMAND),
+            },
+        })
+    }
+}
+
 fn main() -> ExitCode {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
-        println!("orbit-hub {}", hub_release::VERSION);
-        return ExitCode::SUCCESS;
-    }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(hub_release::SWAP_ARG)) {
-        return match std::env::args_os().nth(2) {
-            Some(plan) => hub_release::run_helper(std::path::Path::new(&plan)),
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let command = match Command::parse(&args) {
+        Ok(command) => command,
+        Err(err) => {
+            eprintln!("orbit-hub: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    match command {
+        Command::Serve => serve(),
+        Command::Version => {
+            println!("orbit-hub {}", hub_release::VERSION);
+            ExitCode::SUCCESS
+        }
+        Command::ReleaseSwap => match args.get(1) {
+            Some(plan) => hub_release::run_helper(std::path::Path::new(plan)),
             None => ExitCode::FAILURE,
-        };
-    }
-    // `orbit-hub hub-restore` recreates the Hub database on a new host from an encrypted
-    // backup. It needs no database, Hub configuration or NATS, so it runs before all of them.
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(hub_restore::COMMAND)) {
-        return hub_restore::main(std::env::args_os().skip(2).collect());
-    }
-    if let Some(name) = std::env::args_os().nth(1)
-        && let Some(command) = offline_command(&name)
-    {
-        let db_path = std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into());
-        return match run_offline_command(
-            command,
-            db_path.as_ref(),
-            std::env::args_os().skip(2).collect(),
-        ) {
-            Ok(output) => {
-                print!("{output}");
-                ExitCode::SUCCESS
+        },
+        // `orbit-hub hub-restore` recreates the Hub database on a new host from an encrypted
+        // backup. It needs no database, Hub configuration or NATS, so it runs before all of them.
+        Command::HubRestore => hub_restore::main(args[1..].to_vec()),
+        Command::Offline(command) => {
+            let db_path = std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into());
+            match run_offline_command(command, db_path.as_ref(), args[1..].to_vec()) {
+                Ok(output) => {
+                    print!("{output}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("orbit-hub: {error:#}");
+                    ExitCode::FAILURE
+                }
             }
-            Err(error) => {
-                eprintln!("orbit-hub: {error:#}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    // `orbit-hub hub-rename` moves the serving node from `gateway` to `hub` and rotates the Hub's NATS user, on the Hub's
-    // own host.
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(hub_rename::COMMAND)) {
-        return hub_rename::main(&std::env::args().skip(2).collect::<Vec<_>>());
-    }
-    // `orbit-hub nats-config` renders NATS authorization and the optional WSS listener.
-    if std::env::args().nth(1).as_deref() == Some("nats-config") {
-        return match nats_config::from_env(app::tool, app::offline_tool) {
+        }
+        // `orbit-hub hub-rename` moves the serving node from `gateway` to `hub` and rotates the Hub's NATS user, on the Hub's
+        // own host.
+        Command::HubRename => hub_rename::main(&std::env::args().skip(2).collect::<Vec<_>>()),
+        // `orbit-hub nats-config` renders NATS authorization and the optional WSS listener.
+        Command::NatsConfig => match nats_config::from_env(app::tool, app::offline_tool) {
             Ok(config) => {
                 print!("{config}");
                 ExitCode::SUCCESS
@@ -126,21 +174,17 @@ fn main() -> ExitCode {
                 eprintln!("orbit-hub: {err:#}");
                 ExitCode::FAILURE
             }
-        };
-    }
-    // `orbit-hub fleet-ca <generate|import|show>` manages the Fleet Root CA in ORBIT_DB.
-    if std::env::args().nth(1).as_deref() == Some("fleet-ca") {
-        return match fleet_ca(std::env::args().skip(2).collect()) {
+        },
+        // `orbit-hub fleet-ca <generate|import|show>` manages the Fleet Root CA in ORBIT_DB.
+        Command::FleetCa => match fleet_ca(std::env::args().skip(2).collect()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("orbit-hub: {err:#}");
                 ExitCode::FAILURE
             }
-        };
-    }
-    // `orbit-hub actions-preflight` reads the installed GitHub App's Actions and webhook grant once, read-only.
-    if std::env::args().nth(1).as_deref() == Some("actions-preflight") {
-        return match actions_preflight(std::env::args().skip(2).collect()) {
+        },
+        // `orbit-hub actions-preflight` reads the installed GitHub App's Actions and webhook grant once, read-only.
+        Command::ActionsPreflight => match actions_preflight(std::env::args().skip(2).collect()) {
             Ok(report) => {
                 print!("{}", report.render());
                 if report.passed() {
@@ -153,11 +197,9 @@ fn main() -> ExitCode {
                 eprintln!("orbit-hub: {err:#}");
                 ExitCode::FAILURE
             }
-        };
-    }
-    // `orbit-hub broker-probe` checks an installed NATS broker read-only; it starts no worker and writes nothing.
-    if std::env::args().nth(1).as_deref() == Some("broker-probe") {
-        return match broker_probe(std::env::args().skip(2).collect()) {
+        },
+        // `orbit-hub broker-probe` checks an installed NATS broker read-only; it starts no worker and writes nothing.
+        Command::BrokerProbe => match broker_probe(std::env::args().skip(2).collect()) {
             Ok((report, secrets)) => {
                 print!("{}", report.render(&secrets));
                 if report.passed {
@@ -170,38 +212,42 @@ fn main() -> ExitCode {
                 eprintln!("orbit-hub: {err:#}");
                 ExitCode::FAILURE
             }
-        };
-    }
-    // `orbit-hub broker-adopt` records an installed broker the probe verified, in place: it never changes the broker.
-    if std::env::args().nth(1).as_deref() == Some(broker_adopt::ADOPT) {
-        return match broker_adopt::adopt(&std::env::args().skip(2).collect::<Vec<_>>()) {
-            Ok(outcome) => {
-                print!("{}", outcome.render());
-                if outcome.adopted() {
-                    ExitCode::SUCCESS
-                } else {
+        },
+        // `orbit-hub broker-adopt` records an installed broker the probe verified, in place: it never changes the broker.
+        Command::BrokerAdopt => {
+            match broker_adopt::adopt(&std::env::args().skip(2).collect::<Vec<_>>()) {
+                Ok(outcome) => {
+                    print!("{}", outcome.render());
+                    if outcome.adopted() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    eprintln!("orbit-hub: {err:#}");
                     ExitCode::FAILURE
                 }
             }
-            Err(err) => {
-                eprintln!("orbit-hub: {err:#}");
-                ExitCode::FAILURE
+        }
+        // `orbit-hub broker-unadopt` undoes that record when nothing changed since; the broker stays as it is.
+        Command::BrokerUnadopt => {
+            match broker_adopt::unadopt(&std::env::args().skip(2).collect::<Vec<_>>()) {
+                Ok(line) => {
+                    print!("{line}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("orbit-hub: {err:#}");
+                    ExitCode::FAILURE
+                }
             }
-        };
+        }
     }
-    // `orbit-hub broker-unadopt` undoes that record when nothing changed since; the broker stays as it is.
-    if std::env::args().nth(1).as_deref() == Some(broker_adopt::UNADOPT) {
-        return match broker_adopt::unadopt(&std::env::args().skip(2).collect::<Vec<_>>()) {
-            Ok(line) => {
-                print!("{line}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("orbit-hub: {err:#}");
-                ExitCode::FAILURE
-            }
-        };
-    }
+}
+
+/// Boots the application and serves until the process is told to stop.
+fn serve() -> ExitCode {
     let (config, release_source, asset_origin) = match Config::from_env().and_then(|c| {
         let source = hub_release::source_from_env()?;
         let asset_origin = orbit_hub_core::state::hub_var("ORBIT_HUB_RELEASE_URL")
@@ -260,6 +306,77 @@ fn import_documents_dispatches_offline_through_the_extension_registry() {
     let error = run_offline_command(command(), &db_path, vec!["--dry-run".into()]).unwrap_err();
     assert!(error.to_string().contains("--source-db"));
     assert!(!db_path.exists());
+}
+
+#[test]
+fn every_known_command_line_is_accepted() {
+    let parse = |args: &[&str]| {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        Command::parse(&args).unwrap_or_else(|err| panic!("{args:?}: {err}"))
+    };
+    assert!(matches!(parse(&[]), Command::Serve));
+    assert!(matches!(parse(&["serve"]), Command::Serve));
+    assert!(matches!(parse(&["--version"]), Command::Version));
+    assert!(matches!(
+        parse(&["release-swap", "plan.json"]),
+        Command::ReleaseSwap
+    ));
+    assert!(matches!(parse(&["hub-restore"]), Command::HubRestore));
+    assert!(matches!(
+        parse(&["hub-rename", "check"]),
+        Command::HubRename
+    ));
+    assert!(matches!(parse(&["nats-config"]), Command::NatsConfig));
+    assert!(matches!(parse(&["fleet-ca", "show"]), Command::FleetCa));
+    assert!(matches!(
+        parse(&["actions-preflight"]),
+        Command::ActionsPreflight
+    ));
+    assert!(matches!(parse(&["broker-probe"]), Command::BrokerProbe));
+    assert!(matches!(parse(&["broker-adopt"]), Command::BrokerAdopt));
+    assert!(matches!(parse(&["broker-unadopt"]), Command::BrokerUnadopt));
+
+    let offline: Vec<&str> = extensions::registry()
+        .iter()
+        .filter_map(orbit_extension::Extension::offline_command)
+        .map(|command| command.name)
+        .collect();
+    for name in ["import-documents", "ai-router-models"] {
+        assert!(offline.contains(&name), "{name} is not registered");
+    }
+    for name in offline {
+        assert!(
+            matches!(parse(&[name, "--dry-run"]), Command::Offline(command) if command.name == name)
+        );
+    }
+}
+
+#[test]
+fn unknown_command_lines_are_refused() {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    for name in [
+        "",
+        "nats-confg",
+        "Serve",
+        "--help",
+        "--port",
+        "migrate",
+        "route:list",
+        "key:generate",
+    ] {
+        assert_eq!(
+            Command::parse(&[name.into()]).unwrap_err(),
+            UNKNOWN_COMMAND,
+            "{name:?}"
+        );
+    }
+    // A known name with a stray byte is not that name.
+    let error = Command::parse(&[OsString::from_vec(b"serve\xff".to_vec())]).unwrap_err();
+    assert_eq!(error, UNKNOWN_COMMAND);
+    // The framework would refuse this one too, but only after the migrations.
+    let error = Command::parse(&["serve".into(), "--bogus".into()]).unwrap_err();
+    assert_eq!(error, "serve takes no arguments");
 }
 
 const FLEET_CA_USAGE: &str = "usage: orbit-hub fleet-ca generate [--replace]

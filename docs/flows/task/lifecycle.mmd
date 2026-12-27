@@ -284,7 +284,7 @@ sequenceDiagram
     end
     loop relevant signed events, publication and ten-minute reconciliation
       G->>GH: Refresh the recorded pull request
-      opt feedback, confirmed conflict or actionable red CI
+      opt feedback, confirmed conflict or red CI the change can have caused
         G->>I: Wake as needed · implement · check
         G->>GH: Update the same automated draft before fresh review and CI
       end

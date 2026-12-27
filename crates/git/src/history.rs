@@ -1,6 +1,6 @@
 //! `git.history.read`: answers about one repository's commit graph, read only.
 //!
-//! Ported from `apps/agent/crates/git/src/history.rs` on `feat/gateway-rust-migration`, keeping the
+//! Ported from `apps/agent/crates/git/src/history.rs` on the Rust migration branch, keeping the
 //! commit-graph queries used by Instance deploys (`holds`, `count`, `merge_base`, `is_ancestor`,
 //! `ref`) and adding `first_parent` for first-parent branch membership checks. The relay-bounded
 //! work-read queries (`changed_paths`, `reachable`, `common_paths`, `count_set`, `reached`) are
