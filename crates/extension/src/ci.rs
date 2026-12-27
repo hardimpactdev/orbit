@@ -103,14 +103,30 @@ pub struct CiScope {
     pub paths: Vec<String>,
     /// Whether the planner knew what each path affects.
     pub complete: bool,
-    /// The narrow jobs the change relates to. A name that ends in ` / ` covers a called workflow's jobs.
-    pub jobs: Vec<String>,
+    /// The required check that the workflow's jobs feed.
+    pub aggregate: String,
+    /// The jobs that feed it. A name that ends in ` / ` covers a called workflow's jobs, one in ` (` a matrix.
+    pub contributors: Vec<String>,
+    /// The test suites without a package whose own inputs the change touches.
+    pub suites: Vec<ScopeSuite>,
     /// The packages that own or read a changed path.
     pub direct: Vec<String>,
     /// [`Self::direct`] with every package that builds or tests against one.
     pub related: Vec<String>,
     /// Every package of the repository.
     pub known: Vec<String>,
+}
+
+/// One test suite the change relates to.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeSuite {
+    /// The job that runs it, named as in [`CiScope::contributors`].
+    pub job: String,
+    /// The runner, or empty for every failure of a job whose own workflow changed.
+    pub suite: String,
+    /// How the identities of its tests start.
+    pub prefix: String,
 }
 
 /// Which failures to look for in the recent runs of other work.
@@ -177,7 +193,7 @@ pub struct FailedJobsRerun {
     pub attempt: u32,
     /// The head the attempt checked.
     pub head: Commit,
-    /// The failed jobs the caller attributed. Any other failed job of its own refuses the rerun.
+    /// The failed jobs the caller attributed. When another failed job would run too, nothing is sent.
     pub jobs: Vec<u64>,
     /// The failed summary jobs, which run again with the jobs they summarize.
     pub summaries: Vec<u64>,
@@ -194,6 +210,8 @@ pub enum RerunOutcome {
     Accepted,
     /// The attempt is no longer the one attributed, so nothing was sent.
     Changed,
+    /// Another failed job of the attempt would run too, so nothing was sent.
+    Broader,
     /// The GitHub App may not write Actions here, so nothing ran.
     Denied,
     /// GitHub gave no clear answer: the rerun may have started.

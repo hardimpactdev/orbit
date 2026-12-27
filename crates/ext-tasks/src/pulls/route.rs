@@ -15,9 +15,11 @@ use orbit_proto::instance_check::Commit;
 use super::{
     Ci, Repository, TASKS,
     attribution::{Attribution, Finding, Whose, attribute},
-    red_ci::{CI_INFRA_FAILURE, Failing, INFRA_CONCLUSIONS, RedCi, published},
+    connected_repository,
+    red_ci::{CI_INFRA_FAILURE, Failing, RedCi, published},
     repairs,
     retry::{self, CI_REPEATED, CI_RETRY, Pull, Retry, State},
+    withdraw,
 };
 use crate::{model::AttentionReason, store::Row, tasks, workflow};
 
@@ -72,6 +74,21 @@ impl<'a> Target<'a> {
         }
     }
 
+    /// Asks a person about an open rerun that a newer attempt does not answer: a claim whose answer was lost, or one that
+    /// takes too long. Nothing is sent again.
+    async fn ask_if_unanswered(&self, row: &Retry) -> HostResult<()> {
+        let headline = if row.state == State::Claimed {
+            "Orbit asked GitHub to run a failure this change did not cause once more and got no clear answer. It does not ask again. Look at the run on GitHub, and give the GitHub App Actions write access if it lacks it."
+        } else if row.overdue(Utc::now()) {
+            "the one rerun of a failure this change did not cause has not started. Look at the run on GitHub."
+        } else {
+            // GitHub can show the failed attempt for a moment after it accepted the rerun.
+            return Ok(());
+        };
+        self.leave_queue().await?;
+        self.ask(headline, &row.evidence).await
+    }
+
     /// Asks a person with the evidence. A question already asked stays as it is, other attention is never replaced, and
     /// a reviewer at work is not interrupted: the read after its verdict asks.
     async fn ask(&self, headline: &str, evidence: &str) -> HostResult<()> {
@@ -96,6 +113,17 @@ impl<'a> Target<'a> {
         Ok(())
     }
 
+    /// Takes the head out of GitHub's merge queue before its red CI holds the pull request, waits for a rerun or goes
+    /// to a person. When GitHub refuses, nothing is recorded and a later read tries again.
+    async fn leave_queue(&self) -> HostResult<()> {
+        let pull = self.repository.pull(self.number).await?;
+        if pull.state != "open" || pull.merged || pull.draft || pull.head.sha != self.head.as_str()
+        {
+            return Ok(());
+        }
+        withdraw(self.repository, &pull, self.head).await
+    }
+
     async fn ask_about_repeat(&self, held: &Retry) -> HostResult<()> {
         let mut evidence = format!(
             "First failure, on head {}, run {} attempt {}:\n{}",
@@ -105,12 +133,32 @@ impl<'a> Target<'a> {
             evidence.push_str("After its rerun:\n");
             evidence.push_str(repeat);
         }
-        self.ask(
-            "a failure this change did not cause came back after its one rerun. The pull request stays held until a newer approved head with the documented repair is green. Use task:start to give the repair to this task.",
-            &evidence,
-        )
-        .await
+        let headline = format!(
+            "a failure this change did not cause came back after its one rerun. The pull request stays held until a newer approved head is green and a delivery documents the repair: its verification_summary names {} with the cause and the repair. Use task:start to give the repair to this task.",
+            held.name()
+        );
+        self.ask(&headline, &evidence).await
     }
+}
+
+/// Takes task `task`'s published head out of the merge queue before a person's start gives its red CI to the implementer.
+pub(crate) async fn leave_queue(host: &dyn Host, task: i64) -> HostResult<()> {
+    let reviews = crate::merge::Reviews;
+    let Some(target) = reviews.merge_target(task).await? else {
+        return Ok(());
+    };
+    let Some(published) = target.pull_request else {
+        return Ok(());
+    };
+    let repository = connected_repository(host, target.project).await?;
+    Target {
+        task,
+        number: published.number,
+        head: &published.commit,
+        repository: &repository,
+    }
+    .leave_queue()
+    .await
 }
 
 /// Withdraws this module's own question, if it is still asked.
@@ -131,7 +179,10 @@ pub(super) async fn refresh(
 ) -> HostResult<()> {
     let group = tasks::find(target.task).await?;
     let row = retry::read(target.pull(), target.head).await?;
-    if !asked(&group) && !row.as_ref().is_some_and(Retry::open) {
+    if !asked(&group)
+        && !row.as_ref().is_some_and(Retry::open)
+        && retry::held(target.pull()).await?.is_none()
+    {
         return Ok(());
     }
     let ci = Ci::read(target.repository, base_branch, target.head.clone()).await?;
@@ -139,7 +190,7 @@ pub(super) async fn refresh(
     let _lock = host.lock(TASKS, &target.task.to_string()).await?;
     let group = tasks::find(target.task).await?;
     let row = retry::read(target.pull(), target.head).await?;
-    let held = row.as_ref().filter(|row| row.state == State::Held);
+    let held = retry::held(target.pull()).await?;
     let earlier = group
         .attention
         .as_ref()
@@ -151,15 +202,23 @@ pub(super) async fn refresh(
     if ci.green {
         retry::settle(target.pull(), target.head.as_str(), State::Cleared).await?;
         return match held {
-            Some(held) => target.ask_about_repeat(held).await,
-            None => withdraw_question(target.task).await,
+            // Green CI on a head the failure came back on, or without a documented repair, ends nothing.
+            Some(held)
+                if held.repeats_on(target.head)
+                    || !retry::documented(target.pull(), target.task, &held).await? =>
+            {
+                target.leave_queue().await?;
+                target.ask_about_repeat(&held).await
+            }
+            _ => withdraw_question(target.task).await,
         };
     }
-    if ci.settled() || held.is_some() {
+    if ci.settled() || held.is_some_and(|held| held.repeats_on(target.head)) {
         return Ok(());
     }
     match row.filter(Retry::open) {
         Some(row) if row.overdue(Utc::now()) => {
+            target.leave_queue().await?;
             target
                 .ask(
                     "the one rerun of a failure this change did not cause has not finished. Look at the run on GitHub.",
@@ -195,14 +254,14 @@ pub(super) async fn route(
     failing: &[Failing<'_>],
 ) -> HostResult<Route> {
     let target = Target::of(red);
-    let mut attribution = attribute(host, red, &concrete(failing)).await;
+    let mut attribution = Box::pin(attribute(host, red, &concrete(failing))).await;
     if attribution.findings.is_empty() {
         attribution.findings.push(Finding::summary_only());
     }
-    if repairs::repairing(red.task).await? {
-        // What the base branch shares is this task's work.
+    if let Some(target) = repairs::repairing(red.task).await? {
+        // The failure of its own check that the base branch shares is this repair task's work, and nothing else is.
         for finding in &mut attribution.findings {
-            if finding.shared {
+            if finding.check == target && finding.base.is_some() {
                 finding.whose = Whose::Related;
             }
         }
@@ -235,6 +294,16 @@ pub(super) async fn route(
         return Ok(Route::Repair(attribution));
     }
     if let Some(held) = held.filter(|_| !repeated.is_empty()) {
+        target.leave_queue().await?;
+        if !held.repeats_on(red.head) {
+            let again = Attribution {
+                attempts: attribution.attempts,
+                findings: repeated,
+                ..Attribution::default()
+            };
+            let evidence = again.evidence(red.repository, &Whose::ALL);
+            retry::repeat_again(target.pull(), &held, red.head, &evidence).await?;
+        }
         reviews
             .set_admission_refusal(red.task, Some(CI_REPEATED.to_owned()))
             .await?;
@@ -244,13 +313,11 @@ pub(super) async fn route(
     Ok(Route::Elsewhere(attribution))
 }
 
-/// The checks that failed by themselves. A job cancelled beside a real failure, as in a fail-fast matrix, did not.
+/// The failed checks that are jobs of their own.
 fn concrete<'a>(failing: &[Failing<'a>]) -> Vec<Failing<'a>> {
-    let concrete = || failing.iter().filter(|check| check.concrete());
-    let code = |check: &&Failing<'_>| !INFRA_CONCLUSIONS.contains(&check.conclusion);
-    let any = concrete().any(|check| code(&check));
-    concrete()
-        .filter(|check| !any || code(check))
+    failing
+        .iter()
+        .filter(|check| check.concrete())
         .cloned()
         .collect()
 }
@@ -271,22 +338,7 @@ async fn settle(
         .values()
         .find(|read| row.precedes(read.run, read.attempt));
     let Some(newer) = newer else {
-        // GitHub can show the failed attempt for a moment after it accepted the rerun.
-        if row.state == State::Claimed {
-            target
-                .ask(
-                    "Orbit asked GitHub to run a failure this change did not cause once more and got no clear answer. It does not ask again. Look at the run on GitHub, and give the GitHub App Actions write access if it lacks it.",
-                    &row.evidence,
-                )
-                .await?;
-        } else if row.overdue(Utc::now()) {
-            target
-                .ask(
-                    "the one rerun of a failure this change did not cause has not started. Look at the run on GitHub.",
-                    &row.evidence,
-                )
-                .await?;
-        }
+        target.ask_if_unanswered(row).await?;
         return Ok(false);
     };
     if !newer.completed {
@@ -302,6 +354,7 @@ async fn settle(
         let mut again = Attribution {
             attempts: attribution.attempts.clone(),
             findings: attribution.findings.clone(),
+            ..Attribution::default()
         };
         again.findings.retain(|finding| {
             finding
@@ -310,6 +363,7 @@ async fn settle(
                 .is_some_and(|signature| repeated.contains(signature))
         });
         let evidence = again.evidence(target.repository, &Whose::ALL);
+        target.leave_queue().await?;
         retry::repeat(
             target.pull(),
             target.head,
@@ -333,6 +387,7 @@ async fn settle(
         .iter()
         .any(|finding| finding.signature.is_none() && finding.whose == Whose::Uncertain);
     if unread && !row.signatures.is_empty() {
+        target.leave_queue().await?;
         target
             .ask(
                 "the one rerun failed too, and its log does not say whether the same failure came back.",
@@ -360,19 +415,31 @@ pub(super) async fn infrastructure(
     let target = Target::of(red);
     let checks = concrete(failing);
     let row = retry::read(target.pull(), red.head).await?;
-    if checks.is_empty() || checks.iter().any(|check| check.job.is_none()) {
+    if row.is_none() && (checks.is_empty() || checks.iter().any(|check| check.job.is_none())) {
         return Ok(false);
     }
-    let attribution = attribute(&**host, red, &checks).await;
+    let attribution = Box::pin(attribute(&**host, red, &checks)).await;
     if let Some(row) = row {
         let newer = attribution
             .attempts
             .values()
             .any(|read| row.precedes(read.run, read.attempt));
+        // A claim is written and answered under this lock, so one still open here has lost its answer.
+        let _lock = host.lock(TASKS, &red.task.to_string()).await?;
+        let Some(row) = retry::read(target.pull(), red.head).await? else {
+            return Ok(false);
+        };
         if row.open() && !newer {
+            reviews
+                .set_admission_refusal(red.task, Some(CI_RETRY.to_owned()))
+                .await?;
+            target.ask_if_unanswered(&row).await?;
+            return Ok(true);
+        }
+        if row.state == State::Held {
             return Ok(false);
         }
-        let _lock = host.lock(TASKS, &red.task.to_string()).await?;
+        target.leave_queue().await?;
         retry::settle(target.pull(), red.head.as_str(), State::Cleared).await?;
         reviews
             .set_admission_refusal(red.task, Some(CI_INFRA_FAILURE.to_owned()))
@@ -392,21 +459,25 @@ pub(super) async fn infrastructure(
     {
         return Ok(false);
     }
-    rerun(host, reviews, red, failing, attribution).await?;
+    rerun(host, reviews, red, failing, attribution, "").await?;
     Ok(true)
 }
 
 /// Runs failures that are not the task's once more, or asks a person when the evidence, the head's spent rerun or
-/// several workflow runs forbid it.
+/// several workflow runs forbid it. `released` is what a wait for the base branch found, for the evidence.
 pub(super) async fn rerun(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
     red: &RedCi<'_>,
     failing: &[Failing<'_>],
     attribution: Attribution,
+    released: &str,
 ) -> HostResult<()> {
     let target = Target::of(red);
-    let evidence = attribution.evidence(red.repository, &Whose::ALL);
+    let evidence = format!(
+        "{released}{}",
+        attribution.evidence(red.repository, &Whose::ALL)
+    );
     let lock = host.lock(TASKS, &red.task.to_string()).await?;
     if !published(&**host, &**reviews, red).await? || blocked(&tasks::find(red.task).await?) {
         return Ok(());
@@ -416,6 +487,7 @@ pub(super) async fn rerun(
         // Another read claimed the rerun while this one attributed the same failures.
         return Ok(());
     }
+    target.leave_queue().await?;
     let spent = row.is_some();
     let attempts: Vec<_> = attribution.attempts.values().collect();
     let refused = if attribution.any(Whose::Uncertain) {
@@ -451,23 +523,17 @@ pub(super) async fn rerun(
     if !attempt.completed || !still_published(red).await? {
         return Ok(());
     }
-    let of_run = || {
-        failing
-            .iter()
-            .filter(|check| check.run == Some(attempt.run))
-    };
-    let ids = |concrete: bool| {
-        of_run()
-            .filter(|check| check.concrete() == concrete)
-            .filter_map(|check| check.job)
-            .collect::<Vec<_>>()
-    };
+    // Only attributed jobs are ever asked for. The summaries run again because they need those.
     let request = FailedJobsRerun {
         run: attempt.run,
         attempt: attempt.attempt,
         head: red.head.clone(),
-        jobs: ids(true),
-        summaries: ids(false),
+        jobs: attribution.elsewhere().into_iter().collect(),
+        summaries: failing
+            .iter()
+            .filter(|check| check.run == Some(attempt.run) && !check.concrete())
+            .filter_map(|check| check.job)
+            .collect(),
     };
     let signatures: Vec<_> = attribution
         .findings
@@ -516,6 +582,9 @@ pub(super) async fn rerun(
                 }
                 // Someone else ran it again: that attempt is this head's rerun, and the next read judges it.
                 Ok(RerunOutcome::Changed) => return Ok(()),
+                Ok(RerunOutcome::Broader) => {
+                    "GitHub would run other failed jobs of this attempt too, so Orbit ran none. Run the failed jobs again on GitHub."
+                }
                 Ok(RerunOutcome::Denied) => {
                     "GitHub refused to run a failure this change did not cause once more. Give the GitHub App Actions write access and approve it for this installation, then run the failed jobs again on GitHub."
                 }

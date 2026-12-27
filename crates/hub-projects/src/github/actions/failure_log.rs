@@ -10,9 +10,10 @@ const MAX_FAILURES: usize = 64;
 const MAX_IDENTITY: usize = 240;
 /// Phrases of a GitHub or network outage while a runner fetches the repository. The 502 and 504 reasons are cut short:
 /// their full words read as a retired product name to the naming audit.
-const OUTAGES: [&str; 11] = [
+const OUTAGES: [&str; 12] = [
     "The requested URL returned error: 5",
     "RPC failed; HTTP 5",
+    "does not indicate success: 5",
     "Internal Server Error",
     "502 Bad ",
     "503 Service Unavailable",
@@ -22,6 +23,14 @@ const OUTAGES: [&str; 11] = [
     "Connection reset by peer",
     "Failed to connect to",
     "lost communication with the server",
+];
+
+/// Phrases of a workflow that names an action GitHub cannot find. Running it again changes nothing.
+const MISCONFIGURED: [&str; 4] = [
+    "Unable to resolve action",
+    "unable to find version",
+    "Can't find 'action.yml'",
+    "Invalid workflow file",
 ];
 
 /// One failure: its Cargo package or runner, its identity and the files the log names for it.
@@ -37,7 +46,7 @@ pub(super) struct Failures {
     pub found: Vec<Failure>,
     /// Whether `found` holds as many failures as the log counts, and at least one.
     pub complete: bool,
-    /// Whether the log names a GitHub or network outage.
+    /// Whether the log names a GitHub or network outage, and no mistake in the workflow itself.
     pub outage: bool,
 }
 
@@ -48,6 +57,7 @@ struct Reader {
     found: Found,
     short: bool,
     outage: bool,
+    misconfigured: bool,
     nextest: bool,
     /// libtest names since the last `test result`, then those that wait for Cargo to name their package.
     names: BTreeSet<String>,
@@ -76,7 +86,9 @@ pub(super) fn read(log: &str) -> Failures {
 
 impl Reader {
     fn line(&mut self, line: &str) {
-        self.outage |= OUTAGES.iter().any(|phrase| line.contains(phrase));
+        let names = |phrases: &[&str]| phrases.iter().any(|phrase| line.contains(phrase));
+        self.outage |= names(&OUTAGES);
+        self.misconfigured |= names(&MISCONFIGURED);
         let text = line.trim();
         if self.nextest_line(text)
             || self.libtest_line(line, text)
@@ -246,9 +258,14 @@ impl Reader {
             && test.contains('.')
             && !test.contains(' ')
         {
+            // A module that does not import fails under the loader's name.
+            let test = match test.strip_prefix("unittest.loader._FailedTest.") {
+                Some(module) => format!("{module}.import"),
+                None => test.to_owned(),
+            };
             self.python_seen += 1;
-            self.python = Some(("unittest".to_owned(), bounded(test)));
-            self.add("unittest", test, None);
+            self.python = Some(("unittest".to_owned(), bounded(&test)));
+            self.add("unittest", &test, None);
             return true;
         }
         if let Some(rest) = text.strip_prefix("File \"")
@@ -285,7 +302,11 @@ impl Reader {
             };
             self.bun_seen += 1;
             let file = self.bun_file.clone();
-            self.add("bun", name, file);
+            let identity = match &file {
+                Some(file) => format!("{file} {name}"),
+                None => name.to_owned(),
+            };
+            self.add("bun", &identity, file);
             return true;
         }
         if let Some(number) = text.strip_suffix(" fail")
@@ -359,7 +380,7 @@ impl Reader {
         Failures {
             complete: !found.is_empty() && !self.short,
             found,
-            outage: self.outage,
+            outage: self.outage && !self.misconfigured,
         }
     }
 }

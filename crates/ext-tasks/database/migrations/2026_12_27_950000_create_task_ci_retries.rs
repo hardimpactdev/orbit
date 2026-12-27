@@ -7,7 +7,8 @@ use laravel::db::Transaction;
 /// - `pending`: GitHub accepted it.
 /// - `cleared`: the checks turned green, or the failure did not repeat.
 /// - `held`: a newer completed attempt repeated a claimed failure. The row outlives its head: it holds the pull request
-///   until a newer approved head is green.
+///   until a newer approved head is green and a delivery made after the repeat documents its repair. `repeat_handoff_id`
+///   is the task's last receipt when the failure last came back.
 ///
 /// `signatures` are the claimed failures and `repeated` those that came back, both as JSON. A pull request without a
 /// row, as every one from before, has its rerun left.
@@ -23,10 +24,12 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             state TEXT NOT NULL CHECK (state IN ('claimed', 'pending', 'cleared', 'held')),
             signatures TEXT NOT NULL,
             evidence TEXT NOT NULL,
+            repeat_head_sha TEXT,
             repeat_run_id INTEGER,
             repeat_attempt INTEGER,
             repeated TEXT,
             repeat_evidence TEXT,
+            repeat_handoff_id INTEGER,
             claimed_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             PRIMARY KEY (project_id, pull_request, head_sha)

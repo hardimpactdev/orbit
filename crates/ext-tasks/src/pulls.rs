@@ -36,7 +36,7 @@ mod state;
 pub(crate) use reactive::RECORDED;
 pub(crate) use red_ci::TrustedReviewers;
 pub(crate) use repairs::MAIN_RED;
-pub(crate) use route::{asked, blocked};
+pub(crate) use route::{asked, blocked, leave_queue};
 
 pub(super) const TASKS: &str = crate::SLUG;
 
@@ -617,10 +617,6 @@ async fn eligible_with(
     if pull.mergeable == Some(false) {
         return Err(conflicted(pull.number));
     }
-    let retry_pull = retry::Pull {
-        project: repository.project,
-        number: pull.number,
-    };
     if ci_gate == CiGate::Required {
         let green = match cached {
             Some(ci) if ci.head == head && ci.base == pull.base.name => ci.green,
@@ -633,11 +629,6 @@ async fn eligible_with(
         if !green {
             return Err(ci_not_green());
         }
-        // Green CI on a newer approved head ends the hold of a repeated failure; on the head it repeated on it does not.
-        retry::repaired(retry_pull, &head).await?;
-    }
-    if let Some(hold) = retry::hold(retry_pull).await? {
-        return Err(hold);
     }
     // A previous approval of a different revision must never admit a head
     // that moved independently of this task's publication.
@@ -651,6 +642,18 @@ async fn eligible_with(
             "tasks.pr_merge.review_required",
             "The approved revision is not the task's current publication.",
         ));
+    }
+    // Only this exact approved, green publication can end the hold of a repeated failure, and only with its repair
+    // documented.
+    let repeated = retry::Pull {
+        project: repository.project,
+        number: pull.number,
+    };
+    if ci_gate == CiGate::Required {
+        retry::repaired(repeated, task, &head).await?;
+    }
+    if let Some(hold) = retry::hold(repeated).await? {
+        return Err(hold);
     }
     Ok(head)
 }
@@ -676,8 +679,10 @@ struct Ci {
     /// Completed non-infrastructure failures across the head, preserved even while a required
     /// aggregate check is still pending. Admission ignores this field.
     early_failures: Vec<CheckRun>,
-    /// The workflow runs that report a required context, or `None` when every check is required.
-    required_runs: Option<BTreeSet<u64>>,
+    /// The contexts the base branch requires; empty when every check is.
+    required: Vec<RequiredCheck>,
+    /// The workflow runs that report one of them so far.
+    required_runs: BTreeSet<u64>,
 }
 
 impl Ci {
@@ -685,6 +690,34 @@ impl Ci {
     /// and GitHub reports zero check runs and zero commit statuses for this head.
     fn no_checks(&self) -> bool {
         self.scope == CiScope::All && self.runs.is_empty() && self.statuses.is_empty()
+    }
+
+    /// Whether the base branch requires this very check from the App that reports it.
+    fn requires(&self, check: &red_ci::Failing<'_>) -> bool {
+        self.required.is_empty()
+            || self
+                .required
+                .iter()
+                .any(|required| required.matches(check.name, check.app))
+    }
+
+    /// Whether a required summary needs job `name` of `attempt`, as the workflow's planner says; `None` when nothing
+    /// says so.
+    fn feeds(&self, attempt: &orbit_extension::ci::FailedAttempt, name: &str) -> Option<bool> {
+        if !self.required_runs.is_empty() && !self.required_runs.contains(&attempt.run) {
+            return Some(false);
+        }
+        let scope = attempt.scope.as_ref()?;
+        let sums_up = self
+            .required
+            .iter()
+            .any(|required| required.matches(&scope.aggregate, Some(GITHUB_ACTIONS_APP_ID)));
+        sums_up.then(|| {
+            scope
+                .contributors
+                .iter()
+                .any(|job| attribution::names(job, name))
+        })
     }
 
     fn settled(&self) -> bool {
@@ -780,15 +813,14 @@ impl Ci {
             .cloned()
             .collect();
         let mut failed_siblings = Vec::<CheckRun>::new();
-        let required_runs = (!required.is_empty()).then(|| {
-            runs.iter()
-                .filter(|run| {
-                    let app = run.app.as_ref().map(|app| app.id);
-                    required.iter().any(|check| check.matches(&run.name, app))
-                })
-                .filter_map(CheckRun::workflow_run)
-                .collect()
-        });
+        let required_runs = runs
+            .iter()
+            .filter(|run| {
+                let app = run.app.as_ref().map(|app| app.id);
+                required.iter().any(|check| check.matches(&run.name, app))
+            })
+            .filter_map(CheckRun::workflow_run)
+            .collect();
         let scope = match required {
             [] if repository.eq_ignore_ascii_case("hardimpactdev/orbit") => {
                 CiScope::AllWithAggregate
@@ -824,7 +856,8 @@ impl Ci {
                 } else if !failed_siblings.is_empty() {
                     let failed_workflows: BTreeSet<_> = runs
                         .iter()
-                        .filter(|run| run.failed())
+                        // Only a summary fails because of its siblings.
+                        .filter(|run| run.failed() && repairs::aggregate(&run.name))
                         .filter_map(CheckRun::workflow_run)
                         .collect();
                     failed_siblings.retain(|run| {
@@ -844,6 +877,7 @@ impl Ci {
             statuses,
             failed_siblings,
             early_failures,
+            required: required.to_vec(),
             required_runs,
         }
     }
@@ -1442,6 +1476,6 @@ mod tests {
         assert_eq!(ci.early_failures.len(), 1);
         assert_eq!(ci.early_failures[0].name, "CI and monorepo tooling");
         // Its workflow is known to feed the required aggregate.
-        assert_eq!(ci.required_runs, Some(BTreeSet::from([99])));
+        assert_eq!(ci.required_runs, BTreeSet::from([99]));
     }
 }

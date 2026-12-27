@@ -15,7 +15,9 @@ use orbit_extension::{
 };
 
 use super::{
-    TASKS, github_error,
+    TASKS,
+    attribution::Attribution,
+    github_error,
     red_ci::{self, Failing, RedCi},
 };
 use crate::{
@@ -116,8 +118,7 @@ pub(crate) enum Shared {
     Held(Hold),
     /// The task waited for shared repairs and the base branch's checks still run: it keeps waiting.
     Settling,
-    /// The task waited for shared repairs and the base branch is no longer red on its failing checks: the instruction
-    /// that starts its round.
+    /// The task waited for shared repairs and the base branch no longer fails its checks that way: what became of it.
     Released(String),
 }
 
@@ -172,10 +173,14 @@ fn base(name: &str, runs: &[CheckRun], statuses: &[CommitStatus], active: Option
 /// are not spent. [`Shared::Own`] when the task repairs its own red CI, as every shared repair task does. A task that
 /// waited, its recorded `refusal` being [`MAIN_RED`], keeps waiting while the base branch's checks still run, then is
 /// released.
+///
+/// `attribution` holds the failures of the published head. A check counts as red on the base branch only when its tip
+/// fails the same way: another failure of the same job is not this task's to wait for. A merge group's checks have none.
 pub(super) async fn hold(
     host: &dyn Host,
     red: &RedCi<'_>,
     failing: &[Failing<'_>],
+    attribution: Option<&Attribution>,
     refusal: Option<&str>,
 ) -> HostResult<Shared> {
     let project = red.repository.project;
@@ -186,7 +191,7 @@ pub(super) async fn hold(
         .collect();
     checks.sort_unstable();
     checks.dedup();
-    if checks.is_empty() || repairing(red.task).await? {
+    if checks.is_empty() || repairing(red.task).await?.is_some() {
         return Ok(Shared::Own);
     }
     let github = &red.repository.github;
@@ -210,7 +215,17 @@ pub(super) async fn hold(
         if state == Base::Green {
             resolve(project, red.base_branch, check, &base_sha).await?;
         }
-        states.push(state);
+        let same = attribution.is_none_or(|found| found.fails_on_base(check, &base_sha));
+        states.push(if state != Base::Red || same {
+            state
+        } else if refusal == Some(MAIN_RED)
+            && attribution.is_some_and(|found| found.uncompared(check))
+        {
+            // Whether the failure it waits for is gone is not known yet.
+            Base::Pending
+        } else {
+            Base::Settled
+        });
     }
     if !states.iter().all(|state| *state == Base::Red) {
         return Ok(if refusal != Some(MAIN_RED) {
@@ -381,16 +396,13 @@ fn actions(runs: &[CheckRun]) -> impl Iterator<Item = &CheckRun> {
         .filter(|run| run.app.as_ref().and_then(|app| app.slug.as_deref()) == Some(CHECK_APP))
 }
 
-/// Whether `task` is an active shared repair task.
-pub(super) async fn repairing(task: i64) -> HostResult<bool> {
-    Ok(sql(
-        "SELECT EXISTS (SELECT 1 FROM task_main_repairs WHERE task_id = ?1 AND finished_at IS NULL)",
-    )?
-    .bind(task)
-    .scalar::<bool>()
-    .await
-    .map_err(database_error)?
-    .unwrap_or(false))
+/// The check whose failure on the base branch `task` repairs, while it is an active shared repair task.
+pub(super) async fn repairing(task: i64) -> HostResult<Option<String>> {
+    sql("SELECT check_name FROM task_main_repairs WHERE task_id = ?1 AND finished_at IS NULL ORDER BY id LIMIT 1")?
+        .bind(task)
+        .scalar::<String>()
+        .await
+        .map_err(database_error)
 }
 
 /// The active repair task of `check` on `branch`.
@@ -785,8 +797,8 @@ mod tests {
         assert_eq!(active(1, "main", "lint").await.unwrap(), Some(41));
         assert_eq!(active(1, "main", "test").await.unwrap(), None);
         assert_eq!(active(1, "release", "lint").await.unwrap(), None);
-        assert!(repairing(41).await.unwrap());
-        assert!(!repairing(42).await.unwrap());
+        assert_eq!(repairing(41).await.unwrap().as_deref(), Some("lint"));
+        assert_eq!(repairing(42).await.unwrap(), None);
         // A second active repair of the same check is refused: concurrent pull requests share one.
         assert!(
             sql("INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)

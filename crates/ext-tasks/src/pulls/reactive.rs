@@ -620,11 +620,11 @@ async fn candidate(
     }
     let (ci, early_red) = if draft.return_findings() {
         let early_red = if super::blocked(&crate::tasks::find(task).await?) {
-            None
+            super::red_ci::Early::default()
         } else {
             match Ci::read(repository, &pull.base.name, head.clone()).await {
                 Ok(ci) => {
-                    super::red_ci::related_failures_brief(
+                    super::red_ci::early(
                         &**host,
                         &RedCi {
                             task,
@@ -640,7 +640,7 @@ async fn candidate(
                     )
                     .await
                 }
-                Err(_) => None,
+                Err(_) => super::red_ci::Early::default(),
             }
         };
         (None, early_red)
@@ -650,7 +650,7 @@ async fn candidate(
         if !ci.settled() && !no_checks {
             return Ok(None);
         }
-        (Some(ci), None)
+        (Some(ci), super::red_ci::Early::default())
     };
     // Red CI must clear the infrastructure and shared-base holds before
     // red_ci::checks can fetch evidence for a waiting reviewer.
@@ -698,15 +698,14 @@ async fn candidate(
         return Ok(Some(live));
     }
     if draft.return_findings() {
-        let (early_body, early_failed) = early_red.unzip();
-        if let Some(failed) = early_failed.as_ref() {
+        if let Some(failed) = &early_red.first {
             state::record_first_ci(task, project, pull.number, head, FirstCi::Failed(failed))
                 .await?;
         }
         if crate::tasks::transaction(crate::workflow::return_findings(
             task,
             head,
-            early_body.as_deref(),
+            early_red.brief.as_deref(),
         ))
         .await?
         {

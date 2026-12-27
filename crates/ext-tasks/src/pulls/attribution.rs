@@ -16,7 +16,7 @@ use orbit_extension::{
 
 use super::{
     Repository,
-    red_ci::{Failing, RedCi},
+    red_ci::{Failing, INFRA_CONCLUSIONS, RedCi},
 };
 
 /// How long the same failure in other work counts.
@@ -63,8 +63,10 @@ pub(super) struct Finding {
     pub scope: String,
     /// What other work showed.
     pub history: String,
-    /// Whether other work fails the same way.
-    pub shared: bool,
+    /// The commit of the base branch's newest push that failed the same way.
+    pub base: Option<String>,
+    /// Whether the recent runs were read in full.
+    pub compared: bool,
 }
 
 impl Finding {
@@ -77,7 +79,8 @@ impl Finding {
             whose: Whose::Uncertain,
             scope: why.to_owned(),
             history: "not compared".to_owned(),
-            shared: false,
+            base: None,
+            compared: false,
         }
     }
 
@@ -106,12 +109,49 @@ impl Finding {
 pub(super) struct Attribution {
     /// The run attempts read, by run.
     pub attempts: BTreeMap<u64, FailedAttempt>,
+    /// The findings of required checks, and of those nothing shows to be optional.
     pub findings: Vec<Finding>,
+    /// The checks a required context reports or is known to sum up, by name and job.
+    pub required: BTreeSet<(String, Option<u64>)>,
 }
 
 impl Attribution {
     pub(super) fn any(&self, whose: Whose) -> bool {
         self.findings.iter().any(|finding| finding.whose == whose)
+    }
+
+    /// The failures of check `name`.
+    fn of(&self, name: &str) -> impl Iterator<Item = &Finding> {
+        self.findings
+            .iter()
+            .filter(move |finding| finding.check == name)
+    }
+
+    /// Whether each failure of check `name` is also the base branch's at `sha`: the same failure, not only the same job.
+    pub(super) fn fails_on_base(&self, name: &str, sha: &str) -> bool {
+        self.of(name).next().is_some()
+            && self
+                .of(name)
+                .all(|finding| finding.base.as_deref() == Some(sha))
+    }
+
+    /// Whether what check `name` shares with other work could not be told.
+    pub(super) fn uncompared(&self, name: &str) -> bool {
+        self.of(name).any(|finding| !finding.compared)
+    }
+
+    /// The jobs whose every failure is known not to be the task's.
+    pub(super) fn elsewhere(&self) -> BTreeSet<u64> {
+        self.findings
+            .iter()
+            .filter(|finding| {
+                matches!(
+                    finding.whose,
+                    Whose::Unrelated | Whose::Shared | Whose::Infrastructure
+                )
+            })
+            .filter_map(|finding| finding.job)
+            .collect()
     }
 
     /// The checks whose every failure is related, so their log shows nothing else.
@@ -174,7 +214,8 @@ enum Relation {
     Unknown(&'static str),
 }
 
-/// Reads the jobs behind `failing`, concrete checks of the required workflow, and says whose each failure is.
+/// Reads the jobs behind `failing`, concrete checks of the published head, and says whose each failure is. An optional
+/// check is left out, and one that nothing ties to a required check is a person's to judge.
 pub(super) async fn attribute(
     host: &dyn Host,
     red: &RedCi<'_>,
@@ -183,6 +224,9 @@ pub(super) async fn attribute(
     let mut result = Attribution::default();
     let mut runs = BTreeMap::<u64, Vec<FailedCheckRun>>::new();
     for check in failing {
+        if red.ci.requires(check) {
+            result.required.insert((check.name.to_owned(), check.job));
+        }
         match (check.run, check.job, red.repository_id) {
             (Some(run), Some(job), Some(_)) => runs.entry(run).or_default().push(FailedCheckRun {
                 job,
@@ -212,7 +256,7 @@ pub(super) async fn attribute(
             .await;
         match attempt {
             Ok(attempt) if attempt.run == run => {
-                compare(host, red, repository_id, &attempt, &mut result.findings).await;
+                compare(host, red, repository_id, &attempt, &checks, &mut result).await;
                 result.attempts.insert(run, attempt);
             }
             _ => result.findings.extend(checks.iter().map(|check| {
@@ -233,12 +277,48 @@ async fn compare(
     red: &RedCi<'_>,
     repository_id: u64,
     attempt: &FailedAttempt,
-    findings: &mut Vec<Finding>,
+    checks: &[FailedCheckRun],
+    result: &mut Attribution,
 ) {
-    let signatures: BTreeSet<_> = attempt
-        .jobs
+    // The jobs whose own output says what failed.
+    let mut judged = Vec::new();
+    for job in &attempt.jobs {
+        let mut unknown = |why| {
+            let finding = Finding::unknown(&job.name, Some(attempt.run), Some(job.id), why);
+            result.findings.push(finding);
+        };
+        let check = (job.name.clone(), Some(job.id));
+        if !result.required.contains(&check) {
+            match red.ci.feeds(attempt, &job.name) {
+                Some(true) => _ = result.required.insert(check),
+                Some(false) => continue,
+                None => {
+                    unknown("nothing shows that a required check needs this job");
+                    continue;
+                }
+            }
+        }
+        let cut_off = checks.iter().any(|check| {
+            check.job == job.id && INFRA_CONCLUSIONS.contains(&check.conclusion.as_str())
+        });
+        if job.before_checkout {
+            result.findings.push(Finding {
+                whose: Whose::Infrastructure,
+                ..Finding::unknown(
+                    &job.name,
+                    Some(attempt.run),
+                    Some(job.id),
+                    "an outage ended the job before it ran repository code",
+                )
+            });
+        } else if cut_off {
+            unknown("the job was cut off, and nothing shows that no repository code ran");
+        } else {
+            judged.push(job);
+        }
+    }
+    let signatures: BTreeSet<_> = judged
         .iter()
-        .filter(|job| !job.before_checkout)
         .flat_map(|job| &job.failures)
         .map(|failure| failure.signature.clone())
         .collect();
@@ -269,47 +349,44 @@ async fn compare(
             }
         )
     };
-    for job in &attempt.jobs {
-        if job.before_checkout {
-            findings.push(Finding {
-                check: job.name.clone(),
-                job: Some(job.id),
-                run: Some(attempt.run),
-                signature: None,
-                whose: Whose::Infrastructure,
-                scope: "the job ended before it ran repository code".to_owned(),
-                history: "not compared".to_owned(),
-                shared: false,
-            });
-            continue;
-        }
+    let compared = if history.as_ref().is_some_and(|history| history.complete) {
+        Compared::InFull
+    } else {
+        Compared::InPart
+    };
+    for job in judged {
         for failure in &job.failures {
             let relation = match &change {
                 Ok(change) => relate(change, &job.name, failure),
                 Err(missing) => Relation::Unknown(missing),
             };
             let shared = shared(red.repository, history.as_ref(), &failure.signature).await;
-            let complete = history.as_ref().is_some_and(|history| history.complete);
-            let (whose, note) = decide(&relation, shared.is_some(), complete);
-            findings.push(Finding {
+            let (whose, note) = decide(&relation, shared.as_ref(), compared);
+            let (history, base) = match shared {
+                Some(shared) => (shared.what, shared.base),
+                None if compared == Compared::InFull => (
+                    "no unrelated run of the last 24 hours fails this way".to_owned(),
+                    None,
+                ),
+                None => (
+                    "no match, but the last 24 hours could not be read in full".to_owned(),
+                    None,
+                ),
+            };
+            result.findings.push(Finding {
                 check: job.name.clone(),
                 job: Some(job.id),
                 run: Some(attempt.run),
                 signature: Some(failure.signature.clone()),
                 whose,
                 scope: format!("{}{note}", relation.reason()),
-                shared: shared.is_some(),
-                history: shared.unwrap_or_else(|| {
-                    if complete {
-                        "no unrelated run of the last 24 hours fails this way".to_owned()
-                    } else {
-                        "no match, but the last 24 hours could not be read in full".to_owned()
-                    }
-                }),
+                history,
+                base,
+                compared: compared == Compared::InFull,
             });
         }
         if !job.complete {
-            findings.push(Finding::unknown(
+            result.findings.push(Finding::unknown(
                 &job.name,
                 Some(attempt.run),
                 Some(job.id),
@@ -319,22 +396,39 @@ async fn compare(
     }
 }
 
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "each is one recorded fact of the comparison"
-)]
+/// Whether the recent runs of other work were read in full. A read that failed or was cut proves no absence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compared {
+    InFull,
+    InPart,
+}
+
+/// The same failure in other work.
+struct Match {
+    what: String,
+    /// The commit of the base branch's newest push that failed this way.
+    base: Option<String>,
+}
+
 /// The one decision both facts lead to, and what to add to the scope's reason.
-fn decide(relation: &Relation, shared: bool, complete: bool) -> (Whose, &'static str) {
+fn decide(
+    relation: &Relation,
+    shared: Option<&Match>,
+    compared: Compared,
+) -> (Whose, &'static str) {
     match (relation, shared) {
-        (Relation::File(_), true) => (
+        (Relation::File(_), Some(_)) => (
             Whose::Uncertain,
             ", yet unrelated work fails the same way, so the evidence conflicts",
         ),
-        (Relation::File(_), false) => (Whose::Related, ""),
-        (Relation::Reaches(_) | Relation::Unknown(_), true) => (Whose::Shared, ""),
-        (Relation::Reaches(_), false) if complete => (Whose::Related, ""),
+        (Relation::Reaches(_) | Relation::Unknown(_), Some(_)) => (Whose::Shared, ""),
         (Relation::Disjoint(_), _) => (Whose::Unrelated, ""),
-        (Relation::Reaches(_) | Relation::Unknown(_), false) => (Whose::Uncertain, ""),
+        (Relation::File(_) | Relation::Reaches(_), None) if compared == Compared::InFull => {
+            (Whose::Related, "")
+        }
+        (Relation::File(_) | Relation::Reaches(_) | Relation::Unknown(_), None) => {
+            (Whose::Uncertain, "")
+        }
     }
 }
 
@@ -452,15 +546,22 @@ fn relate(change: &Change, job: &str, failure: &JobFailure) -> Relation {
             Relation::Unknown("the planner could not tell what the change affects")
         };
     }
-    let checks_change = scope
-        .jobs
-        .iter()
-        .any(|name| name == job || (name.ends_with(" / ") && job.starts_with(name.as_str())));
-    if checks_change {
-        Relation::Reaches(format!("{job}, which checks a changed path"))
+    // A job can run several suites, so its name never relates a failure to the change.
+    let tests_change = scope.suites.iter().any(|entry| {
+        names(&entry.job, job)
+            && (entry.suite.is_empty() || entry.suite == *suite)
+            && failure.signature.identity.starts_with(&entry.prefix)
+    });
+    if tests_change {
+        Relation::Reaches(format!("what {suite} tests in {job}"))
     } else {
-        Relation::Unknown("the scope does not say what this job's failure belongs to")
+        Relation::Unknown("the scope does not say what this failure belongs to")
     }
+}
+
+/// Whether the scope's job `name` is or covers `job`.
+pub(super) fn names(name: &str, job: &str) -> bool {
+    name == job || ((name.ends_with(" / ") || name.ends_with(" (")) && job.starts_with(name))
 }
 
 /// The first match that independent work confirms: a push to the base branch, or another pull request that provably
@@ -469,7 +570,7 @@ async fn shared(
     repository: &Repository,
     history: Option<&FailureHistory>,
     signature: &FailureSignature,
-) -> Option<String> {
+) -> Option<Match> {
     let peers = || {
         history
             .into_iter()
@@ -485,7 +586,10 @@ async fn shared(
         )
     };
     if let Some(peer) = peers().find(|peer| peer.pull_request.is_none()) {
-        return Some(seen(peer, "the base branch"));
+        return Some(Match {
+            what: seen(peer, "the base branch"),
+            base: Some(peer.head.clone()),
+        });
     }
     for peer in peers().take(MAX_PEERS) {
         let Some(number) = peer.pull_request else {
@@ -502,7 +606,10 @@ async fn shared(
             relate(&change, &peer.job_name, &failure),
             Relation::Disjoint(_)
         ) {
-            return Some(seen(peer, &format!("unrelated pull request #{number}")));
+            return Some(Match {
+                what: seen(peer, &format!("unrelated pull request #{number}")),
+                base: None,
+            });
         }
     }
     None

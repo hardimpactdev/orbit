@@ -586,7 +586,7 @@ def write_scope(root, file):
     orbit = with_base(root, identity["base"], selection.orbit_paths)
     known = set(metadata(root).paths)
     text = json.dumps(surfaces.attribution_scope(
-        identity, changed, graphs, selection, docs=orbit.docs, orbit_known=known,
+        identity, root, changed, graphs, selection, orbit_known=known,
         orbit_direct=set(orbit.direct), orbit_affected=set(orbit.packages)), separators=(",", ":"))
     if len(text) > surfaces.SCOPE_BYTES:
         raise SystemExit("the attribution scope is too large to publish")

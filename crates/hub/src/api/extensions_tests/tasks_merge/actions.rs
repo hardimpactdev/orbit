@@ -32,6 +32,8 @@ pub(super) struct Peer {
     pub hours_ago: i64,
     pub scope: Option<Value>,
     pub path: &'static str,
+    /// The commit it ran on.
+    pub head: &'static str,
 }
 
 impl Peer {
@@ -46,6 +48,7 @@ impl Peer {
             hours_ago: 2,
             scope: None,
             path: "docs/a.md",
+            head: PEER_HEAD,
         }
     }
 
@@ -83,13 +86,24 @@ pub(super) struct Actions {
     /// The steps of every head job, when a test sets them.
     pub steps: Option<Value>,
     pub peers: Vec<Peer>,
-    /// The checks that were red on the base branch, whose runs stay listed once it recovers.
-    pub base: std::collections::BTreeSet<&'static str>,
+    /// The red checks of the base branch by commit, whose runs stay listed once it recovers.
+    pub base: std::collections::BTreeSet<(&'static str, &'static str)>,
+    /// GitHub fails each read of the head's jobs while set.
+    pub unreadable: bool,
+    /// Jobs of the workflow that the required summary does not need.
+    pub optional: Vec<&'static str>,
 }
 
 /// The nextest line of `test` failing in `package`.
 pub(super) fn failed(package: &str, test: &str) -> String {
     format!("FAIL [   0.010s] {package} {test}\n##[error]Process completed with exit code 100.\n")
+}
+
+/// Python's words for the unittest `test` failing.
+pub(super) fn failed_unittest(test: &str) -> String {
+    format!(
+        "FAIL: test_a ({test})\nFAILED (failures=1)\n##[error]Process completed with exit code 1.\n"
+    )
 }
 
 /// The log of a failed run of several tests.
@@ -106,7 +120,7 @@ pub(super) fn failed_all(tests: &[(&str, &str)]) -> String {
 pub(super) fn scope(paths: &[&str], direct: &[&str], related: &[&str]) -> Value {
     json!({
         "version": 1, "repository": "acme/probe-project", "workflow": WORKFLOW, "paths": paths, "complete": true,
-        "jobs": [], "direct": direct, "related": related,
+        "aggregate": "Required checks", "suites": [], "direct": direct, "related": related,
         "known": ["conn-panel-device", "orbit-agent", "orbit-hub", "orbit-proto", "probe"],
     })
 }
@@ -171,7 +185,7 @@ fn peer_json(id: u64, peer: &Peer) -> Value {
     let at = Utc::now() - TimeDelta::hours(peer.hours_ago);
     json!({
         "id": id, "run_attempt": 1, "repository": {"id": 1}, "workflow_id": 2, "path": WORKFLOW,
-        "head_sha": PEER_HEAD, "head_branch": peer.branch, "event": peer.event, "status": "completed",
+        "head_sha": peer.head, "head_branch": peer.branch, "event": peer.event, "status": "completed",
         "conclusion": "failure", "created_at": at, "updated_at": at,
         "pull_requests": peer.pull_request.map(|number| json!({"number": number})).into_iter().collect::<Vec<_>>(),
     })
@@ -203,11 +217,10 @@ fn own_failure(name: &str) -> String {
 
 fn peer(github: &GitHub, id: u64) -> Option<Peer> {
     let index = usize::try_from(id.checked_sub(PEER)?).ok()?;
-    let base = github
-        .ci
-        .base
-        .iter()
-        .map(|name| Peer::main(name, &own_failure(name)));
+    let base = github.ci.base.iter().map(|(sha, name)| Peer {
+        head: sha,
+        ..Peer::main(name, &own_failure(name))
+    });
     github.ci.peers.iter().cloned().chain(base).nth(index)
 }
 
@@ -236,10 +249,10 @@ async fn runs(State(github): State<MockGitHub>) -> Json<Value> {
     let mut github = github.lock().unwrap();
     let red: Vec<_> = github
         .commits
-        .values()
-        .flatten()
-        .filter(|(_, _, conclusion)| *conclusion == Some("failure"))
-        .map(|(name, ..)| *name)
+        .iter()
+        .flat_map(|(sha, runs)| runs.iter().map(|run| (*sha, run)))
+        .filter(|(_, run)| run.2 == Some("failure"))
+        .map(|(sha, run)| (sha, run.0))
         .collect();
     github.ci.base.extend(red);
     let mut runs: Vec<_> = (PEER..)
@@ -261,13 +274,16 @@ async fn run(State(github): State<MockGitHub>, Path(id): Path<u64>) -> Json<Valu
 
 async fn jobs(State(github): State<MockGitHub>, Path((id, read)): Path<(u64, u32)>) -> Response {
     let github = github.lock().unwrap();
+    if github.ci.unreadable {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
     let jobs: Vec<Value> = if let Some(peer) = peer(&github, id) {
         let mut job = job_json(
             id,
             1,
             id * 10,
             peer.job,
-            PEER_HEAD,
+            peer.head,
             "completed",
             Some("failure"),
         );
@@ -330,6 +346,13 @@ async fn artifact(State(github): State<MockGitHub>, Path(id): Path<u64>) -> Vec<
             .clone()
             .unwrap_or_else(|| scope(&["src/lib.rs"], &["probe"], &["probe"])),
     };
+    let contributors: Vec<_> = github
+        .actions
+        .iter()
+        .map(|run| run.0)
+        .filter(|name| !github.ci.optional.contains(name))
+        .collect();
+    scope["contributors"] = json!(contributors);
     let peer = peer(&github, id);
     scope["run"] = json!(id);
     scope["attempt"] = json!(1);

@@ -104,20 +104,11 @@ pub struct Job {
     pub conclusion: Option<Conclusion>,
     /// The runner GitHub assigned, once it has.
     pub runner: Option<Runner>,
-    /// Where a red job stopped, when that was before any step that runs the repository's code.
-    pub stopped: Option<Stopped>,
+    /// Whether a red job stopped before any step that runs the repository's code.
+    pub stopped_early: bool,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
-}
-
-/// The step before the repository's code at which a job failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stopped {
-    /// GitHub or the runner never set the job up.
-    Setup,
-    /// `actions/checkout` failed.
-    Checkout,
 }
 
 /// The runner a job was assigned to.
@@ -197,16 +188,17 @@ struct StepRow {
     conclusion: Option<Conclusion>,
 }
 
-/// Where the job stopped before the repository's code ran: every step before the failed one only prepared the checkout,
-/// and none after it ran but GitHub's own cleanup.
-fn stopped(conclusion: Option<Conclusion>, steps: &[StepRow]) -> Option<Stopped> {
+/// Whether the job stopped before the repository's code ran: every step before the failed one only prepared the
+/// checkout, and none after it ran but GitHub's own cleanup. It does not say why the job stopped.
+fn stopped_early(conclusion: Option<Conclusion>, steps: &[StepRow]) -> bool {
     if steps.is_empty() {
-        return (conclusion == Some(Conclusion::StartupFailure)).then_some(Stopped::Setup);
+        return conclusion == Some(Conclusion::StartupFailure);
     }
-    let checkout =
-        |name: &str| name.starts_with("Checkout") || name.starts_with("Run actions/checkout@");
     let prepares = |name: &str| {
-        name == "Set up job" || checkout(name) || name.starts_with("Wait before checkout")
+        name == "Set up job"
+            || name.starts_with("Checkout")
+            || name.starts_with("Run actions/checkout@")
+            || name.starts_with("Wait before checkout")
     };
     let red = |step: &StepRow| {
         matches!(
@@ -214,18 +206,14 @@ fn stopped(conclusion: Option<Conclusion>, steps: &[StepRow]) -> Option<Stopped>
             Some(Conclusion::Failure | Conclusion::Cancelled | Conclusion::TimedOut)
         )
     };
-    let last = steps.iter().rposition(red)?;
-    let clean = steps[..last].iter().all(|step| prepares(&step.name))
-        && steps[last + 1..].iter().all(|step| {
-            step.conclusion == Some(Conclusion::Skipped)
-                || step.name.starts_with("Post ")
-                || step.name == "Complete job"
-        });
-    match steps[last].name.as_str() {
-        "Set up job" if clean => Some(Stopped::Setup),
-        name if clean && checkout(name) => Some(Stopped::Checkout),
-        _ => None,
-    }
+    steps.iter().rposition(red).is_some_and(|last| {
+        steps[..=last].iter().all(|step| prepares(&step.name))
+            && steps[last + 1..].iter().all(|step| {
+                step.conclusion == Some(Conclusion::Skipped)
+                    || step.name.starts_with("Post ")
+                    || step.name == "Complete job"
+            })
+    })
 }
 
 impl RunRow {
@@ -274,7 +262,7 @@ impl JobRow {
             status: self.status,
             conclusion: self.conclusion,
             runner,
-            stopped: stopped(self.conclusion, &self.steps),
+            stopped_early: stopped_early(self.conclusion, &self.steps),
             created_at: self.created_at,
             started_at: self.started_at,
             completed_at: self.completed_at,

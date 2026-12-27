@@ -1114,7 +1114,9 @@ fn scope_json(attempt: u32) -> Value {
     json!({
         "version": 1, "repository": "hardimpactdev/orbit", "workflow": ".github/workflows/ci.yml",
         "run": 42, "attempt": attempt, "pull_request": 61, "base": SHA, "head": HEAD, "merge": SHA, "tree": SHA,
-        "paths": ["docs/index.mdx"], "complete": true, "jobs": ["Docs"], "direct": [], "related": [],
+        "paths": ["docs/index.mdx"], "complete": true, "direct": [], "related": [],
+        "aggregate": "Required checks", "contributors": ["Docs"],
+        "suites": [{"job": "Docs", "suite": "unittest", "prefix": "test_check."}],
         "known": ["conn-panel-device"],
     })
 }
@@ -1388,7 +1390,7 @@ fn failure_logs_name_the_package_and_test_of_every_runner() {
     );
     assert_eq!(
         read("proofs/offline/a.test.ts:\n(fail) engine > stops [1.20ms]\n 1 fail\n"),
-        one("bun|engine > stops|proofs/offline/a.test.ts")
+        one("bun|proofs/offline/a.test.ts engine > stops|proofs/offline/a.test.ts")
     );
     // nextest repeats each failed test in libtest's words.
     let nextest = "FAIL [ 0.1s] orbit-agent::bin/orbit-agent macos::scaleset::tests::drains\ntest macos::scaleset::tests::drains ... FAILED\ntest result: FAILED. 0 passed; 1 failed;\nSummary [ 1s] 2 tests run: 1 passed, 1 failed, 0 skipped\n";
@@ -1400,4 +1402,107 @@ fn failure_logs_name_the_package_and_test_of_every_runner() {
         read("##[error]Process completed with exit code 1.\n"),
         (vec![], false)
     );
+}
+
+/// A job that stopped before the checkout ran no repository code, but only a named outage makes that GitHub's doing.
+#[laravel::test(app = crate::app::testing)]
+async fn only_a_named_outage_before_the_checkout_is_infrastructure() {
+    store_app(TEST_KEY).await;
+    let outage =
+        "Error: Response status code does not indicate success: 503 (Service Unavailable).\n";
+    let missing = "##[error]Unable to resolve action `actions/checkout@0000`, unable to find version `0000`\n";
+    let setup = json!([{"name": "Set up job", "conclusion": "failure"}]);
+    let tested = json!([
+        {"name": "Set up job", "conclusion": "success"},
+        {"name": "Test", "conclusion": "failure"},
+    ]);
+    for (steps, log, proven) in [
+        (&setup, outage.to_owned(), true),
+        (&setup, missing.to_owned(), false),
+        (&setup, format!("{outage}{missing}"), false),
+        (&setup, String::new(), false),
+        (&tested, outage.to_owned(), false),
+    ] {
+        let mut job = red_job(100, 1, "Docs");
+        job["steps"] = steps.clone();
+        let runs = client::sequence().push(pull_run(1)).push(pull_run(1));
+        let _http = orbit_api(runs, 1, &[job], &[(100, log.clone())], &[], Vec::new());
+        let read = failures::attempt(API, &orbit(), REPOSITORY, HEAD, 42, &[check(100, "Docs")])
+            .await
+            .unwrap();
+        assert_eq!(read.jobs[0].before_checkout, proven, "{log}");
+    }
+}
+
+/// A rerun sends one request for the attributed job alone. Several run as every failed job of the attempt, so another
+/// failed job refuses it.
+#[laravel::test(app = crate::app::testing)]
+async fn a_rerun_never_runs_a_job_nobody_attributed() {
+    use orbit_extension::ci::{FailedJobsRerun, RerunOutcome};
+    store_app(TEST_KEY).await;
+    let jobs = [
+        red_job(100, 1, "Docs"),
+        red_job(101, 1, "lint"),
+        red_job(102, 1, "slow"),
+    ];
+    let mut write = mint_reply();
+    write["token"] = json!("ghs_rerun");
+    write["permissions"]["actions"] = json!("write");
+    let one = "/actions/jobs/100/rerun";
+    let all = "/actions/runs/42/rerun-failed-jobs";
+    for (asked, attempt, outcome, path) in [
+        (vec![100], 1, RerunOutcome::Accepted, Some(one)),
+        (vec![100, 101], 1, RerunOutcome::Broader, None),
+        (vec![100, 101, 102], 1, RerunOutcome::Accepted, Some(all)),
+        (vec![100], 2, RerunOutcome::Changed, None),
+        (vec![103], 1, RerunOutcome::Changed, None),
+    ] {
+        crate::github::read_cache::resolve().await.unwrap().clear();
+        let runs = client::sequence().push(pull_run(1));
+        let mints = client::sequence().push(mint_reply()).push(write.clone());
+        let http = client::fake()
+            .with(MINT, mints)
+            .with(
+                "api.github.com/repositories/1486801149/actions/jobs/100/rerun",
+                client::response().status(201),
+            )
+            .with(
+                &format!("{ORBIT_RUNS}/42/rerun-failed-jobs"),
+                client::response().status(201),
+            )
+            .with(
+                "api.github.com/repos/hardimpactdev/orbit/installation",
+                json!({"id": INSTALLATION, "app_id": 77, "app_slug": "orbit-acme"}),
+            )
+            .with(
+                "api.github.com/repositories/1486801149",
+                json!({"id": REPOSITORY, "full_name": "hardimpactdev/orbit"}),
+            )
+            .with(&format!("{ORBIT_RUNS}/42"), runs)
+            .with(
+                &format!("{ORBIT_RUNS}/42/attempts/1/jobs?*"),
+                jobs_of(&jobs),
+            )
+            .prevent_stray_requests();
+        let request = FailedJobsRerun {
+            run: 42,
+            attempt,
+            head: orbit_proto::instance_check::Commit::parse(HEAD).unwrap(),
+            jobs: asked.clone(),
+            summaries: Vec::new(),
+        };
+        let done = failures::rerun(API, &orbit(), REPOSITORY, &request).await;
+        assert_eq!(done, Ok(outcome), "{asked:?}");
+        let sent: Vec<String> = http
+            .sent()
+            .iter()
+            .filter(|request| request.url().contains("/rerun"))
+            .map(|request| request.url().to_owned())
+            .collect();
+        assert_eq!(sent.len(), usize::from(path.is_some()), "{asked:?}");
+        assert!(
+            sent.iter().all(|url| url.ends_with(path.unwrap())),
+            "{sent:?}"
+        );
+    }
 }

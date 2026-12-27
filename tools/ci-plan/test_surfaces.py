@@ -1046,7 +1046,8 @@ class SelectorTests(unittest.TestCase):
         selection = self.select(*(set(paths) - surfaces.planner_inputs(set(paths))))
         planned = plan.plan(orbit, None, selection.orbit_paths)
         return surfaces.attribution_scope(
-            {"run": 1}, set(paths), self.graphs, selection, docs=planned.docs, orbit_known=set(orbit.paths),
+            {"run": 1}, Path(__file__).resolve().parents[2], set(paths), self.graphs, selection,
+            orbit_known=set(orbit.paths),
             orbit_direct=set(planned.direct), orbit_affected=set(planned.packages))
 
     def test_attribution_uses_consumers_and_recent_peers(self):
@@ -1061,11 +1062,12 @@ class SelectorTests(unittest.TestCase):
         self.orbit.dev["orbit-dns"].add("orbit-proto")
         # Prose reaches no package, whichever job runs a whole workspace.
         prose = self.scope("docs/guide.md")
-        self.assertEqual((prose["direct"], prose["related"], prose["jobs"]), ([], [], ["Docs"]))
+        self.assertEqual((prose["direct"], prose["related"], prose["suites"]), ([], [], []))
         self.assertTrue(prose["complete"])
         self.assertLessEqual({"conn-panel-browser", "orbit-agent", "conn-server"}, set(prose["known"]))
         # Normal and build consumers follow transitively; a dev consumer is one hop.
-        self.assertEqual(self.scope("crates/proto/src/lib.rs")["related"], ["orbit-agent", "orbit-hub", "orbit-proto"])
+        self.assertEqual(self.scope("crates/proto/src/lib.rs")["related"],
+                         ["orbit-agent", "orbit-hub", "orbit-proto", "remote-control"])
         dns = self.scope("crates/dns/src/lib.rs")
         self.assertEqual((dns["direct"], dns["related"]), (["orbit-dns"], ["orbit-dns", "orbit-proto"]))
         # A Conn crate reaches its users in the other workspaces, never the whole Desktop workspace its job tests.
@@ -1082,25 +1084,43 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(len(both["paths"]), 3)
         # A workspace manifest reaches every member.
         self.assertIn("conn-panel-browser", self.scope("conn/apps/gpui/Cargo.lock")["related"])
-        # A planner or workflow edit relates to the planning jobs and the workflow it edits, and calls no package
+        # A planner or workflow edit relates to the planning suites and the workflow it edits, and calls no package
         # affected only because it runs every check.
+        def suites(*paths):
+            return {(entry["job"], entry["suite"], entry["prefix"]) for entry in self.scope(*paths)["suites"]}
+
         planner = self.scope("tools/ci-plan/plan.py", "crates/dns/src/lib.rs")
         self.assertEqual(planner["related"], dns["related"])
-        self.assertLessEqual({"Format and planner tests", "CI and monorepo tooling"}, set(planner["jobs"]))
         self.assertIn("tools/ci-plan/plan.py", planner["paths"])
-        self.assertIn("Conn iOS / ", self.scope(".github/workflows/conn-ios-checks.yml")["jobs"])
+        lint, tooling = "Format and planner tests", "CI and monorepo tooling"
+        self.assertLessEqual({(lint, "unittest", "test_plan."), (tooling, "unittest", "monorepo.test_check.")},
+                             suites("tools/ci-plan/plan.py"))
+        self.assertIn(("Conn iOS / ", "", ""), suites(".github/workflows/conn-ios-checks.yml"))
+        # One job runs independent suites: a change relates only to those that test it, never to the whole job.
+        static_php = suites("tools/static-php/build.py")
+        self.assertTrue(static_php)
+        self.assertTrue(all(job == tooling and not prefix.startswith("monorepo.") for job, _, prefix in static_php))
+        self.assertIn((tooling, "bun", "proofs/offline/"), suites("proofs/run.ts"))
+        self.assertEqual(suites("crates/dns/src/lib.rs"), set())
+        # A selection that runs every check for an unknown path relates to no suite either.
+        self.assertEqual(suites("newthing/file.txt"), set())
         # A path the selector does not know leaves the scope incomplete, so it proves nothing unrelated.
         self.assertFalse(self.scope("newthing/file.txt")["complete"])
 
     def test_scope_job_names_are_the_workflows_own(self):
         root = Path(__file__).resolve().parents[2]
-        text = {f.name: f.read_text() for f in (root / ".github/workflows").glob("*.yml")}
-        for key, name in surfaces.SCOPE_JOBS.items():
-            with self.subTest(key):
-                caller, separator, job = name.partition(" / ")
-                self.assertIn(f"    name: {caller}\n", text["ci.yml"])
-                if separator and job:
-                    self.assertTrue(any(f"    name: {job}\n" in body for body in text.values()), job)
+        ci = (root / ".github/workflows/ci.yml").read_text()
+        self.assertEqual(set(surfaces.CHECK_JOB_NAMES), set(surfaces.CHECK_JOBS))
+        for name in (surfaces.SCOPE_AGGREGATE, *surfaces.CHECK_JOB_NAMES.values()):
+            with self.subTest(name):
+                shown = name.removesuffix(" / ")
+                self.assertIn(f"    name: {shown}" + ("$" if shown.endswith("(") else "\n"), ci)
+        # The aggregate needs the verdict, and the verdict every check job.
+        required = ci[ci.index("\n  required:\n"):]
+        self.assertRegex(required[:required.index("steps:")], r"needs: \[[^\]]*\bverdict\b")
+        for job, folder, *_ in surfaces.UNITTEST_SUITES:
+            self.assertTrue(list((root / folder).glob("test_*.py")), folder)
+            self.assertIn(job, surfaces.CHECK_JOB_NAMES)
 
     def test_the_hub_reads_the_scope_the_planner_writes(self):
         root = Path(__file__).resolve().parents[2]

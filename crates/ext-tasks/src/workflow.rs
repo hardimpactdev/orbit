@@ -1578,6 +1578,11 @@ pub(crate) async fn start(
     attempt: &crate::store::Attempt,
     guidance: Option<&str>,
 ) -> HostResult<()> {
+    // A person gives a red published head to the implementer: it leaves the merge queue first, as every red CI round's
+    // does. A refusal of GitHub's changes nothing, so the question stays.
+    if crate::pulls::asked(&tasks::find(task).await?) {
+        crate::pulls::leave_queue(&**host, task).await?;
+    }
     // The provisioning Operation owns the task lock until this handoff finishes. Only the attempt that still owns the
     // task's start moves its workflow on: a stale one fails with `tasks.attempt_superseded` and changes nothing.
     tasks::transaction(async {
@@ -3486,6 +3491,18 @@ pub(crate) async fn draft(task: i64) -> HostResult<Option<Draft>> {
     Ok(store::workflow(task).await?.and_then(|w| w.review.draft))
 }
 
+/// Whether the managed draft of `head` has a verdict that requests changes. Its CI can already be recorded as red.
+pub(crate) async fn rejected(task: i64, head: &Commit) -> HostResult<bool> {
+    let Some(draft) = draft(task)
+        .await?
+        .filter(|d| d.head == *head && !d.ready && d.reviewed)
+    else {
+        return Ok(false);
+    };
+    let verdict = store::review_at(task, head, draft.rejection).await?;
+    Ok(matches!(&verdict, Review::ChangesRequested { commit, .. } if commit == head))
+}
+
 /// The locked refresh found no conflict. Consume the rejection once before
 /// dispatch so late CI cannot start a second repair. Runs in a transaction.
 pub(crate) async fn return_findings(
@@ -3500,7 +3517,7 @@ pub(crate) async fn return_findings(
         .review
         .draft
         .take()
-        .filter(|d| d.head == *head && d.return_findings())
+        .filter(|d| d.head == *head && !d.ready && d.reviewed)
     else {
         return Ok(false);
     };
@@ -3932,11 +3949,18 @@ async fn assign_ci(
     if let Some(draft) = workflow.review.draft.take_if(|draft| !draft.ready) {
         // As in [`join`], this turn carries the brief itself.
         feedback::complete(group.id, &source).await?;
+        let mut brief = brief;
         if draft.reviewed {
-            let approved = store::review_at(group.id, &head, draft.rejection)
-                .await?
-                .findings()
-                .is_empty();
+            let verdict = store::review_at(group.id, &head, draft.rejection).await?;
+            let approved = verdict.findings().is_empty();
+            if !approved {
+                // The review's findings are as open as the CI failure.
+                brief.push_str("\n\n");
+                brief.push_str(&orbit_redact::redact_credentials(&findings_prompt(
+                    &head,
+                    verdict.findings(),
+                )));
+            }
             workflow.review.rejected = Some(head.clone());
             workflow.review.red_ci_approved = approved.then_some(head);
         }

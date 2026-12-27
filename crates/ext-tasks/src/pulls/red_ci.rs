@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use laravel::config::Env;
 use orbit_extension::{
@@ -126,6 +127,8 @@ pub(super) struct Failing<'a> {
     pub job: Option<u64>,
     /// The workflow run of that job.
     pub run: Option<u64>,
+    /// The App that reported the check run.
+    pub app: Option<u64>,
     pub details: Option<&'a str>,
 }
 
@@ -158,6 +161,13 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         return Ok(Red::Not);
     };
     let (host, reviews) = resolve_services().await?;
+    let head = matches!(red.checked, Checked::Head);
+    if head && ci_infra_only(red.checked, &red.ci.statuses, &failing) {
+        // A reviewer's findings never wait for an outage to end.
+        if let Some(returned) = return_rejection(&host, &*reviews, &red).await? {
+            return Ok(returned);
+        }
+    }
     if ci_infra_only(red.checked, &red.ci.statuses, &failing) {
         if published(&*host, &*reviews, &red).await?
             && route::infrastructure(&host, &reviews, &red, &failing).await?
@@ -210,20 +220,35 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     let refusal = reviews.admission_refusal(red.task).await?;
     // Whose the failures are comes first: neither a wake nor a shared repair starts from a job's name alone. A merge
     // group's failure is GitHub's decision and keeps its own path.
-    let (attribution, elsewhere) = match red.checked {
-        Checked::Head => match route::route(&*host, &*reviews, &red, &failing).await? {
+    let (attribution, elsewhere) = if head {
+        let route = route::route(&*host, &*reviews, &red, &failing).await?;
+        // Without a repair to combine them with, independent findings go back alone, whatever CI is waiting for.
+        if !matches!(route, Route::Repair(_))
+            && let Some(returned) = return_rejection(&host, &*reviews, &red).await?
+        {
+            return Ok(returned);
+        }
+        match route {
             Route::Wait => return Ok(Red::Held),
             Route::Repair(attribution) => (Some(attribution), None),
             Route::Elsewhere(attribution) => (None, Some(attribution)),
-        },
-        Checked::Group(_) | Checked::Evicted(_) => (None, None),
+        }
+    } else {
+        (None, None)
     };
     // An eviction names no check to compare with the base branch: its checks there are not read. Neither are those of a
     // failure the task repairs.
     let shared = if attribution.is_some() || matches!(red.checked, Checked::Evicted(_)) {
         Shared::Own
     } else {
-        repairs::hold(&*host, &red, &failing, refusal.as_deref()).await?
+        repairs::hold(
+            &*host,
+            &red,
+            &failing,
+            elsewhere.as_ref(),
+            refusal.as_deref(),
+        )
+        .await?
     };
     let spent = matches!(&shared, Shared::Held(hold) if hold.exhausted());
     problem::settle(
@@ -243,8 +268,13 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             .set_admission_refusal(red.task, Some(repairs::MAIN_RED.to_owned()))
             .await?;
     }
-    if let (Shared::Own, Some(elsewhere)) = (&shared, elsewhere) {
-        route::rerun(&host, &reviews, &red, &failing, elsewhere).await?;
+    if let (Shared::Own | Shared::Released(_), Some(elsewhere)) = (&shared, elsewhere) {
+        // A repaired base branch makes nothing the task's: the same decision goes on, with what the wait found.
+        let released = match &shared {
+            Shared::Released(note) => note.as_str(),
+            _ => "",
+        };
+        route::rerun(&host, &reviews, &red, &failing, elsewhere, released).await?;
         return Ok(Red::Held);
     }
     let failing = match &attribution {
@@ -416,6 +446,49 @@ impl super::Ci {
     }
 }
 
+/// Gives a rejecting review on the managed draft back to the implementer by itself, or `None` when there is none.
+async fn return_rejection(
+    host: &Arc<dyn Host>,
+    reviews: &dyn TaskReviews,
+    red: &RedCi<'_>,
+) -> HostResult<Option<Red>> {
+    if !crate::workflow::rejected(red.task, red.head).await? {
+        return Ok(None);
+    }
+    let lock = host.lock(TASKS, &red.task.to_string()).await?;
+    let group = crate::tasks::find(red.task).await?;
+    if super::blocked(&group)
+        || group.ended_at.is_some()
+        || group.merged_at.is_some()
+        || !crate::workflow::rejected(red.task, red.head).await?
+    {
+        return Ok(Some(Red::Not));
+    }
+    let live = red.repository.pull(red.number).await?;
+    if live.head.sha != red.head.as_str()
+        || live.head.name != red.head_branch
+        || live.base.name != red.base_branch
+        || live.state != "open"
+        || live.merged
+    {
+        return Ok(Some(Red::Not));
+    }
+    if live.mergeable == Some(false) {
+        drop(lock);
+        let started = reviews
+            .conflict_event(Arc::clone(host), red.task, red.number, live.mergeable)
+            .await?;
+        return Ok(Some(Red::Round(matches!(started, ConflictCheck::Started))));
+    }
+    let returned =
+        crate::tasks::transaction(crate::workflow::return_findings(red.task, red.head, None))
+            .await?;
+    if returned {
+        crate::workflow::dispatch_with_host(host, red.task).await?;
+    }
+    Ok(Some(Red::Round(returned)))
+}
+
 /// The checks of `failing` with a related failure, and the summaries above them unless another failure is among those.
 fn related<'a>(failing: &[Failing<'a>], attribution: &Attribution) -> Vec<Failing<'a>> {
     let is_related = |check: &Failing<'_>| {
@@ -466,40 +539,39 @@ fn quotable<'a>(failing: &[Failing<'a>], attribution: Option<&Attribution>) -> V
         .collect()
 }
 
-/// The already finished failures of required checks that the change can have caused, without waiting for the checks that
-/// still run, and the first of them. An independent review that returns findings early sends them along. Any other
-/// failure is left for the settled read of a later head, and so is an optional check's.
-pub(super) async fn related_failures_brief(
-    host: &dyn Host,
-    red: &RedCi<'_>,
-) -> Option<(String, FailedCheck)> {
-    let mut failing = completed_failing(&red.ci.early_failures, &[])?;
-    failing.retain(Failing::concrete);
-    let mut attribution = attribute(host, red, &failing).await;
-    failing.retain(|check| {
-        // A required summary reports last. Until then only the workflow that plans the checks is known to feed it.
-        red.ci.required_runs.as_ref().is_none_or(|required| {
-            check.run.is_some_and(|run| {
-                required.contains(&run)
-                    || attribution
-                        .attempts
-                        .get(&run)
-                        .is_some_and(|read| read.scope.is_some())
-            })
-        })
-    });
-    attribution.findings.retain(|finding| {
-        failing
-            .iter()
-            .any(|check| check.job == finding.job && check.name == finding.check)
-    });
-    let failing = related(&failing, &attribution);
-    let first = failing.first()?;
-    let failed = FailedCheck {
-        name: first.name.to_owned(),
-        id: first.job,
-        run: first.run,
+/// What the finished checks say while others still run.
+#[derive(Debug, Default)]
+pub(super) struct Early {
+    /// The first failure of a required check, whosever it is: the head's first CI result.
+    pub first: Option<FailedCheck>,
+    /// The failures the change can have caused, to send along with a review's findings.
+    pub brief: Option<String>,
+}
+
+/// Reads the already finished failures without waiting for the checks that still run, for an independent review that
+/// returns findings early. A failure that is not related is left for the settled read of a later head.
+pub(super) async fn early(host: &dyn Host, red: &RedCi<'_>) -> Early {
+    let Some(mut failing) = completed_failing(&red.ci.early_failures, &red.ci.statuses) else {
+        return Early::default();
     };
+    failing.retain(Failing::concrete);
+    let attribution = attribute(host, red, &failing).await;
+    let first = failing
+        .iter()
+        .find(|check| {
+            attribution
+                .required
+                .contains(&(check.name.to_owned(), check.job))
+        })
+        .map(|check| FailedCheck {
+            name: check.name.to_owned(),
+            id: check.job,
+            run: check.run,
+        });
+    let failing = related(&failing, &attribution);
+    if failing.is_empty() {
+        return Early { first, brief: None };
+    }
     let mut body = related_summary(red, &failing, &attribution);
     if let Some(repository_id) = red.repository_id {
         logs(
@@ -511,10 +583,10 @@ pub(super) async fn related_failures_brief(
         )
         .await;
     }
-    Some((
-        orbit_redact::redact_tail_bytes(&body, MAX_BODY_BYTES),
-        failed,
-    ))
+    Early {
+        first,
+        brief: Some(orbit_redact::redact_tail_bytes(&body, MAX_BODY_BYTES)),
+    }
 }
 
 /// The job behind a check run GitHub Actions itself reported. Another App can copy a name and a details URL.
@@ -540,6 +612,7 @@ pub(super) fn completed_failing<'a>(
             conclusion,
             job: actions_job(run),
             run: actions_job(run).and_then(|_| run.workflow_run()),
+            app: run.app.as_ref().map(|app| app.id),
             details: run.details_url.as_deref(),
         });
     }
@@ -552,6 +625,7 @@ pub(super) fn completed_failing<'a>(
             conclusion,
             job: None,
             run: None,
+            app: None,
             details: status.target_url.as_deref(),
         });
     }
@@ -571,6 +645,7 @@ pub(super) fn failing<'a>(
             conclusion: reason,
             job: None,
             run: None,
+            app: None,
             details: None,
         }]);
     }
@@ -590,6 +665,7 @@ pub(super) fn failing<'a>(
             conclusion,
             job: actions_job(run),
             run: actions_job(run).and_then(|_| run.workflow_run()),
+            app: run.app.as_ref().map(|app| app.id),
             details: run.details_url.as_deref(),
         });
     }
@@ -604,6 +680,7 @@ pub(super) fn failing<'a>(
             conclusion,
             job: None,
             run: None,
+            app: None,
             details: status.target_url.as_deref(),
         });
     }

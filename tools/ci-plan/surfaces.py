@@ -29,6 +29,7 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import subprocess
+import tomllib
 
 # A diff this large is treated as an import: every check runs, cold, and no earlier proof counts.
 LARGE_DIFF = 3000
@@ -1127,64 +1128,74 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
 
 # ---------------------------------------------------------------- failure attribution
 
-# The scope the plan job publishes for the Hub (docs/flows/task/publish-and-merge.mmd): which packages and narrow
-# jobs a pull request's complete diff can break. The Hub reads it as data. It also reads the pull request's paths
+# The scope the plan job publishes for the Hub (docs/flows/task/publish-and-merge.mmd): which packages and test
+# suites a pull request's complete diff can break. The Hub reads it as data. It also reads the pull request's paths
 # from GitHub, so a scope that misses one, or that a changed planner wrote, never proves a failure unrelated.
 SCOPE_VERSION = 1
 SCOPE_BYTES = 256 * 1024
 # A change here can change the scope itself. The Hub holds the same list (ext-tasks, pulls/attribution.rs).
 PLANNER_INPUTS = (".github/", "tools/ci-plan/", "monorepo/")
-# Jobs that check one surface, by the name GitHub shows; a name that ends in " / " covers a called workflow's jobs.
-# The Cargo jobs are absent: one job tests many packages, so only the failed test's own package says whose it is.
-CONN_CHECKS = "Conn panels, API, contracts and docs / "
-SCOPE_JOBS = {
+# The aggregate the base branch requires, and the names GitHub shows for the check jobs it needs through
+# Checks verdict. A name that ends in " / " covers a called workflow's jobs, one that ends in " (" a matrix.
+SCOPE_AGGREGATE = "Required checks"
+CHECK_JOB_NAMES = {
     "lint": "Format and planner tests",
-    "docs": "Docs",
-    "tooling": "CI and monorepo tooling",
+    "rust": "Rust tests (",
+    "rust-clippy": "Rust clippy and audit",
+    "nats": "NATS integration (",
+    "macos-agent": "macOS agent",
     "macos-ipc": "macOS IPC / ",
     "remote-control": "Remote Control",
     "screen-helpers": "Remote Control Swift tests",
-    "gpui-scripts": "Conn core and GPUI / GPUI packaging and Chromium script tests",
+    "docs": "Docs",
+    "tooling": "CI and monorepo tooling",
     "conn-gpui": "Conn core and GPUI / ",
     "conn-server-checks": "Conn Server checks / ",
     "conn-server-ci": "Conn Server CI / ",
-    "conn-checks": CONN_CHECKS,
-    "conn-panels": CONN_CHECKS + "Panels",
-    "conn-api": CONN_CHECKS + "Hub API contract and decode-check",
-    "conn-api-negative": CONN_CHECKS + "Hub API negative proofs",
-    "conn-contracts": CONN_CHECKS + "Contracts workspace and Cargo boundaries",
-    "conn-docs": CONN_CHECKS + "Conn docs",
+    "conn-checks": "Conn panels, API, contracts and docs / ",
     "conn-ios": "Conn iOS / ",
 }
+# Test suites that name no Cargo package: the job, the folder of their unittest modules and the prefix `unittest`
+# gives them there, and the paths they test. One job runs several, so the job alone says nothing. A suite that is
+# not here, or whose inputs did not change, leaves its failure to recent history or a person.
+UNITTEST_SUITES = (
+    ("lint", "tools/ci-plan", "", ("tools/ci-plan/", ".github/")),
+    ("tooling", "monorepo", "monorepo.", PLANNER_INPUTS),
+    ("tooling", "tools/static-php", "", STATIC_PHP),
+    ("tooling", "proofs/offline", "", PROOFS_OFFLINE),
+    ("tooling", "tools/provider-proofs/ai-router-release", "", PROVIDER_PROOFS),
+    ("tooling", "tools/provider-proofs/managed-cli", "", PROVIDER_PROOFS),
+    ("tooling", "contracts/hub-inventory", "contracts.hub-inventory.", ("contracts/hub-inventory/",)),
+    ("docs", "docs/flows", "", ("docs/flows/", "tools/sequence-diagram/")),
+)
+# Jobs whose one Swift package is all they test, and the bun tests, whose identity starts with their file.
+OTHER_SUITES = (
+    ("macos-ipc", ("xctest", "swift-testing", "swiftc"), "", (MACOS_APP, REMOTE_CONTROL_AGENT)),
+    ("screen-helpers", ("xctest", "swift-testing", "swiftc"), "", (SCREEN_HELPER + "/", SCREEN_PROTOCOL_VECTORS)),
+    ("tooling", ("bun",), "proofs/offline/", PROOFS_OFFLINE),
+)
 
 
 def planner_inputs(paths: set[str]) -> set[str]:
     return {p for p in paths if p.startswith(PLANNER_INPUTS)}
 
 
-def scope_jobs(selection: Selection, docs: bool, planner: set[str]) -> list[str]:
-    """The narrow jobs a change can break. A planner or workflow edit relates to the planning jobs and to the
-    called workflow it edits, never to every job it made run."""
-    keys = {key for key, related in (
-        ("docs", docs),
-        ("tooling", "tooling" in selection.jobs() or planner),
-        ("lint", planner),
-        ("macos-ipc", selection.macos_ipc),
-        ("remote-control", selection.remote_control),
-        ("screen-helpers", selection.screen_helper),
-        ("gpui-scripts", selection.gpui_scripts),
-        ("conn-panels", selection.panels or selection.panel_starter or selection.overlay or selection.typescript),
-        ("conn-api", selection.hub_api or selection.decode_check),
-        ("conn-api-negative", selection.hub_api),
-        ("conn-contracts", selection.contracts),
-        ("conn-docs", selection.conn_docs),
-        ("conn-ios", selection.ios),
-    ) if related}
-    keys |= {SCOPED_WORKFLOWS[p] for p in planner if SCOPED_WORKFLOWS.get(p) in SCOPE_JOBS}
-    return sorted(SCOPE_JOBS[key] for key in keys)
+def scope_suites(root: Path, paths: set[str]) -> list[dict]:
+    """The suites whose own inputs `paths` change. An edit of a called workflow relates to that workflow's jobs."""
+    def changed(inputs):
+        return any(path == p or (p.endswith("/") and path.startswith(p)) for path in paths for p in inputs)
+
+    suites = [(CHECK_JOB_NAMES[job], "unittest", f"{prefix}{module.stem}.")
+              for job, folder, prefix, inputs in UNITTEST_SUITES if changed(inputs)
+              for module in (root / folder).glob("test_*.py")]
+    suites += [(CHECK_JOB_NAMES[job], suite, prefix)
+               for job, names, prefix, inputs in OTHER_SUITES if changed(inputs) for suite in names]
+    suites += [(CHECK_JOB_NAMES[SCOPED_WORKFLOWS[path]], "", "") for path in paths
+               if SCOPED_WORKFLOWS.get(path) in CHECK_JOB_NAMES]
+    return [{"job": job, "suite": suite, "prefix": prefix} for job, suite, prefix in sorted(set(suites))]
 
 
-def attribution_scope(identity: dict, paths: set[str], graphs: Graphs, selection: Selection, *, docs: bool,
+def attribution_scope(identity: dict, root: Path, paths: set[str], graphs: Graphs, selection: Selection, *,
                       orbit_known: set[str], orbit_direct: set[str], orbit_affected: set[str]) -> dict:
     """The published scope. `selection` is of `paths` without the planner's own inputs, whose edits select every
     check and would call every package affected. `complete` is false when even those paths selected everything."""
@@ -1192,12 +1203,21 @@ def attribution_scope(identity: dict, paths: set[str], graphs: Graphs, selection
     direct = orbit_direct | {names[f] for f in selection.direct if f in names}
     related = orbit_affected | direct | {names[f] for f in selection.affected if f in names}
     known = orbit_known | set(names.values())
+    # The service is its own Cargo workspace of one package, outside both products' graphs.
+    service = root / REMOTE_CONTROL / "Cargo.toml"
+    if service.exists():
+        package = tomllib.loads(service.read_text())["package"]["name"]
+        known.add(package)
+        if any(remote_control_input(p) and not under(p, SCREEN_HELPER) for p in paths):
+            related.add(package)
     return {
         "version": SCOPE_VERSION,
         **identity,
         "paths": sorted(paths),
         "complete": not selection.full,
-        "jobs": scope_jobs(selection, docs, planner_inputs(paths)),
+        "aggregate": SCOPE_AGGREGATE,
+        "contributors": sorted(CHECK_JOB_NAMES.values()),
+        "suites": scope_suites(root, paths),
         "direct": sorted(direct & known),
         "related": sorted(related & known),
         "known": sorted(known),

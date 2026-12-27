@@ -109,18 +109,18 @@ Orbit rechecks each repair locally, then publishes the new head to the same draf
 
 ### Whose a failed check is
 
-A job's name does not say whose failure it is: one job can test a whole workspace. For each failed required check on the published head, Orbit reads the failed tests and errors of that exact run attempt and compares two facts: what the pull request's complete diff can break, and whether the same failure appeared in other work in the last 24 hours.
+A job's name does not say whose failure it is: one job can test a whole workspace or run several test suites. Optional checks never count. For each failed required check on the published head, Orbit reads the failed tests and errors of that exact run attempt and compares two facts: what the pull request's complete diff can break, and whether the same failure appeared in other work in the last 24 hours.
 
 | Finding | What Orbit does |
 | --- | --- |
-| **Related.** The change can cause it, and no other work shows it. | Wakes the implementer with only these failures. |
-| **Unrelated or shared.** No changed path reaches it, or the base branch or an unrelated pull request fails the same way. | Has GitHub run the failed jobs once more, without waking anyone. When the base branch is red on every failing check, waits for its shared repair instead. |
-| **Infrastructure.** GitHub or its runner stopped the job before any repository code ran. | Uses the same single rerun. |
+| **Related.** The change can cause it, and a complete read of recent work shows it nowhere else. | Wakes the implementer with only these failures. |
+| **Unrelated or shared.** No changed path reaches it, or the base branch or an unrelated pull request fails the same way. | Has GitHub run the failed jobs once more, without waking anyone. When the base branch's latest commit fails every check the same way, waits for its shared repair instead. |
+| **Infrastructure.** The job stopped before any repository code ran, and its log names a GitHub or network outage. | Uses the same single rerun. |
 | **Uncertain.** Evidence is missing or contradicts itself. | Flags `check_failed` with the failures, job links and both reasons. |
 
-Each published head gets one automatic rerun, whatever fails afterwards. If the same failure comes back, the pull request stays held with `check_failed`, and `last_admission_refusal` is `tasks.pr_merge.ci_repeated_failure`. Green CI on that head does not end the hold. It ends when a newer approved head, whose delivery documents the repair, is green.
+Each published head gets one automatic rerun, whatever fails afterwards. If the same failure comes back, the pull request stays held with `check_failed`, and `last_admission_refusal` is `tasks.pr_merge.ci_repeated_failure`. Green CI on that head does not end the hold. It ends when a newer approved head is green and its delivery documents the repair: the `verification_summary` names the repeat, as in `ci-repeat-0123456789ab`, with its cause and repair. The attention message shows the name to use.
 
-When Orbit asks, look at the linked jobs. Run them again on GitHub, or use [`task:start`](/api/task/start) to give the failure to the implementer. Green CI clears the question by itself unless the failure is held.
+When Orbit asks, look at the linked jobs. Run them again on GitHub, or use [`task:start`](/api/task/start) to give the failure to the implementer. Green CI clears the question by itself unless the failure is held. A pull request in the merge queue leaves it before Orbit asks, waits or repairs. Review findings never wait for a decision about CI.
 
 The scope of a change comes from the repository's own planner. A repository whose workflow publishes none still gets a fixup for a failure that names a changed file. Its other failures need a match in recent work or a person. Reruns need the GitHub App's [Actions write access](/concepts/github-app#approve-actions-write-access).
 

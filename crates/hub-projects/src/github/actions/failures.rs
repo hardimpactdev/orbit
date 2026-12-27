@@ -15,7 +15,6 @@ use orbit_extension::ci::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::model::Stopped;
 use super::{
     ActionsClient, Conclusion, Denial, JOB_PAGES, Job, MAX_LOG_TAIL, Page, Permission, ReadError,
     Repository, Result, Run, Status, failure_log, repository_client,
@@ -28,10 +27,10 @@ const SCOPE_FILE: &str = "scope.json";
 /// The largest scope, packed or unpacked (`SCOPE_BYTES`).
 const SCOPE_BYTES: usize = 256 * 1024;
 /// The most job listings and job logs one history read costs.
-const MAX_ATTEMPTS: usize = 30;
-const MAX_LOGS: usize = 24;
-/// Matches from other pull requests that end the search for a signature; one push to the base branch ends it too.
-const ENOUGH_PEERS: usize = 3;
+const MAX_ATTEMPTS: usize = 60;
+const MAX_LOGS: usize = 40;
+/// Pages of the recent runs read; GitHub lists no more than these thousand.
+const HISTORY_PAGES: usize = 10;
 
 /// The jobs `checks` names, each with everything its log says failed.
 ///
@@ -115,12 +114,9 @@ async fn failed_job(client: &ActionsClient, workflow: i64, job: &Job) -> Result<
     Ok(FailedJob {
         id,
         name: job.name.clone(),
-        before_checkout: match job.stopped {
-            Some(Stopped::Setup) => true,
-            // A checkout also fails on a commit that is gone: only a named outage is GitHub's.
-            Some(Stopped::Checkout) => read.outage,
-            None => false,
-        },
+        // The setup also fails on an action that does not exist and a checkout on a commit that is gone: only a named
+        // outage is GitHub's.
+        before_checkout: job.stopped_early && read.outage,
         complete: read.complete,
         failures: read
             .found
@@ -330,7 +326,7 @@ pub async fn history(
 /// Every run since `since`, newest first, and whether the listing ended within its bound.
 async fn recent(client: &ActionsClient, since: DateTime<Utc>) -> Result<(Vec<Run>, bool)> {
     let mut runs = BTreeMap::new();
-    for page in 1..=super::RUN_PAGES {
+    for page in 1..=HISTORY_PAGES {
         let listed = client.recent_runs_page(since, page).await?;
         let total = usize::try_from(listed.total).map_err(|_| ReadError::Unavailable)?;
         let last = listed.runs.is_empty() || page * super::PAGE_SIZE >= total;
@@ -379,14 +375,12 @@ impl Search<'_> {
         self.attempts >= MAX_ATTEMPTS || self.logs >= MAX_LOGS
     }
 
+    /// Whether the base branch's newest match of every failure is known, which settles each of them.
     fn enough(&self) -> bool {
         self.query.signatures.iter().all(|signature| {
-            let of = || {
-                self.peers
-                    .iter()
-                    .filter(|peer| peer.signature == *signature)
-            };
-            of().any(|peer| peer.pull_request.is_none()) || of().count() >= ENOUGH_PEERS
+            self.peers
+                .iter()
+                .any(|peer| peer.signature == *signature && peer.pull_request.is_none())
         })
     }
 
@@ -469,8 +463,8 @@ impl Search<'_> {
 }
 
 /// Runs the attributed failed jobs of one attempt again, once: the one job, or every failed job of the run when each is
-/// attributed. The run is read again first; one that moved on, or that has another failed job, sends nothing. The
-/// request is never repeated here.
+/// attributed. The run is read again first; one that moved on, or whose other failed jobs would run too, sends
+/// nothing. The request is never repeated here.
 ///
 /// # Errors
 ///
@@ -496,9 +490,13 @@ pub async fn rerun(
         || run.attempt != rerun.attempt
         || run.head_sha != rerun.head.as_str()
         || rerun.jobs.is_empty()
-        || failed != expected
+        || !expected.is_subset(&failed)
     {
         return Ok(RerunOutcome::Changed);
+    }
+    // One job runs again alone, with the summaries that need it. More than one runs as every failed job of the run.
+    if rerun.jobs.len() > 1 && failed != expected {
+        return Ok(RerunOutcome::Broader);
     }
     let writer =
         match ActionsClient::connect_with(api, client.source, Permission::ActionsRerun).await {

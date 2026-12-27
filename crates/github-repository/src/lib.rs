@@ -995,7 +995,7 @@ pub struct Actor {
 }
 
 /// A required context, optionally restricted to its reporting GitHub App.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RequiredCheck {
     /// Check run name or commit status context.
     pub context: String,
