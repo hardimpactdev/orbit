@@ -289,7 +289,7 @@ pub(crate) enum Handoff {
         only_head: bool,
     },
     /// The work was read, but no correction can safely settle it: another branch, an unresolved merge, or paths that
-    /// cannot all be named.
+    /// cannot all be named or that Conn Server does not vouch for.
     Held(String),
     /// The work could not be read, so it is unknown.
     Unknown(String),
@@ -378,6 +378,15 @@ pub(crate) fn reconcile_handoff(work: &Work, expected: &[Vec<&str>], branch: &st
             if head.is_none() {
                 unknown.push("the task checkout has no readable HEAD".to_owned());
             }
+        }
+        // An older Conn Server lists an unmerged file like any other, and a name it could not read as another one.
+        if changed.files > 0 && !changed.exact {
+            unsafe_work.push(format!(
+                "{} holds {} uncommitted or untracked path(s), and its Conn Server does not say whether they have unresolved merge conflicts",
+                shown(&row.path),
+                changed.files
+            ));
+            continue;
         }
         if changed.truncated || u64::try_from(changed.paths.len()) != Ok(changed.files) {
             unsafe_work.push(format!(

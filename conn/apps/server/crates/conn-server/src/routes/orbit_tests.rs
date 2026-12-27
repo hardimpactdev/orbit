@@ -339,6 +339,7 @@ async fn work_lists_unpushed_commits_and_uncommitted_changes() {
     assert_eq!(work["uncommitted"]["files"], 1);
     assert_eq!(work["uncommitted"]["paths"], json!(["c.txt"]));
     assert_eq!(work["state"], "dirty");
+    assert_eq!(work["uncommitted"]["exact"], true);
 
     // A merge stopped at a conflict is still work, and says that nobody resolved it.
     let git = |args: &[&str]| {

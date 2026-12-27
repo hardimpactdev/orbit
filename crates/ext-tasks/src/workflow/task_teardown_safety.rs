@@ -232,6 +232,21 @@ fn conflicted() -> orbit_proto::conn::Work {
     })
 }
 
+/// `work` as a Conn Server from before it reported conflicts answers it: every uncommitted path is ordinary dirty work,
+/// an unmerged one included, and nothing says that they were checked.
+fn from_an_older_server(mut work: orbit_proto::conn::Work) -> orbit_proto::conn::Work {
+    let checkout = work.checkouts[0].work.as_mut().unwrap();
+    checkout.state = orbit_proto::conn::CheckoutState::Dirty;
+    let mut uncommitted = json!(checkout.uncommitted);
+    uncommitted
+        .as_object_mut()
+        .unwrap()
+        .remove("exact")
+        .unwrap();
+    checkout.uncommitted = serde_json::from_value(uncommitted).unwrap();
+    work
+}
+
 fn uncommitted(paths: &[&str]) -> orbit_proto::conn::Work {
     handed(&|work| {
         work["uncommitted"]["files"] = json!(paths.len());
@@ -328,6 +343,17 @@ fn handoff_snapshot_covers_dirty_and_missing() {
         Transition::Nudge(_)
     ));
 
+    // A clean checkout has no path to vouch for: an older Conn Server's answer decides it as before.
+    let clean = from_an_older_server(handed(&|_| {}));
+    assert!(matches!(
+        settles(&clean, receipt_for(HEAD)).0,
+        Transition::Deliver(..)
+    ));
+    assert!(matches!(
+        settles(&clean, ReceiptFile::Missing).0,
+        Transition::Nudge(_)
+    ));
+
     // Neither a wrong branch nor work that is not known gets a correction, whatever the receipt says.
     let uncorrectable: Vec<(&str, orbit_proto::conn::Work, &str)> = vec![
         (
@@ -356,6 +382,16 @@ fn handoff_snapshot_covers_dirty_and_missing() {
             "holds unresolved merge conflicts",
         ),
         (
+            "an unresolved merge an older Conn Server reads",
+            from_an_older_server(conflicted()),
+            "does not say whether they have unresolved merge conflicts",
+        ),
+        (
+            "any uncommitted path an older Conn Server reads",
+            from_an_older_server(uncommitted(&["wip.rs"])),
+            "does not say whether they have unresolved merge conflicts",
+        ),
+        (
             "unread checkouts",
             truncated_work("dirty", &[checkout_row(WORKSPACE, &[], 1, 0)]),
             "truncated",
@@ -381,7 +417,8 @@ fn handoff_snapshot_covers_dirty_and_missing() {
         (
             "more paths than listed",
             handed(&|work| {
-                work["uncommitted"] = json!({"files": 101, "paths": ["a"], "truncated": true});
+                work["uncommitted"] =
+                    json!({"files": 101, "paths": ["a"], "truncated": true, "exact": true});
             }),
             "more than Conn Server names",
         ),

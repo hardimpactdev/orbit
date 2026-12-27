@@ -78,6 +78,10 @@ pub struct Uncommitted {
     /// At most [`MAX_PATHS`].
     pub paths: Vec<String>,
     pub truncated: bool,
+    /// Each path names one file as Git does, and an unmerged one would show as
+    /// [`WorkState::Conflicted`]. Always true here: a server that reads less does not send it, and
+    /// Orbit then asks nobody to commit the paths.
+    pub exact: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -211,6 +215,7 @@ async fn unpushed_work_inner(cwd: &Path) -> VcsResult<Option<UnpushedWork>> {
             .map(|f| f.path.clone())
             .collect(),
         truncated: tree.files.len() > MAX_PATHS,
+        exact: true,
     };
     let stashes = read("OrbitWork.stashes", &["stash", "list", "--format=%H"])
         .await?

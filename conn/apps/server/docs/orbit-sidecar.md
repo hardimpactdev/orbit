@@ -183,7 +183,8 @@ most 32, in path order; `truncated` is `true` when it left some out.
                    "commits": [{"sha": "<sha>", "subject": "Fix the build"}],
                    "truncated": false},
       "uncommitted": {"files": 2, "insertions": 5, "deletions": 1,
-                      "paths": ["src/lib.rs", "new.txt"], "truncated": false},
+                      "paths": ["src/lib.rs", "new.txt"], "truncated": false,
+                      "exact": true},
       "stashes": 1
     }
   }]
@@ -198,6 +199,9 @@ most 32, in path order; `truncated` is `true` when it left some out.
   folder counts by itself. Only a nested repository is named as a folder, with a trailing `/`. A
   changed file whose name is not UTF-8 makes the checkout unreadable (`git_failed`): its name
   cannot be given exactly.
+- `uncommitted.exact` says that this holds: each path names one file exactly, and an unmerged one
+  would show in `state`. A server that does not send it proves neither, so Orbit asks no agent to
+  commit those paths.
 - A checkout's `state` is `dirty` when it has unpushed commits, uncommitted changes or
   stashes, and `conflicted` instead when a path is unmerged, so nobody commits a conflict by
   staging it. The top `state` is `dirty` when any listed checkout is either, `unknown` when none is but

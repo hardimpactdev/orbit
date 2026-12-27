@@ -145,7 +145,7 @@ sequenceDiagram
         end
       else another branch, an unresolved merge, unknown work or paths that cannot all be named
         G->>D: Send no correction and flag unsaved_work
-        %%> - This covers a detached or wrong branch, unmerged paths, whose staging would mark their conflicts resolved, an unreadable or missing checkout, an untracked folder whose files are not listed, more than 100 pending paths or 16 KiB of names, and a name that looks like a credential, which is never repeated.
+        %%> - This covers a detached or wrong branch, unmerged paths, whose staging would mark their conflicts resolved, uncommitted paths from a Conn Server or Orbit Agent too old to say that it checked them for that, an unreadable or missing checkout, an untracked folder whose files are not listed, more than 100 pending paths or 16 KiB of names, and a name that looks like a credential, which is never repeated.
       end
       opt the handoff is still incomplete
         G->>D: Flag unsaved_work, or missing_receipt on a clean checkout<br/>keep the Instance and all its work · park

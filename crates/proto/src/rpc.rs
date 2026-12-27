@@ -1418,6 +1418,8 @@ mod tests {
         assert_eq!(dirty.state, CheckoutState::Dirty);
         assert_eq!(dirty.unpushed.commits[0].subject, "wip");
         assert_eq!(dirty.uncommitted.paths, ["new.txt"]);
+        // This answer is from before Conn Server vouched for its paths.
+        assert!(!dirty.uncommitted.exact);
         assert!(work.checkouts[1].work.is_none());
         assert_eq!(work.checkouts[1].project_id, None);
         assert_eq!(

@@ -316,7 +316,7 @@ pub(super) fn checkout_row(
             "stashes": stashes,
             "unpushed": {"count": unpushed, "head": unpushed, "branches": [], "commits": [], "truncated": false},
             "uncommitted": {"files": uncommitted.len(), "insertions": 0, "deletions": 0,
-                            "paths": uncommitted, "truncated": false}
+                            "paths": uncommitted, "truncated": false, "exact": true}
         }
     })
 }

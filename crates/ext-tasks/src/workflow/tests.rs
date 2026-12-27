@@ -881,10 +881,10 @@ async fn handoff_single_correction_that_stalls_is_retried_without_a_second_one(_
     assert!(!implementer(task).await.correcting);
 }
 
-/// A conflict round whose worker stopped in the middle of the merge: a correction would ask to commit its unresolved
-/// files, so none is sent. The task parks with the merge as it is.
-#[laravel::test(app = wake_tests::app)]
-async fn handoff_single_correction_is_not_sent_into_an_unresolved_merge(_app: Application) {
+/// A conflict round whose worker ended its turn with one uncommitted file, read as `change` leaves it, and no receipt.
+async fn conflict_round_left(
+    change: fn(&mut orbit_proto::conn::CheckoutWork),
+) -> (i64, std::sync::Arc<wake_tests::Fake>) {
     let (task, fake, thread, _) = started().await;
     let mut workflow = store::workflow(task).await.unwrap().unwrap();
     workflow.merge_round = Some(MergeRound {
@@ -894,20 +894,61 @@ async fn handoff_single_correction_is_not_sent_into_an_unresolved_merge(_app: Ap
     });
     store::save(task, &workflow).await.unwrap();
     let mut work = left(HEAD, &["cart.rs"]);
-    work.checkouts[0].work.as_mut().unwrap().state = orbit_proto::conn::CheckoutState::Conflicted;
+    change(work.checkouts[0].work.as_mut().unwrap());
     leaves(&fake, work);
     Box::pin(wake_tests::end_turn(&fake, &thread, "run-1", &[])).await;
+    (task, fake)
+}
+
+/// A correction would ask to commit the file, so none is sent or spent: the task parks with the merge as it is.
+async fn no_correction_for(task: i64, fake: &wake_tests::Fake, needle: &str) {
     let (reason, message) = flag_of(task).await.unwrap();
     assert_eq!(reason, AttentionReason::UnsavedWork);
     assert!(
-        message.contains("unresolved merge conflicts") && message.contains("No valid receipt"),
+        message.contains(needle) && message.contains("No valid receipt"),
         "{message}"
     );
-    assert_eq!(prompts(&fake).len(), 1, "no correction");
+    assert_eq!(prompts(fake).len(), 1, "no correction");
     let active = implementer(task).await;
     assert!(!active.nudged && !active.correcting);
-    asleep(&fake).await;
+    asleep(fake).await;
     assert!(!fake.calls().contains(&"instance_destroy"));
+}
+
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_is_not_sent_into_an_unresolved_merge(_app: Application) {
+    let (task, fake) = Box::pin(conflict_round_left(|work| {
+        work.state = orbit_proto::conn::CheckoutState::Conflicted;
+    }))
+    .await;
+    no_correction_for(task, &fake, "holds unresolved merge conflicts").await;
+}
+
+/// While the Instance still runs an older Conn Server, that same merge reads as ordinary dirty work. Without its word on
+/// conflicts nobody is asked to commit it.
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_is_not_sent_on_an_older_servers_dirty_answer(_app: Application) {
+    let (task, fake) = Box::pin(conflict_round_left(|work| {
+        assert_eq!(work.state, orbit_proto::conn::CheckoutState::Dirty);
+        work.uncommitted.exact = false;
+    }))
+    .await;
+    no_correction_for(task, &fake, "does not say whether they have unresolved").await;
+}
+
+/// The same round with a file Conn Server confirms to be ordinary work gets its one correction.
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_is_sent_for_a_confirmed_dirty_checkout(_app: Application) {
+    let (task, fake) = Box::pin(conflict_round_left(|work| {
+        assert_eq!(work.state, orbit_proto::conn::CheckoutState::Dirty);
+        assert!(work.uncommitted.exact);
+    }))
+    .await;
+    let sent = prompts(&fake);
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].contains("\n- \"cart.rs\"\n"), "{}", sent[1]);
+    assert_eq!(flag_of(task).await, None);
+    assert!(implementer(task).await.nudged);
 }
 
 /// Work no correction can settle safely waits for a person at once and spends none.

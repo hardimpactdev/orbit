@@ -388,6 +388,11 @@ pub struct Uncommitted {
     pub paths: Vec<String>,
     #[serde(default)]
     pub truncated: bool,
+    /// Conn Server vouches for the paths: each names one file exactly, and an unmerged one would
+    /// show as [`CheckoutState::Conflicted`]. An older Conn Server or agent leaves it out, which
+    /// proves neither.
+    #[serde(default)]
+    pub exact: bool,
 }
 
 /// The task history shape version this node reads: Conn Server's `TASK_HISTORY_VERSION`

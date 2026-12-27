@@ -183,6 +183,7 @@ async fn an_unresolved_merge_is_conflicted_until_it_is_resolved() {
     let work = unpushed_work(&fx.work).await.unwrap().unwrap();
     assert_eq!(work.state, WorkState::Conflicted);
     assert_eq!(serde_json::to_value(work.state).unwrap(), "conflicted");
+    assert!(work.uncommitted.exact);
     assert_eq!(work.branch.as_deref(), Some("main"));
     assert_eq!(work.uncommitted.paths, ["cart.rs"]);
 
@@ -191,6 +192,7 @@ async fn an_unresolved_merge_is_conflicted_until_it_is_resolved() {
     git(&fx.work, &["add", "cart.rs"]);
     let work = unpushed_work(&fx.work).await.unwrap().unwrap();
     assert_eq!(work.state, WorkState::Dirty);
+    assert!(work.uncommitted.exact);
     git(&fx.work, &["commit", "-q", "--no-edit"]);
     let work = unpushed_work(&fx.work).await.unwrap().unwrap();
     assert_eq!(work.uncommitted.files, 0);
