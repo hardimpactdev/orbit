@@ -10,14 +10,15 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 use zeroize::Zeroizing;
 
-use super::super::{PAGE_SIZE, PAGES};
-use super::{BUILDS_TAG, GitHubError, Result, Settings, token, valid_sha};
+use super::super::repository::{installation_with_slug, mint_read_token};
+use super::super::{Credentials, PAGE_SIZE, PAGES, TokenError, transient_error, transient_status};
+use super::{BUILDS_TAG, GitHubError, Result, Settings, valid_sha};
 
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUM: u64 = 512;
 /// A download may be slow but never silent: a connection that sends nothing for this long is dropped.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-/// The cap on one whole download, however steadily it trickles.
+/// The cap on one whole attempt, from the token to the last byte, however steadily it trickles.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 /// Waits before the second, third and fourth attempt of a download that GitHub or the network broke off.
 const DOWNLOAD_RETRIES: [Duration; 3] = [
@@ -27,6 +28,11 @@ const DOWNLOAD_RETRIES: [Duration; 3] = [
 ];
 /// The one file in the Hub's `.tar.gz` asset.
 const HUB_MEMBER: &str = "orbit-hub";
+/// tar pads an archive to a full record, 10 KiB by default, after its end marker.
+const MAX_ARCHIVE_PADDING: u64 = 1024 * 1024;
+/// GitHub turned a request down (401, 403, 404 and the like) or sent an answer or redirect that makes no sense. Another
+/// attempt would get the same, so unlike [`GitHubError::Unavailable`] this is never retried.
+pub const DOWNLOAD_REFUSED: GitHubError = GitHubError::Invalid("release download answer");
 const CHECKSUM_MISMATCH: GitHubError = GitHubError::Invalid("release asset checksum");
 const INVALID_ARCHIVE: GitHubError = GitHubError::Invalid("release asset archive");
 /// The Hub's own disk failed. Another download would meet the same disk, so this is never retried.
@@ -127,12 +133,12 @@ impl Builds {
             );
             let assets: Vec<Asset> = json(&builds.get_json(&path).await?)?;
             if assets.len() > PAGE_SIZE {
-                return Err(GitHubError::Unavailable);
+                return Err(DOWNLOAD_REFUSED);
             }
             let more = assets.len() == PAGE_SIZE;
             for asset in assets.into_iter().filter(|asset| asset.state == "uploaded") {
                 if builds.assets.insert(asset.name.clone(), asset).is_some() {
-                    return Err(GitHubError::Unavailable);
+                    return Err(DOWNLOAD_REFUSED);
                 }
             }
             if !more {
@@ -140,7 +146,7 @@ impl Builds {
             }
         }
         // A truncated listing cannot prove absence.
-        Err(GitHubError::Unavailable)
+        Err(DOWNLOAD_REFUSED)
     }
 
     fn url(&self, path: &str) -> String {
@@ -162,7 +168,7 @@ impl Builds {
                 .body_limit(super::super::BODY_LIMIT),
         )
         .await
-        .map_err(|_| GitHubError::Unavailable)
+        .map_err(|error| request_error(&error))
     }
 
     /// The first published name whose own archive and checksum are both uploaded and `accept`ed. A pair
@@ -203,26 +209,25 @@ impl Builds {
     async fn download_asset(&self, asset: &Asset, max_inline: usize) -> Result<AssetDownload> {
         let api = GitHubApi::resolve_current().await;
         let response = api
-            .send(
-                RequestSpec::new(
-                    "release.assets",
-                    Method::GET,
-                    self.url(&format!("/releases/assets/{}", asset.id)),
-                )
-                .accept("application/octet-stream")
-                .bearer_token(self.token.as_str())
-                .priority(Priority::Background)
-                .cache(CachePolicy::Bypass)
-                .body_limit(max_inline)
-                .timeout(if max_inline > MAX_CHECKSUM as usize {
-                    DOWNLOAD_TIMEOUT
-                } else {
-                    IDLE_TIMEOUT
-                }),
-            )
+            .send(self.asset_request(asset, max_inline))
             .await
-            .map_err(|_| GitHubError::Unavailable)?;
+            .map_err(|error| request_error(&error))?;
         follow_download(&self.client, response).await
+    }
+
+    fn asset_request(&self, asset: &Asset, max_inline: usize) -> RequestSpec {
+        RequestSpec::new(
+            "release.assets",
+            Method::GET,
+            self.url(&format!("/releases/assets/{}", asset.id)),
+        )
+        .accept("application/octet-stream")
+        .bearer_token(self.token.as_str())
+        .priority(Priority::Background)
+        .cache(CachePolicy::Bypass)
+        .body_limit(max_inline)
+        .timeout(DOWNLOAD_TIMEOUT)
+        .idle_timeout(IDLE_TIMEOUT)
     }
 
     async fn checksum(&self, asset: &Asset, checksum: &Asset) -> Result<String> {
@@ -231,7 +236,10 @@ impl Builds {
             AssetDownload::Stream(response) => {
                 orbit_http::read_bounded_bytes(response, MAX_CHECKSUM as usize)
                     .await
-                    .map_err(|_| GitHubError::Unavailable)?
+                    .map_err(|error| match error {
+                        orbit_http::BodyError::Transport(_) => GitHubError::Unavailable,
+                        _ => DOWNLOAD_REFUSED,
+                    })?
             }
         };
         parse_checksum(&bytes, &asset.name)
@@ -243,11 +251,61 @@ enum AssetDownload {
     Stream(Response),
 }
 
+fn request_error(error: &orbit_github_api::ApiError) -> GitHubError {
+    if transient_error(error) {
+        GitHubError::Unavailable
+    } else {
+        DOWNLOAD_REFUSED
+    }
+}
+
+/// What an answer without the asset means for the next attempt.
+fn answer_error(status: StatusCode, rate_limited: bool) -> GitHubError {
+    if transient_status(status, rate_limited) {
+        GitHubError::Unavailable
+    } else {
+        DOWNLOAD_REFUSED
+    }
+}
+
+/// A lookup that downloads nothing asks again later either way, so it does not tell the two apart.
+pub(super) fn lookup_error(error: GitHubError) -> GitHubError {
+    if error == DOWNLOAD_REFUSED {
+        GitHubError::Unavailable
+    } else {
+        error
+    }
+}
+
+/// A token that reads the release, telling a refusal from an outage.
+async fn download_token(settings: &Settings, api: &str) -> Result<String> {
+    let error = |error| match error {
+        TokenError::Refused => DOWNLOAD_REFUSED,
+        error => error.into(),
+    };
+    let credentials = Credentials::stored().await?;
+    let (installation, _) = installation_with_slug(api, &credentials, &settings.repository)
+        .await
+        .map_err(error)?;
+    mint_read_token(
+        api,
+        &credentials,
+        installation,
+        &settings.repository,
+        &["contents"],
+    )
+    .await
+    .map_err(error)
+}
+
 fn json<T: serde::de::DeserializeOwned>(response: &orbit_github_api::Response) -> Result<T> {
     if response.status() != StatusCode::OK {
-        return Err(GitHubError::Unavailable);
+        return Err(answer_error(
+            response.status(),
+            response.rate_limit().is_some(),
+        ));
     }
-    response.json().map_err(|_| GitHubError::Unavailable)
+    response.json().map_err(|_| DOWNLOAD_REFUSED)
 }
 
 async fn follow_download(
@@ -259,17 +317,22 @@ async fn follow_download(
         StatusCode::FOUND | StatusCode::TEMPORARY_REDIRECT
     ) {
         let storage = storage_request(client, response.headers())
-            .ok_or(GitHubError::Unavailable)?
+            .ok_or(DOWNLOAD_REFUSED)?
             .send()
             .await
             .map_err(|_| GitHubError::Unavailable)?;
-        return (storage.status() == StatusCode::OK)
-            .then_some(AssetDownload::Stream(storage))
-            .ok_or(GitHubError::Unavailable);
+        if storage.status() != StatusCode::OK {
+            return Err(answer_error(storage.status(), false));
+        }
+        return Ok(AssetDownload::Stream(storage));
     }
-    (response.status() == StatusCode::OK)
-        .then(|| AssetDownload::Inline(response.into_body()))
-        .ok_or(GitHubError::Unavailable)
+    if response.status() != StatusCode::OK {
+        return Err(answer_error(
+            response.status(),
+            response.rate_limit().is_some(),
+        ));
+    }
+    Ok(AssetDownload::Inline(response.into_body()))
 }
 
 fn storage_request(
@@ -312,28 +375,35 @@ pub struct Download {
 
 impl Settings {
     async fn builds(&self, api: &str) -> Result<Builds> {
-        Builds::open(self, api, token(self, api, &["contents"]).await?).await
+        Builds::open(self, api, download_token(self, api).await?).await
     }
 
     /// Only publication is a precondition. Size, digest and contents are checked by the release job.
     pub async fn hub_published(&self, api: &str, sha: &str) -> Result<bool> {
         Ok(self
             .builds(api)
-            .await?
+            .await
+            .map_err(lookup_error)?
             .uploaded_pair(Binary::Hub, sha)
             .is_some())
     }
 
     pub async fn checksum(&self, api: &str, binary: Binary, sha: &str) -> Result<Option<String>> {
-        let builds = self.builds(api).await?;
+        let builds = self.builds(api).await.map_err(lookup_error)?;
         let Some((asset, checksum)) = builds.pair(binary, sha) else {
             return Ok(None);
         };
-        builds.checksum(asset, checksum).await.map(Some)
+        builds
+            .checksum(asset, checksum)
+            .await
+            .map(Some)
+            .map_err(lookup_error)
     }
 
     /// Download into a private temporary file and verify before making the file available. A download that GitHub or
-    /// the network broke off starts over up to three times; anything else, such as a wrong checksum, fails at once.
+    /// the network broke off, or that takes longer than [`DOWNLOAD_TIMEOUT`], starts over up to three times and ends as
+    /// [`GitHubError::Unavailable`]. Anything else, such as a refusal ([`DOWNLOAD_REFUSED`]) or a wrong checksum, fails
+    /// at once.
     ///
     /// The Hub's compressed archive is verified against its published checksum, then unpacked: the file and the digest
     /// returned are always those of the bare Hub binary.
@@ -344,7 +414,7 @@ impl Settings {
         sha: &str,
         directory: &Path,
     ) -> Result<Option<Download>> {
-        retry_unavailable(|| self.download_once(api, binary, sha, directory)).await
+        retry_unavailable(|| within_deadline(self.download_once(api, binary, sha, directory))).await
     }
 
     async fn download_once(
@@ -401,6 +471,13 @@ impl Settings {
     }
 }
 
+/// One download attempt may take [`DOWNLOAD_TIMEOUT`] for all of its requests together.
+async fn within_deadline<T>(attempt: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(DOWNLOAD_TIMEOUT, attempt)
+        .await
+        .unwrap_or(Err(GitHubError::Unavailable))
+}
+
 /// Runs `attempt` again after each of [`DOWNLOAD_RETRIES`] while it ends in [`GitHubError::Unavailable`].
 async fn retry_unavailable<T, F>(mut attempt: impl FnMut() -> F) -> Result<T>
 where
@@ -451,6 +528,12 @@ fn unpack_hub(archive: &Download, directory: &Path, max: u64) -> Result<Download
             .map_err(|_| STORAGE_FAILED)?;
     }
     if size != entry.size() || entries.next().is_some() {
+        return Err(INVALID_ARCHIVE);
+    }
+    // tar stops at its own end marker. Only reading on to the end of the gzip stream checks its CRC and length.
+    let mut rest = archive.into_inner().take(MAX_ARCHIVE_PADDING + 1);
+    let padding = std::io::copy(&mut rest, &mut std::io::sink()).map_err(|_| INVALID_ARCHIVE)?;
+    if padding > MAX_ARCHIVE_PADDING {
         return Err(INVALID_ARCHIVE);
     }
     file.flush().map_err(|_| STORAGE_FAILED)?;
@@ -565,10 +648,276 @@ mod tests {
             Err(GitHubError::Unavailable)
         );
         assert_eq!(attempts.get(), 4);
-        for terminal in [CHECKSUM_MISMATCH, INVALID_ARCHIVE, STORAGE_FAILED] {
+        for terminal in [
+            DOWNLOAD_REFUSED,
+            CHECKSUM_MISMATCH,
+            INVALID_ARCHIVE,
+            STORAGE_FAILED,
+        ] {
             assert_eq!(run(9, terminal).await, Err(terminal));
             assert_eq!(attempts.get(), 1);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_ends_at_its_deadline_whatever_it_waits_for() {
+        let started = tokio::time::Instant::now();
+        let trickle = async {
+            loop {
+                // Never idle for long, never done.
+                tokio::time::sleep(IDLE_TIMEOUT / 2).await;
+            }
+        };
+        assert_eq!(
+            within_deadline::<()>(trickle).await,
+            Err(GitHubError::Unavailable)
+        );
+        assert_eq!(started.elapsed(), DOWNLOAD_TIMEOUT);
+        assert_eq!(within_deadline(async { Ok(7) }).await, Ok(7));
+    }
+
+    fn unopened(api: &str) -> Builds {
+        Builds {
+            api: api.into(),
+            repository: "/repos/a/shop".into(),
+            token: Zeroizing::new("fixture".into()),
+            client: orbit_http::hardened_client(Duration::from_secs(1), Duration::from_secs(1))
+                .build()
+                .unwrap(),
+            assets: HashMap::new(),
+        }
+    }
+
+    fn uploaded(id: u64, name: &str) -> Asset {
+        Asset {
+            id,
+            name: name.into(),
+            state: "uploaded".into(),
+            size: 3,
+        }
+    }
+
+    #[test]
+    fn the_first_request_of_a_download_has_its_own_idle_limit() {
+        for max_inline in [MAX_CHECKSUM as usize, MAX_ASSET as usize] {
+            let request = unopened("https://api.github.com")
+                .asset_request(&uploaded(1, "orbit-hub"), max_inline);
+            assert_eq!(request.idle_timeout, Some(Duration::from_secs(30)));
+            assert_eq!(request.timeout, Duration::from_secs(600));
+        }
+    }
+
+    /// The Hub's own transport gives up on a silent server at the idle limit, not at the limit of the whole download.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_silent_first_request_ends_at_the_idle_limit(_app: laravel::Application) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                open.push(stream);
+            }
+        });
+        let started = std::time::Instant::now();
+        let request = unopened(&api)
+            .asset_request(&uploaded(1, "orbit-hub"), MAX_ASSET as usize)
+            .idle_timeout(Duration::from_millis(200));
+        let error = GitHubApi::laravel().send(request).await.unwrap_err();
+        assert_eq!(
+            error,
+            orbit_github_api::ApiError::Transport { timeout: true }
+        );
+        assert_eq!(request_error(&error), GitHubError::Unavailable);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Every step to the last byte, the token's included, ends a download at once when GitHub refuses it or answers
+    /// nonsense, and leaves it to a retry when GitHub is down.
+    #[laravel::test(app = crate::app::testing)]
+    async fn each_step_of_a_download_tells_a_refusal_from_an_outage(_app: laravel::Application) {
+        use laravel::http::client;
+        use orbit_hub_test_support::github::{TEST_KEY, store_app};
+        use serde_json::json;
+
+        store_app(TEST_KEY).await;
+        let sha = "a".repeat(40);
+        let name = Binary::Dns.asset(&sha);
+        let digest = format!("{:x}", Sha256::digest(b"abc"));
+        let steps = [
+            ("*/installation", json!({"id": 5}).to_string()),
+            (
+                "*/access_tokens",
+                json!({
+                    "token": "fixture", "permissions": {"contents": "read"},
+                    "expires_at": (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339(),
+                })
+                .to_string(),
+            ),
+            ("*/releases/tags/*", json!({"id": 1}).to_string()),
+            (
+                "*/releases/1/assets?*",
+                json!([
+                    {"id": 1, "name": name, "size": 3, "state": "uploaded"},
+                    {"id": 2, "name": format!("{name}.sha256"), "size": 99, "state": "uploaded"},
+                ])
+                .to_string(),
+            ),
+            ("*/releases/assets/2", format!("{digest}  {name}\n")),
+            ("*/releases/assets/1", "abc".to_owned()),
+        ];
+        let settings = Settings::new("a/shop", "Required checks".into()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let github = |broken: Option<(usize, u16, &str)>| {
+            let mut http = client::fake();
+            for (index, (url, body)) in steps.iter().enumerate() {
+                let answer = match broken {
+                    Some((step, status, body)) if step == index => {
+                        client::response().status(status).body(body.to_owned())
+                    }
+                    _ => client::response().body(body.clone()),
+                };
+                http = http.with(url, answer);
+            }
+            http.prevent_stray_requests()
+        };
+        let download = async || {
+            settings
+                .download_once(
+                    "https://api.github.com",
+                    Binary::Dns,
+                    &sha,
+                    directory.path(),
+                )
+                .await
+                .map(|found| found.map(|download| download.sha256))
+        };
+        {
+            let _http = github(None);
+            assert_eq!(download().await, Ok(Some(digest.clone())));
+        }
+        for (step, (url, _)) in steps.iter().enumerate() {
+            for (status, body) in [(401, "{}"), (403, "{}"), (404, "{}"), (200, "nonsense")] {
+                let http = github(Some((step, status, body)));
+                // The whole download, which would retry an outage: a refusal is asked for only once.
+                let refused = settings
+                    .download(
+                        "https://api.github.com",
+                        Binary::Dns,
+                        &sha,
+                        directory.path(),
+                    )
+                    .await
+                    .map(|found| found.is_some());
+                let expected = match (step, status) {
+                    // The App is not on the repository; nothing was ever published.
+                    (0, 404) => Err(GitHubError::NotInstalled),
+                    (2, 404) => Ok(false),
+                    (4, 200) => Err(CHECKSUM_MISMATCH),
+                    _ => Err(DOWNLOAD_REFUSED),
+                };
+                assert_eq!(refused, expected, "{url} {status}");
+                http.assert_sent_count(step + 1);
+            }
+            for status in [408, 500, 503] {
+                let _http = github(Some((step, status, "")));
+                assert_eq!(
+                    download().await,
+                    Err(GitHubError::Unavailable),
+                    "{url} {status}"
+                );
+            }
+        }
+        // Last, as the shared client then holds further requests back.
+        let _http = github(Some((5, 429, "")));
+        assert_eq!(download().await, Err(GitHubError::Unavailable));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn only_an_outage_is_worth_another_download(_app: laravel::Application) {
+        use laravel::http::client;
+
+        for (status, error) in [
+            (400, DOWNLOAD_REFUSED),
+            (401, DOWNLOAD_REFUSED),
+            (403, DOWNLOAD_REFUSED),
+            (404, DOWNLOAD_REFUSED),
+            (410, DOWNLOAD_REFUSED),
+            (302, DOWNLOAD_REFUSED), // A redirect to nowhere.
+            (408, GitHubError::Unavailable),
+            (500, GitHubError::Unavailable),
+            (502, GitHubError::Unavailable),
+            (503, GitHubError::Unavailable),
+        ] {
+            let _http = client::fake()
+                .with("*/releases/*", client::response().status(status).body("no"))
+                .prevent_stray_requests();
+            let builds = unopened("https://api.github.com");
+            let download = builds.download_asset(&uploaded(1, "orbit-hub"), 9).await;
+            assert_eq!(download.err(), Some(error), "asset {status}");
+            if status != 302 {
+                let listing = builds.get_json("/releases/tags/builds-main").await.unwrap();
+                assert_eq!(json::<Release>(&listing).err(), Some(error), "{status}");
+            }
+        }
+        // An answer that is no JSON, and one that is not GitHub's.
+        for body in ["<html>", "{}"] {
+            let _http = client::fake()
+                .with("*/releases/*", client::response().body(body))
+                .prevent_stray_requests();
+            let listing = unopened("https://api.github.com")
+                .get_json("/releases/tags/builds-main")
+                .await
+                .unwrap();
+            assert_eq!(json::<Release>(&listing).err(), Some(DOWNLOAD_REFUSED));
+        }
+        // GitHub also says "too many requests" with 403.
+        assert!(transient_status(StatusCode::FORBIDDEN, true));
+        assert!(transient_status(StatusCode::TOO_MANY_REQUESTS, false));
+        use orbit_github_api::ApiError;
+        for (failed, error) in [
+            (
+                ApiError::Transport { timeout: true },
+                GitHubError::Unavailable,
+            ),
+            (
+                ApiError::Transport { timeout: false },
+                GitHubError::Unavailable,
+            ),
+            (ApiError::BodyTooLarge { limit: 1 }, DOWNLOAD_REFUSED),
+            (ApiError::InvalidRequest("url"), DOWNLOAD_REFUSED),
+        ] {
+            assert_eq!(request_error(&failed), error);
+        }
+        // A lookup asks again later whatever GitHub said.
+        assert_eq!(lookup_error(DOWNLOAD_REFUSED), GitHubError::Unavailable);
+        assert_eq!(lookup_error(CHECKSUM_MISMATCH), CHECKSUM_MISMATCH);
+    }
+
+    #[test]
+    fn a_hub_archive_without_its_whole_gzip_trailer_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = hub_archive(&[("orbit-hub", b"hub bytes")]);
+        let bytes = std::fs::read(archive.file.path()).unwrap();
+        let mut wrong_crc = bytes.clone();
+        let crc = wrong_crc.len() - 8;
+        wrong_crc[crc] ^= 1;
+        for damaged in [
+            &bytes[..bytes.len() - 1],
+            &bytes[..bytes.len() - 8],
+            &wrong_crc,
+        ] {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(damaged).unwrap();
+            let damaged = Download {
+                file,
+                sha256: String::new(),
+            };
+            assert_eq!(
+                unpack_hub(&damaged, directory.path(), 9).unwrap_err(),
+                INVALID_ARCHIVE
+            );
+        }
+        assert!(unpack_hub(&archive, directory.path(), 9).is_ok());
     }
 
     fn hub_archive(members: &[(&str, &[u8])]) -> Download {

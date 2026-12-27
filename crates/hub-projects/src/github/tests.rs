@@ -192,6 +192,7 @@ const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
 fn run(name: &str, app: &str, sha: &str, status: &str, conclusion: Option<&str>) -> CheckRun {
     CheckRun {
+        id: None,
         name: name.into(),
         status: Some(status.into()),
         conclusion: conclusion.map(Into::into),

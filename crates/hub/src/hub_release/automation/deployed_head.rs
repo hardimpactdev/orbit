@@ -1,10 +1,13 @@
-//! Deployment credit for commits that need no Hub release of their own (`task/publish-and-merge`).
+//! What the serving Hub release has deployed by now (`task/publish-and-merge`).
 //!
-//! A Hub release verifies the merged tasks it contains. A merge that changed only docs, tests or Conn publishes no Hub
-//! build, and one that changed only the Agent reaches production through the fleet rollout, so neither would be credited
-//! until a later, unrelated Hub release. Here the newest main commit that the serving Hub and the rolled-out Agent fully
-//! cover ([`deployed_through`](crate::github::release::Settings::deployed_through)) is reported as
-//! what the serving release verified.
+//! A Hub release verifies merged tasks when it settles. Two kinds of merge are not deployed, or not in it, at that time:
+//!
+//! - one that needs a new Agent waits for the fleet, which converges only after the new Hub serves;
+//! - one that needs no build at all, such as docs, tests or Conn, lands after the release and never gets one.
+//!
+//! So the serving release is reported as verified again: whenever the fleet's rollout moved on, and at the newest main
+//! commit it covers ([`deployed_through`](crate::github::release::Settings::deployed_through)). The Tasks extension
+//! decides per merge, as it does for the release itself ([`awaited_rollouts`](super::awaited_rollouts)).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,35 +20,48 @@ use tokio::time::{self, Instant};
 use super::{CHECK_TIMEOUT, fleet, records};
 use crate::{AppState, db::Result, github::GitHubError, hub_release::Service};
 
-/// How long one commit is not reported again. A merge recorded after its commit was reported waits at most this long.
+/// How long the same state is not reported again. A merge recorded after its commit was reported waits at most this
+/// long, and so does one whose needs GitHub did not tell.
 const REPORT_AGAIN: Duration = Duration::from_secs(10 * 60);
 
+static WANTED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static REPORTED: Mutex<Option<(DeployedHead, Instant)>> = Mutex::new(None);
 
-/// A main commit and the release that covers it.
+/// A main commit, the release that covers it, and what the fleet ran.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DeployedHead {
     commit: String,
     release: i64,
+    rolled_out: (Option<String>, Option<String>),
 }
 
-/// Reports the deployed head in the background, one run at a time, so it never delays a release.
+/// Reports the deployed head in the background, one run at a time, so it never delays a release. A request during a run
+/// starts another one after it, so a rollout that settles meanwhile is not missed.
 pub(super) fn spawn(app_state: AppState, release: Service) {
-    if RUNNING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let running = Running;
+    WANTED.store(true, Ordering::Release);
     laravel::task::spawn(async move {
-        let _running = running;
-        if let Err(err) = report(&app_state, &release).await {
-            tracing::warn!(%err, "could not credit deployed main commits");
+        while WANTED.load(Ordering::Acquire) {
+            let Some(_running) = Running::start() else {
+                return;
+            };
+            while WANTED.swap(false, Ordering::AcqRel) {
+                if let Err(err) = report(&app_state, &release).await {
+                    tracing::warn!(%err, "could not credit deployed main commits");
+                }
+            }
         }
     });
 }
 
-/// Lets the next run start, also when this one panicked.
+/// The one run at a time. Dropped, it lets the next one start, also when this one panicked.
 struct Running;
+
+impl Running {
+    fn start() -> Option<Self> {
+        (!RUNNING.swap(true, Ordering::AcqRel)).then_some(Self)
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -57,12 +73,10 @@ async fn report(app_state: &AppState, release: &Service) -> Result<()> {
     let Ok(current) = release.settings.current() else {
         return Ok(());
     };
-    let head = find(&current.commit, async |hub, agent| {
+    let head = find(&current.commit, async |hub| {
         time::timeout(
             CHECK_TIMEOUT,
-            release
-                .source
-                .deployed_through(&app_state.github_api, &hub, agent.as_deref()),
+            release.source.deployed_through(&app_state.github_api, &hub),
         )
         .await
         .unwrap_or(Err(GitHubError::Unavailable))
@@ -76,13 +90,14 @@ async fn report(app_state: &AppState, release: &Service) -> Result<()> {
     Ok(())
 }
 
-/// The deployed head while the Hub serves `hub`. `None` while a release is open, or when `hub` never verified.
+/// The deployed head while the Hub serves `hub`: `hub` itself when GitHub cannot tell of a later one. `None` while a
+/// release is open, or when `hub` never verified.
 async fn find<F>(
     hub: &str,
-    deployed_through: impl FnOnce(String, Option<String>) -> F,
+    deployed_through: impl FnOnce(String) -> F,
 ) -> Result<Option<DeployedHead>>
 where
-    F: Future<Output = crate::github::Result<Option<String>>>,
+    F: Future<Output = crate::github::Result<String>>,
 {
     if records::active().await? {
         return Ok(None);
@@ -90,17 +105,17 @@ where
     let Some(record) = records::verified(hub).await? else {
         return Ok(None);
     };
-    let agent = fleet::state().await?.last_rolled_out_agent_sha;
-    let commit = match deployed_through(hub.to_owned(), agent).await {
-        Ok(commit) => commit,
-        Err(error) => {
+    let rolled_out = fleet::state().await?.rolled_out();
+    let commit = deployed_through(hub.to_owned())
+        .await
+        .unwrap_or_else(|error| {
             tracing::debug!(%error, "could not read which main commits are deployed");
-            None
-        }
-    };
-    Ok(commit.map(|commit| DeployedHead {
+            hub.to_owned()
+        });
+    Ok(Some(DeployedHead {
         commit,
         release: record.id,
+        rolled_out,
     }))
 }
 
@@ -138,6 +153,7 @@ mod tests {
     use super::*;
     use crate::api::tests::{SERVING_NODE, record_serving};
     use crate::db;
+    use crate::github::release::Needs;
     use crate::hub_release::ResultRecord;
     use crate::hub_release::records::{Admission, Trigger};
 
@@ -145,10 +161,25 @@ mod tests {
     const AGENT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
+    async fn fleet_ran(hub: Option<&str>, agent: Option<&str>) {
+        db::sql(
+            "UPDATE hub_fleet_rollout
+             SET last_rolled_out_hub_sha = ?1, last_rolled_out_agent_sha = ?2 WHERE id = 1",
+        )
+        .unwrap()
+        .bind(hub)
+        .bind(agent)
+        .update()
+        .await
+        .unwrap();
+    }
+
     #[laravel::test(app = crate::app::testing)]
-    async fn only_a_settled_verified_hub_reports_the_head_it_covers(_app: Application) {
+    async fn a_settled_verified_hub_reports_the_head_it_covers_and_again_after_a_rollout(
+        _app: Application,
+    ) {
         record_serving().await;
-        let unread = async |_, _| panic!("nothing to look up");
+        let unread = async |_| panic!("nothing to look up");
         assert_eq!(find(HUB, unread).await.unwrap(), None, "never verified");
 
         let (op, record) = db::transaction(async |_| {
@@ -173,27 +204,64 @@ mod tests {
         )
         .await
         .unwrap();
-        db::sql("UPDATE hub_fleet_rollout SET last_rolled_out_agent_sha = ?1 WHERE id = 1")
-            .unwrap()
-            .bind(AGENT)
-            .update()
-            .await
-            .unwrap();
 
-        let unavailable = find(HUB, async |_, _| Err(GitHubError::Unavailable)).await;
-        assert_eq!(unavailable.unwrap(), None);
-        let head = find(HUB, async |hub, agent| {
-            assert_eq!((hub.as_str(), agent.as_deref()), (HUB, Some(AGENT)));
-            Ok(Some(HEAD.into()))
-        })
-        .await
-        .unwrap()
-        .unwrap();
-        let event = settled(head);
+        // Without GitHub the release still covers itself.
+        let unavailable = async |_| Err(GitHubError::Unavailable);
+        let itself = find(HUB, unavailable).await.unwrap().unwrap();
+        assert_eq!(itself.commit, HUB);
+        let ahead = async |hub: String| {
+            assert_eq!(hub, HUB);
+            Ok(HEAD.to_owned())
+        };
+        let before = find(HUB, ahead).await.unwrap().unwrap();
+        fleet_ran(Some(HUB), Some(AGENT)).await;
+        let after = find(HUB, ahead).await.unwrap().unwrap();
+        assert_ne!(before, after, "a rollout is worth another report");
+        let event = settled(after);
         assert_eq!(event.source, DeploymentSource::HubRelease);
         assert_eq!(event.outcome, DeploymentOutcome::Verified);
         assert_eq!(event.release_id, format!("hub_release:{}", record.id));
         assert_eq!(event.target_commit.as_deref(), Some(HEAD));
+    }
+
+    /// The fleet runs `rolled out` commits that hold the merge, or not. The Hub itself is not asked about.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_merge_waits_for_the_fleet_unless_it_is_known_not_to_need_it(_app: Application) {
+        let agent = Needs {
+            agent: true,
+            ..Needs::default()
+        };
+        let both = Needs { hub: true, ..agent };
+        let hub_only = Needs {
+            hub: true,
+            ..Needs::default()
+        };
+        let dns = Needs {
+            dns: true,
+            ..Needs::default()
+        };
+        // Which of the rolled-out commits contain the merge.
+        let deployed = async |needs, holding: &[&str]| {
+            super::super::awaited_rollouts(needs)
+                .await
+                .unwrap()
+                .is_some_and(|awaited| awaited.iter().all(|sha| holding.contains(&sha.as_str())))
+        };
+        // A new Hub serves; the fleet never converged, or last did for commits from before the merge.
+        for ran in [(None, None), (Some(HUB), Some(AGENT))] {
+            fleet_ran(ran.0, ran.1).await;
+            assert!(deployed(Some(hub_only), &[]).await);
+            assert!(deployed(Some(Needs::default()), &[]).await);
+            for waits in [Some(agent), Some(both), Some(dns), None] {
+                assert!(!deployed(waits, &[]).await, "{waits:?} on {ran:?}");
+            }
+        }
+        assert!(deployed(Some(agent), &[AGENT]).await);
+        assert!(deployed(Some(both), &[AGENT]).await);
+        assert!(deployed(Some(dns), &[HUB]).await);
+        assert!(!deployed(Some(dns), &[AGENT]).await);
+        assert!(!deployed(None, &[AGENT]).await, "it may need either");
+        assert!(deployed(None, &[AGENT, HUB]).await);
     }
 
     #[tokio::test(start_paused = true)]
@@ -201,6 +269,7 @@ mod tests {
         let head = |release| DeployedHead {
             commit: HEAD.into(),
             release,
+            rolled_out: (None, None),
         };
         assert!(is_due(&head(1)));
         assert!(!is_due(&head(1)));

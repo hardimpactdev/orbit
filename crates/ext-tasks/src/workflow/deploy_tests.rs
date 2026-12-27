@@ -896,3 +896,64 @@ async fn a_hub_release_reported_at_a_later_commit_verifies_merges_without_a_buil
     assert_eq!(state.release_id.as_deref(), Some("hub_release:7"));
     assert_eq!(deploy_state(later).await.outcome, None);
 }
+
+/// Agent merge `A`, then Hub merge `B`: the Hub serves `B` while the fleet still runs the Agent from before `A`. The same
+/// goes for a merge that changed both. Nothing that needs the new Agent is deployed until the fleet runs it, whether the
+/// release settles, is replayed at Hub start, or is replayed for a merge recorded late.
+#[laravel::test(app = app)]
+async fn a_hub_release_verifies_agent_merges_only_once_the_fleet_runs_them(_app: Application) {
+    const BOTH: &str = LATER;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    *fake.release_projects.lock().unwrap() = vec![1];
+    let agent_only = merged_task(Some(OLDER)).await;
+    let hub_only = merged_task(Some(MERGE)).await;
+    let both = merged_task(Some(BOTH)).await;
+    knows(
+        &fake,
+        &[
+            (OLDER, RELEASE, true),
+            (MERGE, RELEASE, true),
+            (BOTH, RELEASE, true),
+        ],
+    );
+    fake.not_rolled_out
+        .lock()
+        .unwrap()
+        .extend([OLDER.to_owned(), BOTH.to_owned()]);
+    let release = event(
+        DeploymentSource::HubRelease,
+        "hub_release:7",
+        DeploymentOutcome::Verified,
+        Some(RELEASE),
+        Some(BASELINE),
+    );
+    *fake.settled_deployments.lock().unwrap() = vec![release.clone()];
+
+    settle(&host, &release).await;
+    crate::merged::reconcile_deployments(&*host).await.unwrap();
+    crate::merged::after_merge(&*host, 1).await.unwrap();
+    assert_eq!(
+        deploy_state(hub_only).await.outcome.as_deref(),
+        Some("verified"),
+        "the Hub alone deploys a Hub merge"
+    );
+    for waits in [agent_only, both] {
+        let state = deploy_state(waits).await;
+        assert_eq!((state.outcome, state.deployed_at), (None, None));
+    }
+
+    // The fleet converged: the same release, reported again or replayed, now verifies them.
+    fake.not_rolled_out.lock().unwrap().remove(OLDER);
+    settle(&host, &release).await;
+    assert_eq!(
+        deploy_state(agent_only).await.outcome.as_deref(),
+        Some("verified")
+    );
+    assert_eq!(deploy_state(both).await.outcome, None);
+    fake.not_rolled_out.lock().unwrap().clear();
+    crate::merged::reconcile_deployments(&*host).await.unwrap();
+    let state = deploy_state(both).await;
+    assert_eq!(state.outcome.as_deref(), Some("verified"));
+    assert_eq!(state.release_id.as_deref(), Some("hub_release:7"));
+}

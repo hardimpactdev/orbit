@@ -170,6 +170,10 @@ pub(crate) async fn list() -> Result<Vec<Record>> {
 
 /// How many of the newest releases in a row could not download their binary, counted up to `limit`, and when the last
 /// one ended.
+///
+/// The count goes on across commits on purpose. A broken download says something about GitHub or the network, not about
+/// the commit, so a newer commit would meet the same outage: with a count of its own, every merge during an outage would
+/// start another round of downloads at once. Any release that got its binary ends the count, whatever became of it.
 pub(super) async fn unavailable_downloads(limit: usize) -> Result<Option<(usize, DateTime<Utc>)>> {
     let newest = sql(format!("{SELECT} ORDER BY id DESC LIMIT ?1"))?
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))

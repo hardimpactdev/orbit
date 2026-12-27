@@ -419,72 +419,34 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(gate.missing_pairs(CHAIN, archive + agent, 900), {})
         self.assertEqual(gate.missing_pairs(CHAIN, archive[:1] + pair(HUB, HEAD)[1:] + agent, 900), {HUB: 3})
 
-    def in_flight(self, jobs, *, missing=None, changed=(HUB,), since=(), status="in_progress"):
-        """What HEAD leaves to PARENT, whose own push changed `changed` and after which `since` changed again."""
-        self.recent_runs = [{"id": 7, "run_attempt": 2, "head_sha": PARENT, "status": status}]
-        self.plan.side_effect = lambda sha, deadline: list(since) if sha == PARENT else [HUB]
-        current = None if changed is None else list(changed)
-        with (patch.object(gate, "current_releases", return_value=current) as since_parent,
-              patch.object(gate.github, "attempt_jobs", return_value=jobs) as attempt):
-            covered = gate.upstream_builds(CHAIN, missing or {HUB: 2}, 900)
-        if attempt.called:
-            attempt.assert_called_once_with(7, 2)
-        for used in since_parent.call_args_list:
-            self.assertEqual(used, call(OLD, 900))
-        return covered
+    def test_an_earlier_push_still_building_never_replaces_this_pushs_build(self):
+        # PARENT changed the Agent, passed its checks and is building it. HEAD changed only the Hub. Should PARENT fail
+        # after all, only HEAD can still publish an Agent for itself.
+        self.recent_runs = [{"id": 7, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}]
+        self.sha_runs = {PARENT: self.recent_runs}
+        self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
+        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
+               for ext in ("", ".sha256")]
+        env = {"PLAN_RELEASES": '["orbit-hub"]', "PLAN_RELEASE_PACKAGES": "{}", "PLAN_HUB_CHANGED": "true",
+               "GITHUB_SHA": HEAD}
 
-    def test_a_build_an_earlier_push_is_publishing_is_not_repeated(self):
-        building = {gate.VERDICT_JOB: ["success"], gate.BUILD_JOB: [None]}
-        self.assertEqual(self.in_flight(building), {HUB})
-        self.assertEqual(self.in_flight({gate.VERDICT_JOB: ["success"], gate.BUILD_JOB: ["success"],
-                                         "Publish main builds": [None]}), {HUB})
+        def plan(assets):
+            self.assets.return_value = assets
+            out = io.StringIO()
+            with (patch.dict(gate.os.environ, env), contextlib.redirect_stdout(out),
+                  patch.object(gate.publishing, "enabled", return_value=True),
+                  patch.object(subprocess, "check_output", return_value="\n".join(CHAIN))):
+                gate.emit_supplement_plan()
+            return dict(line.split("=", 1) for line in out.getvalue().splitlines())
 
-    def test_an_earlier_build_that_may_not_come_is_repeated(self):
-        building = {gate.VERDICT_JOB: ["success"], gate.BUILD_JOB: [None]}
-        for jobs in [
-            {gate.BUILD_JOB: [None]},  # Its checks have not finished,
-            {gate.VERDICT_JOB: [None], gate.BUILD_JOB: [None]},
-            {gate.VERDICT_JOB: ["failure"], gate.BUILD_JOB: ["success"]},  # or failed,
-            {gate.VERDICT_JOB: ["success"]},  # it builds nothing,
-            {gate.VERDICT_JOB: ["success"], gate.BUILD_JOB: ["skipped"]},
-            {gate.VERDICT_JOB: ["success"], gate.BUILD_JOB: ["failure"]},  # or a release job failed.
-            building | {"Build orbit-agent for macOS": ["failure"]},
-            building | {"Publish main builds": ["cancelled"]},
-        ]:
-            with self.subTest(jobs=jobs):
-                self.assertEqual(self.in_flight(jobs), set())
-        # The Hub changed again since, the earlier push did not change it (it may have left it to another push in
-        # turn), the planner cannot tell, the run ended, or the newest pair is the first parent's.
-        self.assertEqual(self.in_flight(building, since=(HUB,)), set())
-        self.assertEqual(self.in_flight(building, changed=()), set())
-        self.assertEqual(self.in_flight(building, changed=None), set())
-        self.assertEqual(self.in_flight(building, status="completed"), set())
-        self.assertEqual(self.in_flight(building, missing={HUB: 1}), set())
-        # Only the Hub and Agent are waited for by the deployment gates.
-        self.assertEqual(self.in_flight(building, missing={"orbit-dns": 2}, changed=("orbit-dns",)), set())
-
-    def test_supplement_plan_leaves_out_only_what_this_push_did_not_change(self):
-        self.plan.side_effect = lambda sha, deadline: [HUB, AGENT] if sha == OLD else []
-        dns_pair = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
-                    for ext in ("", ".sha256")]
-
-        def supplement(releases, upstream):
-            with contextlib.redirect_stderr(io.StringIO()):
-                return gate.supplement_plan(CHAIN, OLD_PAIRS + dns_pair, releases, {}, HUB in releases, False, False,
-                                            900, upstream=upstream)
-
-        rels, _, hub, agent, _, agent_base = supplement([], lambda *_: {HUB, AGENT})
-        self.assertEqual((rels, hub, agent, agent_base), ([], False, False, ""))
-        rels, _, hub, agent, _, agent_base = supplement([], lambda *_: {HUB})
-        self.assertEqual((rels, hub, agent, agent_base), ([AGENT], False, True, OLD))
-        # This push changed the Hub itself, so no earlier build can stand in.
-        rels, _, hub, agent, _, _ = supplement([HUB], lambda *_: {HUB, AGENT})
-        self.assertEqual((rels, hub, agent), ([HUB], True, False))
-        # An unreadable listing or a spent deadline never fails the plan: everything missing is built.
-        for error in (subprocess.CalledProcessError(1, "gh"), SystemExit("timed out"), KeyError("id")):
-            def broken(*_, error=error):
-                raise error
-            self.assertEqual(supplement([], broken)[0], [HUB, AGENT])
+        building = plan(OLD_PAIRS + dns)
+        self.assertEqual(json.loads(building["releases"]), [HUB, AGENT])
+        self.assertEqual((building["agent_changed"], building["supplement_agent_base"]), ("true", OLD))
+        self.assertFalse([p for p in self.api_paths if "runs" in p], "the plan asked for other runs")
+        # Once PARENT published its pair, it is not built again.
+        published = plan(OLD_PAIRS + dns + pair(AGENT, PARENT))
+        self.assertEqual(json.loads(published["releases"]), [HUB])
+        self.assertEqual(published["agent_changed"], "false")
 
     def test_supplement_plan_leaves_compatible_pairs_unchanged(self):
         dns_pair = [{"name": f"orbit-dns-{OLD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}

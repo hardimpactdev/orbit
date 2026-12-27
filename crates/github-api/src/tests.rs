@@ -695,3 +695,30 @@ fn ledger_reconciles_monotonically_reserves_in_flight_and_pins_missing_reset() {
             .is_ok()
     );
 }
+
+/// A server that takes the connection and never answers is given up after the idle limit, long before the limit of the
+/// whole request. The Hub's own transport is tested where it downloads (`orbit-hub-projects`, `release/assets.rs`).
+#[tokio::test]
+async fn a_silent_server_ends_at_the_idle_limit_not_at_the_request_timeout() {
+    use std::time::{Duration, Instant};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/asset", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            open.push(stream);
+        }
+    });
+    let started = Instant::now();
+    let error = GitHubApi::standalone()
+        .send(
+            RequestSpec::new("test", Method::GET, url.as_str())
+                .timeout(Duration::from_secs(600))
+                .idle_timeout(Duration::from_millis(200)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error, ApiError::Transport { timeout: true });
+    assert!(started.elapsed() < Duration::from_secs(5));
+}

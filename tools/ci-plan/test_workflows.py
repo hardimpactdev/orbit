@@ -492,6 +492,27 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(str(eval_github_expression(job["name"], context)),
                                      ready if active else inactive)
 
+    def test_the_release_plan_is_recorded_as_one_annotation(self):
+        record = self.jobs["linux-deploy-ready"]["steps"][0]
+        base = "b" * 40
+
+        def run(base, releases):
+            env = {"BASE": base, "RELEASES": releases, "PATH": os.environ["PATH"]}
+            return subprocess.run([linux_bash(), "-c", record["run"]], env=env, capture_output=True, text=True)
+
+        for releases in ([], ["orbit-hub", "orbit-agent", "orbit-dns"]):
+            done = run(base, json.dumps(releases))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            title, message = "::notice title=Linux release plan::", done.stdout.strip()
+            self.assertTrue(message.startswith(title), message)
+            self.assertEqual(json.loads(message.removeprefix(title)), {"base": base, "releases": releases})
+        # Nothing that could pass for a plan without a base or a list.
+        for base, releases, code in [("0" * 40, "[]", True), ("", "[]", True), (base, "", False),
+                                     (base, "{}", False), (base, "[1]", False)]:
+            done = run(base, releases)
+            self.assertEqual(done.returncode == 0, code, done.stderr)
+            self.assertNotIn("::notice", done.stdout)
+
     def test_linux_deploy_ready_waits_for_checks_and_publication_but_never_for_apple_signing(self):
         job = self.jobs["linux-deploy-ready"]
         self.assertEqual(set(job["needs"]), {"plan", "verdict", "publish"})
@@ -507,7 +528,13 @@ class WorkflowTests(unittest.TestCase):
         # The Hub waits for exactly this name.
         source = (ROOT / "crates/hub-projects/src/github/release.rs").read_text()
         self.assertIn('pub const LINUX_CHECK: &str = "Linux deploy ready";', source)
-        step, checkout, assets = job["steps"]
+        record, step, checkout, assets = job["steps"]
+        # Nothing before it can fail, so a red push records its plan as well.
+        self.assertEqual(record["if"], "needs.plan.result == 'success'")
+        self.assertEqual(record["env"], {"BASE": "${{ github.event.before }}",
+                                         "RELEASES": "${{ needs.plan.outputs.changed_releases }}"})
+        # What the push changed, not what the release plan adds for earlier pushes.
+        self.assertEqual(self.jobs["plan"]["outputs"]["changed_releases"], "${{ steps.plan.outputs.releases }}")
         self.assertEqual(checkout["with"], {"fetch-depth": 200, "persist-credentials": False})
         self.assertEqual(assets["run"], "python3 tools/main_deploy_ready.py")
         results = ("success", "failure", "cancelled", "skipped")

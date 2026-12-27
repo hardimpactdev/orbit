@@ -183,6 +183,7 @@ async fn read_token(
 fn map_token_error(error: TokenError) -> PrReadError {
     let error = match error {
         TokenError::RateLimited(retry_at) => return PrReadError::RateLimited(Some(retry_at)),
+        TokenError::Refused => GitHubError::Unavailable,
         TokenError::Failed(error) => error,
     };
     match error {

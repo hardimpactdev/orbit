@@ -18,6 +18,9 @@ pub const CHECK_APP: &str = "github-actions";
 /// One check run on a commit, as the checks API reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckRun {
+    /// GitHub's ID of the run, which its annotations are read by.
+    #[serde(skip)]
+    pub id: Option<u64>,
     pub name: String,
     /// `queued`, `in_progress`, `completed`, or another state GitHub reports.
     pub status: Option<String>,
@@ -42,6 +45,7 @@ impl CheckRun {
     fn from_row(row: &Value) -> Option<Self> {
         let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
         Some(Self {
+            id: row["id"].as_u64(),
             name: text(&row["name"])?,
             status: text(&row["status"]),
             conclusion: text(&row["conclusion"]),

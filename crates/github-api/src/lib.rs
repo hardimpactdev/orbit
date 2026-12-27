@@ -273,6 +273,8 @@ pub struct RequestSpec {
     pub body_limit_mode: BodyLimitMode,
     /// Per-request timeout.
     pub timeout: Duration,
+    /// How long the server may send nothing, before or within its answer. `timeout` when `None`.
+    pub idle_timeout: Option<Duration>,
     /// Maximum HTTPS redirects to follow (`0` = no redirects, the hardened default).
     pub max_https_redirects: usize,
 }
@@ -312,6 +314,7 @@ impl RequestSpec {
             body_limit: DEFAULT_BODY_LIMIT,
             body_limit_mode: BodyLimitMode::Reject,
             timeout: DEFAULT_READ_TIMEOUT,
+            idle_timeout: None,
             max_https_redirects: 0,
         }
     }
@@ -414,6 +417,14 @@ impl RequestSpec {
     #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Gives up once the server sends nothing for `idle`, however much of the whole request's `timeout` is left. For a
+    /// large download, whose total time says nothing about a dead connection.
+    #[must_use]
+    pub fn idle_timeout(mut self, idle: Duration) -> Self {
+        self.idle_timeout = Some(idle);
         self
     }
 
@@ -903,7 +914,21 @@ impl GitHubApi {
                 no_redirect,
                 redirect_3,
             } => {
-                if spec.max_https_redirects == 0 {
+                if let Some(idle) = spec.idle_timeout {
+                    let mut hardened =
+                        orbit_http::HardenedClient::new(DEFAULT_CONNECT_TIMEOUT, idle);
+                    if spec.max_https_redirects > 0 {
+                        hardened = hardened.follow_https_redirects(spec.max_https_redirects);
+                    }
+                    let custom = hardened
+                        .builder()
+                        .user_agent(DEFAULT_USER_AGENT)
+                        .build()
+                        .map_err(|_| {
+                            ExecError::Transport(ApiError::Transport { timeout: false })
+                        })?;
+                    Box::pin(execute_standalone(&custom, spec, url, if_none_match)).await
+                } else if spec.max_https_redirects == 0 {
                     Box::pin(execute_standalone(no_redirect, spec, url, if_none_match)).await
                 } else if spec.max_https_redirects == 3 {
                     Box::pin(execute_standalone(redirect_3, spec, url, if_none_match)).await
@@ -986,9 +1011,10 @@ async fn execute_laravel(
 
     let redirects = spec.max_https_redirects;
     let timeout = spec.timeout;
+    let idle = spec.idle_timeout.unwrap_or(timeout);
     let mut req = client::request(spec.method.clone(), url.as_str())
         .configure_transport(move |transport| {
-            let hardened = orbit_http::HardenedClient::new(DEFAULT_CONNECT_TIMEOUT, timeout);
+            let hardened = orbit_http::HardenedClient::new(DEFAULT_CONNECT_TIMEOUT, idle);
             if redirects > 0 {
                 hardened.follow_https_redirects(redirects).apply(transport)
             } else {

@@ -92,6 +92,8 @@ jobs:
       core_yaml_nightly: ${{ steps.plan.outputs.core_yaml_nightly }}
       docs: ${{ steps.plan.outputs.docs }}
       proof: ${{ steps.plan.outputs.proof }}
+      # What this push itself changed, before the release outputs below add what earlier pushes left unpublished.
+      changed_releases: ${{ steps.plan.outputs.releases }}
       # Release outputs: supplemented against builds-main on canonical main pushes (steps.release_plan).
       releases: ${{ steps.release_plan.outputs.releases }}
       release_packages: ${{ steps.release_plan.outputs.release_packages }}
@@ -1696,6 +1698,25 @@ jobs:
       contents: read
       actions: read
     steps:
+      # The Hub reads what this push needs deployed from this annotation, also when the checks below fail, and never
+      # from builds-main, which drops old builds (crates/hub-projects/src/github/release/plan.rs). A push without it
+      # counts as not deployed. It names only what this push changed: every push records its own, and a Hub merge that
+      # also builds an earlier merge's missing Agent does not itself wait for that Agent.
+      - name: Record the release plan
+        if: needs.plan.result == 'success'
+        env:
+          BASE: ${{ github.event.before }}
+          RELEASES: ${{ needs.plan.outputs.changed_releases }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] || { echo "No previous main commit"; exit 0; }
+          plan=$(python3 -c '
+          import json, os
+          releases = json.loads(os.environ["RELEASES"])
+          assert isinstance(releases, list) and all(isinstance(name, str) for name in releases), "no release list"
+          print(json.dumps({"base": os.environ["BASE"], "releases": releases}))
+          ')
+          echo "::notice title=Linux release plan::$plan"
       - name: Require successful main checks and publication
         env:
           PLAN_RESULT: ${{ needs.plan.result }}

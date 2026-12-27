@@ -937,13 +937,13 @@ async fn a_newer_hub_release_replaces_a_handover_that_waits_for_busy_nodes(app: 
         check(&app_state, HUB, None, Some(AGENT)).await,
         Work::RetryFleet(_)
     ));
-    // Another converge runs: the newer release waits as well.
+    // Another converge runs: the newer release waits for its end.
     let other = operations::record("web", action::NODE_CONVERGE, json!({}))
         .await
         .unwrap();
     assert!(matches!(
         check(&app_state, HUB, Some(NEXT), Some(AGENT)).await,
-        Work::RetryFleet(_)
+        Work::WaitForFleet(id) if id == other.id
     ));
     db::sql("UPDATE operations SET status = 'succeeded' WHERE id = ?1")
         .unwrap()
@@ -980,6 +980,140 @@ async fn a_newer_hub_release_replaces_a_handover_that_waits_for_busy_nodes(app: 
         json!(["prod1", "db", "web"])
     );
     assert_eq!(latest().await.hub_sha, NEXT);
+}
+
+/// A hand-over that failed for real and then met a busy node keeps its turn and its history, so its retries still run
+/// out and pause.
+#[laravel::test(app = testing)]
+async fn a_busy_retry_never_hides_an_earlier_failure_from_a_newer_hub_release(app: Application) {
+    let base = hub_state(&app).await;
+    let app_state = scripted(
+        &base,
+        &script(&[(
+            "prod1",
+            &[
+                Swap::Fail("role.converge_failed"),
+                Swap::Busy(Some(ACTIVE_ORDERS)),
+                Swap::Fail("role.converge_failed"),
+                Swap::Fail("role.converge_failed"),
+            ],
+        )]),
+    );
+    fleet_of_three(&app_state).await;
+    let Work::Hub(release) = check(&app_state, ORIGINAL, Some(HUB), None).await else {
+        panic!("first Hub release");
+    };
+    verify(release).await;
+    db::sql("UPDATE hub_fleet_rollout SET last_rolled_out_hub_sha = ?1 WHERE id = 1")
+        .unwrap()
+        .bind(ORIGINAL)
+        .update()
+        .await
+        .unwrap();
+
+    for attempts in 1..=3 {
+        let work = check(&app_state, HUB, Some(NEXT), Some(AGENT)).await;
+        run_fleet(&app_state, work, db::Status::Failed).await;
+        let deferred = latest().await;
+        assert_eq!(deferred.status, Status::Deferred);
+        assert_eq!(deferred.attempts.len(), attempts);
+        // Neither while it waits for its retry, nor while its nodes are held.
+        assert!(matches!(
+            check(&app_state, HUB, Some(NEXT), Some(AGENT)).await,
+            Work::RetryFleet(_)
+        ));
+        let mut held = deferred.clone();
+        held.status = Status::Busy;
+        db::transaction(async |_| save(&held).await).await.unwrap();
+        assert!(!state().await.unwrap().waits_for_nodes(HUB));
+        db::transaction(async |_| save(&deferred).await)
+            .await
+            .unwrap();
+        make_due().await;
+    }
+    let work = check(&app_state, HUB, Some(NEXT), Some(AGENT)).await;
+    run_fleet(&app_state, work, db::Status::Failed).await;
+    let exhausted = latest().await;
+    assert_eq!(exhausted.status, Status::Failed);
+    assert_eq!(exhausted.hub_sha, HUB);
+    assert_eq!(exhausted.attempts.len(), 4);
+    assert!(paused().await);
+}
+
+/// Neither an ordinary Hub release nor one that heals a failed rollout starts under an open converge.
+#[laravel::test(app = testing)]
+async fn no_automatic_hub_release_starts_under_an_open_converge(app: Application) {
+    record_serving().await;
+    let app_state = hub_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    node(&app_state, "prod1", &[], true).await;
+    let end = async |id: Uuid| {
+        db::sql("UPDATE operations SET status = 'succeeded' WHERE id = ?1")
+            .unwrap()
+            .bind(id.to_string())
+            .update()
+            .await
+            .unwrap();
+    };
+    for heals in [false, true] {
+        if heals {
+            db::transaction(async |_| {
+                super::super::pause_fleet(ORIGINAL, Some("role.converge_failed")).await
+            })
+            .await
+            .unwrap();
+        }
+        for status in ["queued", "running"] {
+            let open = operations::record("prod1", action::NODE_CONVERGE, json!({}))
+                .await
+                .unwrap();
+            db::sql("UPDATE operations SET status = ?2 WHERE id = ?1")
+                .unwrap()
+                .bind(open.id.to_string())
+                .bind(status)
+                .update()
+                .await
+                .unwrap();
+            let work = check(&app_state, ORIGINAL, Some(HUB), None).await;
+            assert!(
+                matches!(work, Work::WaitForFleet(id) if id == open.id),
+                "{status}: {work:?}"
+            );
+            assert!(!hub_release::records::active().await.unwrap());
+            assert_eq!(paused().await, heals, "the pause stays until the release");
+            end(open.id).await;
+        }
+        // A Mac that is away keeps its queued template refresh; that must not hold releases for as long.
+        let template = operations::record(
+            "prod1",
+            action::NODE_CONVERGE,
+            json!({"provider_template": {"name": "base"}}),
+        )
+        .await
+        .unwrap();
+        db::sql("UPDATE operations SET status = 'queued' WHERE id = ?1")
+            .unwrap()
+            .bind(template.id.to_string())
+            .update()
+            .await
+            .unwrap();
+        let work = check(&app_state, ORIGINAL, Some(HUB), None).await;
+        let Work::Hub(mut release) = work else {
+            panic!("the release starts once the converge ended, got {work:?}");
+        };
+        assert!(!paused().await);
+        end(template.id).await;
+        let failed = ResultRecord::failed("test", "try the same commit again".into());
+        hub_release::finish_hub_release(&mut release, Ok(json!(failed)))
+            .await
+            .unwrap();
+        db::sql("DELETE FROM hub_releases")
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        change(Change::Resume).await.unwrap();
+    }
 }
 
 async fn register_baseline_mac(app_state: &AppState, name: &str) {

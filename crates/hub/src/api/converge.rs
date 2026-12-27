@@ -241,6 +241,18 @@ pub(crate) async fn admit_node(
     .await
 }
 
+/// Refuses a converge while a Hub release is open, which would restart the Hub under it. Inside the admission's
+/// transaction, as the release's own check for an open converge is, so one of the two always sees the other.
+async fn ensure_no_hub_release() -> ApiResult<()> {
+    if crate::hub_release::records::active().await? {
+        return Err(ApiError::conflict(
+            "operation.target_busy",
+            "A Hub release is in progress. Converge again once it ended.",
+        ));
+    }
+    Ok(())
+}
+
 async fn admit_operation(
     state: &AppState,
     op_node: &str,
@@ -250,6 +262,7 @@ async fn admit_operation(
     full: bool,
     deferred_agent_pin: Option<DeferredAgentPin>,
 ) -> ApiResult<Admitted> {
+    ensure_no_hub_release().await?;
     ensure_no_node_claim(state, names)?;
     let mut targets = Vec::with_capacity(names.len());
     let mut batch_singletons = HashMap::new();
@@ -403,6 +416,7 @@ async fn admit_provider_template(
             .ok_or_else(|| ApiError::not_found("Operation not found."))?;
         return Ok((op, None));
     }
+    ensure_no_hub_release().await?;
     let ineligible = || {
         ApiError::conflict(
             "node.busy",
@@ -2459,6 +2473,43 @@ mod tests {
             running.finished_at = Some(Utc::now());
             db::finish_operation(&running).await.unwrap();
         }
+
+        // So does an open Hub release, from its admission on: it would restart the Hub under the converge.
+        let (mut release, _) = crate::hub_release::records::admit(
+            "n1",
+            crate::hub_release::records::Admission {
+                commit: &"b".repeat(40),
+                previous: &"a".repeat(40),
+                trigger: crate::hub_release::records::Trigger::Auto,
+                restore_from: None,
+            },
+        )
+        .await
+        .unwrap();
+        for (path, input) in [
+            ("/api/v1/nodes/n1/converge", None),
+            ("/api/v1/nodes/converge", Some(json!({"nodes": ["n1"]}))),
+        ] {
+            let (status, body) = post(&state, path, input).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{path}: {body}");
+            assert_eq!(body["error"]["code"], "operation.target_busy");
+        }
+        assert!(
+            crate::hub_release::automation::open_converge()
+                .await
+                .unwrap()
+                .is_none(),
+            "a refused converge records nothing"
+        );
+        let released = crate::hub_release::ResultRecord {
+            outcome: crate::hub_release::Outcome::Verified,
+            error_code: None,
+            message: None,
+            snapshot: None,
+        };
+        crate::hub_release::finish_hub_release(&mut release, Ok(json!(released)))
+            .await
+            .unwrap();
     }
 
     /// A converge that waits behind a deploy already owns its node: only a waiting template refresh does not.

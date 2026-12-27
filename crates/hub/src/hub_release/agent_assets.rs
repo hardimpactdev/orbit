@@ -200,6 +200,7 @@ fn release_or_local<T>(result: Result<Option<T>, GitHubError>) -> Result<Option<
         Err(GitHubError::Missing | GitHubError::NotInstalled | GitHubError::Unavailable) => {
             Ok(None)
         }
+        Err(error) if error == crate::github::release::DOWNLOAD_REFUSED => Ok(None),
         Err(error) => Err(error.to_string()),
     }
 }

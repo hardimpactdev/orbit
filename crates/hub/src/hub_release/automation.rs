@@ -483,6 +483,24 @@ pub(crate) async fn wake() {
     }
 }
 
+#[cfg(test)]
+pub(crate) use fleet::open_converge;
+
+/// The rolled-out commits that must contain a merge for the fleet to run what it `needs` besides the Hub: the last
+/// Agent, and the last Hub the fleet converged for. A merge with unknown needs waits for both. `None` while the fleet
+/// never converged on one of them.
+pub(crate) async fn awaited_rollouts(
+    needs: Option<github::release::Needs>,
+) -> Result<Option<Vec<String>>> {
+    let (hub, agent) = fleet::state().await?.rolled_out();
+    let awaited = [
+        needs.is_none_or(|needs| needs.agent).then_some(agent),
+        // A node takes a new `orbit-dns` when it converges for the Hub that brings it.
+        needs.is_none_or(|needs| needs.dns).then_some(hub),
+    ];
+    Ok(awaited.into_iter().flatten().collect())
+}
+
 pub(super) async fn wake_after_commit() -> Result<()> {
     laravel::db::after_commit(|| async {
         wake().await;
@@ -1940,6 +1958,10 @@ where
                 if !gate.open().await? {
                     return Ok(Some(Work::Idle));
                 }
+                // The pause stays until the release it makes way for is admitted.
+                if let Some(converge) = fleet::open_converge().await? {
+                    return Ok(Some(Work::WaitForFleet(converge)));
+                }
                 let Some(node) = access::hub_node(app_state).await? else {
                     return Ok(Some(Work::Idle));
                 };
@@ -2038,15 +2060,15 @@ where
                 if !gate.open().await? {
                     return Ok(Some(Work::Idle));
                 }
-                // Never restart the Hub under a converge that runs.
-                if waiting && fleet::converge_open().await? {
-                    return Ok(None);
-                }
                 match inspection {
                     Ok(inspection) => {
                         let mut check = Tick::new(TickResult::UpToDate);
                         let mut work = None;
                         if let Some(target) = inspection.green.filter(|target| target != sha) {
+                            // Never restart the Hub under a converge. The release comes once it ended.
+                            if let Some(converge) = fleet::open_converge().await? {
+                                return Ok(Some(Work::WaitForFleet(converge)));
+                            }
                             check.sha = Some(target.clone());
                             if let Some(node) = access::hub_node(app_state).await? {
                                 let (op, record) = records::admit(
@@ -2690,6 +2712,10 @@ mod tests {
                 "hub.release_prepare_failed",
             ),
             (GitHubError::Missing, "hub.release_prepare_failed"),
+            (
+                github::release::DOWNLOAD_REFUSED,
+                "hub.release_prepare_failed",
+            ),
         ] {
             let failed = Err::<(), _>(error).context("download").unwrap_err();
             assert_eq!(prepare_error(&failed), code);
@@ -2729,6 +2755,17 @@ mod tests {
             let Work::RetrySource(due) = admit().await else {
                 panic!("the retry waits");
             };
+            // A newer commit would meet the same outage, so it waits as well.
+            let newer = tick(
+                &app_state,
+                || Some(CURRENT.into()),
+                async |_, _| panic!("{HEAD} is not looked for before the wait is over"),
+                async |_| panic!("unexpected agent lookup"),
+                async |_, _| panic!("unexpected pin lookup"),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(newer, Work::RetrySource(_)), "{newer:?}");
             let left = due - Instant::now();
             assert!(
                 left <= Duration::from_secs(wait) && left > Duration::from_secs(wait - 30),

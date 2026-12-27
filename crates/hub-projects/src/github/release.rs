@@ -1,14 +1,16 @@
 mod assets;
 pub mod chromium;
+mod plan;
 pub mod signing;
 
-pub use assets::{Binary, Download, Platform};
+pub use assets::{Binary, DOWNLOAD_REFUSED, Download, Platform};
 pub use chromium::{
     ChromiumDiscovery, ChromiumInspection, ChromiumPinFile, ChromiumPinPolicy,
     ChromiumPublishError, ChromiumVerificationError, DownloadedUpstreamTarball,
     ExistingChromiumRelease, PublishedChromiumAsset, UpstreamDownloadError,
     VerifiedChromiumRelease,
 };
+pub use plan::Needs;
 pub use signing::{
     ArtifactDownloadError, CiPipelineContract, DownloadedArtifactZip, PipelineRevalidation,
     ProductContract, ProductDiscovery, SigningInspection, SigningProduct, SigningSettledWatermarks,
@@ -29,8 +31,10 @@ use super::{
 
 pub const DEFAULT_REPOSITORY: &str = "hardimpactdev/orbit";
 pub const DEFAULT_CHECK: &str = "Required checks";
-/// CI's check that a main commit passed every test and that builds-main holds its Linux Hub and Agent. Unlike
-/// [`DEFAULT_CHECK`] it does not wait for the Apple signing inputs, so either one releases a Linux build.
+/// CI's check that a main commit passed every test and that builds-main holds its Linux Hub and Agent. It decides
+/// alone whether a commit that has it releases its Linux builds: [`DEFAULT_CHECK`] waits for the Apple signing inputs
+/// and says nothing about those pairs, so it only stands in on a commit from before this check. The run also carries
+/// the push's release plan ([`plan`]).
 pub const LINUX_CHECK: &str = "Linux deploy ready";
 pub const BRANCH: &str = "main";
 pub const BUILDS_TAG: &str = "builds-main";
@@ -40,6 +44,7 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct Settings {
     repository: Repository,
     pub check: String,
+    plans: plan::Cache,
 }
 
 impl Settings {
@@ -50,6 +55,7 @@ impl Settings {
         Ok(Self {
             repository: Repository::parse(repository)?,
             check,
+            plans: plan::Cache::default(),
         })
     }
 
@@ -72,35 +78,6 @@ impl Settings {
     /// [`LINUX_CHECK`].
     pub fn releases_on(&self, name: &str) -> bool {
         name == self.check || (self.check == DEFAULT_CHECK && name == LINUX_CHECK)
-    }
-
-    /// The newest commit on main that is fully deployed while the Hub serves `hub` and the fleet runs `agent`, when
-    /// that is a later commit than `hub`: one that needed no other build. See [`deployed_segment`].
-    ///
-    /// Such a commit passed [`Self::check`] and [`LINUX_CHECK`]. The latter proves builds-main holds the Hub and Agent
-    /// that commit needs, so a build that is still missing is never mistaken for one that was not needed.
-    pub async fn deployed_through(
-        &self,
-        api: &str,
-        hub: &str,
-        agent: Option<&str>,
-    ) -> Result<Option<String>> {
-        let source = Source::open(self, api).await?;
-        for sha in source
-            .deployed_segment(hub, agent)
-            .await?
-            .into_iter()
-            .take(CANDIDATES)
-        {
-            if source.check_passed(&sha, LINUX_CHECK).await?
-                && (self.check == LINUX_CHECK || source.check_passed(&sha, &self.check).await?)
-            {
-                // A build the check waited for may have been published after the first look.
-                let deployed = source.deployed_segment(hub, agent).await?;
-                return Ok(deployed.contains(&sha).then_some(sha));
-            }
-        }
-        Ok(None)
     }
 
     pub async fn inspect(
@@ -260,7 +237,9 @@ impl<'a> Source<'a> {
         deployed: Option<&str>,
         failed: &HashSet<String>,
     ) -> Result<Inspection> {
-        let builds = assets::Builds::open(self.settings, self.api, self.token.clone()).await?;
+        let builds = assets::Builds::open(self.settings, self.api, self.token.clone())
+            .await
+            .map_err(assets::lookup_error)?;
         newest_green(
             |start| async move { self.commits(&start).await },
             deployed,
@@ -271,29 +250,30 @@ impl<'a> Source<'a> {
         .await
     }
 
-    /// Whether `sha` passed a check that releases its build of `binary`. The Conn Server has its own publisher, which
-    /// [`LINUX_CHECK`] says nothing about.
+    /// Whether `sha` passed the check that releases its build of `binary`.
+    ///
+    /// By default that is [`LINUX_CHECK`], and [`DEFAULT_CHECK`] only on a commit that has no such run. The run exists
+    /// before [`DEFAULT_CHECK`] can pass, so reading it second never takes a run that is still to come for a missing
+    /// one. A check the operator chose stands alone, and so does [`DEFAULT_CHECK`] for the Conn Server, whose own
+    /// publisher [`LINUX_CHECK`] says nothing about.
     async fn passed(&self, binary: Binary, sha: &str) -> Result<bool> {
-        Ok(self.check_passed(sha, &self.settings.check).await?
-            || (!matches!(binary, Binary::ConnServer(_))
-                && self.settings.check != LINUX_CHECK
-                && self.settings.releases_on(LINUX_CHECK)
-                && self.check_passed(sha, LINUX_CHECK).await?))
-    }
-
-    /// [`deployed_segment`] of main as GitHub shows it now.
-    async fn deployed_segment(&self, hub: &str, agent: Option<&str>) -> Result<Vec<String>> {
-        let builds = assets::Builds::open(self.settings, self.api, self.token.clone()).await?;
-        let rows = self.commits(&format!("refs/heads/{BRANCH}")).await?;
-        Ok(deployed_segment(rows, hub, agent, |sha| Published {
-            hub: builds.contains(Binary::Hub, sha) || builds.contains(Binary::Dns, sha),
-            agent: builds.contains(Binary::Agent(Platform::LinuxX86_64), sha),
-        }))
+        let check = self.check_passed(sha, &self.settings.check).await?;
+        if matches!(binary, Binary::ConnServer(_)) || self.settings.check != DEFAULT_CHECK {
+            return Ok(check);
+        }
+        Ok(match self.check_state(sha, LINUX_CHECK).await? {
+            RequiredCheckState::Missing => check,
+            state => state == RequiredCheckState::Passed,
+        })
     }
 
     async fn check_passed(&self, sha: &str, check: &str) -> Result<bool> {
+        Ok(self.check_state(sha, check).await? == RequiredCheckState::Passed)
+    }
+
+    async fn check_state(&self, sha: &str, check: &str) -> Result<RequiredCheckState> {
         let runs = check_runs(self.api, &self.token, &self.settings.repository, sha, check).await?;
-        Ok(RequiredCheckState::of(&runs, sha, check) == RequiredCheckState::Passed)
+        Ok(RequiredCheckState::of(&runs, sha, check))
     }
 
     async fn descends_from(&self, head: &str, base: &str) -> Result<bool> {
@@ -389,51 +369,6 @@ where
         return Ok(true);
     }
     descends_base(commit.to_owned(), base.to_owned()).await
-}
-
-/// Which Linux builds a commit published.
-#[derive(Clone, Copy)]
-struct Published {
-    /// The Hub, or `orbit-dns`, which a verified Hub release brings along.
-    hub: bool,
-    agent: bool,
-}
-
-/// The commits after `hub`, newest first, that nothing but `hub` and `agent` has to deploy: main's first parents from
-/// `rows` down to `hub`, without the oldest one that published a build neither of them holds and everything after it.
-/// Empty when `hub` is not among main's newest first parents.
-fn deployed_segment(
-    rows: Vec<Commit>,
-    hub: &str,
-    agent: Option<&str>,
-    published: impl Fn(&str) -> Published,
-) -> Vec<String> {
-    let Some(head) = rows.first().map(|row| row.sha.clone()) else {
-        return Vec::new();
-    };
-    let mut parents: HashMap<_, _> = rows
-        .into_iter()
-        .map(|row| (row.sha, row.parents.into_iter().next()))
-        .collect();
-    let mut segment = Vec::new();
-    let mut at = head;
-    while at != hub {
-        if !valid_sha(&at) {
-            return Vec::new();
-        }
-        let Some(Some(parent)) = parents.remove(&at) else {
-            return Vec::new();
-        };
-        segment.push(at);
-        at = parent.sha;
-    }
-    // An agent build at or before the one the fleet runs is deployed; a later one is not.
-    let agent_at = agent.and_then(|agent| segment.iter().position(|sha| sha == agent));
-    let pending = segment.iter().enumerate().rposition(|(index, sha)| {
-        let builds = published(sha);
-        builds.hub || (builds.agent && agent_at.is_none_or(|agent| index < agent))
-    });
-    segment.split_off(pending.map_or(0, |index| index + 1))
 }
 
 #[derive(Debug)]
@@ -536,60 +471,19 @@ mod tests {
         }
     }
 
-    /// main is `HEAD -> FAILED -> GREEN -> DEPLOYED`, with a side branch merged at `GREEN`.
-    fn deployed_with(agent: Option<&str>, hubs: &[&str], agents: &[&str]) -> Vec<String> {
-        let rows = vec![
-            commit(HEAD, &[FAILED]),
-            commit(FAILED, &[GREEN]),
-            commit(SIDE, &[DEPLOYED]),
-            commit(GREEN, &[DEPLOYED, SIDE]),
-            commit(DEPLOYED, &[]),
-        ];
-        deployed_segment(rows, DEPLOYED, agent, |sha| Published {
-            hub: hubs.contains(&sha),
-            agent: agents.contains(&sha),
-        })
-    }
-
-    #[test]
-    fn commits_without_a_build_are_deployed_up_to_the_first_pending_one() {
-        // Nothing was built: everything after the serving Hub is deployed, first parents only.
-        assert_eq!(deployed_with(None, &[DEPLOYED], &[]), [HEAD, FAILED, GREEN]);
-        // A newer Hub build waits for its own release, with everything after it.
-        assert_eq!(deployed_with(None, &[FAILED], &[]), [GREEN]);
-        assert!(deployed_with(None, &[GREEN], &[]).is_empty());
-        // An Agent build counts once the fleet runs it, or a later one.
-        assert_eq!(deployed_with(None, &[], &[FAILED]), [GREEN]);
-        assert_eq!(deployed_with(Some(GREEN), &[], &[FAILED, GREEN]), [GREEN]);
-        assert_eq!(
-            deployed_with(Some(FAILED), &[], &[FAILED, GREEN]),
-            [HEAD, FAILED, GREEN]
-        );
-        assert_eq!(deployed_with(Some(DEPLOYED), &[], &[HEAD]), [FAILED, GREEN]);
-    }
-
-    #[test]
-    fn a_hub_that_main_does_not_show_deploys_nothing() {
-        let rows = vec![commit(HEAD, &[FAILED]), commit(FAILED, &[GREEN])];
-        let none = |_: &str| Published {
-            hub: false,
-            agent: false,
-        };
-        assert!(deployed_segment(rows, DEPLOYED, None, none).is_empty());
-        assert!(deployed_segment(Vec::new(), DEPLOYED, None, none).is_empty());
-    }
-
-    /// `HEAD` published every Linux build; its signing inputs still run, so only `LINUX_CHECK` passed there.
+    /// `HEAD` published every build. `LINUX_CHECK` alone decides about its Linux Hub and Agent as soon as it exists.
     #[laravel::test(app = crate::app::testing)]
-    async fn a_linux_build_releases_before_the_apple_signing_inputs_finish() {
+    async fn the_linux_check_decides_and_required_checks_only_stand_in_where_it_is_absent() {
         use laravel::http::client;
         use serde_json::json;
 
-        let names = [
-            format!("orbit-hub-{HEAD}-linux-x86_64"),
-            format!("orbit-agent-{HEAD}-linux-x86_64.tar.gz"),
-            format!("conn-server-{HEAD}-linux-x86_64.tar.gz"),
-        ];
+        const PASSED: (&str, Option<&str>) = ("completed", Some("success"));
+        const FAILED: (&str, Option<&str>) = ("completed", Some("failure"));
+        const PENDING: (&str, Option<&str>) = ("in_progress", None);
+        let hub = Binary::Hub;
+        let agent = Binary::Agent(Platform::LinuxX86_64);
+        let conn_server = Binary::ConnServer(Platform::LinuxX86_64);
+        let names = [hub, agent, conn_server].map(|binary| binary.asset(HEAD));
         let assets = json!(
             names
                 .iter()
@@ -598,41 +492,45 @@ mod tests {
                 .map(|(i, name)| json!({"name": name, "id": i, "size": 1, "state": "uploaded"}))
                 .collect::<Vec<_>>()
         );
-        let run = |name: &str, status: &str, conclusion: Option<&str>| {
-            json!({"name": name, "app": {"slug": "github-actions"}, "head_sha": HEAD, "status": status,
-                   "conclusion": conclusion})
-        };
-        let _http = client::fake()
-            .with("*/repos/a/shop/releases/tags/builds-main", json!({"id": 7}))
-            .with("*/repos/a/shop/releases/7/assets?*", assets)
-            .with(
-                "*/repos/a/shop/commits?*",
-                json!([{"sha": HEAD, "parents": []}]),
-            )
-            .with(
-                &format!("*/commits/{HEAD}/check-runs?*"),
-                json!({"total_count": 2, "check_runs": [
-                    run(DEFAULT_CHECK, "in_progress", None),
-                    run(LINUX_CHECK, "completed", Some("success")),
-                ]}),
-            )
-            .prevent_stray_requests();
-        for (check, binary, green) in [
-            (DEFAULT_CHECK, Binary::Hub, Some(HEAD)),
-            (
-                DEFAULT_CHECK,
-                Binary::Agent(Platform::LinuxX86_64),
-                Some(HEAD),
-            ),
-            // The Conn Server's own publisher is not part of the Linux check.
-            (
-                DEFAULT_CHECK,
-                Binary::ConnServer(Platform::LinuxX86_64),
-                None,
-            ),
+        for (check, binary, required, linux, green) in [
+            // It releases before the Apple signing inputs let Required checks finish.
+            (DEFAULT_CHECK, hub, PENDING, Some(PASSED), true),
+            (DEFAULT_CHECK, agent, PENDING, Some(PASSED), true),
+            (DEFAULT_CHECK, hub, FAILED, Some(PASSED), true),
+            // Required checks never override it.
+            (DEFAULT_CHECK, hub, PASSED, Some(PENDING), false),
+            (DEFAULT_CHECK, hub, PASSED, Some(FAILED), false),
+            (DEFAULT_CHECK, agent, PASSED, Some(FAILED), false),
+            // A commit from before the check.
+            (DEFAULT_CHECK, hub, PASSED, None, true),
+            (DEFAULT_CHECK, hub, FAILED, None, false),
+            // The Conn Server's own publisher is not part of it.
+            (DEFAULT_CHECK, conn_server, PASSED, Some(FAILED), true),
+            (DEFAULT_CHECK, conn_server, PENDING, Some(PASSED), false),
             // A check the operator chose stands alone.
-            ("Main deploy ready", Binary::Hub, None),
+            ("Main deploy ready", hub, PASSED, Some(PASSED), false),
+            (LINUX_CHECK, hub, FAILED, Some(PASSED), true),
         ] {
+            let run = |name: &str, (status, conclusion): (&str, Option<&str>)| {
+                json!({"name": name, "app": {"slug": "github-actions"}, "head_sha": HEAD, "status": status,
+                       "conclusion": conclusion})
+            };
+            let runs: Vec<_> = [run(DEFAULT_CHECK, required)]
+                .into_iter()
+                .chain(linux.map(|linux| run(LINUX_CHECK, linux)))
+                .collect();
+            let _http = client::fake()
+                .with("*/repos/a/shop/releases/tags/builds-main", json!({"id": 7}))
+                .with("*/repos/a/shop/releases/7/assets?*", assets.clone())
+                .with(
+                    "*/repos/a/shop/commits?*",
+                    json!([{"sha": HEAD, "parents": []}]),
+                )
+                .with(
+                    &format!("*/commits/{HEAD}/check-runs?*"),
+                    json!({"total_count": runs.len(), "check_runs": runs}),
+                )
+                .prevent_stray_requests();
             let settings = Settings::new("a/shop", check.into()).unwrap();
             let source = Source {
                 settings: &settings,
@@ -640,7 +538,11 @@ mod tests {
                 token: "fixture".into(),
             };
             let found = source.inspect(binary, None, &HashSet::new()).await.unwrap();
-            assert_eq!(found.green.as_deref(), green, "{check} {binary:?}");
+            assert_eq!(
+                found.green.is_some(),
+                green,
+                "{check} {binary:?} {required:?} {linux:?}"
+            );
         }
     }
 
@@ -716,8 +618,8 @@ mod tests {
             assert_eq!(result.head, HEAD);
             assert_eq!(result.green.as_deref(), Some(GREEN));
         }
-        // Per binary: 1 release tag + 2 asset pages + 1 history + 1 check + 1 compare = 6 (12 total).
-        http.assert_sent_count(12);
+        // Per binary: 1 release tag + 2 asset pages + 1 history + 2 checks + 1 compare = 7 (14 total).
+        http.assert_sent_count(14);
     }
 
     #[laravel::test(app = crate::app::testing)]

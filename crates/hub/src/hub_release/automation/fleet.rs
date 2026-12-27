@@ -260,14 +260,20 @@ impl State {
         self.last_rolled_out_hub_sha.as_deref() != Some(sha)
     }
 
-    /// Whether the rollout of Hub `sha` only waits for nodes that other work holds: a busy agent swap waits for its
-    /// retry, or admission waits for a lock. A rollout that failed in any other way keeps its turn, so its retries
-    /// still end in a pause.
+    /// Whether the rollout of Hub `sha` only ever waited for nodes that other work holds: a busy agent swap waits for
+    /// its retry, or admission waits for a lock. Once any attempt failed in another way the rollout keeps its turn,
+    /// also while it waits for a busy node again, so its retries still end in a pause.
     pub(super) fn waits_for_nodes(&self, sha: &str) -> bool {
         self.latest.as_ref().is_some_and(|latest| {
             latest.hub_sha == sha
                 && (latest.status == Status::Busy || latest.is_busy_swap_deferred())
+                && latest.attempts.iter().all(is_busy_swap_attempt)
         })
+    }
+
+    /// The Hub and Agent commits of the last fleet converge that succeeded.
+    pub(super) fn rolled_out(self) -> (Option<String>, Option<String>) {
+        (self.last_rolled_out_hub_sha, self.last_rolled_out_agent_sha)
     }
 
     /// Whether the last fleet converge that succeeded for this Hub and agent target reached every one of
@@ -443,15 +449,23 @@ async fn save(rollout: &Rollout) -> Result<()> {
     Ok(())
 }
 
-/// Whether any `node.converge` is queued or running, the rollout's own or another.
-pub(super) async fn converge_open() -> Result<bool> {
-    Ok(db::sql(
-        "SELECT 1 FROM operations WHERE kind = ?1 AND status IN ('queued', 'running') LIMIT 1",
+/// The oldest open `node.converge`, the rollout's own or another. No automatic Hub release starts while there is one.
+///
+/// A queued refresh of a Mac's VM template does not count: it can wait for as long as its Mac is away, and it keeps its
+/// place across a Hub restart. Once it runs it counts like any other.
+pub(crate) async fn open_converge() -> Result<Option<Uuid>> {
+    let id: Option<String> = db::sql(
+        "SELECT id FROM operations
+         WHERE kind = ?1
+           AND (status = 'running'
+                OR (status = 'queued' AND json_extract(params, '$.provider_template') IS NULL))
+         ORDER BY rowid LIMIT 1",
     )?
     .bind(orbit_proto::action::NODE_CONVERGE)
-    .select_one()
-    .await?
-    .is_some())
+    .scalar()
+    .await?;
+    id.map(|id| Uuid::parse_str(&id).map_err(|err| laravel::Error::msg(err.to_string())))
+        .transpose()
 }
 
 /// Reconcile a recorded Operation even when automation was disabled while it ran.
