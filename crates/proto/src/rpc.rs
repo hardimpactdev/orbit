@@ -524,7 +524,12 @@ pub enum TaskTurnTarget {
         commit: crate::instance_check::Commit,
         base: Option<crate::instance_check::Commit>,
         round: Option<crate::instance_check::Commit>,
+        /// The commit the last completed review read. The repair scope starts there.
         repair: Option<crate::instance_check::Commit>,
+        /// The branch the task merges into. The Conn Server leaves the changes that came only from it out of the
+        /// repair scope. An older Agent ignores it and shows them too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_branch: Option<String>,
         supersedes: Option<String>,
     },
     Existing {

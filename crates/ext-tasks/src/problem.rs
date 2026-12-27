@@ -188,7 +188,7 @@ fn attention_text(reason: AttentionReason, work: &FailedPublication) -> Option<T
         ),
         AttentionReason::ReviewLimit => text(
             "Review limit reached",
-            "The work was sent back as often as Orbit allows. Read the last findings, then start the task for one more round or take the work over.",
+            "The repairs stopped before the work was approved. Read the last findings, then start the task again with guidance or take the work over.",
         ),
         AttentionReason::CleanupFailed => text(
             "Cleanup failed",

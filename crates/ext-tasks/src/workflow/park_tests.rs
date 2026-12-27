@@ -1063,7 +1063,6 @@ async fn a_review_limit_task_parks_and_wakes_on_task_start(_app: Application) {
     let mut workflow = queue(&group, Role::Implementer, None, "Fix review findings.")
         .await
         .unwrap();
-    workflow.review.count = REVIEW_LIMIT;
     workflow.review.held = true;
     store::save(group.id, &workflow).await.unwrap();
     tasks_store::flag(

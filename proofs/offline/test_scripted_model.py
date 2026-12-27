@@ -581,6 +581,53 @@ class AgentShellTest(unittest.TestCase):
                          ('approved', candidate_b, []))
 
 
+class RepairReviewTest(unittest.TestCase):
+    """A review rule with a `finding` drives a whole loop: a numbered blocker, then an outcome for each listed ID."""
+
+    RULE = {'id': 'review', 'when': r'Independently review checked commit (?P<commit>[0-9a-f]{40})',
+            'review': ['orbit-proof-marker-A'], 'finding': 'Marker A is missing.'}
+    LISTED = ('- Unresolved findings (2). New ones start at F3:\n'
+              '  - F1 [outcome_missing] Marker A is missing.\n    Resolved when: the page contains it.\n'
+              '  - F2 [regression] The page is empty.\n    Resolved when: it has text.\n\nProject policy v1\n')
+
+    def answer(self, page, listed=''):
+        prompt = relayed(f'Independently review checked commit {COMMIT}.\n{listed}', REVIEW_ID)
+        read = model.message({}, 'tool', model.REVIEW_READ, {'input': model.PAGE, 'rule': 'review'})
+        result = tool_result(read['content'][0]['id'])
+        result['content'][0]['content'] = [{'type': 'text', 'text': json.dumps({'text': page})}]
+        body = {'tools': REVIEW_TOOLS, 'messages': [user(prompt), read, result]}
+        kind, tool, call = model.decide(body, [self.RULE])
+        return call['input'] if (kind, tool) == ('tool', model.REVIEW_RECEIPT) else None
+
+    def test_a_first_review_numbers_its_blocker_and_a_repair_review_decides_each(self):
+        self.assertEqual(model.rule_problems([self.RULE]), [])
+        self.assertTrue(model.rule_problems([{**self.RULE, 'finding': ' '}]))
+        first = self.answer('<p>empty</p>')
+        self.assertEqual((first['verdict'], [f['id'] for f in first['blocking_findings']]), ('changes_requested', ['F1']))
+        self.assertIn('orbit-proof-marker-A', first['blocking_findings'][0]['resolution_condition'])
+        self.assertNotIn('finding_outcomes', first)
+        for page, verdict, outcome in [('<p>empty</p>', 'changes_requested', 'still_blocking'),
+                                       ('orbit-proof-marker-A', 'approved', 'resolved')]:
+            repair = self.answer(page, self.LISTED)
+            self.assertEqual((repair['verdict'], repair['blocking_findings']), (verdict, []))
+            self.assertEqual([(o['id'], o['outcome']) for o in repair['finding_outcomes']],
+                             [('F1', outcome), ('F2', outcome)])
+        # A list that does not hold what it says is never answered in part.
+        self.assertIsNone(self.answer('orbit-proof-marker-A', self.LISTED.replace('(2)', '(3)')))
+
+    def test_the_real_validator_accepts_every_receipt(self):
+        helper = Path(__file__).resolve().parents[2] / 'crates/ext-tasks/src/receipt/orbit-receipt'
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run(['git', 'init', '-q', folder], check=True)
+            for page, listed in [('', ''), ('orbit-proof-marker-A', ''), ('', self.LISTED),
+                                 ('orbit-proof-marker-A', self.LISTED)]:
+                receipt = self.answer(page, listed)
+                receipt.pop('handoff_id')
+                done = subprocess.run([sys.executable, '-I', helper, 'proof'], input=json.dumps(receipt), cwd=folder,
+                                      text=True, capture_output=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+
+
 class FailureRuleTest(unittest.TestCase):
     def test_a_failure_rule_refuses_its_prompt_and_counts_it(self):
         rules = [{'id': 'refused', 'when': 'PROOF-EDIT-A', 'fail': 400}]
