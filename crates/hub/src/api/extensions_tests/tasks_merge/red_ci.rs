@@ -4,7 +4,9 @@
 
 use axum::http::Method;
 
-use super::actions::{Peer, failed, failed_all, failed_gpui, failed_short, failed_unittest, scope};
+use super::actions::{
+    Peer, failed, failed_all, failed_gpui, failed_short, failed_unittest, failed_verbose, scope,
+};
 use super::conflict::problem;
 use super::reconcile::tick;
 use super::webhook::{
@@ -1996,6 +1998,13 @@ async fn attribution_uses_consumers_and_recent_peers() {
             raw_logs: HashMap::from([(JOB_NAME, failed_short("orbit-hub", "api::nodes::list"))]),
             ..peers(vec![main()])
         };
+        // The excerpt starts after the failure's first line.
+        let long = failed_verbose("orbit-hub", "api::nodes::list");
+        let verbose = |peers| super::actions::Actions {
+            raw_logs: HashMap::from([(JOB_NAME, long.clone())]),
+            peers,
+            ..consumer()
+        };
         // The planner names the jobs of an edited workflow without a suite.
         let workflow = |path: &'static str, job: &str| {
             let mut edited = scope(&[path], &[], &[]);
@@ -2099,6 +2108,16 @@ async fn attribution_uses_consumers_and_recent_peers() {
                 "ask",
             ),
             ("the job's own log is short", short(), "ask"),
+            (
+                "only the list after the summary names the failure",
+                verbose(vec![]),
+                "repair",
+            ),
+            (
+                "main's log is as long and names the same one",
+                verbose(vec![Peer::main(JOB_NAME, &long)]),
+                "rerun",
+            ),
             ("the failure is in a changed file", file(vec![]), "repair"),
             ("yet the base branch has it too", file(vec![main()]), "ask"),
             (
@@ -2501,14 +2520,36 @@ async fn a_held_failure_of_a_checked_conflict_draft_is_assigned_in_its_round() {
             .await
             .unwrap();
         let before = webhook::runs(&s, rpc::kind::TASK_TURN).len();
-        let (status, body) = call(&s, Method::POST, &format!("/api/v1/tasks/{task}/start"), None).await;
+        // It was the last review of its loop, so a start needs guidance that corrects the approach.
+        let rounds: Vec<_> = [9001, 9002, 9003, review]
+            .map(|handoff| json!({"handoff": handoff, "commit": HEAD, "blockers": findings["blocking_findings"]}))
+            .into();
+        db::sql(
+            "UPDATE task_workflows
+             SET state = json_set(state, '$.keeps_history', json('true'), '$.review.history', json(?2)) WHERE task_id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(json!({"rounds": rounds}).to_string())
+        .statement()
+        .await
+        .unwrap();
+        let path = format!("/api/v1/tasks/{task}/start");
+        let (status, body) = call(&s, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let refused = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+        assert_eq!(refused.error_code.as_deref(), Some("tasks.not_ready"));
+        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), before);
+        assert!(question(&s, task).await.contains("tests::reconnects came back"));
+        let guided = json!({"guidance": "Wait for the port instead"});
+        let (status, body) = call(&s, Method::POST, &path, Some(guided)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
         crate::extensions::settle_background().await;
         let turns = webhook::runs(&s, rpc::kind::TASK_TURN);
         assert_eq!(turns.len(), before + 1);
         let prompt = turns.last().unwrap()["prompt"].as_str().unwrap();
-        for part in ["tests::reconnects came back", "Fix checkout validation", PENDING, BASE] {
+        for part in ["tests::reconnects came back", "Fix checkout validation", "Wait for the port instead", PENDING, BASE] {
             assert!(prompt.contains(part), "{part}: {prompt}");
         }
         assert!(question(&s, task).await.is_empty());

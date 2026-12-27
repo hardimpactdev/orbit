@@ -103,9 +103,9 @@ pub(super) struct Actions {
     pub optional: Vec<&'static str>,
 }
 
-/// The nextest line of `test` failing in `package`.
+/// What nextest prints when `test` fails in `package`.
 pub(super) fn failed(package: &str, test: &str) -> String {
-    format!("FAIL [   0.010s] {package} {test}\n##[error]Process completed with exit code 100.\n")
+    failed_all(&[(package, test)])
 }
 
 /// What Conn for Mac's parallel runner prints when `test` in `file` fails in the library of `package`.
@@ -124,10 +124,16 @@ pub(super) fn failed_gpui(package: &str, test: &str, file: &str) -> String {
 
 /// The log of a run that counts one more failure than it names.
 pub(super) fn failed_short(package: &str, test: &str) -> String {
-    format!(
-        "FAIL [   0.010s] {package} {test}\nSummary [   1.000s] 9 tests run: 7 passed, 2 failed, 0 skipped\n\
-         ##[error]Process completed with exit code 100.\n"
-    )
+    failed_all(&[(package, test)]).replace(" 1 failed", " 2 failed")
+}
+
+/// [`failed`] with so much output that the excerpt keeps the summary and what nextest lists after it, but not the
+/// failure's first line.
+pub(super) fn failed_verbose(package: &str, test: &str) -> String {
+    let output = "    the fixture answered a request\n".repeat(600);
+    let first = format!("FAIL [   0.010s] {package} {test}\n");
+    let panic = format!("thread '{test}' (7) panicked at crates/other/src/lib.rs:7:5:\nboom\n");
+    failed(package, test).replacen(&first, &format!("{first}{output}{panic}{output}"), 1)
 }
 
 /// Python's words for the unittest `test` failing.
@@ -137,14 +143,18 @@ pub(super) fn failed_unittest(test: &str) -> String {
     )
 }
 
-/// The log of a failed run of several tests.
+/// The log of a failed run of several tests: nextest names each as it fails and again after its summary.
 pub(super) fn failed_all(tests: &[(&str, &str)]) -> String {
-    let mut log: String = tests
+    let list: String = tests
         .iter()
         .map(|(package, test)| format!("FAIL [   0.010s] {package} {test}\n"))
         .collect();
-    log.push_str("##[error]Process completed with exit code 100.\n");
-    log
+    let failed = tests.len();
+    format!(
+        "{list}Summary [   1.000s] {} tests run: 7 passed, {failed} failed, 0 skipped\n{list}\
+         ##[error]Process completed with exit code 100.\n",
+        failed + 7
+    )
 }
 
 /// The scope of a change to `paths` that `direct` packages own and `related` ones can feel.

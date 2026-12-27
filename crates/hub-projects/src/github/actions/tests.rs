@@ -1398,6 +1398,32 @@ fn failure_logs_name_the_package_and_test_of_every_runner() {
         read(nextest),
         one("orbit-agent|orbit-agent::bin/orbit-agent macos::scaleset::tests::drains|")
     );
+    // It names them again after its summary, which is all a verbose failure leaves of them in the bounded excerpt.
+    let first = "FAIL [ 0.1s] orbit-hub api::nodes::list\n";
+    let output = "    the fixture answered a request\n".repeat(600);
+    let summary = "Summary [ 1s] 9 tests run: 8 passed (1 slow), 1 failed, 0 skipped\n";
+    let log = brief_excerpt(&format!(
+        "{first}{output}thread 'api::nodes::list' (7) panicked at crates/hub/src/a.rs:1:2:\nboom\n{output}{summary}{first}##[error]exit 100\n"
+    ));
+    assert_eq!(log.matches("FAIL [").count(), 1);
+    assert!(log.find("Summary [") < log.find("FAIL ["));
+    assert_eq!(
+        read(&log),
+        one("orbit-hub|api::nodes::list|crates/hub/src/a.rs")
+    );
+    // Neither a repeated name nor an unread summary stands for another failure.
+    for (counted, rest) in [
+        ("2 failed", "0 skipped"),
+        ("1 failed, 1 timed out", "0 skipped"),
+    ] {
+        let short =
+            format!("{first}Summary [ 1s] 5/9 tests run: 3 passed, {counted}, {rest}\n{first}");
+        assert_eq!(
+            read(&short),
+            (vec!["orbit-hub|api::nodes::list|".into()], false)
+        );
+    }
+    assert!(!read(first).1);
     assert_eq!(
         read("##[error]Process completed with exit code 1.\n"),
         (vec![], false)

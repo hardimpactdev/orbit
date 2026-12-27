@@ -59,7 +59,9 @@ struct Reader {
     short: bool,
     outage: bool,
     misconfigured: bool,
-    nextest: bool,
+    /// The tests nextest names as failed, before and after its summary, and how many the summaries count.
+    nextest: BTreeSet<(String, String)>,
+    nextest_counted: Option<usize>,
     /// libtest names since the last `test result`, then those that wait for Cargo to name their package.
     names: BTreeSet<String>,
     unnamed: BTreeSet<String>,
@@ -351,15 +353,22 @@ impl Reader {
                 } else {
                     format!("{binary} {}", test.trim())
                 };
-                self.nextest = true;
                 self.add(package, &identity, None);
+                self.nextest
+                    .insert((package.to_owned(), bounded(&identity)));
             }
             return true;
         }
-        if text.starts_with("Summary [") && text.contains(" run: ") {
-            let counted = count(text, " failed") + count(text, " timed out");
-            self.nextest = true;
-            self.short |= self.found.len() < counted;
+        // `Summary [   1.0s] 5/9 tests run: 2 passed (1 slow), 2 failed, 1 timed out, 0 skipped`, then the failures again.
+        if text.starts_with("Summary [")
+            && let Some((_, results)) = text.split_once(" run: ")
+        {
+            let failed: usize = results
+                .split(", ")
+                .filter(|result| result.contains(" failed") || result.contains(" timed out"))
+                .filter_map(|result| result.split(' ').next()?.parse::<usize>().ok())
+                .sum();
+            self.nextest_counted = Some(self.nextest_counted.unwrap_or(0) + failed);
             return true;
         }
         false
@@ -580,7 +589,11 @@ impl Reader {
     fn finish(mut self) -> Failures {
         if !self.runner.targets.is_empty() {
             self.finish_runner();
-        } else if self.nextest {
+        } else if !self.nextest.is_empty() || self.nextest_counted.is_some() {
+            // Every run ends with its summary, so failures without one are not known to be all of them.
+            self.short |= self
+                .nextest_counted
+                .is_none_or(|counted| self.nextest.len() < counted);
             // Each failed test's own output repeats it in libtest's words, without its package.
             self.unnamed.clear();
             self.names.clear();
