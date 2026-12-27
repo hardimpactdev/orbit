@@ -655,7 +655,7 @@ test("prune removes superseded, expired, abandoned and retired templates but nev
 });
 
 test("a lane always tears down, resets between proofs and fails closed", async () => {
-  const first: Lane = { name: "control-4", topology: "control", slot: 4, proofs: catalog.control.filter((p) => p.test.startsWith("node/")) };
+  const first: Lane = { name: "control-4", topology: "control", slot: 4, proofs: catalog.control.filter((p) => ["node/converge", "node/lifecycle"].includes(p.test)) };
   const run = async (fail?: string) => {
     const calls: string[] = [];
     const lane = await runLane(first, async (phase, args) => {
@@ -731,7 +731,7 @@ test("a run selects proofs by topology, world and name", () => {
   expect(["a", "b", "c"].flatMap((name) => picked("--world", name)).toSorted()).toEqual(all.toSorted());
   expect(picked("--only", "vpn/lifecycle")).toEqual(["vpn/lifecycle"]);
   expect(picked("--only", "transfer-,vpn").toSorted()).toEqual(["instance/transfer-dev", "instance/transfer-prod", "vpn/lifecycle"]);
-  expect(picked("--world", "a", "--only", "node/")).toEqual(["node/converge", "node/lifecycle"]);
+  expect(picked("--world", "a", "--only", "node/")).toEqual(["node/converge", "node/add", "node/lifecycle"]);
   expect(() => parseRun(["--world", "b", "--only", "vpn"])).toThrow('no proof matches "vpn"');
   expect(() => parseRun(["--only", "vpn,nope"])).toThrow('no proof matches "nope"');
   for (const bad of [

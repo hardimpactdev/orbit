@@ -149,8 +149,10 @@ impl Run {
         let mut report = Vec::with_capacity(steps.len());
         for step in steps {
             let what = describe(step);
+            let started = Instant::now();
             let changed = self.step(step).map_err(|err| err.in_phase(&what))?;
-            tracing::info!(step = %what, changed, "role step");
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            tracing::info!(step = %what, changed, elapsed_ms, "role step");
             report.push(json!({"step": what, "changed": changed}));
         }
         Ok(report)

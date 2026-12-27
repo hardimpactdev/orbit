@@ -117,20 +117,24 @@ sequenceDiagram
         %%> - on first enrollment, requires a presence put within the last 15 seconds. After a restart where check-in is already recorded, the role order can resume before the live presence view catches up.
         GW->>B: Publish role.add order<br/>orbit.agent.{node}.orders
         %%> What it does:
-        %%> - publishes a sealed JetStream `Order` (`role.add`, 30-minute timeout per role, carrying non-empty node `settings`) with step-keyed order ID `<operation>.role.add.<role>` (following `<operation>.<kind>.<step>`)
+        %%> - publishes a sealed JetStream `Order` (`role.add`, 30-minute timeout per role) with step-keyed order ID `<operation>.role.add.<role>` (following `<operation>.<kind>.<step>`)
+        %%> - the order carries the node's role `settings`, its PKI when it serves sites, for an app role the PHP and Bun runtime set and the approved provider CLIs, for `app-dev` the active `mail-dev` holder, for `nats` the broker config and for `dns` the verified `orbit-dns` build
         %%> - on resume, already `active` roles are skipped; an in-flight role install re-attaches under its own ID and later roles receive their own IDs
         B->>N: Pull role.add order
-        Note over N: Install role software<br/>OS check · idempotent steps · digest
+        Note over N: Install role software<br/>OS check · idempotent steps · Instance image · digest
         %%> What it does:
         %%> - checks `/etc/os-release` first on every host-mutating role (`role.os_unsupported` if not Ubuntu 26.04 `resolute`)
-        %%> - runs idempotent steps to install what the role needs (`app-dev`: Incus container host with ZFS child-dataset pool `<parent>/<pool>` or nested btrfs pool, ZFS ARC cap, standalone `orbit-proxy.service` egress proxy as `orbit-proxy`, IPv4/MAC NIC filtering behind default-reject guard ACL, Caddy with loopback HTTP forwarding when `caddy_http_port != 80`, shared runtime; `app-prod`: Incus container host, egress proxy, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy and the Reverb container; `mail-dev`: Caddy and the fleet's Mailpit; `vpn`: no package; `dns`: records the role and starts nothing, since enrollment sends no `orbit-dns` build, so the agent keeps serving private DNS on port 53 until `node:converge` hands the port to `orbit-dns.service`; `ingress`: Caddy; `gateway`: no extra node software)
-        %%> - sends JetStream progress acks while running, writes the step plan digest to the role mark after success, and journals the result
+        %%> - runs idempotent steps to install what the role needs (`app-dev`: Incus container host with ZFS child-dataset pool `<parent>/<pool>` or nested btrfs pool, ZFS ARC cap, standalone `orbit-proxy.service` egress proxy as `orbit-proxy`, IPv4/MAC NIC filtering behind default-reject guard ACL, Caddy with loopback HTTP forwarding when `caddy_http_port != 80`, shared runtime; `app-prod`: Incus container host, egress proxy, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy and the Reverb container; `mail-dev`: Caddy and the fleet's Mailpit; `vpn`: no package; `dns`: stages the verified `orbit-dns` build from the order, and `orbit-dns.service` starts with the first zone; without a build only the role is recorded, until `node:converge` brings one. The agent itself never serves port 53; `ingress`: Caddy; `gateway`: no extra node software)
+        %%> - ends an app role with its Instance image: a build container from the stock Ubuntu image runs the image's recipe through the node's egress proxy, stops and is published, compressed with `zstd`, into the node's own Incus as `orbit-instance-<12 hex>`, which the alias `orbit-instance` then names. A recipe that already has its image builds nothing. The image never leaves the node
+        %%> - sends JetStream progress acks while running, writes the step plan digest to the role mark after success, syncs the node's firewall with the role's ports, removes an app role's leftover runtime downloads, and journals the result
         N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
         B-->>GW: Deliver receipt
         Note over GW: Record role status<br/>active or failed
         %%> Result:
         %%> - for `websocket`, configures the Instance listener (`websocket.listener`) after `role.add` succeeds, before marking the role active
-        %%> - marks the role `active` only when every step succeeded (for `websocket`, listener setup too), or `failed` on error and stops applying further roles
+        %%> - for `app-dev` and `app-prod`, which make the Instance bridge, binds an active websocket listener and the node's active database servers to the bridge before marking the role active (`bridge` in the role's outcome)
+        %%> - for `mail-dev`, publishes the private Route `mailpit.<suffix>` on the node before marking the role active
+        %%> - marks the role `active` only when every step succeeded (for `websocket`, `mail-dev` and the app roles, the work above too), or `failed` on error and stops applying further roles
       end
     end
     opt VPN hub is converged (and not the serving host)

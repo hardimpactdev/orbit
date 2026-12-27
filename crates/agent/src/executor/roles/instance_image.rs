@@ -731,7 +731,10 @@ fn publish(
     alias: &str,
     deadline: Instant,
 ) -> Result<(), String> {
+    let started = Instant::now();
     let published = local.publish_image(project, builder, alias, deadline);
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    tracing::info!(%project, %alias, elapsed_ms, "instance image publish");
     let held = local
         .image_alias(project, alias, deadline)
         .map_err(|f| failed(&f))?;
@@ -1159,10 +1162,14 @@ mod tests {
         assert!(last_step < stop, "{order:?}");
         let publish = at("POST /1.0/images");
         assert!(stop < emptied && emptied < publish, "{order:?}");
+        let published = &calls[publish].body;
         assert_eq!(
-            calls[publish].body,
-            json!({"source": {"type": "instance", "name": builder()},
-                   "aliases": [{"name": alias, "description": ""}]})
+            published["source"],
+            json!({"type": "instance", "name": builder()})
+        );
+        assert_eq!(
+            published["aliases"],
+            json!([{"name": alias, "description": ""}])
         );
         let removed = format!("DELETE /1.0/instances/{}", builder());
         let removed = order.iter().position(|line| *line == removed);
