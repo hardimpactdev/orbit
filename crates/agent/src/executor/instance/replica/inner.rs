@@ -563,10 +563,6 @@ mod tests {
             "/1.0/storage-pools/pool",
             json!({"name":"pool","driver":"zfs","config":{}}),
         );
-        fake.insert(
-            "/1.0/storage-pools/pool/resources",
-            json!({"space":{"total":500_u64 << 30,"used":100_u64 << 30}}),
-        );
         let stage = Stage::new(&store, &p, Side::Source).unwrap();
         let live = stage.path("inner-1");
         let mut config = stage.geometry.clone();
