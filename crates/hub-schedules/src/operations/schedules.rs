@@ -280,7 +280,8 @@ pub async fn run(state: AppState, id: String) -> JobResult {
 
 /// Sends the timer or run action `kind`. A production release may hold no units of the Schedule because it left them out.
 /// The node then answers `schedule.not_found` and has changed nothing: a timer that is not there is off, and an enable or
-/// a run installs the units first.
+/// a run installs the units first. A run leaves the timer off, whatever state is recorded: only an enable or a release
+/// starts it.
 async fn act(state: &AppState, id: &str, kind: &str) -> JobResult {
     let s = load(id).await?;
     let i = instance_of(&s).await?;
@@ -292,7 +293,16 @@ async fn act(state: &AppState, id: &str, kind: &str) -> JobResult {
         return sent;
     }
     match kind {
-        action::SCHEDULE_DISABLE => Ok(json!({"enabled": false, "active": false})),
+        // As the node answers a disable, with the names its units would have.
+        action::SCHEDULE_DISABLE => {
+            let unit = format!("{}-schedule-{}", state.name_prefix, s.id);
+            Ok(json!({
+                "service": format!("{unit}.service"),
+                "timer": format!("{unit}.timer"),
+                "enabled": false,
+                "active": false,
+            }))
+        }
         action::SCHEDULE_ENABLE => {
             let enabled = Schedule {
                 desired_timer_state: desired::ENABLED.into(),
@@ -301,14 +311,8 @@ async fn act(state: &AppState, id: &str, kind: &str) -> JobResult {
             install(state, &enabled).await
         }
         action::SCHEDULE_RUN => {
-            // A run by hand never turns on the timer of a Schedule that does not belong here.
-            let timer = if installable(&s, &i).await.map_err(db_err)? {
-                s.desired_timer_state.clone()
-            } else {
-                desired::DISABLED.into()
-            };
             let installed = Schedule {
-                desired_timer_state: timer,
+                desired_timer_state: desired::DISABLED.into(),
                 ..s
             };
             install(state, &installed).await?;

@@ -794,6 +794,109 @@ async fn a_release_leaves_out_schedules_whose_template_left_production(app: Appl
     }
 }
 
+/// [`release_agent`] on a node that keeps its Schedules' timers: a release replaces them, and `logs` answers
+/// `timer on` or `timer off` and how often the service was started.
+fn release_agent_with_timers() -> Application {
+    crate::app::testing_with(|state| {
+        let units = std::sync::Mutex::new(std::collections::HashMap::<String, (bool, u32)>::new());
+        let agent = Agent::new(move |kind, params| {
+            let mut units = units.lock().unwrap();
+            let unit = |params: &Value| {
+                let id = params["schedule_id"].as_str().unwrap().to_owned();
+                (id, (params["desired"] == "enabled", 0))
+            };
+            if let Some(released) = params["schedules"].as_array() {
+                *units = released.iter().map(unit).collect();
+            }
+            if kind == action::SCHEDULE_CREATE {
+                units.extend([unit(params)]);
+                return Ok(json!({}));
+            }
+            let Some(id) = params["schedule_id"].as_str() else {
+                return answer(kind, params);
+            };
+            let Some((on, starts)) = units.get_mut(id) else {
+                return Err(orbit_proto::ActionError::coded(
+                    "schedule.not_found",
+                    "no units",
+                ));
+            };
+            match kind {
+                action::SCHEDULE_ENABLE => *on = true,
+                action::SCHEDULE_DISABLE => *on = false,
+                action::SCHEDULE_RUN => *starts += 1,
+                _ => {}
+            }
+            let timer = if *on { "on" } else { "off" };
+            Ok(
+                json!({"unit": "u", "output": format!("timer {timer}, {starts} runs"), "truncated": false}),
+            )
+        });
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// A run by hand of a Schedule that a release left out never starts its timer again, also when the timer is recorded as
+/// enabled and the Project schedule names `production` again. An enable does.
+#[laravel::test(app = release_agent_with_timers)]
+async fn a_run_after_a_scope_edit_leaves_the_timer_off(app: Application) {
+    let s = state(&app).await;
+    nodes(&s.bus.agent().unwrap().clone()).await;
+    let id = production(true).await;
+    let url = "/api/v1/projects/shop/schedules";
+    let template = |environment: &str| {
+        Some(json!({"name": "report", "environments": [environment],
+            "spec": {"command": "true", "calendar": "daily", "timeout_seconds": 60}}))
+    };
+    let (status, created) = call(&s, Method::POST, url, template("production")).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let copy = Schedule {
+        project_schedule_id: Some(created["data"]["id"].as_str().unwrap().into()),
+        ..schedule(id, "report")
+    };
+    sdb::save(&copy).await.unwrap();
+    let path = format!("/api/v1/schedules/{}", copy.id);
+    let rescope = async |environment: &str| {
+        let uri = format!("{url}/report");
+        let (status, res) = call(&s, Method::PUT, &uri, template(environment)).await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+    };
+    let act = async |verb: &str| {
+        let (status, op) = call(&s, Method::POST, &format!("{path}/{verb}"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        let done = finished(&s, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{verb}: {done}");
+    };
+    let on_node = async || {
+        let (_, body) = call(&s, Method::GET, &format!("{path}/logs"), None).await;
+        body["data"]["output"]
+            .as_str()
+            .or(body["error"]["code"].as_str())
+            .unwrap()
+            .to_owned()
+    };
+    let recorded = async || {
+        let stored = sdb::get(&copy.id).await.unwrap().unwrap();
+        stored.desired_timer_state
+    };
+
+    deploy(&s, id, &"4".repeat(40)).await;
+    assert_eq!(on_node().await, "timer on, 0 runs");
+    rescope("development").await;
+    deploy(&s, id, &"5".repeat(40)).await;
+    assert_eq!(on_node().await, "schedule.not_found");
+    rescope("production").await;
+
+    act("run").await;
+    assert_eq!(on_node().await, "timer off, 1 runs");
+    assert_eq!(recorded().await, sdb::desired::ENABLED);
+    act("enable").await;
+    assert_eq!(on_node().await, "timer on, 1 runs");
+    assert_eq!(recorded().await, sdb::desired::ENABLED);
+}
+
 /// `restart_on_deploy` is accepted on Project processes (including production), kept through
 /// planning, accepted on `process:create` and `process:update`, omitted from agent `process.create`
 /// params, and honored by production `env:sync` (skipping `restart_on_deploy: false`).

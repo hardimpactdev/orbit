@@ -934,11 +934,28 @@ async fn a_schedule_left_out_of_a_release_is_enabled_by_itself(app: Application)
         assert_eq!(status, StatusCode::ACCEPTED, "{verb}: {op}");
         let done = crate::api::tests::finished(&s, op["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{verb}: {done}");
+        done["result"].clone()
     };
+    let agent = s.bus.agent().unwrap();
 
     // While the Project schedule is disabled, a run by hand works and leaves the timer off.
-    act("disable").await;
-    assert_eq!(on_node(&s, &id).await, not_installed());
+    // A disable answers as the node does where the units are, and installs nothing.
+    for _ in 0..2 {
+        assert_eq!(
+            act("disable").await,
+            json!({"schedule_id": id, "timer": {
+                "service": format!("orbit-schedule-{id}.service"),
+                "timer": format!("orbit-schedule-{id}.timer"),
+                "enabled": false,
+                "active": false,
+            }})
+        );
+        assert_eq!(on_node(&s, &id).await, not_installed());
+    }
+    let sent: Vec<_> = agent.runs().into_iter().map(|run| run.kind).collect();
+    for kind in ["schedule.create", "schedule.enable", "schedule.run"] {
+        assert!(!sent.iter().any(|sent| sent == kind), "{sent:?}");
+    }
     let (status, refused) = post(&s, &format!("{S}/{id}/enable"), None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(code(&refused), "schedule.project_schedule_inactive");
@@ -956,9 +973,10 @@ async fn a_schedule_left_out_of_a_release_is_enabled_by_itself(app: Application)
     assert_eq!(on_node(&s, &id).await, timer_is("on"));
     assert_eq!(on_node(&s, &sibling).await, not_installed());
     assert_eq!(recorded(&sibling).await, off());
-    // A run brings the units back with the timer as recorded.
-    leave_out_units(&s, i, &id).await;
-    act("run").await;
-    assert_eq!(on_node(&s, &id).await, timer_is("on"));
+    // Where the units are, a disable passes on the node's own answer.
+    assert_eq!(
+        act("disable").await["timer"],
+        json!({"enabled": false, "active": false})
+    );
     assert_operations_hold_none_of(&[SECRET]).await;
 }
