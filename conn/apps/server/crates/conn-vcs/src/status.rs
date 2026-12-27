@@ -14,7 +14,7 @@ use conn_contract::{
 
 use crate::{
     error::{VcsError, VcsResult},
-    process::{OnLimit, ProcessError},
+    process::{GitOutput, OnLimit, ProcessError},
     repo::{self, git},
     review::{self, METADATA_MAX_BYTES, UNTRACKED_TOTALS_MAX_BYTES},
 };
@@ -55,6 +55,8 @@ fn is_unborn_stderr(stderr: &str) -> bool {
 struct PorcelainStatus {
     ref_name: Option<String>,
     changed: bool,
+    /// A path has unmerged index entries: a merge, or the like, left a conflict nobody resolved.
+    conflicted: bool,
     paths: Vec<String>,
 }
 
@@ -63,6 +65,7 @@ fn parse_porcelain(output: &str) -> PorcelainStatus {
     let mut status = PorcelainStatus {
         ref_name: None,
         changed: false,
+        conflicted: false,
         paths: Vec::new(),
     };
     let mut records = output.split('\0');
@@ -78,6 +81,7 @@ fn parse_porcelain(output: &str) -> PorcelainStatus {
             continue;
         }
         status.changed = true;
+        status.conflicted |= record.starts_with("u ");
         let skip = match record.as_bytes().first() {
             Some(b'1') => 8,
             Some(b'2') => 9,
@@ -98,13 +102,90 @@ fn parse_porcelain(output: &str) -> PorcelainStatus {
     status
 }
 
-pub async fn local_status(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
-    Box::pin(local_status_inner(cwd)).await
+/// How [`local_status_inner`] reads file names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+    /// For a person: a new folder stands for its files, and text that is not UTF-8 is replaced.
+    Shown,
+    /// For a caller that acts on each name.
+    Exact,
 }
 
-async fn local_status_inner(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
+/// The status read of [`Names::Exact`], with the rules of the check Orbit runs on a delivery
+/// (`crates/git`, `ReadInput::verification`): only the repository's own ignore files hide a file,
+/// not an excludes file from the owner's or the repository's config. Submodule content needs a
+/// run of its own ([`has_changes`]).
+const EXACT_STATUS: [&str; 9] = [
+    "-c",
+    "core.excludesFile=/dev/null",
+    "status",
+    "--porcelain=2",
+    "--branch",
+    "-z",
+    "--no-ahead-behind",
+    "--untracked-files=all",
+    "--no-renames",
+];
+
+impl Names {
+    fn status_args(self) -> &'static [&'static str] {
+        match self {
+            Names::Shown => &[
+                "status",
+                "--porcelain=2",
+                "--branch",
+                "-z",
+                "--no-ahead-behind",
+            ],
+            Names::Exact => &EXACT_STATUS,
+        }
+    }
+
+    fn text(self, out: GitOutput, cwd: &Path) -> VcsResult<String> {
+        match self {
+            Names::Shown => Ok(out.stdout_text()),
+            // The name itself stays out of the error.
+            Names::Exact => String::from_utf8(out.stdout).map_err(|_| {
+                VcsError::invalid(
+                    "GitVcsDriver.statusDetails.names",
+                    &cwd.to_string_lossy(),
+                    "A changed file has a name that is not UTF-8, so it cannot be named exactly.",
+                )
+            }),
+        }
+    }
+}
+
+pub async fn local_status(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
+    let (status, _) = Box::pin(local_status_inner(cwd, Names::Shown)).await?;
+    Ok(status)
+}
+
+/// [`local_status`] with exact names: each untracked file, never only its new folder, and an
+/// error when a name is not UTF-8, as its replacement text would name no file or merge two. Git
+/// still names a nested repository as a folder, with a trailing `/`. The byte limit is the same.
+/// The flag says whether any of them is unmerged: staging one would mark its conflict resolved.
+pub(crate) async fn local_status_every_file(cwd: &Path) -> VcsResult<(VcsStatusLocalResult, bool)> {
+    Box::pin(local_status_inner(cwd, Names::Exact)).await
+}
+
+/// Whether the repository at `cwd` has any change the exact read lists, without naming one. For a
+/// submodule: a status of its parent would run Git inside it with only the parent's guards, so a
+/// parent's read never looks at its content. Run here, the submodule's own config is guarded.
+pub(crate) async fn has_changes(cwd: &Path) -> VcsResult<bool> {
+    let status = git("GitVcsDriver.statusDetails.submodule", cwd, EXACT_STATUS)
+        .max_stdout(METADATA_MAX_BYTES, OnLimit::Truncate)
+        .run()
+        .await?;
+    Ok(status
+        .stdout
+        .split(|byte| *byte == 0)
+        .any(|record| !record.is_empty() && !record.starts_with(b"#")))
+}
+
+async fn local_status_inner(cwd: &Path, names: Names) -> VcsResult<(VcsStatusLocalResult, bool)> {
     if !cwd.is_dir() {
-        return Ok(non_repo_local());
+        return Ok((non_repo_local(), false));
     }
     if let Ok(out) = git(
         "GitVcsDriver.statusDetails.indexPath",
@@ -129,13 +210,7 @@ async fn local_status_inner(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
     let status = git(
         "GitVcsDriver.statusDetails.status",
         cwd,
-        [
-            "status",
-            "--porcelain=2",
-            "--branch",
-            "-z",
-            "--no-ahead-behind",
-        ],
+        names.status_args().iter().copied(),
     )
     .max_stdout(METADATA_MAX_BYTES, OnLimit::Fail)
     .run();
@@ -154,14 +229,14 @@ async fn local_status_inner(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
         repo::Remotes::load(cwd)
     );
     let status = match status {
-        Ok(out) => parse_porcelain(&out.stdout_text()),
+        Ok(out) => parse_porcelain(&names.text(out, cwd)?),
         Err(ProcessError::Exit { stderr, .. }) if is_non_repo_stderr(&stderr) => {
-            return Ok(non_repo_local());
+            return Ok((non_repo_local(), false));
         }
         Err(e) => return Err(e.into()),
     };
     let numstat = match numstat {
-        Ok(out) => review::parse_numstat(&out.stdout_text()),
+        Ok(out) => review::parse_numstat(&names.text(out, cwd)?),
         // No commit yet: one net diff against the empty tree, as upstream does. Staged and unstaged
         // diffs summed would count a line replaced before the first commit twice.
         Err(ProcessError::Exit { stderr, .. }) if is_unborn_stderr(&stderr) => {
@@ -221,7 +296,7 @@ async fn local_status_inner(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
     ))
     .await
     .ok();
-    Ok(VcsStatusLocalResult {
+    let result = VcsStatusLocalResult {
         is_repo: true,
         source_control_provider: None,
         has_primary_remote: remotes.is_ok_and(|r| !r.names.is_empty()),
@@ -235,7 +310,8 @@ async fn local_status_inner(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
             deletions,
         },
         branch_changes,
-    })
+    };
+    Ok((result, status.conflicted))
 }
 
 /// The Changes totals: the working tree, untracked files included, against the merge base.

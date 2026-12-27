@@ -580,6 +580,28 @@ class AgentShellTest(unittest.TestCase):
         self.assertEqual((approval['verdict'], approval['commit'], approval['blocking_findings']),
                          ('approved', candidate_b, []))
 
+    def test_a_handoff_left_open_is_completed_only_by_its_correction(self):
+        rules = [{**rule, 'run': rule['run'].replace('/srv/workspace', str(self.repo))} for rule in rule_set('handoff')]
+        base = self.head()
+
+        def call(text, handoff):
+            _, _, answer = model.decide({'tools': TOOLS, 'messages': [user(relayed(text, handoff=handoff))]}, rules)
+            return answer
+
+        first = call('Implement the requested work.\nPROOF-HANDOFF', FIRST)
+        self.assertEqual((first['rule'], self.wrapped(first['command'])), ('leave', 0))
+        self.assertEqual((self.head(), self.receipts()), (base, {}))
+        self.assertEqual(self.git('status', '--porcelain', '--untracked-files=all'), '?? public/orbit-proof.html')
+        correction = ('Your turn ended with work that is not committed. Your turn also ended without a valid delivery '
+                      f'receipt: no receipt was written under handoff ID {FIRST}. Orbit sends one correction for a '
+                      'handoff, and this is it.\n- "public/orbit-proof.html"\n')
+        second = call(correction, SECOND)
+        self.assertEqual((second['rule'], self.wrapped(second['command'])), ('correct', 0))
+        self.assertEqual(self.git('status', '--porcelain'), '')
+        self.assertEqual(self.git('rev-parse', 'HEAD~1'), base)
+        self.assertEqual({key: value['candidate_commit'] for key, value in self.receipts().items()},
+                         {SECOND: self.head()})
+
 
 class RepairReviewTest(unittest.TestCase):
     """A review rule with a `finding` drives a whole loop: a numbered blocker, then an outcome for each listed ID."""
@@ -666,7 +688,7 @@ class RuleProblemsTest(unittest.TestCase):
 
     def test_every_rule_set_of_a_proof_is_valid(self):
         sets = json.loads(RULE_SETS.read_text())
-        self.assertEqual(set(sets), {'event-path', 'finish', 'models', 'refused', 'forward'})
+        self.assertEqual(set(sets), {'event-path', 'finish', 'handoff', 'models', 'refused', 'forward'})
         for name, rules in sets.items():
             self.assertEqual(model.rule_problems(rules), [], name)
 

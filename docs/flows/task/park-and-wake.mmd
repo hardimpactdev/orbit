@@ -18,23 +18,23 @@ sequenceDiagram
   opt park: the task reached a point where it only waits
     C->>G: Check for idle work<br/>published head · idle attention · Hub startup · node agent back
     %%> What it does:
-    %%> - the extension looks at parking after each step that can leave a task waiting: a publication or republication recorded or failed (see `task/publish-and-merge`), an idle human-attention flag (`check_failed`, `publish_failed`, `review_limit`, `turn_failed`, `missing_receipt`), a merge round refused because its base was already tried, and a wake whose step turned out to have nothing left to do
+    %%> - the extension looks at parking after each step that can leave a task waiting: a publication or republication recorded or failed (see `task/publish-and-merge`), an idle human-attention flag (`check_failed`, `publish_failed`, `review_limit`, `turn_failed`, `missing_receipt`, or `unsaved_work` from a handoff), a merge round refused because its base was already tried, and a wake whose step turned out to have nothing left to do
     %%> - at Hub start, when a node's agent comes back and every 5 minutes, the watchdog checks the Instance, environment and Conn thread without holding the task lock. It flags a missing thread but never fails a turn on an offline or inconclusive probe
     %%> - a live run or unsettled background work stalls after 30 minutes without progress. Conn events, new runs or items, thread updates, usage and Git diff changes reset the timer. When Conn reports `lastWorkProgressAt`, the watchdog also counts new command output, growing output files, changes to durable work and progress in child threads that hold the turn open, even when usage and diff reads fail
     %%> - an accepted turn with no observable progress stalls after 25 minutes. An ended, idle turn missing its final settle stalls 15 minutes after the later of its end and its last progress
     %%> - the first stall keeps the task awake and records one automatic `stalled_turn` retry in `task_retries`. The retry uses `task:start` to resend the prompt and wakes a sleeping Instance first. A second stall flags turn_failed and allows parking if the automated task is idle
     %%> - the probe names the turn's own run. When Conn says exactly that run failed or completed and the thread's work is settled, the watchdog decides it as the lost event would have (see `task/lifecycle`), never from another run of the thread. A run Conn failed, interrupted or cancelled gets no `stalled_turn` retry
-    %%> - an ended turn whose `WorkSettled` the Hub missed is decided as that settle would have been, when Conn reports no live run and either its work settled or a valid receipt under the step's handoff IDs already exists while a leftover background wait keeps the settle open; without such a receipt unsettled work keeps waiting
+    %%> - an ended turn whose `WorkSettled` the Hub missed is decided as that settle would have been, when Conn reports no live run and either its work settled or a valid receipt under the step's handoff IDs already exists while a leftover background wait keeps the settle open. An automated delivery then also needs a clean task branch at the HEAD its receipt names. Otherwise unsettled work keeps waiting
     %%> - when the node comes online or its agent restarts, Orbit reconciles active turns and checks each open task on that node for parking again
     G->>D: Take the task lock and read the task<br/>status · approval · turns · checks · Operations
     alt automated task with no attention flag
       G->>D: Require waiting_for_review on the approved published head<br/>no feedback pending
     else automated task with attention
-      G->>D: Check idle reason · check_failed, publish_failed, review_limit,<br/>turn_failed or missing_receipt
+      G->>D: Check idle reason · check_failed, publish_failed, review_limit,<br/>turn_failed, missing_receipt or handoff unsaved_work
     end
     Note over G: Require an active unmerged task and idle Instance<br/>no question, approval request, wake or pending turn retry
     %%> Checks:
-    %%> - No other attention reason qualifies. The task must be top-level.
+    %%> - No other attention reason qualifies. An `unsaved_work` that a cancel, a completion or a merge flagged keeps the Instance awake. The task must be top-level.
     %%> - its restricted task instance is active, awake and free, with no pending or running wake
     %%> - An accepted turn must be terminal. A pending turn qualifies only when held for review_limit. An unacknowledged dispatch stays awake.
     %%> - no Project check (`tasks.check`) runs, and no publication step (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`) is in flight
@@ -151,11 +151,11 @@ sequenceDiagram
   end
   opt finish: the task ends while its task instance is parked
     C->>G: Pull request merged or closed<br/>task:cancel · task:complete
-    alt merged and parked without a running wake, except a Mac with Project teardown steps
+    alt merged and parked without a running wake at the published commit, except a Mac with Project teardown steps
       G->>D: Use the last park capture<br/>no task wake, slot claim or work read
       %%> What it does:
       %%> - a queued completion drops its pending end and wake request and releases its slot. A running wake finishes normally
-    else cancel, unmerged end or a Mac with teardown steps, unless forced
+    else cancel, unmerged end, unpublished work or a Mac with teardown steps, unless forced
       G-)I: Request one safety wake and resume the end<br/>see task/cancel and task/complete
       G->>I: Read unsaved work before removal<br/>retry failed reads for up to 30 seconds
       %%> What it does:

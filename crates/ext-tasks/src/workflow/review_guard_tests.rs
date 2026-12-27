@@ -7,7 +7,8 @@ use orbit_extension::task_merge::{
 };
 
 use super::tests::{
-    accept, app, finished, insert_task, observation, observe_receipt, project, recovery_of, settled,
+    accept, app, evidence, finished, insert_task, observation, observe_receipt, project,
+    recovery_of, settled,
 };
 use super::*;
 
@@ -1344,6 +1345,7 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
                 id: agent_id,
                 candidate: None,
                 nudged: false,
+                correcting: false,
                 settled: Vec::new(),
                 handoffs: Vec::new(),
                 review_dispatch: None,
@@ -1603,7 +1605,7 @@ async fn task_review_boundary_recovery_fences_unrestricted_reviewer(_app: Applic
         super::tests::observation("old", "late", super::tests::settled("unrestricted", &[]).0);
     assert!(!buffer_pending_observation(task, &old).await.unwrap());
     assert!(
-        prepare(task, &old, SettleReceipts::Read(&Vec::new()))
+        prepare(task, &old, SettleSource::Read(&evidence(&[])))
             .await
             .unwrap()
             .is_none()
@@ -2626,6 +2628,16 @@ async fn clean_update_carries_once(_app: Application) {
         carry::delivered_head(task, next.clone()).await.unwrap(),
         next
     );
+    // So its handoff's proof covers the pushed head too, and nothing else does.
+    assert!(parked_work_published(task).await.unwrap());
+    let kept = store::workflow(task).await.unwrap().unwrap();
+    for proof in [None, Some(approved.clone()), Some(pushed.clone())] {
+        let mut changed = store::workflow(task).await.unwrap().unwrap();
+        changed.only_work = proof;
+        store::save(task, &changed).await.unwrap();
+        assert!(!parked_work_published(task).await.unwrap());
+    }
+    store::save(task, &kept).await.unwrap();
 
     // GitHub shows a head the approval has left. It was proven once, but going back there is no update.
     for old in [&approved, &update, &next] {

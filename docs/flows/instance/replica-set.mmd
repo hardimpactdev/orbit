@@ -51,8 +51,8 @@ sequenceDiagram
           %%> When the source offers separate staging, track and prepare the inner volume during the container pull. Wait for both results and finish the container before requesting the sealed inner offer. Recheck the prepared volume before opening the relay.
           alt Source supports ZFS refresh and volume geometry matches
             S->>S: Refresh a private stage locally without holding up deployment
-            %%> On either Node refuse foreign or attached stages. Replace incomplete or incompatible owned stages and remove any snapshot with the requested name before refresh. On a local GUID mismatch recreate once from scratch.
-            S->>S: Keep only the requested seed and at most one earlier seed, restore to the requested seed and check again
+            %%> On either Node refuse foreign or attached stages and replace incompatible owned stages. Mark the stage incomplete and remove any snapshot with the requested name before refresh. Resume a compatible incomplete source. Rebuild once if listing or pruning its snapshots or refreshing it fails, or on any local refresh GUID mismatch.
+            S->>S: Keep only the requested seed and at most one earlier seed, restore to the requested seed and check again before clearing the marker
             S-->>G: Seal the whole stage offer with its transfer mode
           else Snapshot transfer
             S->>S: If the temporary inner volume is missing, recheck both snapshots and clone and snapshot the inner volume under the source hold
@@ -76,6 +76,7 @@ sequenceDiagram
           %%> Keep the source bridge on the stage. Rebind only the generation during verification. Keep published and previous generations on failure.
         end
         opt Inner volume refresh
+          %%> Replace an incomplete destination stage before receiving. Cloned generations can prevent rollback.
           T->>T: Receive into the private ZFS base marked incomplete
           T->>T: Check the requested seed, clear the marker and clone that named snapshot into a generation without history
         end

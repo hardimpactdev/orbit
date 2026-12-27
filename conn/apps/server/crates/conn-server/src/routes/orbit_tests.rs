@@ -338,6 +338,30 @@ async fn work_lists_unpushed_commits_and_uncommitted_changes() {
     let work = &body["checkouts"][0]["work"];
     assert_eq!(work["uncommitted"]["files"], 1);
     assert_eq!(work["uncommitted"]["paths"], json!(["c.txt"]));
+    assert_eq!(work["state"], "dirty");
+    assert_eq!(work["uncommitted"]["exact"], true);
+
+    // A merge stopped at a conflict is still work, and says that nobody resolved it.
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(&server.root)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(git(&["add", "c.txt"]) && git(&["commit", "-qm", "ours"]));
+    assert!(git(&["checkout", "-q", "-b", "theirs", "HEAD~1"]));
+    std::fs::write(server.root.join("c.txt"), "other\n").unwrap();
+    assert!(git(&["add", "c.txt"]) && git(&["commit", "-qm", "theirs"]));
+    assert!(!git(&["merge", "-q", "@{-1}"]));
+    let (_, body) = server.get("/api/orbit/work", Some(&server.token)).await;
+    assert_eq!(body["state"], "dirty");
+    let work = &body["checkouts"][0]["work"];
+    assert_eq!(work["state"], "conflicted");
+    assert_eq!(work["uncommitted"]["paths"], json!(["c.txt"]));
 }
 
 /// A repository whose one commit is pushed to a bare remote: clean.
