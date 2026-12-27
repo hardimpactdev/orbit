@@ -449,6 +449,8 @@ async fn node_schedules_use_host_placement_and_keep_a_stable_timer_id(app: Appli
     let report = orbit_proto::ScheduleRun {
         instance_id: None,
         schedule_id: first.id.clone(),
+        started_at: None,
+        trigger: None,
         finished_at: Utc::now(),
         status: orbit_proto::ScheduleRunStatus::Success,
         result: "success".into(),
@@ -586,6 +588,8 @@ async fn split_production_instance_schedules_route_to_worker_node(app: Applicati
         serde_json::to_vec(&orbit_proto::ScheduleRun {
             instance_id: Some(inst.id.unsigned_abs()),
             schedule_id: sched.id.clone(),
+            started_at: None,
+            trigger: None,
             finished_at: Utc::now(),
             status: orbit_proto::ScheduleRunStatus::Success,
             result: "success".into(),

@@ -152,6 +152,8 @@ pub struct Paths {
     /// The folder each ended run's record goes in, and this Schedule's record.
     pub runs: String,
     pub run: String,
+    /// The folder a run that goes on keeps its start in ([`runs::starts_folder`]).
+    pub starts: String,
     /// This Schedule's record once the reporter took it ([`runs::held_folder`]).
     pub held: String,
 }
@@ -216,6 +218,7 @@ impl<G: Guest> Target<G> {
             timer_unit,
             runs: self.runs(),
             run: format!("{}/{id}", self.runs()),
+            starts: runs::starts_folder(&self.prefix),
             held: format!("{}/{id}", runs::held_folder(&self.prefix)),
         })
     }
@@ -289,6 +292,40 @@ impl<G: Guest> Target<G> {
         } else {
             Err(failed("reporter"))
         }
+    }
+
+    /// Gives every installed service the current run hooks, so its runs report their start and what started them. The
+    /// command, the timer and a run that goes on stay as they are. Answers whether anything changed.
+    pub fn refresh_hooks(&mut self) -> Result<bool, ScheduleError> {
+        let (uid, gid) = (self.uid, self.gid);
+        let mut replaced = Vec::new();
+        for id in self.installed_ids()? {
+            let paths = self.paths(&id)?;
+            // `schedule.create` refuses a file Orbit did not write; here it stays as it is.
+            let Ok(Some(service)) =
+                self.previous_file(&paths.service, gid, 0o644, &spec::unit_marker(&id))
+            else {
+                continue;
+            };
+            let current = spec::with_current_hooks(&service, &paths, &id);
+            if current != service {
+                self.guest
+                    .write(&paths.service, &current, uid, gid, 0o644)
+                    .map_err(|_| failed("run-hooks"))?;
+                replaced.push((paths.service, service));
+            }
+        }
+        if replaced.is_empty() {
+            return Ok(false);
+        }
+        if self.guest.systemctl(&["daemon-reload"]) {
+            return Ok(true);
+        }
+        // The next converge finds them old, and so reloads.
+        for (path, service) in &replaced {
+            let _ = self.guest.write(path, service, uid, gid, 0o644);
+        }
+        Err(failed("run-hooks"))
     }
 
     fn previous_file(
@@ -714,8 +751,9 @@ fn running_target(
     })
 }
 
-/// Puts the run [`reporter`] in an existing running container that holds Schedules, as `schedule.create` does (node
-/// converge, for containers whose Schedules came before it). Answers whether anything changed.
+/// Puts the run [`reporter`] and the current run hooks in an existing running container that holds Schedules, as
+/// `schedule.create` does (node converge, for containers whose Schedules came before them). Answers whether anything
+/// changed.
 pub fn converge_reporter(prefix: &str, project: &str, name: &str) -> Result<bool, String> {
     let mut target = Target {
         guest: Container {
@@ -736,7 +774,9 @@ pub fn converge_reporter(prefix: &str, project: &str, name: &str) -> Result<bool
     if !has_schedules {
         return Ok(false);
     }
-    target.ensure_reporter().map_err(|error| error.to_string())
+    let reporter = target.ensure_reporter().map_err(|e| e.to_string())?;
+    let hooks = target.refresh_hooks().map_err(|e| e.to_string())?;
+    Ok(reporter || hooks)
 }
 
 /// The timer state verified by the publication or enable operation.

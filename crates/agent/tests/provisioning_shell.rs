@@ -62,6 +62,7 @@ const CALL_SITES: &[(&str, &[&str])] = &[
         &[
             "converge_reporter",
             "ensure_reporter",
+            "refresh_hooks",
             "shared_orbit_directory",
         ],
     ),

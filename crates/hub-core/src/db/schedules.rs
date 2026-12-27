@@ -567,7 +567,7 @@ pub struct ProjectScheduleRun {
     pub operation_id: Option<String>,
     pub task_id: Option<i64>,
     pub workflow_run_id: Option<String>,
-    /// When it was requested; for a run a node reported, when it ended. The history is ordered by it.
+    /// When it was requested; for a run a node reported, when it started. The history is ordered by it.
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -719,10 +719,11 @@ async fn finish_project_schedule(id: &str, status: &str, at: DateTime<Utc>) -> R
     Ok(())
 }
 
-/// Records the ended run that the node of `s` reported, when `s` was recorded from a Project schedule. The report has no
-/// start, so the end stands for it: a report sent again is the same run.
-pub async fn record_reported_run(
+/// Records the ended timer run that the node of `s` reported, when `s` was recorded from a Project schedule. Its start
+/// names it, so a report sent again is the same run.
+pub async fn record_timer_run(
     s: &Schedule,
+    started_at: DateTime<Utc>,
     finished_at: DateTime<Utc>,
     succeeded: bool,
     summary: &str,
@@ -750,8 +751,8 @@ pub async fn record_reported_run(
         operation_id: None,
         task_id: None,
         workflow_run_id: None,
-        created_at: finished_at,
-        started_at: Some(finished_at),
+        created_at: started_at,
+        started_at: Some(started_at),
         finished_at: Some(finished_at),
     })
     .await?;

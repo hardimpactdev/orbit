@@ -17,6 +17,7 @@ struct Guest {
     _dir: tempfile::TempDir,
     runs: PathBuf,
     held: PathBuf,
+    starts: PathBuf,
     queue: PathBuf,
     socket: PathBuf,
     path: String,
@@ -37,6 +38,7 @@ impl Guest {
         Self {
             runs: dir.path().join("runs"),
             held: dir.path().join("held"),
+            starts: dir.path().join("starts"),
             queue: dir.path().join("queue"),
             socket: dir.path().join("reports.sock"),
             path: format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
@@ -44,10 +46,23 @@ impl Guest {
         }
     }
 
+    /// The timer starts a run of Schedule `id`.
+    fn timer_starts(&self, id: &str) {
+        let out = Command::new("/bin/sh")
+            .args(["-c", spec::START_PRE, "sh"])
+            .arg(&self.starts)
+            .arg(id)
+            .env("TRIGGER_UNIT", "a.timer")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
     /// One run of Schedule `id` ends as systemd reports it to `ExecStopPost`.
     fn run_ends(&self, id: &str, result: &str, code: &str, status: &str) {
         let out = Command::new("/bin/sh")
             .args(["-c", spec::STOP_POST, "sh", self.runs.to_str().unwrap(), id])
+            .arg(&self.starts)
             .env("SERVICE_RESULT", result)
             .env("EXIT_CODE", code)
             .env("EXIT_STATUS", status)
@@ -130,6 +145,7 @@ fn instance_9() -> Caller {
 async fn each_ended_run_reaches_the_queue_with_its_status_and_exit_code() {
     let guest = Guest::new();
     let agent = guest.serve(Some(instance_9()));
+    guest.timer_starts(ID);
     guest.run_ends(ID, "success", "exited", "0");
     guest.run_ends(OTHER, "exit-code", "exited", "3");
     guest.report().await;
@@ -137,6 +153,11 @@ async fn each_ended_run_reaches_the_queue_with_its_status_and_exit_code() {
     assert_eq!(queued.len(), 2, "{queued:?}");
     assert_eq!(queued[0].schedule_id, ID);
     assert_eq!(queued[0].instance_id, Some(9));
+    assert_eq!(
+        queued[0].trigger,
+        Some(orbit_proto::ScheduleRunTrigger::Timer)
+    );
+    assert!(queued[0].started_at.unwrap() <= queued[0].finished_at);
     assert_eq!(queued[0].status, ScheduleRunStatus::Success);
     assert_eq!(queued[0].exit_code, Some(0));
     assert_eq!(
@@ -162,7 +183,7 @@ async fn records_wait_in_the_held_folder_until_the_agent_serves() {
     assert!(Guest::names(&guest.runs).is_empty());
     assert_eq!(Guest::names(&guest.held), [ID]);
     assert!(guest.queued().is_empty());
-    // A newer run of the same Schedule replaces the held one: the Hub keeps only the newest.
+    // A newer run of the same Schedule replaces the held one.
     std::thread::sleep(Duration::from_millis(1100));
     guest.run_ends(ID, "success", "exited", "0");
     let agent = guest.serve(Some(instance_9()));

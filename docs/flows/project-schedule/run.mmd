@@ -31,7 +31,7 @@ sequenceDiagram
     else it cannot run now
       Note over G: Name it in unavailable<br/>no run is recorded
       %%> Named with its code when:
-      %%> - the Instance is asleep (`schedule.target_inactive`), is not `active` or has no live release (`schedule.target_unavailable`), or stays busy for 30 seconds (`operation.target_busy`)
+      %%> - the Instance is asleep (`schedule.target_inactive`), is not `active` or has no live release (`schedule.target_unavailable`), stays busy for 30 seconds (`operation.target_busy`), or is on a node that is offline (`schedule.node_unreachable`)
       %%> - the Schedule is not `active` (`schedule.state_invalid`), or the Project schedule does not name the Instance's environment (`schedule.project_schedule_inactive`)
     else admitted
       G->>D: Record the run and its Operation together<br/>project_schedule_runs · operations
@@ -58,4 +58,4 @@ sequenceDiagram
   %%> Result:
   %%> - `succeeded` once the node has started the command, else `failed` or `cancelled` with a redacted `error`. A Hub restart ends it `failed` with `operation.interrupted`
   %%> - moves the Project schedule's `last_run_at` and `last_run_status` forward, never back
-  %%> - the command's own end arrives as a report of the node, a `scheduled` run (`project:schedule:runs`)
+  %%> - the node reports how the command itself ended. That moves the Schedule's `last_run_*` and adds no run

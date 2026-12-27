@@ -18,9 +18,11 @@ description: "List the runs of a Project schedule, newest first."
 | `trigger` | Recorded when | `status` |
 | --- | --- | --- |
 | `manual` | [`project:schedule:run`](/api/project-schedule/run) reaches an Instance. | That of its `schedule.run` Operation (`queued`, `running`, `succeeded`, `failed`, `cancelled`), or `skipped`. |
-| `scheduled` | A node reports that the command ended. | `succeeded` or `failed`, as the command ended. |
+| `scheduled` | A node reports the end of a run that the Schedule's timer started. | `succeeded` or `failed`, as the command ended. |
 
-A node's report holds when the command ended, but not when or by what it was started. A `scheduled` run therefore repeats `finished_at` in `created_at` and `started_at`, and the end of a command started by hand is a `scheduled` run too.
+A `scheduled` run holds when the command started and ended, in whole seconds. It appears once the command has ended. A run started by hand never appears as `scheduled`: a `manual` run ends with its Operation, and the end of its command updates only the `last_run_*` fields of the [Schedule](/api/schedule/show). A run started with [`schedule:run`](/api/schedule/run) is not in this history.
+
+A Schedule installed before Orbit recorded starts joins the history after the next [`node:converge`](/api/node/converge) of its node while the Instance is awake, or with the next release of a production Instance. While `orbit-agent` is not running, a container keeps the newest ended run of each Schedule, so earlier ones of that time are missing.
 
 ## Flow
 

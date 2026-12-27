@@ -15975,7 +15975,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "No Instance can run it now: none has a Schedule recorded from it, or each is asleep, busy, not `active` or without a live release (`schedule.target_unavailable`).",
+            "description": "No Instance can run it now: none has a Schedule recorded from it, or each is asleep, busy, not `active`, on an offline node or without a live release (`schedule.target_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -15997,7 +15997,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Lists the runs of a Project schedule, newest first: `manual` runs that `project:schedule:run` recorded and `scheduled` runs that nodes reported.",
+        "description": "Lists the runs of a Project schedule, newest first: `manual` runs that `project:schedule:run` recorded and `scheduled` runs that the timers of its Schedules started.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -38185,7 +38185,7 @@
               "scheduled",
               "manual"
             ],
-            "description": "`manual` for a run that `project:schedule:run` recorded. `scheduled` for the end of a command that a node reported. A report does not say what started the command, so one started by hand is reported as `scheduled` too."
+            "description": "`manual` for a run that `project:schedule:run` recorded, `scheduled` for a run that a Schedule's timer started and its node reported."
           },
           "scheduled_for": {
             "type": [
@@ -38212,7 +38212,7 @@
               "cancelled",
               "skipped"
             ],
-            "description": "A `manual` run has the status of its `schedule.run` Operation, which ends when the node has started the command. A `scheduled` run is `succeeded` or `failed`, as the command ended. `skipped` runs started nothing.",
+            "description": "A `manual` run has the status of its `schedule.run` Operation, which ends when the node has started the command. How that command ended is the Schedule's `last_run_status`. A `scheduled` run is `succeeded` or `failed`, as the command ended. `skipped` runs started nothing.",
             "example": "succeeded"
           },
           "summary": {
@@ -38271,7 +38271,7 @@
           "created_at": {
             "type": "string",
             "format": "date-time",
-            "description": "When the run was requested, or when a `scheduled` run ended."
+            "description": "When a `manual` run was requested, or when a `scheduled` run started. The history is ordered by it."
           },
           "started_at": {
             "type": [
@@ -38279,7 +38279,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When the Operation started. A node reports only the end, so a `scheduled` run repeats it here."
+            "description": "When the timer started the command, or when the Operation of a `manual` run started. `null` for a run that has not started."
           },
           "finished_at": {
             "type": [
@@ -38287,7 +38287,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When the run ended."
+            "description": "When the command of a `scheduled` run ended, or when the Operation of a `manual` run ended."
           }
         }
       },
@@ -38313,7 +38313,7 @@
           },
           "error_code": {
             "type": "string",
-            "description": "Why it cannot run now: `schedule.target_inactive` (the Instance is asleep), `schedule.target_unavailable` (it is not active, or has no live release), `schedule.state_invalid` (the Schedule is not active), `schedule.project_schedule_inactive` (the Project schedule does not name its environment), or `operation.target_busy`.",
+            "description": "Why it cannot run now: `schedule.target_inactive` (the Instance is asleep), `schedule.target_unavailable` (it is not active, or has no live release), `schedule.node_unreachable` (its node is offline), `schedule.state_invalid` (the Schedule is not active), `schedule.project_schedule_inactive` (the Project schedule does not name its environment), or `operation.target_busy`.",
             "example": "schedule.target_inactive"
           }
         }

@@ -1985,6 +1985,8 @@ async fn project_schedule_run_tools_start_and_list_runs(app: Application) {
         let report = orbit_proto::ScheduleRun {
             instance_id: Some(instance.unsigned_abs()),
             schedule_id: schedule.id.clone(),
+            started_at: DateTime::from_timestamp(end - 50, 0),
+            trigger: Some(orbit_proto::ScheduleRunTrigger::Timer),
             finished_at: DateTime::from_timestamp(end, 0).unwrap(),
             status: orbit_proto::ScheduleRunStatus::Error,
             result: "exit-code".into(),
@@ -2022,6 +2024,8 @@ async fn project_schedule_run_tools_start_and_list_runs(app: Application) {
         ]
     );
     assert!(runs[1]["finished_at"].as_str() > runs[2]["finished_at"].as_str());
+    assert_eq!(runs[2]["started_at"], "2025-12-06T05:45:50Z");
+    assert_eq!(runs[2]["finished_at"], "2025-12-06T05:46:40Z");
     assert!(runs[0]["error"].as_str().unwrap().contains("[REDACTED]"));
     for run in &runs {
         assert_eq!(run["schedule_id"], schedule.id.as_str());

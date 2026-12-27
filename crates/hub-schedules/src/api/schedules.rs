@@ -625,7 +625,7 @@ pub struct ProjectRuns {
 pub struct UnavailableTarget {
     pub schedule_id: String,
     pub instance_id: Option<i64>,
-    /// The code [`run`] refuses with.
+    /// The code [`run`] refuses with, or `schedule.node_unreachable`.
     pub error_code: &'static str,
 }
 
@@ -755,6 +755,13 @@ async fn admit_project_run(
             let i = schedule_instance(instance).await?;
             require_release(&i)?;
             require_named(definition, &s, &i)?;
+        }
+        // The Operation would only fail, and its run would use up the key. `schedule:run` records that Operation.
+        if !state.presence.is_online(&node) {
+            return Err(ApiError::conflict(
+                "schedule.node_unreachable",
+                format!("node {node} is offline"),
+            ));
         }
         let op = record_op(&node, ops::RUN, &s).await?;
         run.operation_id = Some(op.id.to_string());

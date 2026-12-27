@@ -508,6 +508,47 @@ async fn a_manual_run_reaches_the_instances_that_can_take_it(app: Application) {
     assert_eq!(code(&res), "schedule.target_unavailable");
 }
 
+/// An Instance on an offline node takes no run and no key: alone it refuses the request, next to an online one it is
+/// named, and the same key reaches it once the node is back.
+#[laravel::test(app = timer_agent)]
+async fn a_manual_run_leaves_out_an_offline_node(app: Application) {
+    let s = state(&app).await;
+    let (_, [(_, first), (offline, second)]) = fan_out(&s).await;
+    let connect = async |node: &str, online: bool| {
+        let silent = chrono::TimeDelta::minutes(if online { 0 } else { 5 });
+        crate::presence::test_seen(node, "0.1.0", Utc::now() - silent)
+            .await
+            .unwrap();
+    };
+    let key = || Some(json!({"idempotency_key": "outage"}));
+    for node in ["dev", "prod"] {
+        connect(node, false).await;
+    }
+    let (status, res) = post(&s, RUN, key()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "schedule.target_unavailable");
+    assert_eq!(crate::api::tests::operation_count().await, 0);
+    let (_, runs) = call(&s, Method::GET, RUNS, None).await;
+    assert_eq!(runs["data"], json!([]));
+
+    connect("dev", true).await;
+    let (status, res) = post(&s, RUN, key()).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        res["data"]["unavailable"],
+        json!([{"schedule_id": second, "instance_id": offline, "error_code": "schedule.node_unreachable"}])
+    );
+    settle_runs(&s, &res).await;
+
+    connect("prod", true).await;
+    let (_, again) = post(&s, RUN, key()).await;
+    assert_eq!(of(&again, &first)["id"], of(&res, &first)["id"]);
+    assert_eq!(of(&again, &second)["status"], "running");
+    settle_runs(&s, &again).await;
+    assert_eq!(started(&s), 2);
+}
+
 /// `forbid` skips an Instance whose run by hand is still open and links that run's Operation. A Hub restart ends the open
 /// runs, so nothing stays blocked.
 #[laravel::test(app = timer_agent)]

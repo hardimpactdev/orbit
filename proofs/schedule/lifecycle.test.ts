@@ -68,19 +68,20 @@ test(
       // A Project's own Schedules are definitions. They reach an Instance when it is made.
       const slug = "proof-schedules";
       const digest = marker("digest");
+      const nightly = "sleep 2; echo " + digest;
       function definitions() {
         const own = `/projects/${slug}/schedules`;
         project(slug, { type: "laravel-package", root: "." });
         const spec = (command: string, calendar = "daily", timeout_seconds = 300) => ({ command, calendar, timeout_seconds });
         quiet(() => {
           expect(ok("GET", own).data).toEqual([]);
-          const first = ok("POST", own, { name: "nightly-b", environments: ["development"], spec: spec("echo " + digest) }, { status: 201 }).data;
-          expect(first).toMatchObject({ name: "nightly-b", environments: ["development"], spec: { calendar: "daily" } });
+          const first = ok("POST", own, { name: "nightly-b", environments: ["development"], spec: spec(nightly, "*:*:0/10") }, { status: 201 }).data;
+          expect(first).toMatchObject({ name: "nightly-b", environments: ["development"], spec: { calendar: "*:*:0/10" } });
           ok("POST", own, { name: "hourly-a", environments: ["production"], spec: spec("echo production-only", "hourly", 120) }, { status: 201 });
           const list = ok("GET", own).data;
           expect(list.map((s: any) => s.name)).toEqual(["hourly-a", "nightly-b"]);
           for (const s of list) expect(s.spec).not.toHaveProperty("command");
-          expect(ok("GET", own + "/nightly-b").data.spec).toMatchObject({ command: "echo " + digest, calendar: "daily", timeout_seconds: 300 });
+          expect(ok("GET", own + "/nightly-b").data.spec).toMatchObject({ command: nightly, calendar: "*:*:0/10", timeout_seconds: 300 });
           const changed = ok("PUT", own + "/hourly-a", { name: "hourly-a", environments: ["production"], spec: spec("echo updated", "weekly", 600) }).data;
           expect(changed.spec).toMatchObject({ command: "echo updated", calendar: "weekly", timeout_seconds: 600 });
           expect(changed).toMatchObject({ target_kind: "command", enabled: true, concurrency: "forbid" });
@@ -131,37 +132,47 @@ test(
         expect(own).toMatchObject({ name: "nightly-b", status: "active", desired_timer_state: "disabled", instance_id: instance.id });
         expect(own.project_schedule_id).toBeTruthy();
         expect(units(inInstance, own.id)).toMatchObject({ enabled: "disabled", active: "inactive", files: 3 });
-        // Its Project schedule turns the timer on and off again.
-        for (const [verb, enabled, active] of [["enable", "enabled", "active"], ["disable", "disabled", "inactive"]]) {
-          const { timers } = ok("POST", `/projects/${slug}/schedules/nightly-b/${verb}`).data;
-          expect(timers).toMatchObject([{ schedule_id: own.id, instance_id: instance.id, skipped: null }]);
-          await until(`the timer to ${verb}`, 30, () => show(own.id).desired_timer_state === enabled);
-          expect(units(inInstance, own.id)).toMatchObject({ enabled, active });
-        }
-        // It runs by hand with its timer off: once per key, and the node reports the command's own end.
-        const nightly = `/projects/${slug}/schedules/nightly-b`;
-        const runs = () => ok("GET", nightly + "/runs").data;
-        expect(runs()).toEqual([]);
-        const key = { idempotency_key: "proof-run" };
-        const started = ok("POST", nightly + "/run", key).data;
-        expect(started).toMatchObject({ runs: [{ trigger: "manual", schedule_id: own.id }], unavailable: [] });
-        const [{ id: first, operation_id }] = started.runs;
-        await until("the manual run and its report", 30, () => runs().length === 2 && runs().every((r: any) => r.status === "succeeded"));
-        expect(runs().find((r: any) => r.trigger === "manual")).toMatchObject({ id: first, operation_id, error: null });
-        expect(runs().find((r: any) => r.trigger === "scheduled")).toMatchObject({ schedule_id: own.id, operation_id: null });
-        expect(ok("POST", nightly + "/run", key).data.runs).toMatchObject([{ id: first, operation_id }]);
-        expect(runs()).toHaveLength(2);
-        expect(text(nightly + "/runs")).not.toContain(digest);
-        expect(ok("GET", nightly).data.last_run_status).toBe("succeeded");
-        expect(units(inInstance, own.id)).toMatchObject({ enabled: "disabled", active: "inactive" });
-        await run("DELETE", `${path}/${own.id}`, undefined, { kind: "schedule.destroy", node });
-        expect(units(inInstance, own.id).files).toBe(0);
-        script(w, node, "useradd --system --create-home proof-runner");
         // systemd may let a timer wait up to a minute to wake for several at once. Both managers
         // drop that slack, so a run comes when the calendar says. The units stay as they are.
         const exact = "install -d /etc/systemd/system.conf.d; printf '[Manager]\\nDefaultTimerAccuracySec=50ms\\n' >/etc/systemd/system.conf.d/proof.conf; systemctl daemon-reload";
         script(w, node, exact);
         inInstance.sh(exact);
+        // By hand it runs with its timer off: one manual run per key. The command's own end moves the Schedule's last run only.
+        const project = `/projects/${slug}/schedules/nightly-b`;
+        const runs = () => ok("GET", project + "/runs").data;
+        expect(runs()).toEqual([]);
+        const key = { idempotency_key: "proof-run" };
+        const started = ok("POST", project + "/run", key).data;
+        expect(started).toMatchObject({ runs: [{ trigger: "manual", schedule_id: own.id }], unavailable: [] });
+        const [{ id: first, operation_id }] = started.runs;
+        await until("the manual run's command to end", 30, () => show(own.id).last_run_status === "success");
+        expect(runs()).toMatchObject([{ id: first, operation_id, trigger: "manual", status: "succeeded", error: null }]);
+        expect(ok("POST", project + "/run", key).data.runs).toMatchObject([{ id: first, operation_id }]);
+        expect(ok("GET", project).data.last_run_status).toBe("succeeded");
+        expect(units(inInstance, own.id)).toMatchObject({ enabled: "disabled", active: "inactive" });
+        // Its Project schedule turns the timer on and off again. Each run of the timer is one scheduled run.
+        const timed = () => runs().filter((r: any) => r.trigger === "scheduled");
+        for (const [verb, enabled, active] of [["enable", "enabled", "active"], ["disable", "disabled", "inactive"]]) {
+          const { timers } = ok("POST", `${project}/${verb}`).data;
+          expect(timers).toMatchObject([{ schedule_id: own.id, instance_id: instance.id, skipped: null }]);
+          await until(`the timer to ${verb}`, 30, () => show(own.id).desired_timer_state === enabled);
+          expect(units(inInstance, own.id)).toMatchObject({ enabled, active });
+          if (verb === "enable") await until("two timer runs", 40, () => timed().length >= 2);
+        }
+        const service = `${units(inInstance, own.id).unit}.service`;
+        await until("the last timer run to end", 10, () => inInstance.sh(`systemctl is-active ${service} || true`) === "inactive");
+        for (const r of timed()) {
+          expect(r).toMatchObject({ schedule_id: own.id, operation_id: null, status: "succeeded" });
+          const [start, end] = [r.started_at, r.finished_at].map(Date.parse);
+          expect(start % 10000).toBeLessThan(2000);
+          expect(end - start).toBeGreaterThanOrEqual(1000);
+        }
+        expect(new Set(timed().map((r: any) => r.started_at)).size).toBe(timed().length);
+        expect(runs().filter((r: any) => r.trigger === "manual")).toHaveLength(1);
+        expect(text(project + "/runs")).not.toContain(digest);
+        await run("DELETE", `${path}/${own.id}`, undefined, { kind: "schedule.destroy", node });
+        expect(units(inInstance, own.id).files).toBe(0);
+        script(w, node, "useradd --system --create-home proof-runner");
       }
 
       async function lifecycle(place: Place) {

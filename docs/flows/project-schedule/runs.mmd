@@ -12,14 +12,15 @@ sequenceDiagram
   participant D as Database<br/>Hub records
   A->>G: Report an ended command<br/>orbit.agent.{node}.schedule_runs
   %%> What it does:
-  %%> - every command that ends is reported, whatever started it, until the Hub answers `ok`
-  G->>D: Record a scheduled run once<br/>schedules · project_schedule_runs · project_schedules
+  %%> - every command that ends is reported until the Hub answers `ok`, with its start, its end, and whether the timer or a hand started it. The service notes the start and its origin as it starts, so a timer that fires during a run by hand does not claim that run
+  G->>D: Record a timer run once<br/>schedules · project_schedule_runs · project_schedules
   %%> What it does:
-  %%> - moves `last_run_*` of the Schedule forward, as for every Schedule
-  %%> - for a Schedule recorded from a Project schedule, adds a run with `trigger: scheduled`. One run per Schedule and end time, so a report sent again adds none
-  %%> - leaves `manual` runs alone, and moves the Project schedule's `last_run_at` and `last_run_status` forward, never back
+  %%> - moves `last_run_*` of the Schedule forward by the end, as for every Schedule and every run
+  %%> - for a timer run of a Schedule recorded from a Project schedule, adds a run with `trigger: scheduled`. One run per Schedule and start, so a report sent again adds none
+  %%> - a run by hand adds none: `project:schedule:run` recorded it and its Operation ends it. For a timer run, moves the Project schedule's `last_run_at` and `last_run_status` forward, never back
   %%> Dropped:
   %%> - a report of a node that does not host the Schedule, or of a Schedule being removed
+  %%> - from the history only: a report without a start, from a service that no node converge or release has given the start hook yet
   C->>G: project:schedule:runs<br/>GET /api/v1/projects/{project}/schedules/{schedule}/runs
   %%> Request:
   %%> - `GET /api/v1/projects/{project}/schedules/{schedule}/runs`
