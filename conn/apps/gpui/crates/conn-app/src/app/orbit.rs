@@ -7,6 +7,9 @@ use crate::orbit_sync::{ProfileFetchDone, ProfileRequest, ProfileTrigger};
 
 /// How often the Hub's `project-sync` snapshot is read again between other triggers.
 const PROJECT_SYNC_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long the app waits after a read of the fleet failed. It doubles each time, up to [`FLEET_RETRY_MAX`].
+const FLEET_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+const FLEET_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl ConnMacApp {
     /// Listens to app-wide Orbit Hub notices (`FleetChanged`, `ProfileChanged`) so Nodes,
@@ -226,45 +229,66 @@ impl ConnMacApp {
         self.orbit.fleet_generation += 1;
         let generation = self.orbit.fleet_generation;
         let local_node = self.orbit.node.as_ref().map(|n| n.name.clone());
-        self.refresh_orbit_nodes(client.clone(), generation, cx);
-        cx.spawn(async move |this, cx| {
-            let task = crate::live::RT
-                .spawn(async move { client.list_fleet(local_node.as_deref()).await });
-            if let Ok(Ok(fleet)) = task.await {
-                let _ = this.update(cx, |app, cx| {
-                    // A slower, older response must not restore a stopped VM.
-                    if app.orbit.fleet_generation != generation {
-                        return;
-                    }
-                    app.orbit.apply_fleet(fleet);
-                    app.sync_linked_environments(cx);
-                    app.refresh_settings_orbit_info(cx);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        Self::refresh_orbit_nodes(client.clone(), generation, cx);
+        let read = move || {
+            let (client, local_node) = (client.clone(), local_node.clone());
+            async move { client.list_fleet(local_node.as_deref()).await }
+        };
+        Self::read_fleet(generation, read, cx, |app, fleet, cx| {
+            app.orbit.apply_fleet(fleet);
+            app.sync_linked_environments(cx);
+            app.refresh_settings_orbit_info(cx);
+            cx.notify();
+        });
     }
 
     /// Reads the node registry by itself, for the Macs Devices shows: an outage of the Instance or Project registries says
     /// nothing about a Mac and must not hold back what the nodes report.
     fn refresh_orbit_nodes(
-        &self,
         client: conn_desktop::orbit::OrbitFleetClient,
         generation: u64,
         cx: &mut Context<'_, Self>,
     ) {
+        let read = move || {
+            let client = client.clone();
+            async move { client.list_nodes(None).await }
+        };
+        Self::read_fleet(generation, read, cx, |app, nodes, cx| {
+            app.orbit.apply_nodes(nodes.registry_nodes);
+            app.sync_device_fleet(cx);
+        });
+    }
+
+    /// Runs `read` until the Hub answers it, and applies the answer. The notice that asked for it does not come again. A newer
+    /// refresh takes over: a slower, older response must not restore a stopped VM.
+    fn read_fleet<T, E, F>(
+        generation: u64,
+        read: impl Fn() -> F + 'static,
+        cx: &mut Context<'_, Self>,
+        apply: impl FnOnce(&mut Self, T, &mut Context<'_, Self>) + 'static,
+    ) where
+        T: Send + 'static,
+        E: Send + 'static,
+        F: Future<Output = Result<T, E>> + Send + 'static,
+    {
         cx.spawn(async move |this, cx| {
-            let task = crate::live::RT.spawn(async move { client.list_nodes(None).await });
-            if let Ok(Ok(nodes)) = task.await {
-                let _ = this.update(cx, |app, cx| {
-                    if app.orbit.fleet_generation != generation {
-                        return;
-                    }
-                    app.orbit.apply_nodes(nodes.registry_nodes);
-                    app.sync_device_fleet(cx);
-                });
-            }
+            let mut wait = FLEET_RETRY;
+            let answer = loop {
+                if let Ok(Ok(answer)) = crate::live::RT.spawn(read()).await {
+                    break answer;
+                }
+                cx.background_executor().timer(wait).await;
+                wait = (wait * 2).min(FLEET_RETRY_MAX);
+                let current = this.update(cx, |app, _| app.orbit.fleet_generation == generation);
+                if !matches!(current, Ok(true)) {
+                    return;
+                }
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.orbit.fleet_generation == generation {
+                    apply(app, answer, cx);
+                }
+            });
         })
         .detach();
     }

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use orbit_bus_client::link::{self, Link, Receiver, Sender};
 use orbit_bus_client::proto::control::{Auth, FromBus, Hello, Welcome};
@@ -183,6 +184,8 @@ struct Hub {
     bus: Mutex<Value>,
     lifetime: Duration,
     tickets: Mutex<u32>,
+    /// It is on the bus, but does not answer yet.
+    starting: AtomicBool,
 }
 
 impl Hub {
@@ -191,6 +194,7 @@ impl Hub {
             bus: Mutex::new(bus),
             lifetime,
             tickets: Mutex::new(0),
+            starting: AtomicBool::new(false),
         })
     }
 }
@@ -198,6 +202,14 @@ impl Hub {
 impl HubTransport for Hub {
     fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         assert!(request.root && request.body.is_none());
+        if self.starting.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                Ok(HubResponse {
+                    status: 503,
+                    body: String::new(),
+                })
+            });
+        }
         let data = match (request.method, request.path.as_str()) {
             (HubMethod::Get, "/realtime") => self.bus.lock().unwrap().clone(),
             (HubMethod::Post, "/realtime/auth") => {
@@ -318,6 +330,23 @@ async fn a_notice_reads_one_thing_again_and_a_gap_everything() {
     app.reads_everything().await;
     let joined = bus.seen.lock().unwrap().joined.clone();
     assert_eq!(joined, [b"ticket-1", b"ticket-1"], "one ticket was enough");
+}
+
+/// A Hub that restarts is on the bus before it answers. The app asks for everything only when it can get it.
+#[tokio::test]
+async fn a_gap_waits_until_the_hub_answers() {
+    let fleet = Fleet::new();
+    let bus = fleet.bus();
+    let hub = Hub::new(config(&fleet, &bus), LONG);
+    let mut app = App::start(Arc::clone(&hub));
+    app.reads_everything().await;
+
+    hub.starting.store(true, Ordering::SeqCst);
+    bus.order(Order::Hub(online(2)));
+    app.stays_quiet().await;
+    hub.starting.store(false, Ordering::SeqCst);
+    app.reads_everything().await;
+    app.stays_quiet().await;
 }
 
 #[tokio::test]

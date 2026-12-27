@@ -329,7 +329,7 @@ impl Listener {
                             self.hand_on(Heard::Notice(notice)).await;
                         }
                     }
-                    Ok(Event::Item(Delivery::Missed(_))) => self.hand_on(Heard::Gap).await,
+                    Ok(Event::Item(Delivery::Missed(_))) => self.gap().await,
                     Ok(Event::Interrupted) => self.caught_up(client).await,
                     Ok(Event::Current) => {}
                     Err(_) => return,
@@ -340,7 +340,7 @@ impl Listener {
                     let online = *hub.borrow_and_update() != HubPresence::Offline;
                     let live = *self.status.borrow() == TasksLiveStatus::Live;
                     if online && live {
-                        self.hand_on(Heard::Gap).await;
+                        self.gap().await;
                     }
                 }
             }
@@ -352,8 +352,17 @@ impl Listener {
         // It may be lost again already. Then the next one counts.
         if client.status().borrow().connected.is_some() {
             self.set_status(TasksLiveStatus::Live);
-            self.hand_on(Heard::Gap).await;
+            self.gap().await;
         }
+    }
+
+    /// Everything has to be read again, once the Hub answers: one that starts is on the bus well before that, and what it
+    /// says meanwhile waits here.
+    async fn gap(&self) {
+        while self.get_config().await.is_none() {
+            sleep(self.pace.retry).await;
+        }
+        self.hand_on(Heard::Gap).await;
     }
 
     /// Shows that the app polls while it has no connection.

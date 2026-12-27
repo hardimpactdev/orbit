@@ -170,6 +170,51 @@ fn hub_host_excludes_local_mac_once_known_but_keeps_its_vm(cx: &mut TestAppConte
     }
 }
 
+/// The notice that the Hub is back can come before the Hub answers, and it does not come again.
+#[gpui_kit::test]
+fn a_fleet_read_that_fails_is_read_again_until_the_hub_answers(cx: &mut TestAppContext) {
+    struct Starting(std::sync::atomic::AtomicBool);
+    impl HubTransport for Starting {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                return Box::pin(async {
+                    Ok(HubResponse {
+                        status: 503,
+                        body: String::new(),
+                    })
+                });
+            }
+            Hub.send(request)
+        }
+    }
+
+    cx.executor().allow_parking();
+    let (window, app) = mount_app(cx);
+    let hub = Arc::new(Starting(true.into()));
+    let (events, rx) = tokio::sync::broadcast::channel(4);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.follow_fleet_for_test(OrbitFleetClient::new(hub.clone()), rx, cx);
+            app.select_right_panel_tab(RightPanelTab::Device, cx);
+        })
+    });
+    events
+        .send(conn_desktop::orbit::OrbitRealtimeEvent::FleetChanged)
+        .unwrap();
+    let quiet = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < quiet {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!labelled(cx, window, "Open mini screen"));
+
+    hub.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    wait_until(cx, |cx| labelled(cx, window, "Open mini screen"));
+}
+
 #[gpui_kit::test]
 fn hub_host_device_row_needs_no_connection_or_vm_and_coexists_with_both(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
