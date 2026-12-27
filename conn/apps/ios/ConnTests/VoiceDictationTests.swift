@@ -138,6 +138,146 @@ final class VoiceDictationTests: XCTestCase {
         XCTAssertEqual(DictationInsertion.insert("  ", into: "ab", at: 1..<1).text, "ab")
     }
 
+    // MARK: Recording through locks and interruptions
+
+    /// One recording across lock and unlock keeps every phrase in order, in the draft it began in,
+    /// and its timer and final length count captured audio only.
+    @MainActor
+    func testRecordingSurvivesBackgroundAndReturnWithCapturedDuration() async throws {
+        for engine in [VoiceEngine.device, .operator] {
+            for key in [ComposerDraftKey.thread("t"), .new(project: nil, prompt: "")] {
+                let rig = DictationRig(engine)
+                let store = CoreStore(scope: "test-" + UUID().uuidString, deferOrbit: true)
+                let draft = store.composerDraft(key, initialText: "")
+                rig.controller.start()
+                try await rig.wait { rig.microphone.isRunning }
+                rig.microphone.speak(1, seconds: 1.5)
+                store.handleScenePhase(.inactive)
+                store.handleScenePhase(.background)
+                rig.microphone.speak(2, seconds: 60)
+                XCTAssertEqual(rig.controller.phase, .recording)
+                store.handleScenePhase(.inactive)
+                store.handleScenePhase(.active)
+                rig.microphone.speak(3, seconds: 2)
+                XCTAssertEqual(rig.controller.elapsed, "1:03", "\(engine)")
+                // Time passes without audio: the timer stands still.
+                try await Task.sleep(for: .milliseconds(1100))
+                XCTAssertEqual(rig.controller.elapsed, "1:03", "\(engine)")
+                XCTAssertEqual(rig.microphone.opens, 1)
+
+                XCTAssertTrue(store.composerDraft(key, initialText: "") === draft)
+                rig.controller.finish { draft.text += $0 }
+                try await rig.wait { rig.controller.phase == .idle }
+                XCTAssertEqual(draft.text, "one two three", "\(engine)")
+                XCTAssertEqual(rig.controller.recordedSeconds, 63.5, accuracy: 0.0001)
+                XCTAssertEqual(rig.stream.stoppedAt, engine == .operator ? 63.5 * 16_000 : nil)
+                XCTAssertEqual(rig.microphone.opens, 1)
+            }
+        }
+    }
+
+    @MainActor
+    func testFinishAndCancelPreventLateRecovery() async throws {
+        let store = CoreStore(scope: "test-" + UUID().uuidString, deferOrbit: true)
+        for engine in [VoiceEngine.device, .operator] {
+            for finishes in [true, false] {
+                let before = Self.recordings()
+                let rig = DictationRig(engine)
+                var text = "a cat"
+                var sends = 0
+                rig.controller.start()
+                try await rig.wait { rig.microphone.isRunning }
+                rig.microphone.speak(1, seconds: 1)
+                rig.microphone.send(.interrupted)
+                try await rig.wait { !rig.microphone.isRunning }
+
+                if finishes {
+                    rig.controller.finish { spoken in
+                        text = DictationInsertion.insert(spoken, into: text, at: 2..<2).text
+                        sends += 1
+                    }
+                    try await rig.wait { rig.controller.phase == .idle }
+                } else {
+                    rig.controller.cancel()
+                }
+                try await rig.wait { rig.microphone.closes == 1 }
+
+                // Everything that can still arrive after the end.
+                store.handleScenePhase(.background)
+                store.handleScenePhase(.active)
+                rig.microphone.send(.interruptionEnded(mayResume: true))
+                rig.microphone.send(.routeChanged)
+                rig.microphone.speakLate(2, seconds: 1)
+                rig.stream.sendEarly("late")
+                try await Task.sleep(for: .milliseconds(100))
+
+                XCTAssertEqual(rig.microphone.opens, 1, "\(engine)")
+                XCTAssertEqual(rig.controller.phase, .idle)
+                XCTAssertNil(rig.controller.error)
+                XCTAssertEqual(text, finishes ? "a one cat" : "a cat")
+                XCTAssertEqual(sends, finishes ? 1 : 0)
+                XCTAssertEqual(rig.uploads, finishes && engine == .device ? 1 : 0)
+                if engine == .operator { XCTAssertEqual(rig.stream.cancelled, !finishes) }
+                try await rig.wait { Self.recordings() == before }
+            }
+
+            // Microphone answers for cancelled dictations open nothing, even while a newer one waits.
+            let rig = DictationRig(engine, asksPermission: true)
+            rig.controller.start()
+            try await rig.wait { rig.permissionAnswers.count == 1 }
+            rig.controller.cancel()
+            rig.controller.start()
+            try await rig.wait { rig.permissionAnswers.count == 2 }
+            rig.permissionAnswers[0].resume(returning: true)
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(rig.controller.phase, .starting)
+            rig.controller.cancel()
+            rig.permissionAnswers[1].resume(returning: true)
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(rig.controller.phase, .idle)
+            XCTAssertEqual(rig.microphone.opens, 0, "\(engine)")
+        }
+    }
+
+    @MainActor
+    func testInterruptionRequiresPermissionToResume() async throws {
+        let store = CoreStore(scope: "test-" + UUID().uuidString, deferOrbit: true)
+        for engine in [VoiceEngine.device, .operator] {
+            let rig = DictationRig(engine)
+            var text = ""
+            rig.controller.start()
+            try await rig.wait { rig.microphone.isRunning }
+            rig.microphone.speak(1, seconds: 2)
+            rig.microphone.send(.interrupted)
+            try await rig.wait { !rig.microphone.isRunning }
+
+            // None of these is iOS's permission.
+            store.handleScenePhase(.background)
+            store.handleScenePhase(.active)
+            rig.microphone.send(.routeChanged)
+            rig.microphone.send(.interruptionEnded(mayResume: false))
+            rig.microphone.send(.routeChanged)
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(rig.microphone.opens, 1, "\(engine)")
+            XCTAssertEqual(rig.controller.phase, .recording)
+            XCTAssertEqual(rig.controller.elapsed, "0:02")
+
+            rig.microphone.send(.interruptionEnded(mayResume: true))
+            try await rig.wait { rig.microphone.isRunning }
+            XCTAssertEqual(rig.microphone.opens, 2)
+            rig.microphone.speak(2, seconds: 3)
+            XCTAssertEqual(rig.controller.elapsed, "0:05")
+            rig.controller.finish { text += $0 }
+            try await rig.wait { rig.controller.phase == .idle }
+            XCTAssertEqual(text, "one two", "\(engine)")
+        }
+    }
+
+    private static func recordings() -> Set<String> {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)) ?? []
+        return Set(names.filter { $0.hasPrefix("conn-dictation-") })
+    }
+
     // MARK: Composer metrics
 
     func testCollapsedInputIsExactlyOneControlTallAndExpandedKeepsTheLabInsets() {
@@ -191,4 +331,120 @@ final class VoiceDictationTests: XCTestCase {
         XCTAssertEqual(KeyboardMotion.animation(note(curve: 7)), KeyboardMotion.privateCurve)
         XCTAssertEqual(KeyboardMotion.animation(note(curve: nil)), KeyboardMotion.privateCurve)
     }
+}
+
+/// A dictation on synthetic hardware. A phrase is a run of one sample value: 1 reads as "one".
+@MainActor
+private final class DictationRig {
+    let microphone = FakeMicrophone()
+    let stream = FakeStream()
+    private(set) var controller: DictationController!
+    private(set) var uploads = 0
+    private(set) var permissionAnswers: [CheckedContinuation<Bool, Never>] = []
+
+    init(_ engine: VoiceEngine, asksPermission: Bool = false) {
+        var settings = VoiceSettings()
+        settings.engine = engine
+        settings.speech = "http://speech.test"
+        settings.token = "synthetic"
+        var environment = DictationEnvironment()
+        environment.settings = { settings }
+        environment.permission = { asksPermission ? .undetermined : .granted }
+        environment.requestPermission = { [unowned self] in
+            await withCheckedContinuation { self.permissionAnswers.append($0) }
+        }
+        environment.microphone = { [microphone] in
+            XCTAssertEqual($0, engine)
+            return microphone
+        }
+        environment.stream = { [stream] _, _, onEarlyText in
+            stream.onEarlyText = onEarlyText
+            return stream
+        }
+        environment.transcribe = { [unowned self] file, route in
+            XCTAssertEqual(route, .device)
+            self.uploads += 1
+            let samples = try Data(contentsOf: file).dropFirst(WavFile.headerBytes)
+            return Self.words(Data(samples).withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) })
+        }
+        controller = DictationController(environment: environment)
+    }
+
+    func wait(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        for _ in 0..<1000 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("Timed out", file: file, line: line)
+    }
+
+    nonisolated static func words(_ samples: [Int16]) -> String {
+        var runs: [Int16] = []
+        for sample in samples where sample != runs.last { runs.append(sample) }
+        return runs.map { ["", "one", "two", "three"][Int($0)] }.joined(separator: " ")
+    }
+}
+
+private final class FakeMicrophone: DictationMicrophone, @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = false
+    private var opened = 0
+    private var closed = 0
+    private var sink: (@Sendable ([Int16]) -> Void)?
+    private var handler: (@Sendable (MicrophoneEvent) -> Void)?
+
+    var isRunning: Bool { lock.withLock { running } }
+    var opens: Int { lock.withLock { opened } }
+    var closes: Int { lock.withLock { closed } }
+
+    func observe(_ handler: @escaping @Sendable (MicrophoneEvent) -> Void) { lock.withLock { self.handler = handler } }
+    func open(_ sink: @escaping @Sendable ([Int16]) -> Void) {
+        lock.withLock {
+            self.sink = sink
+            running = true
+            opened += 1
+        }
+    }
+    func pause() { lock.withLock { running = false } }
+    func close() {
+        lock.withLock {
+            running = false
+            closed += 1
+        }
+    }
+
+    func send(_ event: MicrophoneEvent) { lock.withLock { handler }?(event) }
+    func speak(_ phrase: Int16, seconds: Double) {
+        XCTAssertTrue(isRunning)
+        speakLate(phrase, seconds: seconds)
+    }
+    /// A buffer the audio thread delivers whether or not the microphone still runs.
+    func speakLate(_ phrase: Int16, seconds: Double) {
+        lock.withLock { sink }?(Array(repeating: phrase, count: Int(seconds * StreamProtocol.rate)))
+    }
+}
+
+/// Answers the stop like the server: the whole text on the tail, then the same final text.
+private final class FakeStream: DictationStreaming, @unchecked Sendable {
+    private let lock = NSLock()
+    private var samples: [Int16] = []
+    private var stopped: Double?
+    private var isCancelled = false
+    var onEarlyText: (@Sendable (String) -> Void)?
+
+    var stoppedAt: Double? { lock.withLock { stopped } }
+    var cancelled: Bool { lock.withLock { isCancelled } }
+
+    func append(_ samples: [Int16]) { lock.withLock { self.samples += samples } }
+    func finish(samples count: Int) async throws -> String {
+        let text = lock.withLock {
+            stopped = Double(count)
+            XCTAssertEqual(count, samples.count)
+            return DictationRig.words(samples)
+        }
+        sendEarly(text)
+        return text
+    }
+    func cancel() { lock.withLock { isCancelled = true } }
+    func sendEarly(_ text: String) { onEarlyText?(text) }
 }
