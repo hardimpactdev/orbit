@@ -143,9 +143,8 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     /// Each row's height at `measuredWidth`, for the signature it was measured with. Rows are
     /// measured off screen before they show, so scrolling never corrects a guessed height.
     private var measured: [String: (signature: Int, height: CGFloat)] = [:]
-    /// Rows strictly below the viewport whose content changed while unpinned; we preserve their
-    /// last measured height without running SwiftUI layout on the main thread until they approach
-    /// view again or the user jumps to the end.
+    /// Rows whose content changed out of view while unpinned. One with a measured height keeps it,
+    /// without any SwiftUI layout, until the reader comes to it or jumps to the end.
     private var staleOffscreen: Set<String> = []
     /// Visible cells whose redraw was deferred while the reader was actively dragging/decelerating
     /// unpinned; flushed on `settle()` or `scrollToEnd()`.
@@ -400,7 +399,7 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         // 1. During active dragging/deceleration, defer all content-only updates (e.g. a streaming
         //    reply still partially visible as the reader flicks upward) until `settle()` so
         //    SwiftUI re-layout never stalls gesture frames.
-        // 2. When idle and scrolled up, defer rows strictly off-screen below the viewport without
+        // 2. When idle and scrolled up, defer rows below the viewport, however near, without
         //    measuring, invalidating layout, or touching `contentOffset`.
         if !orderChanged && !pinned && !gapsChanged && !paddingChanged && !changed.isEmpty {
             let cv = collectionView
@@ -410,23 +409,12 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
                 updateChrome()
                 return
             }
-            let viewportBottom = cv.contentOffset.y + cv.bounds.height + cv.bounds.height * 0.5
-            let liveSet = Set(live)
-            var affectsNearOrAbove = !liveSet.isEmpty
-            if !affectsNearOrAbove {
-                for id in changed {
-                    if let idx = order.firstIndex(of: id), idx < layout.frames.count {
-                        if layout.frames[idx].minY <= viewportBottom {
-                            affectsNearOrAbove = true
-                            break
-                        }
-                    } else {
-                        affectsNearOrAbove = true
-                        break
-                    }
-                }
+            let deferrable = live.isEmpty && changed.allSatisfy { id in
+                guard measured[id] != nil, let index = order.firstIndex(of: id),
+                      index < layout.frames.count else { return false }
+                return isBelowView(layout.frames[index])
             }
-            if !affectsNearOrAbove {
+            if deferrable {
                 for id in changed {
                     staleOffscreen.insert(id)
                 }
@@ -552,6 +540,8 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     /// The row's height at the feed's width, laid out by SwiftUI as its cell will lay it out.
     private func measure(_ row: FeedRow) -> CGFloat {
         sizer.rootView = AnyView(content(row))
+        // The sizer is in the window: a row left in it is drawn, and animates, out of sight.
+        defer { sizer.rootView = AnyView(EmptyView()) }
         let size = sizer.sizeThatFits(in: CGSize(width: measuredWidth, height: .greatestFiniteMagnitude))
         let scale = view.window?.screen.scale ?? 3
         return (size.height * scale).rounded(.up) / scale
@@ -562,9 +552,18 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         return staleOffscreen.contains(id) || measured[id]?.signature != row.signature
     }
 
+    /// Nothing in view depends on this row: it holds its last height until the reader needs it.
+    private func keepsStaleHeight(_ id: String) -> Bool {
+        !pinned && staleOffscreen.contains(id) && measured[id] != nil
+    }
+
+    private func isBelowView(_ frame: CGRect) -> Bool {
+        frame.minY >= collectionView.contentOffset.y + collectionView.bounds.height
+    }
+
     /// Measures, before the next layout, what the reader sees or is about to: changed rows in or
-    /// near view, and the rows around the viewport (from the end when pinned). The rest follow in
-    /// small batches (`measureMore`).
+    /// near view, and the rows around the viewport (from the end when pinned). A measured row below
+    /// the view waits until the reader comes to it; the rest follow in small batches (`measureMore`).
     private func measureNow(changed: Set<String>) {
         let width = collectionView.bounds.width
         guard width > 0 else { return }
@@ -588,16 +587,18 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
             let bottom = cv.contentOffset.y + cv.bounds.height + screen
             for (index, id) in order.enumerated() where index < layout.frames.count {
                 let frame = layout.frames[index]
-                if frame.maxY >= top && frame.minY <= bottom { wanted.insert(id) }
+                guard frame.maxY >= top && frame.minY <= bottom else { continue }
+                if measured[id] == nil || !isBelowView(frame) { wanted.insert(id) }
             }
         }
         // Only synchronously re-measure changed rows that are near/in the viewport (or when pinned).
         // Off-screen changed rows (e.g. a streaming reply at the bottom while reading history) are
-        // deferred via `staleOffscreen` so they never stall upward scrolling.
+        // deferred via `staleOffscreen` so they never stall upward scrolling. One without a height
+        // yet gets its first from `measureMore`.
         for id in changed {
             if wanted.contains(id) || pinned {
                 wanted.insert(id)
-            } else {
+            } else if measured[id] != nil {
                 staleOffscreen.insert(id)
             }
         }
@@ -664,7 +665,8 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     }
 
     private func scheduleMeasuring() {
-        guard !measuringScheduled, order.contains(where: needsMeasure) else { return }
+        guard !measuringScheduled,
+              order.contains(where: { needsMeasure($0) && !keepsStaleHeight($0) }) else { return }
         measuringScheduled = true
         DispatchQueue.main.async { [weak self] in
             self?.measuringScheduled = false
@@ -682,7 +684,7 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         // `measureAhead()` covers rows approaching the viewport, and `settle()` resumes this pass.
         guard !cv.isDragging && !cv.isDecelerating else { return }
         let center = cv.contentOffset.y + cv.bounds.height / 2
-        let pending = order.enumerated().filter { needsMeasure($0.element) }
+        let pending = order.enumerated().filter { needsMeasure($0.element) && !keepsStaleHeight($0.element) }
         guard !pending.isEmpty else { return }
         let nearest = pending.sorted { a, b in
             let fa = a.offset < layout.frames.count ? abs(layout.frames[a.offset].midY - center) : .greatestFiniteMagnitude
@@ -693,9 +695,6 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         var measuredAny = false
         for (_, id) in nearest {
             guard let row = rows[id] else { continue }
-            // Skip deferred off-screen streaming rows while unpinned; they re-measure on demand
-            // if the reader scrolls back toward them or jumps to latest.
-            if !pinned && staleOffscreen.contains(id) { continue }
             staleOffscreen.remove(id)
             measured[id] = (row.signature, measure(row))
             measuredAny = true
@@ -731,9 +730,20 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         deferredLive.remove(id)
         guard let row = rows[id] else {
             cell.show(AnyView(EmptyView()))
+            cell.shown = nil
             return
         }
         cell.show(AnyView(content(row).id(id)))
+        cell.shown = (id, row.signature)
+    }
+
+    /// The collection view may prepare a cell before it is in view, and a row out of view is not
+    /// redrawn as it changes: bring the cell up to date as it appears.
+    func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell,
+                        forItemAt indexPath: IndexPath) {
+        guard let cell = cell as? FeedCell, let shown = cell.shown, let row = rows[shown.id],
+              row.signature != shown.signature else { return }
+        configure(cell, id: shown.id)
     }
 
     /// Flushes any visible cells whose content redraw was deferred during an active drag/flick.
@@ -924,7 +934,7 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard !applyingRows, !programmatic else { return }
         let movement = scrollView.contentOffset.y - lastOffset
-        measureAhead()
+        measureAhead(approachingEnd: movement > 0)
         let y = scrollView.contentOffset.y
         defer { lastOffset = y }
         guard scrollView.isDragging || scrollView.isDecelerating else { return }
@@ -948,11 +958,14 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     /// Rows within a screen and a half above or below the reader are measured before they come
     /// into view; the change of those above moves the offset atomically via invalidation context
     /// during active drags/deceleration so UIKit's gesture recognizer never snaps back.
-    private func measureAhead() {
+    /// A row holding a stale height below the view is measured only as the reader nears it, not
+    /// again for each change while they scroll away.
+    private func measureAhead(approachingEnd: Bool = false) {
         let cv = collectionView
         let screen = cv.bounds.height
         let top = cv.contentOffset.y - screen * 1.5
         let bottom = cv.contentOffset.y + screen * 2.5
+        let staleBottom = cv.contentOffset.y + screen * (approachingEnd ? 1.5 : 1)
         let viewTop = cv.contentOffset.y + cv.adjustedContentInset.top
         var offsetDelta: CGFloat = 0
         var sizeDelta: CGFloat = 0
@@ -960,6 +973,7 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         for (index, id) in order.enumerated() where index < layout.frames.count {
             let frame = layout.frames[index]
             guard frame.maxY >= top && frame.minY <= bottom, needsMeasure(id), let row = rows[id] else { continue }
+            if keepsStaleHeight(id) && frame.minY > staleBottom { continue }
             let oldHeight = frame.height
             let newHeight = measure(row)
             staleOffscreen.remove(id)
@@ -1212,6 +1226,8 @@ final class FeedLayout: UICollectionViewLayout {
 /// under, so they grew and shrank as they moved. The off-screen sizer uses the same setup.
 final class FeedCell: UICollectionViewCell {
     private let host = UIHostingController(rootView: AnyView(EmptyView()))
+    /// The row this cell draws, and the signature it was drawn from.
+    var shown: (id: String, signature: Int)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
