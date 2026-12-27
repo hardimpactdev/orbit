@@ -1557,14 +1557,22 @@ async fn create_instance(
             if let Some(runner) = &c.runner {
                 input["vm_template"] = json!(runner.vm_template);
             }
+            // An open create is this copy's create, also while it waits for its node behind another Operation.
+            if existing.status == status::CREATING
+                && let Some(op) = db::latest_instance_operation(existing.id, ops::CREATE).await?
+                && op.status.is_open()
+            {
+                return Ok(CreateOutcome::Replay(existing.id, op));
+            }
+            // The start spent its one other copy on this one. Only its own create may finish it.
+            if c.elsewhere.is_some() && existing.status != status::ACTIVE {
+                return Err(ApiError::conflict(
+                    "instance.placement_conflict",
+                    "The start's one other copy has no create left to wait for.",
+                ));
+            }
             match existing.status.as_str() {
                 status::CREATING => {
-                    if let Some(op) =
-                        db::latest_instance_operation(existing.id, ops::CREATE).await?
-                        && op.status == db::Status::Running
-                    {
-                        return Ok(CreateOutcome::Replay(existing.id, op));
-                    }
                     if nested {
                         nested_ready(state, &node)?;
                     }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::executor::instance::{
     CopyFrom, copy_order, github, machine, nested,
+    replica::MARK,
     replica::tests::{check_task_copy, task_replica},
 };
 use orbit_incus::{InstanceRequest, InstanceState, Local, VolumeCopyScope};
@@ -327,6 +328,34 @@ fn fleet_failure_preserves_existing_copies() {
             "{fault:?}"
         );
     }
+}
+
+/// A seed snapshot the replica no longer has is a definite answer. A read the node could not make is none.
+#[test]
+fn only_an_absent_seed_snapshot_confirms_a_failed_replica() {
+    use orbit_incus::fake::Fault;
+    use orbit_proto::create_failure::confirmed_cause;
+
+    let copy = ReplicaCopy::new();
+    let container = copy.source.container();
+    let snapshot = format!("/1.0/instances/{container}/snapshots/seed-abc1234");
+    copy.io.fail_next("GET", &snapshot, Fault::Refused(500));
+    let (mut copy, calls, result) = provision(copy, false);
+    let error = result.unwrap_err();
+    assert!(calls.is_empty());
+    assert_eq!(confirmed_cause(&error), None, "{error}");
+
+    // The node holds the replica's container, but not its snapshot.
+    copy.source.generation = uuid::Uuid::new_v4();
+    copy.io.insert(
+        &format!("/1.0/instances/{}?project=nested", copy.source.container()),
+        json!({"status":"Stopped","config":{(MARK):copy.source.generation}}),
+    );
+    let (_, calls, result) = provision(copy, false);
+    let error = result.unwrap_err();
+    assert!(calls.is_empty());
+    assert_eq!(error.code(), "instance.default_seed_unpaired");
+    assert_eq!(confirmed_cause(&error), Some(error.code()));
 }
 
 /// What the Hub may read from a create that failed at its container, through the real Incus client and the text it

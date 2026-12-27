@@ -1192,7 +1192,8 @@ async fn attempt(
         }
         // The start cannot move off its failed node, or failed there too: only a person starts it again.
         Ok(Provisioned::Stopped(error)) => {
-            end_wait(id, created_at, &owner, Flag::Always, &error, None).await?;
+            let end = Ending::Stopped(&**host);
+            end_wait(id, created_at, &owner, end, &error, None).await?;
             admitted.signal();
             Err(error)
         }
@@ -1208,11 +1209,11 @@ async fn attempt(
                     start_retry(&**host, id, &error, kept).await?
                 }
             };
-            let flag = match trigger {
-                Trigger::Requested => Flag::Caller,
-                Trigger::Resumed | Trigger::LinuxDrain => Flag::Always,
+            let end = match trigger {
+                Trigger::Requested => Ending::Caller,
+                Trigger::Resumed | Trigger::LinuxDrain => Ending::Flagged,
             };
-            end_wait(id, created_at, &owner, flag, &error, retry).await?;
+            end_wait(id, created_at, &owner, end, &error, retry).await?;
             admitted.signal();
             Err(error)
         }
@@ -1353,13 +1354,16 @@ async fn turn_failed(
     .await
 }
 
-/// Who learns that a start failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Flag {
-    /// The caller of `task:start`, from its Operation alone.
+/// How a failed start ends.
+#[derive(Clone, Copy)]
+enum Ending<'a> {
+    /// Only the caller of `task:start` learns of it, from its Operation.
     Caller,
-    /// Anyone who reads the task: it needs attention.
-    Always,
+    /// The task needs attention.
+    Flagged,
+    /// The task needs attention, and no start follows by itself ([`Provisioned::Stopped`]). When core has no copy under
+    /// the reserved name, the reservation goes too, so the task is configurable again.
+    Stopped(&'a dyn Host),
 }
 
 /// Ends the request after a failure that waiting cannot fix. A resumed start has no caller, so the task needs
@@ -1369,7 +1373,7 @@ async fn end_wait(
     id: i64,
     created_at: chrono::DateTime<Utc>,
     owner: &Owner,
-    flag: Flag,
+    end: Ending<'_>,
     error: &Refusal,
     retry: Option<StartRetry>,
 ) -> HostResult<()> {
@@ -1380,7 +1384,7 @@ async fn end_wait(
             None => store::StartPolicy::Clear,
         };
         let mut changed = store::end_request(id, kept).await?;
-        if flag == Flag::Always {
+        if let Ending::Flagged | Ending::Stopped(_) = end {
             changed |= store::flag(
                 id,
                 AttentionReason::StartFailed,
@@ -1401,6 +1405,16 @@ async fn end_wait(
             }
             // A failure no wait fixes ends any retry the start waited for.
             None => crate::retries::done(id, crate::retries::RetryKind::Start).await?,
+        }
+        if let Ending::Stopped(host) = end
+            && let Some(task) = store::get(id).await?
+            && let Some(binding) = store::start_record(id).await?
+            && host
+                .instance_named(task.project_id, &binding.name)
+                .await?
+                .is_none()
+        {
+            changed |= store::release_reservation(id).await?;
         }
         if changed {
             tasks::publish(tasks::UPDATED, id).await?;

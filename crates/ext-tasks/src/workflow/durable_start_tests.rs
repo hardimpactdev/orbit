@@ -1188,13 +1188,11 @@ mod start_failover_is_durable {
         for part in evidence.iter().chain(&["node dev", "task:start"]) {
             assert!(message.contains(part), "{part}: {message}");
         }
-        assert!(
-            !tasks_store::start_record(id)
-                .await
-                .unwrap()
-                .unwrap()
-                .requested
-        );
+        // The reservation goes exactly when core has no copy left under its name.
+        let copy = placed(fake, |placed| placed.copy.is_some());
+        let binding = tasks_store::start_record(id).await.unwrap();
+        assert_eq!(binding.map(|b| b.requested), copy.then_some(false));
+        assert!(failover::get(id).await.unwrap().is_some());
         assert!(!start_retry(id).await);
         let before = (fake.operation_inputs().len(), created(fake));
         lifecycle::queue_unqueued(&*fake.host()).await.unwrap();
@@ -1511,7 +1509,8 @@ mod start_failover_is_durable {
         assert_eq!((created(&fake).len(), destroys(&fake)), (2, 2));
 
         // The same after a restart that came between the removal and the end of the start.
-        tasks_store::request_start(id, Utc::now()).await.unwrap();
+        tasks_store::enqueue(id, NAME, Utc::now()).await.unwrap();
+        tasks_store::reserve_queued(id).await.unwrap();
         crate::store::clear(id, Utc::now()).await.unwrap();
         resume(&fake).await;
         stopped(&fake, id, &["one other copy was removed"]).await;

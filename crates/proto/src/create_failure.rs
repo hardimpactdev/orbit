@@ -5,9 +5,17 @@ use crate::{ACTION_FAILED, ActionError};
 /// The create phases that end before the Project's checkout. Nothing of the Project ran yet, so a failure is the node's.
 const NODE_PHASES: [&str; 2] = ["container", "access"];
 
+/// The failed step of an action whose failure site read that the node lacks the seed snapshot itself. Its code alone,
+/// `instance.default_seed_unpaired`, also covers a list the node could not read.
+pub const SNAPSHOT_MISSING: &str = "seed_snapshot_missing";
+/// The failed step of an action whose failure site read less memory on the node than the copy's valid limit asks for. Its
+/// code alone, `instance.replica_capacity`, also covers memory the node could not read, and pool space.
+pub const MEMORY_INSUFFICIENT: &str = "node_memory_insufficient";
+
 /// The codes whose failure site read a definite answer: the node lacks what the copy needs, or its Incus ended the
 /// operation as failed. `incus.api_failed` is none of them: it also reports a refused request and a lost wait, whose
-/// operation may still finish. Nor is a code that wraps other failures, such as `instance.default_seed_unpaired`.
+/// operation may still finish. Nor is a code that wraps other failures: those count only with the step their failure site
+/// names for the definite case.
 const CONFIRMED: [&str; 9] = [
     "incus.operation_failed",
     "incus.pool_missing",
@@ -21,11 +29,18 @@ const CONFIRMED: [&str; 9] = [
 ];
 
 /// The node or provisioning failure `error` confirms, if any. The failure site must have named it: as the error's code,
-/// or as the code that leads an unclassified error's text. Text without such a code, a code behind other text (a
-/// command that ran in the container), a timeout and any later phase confirm nothing.
+/// as its code and step, or as the code that leads an unclassified error's text. Text without such a code, a code
+/// behind other text (a command that ran in the container), a timeout and any later phase confirm nothing.
 #[must_use]
 pub fn confirmed_cause(error: &ActionError) -> Option<&str> {
     let phase = error.phase();
+    if matches!(
+        (error.code(), phase),
+        ("instance.default_seed_unpaired", Some(SNAPSHOT_MISSING))
+            | ("instance.replica_capacity", Some(MEMORY_INSUFFICIENT))
+    ) {
+        return Some(error.code());
+    }
     if phase.is_some_and(|phase| !NODE_PHASES.contains(&phase)) {
         return None;
     }
@@ -55,6 +70,17 @@ mod tests {
                 "instance.runtime_unavailable",
             ),
             (
+                ActionError::coded("instance.default_seed_unpaired", "gone")
+                    .with_step(SNAPSHOT_MISSING),
+                "instance.default_seed_unpaired",
+            ),
+            (
+                ActionError::coded("instance.replica_capacity", "32GiB")
+                    .with_step(MEMORY_INSUFFICIENT)
+                    .in_phase("container"),
+                "instance.replica_capacity",
+            ),
+            (
                 plain("container", "incus.operation_failed: no space"),
                 "incus.operation_failed",
             ),
@@ -76,6 +102,8 @@ mod tests {
                 "systemd in c did not come up within 90s: offline",
             ),
             ActionError::coded("instance.default_seed_unpaired", "incus.api_failed: x"),
+            ActionError::coded("instance.replica_capacity", "unknown").in_phase("container"),
+            ActionError::coded("instance.replica_conflict", "other").with_step(SNAPSHOT_MISSING),
             ActionError::coded("params.steps", "bad step"),
             plain("checkout", "the origin has no branch main"),
             plain("steps", "incus.operation_failed: step"),
