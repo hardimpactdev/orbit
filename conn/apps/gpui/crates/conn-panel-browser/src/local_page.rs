@@ -86,7 +86,12 @@ impl LocalPage {
 
     /// Where the browser loads the page. The path is the token, so keep it out of logs.
     pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/{}", self.port, self.token)
+        format!("{}/{}", self.origin(), self.token)
+    }
+
+    /// The page's origin.
+    pub fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
     }
 }
 

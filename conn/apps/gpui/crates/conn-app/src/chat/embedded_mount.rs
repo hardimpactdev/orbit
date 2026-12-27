@@ -44,7 +44,9 @@ impl RenderOnce for DocumentMount {
                 *tokens = self.tokens;
             }
             if self.facts != *facts {
-                card.update(cx, |card, cx| card.set_facts(self.facts.clone(), cx));
+                card.update(cx, |card, cx| {
+                    card.set_facts(self.facts.clone(), window, cx)
+                });
                 *facts = self.facts;
             }
             card.clone()
