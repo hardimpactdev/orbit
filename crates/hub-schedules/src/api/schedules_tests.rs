@@ -640,29 +640,63 @@ async fn split_production_instance_schedules_route_to_worker_node(app: Applicati
     );
 }
 
-fn timer_agent() -> Application {
-    crate::app::testing_with(|state| {
-        let agent =
-            crate::bus::fake::Agent::new(|_, _| Ok(json!({"enabled": true, "active": true})));
-        state.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
-        state.process_admission_wait = std::time::Duration::from_millis(20);
-    })
+/// A node that keeps which Schedules have units and whether each timer is on. Its `logs` answer `timer on` or
+/// `timer off`. With `lose_first_enable` the first enable takes effect and its receipt is lost.
+fn node_with_units(state: &mut crate::AppState, lose_first_enable: bool) {
+    use orbit_proto::{ActionError, action};
+    let units = std::sync::Mutex::new(std::collections::HashMap::<String, bool>::new());
+    let lose = std::sync::atomic::AtomicBool::new(lose_first_enable);
+    let agent = crate::bus::fake::Agent::new(move |kind, params| {
+        let mut units = units.lock().unwrap();
+        let id = params["schedule_id"].as_str().unwrap().to_owned();
+        if kind == action::SCHEDULE_CREATE {
+            let on = params["desired"] == "enabled";
+            units.insert(id, on);
+            return Ok(json!({"enabled": on, "active": on}));
+        }
+        if kind == action::SCHEDULE_DESTROY {
+            return Ok(json!({"removed": units.remove(&id).is_some()}));
+        }
+        let Some(on) = units.get_mut(&id) else {
+            return Err(ActionError::coded("schedule.not_found", "no units"));
+        };
+        match kind {
+            action::SCHEDULE_ENABLE => {
+                *on = true;
+                if lose.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return Err(ActionError::coded("operation.timed_out", "no answer"));
+                }
+            }
+            action::SCHEDULE_DISABLE => *on = false,
+            orbit_proto::rpc::kind::SCHEDULE_LOGS => {
+                let output = if *on { "timer on" } else { "timer off" };
+                return Ok(json!({"unit": "u", "output": output, "truncated": false}));
+            }
+            _ => {}
+        }
+        Ok(json!({"enabled": *on, "active": *on}))
+    });
+    state.bus = std::sync::Arc::new(
+        crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+    );
+    state.process_admission_wait = std::time::Duration::from_millis(20);
 }
 
-/// A Project schedule's change reaches a live release, which may lack the units, and only records a `disable` where
-/// no release is live yet. A busy Instance is skipped.
-#[laravel::test(app = timer_agent)]
-async fn project_schedule_timers_follow_a_production_release(app: Application) {
-    use super::set_project_timers;
-    let s = state(&app).await;
+fn unit_node() -> Application {
+    crate::app::testing_with(|state| node_with_units(state, false))
+}
+
+fn lossy_unit_node() -> Application {
+    crate::app::testing_with(|state| node_with_units(state, true))
+}
+
+/// A production Instance without a release on the online node `dev`.
+async fn production_instance(s: &TestState) -> i64 {
     let now = Utc::now();
-    let agent = s.bus.agent().unwrap().clone();
     db::insert_node("dev", "h", &["app-prod".into()], now)
         .await
         .unwrap();
-    db::record_seal_key("dev", &agent.seal_key("dev"))
+    db::record_seal_key("dev", &s.bus.agent().unwrap().seal_key("dev"))
         .await
         .unwrap();
     crate::presence::test_seen("dev", "0.1.0", now)
@@ -672,10 +706,33 @@ async fn project_schedule_timers_follow_a_production_release(app: Application) {
     db::instances::set_production(i, i, "main", &"a".repeat(40), now)
         .await
         .unwrap();
+    i
+}
+
+/// Makes a release live. The node holds no units, as when the release left every Schedule out.
+async fn release(i: i64) {
+    db::instances::set_release(
+        i,
+        &db::instances::Release {
+            container: Some("instance-shop-bbbbbbbbbbbb"),
+            address: Some("10.253.0.40"),
+            live: Some(&"b".repeat(40)),
+            old: None,
+            artifact: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+}
+
+/// The disabled Project schedule `name` for `production`, and the Schedule recorded from it on Instance `i`.
+async fn linked_schedule(i: i64, name: &str, desired: &str) -> (sdb::ProjectSchedule, String) {
+    let now = Utc::now();
     let definition = sdb::ProjectSchedule {
         id: uuid::Uuid::new_v4().to_string(),
         project_id: db::instances::get(i).await.unwrap().unwrap().project_id,
-        name: "laravel-scheduler".into(),
+        name: name.into(),
         environments: vec!["production".into()],
         target_kind: sdb::TargetKind::Command,
         enabled: false,
@@ -696,11 +753,11 @@ async fn project_schedule_timers_follow_a_production_release(app: Application) {
         working_directory: None,
         user: None,
         project_schedule_id: Some(definition.id.clone()),
-        name: definition.name.clone(),
+        name: name.into(),
         calendar: definition.spec.calendar.clone(),
         command: definition.spec.command.clone(),
         timeout_seconds: 60,
-        desired_timer_state: sdb::desired::ENABLED.into(),
+        desired_timer_state: desired.into(),
         status: status::ACTIVE.into(),
         failed_step: None,
         error_code: None,
@@ -710,68 +767,198 @@ async fn project_schedule_timers_follow_a_production_release(app: Application) {
     })
     .await
     .unwrap();
-    let change = async |enable: bool| {
-        sdb::set_project_schedule_enabled(&definition.id, enable, Utc::now())
-            .await
-            .unwrap();
-        let timers = set_project_timers(&s, &definition.id, enable)
-            .await
-            .unwrap();
-        for op in timers.iter().filter_map(|t| t.operation_id) {
-            settle(&s, &json!({"id": op})).await;
-        }
-        timers.iter().map(|t| t.skipped).collect::<Vec<_>>()
-    };
-    let desired = async || {
-        let schedule = sdb::get(&id).await.unwrap().unwrap();
-        assert_eq!(schedule.error_code, None);
-        schedule.desired_timer_state
-    };
+    (definition, id)
+}
 
-    // No release yet: a disable is only recorded, an enable is skipped.
-    assert_eq!(change(false).await, [None]);
-    assert_eq!(desired().await, sdb::desired::DISABLED);
-    assert_eq!(change(true).await, [Some("schedule.target_unavailable")]);
-    assert_eq!(desired().await, sdb::desired::DISABLED);
-    assert!(agent.runs().is_empty());
+/// Enables or disables the Project schedule and its timers, and waits for them. Answers why each was skipped.
+async fn change(s: &TestState, id: &str, enable: bool) -> Vec<Option<&'static str>> {
+    sdb::set_project_schedule_enabled(id, enable, Utc::now())
+        .await
+        .unwrap();
+    let timers = super::set_project_timers(s, id, enable).await.unwrap();
+    for op in timers.iter().filter_map(|t| t.operation_id) {
+        settle(s, &json!({"id": op})).await;
+    }
+    timers.iter().map(|t| t.skipped).collect()
+}
 
-    db::instances::set_release(
-        i,
-        &db::instances::Release {
-            container: Some("instance-shop-bbbbbbbbbbbb"),
-            address: Some("10.253.0.40"),
-            live: Some(&"b".repeat(40)),
-            old: None,
-            artifact: None,
-        },
-        now,
+/// The recorded timer state and failure of a Schedule.
+async fn recorded(id: &str) -> (String, Option<String>) {
+    let s = sdb::get(id).await.unwrap().unwrap();
+    (s.desired_timer_state, s.error_code)
+}
+
+fn on() -> (String, Option<String>) {
+    (sdb::desired::ENABLED.into(), None)
+}
+
+fn off() -> (String, Option<String>) {
+    (sdb::desired::DISABLED.into(), None)
+}
+
+/// What the node says about the Schedule's timer, or the refusal of its logs.
+async fn on_node(s: &TestState, id: &str) -> (StatusCode, String) {
+    let (status, body) = call(s, Method::GET, &format!("{S}/{id}/logs"), None).await;
+    let text = body["data"]["output"].as_str().unwrap_or(code(&body));
+    (status, text.to_owned())
+}
+
+fn timer_is(state: &str) -> (StatusCode, String) {
+    (StatusCode::OK, format!("timer {state}"))
+}
+
+fn not_installed() -> (StatusCode, String) {
+    (StatusCode::CONFLICT, "schedule.not_found".into())
+}
+
+async fn leave_out_units(s: &TestState, i: i64, id: &str) {
+    crate::operations::send_action(
+        s,
+        "dev",
+        orbit_proto::action::SCHEDULE_DESTROY,
+        json!({"instance_id": i, "schedule_id": id}),
     )
     .await
     .unwrap();
-    assert_eq!(change(true).await, [None]);
-    assert_eq!(desired().await, sdb::desired::ENABLED);
-    assert_eq!(change(false).await, [None]);
-    assert_eq!(desired().await, sdb::desired::DISABLED);
-    assert_eq!(change(false).await, [], "the timer is off already");
-    let runs = agent.runs();
-    let kinds: Vec<_> = runs.iter().map(|run| run.kind.as_str()).collect();
-    assert_eq!(kinds, ["schedule.create", "schedule.disable"]);
-    assert_eq!(runs[0].params["schedule_id"], json!(id));
-    assert_eq!(runs[0].params["desired"], "enabled");
-    assert_eq!(runs[0].params["flavor"], "production");
+}
+
+/// A Project schedule's change reaches a live release, which may lack the units, and only records a `disable` where
+/// no release is live yet. A busy Instance is skipped.
+#[laravel::test(app = unit_node)]
+async fn project_schedule_timers_follow_a_production_release(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let i = production_instance(&s).await;
+    let (definition, id) = linked_schedule(i, "laravel-scheduler", sdb::desired::ENABLED).await;
+
+    // No release yet: a disable is only recorded, an enable is skipped.
+    assert_eq!(change(&s, &definition.id, false).await, [None]);
+    assert_eq!(recorded(&id).await, off());
+    assert_eq!(
+        change(&s, &definition.id, true).await,
+        [Some("schedule.target_unavailable")]
+    );
+    assert_eq!(recorded(&id).await, off());
+    assert!(agent.runs().is_empty());
+
+    // A release that left it out: a disable finds the timer off, an enable installs it.
+    release(i).await;
+    assert_eq!(change(&s, &definition.id, false).await, [None]);
+    assert_eq!(recorded(&id).await, off());
+    assert_eq!(on_node(&s, &id).await, not_installed());
+    assert_eq!(change(&s, &definition.id, true).await, [None]);
+    assert_eq!(recorded(&id).await, on());
+    assert_eq!(on_node(&s, &id).await, timer_is("on"));
+    // A repeated disable stays safe.
+    for _ in 0..2 {
+        assert_eq!(change(&s, &definition.id, false).await, [None]);
+        assert_eq!(recorded(&id).await, off());
+        assert_eq!(on_node(&s, &id).await, timer_is("off"));
+    }
 
     // A change overtaken by a later one leaves the timer to it.
     assert!(
-        set_project_timers(&s, &definition.id, true)
+        super::set_project_timers(&s, &definition.id, true)
             .await
             .unwrap()
             .is_empty()
     );
+    // It never turns on a timer in an environment the Project schedule no longer names.
+    sdb::save_project_schedule(
+        &sdb::ProjectSchedule {
+            environments: vec!["development".into()],
+            ..definition.clone()
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        change(&s, &definition.id, true).await,
+        [Some("schedule.project_schedule_inactive")]
+    );
     let mut deploy = crate::operations::record("dev", "instance.deploy", json!({"instance_id": i}))
         .await
         .unwrap();
-    assert_eq!(change(true).await, [Some("operation.target_busy")]);
+    assert_eq!(
+        change(&s, &definition.id, true).await,
+        [Some("operation.target_busy")]
+    );
     crate::operations::conclude(&mut deploy, Ok(json!({})));
     db::finish_operation(&deploy).await.unwrap();
+    assert_eq!(on_node(&s, &id).await, timer_is("off"));
+    assert_operations_hold_none_of(&[SECRET]).await;
+}
+
+/// An enable that took effect but whose receipt was lost leaves the timer recorded as off. A disable still stops it.
+#[laravel::test(app = lossy_unit_node)]
+async fn a_project_disable_stops_a_timer_whose_enable_receipt_was_lost(app: Application) {
+    let s = state(&app).await;
+    let i = production_instance(&s).await;
+    release(i).await;
+    let (definition, id) = linked_schedule(i, "laravel-scheduler", sdb::desired::DISABLED).await;
+    // Its units are in the release, with the timer off.
+    crate::operations::send_action(
+        &s,
+        "dev",
+        orbit_proto::action::SCHEDULE_CREATE,
+        json!({"instance_id": i, "schedule_id": id, "desired": "disabled"}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(change(&s, &definition.id, true).await, [None]);
+    let (desired, error) = recorded(&id).await;
+    assert_eq!(desired, sdb::desired::DISABLED);
+    assert_eq!(error.as_deref(), Some("schedule.activation_failed"));
+    assert_eq!(on_node(&s, &id).await, timer_is("on"));
+
+    for _ in 0..2 {
+        assert_eq!(change(&s, &definition.id, false).await, [None]);
+        assert_eq!(recorded(&id).await, off());
+        assert_eq!(on_node(&s, &id).await, timer_is("off"));
+    }
+}
+
+/// One Schedule that a release left out comes back by `schedule:enable` once its Project schedule reaches the Instance
+/// again. Its sibling stays out, and no action fails only because the units are missing.
+#[laravel::test(app = unit_node)]
+async fn a_schedule_left_out_of_a_release_is_enabled_by_itself(app: Application) {
+    let s = state(&app).await;
+    let i = production_instance(&s).await;
+    release(i).await;
+    let (definition, id) = linked_schedule(i, "laravel-scheduler", sdb::desired::DISABLED).await;
+    let (sibling_definition, sibling) = linked_schedule(i, "report", sdb::desired::DISABLED).await;
+    let act = async |verb: &str| {
+        let (status, op) = post(&s, &format!("{S}/{id}/{verb}"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{verb}: {op}");
+        let done = crate::api::tests::finished(&s, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{verb}: {done}");
+    };
+
+    // While the Project schedule is disabled, a run by hand works and leaves the timer off.
+    act("disable").await;
+    assert_eq!(on_node(&s, &id).await, not_installed());
+    let (status, refused) = post(&s, &format!("{S}/{id}/enable"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(code(&refused), "schedule.project_schedule_inactive");
+    act("run").await;
+    assert_eq!(on_node(&s, &id).await, timer_is("off"));
+    leave_out_units(&s, i, &id).await;
+
+    for restored in [&definition, &sibling_definition] {
+        sdb::set_project_schedule_enabled(&restored.id, true, Utc::now())
+            .await
+            .unwrap();
+    }
+    act("enable").await;
+    assert_eq!(recorded(&id).await, on());
+    assert_eq!(on_node(&s, &id).await, timer_is("on"));
+    assert_eq!(on_node(&s, &sibling).await, not_installed());
+    assert_eq!(recorded(&sibling).await, off());
+    // A run brings the units back with the timer as recorded.
+    leave_out_units(&s, i, &id).await;
+    act("run").await;
+    assert_eq!(on_node(&s, &id).await, timer_is("on"));
     assert_operations_hold_none_of(&[SECRET]).await;
 }

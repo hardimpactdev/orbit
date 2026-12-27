@@ -28,7 +28,7 @@ sequenceDiagram
     %%> What it does:
     %%> - keeps the existing UUID and replaces `name`, `environments`, encrypted `spec`, and the optional fields it was sent
     %%> Not included:
-    %%> - no node contact, no Operation; existing Instance Schedules keep their values and timers, also when `enabled` changes (`project:schedule:enable` and `project:schedule:disable` set timers)
+    %%> - no node contact, no Operation; existing Instance Schedules keep their values and timers, also when `enabled` or `environments` changes (`project:schedule:enable` and `project:schedule:disable` set timers). The next production release leaves out the Schedules of a Project schedule that is disabled or no longer names `production`
     D-->>G: Updated Project schedule
     G-->>C: 200 OK<br/>data (includes spec.command)
   else refused

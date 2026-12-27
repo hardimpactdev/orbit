@@ -32,11 +32,11 @@ sequenceDiagram
       %%> Skipped, and named with its code in the answer, when the Instance:
       %%> - is asleep (`schedule.target_inactive`), is not `active` (`schedule.target_unavailable`), or stays busy for 30 seconds (`operation.target_busy`)
       %%> Left out:
-      %%> - a Schedule whose Project schedule another request changed meanwhile, and one whose timer is already off
+      %%> - a Schedule whose Project schedule another request changed meanwhile
       G->>A: schedule.disable Operation<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - stops and disables the timer; a run already in flight finishes
-      %%> - a production Instance without a live release has no units: the change is only recorded
+      %%> - stops and disables the timer, also one recorded as off, because the receipt of an enable that took effect may have been lost; a run already in flight finishes
+      %%> - a production Instance without a live release has no units: the change is only recorded. A release that left the Schedule out has no timer, which counts as off
       %%> - the same sealed order, receipt and record as `schedule:disable`: success records `desired_timer_state: disabled`, a failure keeps the Schedule `active` with `failed_step` and `error_code`
     end
     G-->>C: 200 OK<br/>data (includes spec.command) · timers

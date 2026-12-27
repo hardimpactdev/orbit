@@ -30,12 +30,12 @@ sequenceDiagram
     loop each Schedule, side by side
       Note over G: Admit as schedule:enable<br/>or skip with its refusal code
       %%> Skipped, and named with its code in the answer, when the Instance:
-      %%> - is asleep (`schedule.target_inactive`), is not `active` or has no live release (`schedule.target_unavailable`), or stays busy for 30 seconds (`operation.target_busy`)
+      %%> - is asleep (`schedule.target_inactive`), is not `active` or has no live release (`schedule.target_unavailable`), stays busy for 30 seconds (`operation.target_busy`), or is in an environment the Project schedule does not name (`schedule.project_schedule_inactive`)
       %%> Left out:
       %%> - a Schedule whose Project schedule another request changed meanwhile
       G->>A: schedule.enable Operation<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - a development Instance gets `schedule.enable`; a production Instance gets `schedule.create` with the timer enabled, because a release made while the Project schedule was disabled has no units of it
+      %%> - as `schedule:enable`: a production release that left the Schedule out gets its units in the same Operation
       %%> - the same sealed order, receipt and record as `schedule:enable`: success records `desired_timer_state: enabled`, a failure keeps the Schedule `active` with `failed_step` and `error_code`
     end
     G-->>C: 200 OK<br/>data (includes spec.command) · timers

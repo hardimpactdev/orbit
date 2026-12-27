@@ -21,6 +21,7 @@ sequenceDiagram
   %%> - Schedule and its Instance exist (`404 not_found`)
   %%> - Schedule is `active` (`409 schedule.state_invalid`) and has no running Schedule Operation (`409 operation.target_busy`)
   %%> - Instance is `active` (`409 schedule.target_unavailable`) and awake (`409 schedule.target_inactive`)
+  %%> - in production, the Project schedule it was recorded from is enabled and names `production` (`409 schedule.project_schedule_inactive`): the next release would leave it out again
   %%> Result:
   %%> - records a `schedule.enable` Operation holding only `schedule_id` and `instance_id`
   alt refused
@@ -37,6 +38,7 @@ sequenceDiagram
     %%> What it does:
     %%> - confirms the container exists (`schedule.target_unavailable`) and runs (`schedule.target_inactive` if frozen or stopped) and the timer carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found` or `schedule.artifact_conflict`)
     %%> - enables and starts the timer and verifies `is-enabled` is `enabled` and `is-active` is `active`
+      %%> - a production release made while the Project schedule was disabled, or did not name `production`, has no units of it: the agent answers `schedule.not_found` with nothing changed, and the Hub sends `schedule.create` with the timer enabled in the same Operation
     alt timer enabled
       N-->>A: Timer state<br/>service · timer · enabled · active
       Note over A: Record in results journal<br/>ack order after receipt stored

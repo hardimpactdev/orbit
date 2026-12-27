@@ -721,6 +721,79 @@ async fn a_clone_records_the_production_schedules(app: Application) {
     assert_eq!(recorded[0].status, sdb::status::ACTIVE);
 }
 
+/// A release installs a Schedule only while its Project schedule is enabled and names `production`. One without a
+/// Project schedule is always there.
+#[laravel::test(app = release_agent)]
+async fn a_release_leaves_out_schedules_whose_template_left_production(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    nodes(&agent).await;
+    let id = production(true).await;
+    let url = "/api/v1/projects/shop/schedules";
+    let template = |name: &str, environments: &[&str]| {
+        json!({"name": name, "environments": environments,
+            "spec": {"command": "true", "calendar": "daily", "timeout_seconds": 60}})
+    };
+    for name in ["moved", "stays"] {
+        let (status, created) = call(
+            &s,
+            Method::POST,
+            url,
+            Some(template(name, &["production", "development"])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        sdb::save(&Schedule {
+            project_schedule_id: Some(created["data"]["id"].as_str().unwrap().into()),
+            desired_timer_state: sdb::desired::ENABLED.into(),
+            ..schedule(id, name)
+        })
+        .await
+        .unwrap();
+    }
+    sdb::save(&schedule(id, "own")).await.unwrap();
+    let names = |params: &Value| {
+        params["schedules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|sent| sent["schedule_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let recorded = sdb::for_instance(id).await.unwrap();
+    let ids = |wanted: &[&str]| {
+        recorded
+            .iter()
+            .filter(|s| wanted.contains(&s.name.as_str()))
+            .map(|s| s.id.clone())
+            .collect::<Vec<_>>()
+    };
+    for (commit, environments, installed) in [
+        ("4", &["development"][..], &["own", "stays"][..]),
+        ("5", &["production"][..], &["moved", "own", "stays"][..]),
+    ] {
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &format!("{url}/moved"),
+            Some(template("moved", environments)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        let before = agent.runs().len();
+        deploy(&s, id, &commit.repeat(40)).await;
+        let sent: Vec<_> = agent.runs()[before..]
+            .iter()
+            .filter(|run| run.params["schedules"].is_array())
+            .map(|run| names(&run.params))
+            .collect();
+        assert!(!sent.is_empty(), "a deploy sends the Schedules");
+        for sent in sent {
+            assert_eq!(sent, ids(installed), "{environments:?}");
+        }
+    }
+}
+
 /// `restart_on_deploy` is accepted on Project processes (including production), kept through
 /// planning, accepted on `process:create` and `process:update`, omitted from agent `process.create`
 /// params, and honored by production `env:sync` (skipping `restart_on_deploy: false`).

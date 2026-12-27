@@ -15243,7 +15243,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Schedule is not `active` (`schedule.state_invalid`), another Operation holds it (`operation.target_busy`), the Instance is not active (`schedule.target_unavailable`), or the Instance is asleep (`schedule.target_inactive`).",
+            "description": "Schedule is not `active` (`schedule.state_invalid`), another Operation holds it (`operation.target_busy`), the Instance is not active (`schedule.target_unavailable`), the Instance is asleep (`schedule.target_inactive`), or, in production, its Project schedule is disabled or does not name `production` (`schedule.project_schedule_inactive`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -15398,7 +15398,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Schedule is not active (`schedule.state_invalid`), its Instance is asleep (`schedule.target_inactive`), or its production Instance has no live release (`schedule.target_unavailable`).",
+            "description": "The Schedule is not active (`schedule.state_invalid`), its Instance is asleep (`schedule.target_inactive`), its production Instance has no live release (`schedule.target_unavailable`), or the live release holds no units of it (`schedule.not_found`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -15831,7 +15831,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Records the Project schedule as enabled and starts a `schedule.enable` Operation for each `active` Schedule recorded from it. New Instances and production releases receive it again. An Instance that is asleep, busy, or without a live release is skipped. Repeat the request to reach a skipped timer. MCP results omit `spec.command`.",
+        "description": "Records the Project schedule as enabled and starts a `schedule.enable` Operation for each `active` Schedule recorded from it. New Instances and production releases receive it again. An Instance that is asleep, busy, without a live release, or in an environment it does not name is skipped. Repeat the request to reach a skipped timer. MCP results omit `spec.command`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -37982,7 +37982,7 @@
               "string",
               "null"
             ],
-            "description": "Why the timer keeps its state: `schedule.target_inactive` (the Instance is asleep), `schedule.target_unavailable` (it is not active, or has no live release when enabling), or `operation.target_busy`. `null` when an Operation started.",
+            "description": "Why the timer keeps its state: `schedule.target_inactive` (the Instance is asleep), `schedule.target_unavailable` (it is not active, or has no live release when enabling), `schedule.project_schedule_inactive` (the Project schedule does not name its environment), or `operation.target_busy`. `null` when an Operation started.",
             "example": null
           }
         }
@@ -38001,7 +38001,7 @@
             "properties": {
               "timers": {
                 "type": "array",
-                "description": "One entry per `active` Schedule recorded from the Project schedule. A timer that is already off is left out when disabling.",
+                "description": "One entry per `active` Schedule recorded from the Project schedule.",
                 "items": {
                   "$ref": "#/components/schemas/ProjectScheduleTimer"
                 }

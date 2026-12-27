@@ -380,6 +380,21 @@ fn require_release(i: &crate::db::instances::Instance) -> ApiResult<()> {
     Ok(())
 }
 
+/// The Project schedule `s` was recorded from still reaches `i`: it is enabled and names its environment.
+async fn require_belongs(s: &Schedule, i: &crate::db::instances::Instance) -> ApiResult<()> {
+    if ops::installable(s, i).await? {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "schedule.project_schedule_inactive",
+        format!(
+            "the Project schedule of {} is disabled or does not name {}",
+            s.id,
+            ops::environment(i)
+        ),
+    ))
+}
+
 /// A change of a Schedule (create, enable, disable, run) needs an `active`, awake Instance
 /// (Orbit's `ScheduleTargetResolver` with `requireActive`). Logs and destroy follow Orbit's
 /// `forInspection` and `forRemoval` and check only [`require_awake`].
@@ -452,6 +467,15 @@ async fn admit_active(
             return Err(state_invalid(refusal));
         }
         let node = admit_placement(state, &s, false).await?;
+        if kind == ops::ENABLE
+            && let Some(id) = s.instance_id
+        {
+            let i = schedule_instance(id).await?;
+            // The next release would leave the timer out again. A development Instance keeps its Schedules.
+            if i.is_production() {
+                require_belongs(&s, &i).await?;
+            }
+        }
         let op = record_op(&node, kind, &s).await?;
         Ok((s, op))
     })
@@ -506,7 +530,8 @@ pub struct ProjectTimer {
 
 /// Brings the timers of every `active` Schedule recorded from Project schedule `id` to the state just stored for it. An
 /// Instance that cannot take the change now (asleep, busy past the admission wait, without a live release when enabling)
-/// is skipped and holds up no other. A timer that is already off needs no `disable` and is left out.
+/// is skipped and holds up no other, and so is one whose environment the Project schedule no longer names. A disable
+/// reaches a timer recorded as off too: the receipt of an enable that took effect may have been lost.
 pub async fn set_project_timers(
     state: &AppState,
     id: &str,
@@ -541,15 +566,10 @@ async fn set_project_timer(
     };
     match admit_project_timer(state, project_schedule_id, &s.id, enable).await {
         Ok(None) => Ok(None),
-        Ok(Some((admitted, production, op))) => {
+        Ok(Some(op)) => {
             let id = op.id;
-            if enable && production {
-                let job = ops::enable_in_release(state.clone(), admitted.id);
-                operations::run(state, op, |_| job);
-            } else {
-                let job = ops::set_timer(state.clone(), admitted.id, enable);
-                operations::run(state, op, |_| job);
-            }
+            let job = ops::set_timer(state.clone(), s.id.clone(), enable);
+            operations::run(state, op, |_| job);
             outcome(Some(id), None)
         }
         Err(refused) if refused.status().is_client_error() => outcome(None, Some(refused.code)),
@@ -557,13 +577,13 @@ async fn set_project_timer(
     }
 }
 
-/// Admits the change of one timer as [`admit_active`] does. `None` when nothing is left to change.
+/// Admits the change of one timer as [`admit_active`] does. `None` when it is no longer this change's to make.
 async fn admit_project_timer(
     state: &AppState,
     project_schedule_id: &str,
     id: &str,
     enable: bool,
-) -> ApiResult<Option<(Schedule, bool, crate::db::Operation)>> {
+) -> ApiResult<Option<crate::db::Operation>> {
     if let Some(instance) = find(id).await?.instance_id {
         wait_for_instance(state, instance).await?;
     }
@@ -575,22 +595,14 @@ async fn admit_project_timer(
         {
             return Ok(None);
         }
-        require_schedule_free(state, &s)?;
-        if !enable && s.desired_timer_state == desired::DISABLED {
-            return Ok(None);
-        }
         let node = admit_placement(state, &s, false).await?;
-        let mut production = false;
-        if let Some(id) = s.instance_id {
+        if enable && let Some(id) = s.instance_id {
             let i = schedule_instance(id).await?;
-            production = i.is_production();
-            if enable {
-                require_release(&i)?;
-            }
+            require_release(&i)?;
+            require_belongs(&s, &i).await?;
         }
         let kind = if enable { ops::ENABLE } else { ops::DISABLE };
-        let op = record_op(&node, kind, &s).await?;
-        Ok(Some((s, production, op)))
+        Ok(Some(record_op(&node, kind, &s).await?))
     })
     .await
 }
@@ -677,6 +689,12 @@ async fn logs(
             let code = message.split_once(':').map_or("", |(code, _)| code);
             if code == "schedule.target_inactive" {
                 return ApiError::conflict("schedule.target_inactive", message);
+            }
+            if production && code == ops::NOT_INSTALLED {
+                return ApiError::conflict(
+                    ops::NOT_INSTALLED,
+                    "the live release holds no units of this Schedule; enable or run it to install them",
+                );
             }
             ApiError::new(StatusCode::BAD_GATEWAY, code_static(code), message)
         })?;

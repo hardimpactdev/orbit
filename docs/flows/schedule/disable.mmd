@@ -37,6 +37,7 @@ sequenceDiagram
     %%> What it does:
     %%> - confirms the container exists (`schedule.target_unavailable`) and runs (`schedule.target_inactive` if frozen or stopped) and the timer carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found` or `schedule.artifact_conflict`)
     %%> - disables and stops the timer and verifies `is-enabled` is `disabled` and `is-active` is `inactive` or `failed`; any run already in flight finishes
+      %%> - a production release that left the Schedule out has no timer: `schedule.not_found` counts as disabled
     alt timer disabled
       N-->>A: Timer state<br/>service · timer · enabled · active
       Note over A: Record in results journal<br/>ack order after receipt stored

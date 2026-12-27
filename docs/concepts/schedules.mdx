@@ -11,7 +11,7 @@ Manage Schedules with [`schedule:list`](/api/schedule/list), [`schedule:show`](/
 
 While it is enabled, a **Project schedule** gives each new Instance in a matching environment its own Schedule with the timer disabled. Before a development copy starts for the first time, Orbit removes the Schedules it inherited from the seed. Orbit then installs the copy’s own Schedules. Turn a Schedule on with [`schedule:enable`](/api/schedule/enable). Manage Project schedules with [`project:schedule:list`](/api/project-schedule/list), [`project:schedule:show`](/api/project-schedule/show), [`project:schedule:create`](/api/project-schedule/create), [`project:schedule:update`](/api/project-schedule/update), [`project:schedule:enable`](/api/project-schedule/enable), [`project:schedule:disable`](/api/project-schedule/disable), and [`project:schedule:destroy`](/api/project-schedule/destroy). A create, update or destroy reaches only Instances created afterwards. All seven MCP tools omit `spec.command` from their results.
 
-Enabling or disabling a Project schedule also sets the timers already recorded from it. An Instance that is asleep or busy is skipped and named in the answer; repeat the request to reach it. A production release leaves out the Schedules of a disabled Project schedule, and enabling it installs them again in the live release.
+Enabling or disabling a Project schedule also sets the timers already recorded from it. An Instance that is asleep or busy is skipped and named in the answer; repeat the request to reach it. A production release leaves out the Schedules of a Project schedule that is disabled or no longer names `production`. Once it reaches production again, enabling the Project schedule, or one Schedule with [`schedule:enable`](/api/schedule/enable), installs the units again in the live release.
 
 A Project schedule's `target_kind` is `command`. The kinds `operation`, `task` and `workflow` are reserved for runs that the Hub will start itself.
 
@@ -77,6 +77,7 @@ Schedule Operations (`schedule.create`, `schedule.enable`, `schedule.disable`, `
 | `schedule.target_inactive` | The development Instance is asleep, or its container is frozen or stopped. Every Schedule action refuses at admission with `409`, and the node checks again. Logs and destroy accept any Instance lifecycle status, so a `failed` Instance still shows and removes its Schedules. |
 | `schedule.artifact_conflict` | A Schedule file exists that Orbit did not write. |
 | `schedule.not_found` | The Schedule has no units in the container. |
+| `schedule.project_schedule_inactive` | The Project schedule the Schedule was recorded from is disabled or does not name the Instance's environment, so its timer is not enabled in production. |
 | `schedule.run_active` | A run is still active, so the Schedule was not removed. |
 | `schedule.rollback_failed` | A step failed, and putting back the previous state failed too. |
 | `schedule.failed` | A step failed in the container; `failed_step` names the step. |

@@ -37,6 +37,7 @@ sequenceDiagram
     %%> What it does:
     %%> - verifies the container exists and runs (`schedule.target_inactive` if frozen or stopped), `/etc/orbit/schedules/{id}.sh` carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found` or `schedule.artifact_conflict`), and `www-data` can enter the working directory (`schedule.target_unavailable`)
     %%> - starts the oneshot service without waiting for completion; the timer keeps its state
+      %%> - a production release that left the Schedule out has no units: after `schedule.not_found` the Hub sends `schedule.create` and then `schedule.run` again in the same Operation. The timer stays off while the Project schedule is disabled or does not name `production`
     alt run queued
       N-->>A: Service started<br/>service unit name
       Note over A: Record in results journal<br/>ack order after receipt stored

@@ -156,15 +156,17 @@ pub struct Filter {
     pub after: Option<(String, String)>,
 }
 
-/// The Schedules a release of the Instance installs, by name: every one that stays, except those recorded from a
-/// Project schedule that is now disabled.
-pub async fn for_release(instance_id: i64) -> Result<Vec<Schedule>> {
+/// The Schedules that belong on an Instance of `environment`, by name: its own, and those recorded from a Project
+/// schedule that is an enabled `command` and still names the environment.
+pub async fn installable(instance_id: i64, environment: &str) -> Result<Vec<Schedule>> {
     sql(select!(
         "WHERE instance_id = ?1 AND status != 'removing' AND (project_schedule_id IS NULL OR project_schedule_id IN
-            (SELECT id FROM project_schedules WHERE enabled = 1 AND target_kind = 'command'))
+            (SELECT p.id FROM project_schedules p WHERE p.enabled = 1 AND p.target_kind = 'command'
+                AND EXISTS (SELECT 1 FROM json_each(p.environments) WHERE value = ?2)))
          ORDER BY name"
     ))?
     .bind(instance_id)
+    .bind(environment)
     .select()
     .await?
     .iter()

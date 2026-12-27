@@ -1836,6 +1836,17 @@ fn default_auto_sleep_app() -> Application {
                 Ok(json!({"sleep": "frozen", "plan": "ready"}))
             }
             action::INSTANCE_WAKE => Ok(json!({"wake": "resumed", "automatic_sleep": true})),
+            // As systemd: one calendar it does not take fails the whole install.
+            action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
+                if params["schedules"]
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|s| s["calendar"] == "not-a-calendar")) =>
+            {
+                Err(orbit_proto::ActionError::coded(
+                    "schedule.calendar_invalid",
+                    "systemd refuses the calendar",
+                ))
+            }
             action::ROUTE_CADDY_CONVERGE | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
                 Ok(json!({"installed": []}))
             }
@@ -3509,4 +3520,97 @@ async fn a_split_production_transfer_rolls_the_worker_restore_forward(app: Appli
     let moved = idb::get(id).await.unwrap().unwrap();
     assert_eq!(moved.node, "p2");
     assert_eq!(moved.worker_node.as_deref(), Some("w1"));
+}
+
+/// A Project schedule whose calendar systemd refuses fails the create. Disabling it, or taking the environment from it,
+/// lets a retry of the same Instance complete with the other Schedules.
+#[laravel::test(app = default_auto_sleep_app)]
+async fn a_create_retry_drops_the_schedule_whose_template_was_disabled(app: Application) {
+    use db::schedules::{self as sdb, desired};
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    for (slug, retire) in [
+        ("disabled", json!({"enabled": false})),
+        ("rescoped", json!({"environments": ["production"]})),
+    ] {
+        let (status, res) = post(
+            &s,
+            "/api/v1/projects",
+            Some(json!({
+                "slug": slug, "type": "laravel-package", "root": ".", "default_branch": "main",
+                "repository_url": format!("https://github.com/acme/{slug}.git"),
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{res}");
+        let url = format!("/api/v1/projects/{slug}/schedules");
+        let template = |name: &str, calendar: &str| {
+            json!({"name": name, "environments": ["development"],
+                "spec": {"command": "true", "calendar": calendar, "timeout_seconds": 60}})
+        };
+        for (name, calendar) in [("broken", "not-a-calendar"), ("good", "daily")] {
+            let (status, res) = post(&s, &url, Some(template(name, calendar))).await;
+            assert_eq!(status, StatusCode::CREATED, "{res}");
+        }
+        let create = async || {
+            let (status, res) = post(
+                &s,
+                "/api/v1/instances",
+                Some(json!({"project": slug, "node": "dev", "name": "default"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let id = res["data"]["input"]["instance_id"].as_i64().unwrap();
+            let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            (id, done)
+        };
+
+        let (id, failed) = create().await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(failed["error_code"], "schedule.calendar_invalid");
+        let copies = sdb::for_instance(id).await.unwrap();
+        assert_eq!(copies.len(), 2);
+        let good = copies.iter().find(|s| s.name == "good").unwrap();
+        // A Schedule of the Instance itself has no template.
+        let own = sdb::Schedule {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "own".into(),
+            project_schedule_id: None,
+            ..good.clone()
+        };
+        sdb::save(&own).await.unwrap();
+
+        let mut changed = template("broken", "not-a-calendar");
+        for (field, value) in retire.as_object().unwrap() {
+            changed[field] = value.clone();
+        }
+        let (status, res) = call(&s, Method::PUT, &format!("{url}/broken"), Some(changed)).await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        let (again, done) = create().await;
+        assert_eq!(again, id, "the retry keeps the Instance");
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let install = agent
+            .runs()
+            .into_iter()
+            .rfind(|run| run.kind == action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS)
+            .unwrap();
+        let sent: Vec<_> = install.params["schedules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["schedule_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(sent, [good.id.clone(), own.id.clone()], "{slug}");
+        let kept = sdb::for_instance(id).await.unwrap();
+        let ids: Vec<_> = kept.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(ids, sent, "{slug}");
+        assert!(kept.iter().all(|s| {
+            s.status == sdb::status::ACTIVE && s.desired_timer_state == desired::DISABLED
+        }));
+    }
 }
