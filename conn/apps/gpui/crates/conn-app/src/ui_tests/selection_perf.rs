@@ -10,7 +10,7 @@ use gpui_kit::{
     MouseMoveEvent, Pixels, Point, WindowBounds, WindowOptions, point, px, size,
 };
 
-use crate::app::{ConnApp, register_keybindings};
+use crate::app::{ConnMacApp, register_keybindings};
 
 const MESSAGES: usize = 300;
 
@@ -156,7 +156,7 @@ fn drag_selection_cost_on_a_long_thread() {
             cx,
             |window, cx| {
                 let tokens = tokens.clone();
-                cx.new(|cx| ConnApp::new(theme.id, tokens, None, window, cx))
+                cx.new(|cx| ConnMacApp::new(theme.id, tokens, None, window, cx))
             },
         )
         .expect("a window")

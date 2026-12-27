@@ -1,4 +1,4 @@
-/* Conn GPUI Device panel (`conn-panel-device`) mock, built from a few shared primitives.
+/* Conn for Mac Device panel (`conn-panel-device`) mock, built from a few shared primitives.
 
    Layout rules (one grid for every state):
    - Spacing scale 4 / 8 / 12 / 16 / 24. Panel gutter 16; content column max 576 (native

@@ -1,4 +1,4 @@
-//! Message types and NATS subjects shared by the Orbit Gateway and agent.
+//! Message types and NATS subjects shared by the Orbit Hub and agent.
 
 #![cfg_attr(
     not(test),
@@ -30,6 +30,7 @@ pub mod docker;
 pub mod egress;
 pub use development_mail::{DevelopmentMail, MAILPIT_SMTP_PORT, MAILPIT_UI, MailTarget};
 pub mod bulk;
+pub mod conn_server;
 pub mod firewall;
 pub mod github_credentials;
 pub mod health_check;
@@ -63,7 +64,6 @@ pub mod runtimes;
 pub mod scaleset;
 pub mod seal;
 pub mod state;
-pub mod station;
 pub mod storage;
 pub mod tool_pins;
 pub mod version;
@@ -75,7 +75,7 @@ pub use orbit_hub_operations::device_relay;
 pub use health_check::{DEFAULT_HEALTH_SECONDS, HealthCheck, HealthCheckError, MAX_HEALTH_SECONDS};
 pub use role_settings::{RoleSettingError, RoleSettings};
 
-/// The NATS subject prefix when `ORBIT_SUBJECT_PREFIX` is unset. The Gateway and every agent
+/// The NATS subject prefix when `ORBIT_SUBJECT_PREFIX` is unset. The Hub and every agent
 /// must use the same prefix.
 pub const DEFAULT_SUBJECT_PREFIX: &str = "orbit";
 
@@ -89,7 +89,7 @@ pub fn is_subject_token(token: &str) -> bool {
 
 /// Whether `path` is a canonical absolute path a Process may name inside an Instance (a working
 /// directory, an environment file, a mount): `/`, or `/` and segments other than empty, `.` and
-/// `..`, so no trailing slash or `//`; at most 4096 bytes and no control character. The Gateway
+/// `..`, so no trailing slash or `//`; at most 4096 bytes and no control character. The Hub
 /// admits and the agent renders by this one rule.
 pub fn is_canonical_path(path: &str) -> bool {
     path == "/"
@@ -109,7 +109,7 @@ pub const INSTANCE_WORKSPACE: &str = "/srv/workspace";
 /// Whether `path` may be an Instance Process's `environment_file`: a canonical path
 /// ([`is_canonical_path`]) inside [`INSTANCE_WORKSPACE`]. systemd reads `EnvironmentFile=` as
 /// root before it drops to the unit's user, so a file outside the workspace could hand the
-/// Process root-only secrets. A node Process takes no environment file. The Gateway admits and
+/// Process root-only secrets. A node Process takes no environment file. The Hub admits and
 /// the agent renders by this one rule (Orbit's `ContainerProcesses::assertWorkspacePath`).
 #[must_use]
 pub fn is_workspace_file(path: &str) -> bool {
@@ -120,7 +120,7 @@ pub fn is_workspace_file(path: &str) -> bool {
 }
 
 /// Whether `branch` is a Git branch name (`git check-ref-format --branch` rules, at most 255
-/// bytes) that cannot read as an option or leave `refs/heads`. Shared by the Gateway and the
+/// bytes) that cannot read as an option or leave `refs/heads`. Shared by the Hub and the
 /// agent so neither accepts a branch name the other refuses (ported from Orbit's
 /// `apps/agent/crates/instance/src/fetch.rs` and `orbit-git`).
 #[must_use]
@@ -148,7 +148,7 @@ pub fn is_valid_branch(branch: &str) -> bool {
 /// The name prefix when `ORBIT_NAME_PREFIX` is unset.
 pub const DEFAULT_NAME_PREFIX: &str = "orbit";
 
-/// Whether `prefix` can prefix every name the Gateway and agent make from it: Linux user names
+/// Whether `prefix` can prefix every name the Hub and agent make from it: Linux user names
 /// (`<prefix>-caddy` stays within 32 characters), unit names, folders and Docker names.
 pub fn is_name_prefix(prefix: &str) -> bool {
     (1..=26).contains(&prefix.len())
@@ -341,7 +341,7 @@ pub fn is_mutable_role(role: &str) -> bool {
     is_role(role) && !IMMUTABLE_ROLES.contains(&role)
 }
 
-/// The waits of a production release's `instance.release_environment` on the agent. The Gateway budgets the action
+/// The waits of a production release's `instance.release_environment` on the agent. The Hub budgets the action
 /// above [`release_limits::environment_worst_case`].
 pub mod release_limits {
     use std::time::Duration;
@@ -366,7 +366,7 @@ pub mod release_limits {
 }
 
 /// The limits of every step list: a Project's setup, teardown and dev deploy steps and a production Instance's deploy
-/// steps. The Gateway refuses a list past them; the agent refuses an order past them and holds one run of a list to the
+/// steps. The Hub refuses a list past them; the agent refuses an order past them and holds one run of a list to the
 /// total.
 pub mod step_limits {
     /// The longest one step runs, in seconds.
@@ -427,8 +427,8 @@ pub mod step_limits {
     }
 }
 
-/// Action kinds the Gateway sends to an agent.
-/// The limits every wait of a database action stays within on the agent. The Gateway budgets each
+/// Action kinds the Hub sends to an agent.
+/// The limits every wait of a database action stays within on the agent. The Hub budgets each
 /// database action above the sum of the waits on its longest path.
 pub mod database_limits {
     use std::time::Duration;
@@ -539,7 +539,7 @@ pub mod action {
     pub const DATABASE_SERVER_TRANSFER_EXPORT: &str = "database_server.transfer_export";
     /// Params: [`DATABASE_SERVER_CREATE`]'s and `{"transfer", "sha256", "bytes"}`. Refuses when the node already holds
     /// the server's container or volume (`database.server_transfer_destination_exists`), reads object `transfer`
-    /// through the Gateway's object relay, checks its SHA-256 and size (`database.server_transfer_archive_mismatch`),
+    /// through the Hub's object relay, checks its SHA-256 and size (`database.server_transfer_archive_mismatch`),
     /// restores the data volume and runs the server as [`DATABASE_SERVER_CREATE`] does: started, admin login and
     /// version verified, recorded active. A failed import removes what it made. Answers as [`DATABASE_SERVER_CREATE`].
     pub const DATABASE_SERVER_TRANSFER_IMPORT: &str = "database_server.transfer_import";
@@ -602,7 +602,7 @@ pub mod action {
     /// Answers `{"live", "runtime": "refreshed" | "uncached", "restarted"}`.
     pub const INSTANCE_RELEASE_ENVIRONMENT: &str = "instance.release_environment";
     /// Params `{"instance_id"}`. The node's free memory, swap and release pool, and the memory preparation and live hold,
-    /// for the Gateway's capacity check before a production deploy.
+    /// for the Hub's capacity check before a production deploy.
     pub const INSTANCE_CAPACITY_READ: &str = "instance.capacity_read";
     /// Params `{"instance_id"}`. A development Instance's workspace branch, commit and whether it is dirty, for
     /// `instance:clone`.
@@ -654,7 +654,7 @@ pub mod action {
     /// and the live release, checks the artifact, installs this node's `.env` and units, checks readiness, records the
     /// upstream and starts the work. Answers `{container, address, artifact}`.
     pub const INSTANCE_TRANSFER_IMPORT: &str = "instance.transfer_import";
-    /// Publishes an imported Instance's Conn Server after the Gateway has revoked its withdrawn sessions.
+    /// Publishes an imported Instance's Conn Server after the Hub has revoked its withdrawn sessions.
     pub const INSTANCE_TRANSFER_PUBLISH_CONN: &str = "instance.transfer_publish_conn";
     /// Params `{"instance_id", "transfer"}`. Wakes or starts the exported source container again through the power path
     /// and deletes the object. With `"flavor": "production"` and `{address, application, routes, health_path}` it
@@ -852,13 +852,13 @@ pub mod action {
     /// ([`super::scaleset::RunAssignment`]: Linux Incus [`super::scaleset::RunRequest`] or native
     /// macOS [`super::scaleset::MacosRunRequest`]), then verifies cleanup.
     pub const CI_SCALESET_RUN: &str = "ci.scaleset_run";
-    /// Signs one Gateway-approved macOS release artifact on `mini` via shared JetStream object
+    /// Signs one Hub-approved macOS release artifact on `mini` via shared JetStream object
     /// channels ([`super::macos_signing::SignOrder`] -> [`super::macos_signing::SignReceipt`]:
     /// `.app` ZIP via [`super::macos_signing::AppSignOrder`] or standalone arm64 binary `tar.gz`
     /// via [`super::macos_signing::BinarySignOrder`]).
     pub const MACOS_APP_SIGN: &str = "macos.app_sign";
     /// Downloads, verifies (SHA-256 + deep `codesign` + Team ID + helpers + optional CEF pin),
-    /// and atomically installs one Gateway-approved signed macOS `.app` release on a managed Mac
+    /// and atomically installs one Hub-approved signed macOS `.app` release on a managed Mac
     /// with 1-version local rollback ([`super::macos_app_install::AppInstallOrder`] ->
     /// [`super::macos_app_install::AppInstallReceipt`]).
     pub const MACOS_APP_INSTALL: &str = "macos.app_install";
@@ -868,7 +868,7 @@ pub mod action {
     /// [`super::ios_delivery::IosDeliveryReceipt`]).
     pub const MACOS_IOS_DELIVERY: &str = "macos.ios_delivery";
 
-    /// Every action kind the Gateway sends to an agent.
+    /// Every action kind the Hub sends to an agent.
     pub const ALL: &[&str] = &[
         PING,
         BULK_OFFER,
@@ -1015,7 +1015,7 @@ pub mod subject {
             && tokens.all(super::is_subject_token)
     }
 
-    /// `<prefix>.events.<type>`: one record event, such as `orbit.events.instance.updated`. Only the Gateway publishes
+    /// `<prefix>.events.<type>`: one record event, such as `orbit.events.instance.updated`. Only the Hub publishes
     /// here; API clients subscribe to [`events_all`].
     pub fn events(prefix: &str, event_type: &str) -> String {
         format!("{prefix}.events.{event_type}")
@@ -1031,7 +1031,7 @@ pub mod subject {
         format!("{prefix}.profiles.{profile}.{event_type}")
     }
 
-    /// Wildcard for all profile events, for the Gateway's events stream.
+    /// Wildcard for all profile events, for the Hub's events stream.
     pub fn profiles_all(prefix: &str) -> String {
         format!("{prefix}.profiles.>")
     }
@@ -1065,7 +1065,7 @@ pub mod subject {
             .filter(|node| super::is_subject_token(node))
     }
 
-    /// `<prefix>.agent.<node>.schedule_runs`: one [`super::ScheduleRun`] request per ended Schedule run. The Gateway
+    /// `<prefix>.agent.<node>.schedule_runs`: one [`super::ScheduleRun`] request per ended Schedule run. The Hub
     /// answers [`super::ScheduleRunReply`] once it holds the run; until then the node keeps the run and sends it again.
     pub fn schedule_runs(prefix: &str, node: &str) -> String {
         format!("{prefix}.agent.{node}.schedule_runs")
@@ -1077,7 +1077,7 @@ pub mod subject {
     }
 
     /// `<prefix>.agent.<node>.power`: one [`super::PowerNotice`] request for a local idle sleep or wake on a visit.
-    /// The Gateway answers [`super::PowerNoticeReply`] once its record
+    /// The Hub answers [`super::PowerNoticeReply`] once its record
     /// follows; until then the node sends the notice again.
     pub fn power(prefix: &str, node: &str) -> String {
         format!("{prefix}.agent.{node}.power")
@@ -1131,15 +1131,15 @@ pub mod subject {
         format!("{prefix}.logs.{node}.{stream}")
     }
 
-    /// `<prefix>.agent.<node>.object`: the node's requests to the Gateway for bulk tickets and certificates or
+    /// `<prefix>.agent.<node>.object`: the node's requests to the Hub for bulk tickets and certificates or
     /// GitHub credentials.
-    /// The Gateway answers only on the node's own inbox.
+    /// The Hub answers only on the node's own inbox.
     pub fn object_read(prefix: &str, node: &str) -> String {
         format!("{prefix}.agent.{node}.object")
     }
 
-    /// `<prefix>.agent.<node>.rpc`: the Gateway's calls to the node ([`super::rpc`]), Core NATS request/reply. Only the
-    /// Gateway publishes here; the node answers once on each request's reply subject.
+    /// `<prefix>.agent.<node>.rpc`: the Hub's calls to the node ([`super::rpc`]), Core NATS request/reply. Only the
+    /// Hub publishes here; the node answers once on each request's reply subject.
     pub fn rpc(prefix: &str, node: &str) -> String {
         format!("{prefix}.agent.{node}.rpc")
     }
@@ -1175,7 +1175,7 @@ pub mod stream {
         name(prefix, "EVENTS")
     }
 
-    /// The receipts stream: work queue, kept until the Gateway acknowledges each receipt.
+    /// The receipts stream: work queue, kept until the Hub acknowledges each receipt.
     pub fn receipts(prefix: &str) -> String {
         name(prefix, "RECEIPTS")
     }
@@ -1219,7 +1219,7 @@ pub mod stream {
     }
 }
 
-/// One whole action for one node, as the Gateway publishes it on the orders stream. The id is the
+/// One whole action for one node, as the Hub publishes it on the orders stream. The id is the
 /// order's identity everywhere: the JetStream message id, the agent's journal key and the receipt's
 /// `order`. The same Operation step always has the same id, so a resent order is answered from the
 /// agent's journal and never runs twice.
@@ -1228,7 +1228,7 @@ pub mod stream {
 /// the id, kind, node and expiry ([`Order::sealed`], [`Order::open`]).
 ///
 /// An agent reads every order with the version it runs, the order that updates it included. A
-/// member a newer Gateway added is ignored; an order with `params` in the clear is refused.
+/// member a newer Hub added is ignored; an order with `params` in the clear is refused.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ArrivedOrder")]
 pub struct Order {
@@ -1236,7 +1236,7 @@ pub struct Order {
     pub kind: String,
     /// The params, sealed to the node's public seal key (base64).
     pub sealed: String,
-    /// The agent refuses the order after this time: the Gateway no longer waits for it.
+    /// The agent refuses the order after this time: the Hub no longer waits for it.
     pub expires_at: DateTime<Utc>,
 }
 
@@ -1360,7 +1360,7 @@ pub struct ScheduleRun {
     pub timer_state: Option<ScheduleTimerState>,
 }
 
-/// The Gateway's answer to a [`ScheduleRun`]: `ok` once the run is recorded or needs no record.
+/// The Hub's answer to a [`ScheduleRun`]: `ok` once the run is recorded or needs no record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleRunReply {
     pub ok: bool,
@@ -1383,7 +1383,7 @@ pub struct IdleSleepRequest {
 
 /// A node checks whether an Instance is an active authoritative development default eligible for
 /// automatic idle sleep (used when node-wide idle hibernation is disabled and for headless
-/// containers; uses its own field name so older Gateways fail closed instead of approving
+/// containers; uses its own field name so older Hubs fail closed instead of approving
 /// non-default Instances).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefaultIdleSleepRequest {
@@ -1413,7 +1413,7 @@ pub struct IdleSleepReply {
     pub default_policy: Option<DefaultSleepPolicy>,
 }
 
-/// An Instance's power, as the Gateway records it.
+/// An Instance's power, as the Hub records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PowerState {
@@ -1421,7 +1421,7 @@ pub enum PowerState {
     Asleep,
 }
 
-/// The Gateway's answer to a [`PowerNotice`]. `ok` means the notice was handled or needs no record.
+/// The Hub's answer to a [`PowerNotice`]. `ok` means the notice was handled or needs no record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PowerNoticeReply {
     pub ok: bool,
@@ -1452,7 +1452,7 @@ pub struct Heartbeat {
     /// The last swap of the agent Tool on this node.
     #[serde(default)]
     pub install: Option<InstallRecord>,
-    /// The public half of the node's seal key (base64 X25519). The Gateway records the first one it
+    /// The public half of the node's seal key (base64 X25519). The Hub records the first one it
     /// gets and seals every order's params to it.
     pub seal_key: String,
 }
@@ -1589,7 +1589,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The Gateway and the agents upgrade apart, and a stored row outlives a rollback. A member
+    /// The Hub and the agents upgrade apart, and a stored row outlives a rollback. A member
     /// another version added is ignored: it never fails the order, the request or the row.
     #[test]
     fn wire_and_stored_types_ignore_members_another_version_added() {
@@ -1611,7 +1611,7 @@ mod tests {
         assert_eq!(idle.idle_instance_id, 3);
         let default_idle: DefaultIdleSleepRequest = read(json!({"idle_default_instance_id": 7}));
         assert_eq!(default_idle.idle_default_instance_id, 7);
-        // Distinct field name guarantees older Gateways fail closed on DefaultIdleSleepRequest.
+        // Distinct field name guarantees older Hubs fail closed on DefaultIdleSleepRequest.
         assert!(
             serde_json::from_value::<IdleSleepRequest>(json!({"idle_default_instance_id": 7}))
                 .is_err()
@@ -1803,7 +1803,7 @@ mod tests {
                 !roles_conflict("websocket", role),
                 "websocket should share a node with {role}"
             );
-            // The broker starts next to the Gateway and may later run anywhere.
+            // The broker starts next to the Hub and may later run anywhere.
             assert!(
                 !roles_conflict("nats", role),
                 "nats should share a node with {role}"

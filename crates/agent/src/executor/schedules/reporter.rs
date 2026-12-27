@@ -39,7 +39,7 @@ fn service_unit(prefix: &str) -> String {
 /// The reporter, as root: `$1` runs folder, `$2` held folder, `$3` agent socket, `$4` the Schedule units' prefix.
 ///
 /// A complete record (a Schedule id as its name) moves to the held folder; a newer one replaces an older one of the
-/// same Schedule there, as the Gateway keeps only the newest run. Anything else older than ten seconds goes: a partial
+/// same Schedule there, as the Hub keeps only the newest run. Anything else older than ten seconds goes: a partial
 /// record whose writer died would keep the path unit firing. The answer lines are `<id> <record>`; a held record is
 /// deleted only while it still holds what the agent took.
 pub const SCRIPT: &str = r#"set -u

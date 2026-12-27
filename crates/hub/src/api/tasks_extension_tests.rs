@@ -1,4 +1,4 @@
-//! The tasks extension behind its switch, over the API and MCP, on the Gateway's own schema: task records, the todo
+//! The tasks extension behind its switch, over the API and MCP, on the Hub's own schema: task records, the todo
 //! brief contract, needs_attention, ordered objectives and the Project destroy hook.
 
 use axum::http::{Method, StatusCode};
@@ -39,7 +39,7 @@ fn review() -> Value {
     json!([{"id":"look","position":1,"title":"Review","verify_note":"Reads well.","checked":false}])
 }
 
-/// A test Gateway with Tasks and its dependency enabled and one Project.
+/// A test Hub with Tasks and its dependency enabled and one Project.
 async fn ready(app: &Application) -> (TestState, i64) {
     let s = state(app).await;
     for slug in ["ai-router", "tasks"] {
@@ -244,7 +244,7 @@ async fn queued_task_edit_changes_requested_is_advisory(app: Application) {
         (StatusCode::CONFLICT, "tasks.brief_review_stale"),
         "{body}"
     );
-    // A reviewer cannot speak for the Gateway.
+    // A reviewer cannot speak for the Hub.
     let (status, body) = call(
         &s,
         Method::POST,
@@ -783,7 +783,7 @@ async fn task_start_guidance_is_published_and_refused_over_http_and_mcp(app: App
 
 /// A Backlog draft over HTTP and MCP: its provenance round-trips, an incomplete draft is saved in backlog, concurrent
 /// and sequential retries of one `submission_id` answer one task, a changed request conflicts, and a foreign repository
-/// or a caller without Gateway access is refused with nothing recorded.
+/// or a caller without Hub access is refused with nothing recorded.
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn a_backlog_draft_keeps_its_provenance_and_answers_its_retries_once(app: Application) {
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -1052,7 +1052,7 @@ async fn task_archive_answers_like_task_show_over_http_and_mcp_and_publishes_onc
     assert_eq!(updates[0]["id"], id);
     // The event names the task only: no conversation text.
     assert_eq!(updates[0]["data"], json!({"task_id": id}));
-    // The Gateway recorded the task and both subtasks as archived for its annotations, in the archive's transaction,
+    // The Hub recorded the task and both subtasks as archived for its annotations, in the archive's transaction,
     // and drained the purge after the commit.
     let archived_ids = db::sql("SELECT task_id FROM archived_annotation_tasks ORDER BY task_id")
         .unwrap()
@@ -1093,7 +1093,7 @@ async fn task_archive_answers_like_task_show_over_http_and_mcp_and_publishes_onc
 
 /// `task:history` over HTTP and MCP answers the same page of an ended task's attempts with their stored exports and
 /// availability, keeps a subtask to its own agents and never shows a sibling task's attempt, refuses a caller without
-/// Gateway access, starts no Operation, and answers `archived` with no content once the task is archived.
+/// Hub access, starts no Operation, and answers `archived` with no content once the task is archived.
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn task_show_evidence_of_an_ended_task_has_attempt_history_over_http_and_mcp(
     app: Application,
@@ -1317,7 +1317,7 @@ async fn settle_check(app: &Application, id: uuid::Uuid) -> db::Operation {
 }
 
 /// These relay fixtures have no repository. Verify that a failed export holds the
-/// reviewer, then load the pending review as saved by the previous Gateway. Its
+/// reviewer, then load the pending review as saved by the previous Hub. Its
 /// in-flight relay, model replay and unpublished approval must still work.
 async fn resume_legacy_review(app: &Application, instance: u64) {
     let instance = i64::try_from(instance).unwrap();
@@ -1531,6 +1531,14 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
         if command == "composer check" {
             assert_eq!(turns().len(), 1);
             resume_legacy_review(app, instance).await;
+            // A round skips a task that still has work in flight. The Hub's next one starts the turn.
+            for _ in 0..100 {
+                if turns().len() > 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                crate::extensions::reconcile_runtime("tasks").await;
+            }
         }
         let turns = turns();
         let shown = show(s, task).await;
@@ -1683,8 +1691,8 @@ async fn waiting_fixture(s: &TestState, slug: &str, ids: i64) -> (i64, i64) {
     (default, project)
 }
 
-/// A `todo` task whose start is not queued, as one that entered `todo` just before a Gateway restart: `task:start`
-/// starts it, and the Gateway's start queues it. It is created in `backlog` and moved to `todo` without the automatic
+/// A `todo` task whose start is not queued, as one that entered `todo` just before a Hub restart: `task:start`
+/// starts it, and the Hub's start queues it. It is created in `backlog` and moved to `todo` without the automatic
 /// start, so a test drives the start itself.
 async fn todo_task(s: &TestState, project: i64) -> Value {
     let body = create_unqueued(
@@ -1910,7 +1918,7 @@ async fn a_start_waits_for_the_default_refresh_and_resumes_once(app: Application
     assert_eq!(reserved(&cancelled).await, None);
     assert_eq!(provisions().await, 3);
 
-    // At Gateway start the requested start tries once more; the deploy still runs, so it keeps waiting.
+    // At Hub start the requested start tries once more; the deploy still runs, so it keeps waiting.
     crate::extensions::reconcile_runtime("tasks").await;
     task_settled(&app, &waiting).await;
     assert_eq!(provisions().await, 4);
@@ -2308,6 +2316,54 @@ async fn tasks_model_prices_are_effective_dated_over_http_and_mcp(app: Applicati
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 }
 
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn tasks_model_price_source_url_is_trimmed_optional_and_checked(app: Application) {
+    let (state, _) = ready(&app).await;
+    let path = "/api/v1/model-prices";
+    let price = |model: &str, source_url: Value| {
+        json!({
+            "model": model, "effective_from": "2026-01-01T00:00:00Z", "source_url": source_url,
+            "input": 2, "cached_input": 0.5, "cache_creation": 4, "output": 8
+        })
+    };
+    let longest = format!("https://example.test/{}", "a".repeat(2048 - 21));
+    for (model, source_url, stored) in [
+        (
+            "linked",
+            json!(" https://example.test/pricing "),
+            json!("https://example.test/pricing"),
+        ),
+        ("longest", json!(longest), json!(longest)),
+        ("blank", json!("  "), Value::Null),
+        ("absent", Value::Null, Value::Null),
+    ] {
+        let body = price(model, source_url);
+        let (status, created) = call(&state, Method::POST, path, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{model}: {created}");
+        assert_eq!(created["data"]["source_url"], stored, "{model}");
+        let (_, listed) = call(&state, Method::GET, &format!("{path}?model={model}"), None).await;
+        assert_eq!(listed["data"], json!([created["data"]]), "{model}");
+    }
+    for source_url in [
+        json!("example.test/pricing"),
+        json!("ftp://example.test/pricing"),
+        json!("file:///etc/passwd"),
+        json!(format!("{longest}a")),
+        json!(7),
+    ] {
+        let body = price("refused", source_url.clone());
+        let (status, body) = call(&state, Method::POST, path, Some(body)).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{source_url}: {body}"
+        );
+        assert_eq!(code(&body), "validation_failed", "{source_url}");
+    }
+    let (_, listed) = call(&state, Method::GET, &format!("{path}?model=refused"), None).await;
+    assert_eq!(listed["data"], json!([]));
+}
+
 fn usage_sample(thread: &str, sample: u64, cost: Option<f64>) -> Value {
     let totals = json!({
         "inputTokens": 1000 * sample, "cachedInputTokens": 300 * sample,
@@ -2344,7 +2400,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
 
     let live = crate::nats_auth::tests::Live::start(&[]).await;
     const NODE: &str = "tasks-dev";
-    let nats = live.gateway.clone();
+    let nats = live.hub.clone();
     static REFUSE_TURN: AtomicBool = AtomicBool::new(false);
     static PULLS: AtomicU64 = AtomicU64::new(0);
     let app = crate::app::testing_mcp_with(move |state| {
@@ -2422,7 +2478,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     ))
                     .with_code("action.unknown"));
                 }
-                // `{}` is no `task.work` reply, so the fake answers Station's clean read of the task checkout.
+                // `{}` is no `task.work` reply, so the fake answers Conn Server's clean read of the task checkout.
                 action::INSTANCE_DESTROY
                 | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
                 | rpc::kind::TASK_WORK => json!({}),
@@ -3023,7 +3079,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
 // ---- task:wake: distinct task instance states and one guarded explicit wake ----
 //
 // Every fixture is synthetic: a fake node agent answers each order and counts it, so a read that woke a task instance or
-// opened a Conn session would show up as an order. The task instance's records are the Gateway's own JSON and SQL.
+// opened a Conn session would show up as an order. The task instance's records are the Hub's own JSON and SQL.
 
 const WAKE_NODE: &str = "wake-node";
 
@@ -3037,7 +3093,7 @@ struct WakeNode {
     orders: std::sync::Mutex<Vec<String>>,
 }
 
-/// A Gateway with MCP whose fake node agent answers every order and call, fails each `instance.wake` while
+/// A Hub with MCP whose fake node agent answers every order and call, fails each `instance.wake` while
 /// `node.fails` is set and each `instance.create` while `node.create_fails` is set.
 fn wake_app(node: std::sync::Arc<WakeNode>) -> Application {
     crate::app::testing_mcp_with(move |state| {
@@ -3090,9 +3146,9 @@ fn wake_app(node: std::sync::Arc<WakeNode>) -> Application {
     })
 }
 
-/// [`wake_gateway`]'s Project on a Linux node that places task starts: it hosts the Project's default and allows task
+/// [`wake_hub`]'s Project on a Linux node that places task starts: it hosts the Project's default and allows task
 /// Instances, so a real `task:start` clones a restricted copy there. Answers the Project and the node's name.
-async fn wake_placing_gateway(app: &Application) -> (TestState, i64, &'static str) {
+async fn wake_placing_hub(app: &Application) -> (TestState, i64, &'static str) {
     const PLACING: &str = "wake-beast";
     let (s, project) = ready(app).await;
     let now = chrono::Utc::now();
@@ -3147,7 +3203,7 @@ async fn wake_placing_gateway(app: &Application) -> (TestState, i64, &'static st
     (s, project, PLACING)
 }
 
-async fn wake_gateway(app: &Application) -> (TestState, i64) {
+async fn wake_hub(app: &Application) -> (TestState, i64) {
     let (s, project) = ready(app).await;
     runner::node(&s, WAKE_NODE, "linux", true).await;
     (s, project)
@@ -3383,7 +3439,7 @@ async fn operations_of(kind: &str) -> i64 {
         .unwrap()
 }
 
-/// What the Gateway recorded for tasks and their task instances, to show that a read or a refusal changed nothing.
+/// What the Hub recorded for tasks and their task instances, to show that a read or a refusal changed nothing.
 async fn task_records() -> String {
     let rows = db::sql(
         "SELECT t.id, t.status, coalesce(t.attention_reason, ''), t.updated_at, coalesce(b.instance_id, 0),
@@ -3446,7 +3502,7 @@ fn wake_result(op: &db::Operation) -> Value {
 }
 
 /// Reads tell creating, sleeping, waking, awake, failed, removing, missing, unknown, stale and never assigned task
-/// instances apart, independent of status, power, setup and Station; a busy Operation is never `waking`; `wake` is
+/// instances apart, independent of status, power, setup and Conn Server; a busy Operation is never `waking`; `wake` is
 /// offered only for a sleeping task instance nothing holds. However often HTTP, MCP and the list read them, nothing
 /// reaches the node (no wake, no Conn session), no Operation starts, no record changes and no update is published.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3454,7 +3510,7 @@ async fn task_wake_reads_tell_task_instance_states_apart_and_never_wake() {
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let backlog = {
             let (code, body) = create(
                 &s,
@@ -3570,7 +3626,7 @@ async fn task_wake_reads_tell_task_instance_states_apart_and_never_wake() {
                 );
             }
         }
-        // Lifecycle, power, setup and Station stay separate facts.
+        // Lifecycle, power, setup and Conn Server stay separate facts.
         let shown = show(&s, &asleep).await;
         assert_eq!(
             (
@@ -3682,7 +3738,7 @@ async fn task_wake_answers_alike_over_http_and_mcp_and_replays_by_request_id() {
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let (task, instance) =
             wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
         let (other, other_instance) =
@@ -3851,13 +3907,13 @@ async fn task_wake_answers_alike_over_http_and_mcp_and_replays_by_request_id() {
 /// Refusals over HTTP and MCP with the same status and code, recording nothing: a task instance that is unassigned,
 /// being created, failed, being removed, missing, replaced (stale identity), unverifiable or belongs to an ended task is
 /// `tasks.instance_unavailable`; one another Operation holds is `instance.lifecycle_busy`, never a wake; a subtask is
-/// `tasks.subtask_lifecycle`; a caller without Gateway access is `403`. Once the holder ends the same task wakes.
+/// `tasks.subtask_lifecycle`; a caller without Hub access is `403`. Once the holder ends the same task wakes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_wake_refuses_ineligible_task_instances_alike_and_records_nothing() {
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let mut unavailable = vec![unbound_task(&s, project, "todo").await];
         let (code_, body) = create(
             &s,
@@ -3952,7 +4008,7 @@ async fn task_wake_refuses_ineligible_task_instances_alike_and_records_nothing()
                 "task {task}"
             );
         }
-        // An unknown peer and a node without Gateway access cannot wake, and never see the action.
+        // An unknown peer and a node without Hub access cannot wake, and never see the action.
         db::insert_node("outsider", "10.44.0.82", &[], chrono::Utc::now())
             .await
             .unwrap();
@@ -3995,14 +4051,14 @@ async fn task_wake_refuses_ineligible_task_instances_alike_and_records_nothing()
 }
 
 /// Concurrent and repeated requests share one running `tasks.wake` Operation and reads show `waking` meanwhile; a failed
-/// wake ends its Operation `failed` with the wake's error, flags nothing and replays as failed, also after a Gateway
+/// wake ends its Operation `failed` with the wake's error, flags nothing and replays as failed, also after a Hub
 /// restart's recovery; a fresh request_id on the still eligible task wakes it with a new Operation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_wake_shares_one_operation_and_retries_after_a_failed_wake() {
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let (task, _) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
         let agent = s.bus.agent().unwrap();
         agent.hold_kind(orbit_proto::action::INSTANCE_WAKE);
@@ -4225,7 +4281,7 @@ async fn task_wake_reads_contradictory_task_instance_facts_as_unknown_and_refuse
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let (status, body) = call(
             &s,
             Method::POST,
@@ -4690,7 +4746,7 @@ async fn task_wake_concurrent_requests_share_one_operation_and_one_node_wake() {
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let (task, _) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
         let agent = s.bus.agent().unwrap();
         agent.hold_kind(orbit_proto::action::INSTANCE_WAKE);
@@ -4789,7 +4845,7 @@ async fn task_wake_rereads_the_task_instance_after_a_stale_offer() {
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let mut holders = Vec::new();
         let mut refused = Vec::new();
         for change in ["held", "replaced", "ended", "removing"] {
@@ -4928,13 +4984,13 @@ async fn task_wake_rereads_the_task_instance_after_a_stale_offer() {
 
 /// Read access to a task instance's node never authorizes the write: a node that holds a grant to the task instance's
 /// node, and a node with no grant, are refused `task:wake` (`403`) over HTTP and MCP, and a read never offers it `wake`.
-/// Nothing is recorded or sent to the node; a caller with Gateway access then wakes the same task.
+/// Nothing is recorded or sent to the node; a caller with Hub access then wakes the same task.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_wake_read_access_to_the_task_instance_node_never_authorizes_the_write() {
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let (task, instance) =
             wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
         let now = chrono::Utc::now();
@@ -4995,7 +5051,7 @@ async fn task_wake_read_access_to_the_task_instance_node_never_authorizes_the_wr
     .await;
 }
 
-/// A request_id that was answered keeps its answer whatever happened since, also after a Gateway restart's recovery, and
+/// A request_id that was answered keeps its answer whatever happened since, also after a Hub restart's recovery, and
 /// over either transport (in any letter case): the task ended meanwhile, the task instance was replaced, and a fresh
 /// request_id is refused. It cannot reach another task, change its payload or an unknown task; a conflict consumes
 /// nothing, so that other task wakes with its own request_id. Nothing starts twice.
@@ -5004,7 +5060,7 @@ async fn task_wake_replays_an_answered_request_id_after_changes_and_a_restart() 
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let (task, task_instance) =
             wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
         let (other, other_instance) =
@@ -5162,7 +5218,7 @@ async fn task_wake_explicit_and_automatic_requests_share_one_wake_operation() {
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let (task, _) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
         wake_sql("UPDATE task_instances SET wake_requested_at = ?2 WHERE task_id = ?1", task.as_i64().unwrap(), "2026-12-17T00:00:00Z").await;
         let shown = wake_read(&s, &task).await;
@@ -5226,7 +5282,7 @@ async fn task_wake_changes_nothing_in_the_task_workflow_and_sends_no_turn() {
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let (waiting, _) =
             wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
         let (running, _) = wake_fixture(&s, project, "running", "active", "asleep").await;
@@ -5353,7 +5409,7 @@ async fn wake_replace(project: i64, task: &Value, old: i64) -> i64 {
 }
 
 /// `task`'s binding records no Instance ID, so a read shows `state` (an unbound copy found by name or none) with no
-/// `instance_id`, power, setup and Station `unknown` and no `wake`; `task:wake` naming `copy` or any other ID is refused
+/// `instance_id`, power, setup and Conn Server `unknown` and no `wake`; `task:wake` naming `copy` or any other ID is refused
 /// `tasks.instance_unavailable` over HTTP and MCP.
 async fn wake_unbound_is_inert(s: &TestState, task: &Value, copy: i64, state: &str) {
     let shown = wake_read(s, task).await;
@@ -5415,7 +5471,7 @@ async fn fleet_node_converge_finishes_while_a_task_wake_waits_behind_it() {
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project, placing) = wake_placing_gateway(&app).await;
+        let (s, project, placing) = wake_placing_hub(&app).await;
         let task = todo_task(&s, project).await;
         wake_bind_on(
             placing,
@@ -5507,7 +5563,7 @@ async fn fleet_node_converge_finishes_while_a_task_wake_waits_behind_it() {
 
 /// A real `task:start` binds the Instance only after its clone succeeded, but the restricted copy exists under the
 /// reserved name from the start. While the clone is held in `creating`, every read (HTTP, MCP, list) says `creating`
-/// with no `instance_id`, `unknown` power, setup and Station and no `wake`, and sends nothing to the node; `task:wake`
+/// with no `instance_id`, `unknown` power, setup and Conn Server and no `wake`, and sends nothing to the node; `task:wake`
 /// naming that copy or any other ID is refused 409 and records nothing. A sibling task never reaches the copy, with the
 /// copy's ID either. Once the clone failed, the read says `failed` and still grants nothing, and so do `active` (not yet
 /// bound) and `destroying` (`removing`).
@@ -5518,7 +5574,7 @@ async fn task_wake_never_reaches_a_task_instance_that_is_still_being_created() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project, _) = wake_placing_gateway(&app).await;
+        let (s, project, _) = wake_placing_hub(&app).await;
         let task = todo_task(&s, project).await;
         let sibling = todo_task(&s, project).await;
         // A sibling with a name reserved and no copy: its own copy is not the one being created.
@@ -5671,7 +5727,7 @@ async fn task_wake_reads_an_unbound_copy_by_name_and_grants_nothing() {
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let mut expected = Vec::new();
         for (task_status, instance_status, power, state) in [
             ("todo", "creating", "awake", "creating"),
@@ -5773,7 +5829,7 @@ async fn task_wake_refuses_a_replaced_task_instance_and_scopes_replays_to_task_a
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let (task, old) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
         let (other, other_instance) =
             wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
@@ -5891,7 +5947,7 @@ async fn task_wake_requires_a_positive_integer_instance_id() {
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let (task, instance) =
             wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
         let records = task_records().await;
@@ -5978,7 +6034,7 @@ async fn task_wake_interrupted_at_the_admit_boundary_wakes_nothing_and_a_retry_s
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         for (power, outcome, wakes) in [("asleep", "woken", 1), ("awake", "already_awake", 0)] {
             for mcp in [false, true] {
                 let (task, instance) =
@@ -6087,7 +6143,7 @@ async fn task_wake_interrupted_at_the_admit_boundary_wakes_nothing_and_a_retry_s
     .await;
 }
 
-/// A wake that was accepted and mapped, then cut off by a Gateway restart while its node wake was still running, ends
+/// A wake that was accepted and mapped, then cut off by a Hub restart while its node wake was still running, ends
 /// `failed`: the same request_id replays that Operation (202, the same ID, `failed`) over HTTP and MCP, however often, and
 /// sends no second node wake; a new request_id on the still sleeping task instance starts a fresh wake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6095,7 +6151,7 @@ async fn task_wake_replays_a_cut_off_wake_after_a_restart_and_a_new_request_star
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let (task, instance) =
             wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
         let agent = std::sync::Arc::clone(s.bus.agent().unwrap());
@@ -6114,7 +6170,7 @@ async fn task_wake_replays_a_cut_off_wake_after_a_restart_and_a_new_request_star
             1
         );
 
-        // The Gateway restarts while the node wake runs: the wake is cut off and ends failed.
+        // The Hub restarts while the node wake runs: the wake is cut off and ends failed.
         crate::operations::resume(&s).await.unwrap();
         crate::extensions::reconcile_runtime("tasks").await;
         assert_eq!(
@@ -6355,7 +6411,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
 /// without a second create order, a second clone call or `start_failed`.
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn interrupted_start_replays_after_default_promotion() {
+async fn live_nats_interrupted_start_replays_after_default_promotion() {
     use orbit_extension::{OperationStatus, RestrictedClone};
     use orbit_proto::{action, instance::AgentHomeFile, rpc};
     use std::sync::Arc;
@@ -6363,7 +6419,7 @@ async fn interrupted_start_replays_after_default_promotion() {
     let live = crate::nats_auth::tests::Live::start(&[]).await;
     const NODE: &str = "tasks-promoted";
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
-    let nats = live.gateway.clone();
+    let nats = live.hub.clone();
     let app = crate::app::testing_mcp_with(move |state| {
         state.nats = nats.clone();
         let agent = crate::bus::fake::Agent::new(|kind, params| {
@@ -6633,7 +6689,7 @@ async fn task_wake_reads_of_an_awake_task_with_conversations_never_pull_metrics_
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let body = history_fixture(&s, project).await;
         let task = body["data"]["id"].clone();
         let subtask = body["data"]["subtasks"][0]["id"].clone();
@@ -6716,8 +6772,8 @@ async fn task_wake_reads_of_an_awake_task_with_conversations_never_pull_metrics_
     .await;
 }
 
-/// A completed task group whose instance is torn down answers its recorded evidence: the Gateway's checks, the
-/// delivery and review receipts (the implementer's reported checks apart from the Gateway's), every finding, and each
+/// A completed task group whose instance is torn down answers its recorded evidence: the Hub's checks, the
+/// delivery and review receipts (the implementer's reported checks apart from the Hub's), every finding, and each
 /// agent's conversations with their usage summed once each. A subtask read keeps to the subtask's own records and its
 /// own agents. Repeated reads over HTTP and MCP reach no node, pull no metrics, open no session and change nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6725,7 +6781,7 @@ async fn task_show_evidence_of_an_ended_task_is_read_from_its_records_only() {
     let node = std::sync::Arc::new(WakeNode::default());
     let app = wake_app(std::sync::Arc::clone(&node));
     app.scope(async || {
-        let (s, project) = wake_gateway(&app).await;
+        let (s, project) = wake_hub(&app).await;
         let body = history_fixture(&s, project).await;
         let task = body["data"]["id"].clone();
         let subtask = body["data"]["subtasks"][0]["id"].clone();
@@ -6988,6 +7044,54 @@ async fn tasks_annotator_batches_create_hold_and_replay_over_http_only(app: Appl
         !names.iter().any(|name| name.contains("annotator")),
         "{names:?}"
     );
+}
+
+/// A batch's `title` names the task it creates; without one the first annotation line does.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn tasks_annotator_batch_title_names_the_created_task(app: Application) {
+    const B: &str = "/api/v1/tasks/annotator-batches";
+    let (s, project) = ready(&app).await;
+    let batch = |project: i64, title: Value| {
+        json!({"project_id": project, "batch_id": "a", "entry": "annotator",
+            "annotations": "\nFix the footer.\nAnd the logo.", "title": title})
+    };
+    for title in [json!("  "), json!("x".repeat(161)), json!(7)] {
+        let (status, body) = call(&s, Method::POST, B, Some(batch(project, title.clone()))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{title}: {body}");
+        assert_eq!(code(&body), "validation_failed", "{title}");
+        assert!(body.to_string().contains("title"), "{body}");
+    }
+    let count: Option<i64> = db::sql("SELECT COUNT(*) FROM tasks")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap();
+    assert_eq!(count, Some(0));
+
+    let (status, other) = call(
+        &s,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({"slug": "untitled", "type": "generic"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{other}");
+    let longest = "x".repeat(160);
+    for (project, title, expected) in [
+        (project, json!(longest), longest.as_str()),
+        (
+            other["data"]["id"].as_i64().unwrap(),
+            Value::Null,
+            "Annotations: Fix the footer.",
+        ),
+    ] {
+        let (status, created) = call(&s, Method::POST, B, Some(batch(project, title))).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(
+            show(&s, &created["data"]["task_id"]).await["title"],
+            expected
+        );
+    }
 }
 
 /// `delivery_revisions` is on the top-level task read only, over HTTP and MCP: each published revision oldest first,

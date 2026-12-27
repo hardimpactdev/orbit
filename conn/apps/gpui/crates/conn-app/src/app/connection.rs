@@ -4,7 +4,7 @@ use conn_client::{ClientEvent, Connection, ConnectionStatus, ServerConfig, Start
 use conn_state::ShellState;
 use gpui_kit::Context;
 
-use super::{ConnApp, default_device_name};
+use super::{ConnMacApp, default_device_name};
 
 /// Whether a [`ConnectionStatus::Failed`] status represents an authentication/authorization
 /// refusal from `conn-server` (or a rejected pairing token exchange).
@@ -23,7 +23,7 @@ pub(super) fn is_auth_failure(connection: Option<&Connection>, message: &str) ->
     message.contains("401") || lower.contains("auth") || lower.contains("unauthorized")
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Display name advertised to `conn-server` on the `panels.requests` stream.
     pub(super) fn device_name(&self) -> String {
         self.orbit
@@ -38,7 +38,7 @@ impl ConnApp {
     ///
     /// Orbit sessions pass `stop_on_auth_rejection = true` so a 401/403 handshake ends with
     /// [`ConnectionStatus::Failed`] instead of retrying a revoked bearer forever, allowing the app
-    /// to evict the stale bearer and re-pair through Orbit Gateway.
+    /// to evict the stale bearer and re-pair through Orbit Hub.
     pub(super) fn start_connection(
         config: ServerConfig,
         device_name: String,
@@ -158,7 +158,7 @@ impl ConnApp {
     /// Whether an automatic Orbit held-session re-pair may run for `server_id`.
     pub(super) fn can_repair_orbit_target(&self, server_id: &str) -> bool {
         #[cfg(test)]
-        if crate::orbit_sync::held_session_gateway::has_script(server_id) {
+        if crate::orbit_sync::held_session_hub::has_script(server_id) {
             return true;
         }
         let _ = server_id;
@@ -178,7 +178,7 @@ impl ConnApp {
         self.fetch_and_connect_orbit_target(server_id, target.display_title(), cx);
     }
 
-    /// Fetches a held session for `server_id` from Orbit Gateway and connects as the primary
+    /// Fetches a held session for `server_id` from Orbit Hub and connects as the primary
     /// server once the Hub confirms it. Does not require `self.orbit.fleet` to be populated yet
     /// (e.g. cold-launch auth rejection recovery before the initial fleet fetch finishes).
     pub(super) fn fetch_and_connect_orbit_target(
@@ -194,7 +194,7 @@ impl ConnApp {
 
         // The read can take up to 60 s. A later choice of primary, another target read or any
         // connection, replaces it; its answer then changes nothing. Each also stops it, so no
-        // replaced read keeps polling the Gateway.
+        // replaced read keeps polling the Hub.
         self.orbit.target_read_generation = self.orbit.target_read_generation.wrapping_add(1);
         let read = (self.orbit.target_read_generation, self.connection_gen);
         self.stop_target_read();
@@ -237,7 +237,7 @@ impl ConnApp {
                     app.orbit.persist_sessions();
                     // A freshly-paired bearer must reach Connected before another automatic
                     // auth-rejection re-pair is allowed, preventing hot-loops against a server
-                    // rejecting even the Gateway's current held session.
+                    // rejecting even the Hub's current held session.
                     app.connect_to_server_config(
                         config,
                         Some(server_id),
@@ -260,7 +260,7 @@ impl ConnApp {
     }
 
     /// Aborts the held-session read `connect_orbit_target` left out, if any: its future is
-    /// dropped, so it polls the Gateway no more. The server's hold Operation is shared and stays.
+    /// dropped, so it polls the Hub no more. The server's hold Operation is shared and stays.
     fn stop_target_read(&mut self) {
         if let Some(read) = self.orbit.target_read.take() {
             read.abort();

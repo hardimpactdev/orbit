@@ -1,4 +1,4 @@
-//! Generates `src/types.rs` and `src/ops.rs` from the Gateway document and `operations.txt`.
+//! Generates `src/types.rs` and `src/ops.rs` from the Hub document and `operations.txt`.
 //!
 //! ```sh
 //! cargo run -p conn-hub-api --features gen                    # regenerate src/
@@ -12,9 +12,9 @@
 //! definition names, and lists them in `ops::CONTRACT_OPERATION_IDS`. Their answers and wire
 //! types are the definition's, so no generated type is kept for them.
 //!
-//! The document is Orbit's `docs/openapi.json` in this monorepo: the bytes the Gateway embeds and
+//! The document is Orbit's `docs/openapi.json` in this monorepo: the bytes the Hub embeds and
 //! serves at `GET /api/v1/openapi.json`, read at [`DOCUMENT`] relative to this crate. `--document`
-//! reads another copy of it instead, such as the body the Gateway served. Nothing pins the whole
+//! reads another copy of it instead, such as the body the Hub served. Nothing pins the whole
 //! document: `--check` fails only when the generated `src/` or `operations.txt` disagrees with it,
 //! so an edit to an operation Conn does not consume changes nothing here. The generator never
 //! fetches anything.
@@ -32,7 +32,7 @@ use serde_json::{Map, Value, json};
 
 type Result<T> = std::result::Result<T, String>;
 
-const UNTYPED: &str = "TODO(6200): an untyped object in the Gateway document; typed once Orbit \
+const UNTYPED: &str = "TODO(6200): an untyped object in the Hub document; typed once Orbit \
                        group 6200 documents it.";
 const STRIPPED: &[&str] = &[
     "pattern",
@@ -55,7 +55,7 @@ const STRIPPED: &[&str] = &[
 const MANAGED_PREFIX: &str = "/api/v1/conn/managed/";
 type AddedField = (&'static str, &'static str, fn() -> Value);
 
-/// Fields a newer Gateway added as required, which older live Gateways still omit. Each one is
+/// Fields a newer Hub added as required, which older live Hubs still omit. Each one is
 /// made optional with this default, so both decode until the fleet rollout is done. Empty: the
 /// release 2214 entries (`ConnEnvironment.is_primary_agent` and `roles`) belonged to
 /// `conn-environment-list`, which Orbit's document does not serve.
@@ -526,7 +526,7 @@ impl Model {
         );
         let _ = writeln!(
             code,
-            "/// Operations Conn used that the Gateway document does not serve: `(operationId, why)`. \
+            "/// Operations Conn used that the Hub document does not serve: `(operationId, why)`. \
              Nothing is generated for them."
         );
         let unsupported: Vec<String> = listed
@@ -544,7 +544,7 @@ impl Model {
         }
         let file: syn::File = syn::parse_file(&code).map_err(|error| format!("ops.rs: {error}"))?;
         Ok(format!(
-            "{HEADER}//! One struct per Gateway operation in `operations.txt`.\n\n{}",
+            "{HEADER}//! One struct per Hub operation in `operations.txt`.\n\n{}",
             prettyplease::unparse(&file)
         ))
     }
@@ -658,7 +658,7 @@ impl Model {
         };
         let _ = writeln!(
             code,
-            "impl crate::GatewayOperation for {name} {{\n\
+            "impl crate::HubOperation for {name} {{\n\
              const ID: &'static str = {id:?};\n\
              const METHOD: crate::Method = crate::Method::{method};\n\
              const PATH_TEMPLATE: &'static str = {path:?};\n\

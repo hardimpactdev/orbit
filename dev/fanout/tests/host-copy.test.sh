@@ -38,7 +38,7 @@ calls=$(
 )
 steps=$(sed -n 's/^on_fanout \([a-z_]*\) .*/\1/p' <<<"$calls" | tr '\n' ' ')
 check "no die" "$(grep -c '^die' <<<"$calls")" 0
-check "inner steps in order" "$steps" "gateway_proxy_ensure inner_retake_base wait_fleet gateway_github_check tooling_push "
+check "inner steps in order" "$steps" "hub_proxy_ensure inner_retake_base wait_fleet hub_github_check tooling_push "
 check "converge is the last inner step" "$(grep '^on_fanout' <<<"$calls" | tail -n 1)" \
   "on_fanout tooling_push orbit-base && fleet_converge orbit-base"
 exit "$fail"

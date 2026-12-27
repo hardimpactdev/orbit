@@ -2,21 +2,21 @@
 //!
 //! The policy is the one Desktop's linked environments follow (`connect_linked` and
 //! `repair_linked_environment` in `conn-app`): connect with the held session's bearer and
-//! `stop_on_auth_rejection`; when Station refuses that bearer (a 401/403 handshake or a
+//! `stop_on_auth_rejection`; when Conn Server refuses that bearer (a 401/403 handshake or a
 //! `1008 access revoked` close), read the held session from the Hub again and connect with what
 //! it returns. When the Hub itself refuses (`403 node_access.required`), access is withdrawn:
 //! nothing more is attempted until a fresh authorization starts a new hold.
 //!
-//! The Hub is a scripted [`GatewayTransport`] behind the real [`OrbitFleetClient`] held-session
-//! read, and Station is the scripted fake from `conn-client`'s tests. Both run on one
+//! The Hub is a scripted [`HubTransport`] behind the real [`OrbitFleetClient`] held-session
+//! read, and Conn Server is the scripted fake from `conn-client`'s tests. Both run on one
 //! current-thread runtime, so "no further attempt" is checked across ten minutes of fake time.
 #![expect(
     clippy::expect_used,
-    reason = "test setup panics when the fake Hub or Station misbehaves"
+    reason = "test setup panics when the fake Hub or Conn Server misbehaves"
 )]
 
-#[path = "../../../conn-client/tests/support/station.rs"]
-mod station;
+#[path = "../../../conn-client/tests/support/conn_server.rs"]
+mod conn_server;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,12 +27,10 @@ use conn_client::{
     ProtocolPreference, ServerConfig, StartOptions,
 };
 use conn_orbit::fleet::OrbitFleetClient;
-use conn_orbit::gateway::{
-    BoxFuture, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
-};
+use conn_orbit::hub::{BoxFuture, HubError, HubRequest, HubResponse, HubTransport};
 use conn_orbit::{HeldSessionError, HeldSessionRequest};
+use conn_server::{ACCESS_REVOKED, ConnServer, NODE_ACCESS_REQUIRED, PROBE, UNAUTHORIZED, Visit};
 use serde_json::json;
-use station::{ACCESS_REVOKED, NODE_ACCESS_REQUIRED, PROBE, Station, UNAUTHORIZED, Visit};
 use tokio::sync::mpsc;
 
 const ENV: &str = "env-remote";
@@ -51,15 +49,15 @@ enum Grant {
 }
 
 struct Hub {
-    station: url::Url,
+    conn_server: url::Url,
     grant: Mutex<Grant>,
     reads: AtomicUsize,
 }
 
 impl Hub {
-    fn new(station: &Station) -> Arc<Self> {
+    fn new(conn_server: &ConnServer) -> Arc<Self> {
         Arc::new(Self {
-            station: station.url.clone(),
+            conn_server: conn_server.url.clone(),
             grant: Mutex::new(Grant::Valid),
             reads: AtomicUsize::new(0),
         })
@@ -74,11 +72,8 @@ impl Hub {
     }
 }
 
-impl GatewayTransport for Hub {
-    fn send(
-        &self,
-        request: GatewayRequest,
-    ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+impl HubTransport for Hub {
+    fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         assert_eq!(request.path, SESSION, "only the held session is read");
         let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
         let grant = *self.grant.lock().expect("grant");
@@ -86,7 +81,7 @@ impl GatewayTransport for Hub {
             Grant::Valid => (
                 200,
                 json!({"data": {
-                    "environment_id": ENV, "url": self.station.as_str(), "token_type": "Bearer",
+                    "environment_id": ENV, "url": self.conn_server.as_str(), "token_type": "Bearer",
                     "access_token": format!("bearer-{read}"), "expires_at": null
                 }}),
             ),
@@ -97,7 +92,7 @@ impl GatewayTransport for Hub {
         };
         Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status,
                 body: body.to_string(),
             })
@@ -110,7 +105,7 @@ impl GatewayTransport for Hub {
 enum Report {
     /// A session is open on this connection.
     Connected(Connection),
-    /// Station refused the session's bearer; the policy reads the held session again.
+    /// Conn Server refused the session's bearer; the policy reads the held session again.
     Reauthorizing,
 }
 
@@ -160,21 +155,21 @@ async fn hold_remote(
 
 struct Remote {
     hub: Arc<Hub>,
-    station: Station,
+    conn_server: ConnServer,
     reports: mpsc::UnboundedReceiver<Report>,
     policy: tokio::task::JoinHandle<HeldSessionError>,
 }
 
 impl Remote {
     async fn start(script: impl IntoIterator<Item = Visit>) -> Self {
-        let station = Station::start(script).await;
-        let hub = Hub::new(&station);
-        let fleet = OrbitFleetClient::new(Arc::clone(&hub) as Arc<dyn GatewayTransport>);
+        let conn_server = ConnServer::start(script).await;
+        let hub = Hub::new(&conn_server);
+        let fleet = OrbitFleetClient::new(Arc::clone(&hub) as Arc<dyn HubTransport>);
         let (tx, reports) = mpsc::unbounded_channel();
         let policy = tokio::spawn(hold_remote(fleet, tx));
         Self {
             hub,
-            station,
+            conn_server,
             reports,
             policy,
         }
@@ -205,8 +200,8 @@ impl Remote {
     }
 
     /// The policy ended on the Hub's refusal; then fake time passes without a single request to
-    /// the Hub or Station.
-    async fn ends_withdrawn(self) -> (Arc<Hub>, Station) {
+    /// the Hub or Conn Server.
+    async fn ends_withdrawn(self) -> (Arc<Hub>, ConnServer) {
         let refused = tokio::time::timeout(Duration::from_secs(120), self.policy)
             .await
             .expect("the policy ends")
@@ -217,7 +212,7 @@ impl Remote {
             "the Hub withdrew access"
         );
         assert_eq!(refused.status(), Some(403), "the Hub answered 403");
-        let (reads, visits) = (self.hub.reads(), self.station.visits());
+        let (reads, visits) = (self.hub.reads(), self.conn_server.visits());
         tokio::time::sleep(QUIET).await;
         assert_eq!(
             self.hub.reads(),
@@ -225,11 +220,11 @@ impl Remote {
             "no held-session read after withdrawal"
         );
         assert_eq!(
-            self.station.visits(),
+            self.conn_server.visits(),
             visits,
             "no connection attempt after withdrawal"
         );
-        (self.hub, self.station)
+        (self.hub, self.conn_server)
     }
 }
 
@@ -253,7 +248,7 @@ async fn repeated_401s_recover_while_the_hub_still_authorizes() {
         "the recovered session answers"
     );
     assert_eq!(
-        remote.station.bearers(),
+        remote.conn_server.bearers(),
         ["bearer-1", "bearer-2", "bearer-3", "bearer-4"],
         "each refused bearer is replaced by a fresh held session, without any manual step"
     );
@@ -266,7 +261,7 @@ async fn repeated_401s_recover_while_the_hub_still_authorizes() {
 async fn access_revoked_on_a_live_session_ends_the_remote_until_reauthorized() {
     let mut remote = Remote::start([ACCESS_REVOKED]).await;
     let conn = remote.connected().await;
-    // The Hub withdraws access; Station closes the open session.
+    // The Hub withdraws access; Conn Server closes the open session.
     remote.hub.set(Grant::Withdrawn);
     let in_flight = dispatch(&conn);
     remote.reauthorizing().await;
@@ -274,13 +269,13 @@ async fn access_revoked_on_a_live_session_ends_the_remote_until_reauthorized() {
         matches!(in_flight.await.expect("joins"), Err(ClientError::Auth(_))),
         "the send in flight is dropped, not resent"
     );
-    let (hub, station) = remote.ends_withdrawn().await;
-    assert_eq!((hub.reads(), station.visits()), (2, 1));
+    let (hub, conn_server) = remote.ends_withdrawn().await;
+    assert_eq!((hub.reads(), conn_server.visits()), (2, 1));
 
     // A fresh authorization starts a new hold, which connects again.
     hub.set(Grant::Valid);
-    station.then([Visit::Serve]);
-    let fleet = OrbitFleetClient::new(Arc::clone(&hub) as Arc<dyn GatewayTransport>);
+    conn_server.then([Visit::Serve]);
+    let fleet = OrbitFleetClient::new(Arc::clone(&hub) as Arc<dyn HubTransport>);
     let (tx, mut reports) = mpsc::unbounded_channel();
     let policy = tokio::spawn(hold_remote(fleet, tx));
     let Some(Report::Connected(conn)) = reports.recv().await else {
@@ -292,7 +287,7 @@ async fn access_revoked_on_a_live_session_ends_the_remote_until_reauthorized() {
 
 #[tokio::test(start_paused = true)]
 async fn node_access_required_during_retry_backoff_ends_the_remote() {
-    // The network drops; access is withdrawn while the client waits to retry. Station refuses
+    // The network drops; access is withdrawn while the client waits to retry. Conn Server refuses
     // the retry with 403, and the Hub refuses the new hold.
     let mut remote =
         Remote::start([Visit::DropOnRequest, NODE_ACCESS_REQUIRED, Visit::Serve]).await;
@@ -304,13 +299,13 @@ async fn node_access_required_during_retry_backoff_ends_the_remote() {
         matches!(in_flight.await.expect("joins"), Err(ClientError::Auth(_))),
         "the send in flight is dropped, not resent"
     );
-    let (_, station) = remote.ends_withdrawn().await;
+    let (_, conn_server) = remote.ends_withdrawn().await;
     assert_eq!(
-        station.visits(),
+        conn_server.visits(),
         2,
         "the scheduled retry was the last attempt"
     );
-    assert_eq!(station.answered(), 0);
+    assert_eq!(conn_server.answered(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -318,7 +313,7 @@ async fn drops_and_restarts_recover_without_a_new_hold() {
     let mut remote = Remote::start([
         Visit::DropOnRequest,
         Visit::Refuse(503, "station.starting"),
-        station::SERVICE_RESTART,
+        conn_server::SERVICE_RESTART,
         Visit::Serve,
     ])
     .await;
@@ -328,8 +323,8 @@ async fn drops_and_restarts_recover_without_a_new_hold() {
         "the send survives the drop and the restart"
     );
     assert_eq!(remote.hub.reads(), 1, "the bearer was never refused");
-    assert_eq!(remote.station.visits(), 4);
-    assert_eq!(remote.station.bearers(), vec!["bearer-1"; 4]);
+    assert_eq!(remote.conn_server.visits(), 4);
+    assert_eq!(remote.conn_server.bearers(), vec!["bearer-1"; 4]);
     assert!(!conn.auth_rejected());
     remote.policy.abort();
 }

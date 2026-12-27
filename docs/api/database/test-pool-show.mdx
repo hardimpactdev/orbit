@@ -16,7 +16,7 @@ description: "Inspect a managed SQL database's parallel test database pool, free
 <div className="flow-at" data-chart="database/test-pool-show"></div>
 
 <Accordion title="Changes from Orbit">
-- Orbit provisioned parallel test pools on `database:create` without a dedicated HTTP inspection endpoint; `database:test-pool:show` adds a synchronous SQLite read (`GET /api/v1/database-connections/{database_connection}/test-pool`) using plain `orbit-gateway` naming, returning slot counts and active or expired leases with no node contact and no passwords.
+- Orbit provisioned parallel test pools on `database:create` without a dedicated HTTP inspection endpoint; `database:test-pool:show` adds a synchronous SQLite read (`GET /api/v1/database-connections/{database_connection}/test-pool`) using plain `orbit-hub` naming, returning slot counts and active or expired leases with no node contact and no passwords.
 </Accordion>
 
 ## Error codes

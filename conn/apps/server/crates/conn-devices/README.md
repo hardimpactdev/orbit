@@ -1,53 +1,74 @@
 # conn-devices
 
-Device hosts for the Device panel and the device tools: iOS Simulators and Android Emulators
-on this machine, or on a Mac over SSH. The T3 server's `apps/server/src/device` is the
-reference. A Conn Server in a Linux container reaches simulators only on an SSH host, so that
-is the main path.
+iOS Simulators and Android Emulators for agents, on the Macs that Orbit lets their Instance use.
+Each operation goes through the Orbit-services door of the Instance's host, which asks the Hub for
+permission every time
+([Devices for agents](../../../../../docs/concepts/instance-devices.mdx)).
+
+That is the only way Conn Server reaches a device. It opens no SSH connection, installs and starts
+no device tools, has no device settings and serves no devices of its own machine. People use
+Desktop's Devices panel, which connects to each Mac itself.
 
 | Path | Holds |
 | --- | --- |
-| `src/service.rs` | `Devices`: the hosts, the published `DeviceServiceState`, `device.*` |
-| `src/ssh.rs` | An SSH host: T3's Node bootstrap, `ssh -L` for the hub and daemon, reconnects |
-| `src/local.rs` | This machine: npm installs under `<home>/tools`, the hub and daemon as children |
-| `src/hub.rs` | expo-device-hub: list, boot, attach, shutdown, screenshot |
-| `src/actions.rs` | Device settings: simctl, serve-sim's helper, adb |
-| `src/agent.rs` | agent-device sessions, config files, launchers |
+| `src/service.rs` | `Devices`: what the tools, the command and the end of a thread share |
+| `src/macs.rs` | The Macs: the door client, thread sessions, command handles, refusals |
 | `src/tool_api.rs` | `device_list`, `device_open`, `device_screenshot`, `device_close` |
-| `src/proxy.rs` | The hub proxy's allow-lists and the MJPEG still-frame repeat |
-| `src/generated.rs` | From `apps/server`, hand-owned since upstream T3 Code `05e3674636` |
+| `src/command.rs` | `conn-server device-command`: the command `device_open` returns |
+| `src/http.rs` | The plain HTTP client of the door and the command |
 
-The server side: `conn-server/src/methods/devices.rs` (the methods) and
-`conn-server/src/routes/device_hub.rs` (`/api/device-hub/*`); `conn-mcp/src/tools/devices.rs`.
+The server side: `conn-mcp/src/tools/devices.rs` and `conn-server/src/routes/device_command.rs`
+(`/api/device-command`).
 
-## How a device opens
+## How an agent's device opens
 
-1. `device.list` (or a tool) makes the host ready. For an SSH host: `ssh … sh -c '<PATH setup>
-   … exec node'` with T3's bootstrap script on stdin, in mode `probe`, then `start` (or
-   `agent-start` for agents). The script installs the pinned expo-device-hub (and agent-device)
-   in `~/.conn/device/tools` on the Mac and starts them for this server's owner folder.
-2. One `ssh -L` forwards the hub (and the daemon) to loopback ports here. ssh's stdin stays
-   open: when the server goes, the remote `cat` ends and the forward with it. Three missed
-   health probes in a row, or an ssh exit, reconnect with a backoff of 1 to 30 s.
-3. `device.open` boots or attaches through the hub; the Device panel streams through the proxy.
-4. `device_open` also writes the daemon's endpoint to `<state>/device/hosts/<hash>.json` and a
-   launcher under `<state>/device/targets/<session>/agent-device` with the target flags built
-   in. The launcher runs the local agent-device CLI (installed with npm on first use).
+1. `device_list` asks the door for the permitted Macs, and each ready one for its devices. A Mac is
+   `node:<name>`. Nothing is kept for the next call.
+2. `device_open` opens a session on the Mac and keeps it for the thread, Mac and device. Opening the
+   same device again replaces the session.
+3. It returns `<conn-server> device-command <server> <id>`. The ID names that session and the agent
+   session that opened it, and grants nothing: activity records command lines, and other threads
+   can read those. The command turns its arguments into one typed action and posts it to
+   `/api/device-command` with the credential in `CONN_DEVICE_CREDENTIAL`.
+4. That credential says who calls. Each provider puts its own session's into the environment of the
+   agent's shells, only with device tools. It is derived one way from the session's `/mcp` bearer and
+   works nowhere else. The server then runs the action only on this machine, for the agent
+   session that opened the device, while it is live, has device access and may act.
+
+A session and its command end on `device_close`, on another `device_open` of the device, when the Hub
+refuses the Mac, when the thread settles, is archived or is deleted, and when the server ends. The
+command also ends with the agent session, also where a shared process (Codex's `app-server`) keeps
+the credential for the thread's next one. Permission that comes back revives neither.
+
+A started emulator changes its ID from its name to its serial. `device_open` gives out the session
+only once it knows the new ID, and closes it otherwise. A failed or replaced open leaves the
+thread's sessions at once. While the Hub gives no answer for its close, it is tried again in the
+background, so its place on the host is freed.
+
+An agent, or a build it runs, may print its environment. The engine takes the session's `/mcp`
+bearer, its device credential and the Instance credential out of every provider event as it comes in
+(`conn-provider/src/event_redactor.rs`). It knows them by value, whatever variable holds them, also
+where one is split over output chunks, so no stream, stored row or cold copy has one. Processes of one
+user in one Instance can still read each other's environment: this keeps agents apart, not hostile
+programs.
+
+Without `ORBIT_SERVICES_URL` and `ORBIT_MODEL_KEY`, and on macOS, agents get no device tools.
 
 ## Bounds
 
-One state behind one lock, published through a watch channel (a slow subscriber skips states).
-Command output is capped at 64 MiB; JSON answers at 4 MiB; ssh's stderr tail at 2,000 bytes.
-The proxy streams with backpressure (a channel of one chunk); for MJPEG it keeps only the last
-frame (at most 16 MiB). Launchers follow the sessions; all go at start.
+JSON answers are capped at 4 MiB and the door's answers, which carry screenshots, at 64 MiB. The
+door holds at most 8 agent sessions for an Instance and ends an idle one after 30 minutes; the table
+here drops them after the same time.
 
-## Drift
+## What earlier versions left
 
-T3's bootstrap script, launcher, tool pins (`deviceToolVersions.json`), screenshot script and
-proxy lists are hand-owned in `src/generated.rs`. Test changes with `cargo test -p conn-devices`.
+Earlier versions also served a Device panel from this machine and from Macs over SSH. At start the
+server removes the files it wrote into its own state folder to reach devices without asking the Hub:
+the launchers in `<state>/device/targets/<session>` and the daemon addresses and tokens in
+`<state>/device/hosts/<24 hex digits>.json`. The settings load drops their settings and secrets
+([Settings secrets](../../docs/conn-only-areas.md)).
 
-## Not served
-
-Expo and Simlock hosts (cloud and leased devices): the state leaves `supportsEasHosts` and
-`supportsSimlockHosts` out, so clients do not offer them, and `device.easAccount` and
-`device.simlockIdentity` answer the T3 device service's own typed error for that case.
+It touches nothing else. With `--state-dir ~/.conn` on a Mac, `device/hosts` also holds the folders
+of other servers that used the Mac over SSH, and those stay. So do the npm installs in
+`<home>/tools`, `<state>/device/agent-device` and `~/.conn/device`, all unused, and no process is
+stopped.

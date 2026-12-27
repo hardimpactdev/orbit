@@ -1,4 +1,4 @@
-//! Claude's `ServerProvider` entry, probed as the T3 server probes it
+//! Claude's `ServerProvider` entry, probed as the upstream server probes it
 //! (`checkClaudeProviderStatus` and `probeClaudeCapabilities` in
 //! `apps/server/src/provider/ClaudeProvider.ts`, `buildServerProvider` and
 //! `withInstanceIdentity` from `provider-core`).
@@ -116,7 +116,7 @@ fn set(env: &mut Vec<(String, String)>, name: &str, value: &str) {
 }
 
 /// `mergeClaudeProcessEnvironment`, then `makeClaudeEnvironment`: the host environment with
-/// T3's changes, the instance's entries, the settings entrypoint, and `CLAUDE_CONFIG_DIR` for
+/// Upstream's changes, the instance's entries, the settings entrypoint, and `CLAUDE_CONFIG_DIR` for
 /// a `homePath`.
 fn process_environment(
     settings: &StatusSettings,
@@ -618,7 +618,7 @@ fn clamp_percent(value: f64) -> f64 {
     }
 }
 
-/// An ISO date as T3's `DateTime.formatIso` writes it, or `None` when it does not parse.
+/// An ISO date as upstream's `DateTime.formatIso` writes it, or `None` when it does not parse.
 fn iso(value: &Value) -> Option<String> {
     let text = value.as_str().filter(|s| !s.is_empty())?;
     let ms = conn_support::time::millis_from_iso(text)?;
@@ -834,7 +834,7 @@ fn strip_context_window_suffix(id: &str) -> &str {
 }
 
 /// `stripClaudeBackendDecoration`: a Bedrock or Vertex prefix (`us.anthropic.`), version
-/// (`-v1:0`) and `@` revision go, as T3's regular expressions remove them.
+/// (`-v1:0`) and `@` revision go, as upstream's regular expressions remove them.
 pub(crate) fn strip_backend_decoration(id: &str) -> &str {
     let mut id = id;
     if let Some(rest) = id.strip_prefix("anthropic.") {
@@ -1019,7 +1019,7 @@ pub struct ProbeInput<'a> {
     pub settings_entrypoint: Option<String>,
     /// `ANTHROPIC_BASE_URL` from Claude's user or managed settings.
     pub settings_base_url: Option<String>,
-    /// The folder probes run in (T3: its state folder).
+    /// The folder probes run in (upstream: its state folder).
     pub cwd: Option<PathBuf>,
     pub checked_at: String,
 }
@@ -1138,7 +1138,7 @@ where
         "includeStatus": true,
         "unsetEnv": ["FORCE_CODE_TERMINAL"],
         "timeoutMs": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-        "graceMs": gateway_grace_ms(&env, input.settings_base_url.as_deref()),
+        "graceMs": hub_grace_ms(&env, input.settings_base_url.as_deref()),
         "spawnThroughEnv": cfg!(target_os = "linux") && env_supports_chdir(),
     });
     let answer = capabilities(Value::Object(options), extra, timeout + HOST_CALL_SLACK).await;
@@ -1179,7 +1179,7 @@ where
         .or_else(|| get(&env, "ANTHROPIC_BASE_URL").map(str::to_owned));
     let endpoint = custom_endpoint(base_url.as_deref());
     if endpoint.is_none() && !caps.authenticated() {
-        // T3 reads `CLAUDE_CONFIG_DIR` from the Claude environment; with one it names the
+        // Upstream reads `CLAUDE_CONFIG_DIR` from the Claude environment; with one it names the
         // folder and the cwd (`claudeSignedOutMessage`, JSON-quoted paths).
         let message = match get(&env, "CLAUDE_CONFIG_DIR") {
             None => "Claude Code is not authenticated. Run `claude auth login` and try again."
@@ -1245,7 +1245,7 @@ where
     (entry(models, commands(Some(&caps)), probe), effort_caps)
 }
 
-/// `customClaudeApiEndpointHost`, giving the origin T3 shows as the endpoint.
+/// `customClaudeApiEndpointHost`, giving the origin upstream shows as the endpoint.
 fn custom_endpoint(base_url: Option<&str>) -> Option<String> {
     let url = base_url?.trim();
     let (scheme, rest) = url.split_once("://")?;
@@ -1271,7 +1271,7 @@ fn custom_endpoint(base_url: Option<&str>) -> Option<String> {
 }
 
 /// `claudeGatewayDiscoveryGraceMs`.
-fn gateway_grace_ms(env: &[(String, String)], settings_base_url: Option<&str>) -> u64 {
+fn hub_grace_ms(env: &[(String, String)], settings_base_url: Option<&str>) -> u64 {
     let enabled = get(env, "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY")
         .unwrap_or("")
         .trim()
@@ -1319,7 +1319,7 @@ mod tests {
     use conn_provider::manifest::resolve_family;
 
     #[test]
-    fn versions_compare_as_t3_semver() {
+    fn versions_compare_as_upstream_semver() {
         use std::cmp::Ordering::*;
         assert_eq!(compare_versions("2.1.293", "2.1.280"), Greater);
         assert_eq!(compare_versions("2.1", "2.1.0"), Equal);
@@ -1410,9 +1410,9 @@ mod tests {
         }
     }
 
-    /// T3's "lists a modelPicker model that the family aliases resolve to" (#51120).
+    /// Upstream's "lists a modelPicker model that the family aliases resolve to" (#51120).
     #[test]
-    fn a_gateway_model_the_family_aliases_point_at_gets_its_own_row() {
+    fn a_hub_model_the_family_aliases_point_at_gets_its_own_row() {
         let row = |value: &str, resolved: &str| json!({"value": value, "resolvedModel": resolved, "displayName": resolved});
         let models = reported_models(&[
             row("opus", "codex-2/gpt-6.1-sol"),
@@ -1432,7 +1432,7 @@ mod tests {
     }
 
     #[test]
-    fn backend_decorations_strip_as_t3_does() {
+    fn backend_decorations_strip_as_upstream_does() {
         assert_eq!(
             strip_backend_decoration("us.anthropic.claude-x-v2:0"),
             "claude-x"

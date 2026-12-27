@@ -7,15 +7,15 @@ sequenceDiagram
   %% lane D icon=server pill=target tone=amber
   %% lane GH icon=cloud pill=external tone=green
   participant C as HTTP / MCP<br/>API client
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant GH as GitHub API<br/>api.github.com
   C->>G: Show CI runner inventory<br/>GET /api/v1/ci/inventory
   %%> Request:
   %%> - `GET /api/v1/ci/inventory`, or MCP tool `ci-inventory`
   Note over G: Check WireGuard peer & access<br/>403
   %%> Checks:
-  %%> - requires WireGuard peer identity and Gateway access (`403`)
+  %%> - requires WireGuard peer identity and Hub access (`403`)
   G->>D: Read Scale Sets, Actions & App<br/>ci_scaleset_* · ci_actions_* · github_app
   %%> What it reads:
   %%> - Linux proofs, macOS Scale Sets and macOS assignments that are not `cleaned`, most recently updated first

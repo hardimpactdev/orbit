@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/github/webhook"
 description: "Receive signed GitHub App webhook deliveries: answer pings, re-sync installations, and schedule task merges and deployments."
 ---
 
-Webhook endpoint that GitHub calls for the Gateway's GitHub App. Every delivery is verified with `X-Hub-Signature-256` against the stored encrypted webhook secret.
+Webhook endpoint that GitHub calls for the Hub's GitHub App. Every delivery is verified with `X-Hub-Signature-256` against the stored encrypted webhook secret.
 
 ## Behavior
 
@@ -14,16 +14,16 @@ Webhook endpoint that GitHub calls for the Gateway's GitHub App. Every delivery 
 - **Headers**:
   - `X-Hub-Signature-256` (required): `sha256=<hex>` HMAC-SHA256 digest of the raw request body.
   - `X-GitHub-Event`: GitHub event name (`ping`, `installation`, `installation_repositories`, `installation_target`, or any other event).
-  - `X-GitHub-Delivery`: the delivery's GUID. The Gateway handles one delivery per GUID at a time and records each GUID it handled (at most 2,000 from the last 30 days). A recorded GUID returns `200 OK` with `"handled": "duplicate"` and runs nothing again. A `ping` and a failed delivery are not recorded, and a delivery without the header is handled without this check.
+  - `X-GitHub-Delivery`: the delivery's GUID. The Hub handles one delivery per GUID at a time and records each GUID it handled (at most 2,000 from the last 30 days). A recorded GUID returns `200 OK` with `"handled": "duplicate"` and runs nothing again. A `ping` and a failed delivery are not recorded, and a delivery without the header is handled without this check.
 - **Signature checks**:
-  - If the Gateway has no App or no stored `webhook_secret` (`webhook_configured: false` in [`github:app:show`](/api/github/app-show)), returns `404 github.webhook_unconfigured`.
+  - If the Hub has no App or no stored `webhook_secret` (`webhook_configured: false` in [`github:app:show`](/api/github/app-show)), returns `404 github.webhook_unconfigured`.
   - If `X-Hub-Signature-256` is missing, malformed, or does not match the raw body, returns `401 github.signature_invalid` without contacting GitHub.
 - **Event handling**:
   - **`ping`**: Returns `200 OK` with `{ "data": { "event": "ping", "handled": "pong" } }`.
   - **`installation`, `installation_repositories`, `installation_target`**: Re-reads all App installations from GitHub (`GET /app/installations`) using the same logic as [`github:app:sync`](/api/github/app-sync), stores the updated list, and returns `200 OK` with `{ "data": { "event": "<event>", "handled": "synced", "installations": <count> } }`. If GitHub cannot be read, keeps the previous list and returns `503 github.unavailable` so GitHub records the delivery as failed and lets you redeliver it.
   - **Task pull request events**: `check_suite` and `check_run` (`completed` with `success`, `neutral`, or `skipped`), `status` (`success`), `pull_request` (`opened`, `reopened`, `ready_for_review`, `synchronize`, or `closed` when merged), and `merge_group` (`checks_requested`) go to the task merge queue of each Project that uses the App for that repository. A `pull_request_review` that requests changes, or a `pull_request_review_comment` or `issue_comment` that starts with `/fix` followed by a request, can start a fix-up.
-  - **Conflict checks**: A `push` to a Project's default branch makes the Gateway read each of that Project's eligible task pull requests, and a `pull_request` or check event, red checks included, reads the task pull request it names. Only GitHub's explicit `mergeable: false` on the published, approved head starts a conflict round, with or without `auto_merge`. A red check alone, a `null` answer while GitHub still computes mergeability, a clean pull request, or a stale, held or unrelated one starts nothing, and the reply does not change. See [`task:resolve-conflicts`](/api/task/resolve-conflicts).
-  - **Deployment events**: `push`, `check_suite`, `check_run`, and `status` wake automatic deployment for the Instances that deploy that repository. A successful check on the release branch, or a published release with the build tag, wakes Gateway release automation when the repository is the release source.
+  - **Conflict checks**: A `push` to a Project's default branch makes the Hub read each of that Project's eligible task pull requests, and a `pull_request` or check event, red checks included, reads the task pull request it names. Only GitHub's explicit `mergeable: false` on the published, approved head starts a conflict round, with or without `auto_merge`. A red check alone, a `null` answer while GitHub still computes mergeability, a clean pull request, or a stale, held or unrelated one starts nothing, and the reply does not change. See [`task:resolve-conflicts`](/api/task/resolve-conflicts).
+  - **Deployment events**: `push`, `check_suite`, `check_run`, and `status` wake automatic deployment for the Instances that deploy that repository. A successful check on the release branch, or a published release with the build tag, wakes Hub release automation when the repository is the release source.
   - When an event scheduled work, the reply is `202 Accepted` with `{ "data": { "event": "<event>", "handled": "scheduled" } }`.
   - **All other events**: Returns `202 Accepted` with `{ "data": { "event": "<event>", "handled": "ignored" } }` without calling GitHub.
 
@@ -41,7 +41,7 @@ Webhook endpoint that GitHub calls for the Gateway's GitHub App. Every delivery 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `github.signature_invalid` | Missing, malformed, or mismatched `X-Hub-Signature-256` header. |
-| `404` | `github.webhook_unconfigured` | No GitHub App or no webhook secret is stored on the Gateway. |
+| `404` | `github.webhook_unconfigured` | No GitHub App or no webhook secret is stored on the Hub. |
 | `500` | `github.key_invalid` | The stored GitHub App key is not a usable RSA key when syncing installations. |
 | `500` | `internal` | Internal database error. |
 | `503` | `github.unavailable` | GitHub could not be read during an installation event sync; the previous list stays stored. |

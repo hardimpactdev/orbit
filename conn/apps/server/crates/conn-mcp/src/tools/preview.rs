@@ -1,12 +1,12 @@
 //! Agent browser calls share the server's tab state. A call that names a tab a Conn desktop
-//! registered (or follows one there) goes to that desktop, as in T3's broker.
+//! registered (or follows one there) goes to that desktop, as in upstream's broker.
 use super::{Args, Cx, ToolError, ToolResult, fail, str_arg};
 use conn_contract::{AgentPanelKind, AgentPanelRequest};
 use conn_preview::relay::{RelayCall, RelayFailure};
 use conn_preview::tabs::Preview;
 use serde_json::{Map, Value, json};
 
-/// T3's `PREVIEW_RECORDING_STOP_TIMEOUT_MS`.
+/// Upstream's `PREVIEW_RECORDING_STOP_TIMEOUT_MS`.
 const RECORDING_STOP_TIMEOUT_MS: u64 = 120_000;
 
 pub(super) async fn call(cx: &Cx<'_>, name: &str, args: &Args) -> ToolResult {
@@ -96,7 +96,7 @@ pub(super) async fn call(cx: &Cx<'_>, name: &str, args: &Args) -> ToolResult {
     }
     let environment = cx.config().environment_id.as_str();
     let tab = str_arg(args, "tabId");
-    // Deliberate divergence from T3 (see `conn_preview::relay`): a desktop's integrated browser
+    // Deliberate divergence from upstream (see `conn_preview::relay`): a desktop's integrated browser
     // is the agent's default. A call that names no tab goes to the thread's desktop tab, and when
     // a desktop that hosts agent tabs (it advertised `hostsAgentTabs`) has no tab for the thread
     // yet, one is opened in its Browser panel first. A desktop that does not host tabs (the
@@ -117,7 +117,7 @@ pub(super) async fn call(cx: &Cx<'_>, name: &str, args: &Args) -> ToolResult {
                 .any(|hosted| hosted.tab == tab)
         })
     {
-        // T3's desktop runner: its endpoint cannot be reached from the agent's server.
+        // Upstream's desktop runner: its endpoint cannot be reached from the agent's server.
         return Err(ToolError::Preview {
             tag: "PreviewAutomationExecutionError",
             message:
@@ -174,12 +174,12 @@ pub(super) async fn call(cx: &Cx<'_>, name: &str, args: &Args) -> ToolResult {
     let (desktop_input, timeout_ms) = desktop_input(name, args);
     // The GPUI host's runner has no `open`: with a desktop that hosts agent tabs, opening is
     // showing the thread's desktop tab, navigated if the agent gave an address. Any other desktop
-    // (the Electron app) runs T3's `open` as T3 sends it.
+    // (the Electron app) runs upstream's `open` as upstream sends it.
     let hosted = preview.desktop_tabs(environment, &caller.thread_id);
     // A desktop tab on the thread always wins over the server's browser: without a named tab,
     // `preview_open` drives the thread's desktop tab even when no tab-hosting desktop holds a
     // panel subscription here (its panel stream can lag its tab registration, or belong to an
-    // older Conn). A named desktop tab with no tab host present still gets T3's `open`.
+    // older Conn). A named desktop tab with no tab host present still gets upstream's `open`.
     // A web panel's tab is never the tab `preview_open` reuses: it serves only calls that name it.
     let desktop_open = name == "preview_open"
         && !hosted.is_empty()
@@ -233,7 +233,7 @@ pub(super) async fn call(cx: &Cx<'_>, name: &str, args: &Args) -> ToolResult {
             let relayed = result.map_err(relay_failure)?;
             target_tab = relayed.tab;
             let opened = relayed.value;
-            // Only `evaluate` answers with any JSON; the rest must be objects (T3 decodes them).
+            // Only `evaluate` answers with any JSON; the rest must be objects (upstream decodes them).
             if operation != "evaluate" && !opened.is_object() {
                 return Err(ToolError::Preview {
                     tag: "PreviewAutomationMalformedResponseError",
@@ -337,7 +337,7 @@ pub(super) async fn call(cx: &Cx<'_>, name: &str, args: &Args) -> ToolResult {
             return Ok(json!({"url":url,"screenshotPath":path}));
         }
     }
-    // T3 reads the page again for the tool icon on the tab the result names, else the target.
+    // Upstream reads the page again for the tool icon on the tab the result names, else the target.
     let status_tab = if operation == "evaluate" {
         None
     } else {
@@ -348,7 +348,7 @@ pub(super) async fn call(cx: &Cx<'_>, name: &str, args: &Args) -> ToolResult {
     }
     .or(target_tab);
     if desktop && let Some(schema) = crate::catalog::result_schema(name) {
-        // A desktop answers with its own runner's fields; T3 encodes them with the tool's schema.
+        // A desktop answers with its own runner's fields; upstream encodes them with the tool's schema.
         value = crate::catalog::prune(&schema, value);
     }
     if desktop && name == "preview_status" && tab.is_none() {
@@ -424,7 +424,7 @@ fn relay_failure(failure: RelayFailure) -> ToolError {
     }
 }
 
-/// The input T3's preview handlers send to a host, without `tabId` (it travels apart), and
+/// The input upstream's preview handlers send to a host, without `tabId` (it travels apart), and
 /// the call's timeout.
 fn desktop_input(name: &str, args: &Args) -> (Value, Option<u64>) {
     let mut input: Map<String, Value> = args.clone();
@@ -469,7 +469,7 @@ fn desktop_input(name: &str, args: &Args) -> (Value, Option<u64>) {
     (Value::Object(input), timeout_ms)
 }
 
-/// T3's broker adds the thread's desktop tabs to a server browser status, each read again
+/// Upstream's broker adds the thread's desktop tabs to a server browser status, each read again
 /// from its desktop (500 ms, without moving the agent's tab).
 async fn add_desktop_tabs(
     preview: &Preview,
@@ -690,7 +690,7 @@ async fn open_desktop_tab(cx: &Cx<'_>, preview: &Preview, environment: &str, thr
     has_browser_tab(preview, environment, thread)
 }
 
-/// T3's `open` with `reuseExistingTab: false` on a desktop: the desktop of the agent's current
+/// Upstream's `open` with `reuseExistingTab: false` on a desktop: the desktop of the agent's current
 /// Browser tab makes a new one in the thread, and this waits for it to register. `None` when the
 /// thread has no Browser tab to start from, or the desktop answers with the same tab (it does not
 /// make tabs for agents); the call then reuses the current tab.

@@ -3,7 +3,7 @@
 use conn_contract::OrchestrationV2ThreadHistoryPage;
 use gpui_kit::{Context, Task};
 
-use super::ConnApp;
+use super::ConnMacApp;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HistoryRequest {
@@ -20,7 +20,7 @@ pub(crate) struct TaskHistoryRead {
     _reader: Task<()>,
 }
 
-impl ConnApp {
+impl ConnMacApp {
     fn details_history_request(&self) -> Option<(HistoryRequest, &str)> {
         if !self.thread_details.open || self.draft.is_some() {
             return None;

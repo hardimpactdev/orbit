@@ -187,7 +187,7 @@ pub(crate) async fn admit_fleet(
     repin: &[db::tools::Tool],
     agent_pin: Option<DeferredAgentPin>,
 ) -> ApiResult<Admitted> {
-    // Keep host adoption in the Station worker, even on a retry or FIFO resume.
+    // Keep host adoption in the Conn Server worker, even on a retry or FIFO resume.
     let mut input = json!({"nodes": names, "full": false, "agent_fleet": true});
     let mut admitted =
         admit_operation(state, MANY, input.clone(), names, None, false, None).await?;
@@ -374,7 +374,7 @@ async fn admit_provider_template(
     db::Operation,
     Option<orbit_proto::provider_template::Target>,
 )> {
-    use crate::gateway_release::VERSION;
+    use crate::hub_release::VERSION;
     let record = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found("Node not found."))?;
@@ -665,9 +665,9 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn node_show_reports_stale_gateway_transport_ports(app: Application) {
+    async fn node_show_reports_stale_hub_transport_ports(app: Application) {
         let state = state(&app).await;
-        // The broker owner is compared the same way as the Gateway node.
+        // The broker owner is compared the same way as the Hub node.
         for (name, role) in [("n1", "gateway"), ("n2", "nats")] {
             node(name, &[(role, "active")]).await;
             crate::presence::test_heartbeat(name, Utc::now())
@@ -1017,11 +1017,11 @@ mod tests {
     const DNS_COMMIT: &str = "4444444444444444444444444444444444444444";
     const DNS_BINARY: &[u8] = b"orbit-dns-binary";
 
-    /// The fake GitHub's listener, bound before the Gateway state so its URL can be the state's `github_api`.
+    /// The fake GitHub's listener, bound before the Hub state so its URL can be the state's `github_api`.
     static FAKE_GITHUB: std::sync::Mutex<Option<std::net::TcpListener>> =
         std::sync::Mutex::new(None);
 
-    /// A Gateway with a release origin, a release service and a fake GitHub that publishes one green `orbit-dns`
+    /// A Hub with a release origin, a release service and a fake GitHub that publishes one green `orbit-dns`
     /// build, and an agent that answers every order.
     fn with_dns_release() -> Application {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1047,8 +1047,8 @@ mod tests {
             services.singleton(move |_| {
                 let database = database.clone();
                 async move {
-                    Ok(crate::gateway_release::Service {
-                        settings: crate::gateway_release::Settings::from_config(
+                    Ok(crate::hub_release::Service {
+                        settings: crate::hub_release::Settings::from_config(
                             &database,
                             "127.0.0.1:8080",
                             3,
@@ -1289,18 +1289,23 @@ mod tests {
         }
     }
 
-    /// A Gateway whose Mac installs each Tool at its pin, or at some version when it has none. It takes or refuses a
+    /// A Hub whose Mac installs each Tool at its pin, or at some version when it has none. It takes or refuses a
     /// settings order by the rules the Mac's own agent uses ([`orbit_proto::host_link`]).
     fn with_tool_agent() -> Application {
-        crate::app::testing_with(|state| tool_agent(state, true))
+        crate::app::testing_with(|state| tool_agent(state, true, true))
     }
 
     /// As [`with_tool_agent`], on Macs whose Screen setup fails.
     fn with_failing_screen() -> Application {
-        crate::app::testing_with(|state| tool_agent(state, false))
+        crate::app::testing_with(|state| tool_agent(state, false, true))
     }
 
-    fn tool_agent(state: &mut crate::AppState, screen_works: bool) {
+    /// As [`with_tool_agent`], on Macs whose Orbit user is not logged in.
+    fn with_logged_out_macs() -> Application {
+        crate::app::testing_with(|state| tool_agent(state, true, false))
+    }
+
+    fn tool_agent(state: &mut crate::AppState, screen_works: bool, logged_in: bool) {
         let agent = crate::bus::fake::Agent::new_with_node(move |node, kind, params| {
             use orbit_proto::{ActionError, host_link};
             let accepted = match kind {
@@ -1330,6 +1335,9 @@ mod tests {
                 .into_iter()
                 .flatten()
                 .map(|tool| {
+                    if !logged_in && tool["devices"] == true {
+                        return json!({"id": tool["id"], "status": "waiting"});
+                    }
                     let version = tool["desired_version"].as_str().unwrap_or("25.2.1");
                     json!({"id": tool["id"], "status": "installed", "installed_version": version})
                 })
@@ -1493,6 +1501,92 @@ mod tests {
             orders[2].params,
             json!({"settings": {"enabled": false, "allow_agents": false}})
         );
+    }
+
+    /// A Mac whose Orbit user is not logged in postpones its device Tools and installs them itself after the login. The
+    /// Hub keeps nothing pending meanwhile and adopts them from the report, without another order.
+    #[laravel::test(app = with_logged_out_macs)]
+    async fn devices_tools_postponed_until_the_login_are_adopted_from_the_report(app: Application) {
+        use orbit_proto::{
+            state::{DevicePlatformStatus as Status, NodeDevices},
+            tool_pins::DEVICE_TOOLS,
+        };
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        applies_devices(&state, "mini");
+        let [node, engine, driver] = DEVICE_TOOLS;
+        let older = db::tools::insert(
+            &db::tools::NewTool {
+                node: "mini",
+                manager: engine.manager,
+                package: engine.package,
+                desired_version: Some("0.0.1"),
+                version_constraint: None,
+                apt_repository_id: None,
+                release: None,
+                status: "installed",
+                installed_version: Some("0.0.1"),
+                owned: true,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        db::tools::adopt(older.id, Some("0.0.1"), None, "0.0.1", Utc::now())
+            .await
+            .unwrap();
+
+        switch(&state, "mini", json!({"devices": true})).await;
+        let orders = settled_orders(&state, "mini", 2).await;
+        assert_eq!(sent_tools(&orders[1]), device_tools_in_order());
+        assert_eq!(orders[1].params["tools"][0]["devices"], true);
+        let kept = device_tools("mini").await;
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(
+            (kept[0].id, kept[0].status.as_str()),
+            (older.id, "installed")
+        );
+        assert_eq!(kept[0].installed_version.as_deref(), Some("0.0.1"));
+
+        let mut observed = state.node_states.latest("mini").unwrap();
+        let record = db::get_node("mini").await.unwrap().unwrap();
+        let order = state.nats_keys.devices_order(&record).unwrap();
+        observed.device_settings = Some(order.digest());
+        let mut report = async |ios, android| {
+            observed.observed_at = Utc::now();
+            observed.devices = Some(NodeDevices {
+                ios: Some(ios),
+                android: Some(android),
+            });
+            crate::presence::test_report(&state, observed.clone(), observed.observed_at)
+                .await
+                .unwrap();
+            // The Mac installs before its next report.
+            for tool in [node, engine, driver] {
+                let version = tool.version.unwrap_or("25.2.1");
+                let packages = observed.tools.entry(tool.manager.into()).or_default();
+                packages.insert(tool.package.into(), version.into());
+            }
+        };
+        report(Status::Starting, Status::Starting).await;
+        report(Status::Ready, Status::AndroidSdkMissing).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while device_tools("mini").await.len() < DEVICE_TOOLS.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the Hub adopts the Tools");
+        settled_orders(&state, "mini", 2).await;
+        for tool in device_tools("mini").await {
+            let wanted = DEVICE_TOOLS.iter().find(|t| t.package == tool.package);
+            assert!(crate::converge::device_tool_recorded(
+                wanted.unwrap(),
+                &tool
+            ));
+        }
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        settled_orders(&state, "mini", 2).await;
     }
 
     /// Naming roles, even none, keeps a converge off the Tools, also with `full`. The device settings still go.

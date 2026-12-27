@@ -29,7 +29,7 @@ impl Runner {
         })
     }
 
-    /// The runner as the Gateway core takes it.
+    /// The runner as the Hub core takes it.
     pub(crate) fn target(&self, node: String) -> MacRunner {
         MacRunner {
             node,
@@ -131,7 +131,7 @@ fn require_macos(field: &str, node: &orbit_extension::NodeFacts) -> HostResult<(
     .with_details(json!({"node": node.name})))
 }
 
-/// Checks a runner when it is set. Resolves the Gateway's host, so a caller without one (a database-only path) still
+/// Checks a runner when it is set. Resolves the Hub's host, so a caller without one (a database-only path) still
 /// stores a checked shape.
 pub(crate) async fn check_set(field: &str, runner: &Runner) -> HostResult<()> {
     let host = laravel::resolve::<dyn Host>()

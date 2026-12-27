@@ -7,13 +7,13 @@ sequenceDiagram
   %% lane S icon=server pill=files tone=green
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP<br/>calling node
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant S as Screenshot store<br/>data_dir/annotation-assets
   participant D as Database<br/>annotations · tombstones · annotation_assets
   C->>G: Upload or download an annotation's screenshot<br/>/api/v1/annotations/{annotation}/screenshot
   %%> Requests:
   %%> - `PUT /annotations/{annotation}/screenshot?environment_id&thread_id` (`annotation:screenshot:upload`): the image itself as the body, its type in `Content-Type`
-  %%> - `GET /annotations/{annotation}/screenshot?environment_id&thread_id` (`annotation:screenshot:download`): the bytes, so a consuming Station keeps a local copy
+  %%> - `GET /annotations/{annotation}/screenshot?environment_id&thread_id` (`annotation:screenshot:download`): the bytes, so a consuming Conn Server keeps a local copy
   %%> - HTTP only; the owner is `(environment_id, thread_id)`
   Note over G: Check the query, the type and the owner's access<br/>owner · Content-Type · environment · Project
   %%> Requirements:
@@ -35,7 +35,7 @@ sequenceDiagram
   else PUT: upload
     G->>S: Stream into a temp file<br/>count · SHA-256 · header · trailer
     %%> What it does:
-    %%> - the body is read as it arrives and never buffered whole; the Gateway's 2 MiB request limit and the buffered idempotency path do not apply
+    %%> - the body is read as it arrives and never buffered whole; the Hub's 2 MiB request limit and the buffered idempotency path do not apply
     %%> - each chunk is counted and hashed; the chunk that would pass 8 MiB (8,388,608 bytes) is refused before it is written
     %%> - the format and dimensions come from the image's own header: PNG `IHDR` (with its CRC), JPEG `SOFn`, WebP `VP8 `/`VP8L`/`VP8X`; no image library reads the bytes
     %%> - the image must end whole: PNG `IEND`, JPEG `EOI`, or exactly the WebP `RIFF` length

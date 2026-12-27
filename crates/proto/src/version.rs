@@ -1,4 +1,4 @@
-//! Tool version constraints: the one rule the Gateway (admission) and the agent (candidate check) share.
+//! Tool version constraints: the one rule the Hub (admission) and the agent (candidate check) share.
 //!
 //! Ported from Orbit:
 //! - [`normalize_semver`] is `SemverVersionNormalizer` and [`normalize_debian`] is `DebianVersionNormalizer`

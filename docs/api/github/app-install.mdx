@@ -2,18 +2,18 @@
 title: "github:app:install"
 sidebarTitle: "github:app:install"
 openapi: "/openapi.json POST /api/v1/github/app/install"
-description: "Start a GitHub App manifest registration when the Gateway has no App, or return the App's GitHub installation URL when one is registered."
+description: "Start a GitHub App manifest registration when the Hub has no App, or return the App's GitHub installation URL when one is registered."
 ---
 
-Start a GitHub App registration on a Gateway without an App, or get the installation page URL for the App the Gateway already owns.
+Start a GitHub App registration on a Hub without an App, or get the installation page URL for the App the Hub already owns.
 
 ```bash
-curl -sS -X POST "https://gateway.orbit/api/v1/github/app/install" \
+curl -sS -X POST "https://hub.orbit/api/v1/github/app/install" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "orbit-acme",
     "owner": "acme",
-    "hub_url": "https://gateway.orbit",
+    "hub_url": "https://hub.orbit",
     "webhook_url": "https://hooks.example.com/api/v1/github/webhook"
   }'
 ```
@@ -29,10 +29,10 @@ curl -sS -X POST "https://gateway.orbit/api/v1/github/app/install" \
 | `name` | no | `"orbit"` | 1–34 ASCII letters, digits, spaces, `.`, `_`, or `-`, starting and ending with a letter or digit. Applies to a first registration only; GitHub prompts for another name in the browser if taken. |
 | `owner` | no | your personal account | GitHub organization login: 1–39 ASCII letters, digits, or `-`, starting and ending with a letter or digit. Applies to a first registration only. |
 | `hub_url` | over MCP | request `Host` + `X-Forwarded-Proto` | Absolute `http://` or `https://` URL (max 2048 characters, no query, fragment, credentials, or whitespace; trailing `/` stripped). The operator's browser must reach this address so GitHub can redirect back to [`github:app:callback`](/api/github/app-callback). Required via MCP or when the request has no usable `Host`. |
-| `webhook_url` | no | omitted | Absolute `https://` URL (HTTPS only) where GitHub delivers App webhooks (typically `https://<gateway>/api/v1/github/webhook`). When set, the registration manifest includes `hook_attributes: { "url": webhook_url, "active": true }`. |
+| `webhook_url` | no | omitted | Absolute `https://` URL (HTTPS only) where GitHub delivers App webhooks (typically `https://<hub>/api/v1/github/webhook`). When set, the registration manifest includes `hook_attributes: { "url": webhook_url, "active": true }`. |
 
 - **Without an App (`step: "register"`)**: Generates a 64-character random `state`, stores only its SHA-256 digest with the registration details in SQLite (replacing any previous pending registration), and sets a 1-hour expiry. Returns `url: "{hub_url}/api/v1/github/app/register?state={state}"`, `accounts: []`, `accounts_status: "unknown"`, and `observed_at: null`. Open `url` in a browser that can reach `hub_url` to run [`github:app:register`](/api/github/app-register) and confirm on GitHub.
-- **With an App (`step: "install"`)**: Returns `url: "https://github.com/apps/{slug}/installations/new"` along with the recorded `accounts`, `accounts_status` (`unknown`, `current`, or `stale`), and `observed_at`. The Gateway also checks GitHub for updated webhook subscriptions. Open `url` in a browser to install the App on an account or adjust its repository selection, then call [`github:app:sync`](/api/github/app-sync) (or wait for an installation webhook) to update the stored list.
+- **With an App (`step: "install"`)**: Returns `url: "https://github.com/apps/{slug}/installations/new"` along with the recorded `accounts`, `accounts_status` (`unknown`, `current`, or `stale`), and `observed_at`. The Hub also checks GitHub for updated webhook subscriptions. Open `url` in a browser to install the App on an account or adjust its repository selection, then call [`github:app:sync`](/api/github/app-sync) (or wait for an installation webhook) to update the stored list.
 
 ## Flow
 

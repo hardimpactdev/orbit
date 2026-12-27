@@ -1,6 +1,6 @@
 ---
 title: "Analytics"
-description: "Gateway extension running Plausible as managed Docker Processes with encrypted API credentials, per-Instance tracking Routes, and live Stats API reads."
+description: "Hub extension running Plausible as managed Docker Processes with encrypted API credentials, per-Instance tracking Routes, and live Stats API reads."
 ---
 
 **Analytics** (`analytics`) is an Orbit [extension](/concepts/extensions) with its own runtime switch, independent of [`metrics`](/concepts/metrics). It deploys Plausible (with PostgreSQL and ClickHouse) as managed Docker [Processes](/concepts/processes) (via `bollard`)—never as a core node role—and manages per-Instance tracking Routes and live Stats API queries.

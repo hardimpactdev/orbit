@@ -6,8 +6,8 @@
 //! `--plugin-dir` (every value, to `plugins`; a bare one stays last in `extraArgs`),
 //! `--permission-mode`, `--dangerously-skip-permissions`, `--append-system-prompt` and
 //! `--append-system-prompt-file` (to the system prompt's `append`), and `--settings` (inline
-//! JSON or a file, beneath T3's own settings). Every other flag goes to the SDK's `extraArgs`
-//! in the order T3's object holds it: first appearance, last value.
+//! JSON or a file, beneath upstream's own settings). Every other flag goes to the SDK's `extraArgs`
+//! in the order upstream's object holds it: first appearance, last value.
 //!
 //! The order of keys reaches the CLI as bytes (`--settings` text, argv), and `serde_json`
 //! sorts keys, so the values here keep their order ([`Json`]) and are written with
@@ -117,7 +117,7 @@ const TAKEN: [&str; 7] = [
 /// What the launch arguments give one query.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Applied {
-    /// `extraArgs` before T3 adds `thinking-display`.
+    /// `extraArgs` before upstream adds `thinking-display`.
     pub extra_args: Vec<(String, Option<String>)>,
     /// `--permission-mode` with a value.
     pub permission_mode: Option<String>,
@@ -136,7 +136,7 @@ pub struct Applied {
 }
 
 /// Applies `args` for a query in `cwd`. Reads the append and settings files: blocking, call it
-/// off the runtime thread. A value the CLI would refuse is an error, as in T3 (these flags
+/// off the runtime thread. A value the CLI would refuse is an error, as in upstream (these flags
 /// never reach the CLI, so it cannot refuse them itself).
 pub fn apply(args: &str, cwd: Option<&str>) -> Result<Applied, String> {
     if args.is_empty() {

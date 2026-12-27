@@ -141,8 +141,8 @@ const WEST: &str = "studio-west";
 const ALPHA: &str = "model-alpha";
 const BETA: &str = "model-beta";
 
-/// A Station with the default Claude parent instance and the [`EAST`] and [`WEST`] instances.
-struct BatchStation {
+/// A Conn Server with the default Claude parent instance and the [`EAST`] and [`WEST`] instances.
+struct BatchConnServer {
     f: Fixture,
     sessions: Vec<Arc<std::sync::atomic::AtomicUsize>>,
     calls: Vec<Arc<std::sync::Mutex<Vec<String>>>>,
@@ -160,7 +160,7 @@ struct BatchWork {
     recorded: usize,
 }
 
-fn batch_station(name: &str) -> BatchStation {
+fn batch_conn_server(name: &str) -> BatchConnServer {
     let models = json!([
         {"slug": ALPHA, "name": ALPHA, "isCustom": true},
         {"slug": BETA, "name": BETA, "isCustom": true},
@@ -188,10 +188,10 @@ fn batch_station(name: &str) -> BatchStation {
         listed,
         None,
     );
-    BatchStation { f, sessions, calls }
+    BatchConnServer { f, sessions, calls }
 }
 
-impl BatchStation {
+impl BatchConnServer {
     async fn work(&self, c: &mut Client<'_>, parent: &Value, child: &str) -> BatchWork {
         let listed = c
             .ok(
@@ -228,7 +228,7 @@ impl BatchStation {
 
 /// Configures `thread` to run [`BETA`] on [`WEST`] next, without sending, and checks the saved
 /// thread shows it.
-async fn configure_west_beta(s: &BatchStation, c: &mut Client<'_>, thread: &str) -> Value {
+async fn configure_west_beta(s: &BatchConnServer, c: &mut Client<'_>, thread: &str) -> Value {
     let beta = json!({"instanceId": WEST, "model": BETA});
     c.ok(
         "conn_thread_configure",
@@ -246,7 +246,7 @@ async fn configure_west_beta(s: &BatchStation, c: &mut Client<'_>, thread: &str)
 /// choice.
 #[tokio::test(flavor = "current_thread")]
 async fn batch_replay_reports_original_run_selection() {
-    let s = batch_station("batch-replay-selection");
+    let s = batch_conn_server("batch-replay-selection");
     let (parent, caller) = running_parent(&s.f).await;
     let mut agent = Client::open(&s.f.service, caller).await;
     let mut user = Client::open(&s.f.service, client(true)).await;
@@ -317,7 +317,7 @@ async fn batch_replay_reports_original_run_selection() {
 /// and a retried idle, message-free batch reports the thread's current choice without work.
 #[tokio::test(flavor = "current_thread")]
 async fn batch_replay_reports_failed_run_and_idle_current_choice() {
-    let s = batch_station("batch-replay-failed-idle");
+    let s = batch_conn_server("batch-replay-failed-idle");
     let (parent, caller) = running_parent(&s.f).await;
     let mut agent = Client::open(&s.f.service, caller).await;
     let mut user = Client::open(&s.f.service, client(true)).await;
@@ -737,7 +737,7 @@ async fn handoff_moves_thread_ends_old_run_and_resumes_in_worktree() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn nested_inputs_validate_before_access_and_trim_as_t3() {
+async fn nested_inputs_validate_before_access_and_trim_as_upstream() {
     let f = fixture("handoff-input");
     let (_, caller) = running_parent(&f).await;
     let mut agent = Client::open(&f.service, caller).await;
@@ -1193,7 +1193,7 @@ async fn handoff_reports_the_committed_continuation_when_the_caller_ends_during_
     );
 }
 
-/// T3 `cleanUpSettledThread` (`ThreadSettlementService.ts:700`): a settled thread's own
+/// Upstream `cleanUpSettledThread` (`ThreadSettlementService.ts:700`): a settled thread's own
 /// worktree runs the project's `runOnSettle` script in a fresh `settle-` terminal; a delegate
 /// that shares its parent's checkout runs nothing. The host's settle effect, and its
 /// once-per-settlement rule, are proven in `conn-server`'s `host.rs`.
@@ -1375,7 +1375,7 @@ async fn a_settled_worktree_thread_runs_its_settle_script_in_its_own_checkout() 
     terminals.shutdown().await;
 }
 
-/// A custom Codex model as the Station lists it, with its `reasoningEffort` choices.
+/// A custom Codex model as the Conn Server lists it, with its `reasoningEffort` choices.
 /// `None` lists no option descriptors, as an older descriptor does.
 fn codex_model(slug: &str, efforts: Option<&[&str]>) -> Value {
     let mut model = json!({"slug": slug, "name": slug, "isCustom": true});
@@ -1391,16 +1391,16 @@ fn codex_model(slug: &str, efforts: Option<&[&str]>) -> Value {
     model
 }
 
-/// A Station with one ready Codex instance, `research-west`, on an isolated fake provider.
+/// A Conn Server with one ready Codex instance, `research-west`, on an isolated fake provider.
 /// `models` is its live listing: a test changes it as discovery would.
-struct CodexStation {
+struct CodexConnServer {
     f: Fixture,
     models: Arc<std::sync::Mutex<Vec<Value>>>,
     sessions: Arc<std::sync::atomic::AtomicUsize>,
     calls: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
-fn codex_station(name: &str, models: Vec<Value>) -> CodexStation {
+fn codex_conn_server(name: &str, models: Vec<Value>) -> CodexConnServer {
     let models = Arc::new(std::sync::Mutex::new(models));
     let provider = FakeProvider::new("research-west").with_driver("codex");
     let (sessions, calls) = (provider.sessions.clone(), provider.calls.clone());
@@ -1421,7 +1421,7 @@ fn codex_station(name: &str, models: Vec<Value>) -> CodexStation {
         None,
         None,
     );
-    CodexStation {
+    CodexConnServer {
         f,
         models,
         sessions,
@@ -1429,7 +1429,7 @@ fn codex_station(name: &str, models: Vec<Value>) -> CodexStation {
     }
 }
 
-/// The work a station holds: threads listed, runs of each named thread, provider sessions
+/// The work a Conn Server holds: threads listed, runs of each named thread, provider sessions
 /// opened, and turns started.
 #[derive(Debug, PartialEq)]
 struct Work {
@@ -1439,7 +1439,7 @@ struct Work {
     starts: usize,
 }
 
-impl CodexStation {
+impl CodexConnServer {
     async fn work(&self, c: &mut Client<'_>, threads: &[&str]) -> Work {
         let listed = c
             .ok(
@@ -1521,7 +1521,7 @@ async fn settle(c: &mut Client<'_>, launched: &Value) {
 /// request ID then launches the corrected choice once.
 #[tokio::test(flavor = "current_thread")]
 async fn launch_rejects_unsupported_codex_effort() {
-    let s = codex_station(
+    let s = codex_conn_server(
         "codex-effort",
         vec![
             codex_model("private-model", Some(&["low", "medium"])),
@@ -1623,7 +1623,7 @@ async fn launch_rejects_unsupported_codex_effort() {
 /// fresh request with it, or an idle launch's first message with it, is refused.
 #[tokio::test(flavor = "current_thread")]
 async fn accepted_codex_effort_replays_after_the_model_drops_it() {
-    let s = codex_station(
+    let s = codex_conn_server(
         "codex-effort-stale",
         vec![codex_model(
             "private-model",
@@ -1697,7 +1697,7 @@ async fn accepted_codex_effort_replays_after_the_model_drops_it() {
 /// The custom Claude instance the Claude launch tests list, with its own fake provider.
 const CLAUDE_INSTANCE: &str = "claude-work";
 
-/// A Claude model as the Station lists it: its `effort` choices (`None` lists no option
+/// A Claude model as the Conn Server lists it: its `effort` choices (`None` lists no option
 /// descriptors), and the boolean Ultracode toggle when `toggle` is set.
 fn claude_model(slug: &str, efforts: Option<&[&str]>, toggle: bool) -> Value {
     let mut model = json!({"slug": slug, "name": slug, "isCustom": true});
@@ -1717,11 +1717,11 @@ fn claude_model(slug: &str, efforts: Option<&[&str]>, toggle: bool) -> Value {
     model
 }
 
-/// A Station with one ready Claude instance, [`CLAUDE_INSTANCE`], on an isolated fake
-/// provider: the same harness as [`CodexStation`], with a `claudeAgent` driver.
-struct ClaudeStation(CodexStation);
+/// A Conn Server with one ready Claude instance, [`CLAUDE_INSTANCE`], on an isolated fake
+/// provider: the same harness as [`CodexConnServer`], with a `claudeAgent` driver.
+struct ClaudeConnServer(CodexConnServer);
 
-fn claude_station(name: &str, models: Vec<Value>) -> ClaudeStation {
+fn claude_conn_server(name: &str, models: Vec<Value>) -> ClaudeConnServer {
     let models = Arc::new(std::sync::Mutex::new(models));
     let provider = FakeProvider::new(CLAUDE_INSTANCE);
     let (sessions, calls) = (provider.sessions.clone(), provider.calls.clone());
@@ -1742,7 +1742,7 @@ fn claude_station(name: &str, models: Vec<Value>) -> ClaudeStation {
         None,
         None,
     );
-    ClaudeStation(CodexStation {
+    ClaudeConnServer(CodexConnServer {
         f,
         models,
         sessions,
@@ -1750,7 +1750,7 @@ fn claude_station(name: &str, models: Vec<Value>) -> ClaudeStation {
     })
 }
 
-impl ClaudeStation {
+impl ClaudeConnServer {
     async fn work(&self, c: &mut Client<'_>, threads: &[&str]) -> Work {
         self.0.work(c, threads).await
     }
@@ -1813,7 +1813,11 @@ fn claude_selection(model: &str, options: Value) -> Value {
 
 /// A launch that must be refused. A launch that went through instead is waited for, and its
 /// stored effort, run and fake turn start are reported in the failure.
-async fn refused_launch(s: &ClaudeStation, c: &mut Client<'_>, launch: Value) -> (String, String) {
+async fn refused_launch(
+    s: &ClaudeConnServer,
+    c: &mut Client<'_>,
+    launch: Value,
+) -> (String, String) {
     let reply = c
         .request(
             "tools/call",
@@ -1849,7 +1853,7 @@ async fn refused_launch(s: &ClaudeStation, c: &mut Client<'_>, launch: Value) ->
 #[tokio::test(flavor = "current_thread")]
 async fn claude_launch_rejects_stale_effort() {
     let opus = "claude-opus-5-5";
-    let s = claude_station(
+    let s = claude_conn_server(
         "claude-effort",
         vec![claude_model(opus, Some(&["low", "medium", "high"]), false)],
     );
@@ -1932,7 +1936,7 @@ async fn claude_launch_rejects_stale_effort() {
 async fn claude_launch_checks_each_option_form_and_leaves_the_rest() {
     let opus = "claude-opus-5-5";
     let custom = "acme-opus-tuned";
-    let s = claude_station(
+    let s = claude_conn_server(
         "claude-effort-forms",
         vec![
             claude_model(opus, Some(&["low", "medium", "high"]), false),
@@ -2057,7 +2061,7 @@ async fn claude_launch_checks_each_option_form_and_leaves_the_rest() {
 #[tokio::test(flavor = "current_thread")]
 async fn claude_launch_keeps_an_advertised_nonstandard_effort() {
     let custom = "acme-opus-tuned";
-    let s = claude_station(
+    let s = claude_conn_server(
         "claude-effort-custom-choice",
         vec![claude_model(
             custom,
@@ -2109,7 +2113,7 @@ async fn claude_launch_keeps_an_advertised_nonstandard_effort() {
 async fn accepted_claude_effort_replays_after_a_cap() {
     let opus = "claude-opus-5-5";
     let full = ["low", "medium", "high", "xhigh", "max"];
-    let s = claude_station(
+    let s = claude_conn_server(
         "claude-effort-cap",
         vec![claude_model(opus, Some(&full), false)],
     );
@@ -2247,7 +2251,7 @@ async fn accepted_claude_effort_replays_after_a_cap() {
 async fn claude_launch_keeps_special_effort_controls() {
     let ultra = "opus-ultra";
     let capped = "opus-capped";
-    let s = claude_station(
+    let s = claude_conn_server(
         "claude-effort-special",
         vec![
             claude_model(
@@ -2346,7 +2350,7 @@ fn claude_plain(key: &str, model: &str, message: Option<&str>) -> Value {
 /// stops listing it. An idle launch's first message corrected to Sonnet starts one run.
 #[tokio::test(flavor = "current_thread")]
 async fn accepted_claude_launch_replays_after_the_model_is_gone() {
-    let s = claude_station(
+    let s = claude_conn_server(
         "claude-update-replay",
         vec![
             claude_model(OPUS, Some(&["low", "medium", "high"]), false),
@@ -2477,10 +2481,10 @@ fn assert_task_refusal(failure: &Value, expected: &str) {
     }
 }
 
-/// A Station whose Claude instance offers Sonnet, and a private-marker model at low and medium.
-fn refusal_station(name: &str) -> (ClaudeStation, String) {
+/// A Conn Server whose Claude instance offers Sonnet, and a private-marker model at low and medium.
+fn refusal_conn_server(name: &str) -> (ClaudeConnServer, String) {
     let private_model = format!("claude-{PRIVATE_MARKER}");
-    let s = claude_station(
+    let s = claude_conn_server(
         name,
         vec![
             claude_model(SONNET, Some(&["low", "medium", "high"]), false),
@@ -2495,7 +2499,7 @@ fn refusal_station(name: &str) -> (ClaudeStation, String) {
 /// the corrected launch under the same request ID succeeds unmarked.
 #[tokio::test(flavor = "current_thread")]
 async fn task_safe_refusal_marks_claude_launch_effort() {
-    let (s, private_model) = refusal_station("task-refusal-launch-effort");
+    let (s, private_model) = refusal_conn_server("task-refusal-launch-effort");
     let mut c = Client::open(&s.0.f.service, client(true)).await;
     let before = s.work(&mut c, &[]).await;
     let prompt = format!("secret prompt {PRIVATE_MARKER}");
@@ -2540,7 +2544,7 @@ async fn task_safe_refusal_marks_claude_launch_effort() {
 /// An accepted launch and unrelated launch failures carry no `task_refusal`.
 #[tokio::test(flavor = "current_thread")]
 async fn task_safe_refusal_leaves_other_launches_unmarked() {
-    let (s, _) = refusal_station("task-refusal-launch-other");
+    let (s, _) = refusal_conn_server("task-refusal-launch-other");
     let mut c = Client::open(&s.0.f.service, client(true)).await;
     let launched = reply_of(
         &mut c,
@@ -2568,7 +2572,7 @@ async fn task_safe_refusal_leaves_other_launches_unmarked() {
 /// A Codex launch refused for its effort carries `effort_refused` and starts nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn task_safe_refusal_marks_codex_launch_effort() {
-    let s = codex_station(
+    let s = codex_conn_server(
         "task-refusal-codex-launch",
         vec![codex_model("private-model", Some(&["low", "medium"]))],
     );

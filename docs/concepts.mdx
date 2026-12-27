@@ -3,7 +3,7 @@ title: "Concepts"
 description: "Core ideas behind Orbit: fleet, nodes, roles, Projects, Instances, Processes, Schedules, Tools, Routes, Databases, Websockets, VPN, Operations, Live events, and Extensions."
 ---
 
-Orbit manages your own hardware and software through one agent-first control plane—the **Gateway** (`orbit-hub`)—exposed over an HTTP API (`/api/v1`) and an MCP server. Every concept below uses the same name across the API, MCP tools, and documentation.
+Orbit manages your own hardware and software through one agent-first control plane—the **Hub** (`orbit-hub`)—exposed over an HTTP API (`/api/v1`) and an MCP server. Every concept below uses the same name across the API, MCP tools, and documentation.
 
 <CardGroup cols={2}>
   <Card title="Nodes and roles" icon="server" href="/concepts/nodes-and-roles">
@@ -43,14 +43,14 @@ Orbit manages your own hardware and software through one agent-first control pla
     Committed record changes published over NATS (`orbit.events.<type>`) for authenticated panels and clients.
   </Card>
   <Card title="Extensions" icon="puzzle" href="/concepts/extensions">
-    Optional Gateway features behind one runtime switch each, with declared dependencies and Gateway-only gating.
+    Optional Hub features behind one runtime switch each, with declared dependencies and Hub-only gating.
   </Card>
 </CardGroup>
 
 ## How the pieces fit together
 
-- **Nodes:** Linux machines enrolled in your fleet, each running `orbit-agent` to report liveness and state digests and carry out actions from the Gateway. See [Nodes and roles](/concepts/nodes-and-roles).
-- **Roles:** Six named responsibilities (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`) assigned to nodes and converged so machines match expected state. See [Nodes and roles](/concepts/nodes-and-roles#roles).
+- **Nodes:** Linux machines enrolled in your fleet, each running `orbit-agent` to report liveness and state digests and carry out actions from the Hub. See [Nodes and roles](/concepts/nodes-and-roles).
+- **Roles:** Six named responsibilities (`hub`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`) assigned to nodes and converged so machines match expected state. See [Nodes and roles](/concepts/nodes-and-roles#roles).
 - **Applications and services:** You register a repository as a **Project**, run copies as **Instances** on `app-dev` or `app-prod` nodes, install **Processes** and **Schedules** inside each container, expose them through `.orbit` **Routes**, and attach managed **Databases** and **Websockets**.
 - **Operations:** Every change that touches a node starts an asynchronous **Operation** returning `202 Accepted` so humans and coding agents can follow work to completion. See [Operations](/concepts/operations).
 

@@ -7,9 +7,9 @@
 #    fixture panel source trees stay out of `Contents/Resources/panels`, and a panel tree left
 #    in an earlier bundle is removed.
 #    Default mode also builds `conn-cef-host` and nests it in
-#    `Contents/Helpers/Conn CEF Host.app`, signed inside out before Commander.
+#    `Contents/Helpers/Conn CEF Host.app`, signed inside out before Conn.
 # 2. Unsigned release assembly (`--unsigned-release` / `release --unsigned`): builds and requires
-#    Commander's helpers (`conn-browser-panel`, `conn-database-helper`) and the nested
+#    Conn's helpers (`conn-browser-panel`, `conn-database-helper`) and the nested
 #    `Contents/Helpers/Conn CEF Host.app` (`conn-cef-host` plus the CEF helpers
 #    `conn-cef-helper` + `conn-cef-renderer` staged byte-identically from
 #    `-p conn-web --features cef --bin conn-cef-helper`, its own `dev.hardimpact.conn.cef-host`
@@ -209,7 +209,7 @@ STUB
 # crates/proto/src/macos_signing.rs and crates/agent/src/macos/app_sign.rs, including
 # CFBundleShortVersionString, OrbitSourceCommit, exact 5 executables (with byte-identical
 # conn-cef-helper / conn-cef-renderer), and optional OrbitCef* release pins.
-verify_unsigned_commander_zip() {
+verify_unsigned_conn_mac_zip() {
   python3 - "$1" "$2" "$3" "${4:-}" "${5:-}" "${6:-}" <<'PY'
 import pathlib, plistlib, struct, sys, zipfile
 
@@ -362,10 +362,10 @@ assert host.get("CFBundlePackageType") == "APPL", f"bad host package type: {host
 assert host.get("CFBundleName") == "Conn CEF Host", f"bad host name: {host.get('CFBundleName')!r}"
 assert host.get("LSUIElement") is True, f"the host must be an agent app: {host.get('LSUIElement')!r}"
 assert "CFBundleURLTypes" not in host, "the host declares no URL schemes"
-assert host.get("OrbitSourceCommit") == plist.get("OrbitSourceCommit"), "host OrbitSourceCommit must match Commander's"
+assert host.get("OrbitSourceCommit") == plist.get("OrbitSourceCommit"), "host OrbitSourceCommit must match Conn's"
 assert host.get("CFBundleShortVersionString") == plist.get("CFBundleShortVersionString"), "host version must match"
 for key in cef_keys:
-    assert host.get(key) == plist.get(key), f"host {key} must match Commander's: {host.get(key)!r} != {plist.get(key)!r}"
+    assert host.get(key) == plist.get(key), f"host {key} must match Conn's: {host.get(key)!r} != {plist.get(key)!r}"
 PY
 }
 
@@ -471,7 +471,7 @@ for profile in debug release; do
   if ! grep -q -- "--identifier $want_id " "$repo/codesign.log"; then
     fail "$profile: expected codesign identifier $want_id, got: $(cat "$repo/codesign.log")"
   fi
-  # The persistent CEF host is built and nested, and signed inside out before Commander.
+  # The persistent CEF host is built and nested, and signed inside out before Conn.
   host_app="$repo/apps/gpui/target/$profile/$bundle/Contents/Helpers/Conn CEF Host.app"
   [[ -x "$host_app/Contents/MacOS/conn-cef-host" ]] \
     || fail "$profile: conn-cef-host not nested in Conn CEF Host.app"
@@ -660,7 +660,7 @@ $repo/apps/gpui|build --locked --release -p conn-panel-service --bin conn-panel-
     || fail "unsigned-happy: --out Info.plist missing approved version or OrbitSourceCommit or has unexpected OrbitCef*"
   [[ "$(cat "$repo/apps/gpui/target/release/Conn.app/Contents/_CodeSignature/CodeResources")" == "signed-local" ]] \
     || fail "unsigned-happy: modified unrelated signed target/release/Conn.app"
-  verify_unsigned_commander_zip "$repo/out/conn-gpui-unsigned.zip" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
+  verify_unsigned_conn_mac_zip "$repo/out/conn-gpui-unsigned.zip" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
     || fail "unsigned-happy: ZIP failed macos.app_sign contract verification"
   [[ ! -e "$repo/out/Conn.app/Contents/Resources/panels" ]] \
     || fail "unsigned-happy: --out bundle ships packaged panels"
@@ -680,7 +680,7 @@ else
   verify_plist_keys "$repo/out/Conn.app/Contents/Info.plist" \
     "$SAMPLE_VERSION" "$SAMPLE_COMMIT" "$SAMPLE_CEF_VERSION" "$SAMPLE_CEF_SHA256" "$SAMPLE_CEF_BYTES" \
     || fail "unsigned-pinned: --out Info.plist missing expected OrbitCef* keys"
-  verify_unsigned_commander_zip "$repo/out/conn-gpui-pinned.zip" \
+  verify_unsigned_conn_mac_zip "$repo/out/conn-gpui-pinned.zip" \
     "$SAMPLE_VERSION" "$SAMPLE_COMMIT" "$SAMPLE_CEF_VERSION" "$SAMPLE_CEF_SHA256" "$SAMPLE_CEF_BYTES" \
     || fail "unsigned-pinned: ZIP failed macos.app_sign + OrbitCef* verification"
 fi
@@ -721,7 +721,7 @@ if ! run_unsigned "$repo" --unsigned-release --version "1.2.3" --commit "$SAMPLE
 else
   [[ ! -e "$repo/apps/gpui/target/release/unsigned" ]] \
     || fail "unsigned-zip-only: unexpectedly created default unsigned dir"
-  verify_unsigned_commander_zip "$repo/artifacts/commander.zip" "1.2.3" "$SAMPLE_COMMIT" \
+  verify_unsigned_conn_mac_zip "$repo/artifacts/commander.zip" "1.2.3" "$SAMPLE_COMMIT" \
     || fail "unsigned-zip-only: ZIP failed macos.app_sign contract verification"
 fi
 
@@ -740,7 +740,7 @@ if ! env -u CONN_BUN -u CONN_BUNDLE_ID -u CONN_INSTALL_APPLICATIONS \
     --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --zip "$repo/out.zip" > "$repo/out.log" 2>&1; then
   fail "unsigned-custom-target: failed with relative CARGO_TARGET_DIR: $(cat "$repo/out.log")"
 else
-  verify_unsigned_commander_zip "$repo/out.zip" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
+  verify_unsigned_conn_mac_zip "$repo/out.zip" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
     || fail "unsigned-custom-target: ZIP failed macos.app_sign contract verification"
 fi
 

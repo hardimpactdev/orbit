@@ -29,7 +29,7 @@ its own bundle: macOS ties Screen Recording and Accessibility grants to its bund
 `dev.hardimpact.orbit.remote-control.helper`.
 
 Every log line starts with the UTC time to the millisecond and `pid=`, like the service's `orbit-remote-control.log` and
-Commander's `handover.log`, and a serving helper first logs `starting version=… commit=…` from its `Info.plist`.
+Conn's `handover.log`, and a serving helper first logs `starting version=… commit=…` from its `Info.plist`.
 
 ## Permissions
 
@@ -63,7 +63,7 @@ released. Capture runs only while a connection is open.
 
 `Resources/dev.hardimpact.orbit.remote-control.helper.plist` is a LaunchAgent template; the bundle carries it in `Contents/Resources`.
 `orbit-remote-control install` fills `__APP_PATH__`, `__SOCKET_PATH__` (`~/.orbit/remote-control/screen.sock`) and `__LOG_PATH__`
-(`~/Library/Logs/orbit-remote-control-helper.log`), retires Factory's `com.nckrtl.conn-screen` job
+(`~/Library/Logs/orbit-remote-control-helper.log`), retires Conn Server's `com.nckrtl.conn-screen` job
 and loads the Orbit helper with `launchctl bootstrap gui/$(id -u)`.
 
 The agent has no `KeepAlive`. On macOS 27, launchd starts the helper once when it loads the agent, to set up the
@@ -89,7 +89,7 @@ IDR, in that order. Every later IDR, also one forced by `request_keyframe`, foll
 epoch is dropped and releases all held input.
 
 A new connection waits up to 250 ms for the client's first `configure` before capture starts, so the
-first epoch is already in the mode and codec the client asks for. Commander sends it right after
+first epoch is already in the mode and codec the client asks for. Conn sends it right after
 `hello`. Without one, capture starts on the main display with H.264.
 
 Capture updates and display changes run one at a time. Only the newest `configure` that
@@ -97,6 +97,27 @@ arrives during one is applied after it, so a panel dragged through many sizes en
 one, with one `config` for it. If a capture update fails, the helper reports `capture_failed`
 and starts a fresh stream at the encoder's size, so frames are never resampled to the size the
 old stream was stuck at.
+
+## Display and lock state
+
+A session starts with the connection's first message, which the service sends for every viewer. A connection that says
+nothing, such as the service's readiness check, wakes and captures nothing.
+
+The helper wakes a sleeping display when a session starts (`IOPMAssertionDeclareUserActivity`) and keeps it from idle
+sleep while the viewer watches (`PreventUserIdleDisplaySleep`). It releases both on `pause`, disconnect, takeover by a new
+connection, failed video and `SIGTERM`, or when it lacks Screen Recording, and takes them again on `resume`. Then the Mac's
+own display timer applies. macOS drops them if the helper dies. The helper changes no saved setting and takes no assertion
+against system sleep, but macOS itself does not idle-sleep while a display is kept on. With the lid open, the physical
+display lights up while someone watches.
+
+A sleeping display shows macOS's lock shield, which sets `CGSSessionScreenIsLocked` even when no password is required. The
+shield clears shortly after the wake. So when the Mac looks locked, the helper holds `hello` back until it unlocks, at most
+2 s; if it is still locked then, `hello` says `screen_locked: true`. Video starts after `hello`. The helper never unlocks a
+Mac.
+
+During the session it listens for `com.apple.screenIsLocked` and `com.apple.screenIsUnlocked`, reads the state again and
+sends a new `hello` when it changed. A lock while paused is reported only if it outlasts the wake of `resume` by the same
+2 s, since the display may just have slept. An unlock is always reported at once.
 
 ## Display modes
 
@@ -206,7 +227,7 @@ When VideoToolbox invalidates the encoder or encoding keeps failing, video on a 
 moves to the main display with a fresh encoder. On the main display the encoder is rebuilt in
 place once, with a new epoch. If it fails again before it produces a frame, or no encoder can be
 created, the helper closes the connection so the viewer reconnects instead of watching a frozen
-picture. A stream that stops, or cannot start, starts again after 2 s, up to three times; then the
+picture. It does the same when there is no display to capture and no stream is running. A stream that stops, or cannot start, starts again after 2 s, up to three times; then the
 connection closes as well, on the main display and on a virtual one alike. Served connections use 1 MiB socket buffers each
 way, and launchd's `SIGTERM` removes any virtual display before the helper exits.
 

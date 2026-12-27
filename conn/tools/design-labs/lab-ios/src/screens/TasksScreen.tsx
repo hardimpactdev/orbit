@@ -88,7 +88,7 @@ export function TasksScreen(props: {
         {!props.loaded && (
           <div className="ios-empty">
             <strong>Tasks are unavailable</strong>
-            <p>The Orbit Gateway did not answer. Pull to try again.</p>
+            <p>The Orbit Hub did not answer. Pull to try again.</p>
           </div>
         )}
         {props.loaded && !tasks.length && <div className="ios-empty">No matching tasks</div>}

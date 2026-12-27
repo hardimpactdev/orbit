@@ -7,8 +7,8 @@ sequenceDiagram
   %% lane D icon=database pill=state tone=purple
   %% lane GH icon=cloud pill=external tone=green
   participant C as HTTP<br/>API client
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant GH as GitHub Actions<br/>Scale Set API
   C->>G: Clean up quarantined private Sabre pre-JIT proof<br/>POST /api/v1/ci/scaleset/proof/cleanup
   %%> Request:
@@ -17,7 +17,7 @@ sequenceDiagram
   %%> - rejects unknown fields and accepts no target pins, override flags, secrets, tokens, or credentials
   Note over G: Admit WireGuard peer, verify App pin, claim Max-1 lock & validate failed pre-JIT proof<br/>403 · 404 · 409 · 422
   %%> Admission checks:
-  %%> - requires WireGuard peer identity with Gateway authority (`403 node_access.required`)
+  %%> - requires WireGuard peer identity with Hub authority (`403 node_access.required`)
   %%> - validates JSON body and non-nil `operation_id` (`422 validation.failed`)
   %%> - verifies GitHub App is configured (`409 github.app_missing`) and matches pinned App ID `5011494` (`409 scaleset.not_authorized`)
   %%> - claims atomic Max-1 locks (`global` and `node:sabre`) to lock out concurrent proof admission and cleanup (`409 ci.scaleset_busy`)
@@ -31,7 +31,7 @@ sequenceDiagram
     G->>D: Re-read & re-validate original failed proof Operation, durable row & encrypted GitHub App
     %%> Re-validation before external calls:
     %%> - re-reads and re-verifies every pin, persisted set/session identity, pre-JIT NULL invariant, `agent_cleanup_verified == 1`, `hub_cleanup_verified == 0`, and `phase == quarantined`
-    %%> - never alters the original failed `ci.scaleset_proof` Operation row and never contacts the Technician or creates any Scale Set, session, runner, acquisition, or JIT config
+    %%> - never alters the original failed `ci.scaleset_proof` Operation row and never contacts the Orbit Agent or creates any Scale Set, session, runner, acquisition, or JIT config
     G->>GH: Repo-limited recovery auth & fresh live private visibility check<br/>GET installation · repository_ids token · live private repo · RemoteAuth
     %%> Private repository recovery auth (no org token or org fallback):
     %%> - verifies `GET /repos/{owner}/{repo}/installation` against pinned App ID `5011494`, installation `164772419`, org owner ID `217877383`, active status (`suspended_at: null`), and `administration: write` (fails closed on redirects or mismatch)
@@ -51,6 +51,6 @@ sequenceDiagram
       Note over G: Preserve quarantine intact & fail ci.scaleset_proof_cleanup Operation
       %%> Fail-closed preservation & restart safety:
       %%> - leaves `ci_scaleset_proofs` in `phase='quarantined'` (`hub_cleanup_verified=0`) and original `ci.scaleset_proof` Operation unchanged
-      %%> - short non-durable Operation: Gateway crash/restart marks an in-flight cleanup `failed` (`operation.interrupted`) while keeping quarantine intact for safe operator retry
+      %%> - short non-durable Operation: Hub crash/restart marks an in-flight cleanup `failed` (`operation.interrupted`) while keeping quarantine intact for safe operator retry
     end
   end

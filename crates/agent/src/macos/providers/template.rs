@@ -115,7 +115,7 @@ fn run(phase: ProviderPhase) -> Step<bool> {
 }
 
 /// Conn Server as the refresh found it: its process and its launchd definition for the runtime `root`.
-fn station(
+fn conn_server(
     job: &Job,
     manager: &dyn Manager,
     root: &Path,
@@ -124,7 +124,7 @@ fn station(
     manager.enabled(job)?;
     let process = manager.process(job)?;
     let environment = orbit_agent::conn_guest::environment(at).map_err(|_| UNAVAILABLE)?;
-    if environment.id != job.station.environment_id {
+    if environment.id != job.conn_server.environment_id {
         return Err(UNAVAILABLE);
     }
     job.guest_starts_on_load()?;
@@ -156,8 +156,8 @@ pub(super) fn maintain(
     use ProviderFailure::{ConnServer, Install, Providers, Restarted, Startup, Version};
     use orbit_agent::conn_guest;
     use std::net::{Ipv4Addr, SocketAddrV4};
-    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, job.station.port);
-    let (before, plan) = station(job, manager, root, at).map_err(|_| ConnServer)?;
+    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, job.conn_server.port);
+    let (before, plan) = conn_server(job, manager, root, at).map_err(|_| ConnServer)?;
     let login = root.join("conn-login");
     let login_ready = releases::executable(&login)
         && std::fs::read(&login).ok().as_deref() == Some(LOGIN.as_bytes());
@@ -186,7 +186,7 @@ pub(super) fn maintain(
                 .iter()
                 .map(|pin| (pin.cli.driver(), pin.version.clone()))
                 .collect();
-            conn_guest::with_provider_session(at, &|args| job.station.cli(args), |token| {
+            conn_guest::with_provider_session(at, &|args| job.conn_server.cli(args), |token| {
                 conn_guest::verify_template_providers(at, token, &drivers)
             })
             .map_err(|_| Providers)?;

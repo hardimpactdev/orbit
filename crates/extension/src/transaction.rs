@@ -1,11 +1,11 @@
-//! Extension transactions on the Gateway database, marked open for the Host's transaction checks.
+//! Extension transactions on the Hub database, marked open for the Host's transaction checks.
 
 use std::future::Future;
 
 use crate::{HostResult, Refusal, Transactions};
 
-/// Runs `work` in a Gateway SQLite transaction marked open for the Host: a [`crate::Host`] call that must run outside
-/// a transaction refuses inside `work` instead of holding the Gateway's only database connection.
+/// Runs `work` in a Hub SQLite transaction marked open for the Host: a [`crate::Host`] call that must run outside
+/// a transaction refuses inside `work` instead of holding the Hub's only database connection.
 ///
 /// The transaction commits when `work` returns `Ok`. When `work` refuses, its writes roll back and the refusal comes
 /// back unchanged. Inside an open transaction, `work` runs in a savepoint. Queries on the default connection join the
@@ -49,7 +49,7 @@ where
     }
 }
 
-/// Test support for extension crates whose tests run without the Gateway.
+/// Test support for extension crates whose tests run without the Hub.
 #[cfg(feature = "testing")]
 pub mod testing {
     use std::sync::Arc;
@@ -59,14 +59,14 @@ pub mod testing {
 
     use crate::Transactions;
 
-    /// Plain transactions on the default connection, for tests that run without a Gateway Host and its lock map.
+    /// Plain transactions on the default connection, for tests that run without a Hub Host and its lock map.
     #[derive(Debug, Clone, Copy, Default)]
     pub struct TestTransactions;
 
     impl Transactions for TestTransactions {
         #[expect(
             clippy::disallowed_methods,
-            reason = "tests without a Gateway have no lock map to mark"
+            reason = "tests without a Hub have no lock map to mark"
         )]
         fn transaction<'a>(
             &'a self,

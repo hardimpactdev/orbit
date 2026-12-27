@@ -6,12 +6,12 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Hub<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>Hub records
   %% lane R icon=server pill=source tone=green
   participant R as Public registries<br/>Hub cache
   C->>G: Search public package catalogs<br/>GET /api/v1/tools/search?node=mac-1&q=ripgrep
-  Note over G: Check Gateway authority and validate input
+  Note over G: Check Hub authority and validate input
   %%> Require node and a nonblank q of at most 128 characters. Accept a searchable platform manager and a limit of 1 to 100.
   alt refused
     G--xC: 403 access denied · 404 not_found · 409 tool.node_unmanaged · 422 validation.failed

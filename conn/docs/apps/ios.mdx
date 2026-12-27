@@ -1,9 +1,9 @@
 ---
-title: "Commander on iPhone (iOS)"
-description: "Commander on iPhone: native SwiftUI iOS client sharing Conn's Rust networking, state reducers, and Orbit sync core through UniFFI."
+title: "Conn for iPhone (iOS)"
+description: "Conn for iPhone: native SwiftUI iOS client sharing Conn's Rust networking, state reducers, and Orbit sync core through UniFFI."
 ---
 
-`apps/ios` is Commander on iPhone, the native iOS client built with **Swift 6 / SwiftUI** (targeting iOS 27.0, arm64 only) and **`ConnCore.xcframework`** — a UniFFI bridge compiling the exact same GPUI-free Rust crates (`conn-client`, `conn-state`, `conn-orbit`) that power Commander on Mac.
+`apps/ios` is Conn for iPhone, the native iOS client built with **Swift 6 / SwiftUI** (targeting iOS 27.0, arm64 only) and **`ConnCore.xcframework`** — a UniFFI bridge compiling the exact same GPUI-free Rust crates (`conn-client`, `conn-state`, `conn-orbit`) that power Conn for Mac.
 
 ## Why SwiftUI + UniFFI
 
@@ -31,7 +31,7 @@ Hand-written Rust inside `crates/conn-ffi` remains free of `unsafe` (only UniFFI
 - **Project generation (`apps/ios/project.yml`):** `Conn.xcodeproj` is generated via XcodeGen (`xcodegen generate --spec apps/ios/project.yml`); both `project.yml` and `Conn.xcodeproj` are committed together.
 - **Design system:** Self-contained SwiftUI components and hand-owned custom SF Symbols in `Conn/ConnSymbols.xcassets` + `Conn/ConnSymbolNames.swift` (no external `DesignKit` package; `check_project.py` enforces this).
 - **Deep linking (`orbit://`):** Registers the `orbit` URL scheme used by universal thread handoffs, and `conn`, whose `conn://thread/<environment>/<thread>` form Copy Thread Link writes. It still reads older `orbit://thread/…` links.
-- **Sessions & Keychain (`KeychainStore`):** Stores the Factory sessions Orbit's Hub issues securely in the iOS Keychain (`Security.framework`). The iPhone connects only through `OrbitConnectView` and the Hub's held sessions when it is on the Orbit WireGuard tailnet; it has no pairing links. A session saved by the removed manual pairing still decodes, and is discarded at launch.
+- **Sessions & Keychain (`KeychainStore`):** Stores the Conn Server sessions Orbit's Hub issues securely in the iOS Keychain (`Security.framework`). The iPhone connects only through `OrbitConnectView` and the Hub's held sessions when it is on the Orbit WireGuard tailnet; it has no pairing links. A session saved by the removed manual pairing still decodes, and is discarded at launch.
 - **Orbit TLS trust:** `conn-orbit` uses `rustls-platform-verifier`, trusting the Orbit Root CA installed as an iOS configuration profile directly through `Security.framework` for both HTTPS and NATS WebSockets.
 - **Voice dictation:** Requests `NSMicrophoneUsageDescription` and `NSSpeechRecognitionUsageDescription` for on-device voice-to-text composer input.
 - **No remote push:** The app registers for no remote notifications and carries no APNs entitlement. Attention shows in the app, and the session refreshes when the app comes to the foreground.
@@ -67,9 +67,9 @@ xcodebuild \
 
 <CardGroup cols={2}>
   <Card title="Profiles & Orbit Sync" icon="refresh-cw" href="/concepts/profiles-and-orbit-sync">
-    How Commander on iPhone and on Mac stay synchronized on workspaces, themes, and panels via `conn-orbit`.
+    How Conn for iPhone and on Mac stay synchronized on workspaces, themes, and panels via `conn-orbit`.
   </Card>
   <Card title="Start a Thread on an Orbit Project" icon="workflow" href="/flows/orbit-project-thread">
-    Interactive sequence diagram of launching a fresh Orbit container thread from Commander on iPhone or Mac.
+    Interactive sequence diagram of launching a fresh Orbit container thread from Conn for iPhone or Mac.
   </Card>
 </CardGroup>

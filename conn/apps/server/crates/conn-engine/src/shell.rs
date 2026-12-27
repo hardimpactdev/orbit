@@ -240,7 +240,7 @@ pub(crate) const IDLE_COMPACTION_MESSAGE_SQL: &str = "(json_extract(m.body, '$.r
        OR (json_extract(m.body, '$.createdBy') = 'agent'
            AND json_extract(m.body, '$.creationSource') = 'server')))";
 
-/// The newest failed error item on a failed run's root node (T3 latestRootProviderFailure).
+/// The newest failed error item on a failed run's root node (upstream latestRootProviderFailure).
 pub(crate) fn latest_root_failure(
     tx: &Tx<'_>,
     thread_id: &str,
@@ -497,7 +497,7 @@ pub(crate) fn thread_shell(tx: &Tx<'_>, thread_id: &str) -> StoreResult<Value> {
         "limitRecovery": field("limitRecovery"),
         "deletedAt": field("deletedAt"),
     });
-    // As T3's shell: present only when the thread has them.
+    // As upstream's shell: present only when the thread has them.
     for key in [
         "linkedPullRequest",
         "branchPullRequest",

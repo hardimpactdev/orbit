@@ -81,7 +81,7 @@ const MAX_GUEST_OUTPUT: usize = 16 * 1024 * 1024;
 /// not end it. An order's budget stops it sooner.
 const OUTER_LIMIT: Duration = Duration::from_secs(150);
 
-/// A typed failure: the code goes to the Gateway, the detail only to the log.
+/// A typed failure: the code goes to the Hub, the detail only to the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     /// The stable failure code.

@@ -383,7 +383,7 @@ pub(super) fn open(
     let thread = std::thread::Builder::new()
         .name("replica-pull".into())
         .spawn(move || {
-            // The socket, scoped grant and streams go before it, even if the Gateway never returned.
+            // The socket, scoped grant and streams go before it, even if the Hub never returned.
             let _live = Live::new(id, hold);
             runtime.block_on(async move {
                 let session = serve(

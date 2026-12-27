@@ -3,7 +3,7 @@
 //!
 //! 1. `database_server.transfer_export` on the source: the server leaves the node's active servers file and its
 //!    container stops, the write boundary for PostgreSQL, MySQL and Valkey alike. The archive of the stopped volume is
-//!    staged there, immutable. The Gateway signs a ticket for exactly that archive and has the source offer it
+//!    staged there, immutable. The Hub signs a ticket for exactly that archive and has the source offer it
 //!    (`bulk.offer`, [`crate::bulk`]). `bulk.fetch` has the destination read it from the source;
 //!    then `bulk.release` drops the source's copy.
 //! 2. `database_server.transfer_import` on the destination: the archive it holds becomes the data volume and the server
@@ -20,7 +20,7 @@
 //! with fresh order ids, and fails as `database.server_transfer_incomplete` when every attempt fails.
 //!
 //! The Operation holds the server and every attached Instance ([`crate::operations::kinds::server_transfer_keys`]) and
-//! resumes after a Gateway restart ([`resume`]): every step it finished is recorded in `operation_steps`, so a restart
+//! resumes after a Hub restart ([`resume`]): every step it finished is recorded in `operation_steps`, so a restart
 //! before the switch finishes the rollback or the move, and one after it always goes forward.
 
 use axum::{
@@ -219,7 +219,7 @@ pub async fn check_attached_free(slug: &str, instance_ids: &[i64]) -> ApiResult<
     Ok(())
 }
 
-/// The job of a running `database_server.transfer` after a Gateway restart; none for a malformed input. The Operation's
+/// The job of a running `database_server.transfer` after a Hub restart; none for a malformed input. The Operation's
 /// holds come back from its input.
 pub fn resume(state: &AppState, op: &db::Operation) -> Option<operations::Job> {
     let plan = Plan::from_input(&op.input)?;

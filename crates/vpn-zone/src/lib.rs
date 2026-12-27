@@ -1,4 +1,4 @@
-//! The private DNS zone the Gateway builds (`orbit-hub-core`'s `vpn_zone`) and the hub's agent answers from
+//! The private DNS zone the Hub builds (`orbit-hub-core`'s `vpn_zone`) and the hub's agent answers from
 //! (`orbit-agent-vpn`'s `dns`). A port of Orbit's listener catalog (`PrivateDnsAnswerCatalog`,
 //! `CatalogPrivateDnsAnswerSelector`, `WireGuardDnsRequesterResolver`, `ClusterRouterDnsSelection` overrides; the
 //! shape `DnsmasqPrivateDnsManager` writes to `catalog.json`), with the answer rules of `docs/reference/private-dns.md`.

@@ -2,12 +2,12 @@
 
 pub(crate) use conn_ui::a11y;
 mod app;
+mod app_transition;
 #[cfg(feature = "automation")]
 mod automation;
 #[cfg(all(target_os = "macos", feature = "badge-bench"))]
 mod badge_bench;
 mod colour_space;
-mod commander_transition;
 pub(crate) use conn_client::commands;
 mod drafts;
 pub(crate) use conn_panel_files::editor_settings;
@@ -50,7 +50,7 @@ mod vibrancy;
 use std::sync::Arc;
 use std::time::Duration;
 
-use app::ConnApp;
+use app::ConnMacApp;
 use futures::AsyncReadExt as _;
 use futures::future::BoxFuture;
 use gpui_kit::http_client::{
@@ -198,7 +198,7 @@ mod chat;
 mod panels;
 
 fn main() {
-    // Commander links no Chromium: web pages live in the persistent CEF host
+    // Conn links no Chromium: web pages live in the persistent CEF host
     // (`runtime_warmup`), so there is no malloc-zone setup or helper dispatch here.
     stderr_log::install();
     panic_log::install();
@@ -208,7 +208,7 @@ fn main() {
     conn_web::host_client::attach::set_attach_observer(Some(|note| handover::note(note)));
     // The CEF host's own lifecycle log, and a note in `handover.log` whenever a host session ends.
     handover::install_cef_host_diagnostics();
-    // The panel service's own lifecycle log, and a note in `handover.log` whenever Commander
+    // The panel service's own lifecycle log, and a note in `handover.log` whenever Conn
     // loses its connection to the service.
     handover::install_panel_service_diagnostics();
     let guest = handover::incoming();
@@ -225,7 +225,7 @@ fn main() {
     let running_bundle = update_check::RunningBundle::detect_at_launch();
     if guest.is_none() {
         // Before any state is read: the app's other bundles write the same files.
-        commander_transition::own_the_state();
+        app_transition::own_the_state();
     }
     if conn_client::perf::enabled()
         && let Some(started) = process_start_epoch_ms()
@@ -341,7 +341,7 @@ fn main() {
                     handover::conceal(window, incoming.frame, incoming.below);
                 }
                 cx.new(|cx| {
-                    ConnApp::new_with_boot_state(
+                    ConnMacApp::new_with_boot_state(
                         theme.id,
                         tokens,
                         boot,

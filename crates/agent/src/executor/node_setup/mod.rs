@@ -1,4 +1,4 @@
-//! `node.setup`: the node's setup after node:add's SSH step. The Gateway sends it once the agent's
+//! `node.setup`: the node's setup after node:add's SSH step. The Hub sends it once the agent's
 //! first heartbeat arrived. Each step is idempotent.
 //!
 //! Ported from Orbit's `apps/agent/src/commands/node_bootstrap.rs` and `os_release.rs`

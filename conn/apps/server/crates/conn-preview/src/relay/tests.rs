@@ -165,7 +165,7 @@ async fn calls_follow_an_explicit_desktop_tab_until_an_open() {
     );
 }
 
-/// Conn's deliberate divergence from T3: with a desktop tab on the thread, a call without a
+/// Conn's deliberate divergence from upstream: with a desktop tab on the thread, a call without a
 /// tab goes to the desktop. See the module documentation of `crate::relay`.
 #[tokio::test]
 async fn a_call_without_a_tab_defaults_to_the_threads_desktop_tab() {
@@ -523,7 +523,7 @@ async fn a_host_that_leaves_fails_its_pending_requests() {
 }
 
 #[test]
-fn remote_errors_read_as_t3_reports_them() {
+fn remote_errors_read_as_upstream_reports_them() {
     let context = Context {
         operation: "type".into(),
         environment_id: "env".into(),

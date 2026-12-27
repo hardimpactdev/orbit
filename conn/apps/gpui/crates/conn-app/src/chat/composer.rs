@@ -166,7 +166,7 @@ struct EditingQueuedRun {
     existing_attachments: Vec<ChatAttachment>,
 }
 
-/// Events emitted by [`Composer`] to its host view (`ChatView` -> `ConnApp`).
+/// Events emitted by [`Composer`] to its host view (`ChatView` -> `ConnMacApp`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ComposerEvent {
     Send {

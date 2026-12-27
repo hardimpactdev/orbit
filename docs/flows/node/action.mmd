@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
   %% deviation: debugging endpoint for allow-listed agent actions with WireGuard peer identity, redaction check, and JetStream orders/receipts — no Orbit predecessor

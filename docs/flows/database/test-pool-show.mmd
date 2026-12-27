@@ -6,10 +6,10 @@ sequenceDiagram
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
-  %% deviation: Orbit had no HTTP test-pool inspection endpoint — built directly in orbit-gateway on top of the database:show read flow
+  %% deviation: Orbit had no HTTP test-pool inspection endpoint — built directly in orbit-hub on top of the database:show read flow
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: database:test-pool:show<br/>GET /api/v1/database-connections/{database}/test-pool
   %%> Request:
   %%> - `GET /api/v1/database-connections/{database}/test-pool`

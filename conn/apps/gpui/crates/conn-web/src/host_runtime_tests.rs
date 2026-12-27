@@ -156,20 +156,20 @@ fn socket_paths_fit_sun_path() {
     let profile = std::env::temp_dir().join("conn-profile-that-does-not-exist/profile-dev");
     for channel in [AppChannel::Release, AppChannel::Dev] {
         let dir =
-            commander_socket_dir(channel, &std::env::temp_dir(), &profile, u32::MAX).expect("dir");
+            conn_mac_socket_dir(channel, &std::env::temp_dir(), &profile, u32::MAX).expect("dir");
         assert!(socket_path_fits(&dir), "{}", dir.display());
         assert!(
             dir.join(crate::ipc::SOCKET_FILE).as_os_str().len() <= MAX_SOCKET_PATH_BYTES,
             "{}",
             dir.display()
         );
-        let fallback = commander_socket_dir(channel, &long, &profile, u32::MAX).expect("fallback");
+        let fallback = conn_mac_socket_dir(channel, &long, &profile, u32::MAX).expect("fallback");
         assert!(fallback.starts_with("/tmp"), "{}", fallback.display());
         assert!(socket_path_fits(&fallback));
     }
     let release =
-        commander_socket_dir(AppChannel::Release, Path::new("/t"), &profile, 42).expect("r");
-    let dev = commander_socket_dir(AppChannel::Dev, Path::new("/t"), &profile, 42).expect("d");
+        conn_mac_socket_dir(AppChannel::Release, Path::new("/t"), &profile, 42).expect("r");
+    let dev = conn_mac_socket_dir(AppChannel::Dev, Path::new("/t"), &profile, 42).expect("d");
     assert_ne!(
         release, dev,
         "the development channel has its own namespace"
@@ -180,7 +180,7 @@ fn socket_paths_fit_sun_path() {
         "release: the channel's stable directory"
     );
     assert_eq!(
-        commander_socket_dir(AppChannel::Release, &long, &profile, 42).expect("r"),
+        conn_mac_socket_dir(AppChannel::Release, &long, &profile, 42).expect("r"),
         PathBuf::from("/tmp/cch-42")
     );
     // The longest `$TMPDIR` whose socket still fits keeps the named directory; one byte more
@@ -189,7 +189,7 @@ fn socket_paths_fit_sun_path() {
     let room = MAX_SOCKET_PATH_BYTES - format!("//{name}/{}", crate::ipc::SOCKET_FILE).len();
     let release_in = |len: usize| {
         let tmp = PathBuf::from(format!("/{}", "x".repeat(len)));
-        commander_socket_dir(AppChannel::Release, &tmp, &profile, 42).expect("release")
+        conn_mac_socket_dir(AppChannel::Release, &tmp, &profile, 42).expect("release")
     };
     assert!(release_in(room).ends_with(name));
     assert_eq!(release_in(room + 1), PathBuf::from("/tmp/cch-42"));
@@ -207,7 +207,7 @@ fn dev_socket_dirs_are_stable_per_profile_with_a_16_hex_tag_computed_before_crea
     let unborn = real.join("cef/profile-dev");
     let spelled = link.join("cef/./x/../profile-dev");
     let tmp = Path::new("/t");
-    let before = commander_socket_dir(AppChannel::Dev, tmp, &unborn, 7).expect("before");
+    let before = conn_mac_socket_dir(AppChannel::Dev, tmp, &unborn, 7).expect("before");
     assert!(!unborn.exists(), "computing it created nothing");
     let name = before
         .file_name()
@@ -223,23 +223,23 @@ fn dev_socket_dirs_are_stable_per_profile_with_a_16_hex_tag_computed_before_crea
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     );
     assert_eq!(
-        commander_socket_dir(AppChannel::Dev, tmp, &spelled, 7).expect("spelled"),
+        conn_mac_socket_dir(AppChannel::Dev, tmp, &spelled, 7).expect("spelled"),
         before,
         "every spelling of one profile shares the host"
     );
     std::fs::create_dir_all(&unborn).expect("create the profile");
     assert_eq!(
-        commander_socket_dir(AppChannel::Dev, tmp, &unborn, 7).expect("after"),
+        conn_mac_socket_dir(AppChannel::Dev, tmp, &unborn, 7).expect("after"),
         before,
         "creating the profile does not move the socket"
     );
-    let other = commander_socket_dir(AppChannel::Dev, tmp, &real.join("other"), 7).expect("o");
+    let other = conn_mac_socket_dir(AppChannel::Dev, tmp, &real.join("other"), 7).expect("o");
     assert_ne!(other, before, "another profile, another host");
     let long = PathBuf::from(format!("/var/folders/{}", "x".repeat(120)));
-    let fallback = commander_socket_dir(AppChannel::Dev, &long, &unborn, 7).expect("fallback");
+    let fallback = conn_mac_socket_dir(AppChannel::Dev, &long, &unborn, 7).expect("fallback");
     assert_eq!(fallback, PathBuf::from(format!("/tmp/cch-dev-7-{tag}")));
     assert!(matches!(
-        commander_socket_dir(AppChannel::Dev, tmp, Path::new("relative"), 7),
+        conn_mac_socket_dir(AppChannel::Dev, tmp, Path::new("relative"), 7),
         Err(WebError::InvalidArgument(_))
     ));
 }
@@ -728,24 +728,24 @@ fn a_shutdown_during_a_start_cancels_it() {
 }
 
 #[test]
-fn commander_launch_disables_idle_exit_and_keeps_a_stable_socket() {
+fn conn_mac_launch_disables_idle_exit_and_keeps_a_stable_socket() {
     if std::env::var_os(crate::host_client::HOST_BIN_ENV).is_some() {
         // The override names another host; the sibling below would not be the one found.
         return;
     }
     let root = tempfile::tempdir().expect("tempdir");
-    let commander = root.path().join("conn");
+    let conn_mac = root.path().join("conn");
     let host = root.path().join(crate::OFFICIAL_HOST_BIN_NAME);
-    for exe in [&commander, &host] {
+    for exe in [&conn_mac, &host] {
         std::fs::write(exe, b"#!/bin/sh\n").expect("write");
         std::fs::set_permissions(exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .expect("chmod");
     }
-    let (_command, options) = commander_launch(&commander).expect("launch");
+    let (_command, options) = conn_mac_launch(&conn_mac).expect("launch");
     assert_eq!(options.idle_exit_ms, Some(0));
     assert_eq!(options.disconnect_grace_ms, None, "the host's grace");
     assert_eq!(options.timer_args(), ["--idle-exit-ms", "0"]);
-    let (_again, again) = commander_launch(&commander).expect("again");
+    let (_again, again) = conn_mac_launch(&conn_mac).expect("again");
     assert_eq!(
         options.socket_dir, again.socket_dir,
         "every launch of one profile finds the same socket"
@@ -997,14 +997,14 @@ fn a_lost_host_with_a_view_tells_the_hook_it_failed() {
 }
 
 #[test]
-fn commander_launch_passes_the_configured_log_file_to_the_host_command() {
+fn conn_mac_launch_passes_the_configured_log_file_to_the_host_command() {
     if std::env::var_os(crate::host_client::HOST_BIN_ENV).is_some() {
         return;
     }
     let root = tempfile::tempdir().expect("tempdir");
-    let commander = root.path().join("conn");
+    let conn_mac = root.path().join("conn");
     let host = root.path().join(crate::OFFICIAL_HOST_BIN_NAME);
-    for exe in [&commander, &host] {
+    for exe in [&conn_mac, &host] {
         std::fs::write(exe, b"#!/bin/sh\n").expect("write");
         std::fs::set_permissions(exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .expect("chmod");
@@ -1013,7 +1013,7 @@ fn commander_launch_passes_the_configured_log_file_to_the_host_command() {
     let runtime = HostRuntime::global();
     let previous = runtime.host_log_file();
     runtime.set_host_log_file(Some(log.clone()));
-    let configured = commander_launch(&commander);
+    let configured = conn_mac_launch(&conn_mac);
     runtime.set_host_log_file(previous);
     let (command, options) = configured.expect("launch");
     assert_eq!(command.log_file(), Some(log.as_path()));

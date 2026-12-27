@@ -164,7 +164,7 @@ impl Access {
                     }
                     self.0.send_modify(|s| {
                         // An unused token may predate a grant change during
-                        // Technician downtime. Require a fresh one after a gap.
+                        // Orbit Agent downtime. Require a fresh one after a gap.
                         if s.generation != 0 {
                             s.reconnected_ms = Some(server::now_ms());
                         }
@@ -246,7 +246,7 @@ impl Access {
     }
 }
 
-async fn connect_technician() -> io::Result<UnixStream> {
+async fn connect_agent() -> io::Result<UnixStream> {
     let stream = UnixStream::connect(host_link::SOCKET).await?;
     if stream.peer_cred()?.uid() != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -321,7 +321,7 @@ pub async fn serve(service: Arc<Service>) -> io::Result<()> {
     let access = service.host.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
     let run = async {
         // The user owns node.json. Pin the bind to the identity the root
-        // Technician received from Hub before opening either network socket.
+        // Orbit Agent received from Hub before opening either network socket.
         access
             .0
             .subscribe()
@@ -339,7 +339,7 @@ pub async fn serve(service: Arc<Service>) -> io::Result<()> {
     };
     tokio::select! {
         result = run => result,
-        () = access.follow(&node, files.clone(), connect_technician) => Ok(()),
+        () = access.follow(&node, files.clone(), connect_agent) => Ok(()),
     }
 }
 

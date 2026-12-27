@@ -9,9 +9,9 @@ sequenceDiagram
   %% lane GH icon=server pill=target tone=purple
   %% deviation: browser redirect caller only (no MCP tool, no WireGuard peer check) — opened by GitHub's redirect after manifest confirmation
   participant C as Browser<br/>GitHub redirect
-  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  %% deviation: plain orbit-hub label instead of Rust handler / PHP passthrough — plain Orbit naming
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   %% deviation: added GitHub lane to show the synchronous manifest code exchange (`POST /app-manifests/{code}/conversions`)
   participant GH as GitHub<br/>REST API
   C->>G: Finish registration<br/>GET /api/v1/github/app/callback?state=…&code=…

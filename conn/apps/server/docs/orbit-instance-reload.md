@@ -44,7 +44,7 @@ first few milliseconds) still does.
   `subscribeServerLifecycle`, `/mcp` (`conn_environment_read`, project tools) and peer links use
   the new label from then on. An open lifecycle stream does not get a second `welcome`.
 
-The T3 server reads both only at start; a rename there needs a restart.
+The upstream server reads both only at start; a rename there needs a restart.
 
 ## Proof
 

@@ -10,7 +10,7 @@ use crate::panels::BrowserPanelHandle;
 type Page = gpui_kit::WeakEntity<BrowserPanelHandle>;
 
 /// The shell of `mount_two_thread_app`, with both projects clones of the repository `key`.
-fn mount_cloned_app(cx: &mut TestAppContext, key: &str) -> (AnyWindowHandle, Entity<ConnApp>) {
+fn mount_cloned_app(cx: &mut TestAppContext, key: &str) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     let mut shell = two_project_shell();
     for project in &mut shell.projects {
@@ -46,7 +46,7 @@ fn mount_cloned_app(cx: &mut TestAppContext, key: &str) -> (AnyWindowHandle, Ent
 fn open_page(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     thread: &str,
     url: &str,
 ) -> Page {

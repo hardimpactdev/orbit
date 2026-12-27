@@ -5,7 +5,7 @@
 //! to the order's clear fields, so a box lifted into another order, kind or node does not open.
 //!
 //! The node makes its key pair the first time its agent starts (at node add) and keeps the secret
-//! half; its heartbeat carries the public half, which the Gateway records once.
+//! half; its heartbeat carries the public half, which the Hub records once.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -68,7 +68,7 @@ impl SealKey {
         STANDARD.encode(self.0.public_key().as_bytes())
     }
 
-    /// Opens a box [`seal`] made for this key's public half, such as a token an agent sealed to a key the Gateway named in
+    /// Opens a box [`seal`] made for this key's public half, such as a token an agent sealed to a key the Hub named in
     /// an order.
     pub fn open_sealed(&self, sealed: &str) -> Result<Vec<u8>, SealError> {
         let mut plaintext = self.unseal(sealed)?;
@@ -241,7 +241,7 @@ mod tests {
         .unwrap()
     }
 
-    /// A newer Gateway may put more in the box than this agent knows. The agent ignores that and
+    /// A newer Hub may put more in the box than this agent knows. The agent ignores that and
     /// still checks every field it knows, so an agent one version behind opens its orders.
     #[test]
     fn a_box_with_members_added_later_still_opens_only_for_its_order() {

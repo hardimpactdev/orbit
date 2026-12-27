@@ -6,14 +6,14 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant N as Target node<br/>orbit-agent
   %% path: main
   C->>GW: firewall-rule:destroy<br/>DELETE /api/v1/nodes/{node}/firewall-rules/{id}
   %%> Input:
   %%> - the node and the rule's id from `firewall-rule:list`
   Note over GW: Validate, mark removing
-  %% outcome: unknown-peer | GW | 403 | peer.identity_unknown | The Gateway cannot identify the WireGuard peer.
+  %% outcome: unknown-peer | GW | 403 | peer.identity_unknown | The Hub cannot identify the WireGuard peer.
   %% outcome: forbidden-origin | GW | 403 | peer.origin_forbidden | The browser request comes from a forbidden origin.
   %% outcome: missing-access | GW | 403 | node_access.required | The peer lacks access to the Node.
   %% outcome: unknown-node | GW | 404 | not_found | No Node has this name.
@@ -44,7 +44,7 @@ sequenceDiagram
     %%> Result:
     %%> - the record is deleted and the Operation succeeds with `outcome: removed`, or `rule_absent` when the table had lost it
   else refused or node offline
-    %% outcome: offline | GW | failed | node.offline | The Node is offline, so the Gateway sends no order.
+    %% outcome: offline | GW | failed | node.offline | The Node is offline, so the Hub sends no order.
     %% outcome: agent-failed | N | failed | firewall_rule.agent_failed | The agent gives no reply or no error code.
     %% outcome: invalid-input | N | failed | firewall_rule.input_invalid | The Node rejects the removal input.
     %% outcome: read-failed | N | failed | firewall_rule.read_failed | The Node cannot read its firewall state.

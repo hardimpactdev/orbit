@@ -343,7 +343,7 @@ pub(super) async fn send(
             item = handle.next() => match item {
                 Err(close) => return Some(close),
                 Ok(Outbound::Text(text)) => {
-                    // The hub caches only the helper hello. Extend the viewer's copy once.
+                    // The first hello carries the offer; the helper sends more as its state changes.
                     if !offered && let Some(hello) = offer.as_ref().and_then(|o| o.hello(&text)) {
                         offered = true;
                         binding = true;

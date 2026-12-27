@@ -142,15 +142,15 @@ impl Input {
     }
 }
 
-/// The write needs the Gateway access of the other task lifecycle commands. Checked before any replay or record.
+/// The write needs the Hub access of the other task lifecycle commands. Checked before any replay or record.
 pub(crate) async fn authorize(host: &dyn Host, caller: &Caller) -> HostResult<()> {
-    if host.gateway_access(caller).await? {
+    if host.hub_access(caller).await? {
         Ok(())
     } else {
         Err(Refusal::new(
             403,
             "node_access.required",
-            "Requesting changes on a task needs Gateway access.",
+            "Requesting changes on a task needs Hub access.",
         ))
     }
 }

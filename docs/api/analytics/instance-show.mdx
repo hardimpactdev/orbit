@@ -8,7 +8,7 @@ description: "Show Plausible analytics tracking status for an Instance."
 Check whether an Instance has active tracking. Each tracking host includes its Route, script and event URLs, and a `dns` CNAME record pointing to the Instance domain. The `snippet` field contains the script tag when tracking is active.
 
 ```bash
-curl -s "$GATEWAY/api/v1/instances/12/analytics"
+curl -s "$HUB/api/v1/instances/12/analytics"
 ```
 
 ## Behavior

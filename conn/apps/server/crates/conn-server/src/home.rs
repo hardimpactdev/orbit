@@ -20,7 +20,7 @@ pub const EXIT_STATE_DIR_OWNED: i32 = 78;
 /// Where state lives. `--state-dir` names it directly; otherwise it is `<home>/userdata`, the
 /// home being `--base-dir`, `$CONN_HOME`, or `~/.conn`.
 ///
-/// The result is absolute and normalized by name, as T3's `resolveBaseDir` makes it: `~`
+/// The result is absolute and normalized by name, as upstream's `resolveBaseDir` makes it: `~`
 /// from `HOME`, a relative path against the working directory, `.` and `..` resolved, no
 /// trailing slash, symlinks not followed. The ownership lock and the agents slice
 /// (`owned_agent_slice`) both come from this path, so they always name the same folder.

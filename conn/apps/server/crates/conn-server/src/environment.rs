@@ -1,7 +1,7 @@
 //! The environment this server is: its stable id, its descriptor, where it keeps state, and
 //! the stores clients configure it through (settings, keybindings, access).
 //!
-//! The state directory has the layout of the TypeScript server's (`<T3 home>/userdata`), so a
+//! The state directory has the layout of the TypeScript server's (`<upstream home>/userdata`), so a
 //! home moves between the two: `environment-id`, `settings.json` and `keybindings.json` are
 //! shared files in the same format. See `DROP-IN.md` for the rest.
 
@@ -218,7 +218,7 @@ pub fn fixed_descriptor(descriptor: Value) -> watch::Receiver<Value> {
     watch::Sender::new(descriptor).subscribe()
 }
 
-/// `--label`, else `HOSTNAME`, else the machine's name, as the T3 server's `os.hostname()`.
+/// `--label`, else `HOSTNAME`, else the machine's name, as the upstream server's `os.hostname()`.
 fn resolve_label(explicit: Option<&str>) -> String {
     explicit
         .map(str::to_owned)
@@ -259,7 +259,7 @@ fn load_or_create_id(file: &Path) -> io::Result<String> {
     }
 }
 
-/// The machine's name, as `os.hostname()` gives the T3 server its label: `/etc/hostname`,
+/// The machine's name, as `os.hostname()` gives the upstream server its label: `/etc/hostname`,
 /// else the kernel's name up to the first dot (`hostname -s`, without a process).
 fn hostname() -> Option<String> {
     fs::read_to_string("/etc/hostname")
@@ -429,7 +429,7 @@ pub fn capabilities(server_restart: bool) -> ExecutionEnvironmentCapabilities {
     capabilities.thread_pull_request_watch = Some(true);
     capabilities.issue_linked_threads = Some(true);
     capabilities.command_output_streaming = Some(true);
-    // `preview.stopLocalServer` (`crate::local_servers`), off on Windows as in T3.
+    // `preview.stopLocalServer` (`crate::local_servers`), off on Windows as in upstream.
     if !cfg!(windows) {
         capabilities.local_server_stop = Some(true);
     }

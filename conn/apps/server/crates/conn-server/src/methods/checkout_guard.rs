@@ -1,4 +1,4 @@
-//! Refuses a ref switch in a checkout while a thread works in it (T3 `sharedCheckoutGuard.ts`):
+//! Refuses a ref switch in a checkout while a thread works in it (upstream `sharedCheckoutGuard.ts`):
 //! switching a shared checkout's ref moves every thread working in it, mid-turn included.
 
 use std::{collections::HashSet, path::Path, sync::Arc};

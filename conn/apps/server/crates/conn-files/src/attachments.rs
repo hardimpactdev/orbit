@@ -49,7 +49,7 @@ const UPLOAD_IMAGE_MIME_TYPES: &[&str] = &["image/gif", "image/jpeg", "image/png
 /// `PROVIDER_SEND_TURN_MAX_ATTACHMENTS`.
 const MAX_ATTACHMENTS: usize = 100;
 
-/// T3's file count, image budget and duplicate check for one message or question, before
+/// Upstream's file count, image budget and duplicate check for one message or question, before
 /// copying any pending upload.
 pub fn validate_claims(attachments: &[ChatAttachment]) -> Result<(), String> {
     validate_limits(attachments)?;
@@ -699,7 +699,7 @@ impl AttachmentStore {
             .path_for(&format!("{final_id}{}", current.extension))
             .ok_or_else(|| fail("failed to resolve attachment path"))?;
         copy_new(&current.path, &target).map_err(|_| fail("could not copy the upload"))?;
-        // A document's extracted text goes with it; the copy is best effort, as in T3.
+        // A document's extracted text goes with it; the copy is best effort, as in upstream.
         let text = sidecar(&current.path);
         if text.is_file() {
             let _ = copy_new(&text, &sidecar(&target));

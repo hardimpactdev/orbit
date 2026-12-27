@@ -3,7 +3,7 @@
 pub use conn_settings::*;
 
 /// Reloads `environment`'s settings on a blocking thread when their last load failed in a way
-/// that may have passed, before a read or an admission uses them (T3 keeps a failed load for
+/// that may have passed, before a read or an admission uses them (upstream keeps a failed load for
 /// no time).
 pub async fn refresh(environment: &std::sync::Arc<crate::environment::Environment>) {
     if environment.settings.needs_reload() {

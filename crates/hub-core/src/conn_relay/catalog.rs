@@ -44,9 +44,9 @@ impl Default for Readiness {
     }
 }
 
-fn ready_host(station: &orbit_proto::station::StationObservation) -> Option<&str> {
-    let host = station.host.as_ref()?;
-    if host.healthy && host.outcome == orbit_proto::station::HostStationOutcome::Ready {
+fn ready_host(conn_server: &orbit_proto::conn_server::ConnServerObservation) -> Option<&str> {
+    let host = conn_server.host.as_ref()?;
+    if host.healthy && host.outcome == orbit_proto::conn_server::HostConnServerOutcome::Ready {
         host.active.as_deref()
     } else {
         None
@@ -97,14 +97,14 @@ impl Readiness {
         let _ = self.events.send(Scope::Node(node.to_owned()));
     }
 
-    /// Reconcile a Station upgrade or a VM link opening even if power stayed awake.
+    /// Reconcile a Conn Server upgrade or a VM link opening even if power stayed awake.
     /// A report can only trigger delivery on the reporting node.
     pub(crate) fn reported(
         &self,
         before: Option<&orbit_proto::state::NodeState>,
         now: &orbit_proto::state::NodeState,
     ) {
-        use orbit_proto::station::InstanceStationState;
+        use orbit_proto::conn_server::InstanceConnServerState;
 
         let guest = |id: u64| {
             if let Ok(id) = i64::try_from(id) {
@@ -113,9 +113,9 @@ impl Readiness {
                     .send(Scope::Instance(id, Some(now.node.clone())));
             }
         };
-        if let Some(station) = &now.conn_server_observation {
+        if let Some(conn_server) = &now.conn_server_observation {
             let previous = before.and_then(|report| report.conn_server_observation.as_ref());
-            if let Some(active) = ready_host(station)
+            if let Some(active) = ready_host(conn_server)
                 && (self
                     .hosts
                     .lock()
@@ -126,8 +126,8 @@ impl Readiness {
             {
                 self.host(&now.node);
             }
-            for (&id, server) in &station.instances {
-                if server.state == InstanceStationState::Current
+            for (&id, server) in &conn_server.instances {
+                if server.state == InstanceConnServerState::Current
                     && previous.and_then(|old| old.instances.get(&id)) != Some(server)
                 {
                     guest(id);
@@ -169,7 +169,7 @@ impl Readiness {
 /// the retained value, so even a Hub disconnect during a change loses no revision.
 pub async fn follow(bucket: &str, key: &str) {
     let Ok(state) = laravel::resolve::<AppState>().await else {
-        tracing::warn!("model catalog relay has no Gateway state");
+        tracing::warn!("model catalog relay has no Hub state");
         return;
     };
     let js = jetstream::new(state.nats.clone());
@@ -539,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn model_family_relay_replays_only_on_station_and_vm_readiness_changes() {
+    fn model_family_relay_replays_only_on_conn_server_and_vm_readiness_changes() {
         use orbit_proto::{state::NodeState, vm_link::VmObservation};
 
         let ready = Readiness::default();
@@ -572,7 +572,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_station_replay_first_registration_after_ready_delivers_once() {
+    async fn host_conn_server_replay_first_registration_after_ready_delivers_once() {
         let agent = Agent::new(|kind, params| {
             assert_eq!(kind, kind::MODEL_CATALOG_DELIVER);
             assert_eq!(params["environment_id"], "fixture");
@@ -584,7 +584,7 @@ mod tests {
         let app = hub(agent.clone());
         app.scope(async || {
             let state = app.resolve::<AppState>().await;
-            let name = "station-four";
+            let name = "conn-server-four";
             node(&state, name, "192.0.2.10").await;
             state
                 .presence
@@ -611,7 +611,7 @@ mod tests {
             let saved = db::conn::upsert_node_env(
                 name,
                 "fixture",
-                "Test Station",
+                "Test Conn Server",
                 "http://192.0.2.10:3774",
                 "synthetic-admin",
                 None,
@@ -632,7 +632,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_station_replay_unchanged_report_recovers_lookup_failures() {
+    async fn host_conn_server_replay_unchanged_report_recovers_lookup_failures() {
         let agent = Agent::new(|kind, params| {
             assert_eq!(kind, kind::MODEL_CATALOG_DELIVER);
             assert!(!params.to_string().contains("synthetic-admin"));
@@ -641,7 +641,7 @@ mod tests {
         let app = hub(agent.clone());
         app.scope(async || {
             let state = app.resolve::<AppState>().await;
-            let name = "station-three";
+            let name = "conn-server-three";
             node(&state, name, "192.0.2.12").await;
             host(name, "env-three").await;
             state
@@ -700,7 +700,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_station_replay_late_ack_cannot_cancel_a_newer_retry() {
+    async fn host_conn_server_replay_late_ack_cannot_cancel_a_newer_retry() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let count = AtomicUsize::new(0);
         let agent = Agent::new(move |kind, params| {
@@ -718,7 +718,7 @@ mod tests {
         let app = hub(agent.clone());
         app.scope(async || {
             let state = app.resolve::<AppState>().await;
-            let name = "station-two";
+            let name = "conn-server-two";
             node(&state, name, "192.0.2.11").await;
             host(name, "env-two").await;
             state
@@ -753,7 +753,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_station_replay_waits_for_readiness_and_retries_until_acknowledged() {
+    async fn host_conn_server_replay_waits_for_readiness_and_retries_until_acknowledged() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let count = AtomicUsize::new(0);
         let agent = Agent::new(move |kind, params| {
@@ -778,17 +778,17 @@ mod tests {
         let app = hub(agent.clone());
         app.scope(async || {
             let state = app.resolve::<AppState>().await;
-            node(&state, "station-one", "192.0.2.10").await;
-            host("station-one", "env-one").await;
+            node(&state, "conn-server-one", "192.0.2.10").await;
+            host("conn-server-one", "env-one").await;
             state
                 .presence
-                .test_put(presence::test_beat("station-one"), Utc::now());
+                .test_put(presence::test_beat("conn-server-one"), Utc::now());
             let catalog = serde_json::from_value(fixture("list")).unwrap();
             let ready = &state.catalog_ready;
             let mut events = ready.events.subscribe();
             let report = |active: &str, healthy: bool| {
                 serde_json::from_value(json!({
-                "node":"station-one","observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                "node":"conn-server-one","observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
                 "conn_server_observation":{"install":"current","active":"instance-only",
                     "host":{"active":active,"healthy":healthy,"outcome":"ready"}}
             })).unwrap()
@@ -802,7 +802,7 @@ mod tests {
             for previous in [&starting, &new, &new] {
                 ready.reported(Some(previous), &new);
                 let scope = events.try_recv().unwrap();
-                assert!(matches!(&scope, Scope::Host(n) if n == "station-one"));
+                assert!(matches!(&scope, Scope::Host(n) if n == "conn-server-one"));
                 deliver(&state, scope, &catalog).await.unwrap();
             }
             ready.reported(Some(&new), &new);
@@ -828,12 +828,12 @@ mod tests {
             "legacy",
         ];
         let agent_updated = Arc::new(AtomicBool::new(false));
-        let station_updated = Arc::new(AtomicBool::new(false));
+        let conn_server_updated = Arc::new(AtomicBool::new(false));
         let applied = Arc::new(StdMutex::new(Vec::<String>::new()));
         let agent = Agent::new({
-            let (agent_updated, station_updated, applied) = (
+            let (agent_updated, conn_server_updated, applied) = (
                 Arc::clone(&agent_updated),
-                Arc::clone(&station_updated),
+                Arc::clone(&conn_server_updated),
                 Arc::clone(&applied),
             );
             move |kind, params| {
@@ -857,7 +857,7 @@ mod tests {
                         "synthetic-private",
                     ));
                 }
-                if env == "env-host" && !station_updated.load(Ordering::SeqCst) {
+                if env == "env-host" && !conn_server_updated.load(Ordering::SeqCst) {
                     return Err(orbit_proto::ActionError::coded(
                         "conn.unavailable",
                         "synthetic-private",
@@ -905,7 +905,7 @@ mod tests {
                 .unwrap()
             };
             let (old, new) = (report("release-1"), report("release-2"));
-            station_updated.store(true, Ordering::SeqCst);
+            conn_server_updated.store(true, Ordering::SeqCst);
             ready.reported(Some(&old), &new);
             replay(&mut events).await;
             assert_eq!(*applied.lock().unwrap(), ["env-guest", "env-host"]);
@@ -916,7 +916,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_family_relay_replays_on_rejoin_registration_wake_and_station_restart() {
+    async fn model_family_relay_replays_on_rejoin_registration_wake_and_conn_server_restart() {
         let (send, mut calls) = mpsc::unbounded_channel();
         let app = hub(Agent::new(move |_, params| {
             send.send((

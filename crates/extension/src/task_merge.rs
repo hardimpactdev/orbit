@@ -72,7 +72,7 @@ pub enum ConflictCheck {
     Repairing,
 }
 
-/// Gateway environment variable for the repository-scoped GitHub account allowlist.
+/// Hub environment variable for the repository-scoped GitHub account allowlist.
 pub const TRUSTED_REVIEWERS_ENV: &str = "ORBIT_TASKS_GITHUB_REVIEWERS";
 
 /// The Project and source branch reserved for a provisioned task.
@@ -177,7 +177,7 @@ pub enum MergeEvent {
         pulls: Vec<u64>,
         /// Branches GitHub associated with the check, if supplied.
         branches: Vec<String>,
-        /// Whether the check passed. A red check only makes the Gateway read the pull request for a conflict.
+        /// Whether the check passed. A red check only makes the Hub read the pull request for a conflict.
         green: bool,
         /// The check that concluded red, when the delivery names one. It is recorded at once as the head's first
         /// failure, so a rerun that turns it green before the next read cannot hide it.
@@ -265,7 +265,7 @@ pub trait TaskReviews: Send + Sync + 'static {
     /// Checks the task's latest review receipt on this exact commit.
     fn approved<'a>(&'a self, task: i64, commit: &'a Commit) -> BoxFuture<'a, HostResult<bool>>;
 
-    /// Finds a top-level task and its Gateway-recorded pull request, if any.
+    /// Finds a top-level task and its Hub-recorded pull request, if any.
     fn merge_target(&self, task: i64) -> BoxFuture<'_, HostResult<Option<TaskMergeTarget>>>;
 
     /// Finds top-level tasks with a publication matching this delivery in the Project.
@@ -325,7 +325,7 @@ pub trait TaskReviews: Send + Sync + 'static {
     ) -> BoxFuture<'a, HostResult<()>>;
 }
 
-/// The Gateway-internal entry point for requesting a task PR's queue admission.
+/// The Hub-internal entry point for requesting a task PR's queue admission.
 pub trait TaskMergeQueue: Send + Sync + 'static {
     /// Verify the existing task PR and return it to draft before revising it.
     fn restore_draft(

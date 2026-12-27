@@ -8,12 +8,12 @@ description: "List CI runners and configured runner places across nodes."
 List managed Docker Process CI runners and configured places across fleet nodes.
 
 ```bash
-curl -s "$GATEWAY/api/v1/ci/runners"
+curl -s "$HUB/api/v1/ci/runners"
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the [`tasks`](/concepts/tasks) extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ci-runners` when `tasks` is enabled.
 
@@ -21,5 +21,5 @@ curl -s "$GATEWAY/api/v1/ci/runners"
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |

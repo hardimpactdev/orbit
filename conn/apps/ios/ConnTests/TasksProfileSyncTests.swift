@@ -284,9 +284,9 @@ final class TasksCacheTests: XCTestCase {
 
     func testUnreachableHubKeepsTheList() async {
         await keep(42, rows: TasksCacheTests.list([1, 2]))
-        // An outage reads as Unreachable or as Gateway (5xx), on either read.
+        // An outage reads as Unreachable or as Hub (5xx), on either read.
         for (me, board) in [(FfiOrbitErrorReason.unreachable, FfiOrbitErrorReason.unreachable),
-                            (.gateway, .unreachable), (.unreachable, .gateway)] {
+                            (.hub, .unreachable), (.unreachable, .hub)] {
             let orbit = FakeOrbit(profile: 42)
             orbit.with { $0.meError = TasksCacheTests.orbitError(me); $0.boardError = TasksCacheTests.orbitError(board) }
             let tab = model(orbit)
@@ -422,7 +422,7 @@ final class TasksCacheTests: XCTestCase {
     }
 }
 
-/// A Gateway for one device: which Hub and profile it is bound to, its lists, and holds on reads.
+/// A Hub for one device: which Hub and profile it is bound to, its lists, and holds on reads.
 /// A held board answers with the list of the profile bound when it was asked.
 private final class FakeOrbit: @unchecked Sendable {
     struct State {

@@ -122,12 +122,12 @@ pub fn is_not_dir(error: &io::Error) -> bool {
 
 /// The server's own files: no file method, listing, search or asset URL serves them.
 ///
-/// The base is the T3 server's set (`auth/serverInternalPaths.ts`): `secrets/`, files directly
+/// The base is the upstream server's set (`auth/serverInternalPaths.ts`): `secrets/`, files directly
 /// in the state folder whose name holds `.sqlite` (the event store and its journal), and
-/// `/dev/fd`. Two more hold what T3 keeps inside its SQLite file or should not show:
-/// `auth.json` (session and pairing-link hashes; T3 keeps them in `state.sqlite`) and
+/// `/dev/fd`. Two more hold what upstream keeps inside its SQLite file or should not show:
+/// `auth.json` (session and pairing-link hashes; upstream keeps them in `state.sqlite`) and
 /// `terminals/` (terminal scrollback). Everything else in the state folder reads as any host
-/// file does, as in T3; that includes thread worktrees under `<state-dir>/worktrees`.
+/// file does, as in upstream; that includes thread worktrees under `<state-dir>/worktrees`.
 #[derive(Clone, Debug)]
 pub struct InternalPaths {
     state_dir: PathBuf,
@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn internal_paths_are_the_t3_set_plus_auth_and_terminals() {
+    fn internal_paths_are_the_upstream_set_plus_auth_and_terminals() {
         let internal = InternalPaths::new(Path::new("/nonexistent/state"));
         let s = Path::new("/nonexistent/state");
         for refused in [

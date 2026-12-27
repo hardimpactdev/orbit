@@ -7,10 +7,10 @@ use crate::sidebar::thread_menu::{
     build_bulk_menu_items, build_draft_action_menu_items, build_thread_action_menu_items,
 };
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::orbit_sync::ProfileTrigger;
 
-impl ConnApp {
+impl ConnMacApp {
     /// Opens (or closes) the `Cmd+K` command palette.
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         use crate::palette::{CommandPalette, PaletteAction, PaletteEvent, PaletteItems};

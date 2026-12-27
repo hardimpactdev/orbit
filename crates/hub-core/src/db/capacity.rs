@@ -1,6 +1,6 @@
 //! The capacity running production deploys reserved on their nodes (Orbit's `.capacity/instance-<id>.json`). A deploy
 //! reserves before its release starts and frees it when the release ends; a reservation whose Operation no longer runs
-//! (a Gateway that stopped between) counts for nothing.
+//! (a Hub that stopped between) counts for nothing.
 
 use chrono::{DateTime, Utc};
 

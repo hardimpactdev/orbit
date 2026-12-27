@@ -21,7 +21,7 @@ pub(crate) mod attachments;
 mod background;
 mod brief_proposal;
 mod create_threads;
-mod devices;
+pub(crate) mod devices;
 mod html;
 mod issues;
 mod manage;
@@ -55,7 +55,7 @@ pub(crate) enum ToolError {
     #[error("{code}: {message}")]
     Failure { code: &'static str, message: String },
     /// A `Failure` from a launch's or first queued send's typed model or effort refusal. Its
-    /// serialized error adds `task_refusal` (fixed Station text) beside `code` and `message`.
+    /// serialized error adds `task_refusal` (fixed Conn Server text) beside `code` and `message`.
     #[error("{code}: {message}")]
     Refused {
         code: &'static str,
@@ -367,7 +367,9 @@ async fn call_in(cx: &Cx<'_>, name: &str, args: Args) -> ToolResult {
             let tools = crate::lock(&service.exposure).search(
                 &caller.provider_session_id,
                 str_arg(&args, "query").unwrap_or_default(),
-                |name| crate::catalog::offered_to_agent(name, caller),
+                |name| {
+                    crate::catalog::offered_to_agent(name, caller) && service.shows(name, cx.caller)
+                },
             );
             Ok(json!({"tools": tools}))
         }

@@ -2,7 +2,7 @@ import XCTest
 @testable import Conn
 
 /// The Pull requests page reads and writes through Hub only. The fixtures are synthetic Hub replies
-/// in the shapes of `contracts/github-pr/src/wire.rs` and `gateway-projects`' pull request views.
+/// in the shapes of `contracts/github-pr/src/wire.rs` and `hub-projects`' pull request views.
 @MainActor
 final class PullRequestsHubTests: XCTestCase {
     private static func entry(_ number: Int, checks: String? = "passing", slug: String = "shop") -> String {

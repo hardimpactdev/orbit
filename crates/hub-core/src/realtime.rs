@@ -9,7 +9,7 @@
 //! the change: no Operation `input` or `result`, no Process `spec`/`runtime_config`, no Instance `.env`, and no Activity
 //! `properties`. A `*.deleted` event carries a short identifying snapshot, read before the row goes.
 //!
-//! Queuing registers after-commit work. When a node record goes away, the Gateway runs the access removal hooks
+//! Queuing registers after-commit work. When a node record goes away, the Hub runs the access removal hooks
 //! after the commit and before handing the event to the publisher. JetStream retains published events
 //! for scoped replay.
 
@@ -320,7 +320,7 @@ async fn queue(kind: &'static str, data: EventData) -> db::Result<()> {
         at: Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
     };
     laravel::db::after_commit(move || async move {
-        // A tool run of the Gateway binary has no state and no clients.
+        // A tool run of the Hub binary has no state and no clients.
         if let Ok(state) = laravel::container::resolve::<AppState>().await {
             if matches!(
                 kind,
@@ -745,7 +745,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
             let reported = state.node_states.reported(&n.name);
             // `ORBIT_SERVING_ADDRESS` comes with every serving host, so the zone's `gateway.orbit` answer needs no
             // read here; only a serving host without one falls back to its own VPN address.
-            let intended = crate::vpn_zone::gateway_answer(
+            let intended = crate::vpn_zone::hub_answer(
                 crate::vpn_zone::serving(state.serving_node.as_deref(), state.node_http_address)
                     .as_ref(),
                 |serving| {
@@ -967,7 +967,7 @@ where
     sent
 }
 
-/// Sends each committed event as it arrives until the Gateway stops: it waits on the outbox, never on a timer. The
+/// Sends each committed event as it arrives until the Hub stops: it waits on the outbox, never on a timer. The
 /// presence view queues `node.updated` when a node goes online or offline ([`crate::presence`]).
 pub async fn run(state: AppState) {
     let Some(mut rx) = state.events.take() else {

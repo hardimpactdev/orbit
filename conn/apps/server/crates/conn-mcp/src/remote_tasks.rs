@@ -1,4 +1,4 @@
-//! `delegate_task` to a linked environment, as T3's `RemoteDelegation.ts` does it. The task's
+//! `delegate_task` to a linked environment, as upstream's `RemoteDelegation.ts` does it. The task's
 //! child is an ordinary thread there, launched through the link with `delegatedFrom`
 //! ([`DELEGATE_LAUNCH`]), so it shows there as this thread's subagent. The parent here records
 //! the task like a local one (`delegated_task.remote.request`), without a child thread, and a
@@ -30,7 +30,7 @@ use crate::tools::tasks::{RUNNING_TASK_NEXT, TIMED_OUT_WAIT_NEXT, waking_tasks};
 use crate::tools::{Args, Cx, ToolError, ToolResult, fail};
 use crate::{Caller, McpService};
 
-/// T3 asks for ten minutes; the forwarder caps every wait at 45 s, so this is what is sent.
+/// Upstream asks for ten minutes; the forwarder caps every wait at 45 s, so this is what is sent.
 const FOLLOW_WAIT_MS: i64 = 45_000;
 /// A linked environment that stops answering is retried, backing off to this.
 const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
@@ -185,7 +185,7 @@ impl McpService {
     }
 
     /// Stops every follower where it is, a back-off included, and waits until none runs, so
-    /// nothing writes a result or wakes a parent while the engine closes. T3 closes the
+    /// nothing writes a result or wakes a parent while the engine closes. Upstream closes the
     /// followers' scope the same way. Open tasks stay open for the next start.
     ///
     /// A write a follower already handed to the engine is not cut off: it may be committing,
@@ -696,7 +696,7 @@ impl McpService {
 
     /// `followGaveUp`: a task with its result keeps it; one without fails, naming the thread.
     /// A failed read or write here is retried with back-off until the task is settled, so
-    /// the follower never ends with the task open (`Effect.retry(followRetry)` in T3).
+    /// the follower never ends with the task open (`Effect.retry(followRetry)` in upstream).
     async fn give_up(&self, parent: &str, task: &str) {
         let mut backoff = FIRST_BACKOFF;
         loop {

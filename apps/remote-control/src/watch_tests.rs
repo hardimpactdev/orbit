@@ -54,7 +54,7 @@ async fn files_reload_after_atomic_replacement_without_a_restart() {
     })
     .await;
 
-    // Technician rotates both files.
+    // Orbit Agent rotates both files.
     replace_atomically(&paths.hub_key, key_text(2).as_bytes());
     replace_atomically(&paths.instance, br#"{"instance_id": 264}"#);
     until(&mut rx, "the rotated key and instance", |s| {

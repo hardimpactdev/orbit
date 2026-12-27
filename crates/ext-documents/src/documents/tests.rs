@@ -283,6 +283,83 @@ fn text(value: &str) -> Content {
     Content::new(value.as_bytes().to_vec(), None, "text/plain").unwrap()
 }
 
+/// A request's `media_type` is stored with its version. Without one, a new file gets the default of its content field
+/// and a write keeps the current type.
+#[tokio::test]
+async fn a_requests_media_type_is_stored_with_each_version() {
+    fixture(async |db, mock| {
+        let create = async |name: &str, content: Value| {
+            let mut body = json!({"kind": "file", "name": name});
+            body.as_object_mut()
+                .unwrap()
+                .extend(content.as_object().unwrap().clone());
+            let input: Create = serde_json::from_value(body).unwrap();
+            let (entry, content) = input.into_entry().unwrap();
+            create_file(
+                &db,
+                &mock.client,
+                1,
+                entry,
+                content.unwrap(),
+                None,
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap()
+        };
+        for (name, content, media_type) in [
+            ("default.txt", json!({"content_text": "a"}), "text/plain"),
+            (
+                "default.bin",
+                json!({"content_base64": "AAE="}),
+                "application/octet-stream",
+            ),
+            (
+                "image.png",
+                json!({"content_base64": "AAE=", "media_type": "image/png"}),
+                "image/png",
+            ),
+        ] {
+            let entry = create(name, content).await;
+            let stored = entries::show(&db, 1, entry.id).await.unwrap();
+            assert_eq!(stored.version().unwrap().media_type, media_type, "{name}");
+        }
+
+        let markdown = json!({"content_text": "# Notes", "media_type": "text/markdown"});
+        let id = create("notes.md", markdown).await.id;
+        for (body, number, media_type) in [
+            (json!({"content_text": "# Changed"}), 2, "text/markdown"),
+            // The same bytes under another type are a new version, and under the same type are none.
+            (
+                json!({"content_text": "# Changed", "media_type": "text/plain"}),
+                3,
+                "text/plain",
+            ),
+            (
+                json!({"content_text": "# Changed", "media_type": "text/plain"}),
+                3,
+                "text/plain",
+            ),
+        ] {
+            let current = entries::show(&db, 1, id).await.unwrap();
+            let version = current.version().unwrap();
+            let input: Write = serde_json::from_value(body).unwrap();
+            let content = input.content.parse(Some(&version.media_type)).unwrap();
+            let precondition = Precondition::Version(version.id);
+            write_file(&db, &mock.client, &current, precondition, content, None)
+                .await
+                .unwrap();
+            let stored = entries::show(&db, 1, id).await.unwrap();
+            let version = stored.version().unwrap();
+            assert_eq!(
+                (version.number, version.media_type.as_str()),
+                (number, media_type)
+            );
+        }
+    })
+    .await;
+}
+
 async fn search_entries(
     db: &Connection,
     project: i64,

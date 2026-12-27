@@ -1,5 +1,5 @@
 //! A task's model selection, as Orbit's task relay sends it to `conn_thread_launch` and
-//! `conn_thread_configure`: `exact: true` and a neutral `effort`. The Station checks the instance
+//! `conn_thread_configure`: `exact: true` and a neutral `effort`. The Conn Server checks the instance
 //! and the model against its listing whether or not an effort comes, and maps the effort to the
 //! exact descriptor the model advertises.
 
@@ -39,12 +39,12 @@ fn reasoning(id: &str, ids: &[&str]) -> Value {
     descriptor
 }
 
-struct Station {
+struct ConnServer {
     f: Fixture,
     agy: Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
-fn station(name: &str) -> Station {
+fn conn_server(name: &str) -> ConnServer {
     let codex = vec![
         model(
             CODEX_MODEL,
@@ -103,10 +103,10 @@ fn station(name: &str) -> Station {
         None,
         None,
     );
-    Station { f, agy }
+    ConnServer { f, agy }
 }
 
-impl Station {
+impl ConnServer {
     /// A call the test expects to be refused: its code, message and `task_refusal` marker.
     async fn refused(&self, c: &mut Client<'_>, tool: &str, args: Value) -> (String, Value) {
         let reply = c
@@ -169,7 +169,7 @@ fn accepted() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn task_selection_launch_follows_the_advertised_descriptor() {
-    let s = station("task-selection-launch");
+    let s = conn_server("task-selection-launch");
     let mut c = Client::open(&s.f.service, client(true)).await;
     for (n, (instance, model, effort, option)) in accepted().into_iter().enumerate() {
         let launched = c
@@ -187,7 +187,7 @@ async fn task_selection_launch_follows_the_advertised_descriptor() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn task_selection_without_effort_checks_the_listing_and_sends_no_option() {
-    let s = station("task-selection-no-effort");
+    let s = conn_server("task-selection-no-effort");
     let mut c = Client::open(&s.f.service, client(true)).await;
     // A listed model with no effort: saved as given, no option, no marker left.
     for (n, (instance, model)) in [(CODEX, CODEX_MODEL), (CLAUDE, CLAUDE_MODEL), (AGY, TIERED)]
@@ -214,7 +214,7 @@ async fn task_selection_without_effort_checks_the_listing_and_sends_no_option() 
     .await;
 
     // An unlisted model, a model under another instance's slug, a tiered slug that is not
-    // listed, and an instance the Station does not offer: all refused with no effort asked for.
+    // listed, and an instance the Conn Server does not offer: all refused with no effort asked for.
     let cases = [
         task(CODEX, "gpt-unlisted", None),
         task(CODEX, CLAUDE_MODEL, None),
@@ -268,7 +268,7 @@ async fn task_selection_refuses_a_disabled_instance() {
         None,
         None,
     );
-    let s = Station {
+    let s = ConnServer {
         f,
         agy: Arc::default(),
     };
@@ -297,7 +297,7 @@ async fn task_selection_refuses_a_disabled_instance() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn task_selection_refuses_an_effort_the_model_does_not_advertise() {
-    let s = station("task-selection-effort-refused");
+    let s = conn_server("task-selection-effort-refused");
     let mut c = Client::open(&s.f.service, client(true)).await;
     let cases = [
         // A choice the descriptor does not list: exact text, no case folding, no alias.
@@ -338,7 +338,7 @@ async fn task_selection_refuses_an_effort_the_model_does_not_advertise() {
 /// The listing is read live: a descriptor that changes changes the answer.
 #[tokio::test(flavor = "current_thread")]
 async fn task_selection_reads_the_current_listing() {
-    let s = station("task-selection-live");
+    let s = conn_server("task-selection-live");
     let mut c = Client::open(&s.f.service, client(true)).await;
     *s.agy.lock().unwrap() = vec![model(TIERED, vec![reasoning("thought_level", &["high"])])];
     let (_, marker) = s
@@ -364,7 +364,7 @@ async fn task_selection_reads_the_current_listing() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn task_selection_configure_follows_the_advertised_descriptor() {
-    let s = station("task-selection-configure");
+    let s = conn_server("task-selection-configure");
     let mut c = Client::open(&s.f.service, client(true)).await;
     let start = json!({"instanceId": CODEX, "model": "gpt-plain"});
     let thread = idle_launch(&mut c, "task-configure", start.clone()).await;
@@ -420,7 +420,7 @@ async fn task_selection_configure_follows_the_advertised_descriptor() {
 /// list too, on a launch and on a configure, and nothing is saved.
 #[tokio::test(flavor = "current_thread")]
 async fn ordinary_callers_are_refused_an_unlisted_model() {
-    let s = station("task-selection-ordinary");
+    let s = conn_server("task-selection-ordinary");
     let mut c = Client::open(&s.f.service, client(true)).await;
     for (instance, listed) in [(CODEX, "gpt-plain"), (CLAUDE, CLAUDE_MODEL)] {
         for (n, selection) in [
@@ -483,7 +483,7 @@ async fn ordinary_callers_are_refused_an_unlisted_model() {
 /// A retry of an accepted task launch replays it, though the listing changed since.
 #[tokio::test(flavor = "current_thread")]
 async fn task_selection_retry_replays_after_the_listing_changed() {
-    let s = station("task-selection-replay");
+    let s = conn_server("task-selection-replay");
     let mut c = Client::open(&s.f.service, client(true)).await;
     let args = launch("task-replay", task(AGY, TIERED, None));
     let first = c.ok("conn_thread_launch", args.clone()).await;
@@ -495,7 +495,7 @@ async fn task_selection_retry_replays_after_the_listing_changed() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn model_family_remote_and_local_launch_pin_before_task_effort_and_replay() {
-    let s = station("family-destination");
+    let s = conn_server("family-destination");
     let mut c = Client::open(&s.f.service, client(true)).await;
     let entry = |id: &str| {
         let mut row = model(id, vec![reasoning("thought_level", &["low", "high"])]);
@@ -643,7 +643,7 @@ async fn model_family_capabilities_search_and_delegate_keep_legacy_parent() {
 
 #[tokio::test]
 async fn model_family_active_detail_distinguishes_queued_selection_and_provider_report() {
-    let s = station("family-detail");
+    let s = conn_server("family-detail");
     let projection = json!({
         "thread":{"id":"t","modelSelection":{"instanceId":CODEX,"model":"future"}},
         "runs":[{"id":"r","status":"running","activeAttemptId":"a","modelSelection":{"instanceId":AGY,"model":"gemini-4-neon"}}],

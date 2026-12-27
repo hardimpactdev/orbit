@@ -77,7 +77,7 @@ fn default_port(scheme: &str) -> u16 {
 }
 
 /// `matchingOrigin`: the tab's origin when a saved URL matches it. Subdomains never match
-/// here: T3 allows them under `allowSubdomains` with a public-suffix check this server does
+/// here: upstream allows them under `allowSubdomains` with a public-suffix check this server does
 /// not carry.
 pub fn matching_origin(saved_urls: &[String], tab_url: &str) -> Option<String> {
     let tab = url::Url::parse(tab_url).ok()?;

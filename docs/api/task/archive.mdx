@@ -6,19 +6,19 @@ description: "Archive an ended task: permanently delete its temporary conversati
 
 Archive a task that has ended, once you no longer need its conversations for debugging. Archiving permanently deletes the temporary, redacted copy of every conversation the task's agents ran, and keeps everything else the task produced: its record, usage and costs, line diffs, receipts, findings, checks, pull request and retained revision.
 
-<Note>Station does not send conversation exports to the Gateway yet. Until it does, a task has no temporary history, and archiving records `archived_at` only.</Note>
+<Note>Conn Server does not send conversation exports to the Hub yet. Until it does, a task has no temporary history, and archiving records `archived_at` only.</Note>
 
 <Warning>Archiving cannot be undone. The task's conversation history, including every message and tool call, is deleted for good. Live transcripts stay in Conn only as long as their task instance exists.</Warning>
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks/1/archive"
+curl -s -X POST "$HUB/api/v1/tasks/1/archive"
 ```
 
 The reply is the archived task, as [`task:show`](/api/task/show) returns it, with `archived_at` set.
 
 ## What archiving deletes and keeps
 
-While a task runs, Station owns each agent's live conversation. The Gateway can hold one temporary export of each conversation it recorded for the task, redacted by Station, so an ended task can still be debugged after its task instance is gone. Archiving removes those exports and nothing else.
+While a task runs, Conn Server owns each agent's live conversation. The Hub can hold one temporary export of each conversation it recorded for the task, redacted by Conn Server, so an ended task can still be debugged after its task instance is gone. Archiving removes those exports and nothing else.
 
 | Deleted for good | Kept |
 | --- | --- |
@@ -26,19 +26,19 @@ While a task runs, Station owns each agent's live conversation. The Gateway can 
 | Tool activity of every recorded conversation | Each agent's and conversation's metadata, such as role, model, effort and conversation ID |
 | Captured child threads of those conversations | Numeric usage and costs, and line diffs |
 | | Delivery and review receipts, and their findings |
-| | Gateway checks, the pull request and the retained revision |
+| | Hub checks, the pull request and the retained revision |
 
 The deletion covers every agent, every subtask and every attempt, including correction and conflict rounds, and every child thread captured under them. It happens in one step: either all of the task's history is deleted and the task is archived, or nothing changes.
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Ended tasks only**: The task must be `completed`, `failed` or `cancelled`. Any other task answers `409 tasks.not_archivable`: finish it with [`task:complete`](/api/task/complete) or end it with [`task:cancel`](/api/task/cancel) first. A subtask answers `409 tasks.subtask_lifecycle`, since its history is archived with its task.
 - **Never automatic**: Orbit never archives a task by itself. Completing, cancelling or merging a task leaves its conversation history in place until someone calls `task:archive`.
-- **One step**: Under the task lock and in one database transaction, the Gateway records `archived_at` and deletes the task's conversation history. While a start, cancel, complete, publication or merge step holds the task, archive answers `409 extension.busy`.
+- **One step**: Under the task lock and in one database transaction, the Hub records `archived_at` and deletes the task's conversation history. While a start, cancel, complete, publication or merge step holds the task, archive answers `409 extension.busy`.
 - **Idempotent**: Repeating `task:archive` on an archived task returns the same archived task. `archived_at` keeps its first value and no new event is sent.
-- **Late exports**: Once a task is archived, the Gateway refuses every new conversation export for it. An export that races the archive either lands first and is deleted with the rest, or is refused.
+- **Late exports**: Once a task is archived, the Hub refuses every new conversation export for it. An export that races the archive either lands first and is deleted with the rest, or is refused.
 - **Live update**: One `task.updated` event follows the commit. It names the task and carries no conversation text.
 - **Not a deletion**: `task:archive` is separate from [`task:destroy`](/api/task/destroy), which deletes a record that is no longer needed. An archived task stays readable with [`task:show`](/api/task/show), [`task:list`](/api/task/list) and [`task:agent:list`](/api/task/agent-list).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-archive` when `tasks` is enabled.
@@ -51,7 +51,7 @@ The deletion covers every agent, every subtask and every attempt, including corr
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another start, cancel, complete, publication or merge step holds the task. |

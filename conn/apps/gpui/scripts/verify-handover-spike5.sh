@@ -2,9 +2,9 @@
 # Spike 5: verifies a live update handover in an unlocked macOS session (macOS 27).
 #
 # Opt-in and interactive: it needs a logged-in, unlocked GUI session, an installed
-# Commander bundle that is running, and a newer compatible build of the same bundle that the
+# Conn bundle that is running, and a newer compatible build of the same bundle that the
 # operator installs while the script waits. It never builds, installs, kills or launches
-# Commander itself; it reads Commander's own `handover.log` and the window server.
+# Conn itself; it reads Conn's own `handover.log` and the window server.
 #
 #   CONN_SPIKE5=1 scripts/verify-handover-spike5.sh foreground   # (a) + (b): click "Update ready"
 #   CONN_SPIKE5=1 scripts/verify-handover-spike5.sh background   # (c): idle auto-reload, unfocused
@@ -13,13 +13,13 @@
 #   (a) The occluded pre-warmed guest painted a rendered Observer frame before GO
 #       (`observer painted=true`, `prewarm_ready ... observer=Some(Painted)` or NoVisiblePage).
 #   (b) Foreground swap: `Accessory -> Regular` promotion, `take_over active=true waited_ms=0`,
-#       `click_to_done_ms` reported (target ~85 ms), and one Commander Dock icon throughout.
+#       `click_to_done_ms` reported (target ~85 ms), and one Conn Dock icon throughout.
 #   (c) Background or other-Space auto-reload: `go active=false`, no activation asked, the
 #       frontmost app and the active Space unchanged.
 #
 # Environment:
 #   CONN_SPIKE5=1            required; anything else exits 0 without doing anything.
-#   CONN_GPUI_CONFIG_DIR     Commander's config dir (default ~/Library/Application Support/conn-gpui).
+#   CONN_GPUI_CONFIG_DIR     Conn's config dir (default ~/Library/Application Support/conn-gpui).
 #   SPIKE5_APP_NAME          the bundle's process name (default "Conn").
 #   SPIKE5_TIMEOUT_S         how long to wait for each phase (default 900).
 #   SPIKE5_TARGET_MS         click_to_done_ms budget for (b) (default 150; the 6a target is ~85).
@@ -64,7 +64,7 @@ frontmost() {
   osascript -e 'tell application "System Events" to get unix id of first process whose frontmost is true' 2>/dev/null || echo 0
 }
 
-# Commander processes that show in the Dock (`background only` false).
+# Conn processes that show in the Dock (`background only` false).
 dock_icons() {
   osascript -e "tell application \"System Events\" to count (every process whose name is \"$app_name\" and background only is false)" 2>/dev/null || echo 0
 }

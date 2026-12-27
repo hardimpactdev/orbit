@@ -27,9 +27,9 @@ use conn_app_db::{AppHandle, models::TestLogin};
 pub mod origin;
 pub mod totp;
 
-/// T3 has no count cap; bound each store to 1,024 rows matching legacy `conn-features`.
+/// Upstream has no count cap; bound each store to 1,024 rows matching legacy `conn-features`.
 pub const MAX_LOGINS: usize = 1024;
-/// Bounds the legacy secret-store file read, including files written by T3.
+/// Bounds the legacy secret-store file read, including files written by upstream.
 const MAX_LEGACY_BYTES: u64 = 16 * 1024 * 1024;
 /// Legacy #596 marker key in `legacy_imports` preventing re-import after user deletions.
 /// Retained for #596 upgrade compatibility; NOT sufficient on its own to unlink the legacy file

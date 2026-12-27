@@ -8,7 +8,7 @@ description: "List a Project's teardown steps in run order."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Reads the Gateway database and returns `200 OK` with the Project's ordered teardown steps. Makes no node contact and starts no Operation. Each step has `name`, `command`, and `timeout_seconds`. Commands may hold secrets and are shown in full only to authenticated callers.
+- **Execution**: Reads the Hub database and returns `200 OK` with the Project's ordered teardown steps. Makes no node contact and starts no Operation. Each step has `name`, `command`, and `timeout_seconds`. Commands may hold secrets and are shown in full only to authenticated callers.
 - **Lifecycle**: Teardown steps run in order as `agent` in the application folder during [`instance:destroy`](/api/instance/destroy), after Routes are withdrawn and before the container is deleted.
 
 MCP returns the step metadata. Use the HTTP API to read the command.

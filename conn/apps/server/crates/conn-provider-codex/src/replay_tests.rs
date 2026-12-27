@@ -395,7 +395,7 @@ fn a_request_codex_resolved_itself_gets_no_late_answer() {
 }
 
 /// A question with an empty id shows as `question-<n>`; the answer goes back under Codex's own
-/// id (`nativeQuestionIds` in T3's CodexAdapterV2). A padded id shows trimmed.
+/// id (`nativeQuestionIds` in upstream's CodexAdapterV2). A padded id shows trimmed.
 #[test]
 fn answers_go_back_under_codexs_own_question_ids() {
     let ts: Value = turn_fixture("simple");
@@ -645,7 +645,7 @@ fn an_mcp_elicitation_is_an_approval_answered_with_the_forms_option() {
     );
 }
 
-/// In full access T3 accepts an MCP access prompt without asking (`never` would have rejected
+/// In full access upstream accepts an MCP access prompt without asking (`never` would have rejected
 /// it before the client saw it), also one whose turn id is null: it finds the thread's turn.
 #[test]
 fn full_access_accepts_an_mcp_access_prompt_without_asking() {
@@ -679,7 +679,7 @@ fn full_access_accepts_an_mcp_access_prompt_without_asking() {
     }
 }
 
-/// T3's Codex adapter never reports a broken thread: every `turn.terminal` it emits says
+/// Upstream's Codex adapter never reports a broken thread: every `turn.terminal` it emits says
 /// `reusable`, a crash of the app-server included, so the engine never writes the provider
 /// thread's `error` status for Codex (`finalProviderThreadStatus`).
 #[test]
@@ -1462,7 +1462,7 @@ fn a_goal_answer_is_stale_only_after_its_own_threads_notification() {
     assert_eq!(mapper.goal_status("th").as_deref(), Some("complete"));
 }
 
-/// T3's `hook/completed` cases: a stopped hook's reason rides the matching turn's completed
+/// Upstream's `hook/completed` cases: a stopped hook's reason rides the matching turn's completed
 /// or interrupted terminal, never a failed one. A hook that completed, a stop naming another
 /// turn or thread, a stop text that JavaScript's `trim` empties, and the next ordinary turn
 /// carry none.
@@ -1550,7 +1550,7 @@ fn a_hook_that_stops_a_turn_gives_its_terminal_the_reason() {
     }
 }
 
-/// T3's hook warning case (#51195): a completed hook's warning entries show as a
+/// Upstream's hook warning case (#51195): a completed hook's warning entries show as a
 /// `system_notice` item on the turn it names, titled with the hook. The frame is verbatim
 /// from codex-cli 0.174.0 for a hook printing `{"systemMessage": ...}`. A hook that fires
 /// twice gets a second item; a warning naming another thread shows nothing; a stopped hook
@@ -1705,7 +1705,7 @@ fn last_items(events: &[Value], kind: &str) -> Vec<Value> {
 /// Codex 0.174.0, recorded live against gpt-6-luna at high effort through Conn's own session
 /// (`live_codex_reasoning_summaries`): a reasoning item, a commentary, a command, a second
 /// reasoning item, the answer. 0.174 sends each summary part whole after its
-/// `summaryPartAdded` (`concurrent_reasoning_summaries`, which T3 and Conn already set per
+/// `summaryPartAdded` (`concurrent_reasoning_summaries`, which upstream and Conn already set per
 /// thread). Every frame maps; each summary is its own completed reasoning item.
 #[test]
 fn a_codex_0174_turn_maps_each_reasoning_summary_to_its_own_item() {

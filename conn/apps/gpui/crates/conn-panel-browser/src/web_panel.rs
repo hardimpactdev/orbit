@@ -5,7 +5,7 @@
 //! `BrowserView` wiring. A panel that needs a bridge gets an authenticated loopback bridge session
 //! (which also serves offline add-on static assets) from the persistent panel service
 //! ([`crate::panel_session`]), so the bridge, its Nodes lease and its MCP servers outlive a
-//! Commander restart; the host pushes theme tokens + active thread/project context live via
+//! Conn restart; the host pushes theme tokens + active thread/project context live via
 //! `window.__connPanel` without reloading the page.
 
 #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
@@ -97,7 +97,7 @@ pub struct WebPanelConfig {
     /// only. The host sets it from the registration, never from a manifest file or the page.
     pub orbit_route: Option<super::addons::OrbitRoute>,
     /// The rest of the registration's identity that decides whether its page can be kept across
-    /// a Commander restart.
+    /// a Conn restart.
     pub identity: AddonIdentity,
 }
 
@@ -375,7 +375,7 @@ pub struct WebPanelContext {
     pub settings: Option<Map<String, Value>>,
     /// An opaque key for the owner's panels. Never parse it: it is not an environment id.
     pub owner_key: String,
-    /// The Station environment that owns the panel: the one a host action such as
+    /// The Conn Server environment that owns the panel: the one a host action such as
     /// `openPullRequestCode` must name as its `environmentId`. `None` when no environment is
     /// known yet; a page must then not send environment-bound actions.
     pub environment_id: Option<String>,
@@ -1226,7 +1226,7 @@ pub struct WebPanelHost {
     /// True while a `PanelSessions::open` request for the current `session_generation` is in flight.
     session_opening: bool,
     /// The session's configuration as the service last recorded it, for a session recovered
-    /// from an earlier Commander, until its page was taken over or replaced.
+    /// from an earlier Conn, until its page was taken over or replaced.
     recovered: Option<SessionConfig>,
     /// The key this panel's sessions are recorded under: its owner and its id.
     owner_panel_key: String,
@@ -1314,7 +1314,7 @@ impl Drop for WebPanelHost {
         self.detach_preview();
         self.stop_upstream_pump();
         // A panel that goes without its tab closing (its owner went, the app quit) ends its
-        // session, unless this Commander detached for the next one, which reattaches to it.
+        // session, unless this Conn detached for the next one, which reattaches to it.
         // Only on the connection the session is attached on: a suspended session is closed by
         // the hub when the link comes back to the same service, and never on another.
         if let (Some(session), Some(transport), Some(link)) = (
@@ -1609,7 +1609,7 @@ impl WebPanelHost {
             .zip(bridge_url.as_deref())
             .map(|(session, url)| (url, session.bearer_token.as_str()));
         let (target_url, attach_bridge_credentials) = config.resolve_target_url(parts);
-        let hub_url = conn_desktop::orbit::gateway::configured_hub_origin();
+        let hub_url = conn_desktop::orbit::hub::configured_hub_origin();
         let target_url = if attach_bridge_credentials {
             with_hub_param(target_url, hub_url.as_deref())
         } else {
@@ -1897,7 +1897,7 @@ impl WebPanelHost {
         None
     }
 
-    /// Asks for this panel's session: the one an earlier Commander left (recovered after the
+    /// Asks for this panel's session: the one an earlier Conn left (recovered after the
     /// coalesced recovery pass) or a new one. The page is made when it is there.
     fn open_session(&mut self, cx: &mut Context<'_, Self>) {
         if !self.wants_session {
@@ -1976,7 +1976,7 @@ impl WebPanelHost {
         // The reply being handled came on the hub's connection: the session is attached there.
         self.session_link = crate::panel_session::PanelSessions::connection(cx);
         self.replace_view(cx);
-        // The service holds this Commander's configuration now (keeping the recorded page until
+        // The service holds this Conn's configuration now (keeping the recorded page until
         // the view decides).
         self.update_session(cx);
         self.start_upstream_pump(cx);
@@ -3623,7 +3623,7 @@ impl WebPanelHost {
         let payload = bridge_payload(
             &session.base_url(),
             &session.bearer_token,
-            conn_desktop::orbit::gateway::configured_hub_origin().as_deref(),
+            conn_desktop::orbit::hub::configured_hub_origin().as_deref(),
         );
         if let Some(code) =
             build_bridge_delivery_js(self.bridge_origin.as_deref(), loaded_url, &payload)

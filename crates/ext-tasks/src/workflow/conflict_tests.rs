@@ -1,4 +1,4 @@
-//! A signed event or the Factory's periodic reconciliation that finds GitHub's mergeability unknown starts nothing and
+//! A signed event or Tasks' periodic reconciliation that finds GitHub's mergeability unknown starts nothing and
 //! keeps no timer: the next read decides (`task/resolve-conflicts`), while `task:resolve-conflicts` answers the refusal
 //! to its caller. The checks run against the wake tests' fake Host and merge queue.
 

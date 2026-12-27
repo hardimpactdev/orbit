@@ -452,7 +452,7 @@ async fn agent_preview_calls_reach_the_desktop_tab_a_host_registered() {
 
     // A CDP endpoint never defaults to a desktop tab: the server-side agent could not reach it.
     // Without a tab it is the server's browser that answers (it has no tab here); a named
-    // desktop tab answers as T3's runner does. Neither reaches the page, and neither hangs.
+    // desktop tab answers as upstream's runner does. Neither reaches the page, and neither hangs.
     let before = page.calls.load(Ordering::SeqCst);
     let endpoint = agent.call("preview_cdp_endpoint", json!({})).await;
     assert_eq!(endpoint["isError"], true);

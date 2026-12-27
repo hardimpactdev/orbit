@@ -61,7 +61,7 @@ export function OnboardingWindow({
             />
           </Rows>
         ) : (
-          <Hero mark={WARNING} title="Can't reach gateway.orbit">
+          <Hero mark={WARNING} title="Can't reach hub.orbit">
             Import a WireGuard configuration to join your Orbit network. Orbit runs the tunnel itself.
           </Hero>
         )}
@@ -70,7 +70,7 @@ export function OnboardingWindow({
     status = importing ? null : (
       <>
         <Working size={13} />
-        Waiting for gateway.orbit…
+        Waiting for hub.orbit…
       </>
     );
     actions = importing ? (
@@ -86,10 +86,10 @@ export function OnboardingWindow({
   } else if (step === "identify" && unrecognized) {
     body = (
       <Hero mark={WARNING} title="No node matches 10.20.0.42">
-        Add this Mac's IP address to a node on the Gateway, then try again.
+        Add this Mac's IP address to a node on the Hub, then try again.
       </Hero>
     );
-    status = "Connected to gateway.orbit";
+    status = "Connected to hub.orbit";
     actions = (
       <SecondaryButton onClick={retry} disabled={retrying}>
         {retrying ? <Working size={12} /> : null}
@@ -107,7 +107,7 @@ export function OnboardingWindow({
         </Rows>
       </>
     );
-    status = "Connected to gateway.orbit";
+    status = "Connected to hub.orbit";
     actions = <PrimaryButton onClick={() => setStep("daemon")}>Continue</PrimaryButton>;
   } else if (step === "daemon") {
     body = (

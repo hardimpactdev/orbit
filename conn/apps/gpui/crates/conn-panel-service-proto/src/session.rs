@@ -1,8 +1,8 @@
-//! Bridge sessions and the control messages between Commander (the shell) and the service.
+//! Bridge sessions and the control messages between Conn (the shell) and the service.
 //!
 //! A bridge session is one web panel's loopback HTTP bridge: a `127.0.0.1` port, a bearer token
 //! and the panel's configuration. It belongs to the service, not to the shell that created it,
-//! so it outlives a Commander restart: the next shell attaches to it by id and finds the same
+//! so it outlives a Conn restart: the next shell attaches to it by id and finds the same
 //! port and token.
 
 use crate::relay::{
@@ -213,7 +213,7 @@ pub enum McpEditorScope {
 pub struct McpContextConfig {
     /// The opaque key of the panel's owner.
     pub owner_key: String,
-    /// The Station environment of the owner, when known.
+    /// The Conn Server environment of the owner, when known.
     #[serde(default)]
     pub environment_id: Option<String>,
     /// The shown thread.
@@ -319,7 +319,7 @@ pub enum CloseReason {
     ServiceExiting,
 }
 
-/// Commander to the service.
+/// Conn to the service.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ShellToService {
@@ -438,7 +438,7 @@ pub enum ShellToService {
     },
 }
 
-/// The service to Commander.
+/// The service to Conn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServiceToShell {

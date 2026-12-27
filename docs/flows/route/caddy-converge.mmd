@@ -7,9 +7,9 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
-  %% deviation: HTTP / MCP endpoint (POST /api/v1/routes/converge) replaces Orbit's Gateway-only orbit:caddy-build NODE command
+  %% deviation: HTTP / MCP endpoint (POST /api/v1/routes/converge) replaces Orbit's Hub-only orbit:caddy-build NODE command
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as Serving node<br/>web proxy
   C->>GW: route:converge<br/>POST /api/v1/routes/converge
@@ -43,7 +43,7 @@ sequenceDiagram
     Note over A: Merge and build configuration<br/>one admin change at a time
     %%> What it does:
     %%> - pulls the order from the node consumer and takes the agent's Caddy mutex, so no two admin writes interleave
-    %%> - replaces its sites with the Gateway's, except the sites in `keep`, and keeps each production Instance's live release
+    %%> - replaces its sites with the Hub's, except the sites in `keep`, and keeps each production Instance's live release
     %%> - a production Route with no release yet answers 503 `Orbit Route unavailable`
     alt only a Route's target changed
       A->>N: PATCH /id/route-&lt;id&gt;<br/>admin.sock

@@ -8,7 +8,7 @@ description: "Remove a node from a Cluster."
 Remove a fleet node from a Cluster with `force: true`. You can remove a member while the Cluster is serving traffic.
 
 ```bash
-curl -s -X DELETE "$GATEWAY/api/v1/clusters/1/nodes/beast" \
+curl -s -X DELETE "$HUB/api/v1/clusters/1/nodes/beast" \
   -H 'Content-Type: application/json' \
   -d '{"force": true}'
 ```
@@ -21,14 +21,14 @@ An active Cluster with a Router returns `202 Accepted` with a `cluster.node_remo
 
 A matching `Idempotency-Key` replays the original response or Operation.
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-node-remove`.
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Cluster or node not found. |
 | `409` | `node.unreachable` | The Router is offline, or the departing Node is offline and serves private Routes. |
 | `409` | `cluster.router_busy`, `operation.target_busy`, `node.busy` | A Cluster, Route, or Node change is in progress. |

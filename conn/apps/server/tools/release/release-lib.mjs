@@ -379,19 +379,19 @@ export function checksumLine(text, name) {
 // The same checks run on the build's output and, after upload, on the anonymous download. github.py
 // also publishes the same bytes as orbit-station-<sha> for Hubs and nodes from before the rename.
 
-export const STATION_PLATFORM = "linux-x86_64";
+export const CONN_SERVER_PLATFORM = "linux-x86_64";
 /** The only package the SDK host ships (release-tarball.mjs). */
-export const STATION_SDK_PACKAGE = "@anthropic-ai/claude-agent-sdk";
+export const CONN_SERVER_SDK_PACKAGE = "@anthropic-ai/claude-agent-sdk";
 
 /** The archive and sidecar names for a full lowercase main commit. */
-export function stationNames(sha) {
+export function connServerNames(sha) {
   if (!/^[0-9a-f]{40}$/.test(sha ?? "")) refuse(`not a full lowercase commit: ${JSON.stringify(sha)}`);
-  const archive = `conn-server-${sha}-${STATION_PLATFORM}.tar.gz`;
+  const archive = `conn-server-${sha}-${CONN_SERVER_PLATFORM}.tar.gz`;
   return { archive, sidecar: `${archive}.sha256` };
 }
 
 /** The sidecar's only accepted text: lowercase SHA-256, two spaces, the final basename, one LF. */
-export function stationSidecar(digest, name) {
+export function connServerSidecar(digest, name) {
   return `${digest}  ${name}\n`;
 }
 
@@ -433,14 +433,14 @@ export function releaseBinaryProblems(platform, path) {
 }
 
 /**
- * Problems of a staged or downloaded Station pair. `files` maps each name in the folder to its
+ * Problems of a staged or downloaded Conn Server pair. `files` maps each name in the folder to its
  * bytes. It must hold exactly this commit's archive and sidecar. The sidecar must be exactly the
  * archive's line, and the archive must match `expectSha256` when one is given. Its layout must be
  * the versioned linux folder with a static x86-64 `conn-server`, `chrome.json` and an SDK host whose
  * node_modules hold only the Claude Agent SDK. An empty list is a pass.
  */
-export function stationProblems(files, { sha, version, expectSha256 }) {
-  const { archive, sidecar } = stationNames(sha);
+export function connServerProblems(files, { sha, version, expectSha256 }) {
+  const { archive, sidecar } = connServerNames(sha);
   const names = [...files.keys()].sort();
   if (JSON.stringify(names) !== JSON.stringify([archive, sidecar].sort())) {
     return [`the folder must hold exactly ${archive} and ${sidecar}, not ${JSON.stringify(names)}`];
@@ -448,7 +448,7 @@ export function stationProblems(files, { sha, version, expectSha256 }) {
   const problems = [];
   const bytes = files.get(archive);
   const digest = sha256(bytes);
-  if (files.get(sidecar).toString("latin1") !== stationSidecar(digest, archive)) {
+  if (files.get(sidecar).toString("latin1") !== connServerSidecar(digest, archive)) {
     problems.push(`${sidecar}: not exactly '<sha256>  ${archive}' and one LF for the archive's bytes`);
   }
   if (expectSha256 !== undefined && expectSha256 !== digest) problems.push(`${archive}: sha256 ${digest}, expected ${expectSha256}`);
@@ -481,7 +481,7 @@ export function stationProblems(files, { sha, version, expectSha256 }) {
     shipped.add(parts[0].startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]);
   }
   for (const name of shipped) {
-    if (name !== STATION_SDK_PACKAGE && name !== "@anthropic-ai") problems.push(`${modules}${name}: only ${STATION_SDK_PACKAGE} may ship`);
+    if (name !== CONN_SERVER_SDK_PACKAGE && name !== "@anthropic-ai") problems.push(`${modules}${name}: only ${CONN_SERVER_SDK_PACKAGE} may ship`);
   }
   return problems;
 }
@@ -1369,6 +1369,51 @@ const LOCAL_REUSABLE = /^\.\/\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/;
 /** A job condition that keeps it off every pull request event. */
 const NOT_ON_PULL_REQUESTS = /^github\.event_name != 'pull_request'(\s*&&|$)/;
 
+/**
+ * The live proofs' job. Its gate stands in `if:`, so this entry holds that whole condition too. The machine checks the
+ * same two accounts again by itself (proofs/host/job-started-hook.py), whatever a pull request writes in its workflow.
+ */
+export const REVIEWED_PROOF_JOB = Object.freeze({
+  workflow: ".github/workflows/proofs-spike.yml",
+  job: "proof",
+  runsOn: "[self-hosted, orbit-proof]",
+  condition: [
+      "${{ vars.ORBIT_PROOF_CI_ENABLED == 'true'",
+      "&& github.repository == 'hardimpactdev/orbit'",
+      "&& ((github.event_name == 'workflow_dispatch'",
+      "&& github.event.sender.type == 'User'",
+      "&& github.event.sender.id == 18613261",
+      "&& !endsWith(github.actor, '[bot]')",
+      "&& github.actor_id == '18613261'",
+      "&& github.triggering_actor == github.actor)",
+      "|| (github.event_name == 'pull_request'",
+      "&& github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'",
+      "&& ((github.event.pull_request.user.type == 'User'",
+      "&& !endsWith(github.event.pull_request.user.login, '[bot]')",
+      "&& github.event.pull_request.user.id == 18613261)",
+      "|| (github.event.pull_request.user.type == 'Bot'",
+      "&& github.event.pull_request.user.login == 'orbit-nckrtl[bot]'",
+      "&& github.event.pull_request.user.id == 331678173))",
+      "&& ((github.event.sender.type == 'User'",
+      "&& github.event.sender.id == 18613261",
+      "&& !endsWith(github.actor, '[bot]')",
+      "&& github.actor_id == '18613261'",
+      "&& github.triggering_actor == github.actor)",
+      "|| (github.event.sender.type == 'Bot'",
+      "&& github.event.sender.login == 'orbit-nckrtl[bot]'",
+      "&& github.event.sender.id == 331678173",
+      "&& github.actor == 'orbit-nckrtl[bot]'",
+      "&& github.actor_id == '331678173'",
+      "&& (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl'))))) }}",
+  ].join(" "),
+});
+
+function reviewedProofJob(name, { job, runsOn, condition }, onText) {
+  const reviewed = REVIEWED_PROOF_JOB;
+  return name === reviewed.workflow && job === reviewed.job && runsOn === reviewed.runsOn && condition === reviewed.condition
+    && !/\b(pull_request_target|workflow_call)\b/.test(onText);
+}
+
 function reviewedPullRequestSelfHostedRunsOn(name, job, runsOn, onText) {
   if (/\bpull_request_target\b/.test(onText)) return false;
   const match = [...REVIEWED_PR_SELF_HOSTED_RUNS_ON, ...REVIEWED_MAIN_LINUX_RELEASE_RUNS_ON].find(
@@ -1426,7 +1471,7 @@ export function hostedRunsOn(runsOn) {
  * Problems of one workflow file: every job that a `pull_request` or `pull_request_target` event
  * can start must run on a GitHub-hosted runner, same-repository pull requests included, except the
  * seven reviewed `orbit-nick` opt-in routing expressions (`REVIEWED_PR_SELF_HOSTED_RUNS_ON`, none
- * of which is ever counted as GitHub-hosted). A reusable workflow (`workflow_call`) counts as one
+ * of which is ever counted as GitHub-hosted) and the live proofs (`REVIEWED_PROOF_JOB`). A reusable workflow (`workflow_call`) counts as one
  * a pull request can start. A job that calls a reusable workflow of this repository's
  * `.github/workflows` is checked through that file; any other `uses:` is refused. A job whose
  * `if:` starts with `github.event_name != 'pull_request'` is exempt. Fails closed on anything it
@@ -1441,6 +1486,7 @@ export function pullRequestRunnerProblems(name, text) {
   if (jobs === null) return [`${name}: no jobs: section`];
   const problems = [];
   for (const { job, runsOn, condition, uses } of jobs) {
+    if (reviewedProofJob(name, { job, runsOn, condition }, onText)) continue;
     if (condition !== undefined && NOT_ON_PULL_REQUESTS.test(condition)) continue;
     if (runsOn === undefined && uses !== undefined && LOCAL_REUSABLE.test(uses)) continue;
     if (runsOn === undefined) { problems.push(`${name}: job ${job} has no runs-on a pull request could use`); continue; }

@@ -6,7 +6,7 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant N as Target node<br/>orbit-agent
   %% path: main
   C->>GW: firewall-rule:create<br/>POST /api/v1/nodes/{node}/firewall-rules
@@ -18,16 +18,16 @@ sequenceDiagram
   Note over GW: Validate the request<br/>node · port · source · protected ports
   %%> Requirements:
   %%> - the WireGuard peer identity and node access (`403`) and the node (`404 not_found`); the node runs Linux (`422 firewall_rule.platform_unsupported`)
-  %%> - the port and source are valid (`422 validation.failed`); the Gateway sends them in one form: `80:80` is `80`, host bits masked, an omitted protocol is `any`
-  %%> - no other firewall change runs on the node; the Gateway holds one per node (`409 operation.target_busy`)
-  %%> - a deny includes no protected port, whatever its source and protocol: ports derived from Gateway config, node settings, and the node's reported local WireGuard listen port (SSH, WireGuard including any local `ListenPort`, `gateway` and serving-host ports including Caddy HTTP/HTTPS, NATS transport ports on `nats`, role ports, database server ports) (`422 firewall_rule.protected_port`), so a deny never cuts the node off
+  %%> - the port and source are valid (`422 validation.failed`); the Hub sends them in one form: `80:80` is `80`, host bits masked, an omitted protocol is `any`
+  %%> - no other firewall change runs on the node; the Hub holds one per node (`409 operation.target_busy`)
+  %%> - a deny includes no protected port, whatever its source and protocol: ports derived from Hub config, node settings, and the node's reported local WireGuard listen port (SSH, WireGuard including any local `ListenPort`, `gateway` and serving-host ports including Caddy HTTP/HTTPS, NATS transport ports on `nats`, role ports, database server ports) (`422 firewall_rule.protected_port`), so a deny never cuts the node off
   %%> - an opposite action for the same port, protocol and source is refused (`409 firewall_rule.conflict`); a both-protocol rule beside a single-protocol rule on the same port and source is refused, for either action (`409 firewall_rule.overlap`)
   %%> Allowed:
   %%> - overlapping rules with a different scope, such as a broad deny with an allow for one source
   %%> - a repeat of an active or failed rule reuses its record and checks the node in a new Operation; a new label replaces the old one
   alt refused
     %% path: refused
-    %% outcome: unknown-peer | GW | 403 | peer.identity_unknown | The Gateway cannot identify the WireGuard peer.
+    %% outcome: unknown-peer | GW | 403 | peer.identity_unknown | The Hub cannot identify the WireGuard peer.
     %% outcome: forbidden-origin | GW | 403 | peer.origin_forbidden | The browser request comes from a forbidden origin.
     %% outcome: missing-access | GW | 403 | node_access.required | The peer lacks access to the Node.
     %% outcome: unknown-node | GW | 404 | not_found | No Node has this name.
@@ -36,7 +36,7 @@ sequenceDiagram
     %% outcome: refused-overlap | GW | 409 | firewall_rule.overlap | Both protocols and a single protocol overlap for the same port and source.
     %% outcome: invalid-request | GW | 422 | validation.failed | A request field is missing, invalid or unknown.
     %% outcome: unsupported-platform | GW | 422 | firewall_rule.platform_unsupported | The Node does not run Linux.
-    %% outcome: refused-protected-port | GW | 422 | firewall_rule.protected_port | The deny covers a port the Gateway protects.
+    %% outcome: refused-protected-port | GW | 422 | firewall_rule.protected_port | The deny covers a port the Hub protects.
     GW--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Result:
     %%> - no rule and no Operation is recorded, and the node is not contacted
@@ -58,7 +58,7 @@ sequenceDiagram
       opt online
         GW->>N: Send the order<br/>firewall.allow or firewall.deny · NATS
         %%> Inputs:
-        %%> - `id`, `port`, `protocol`, `source`; the label stays in the Gateway
+        %%> - `id`, `port`, `protocol`, `source`; the label stays in the Hub
         %%> How:
         %%> - one order on the node's JetStream consumer, its params sealed to the node's key
         Note over N: Lock the firewall and plan the table<br/>host policy · rules file · narrow-first order
@@ -86,7 +86,7 @@ sequenceDiagram
       end
       alt offline, order failed or Node refused the change
         %% path: failed
-        %% outcome: offline | GW | failed | node.offline | The Node is offline, so the Gateway sends no order.
+        %% outcome: offline | GW | failed | node.offline | The Node is offline, so the Hub sends no order.
         %% outcome: agent-failed | N | failed | firewall_rule.agent_failed | The agent gives no reply or no error code.
         %% outcome: agent-conflict | N | failed | firewall_rule.conflict | The Node stores the opposite action for this rule.
         %% outcome: agent-overlap | N | failed | firewall_rule.overlap | The Node finds overlapping protocol scopes.
@@ -103,7 +103,7 @@ sequenceDiagram
         end
         Note over GW: Mark the rule failed with its error code<br/>Fail the Operation
         %%> - an offline Node gets no order (`node.offline`)
-        %%> - the Gateway maps Node firewall errors to `firewall_rule.*`
+        %%> - the Hub maps Node firewall errors to `firewall_rule.*`
         %%> - create the same rule again after fixing the cause to start a new Operation
       else successful receipt
         alt operator rule
@@ -116,7 +116,7 @@ sequenceDiagram
           %%> - the outcome is `applied` for a replacement or `rule_exists` for `changed: false`
         else host policy already allows access
           %% path: protected
-          %% outcome: protected-allow | N | succeeded | rule_exists | Host policy already allows access. The Gateway returns protected=true and rule_id=null.
+          %% outcome: protected-allow | N | succeeded | rule_exists | Host policy already allows access. The Hub returns protected=true and rule_id=null.
           N-->>GW: Receipt: protected<br/>protected: true
           Note over GW: Delete the provisioning record
           %%> - the result has `rule_id: null`, `outcome: rule_exists` and `protected: true`

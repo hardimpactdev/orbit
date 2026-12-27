@@ -64,7 +64,7 @@ pub enum FfiAgentLinkRoute {
     Held,
 }
 
-/// The environment a resolved link may connect, or `None` when it opens no Station at all.
+/// The environment a resolved link may connect, or `None` when it opens no Conn Server at all.
 ///
 /// Only a fresh Hub `Live` answer (its own environment, never the link's) or a bare thread link
 /// that names no task ([`FfiAgentLinkDisposition::NotTaskAgent`]) connects. `History` and
@@ -733,7 +733,7 @@ impl<C: SessionCore> Machine<C> {
     }
 
     /// The attempt could not produce a connection, for a reason that may pass: the network is
-    /// waking, the Gateway didn't answer. An Orbit target stays connecting and starts again after
+    /// waking, the Hub didn't answer. An Orbit target stays connecting and starts again after
     /// a pause, a few times; then it fails like [`Self::start_failed`].
     pub(crate) fn start_failed_transient(
         &mut self,
@@ -1500,19 +1500,19 @@ impl ConnSession {
 
 #[uniffi::export]
 impl ConnSession {
-    /// Creates the session over an Orbit Gateway client (`gateway_url`, or the default).
+    /// Creates the session over an Orbit Hub client (`hub_url`, or the default).
     ///
     /// # Errors
     ///
     /// Returns the [`FfiError`] of [`OrbitCore::new`].
     #[uniffi::constructor]
     pub fn new(
-        gateway_url: Option<String>,
+        hub_url: Option<String>,
         cache_directory: Option<String>,
         listener: Arc<dyn SessionListener>,
     ) -> Result<Arc<Self>, FfiError> {
         Ok(Self::with_orbit(
-            OrbitCore::new(gateway_url)?,
+            OrbitCore::new(hub_url)?,
             cache_directory.map(PathBuf::from),
             listener,
         ))
@@ -2185,11 +2185,11 @@ pub(crate) async fn fetch_environment_id(server_url: &str) -> Option<String> {
 mod tests {
     use std::sync::Condvar;
 
-    use conn_orbit::gateway::GatewayResponse;
+    use conn_orbit::hub::HubResponse;
     use serde_json::json;
 
     use super::*;
-    use crate::orbit::tests::{MockGateway, spawn_mock_conn_server};
+    use crate::orbit::tests::{MockHub, spawn_mock_conn_server};
 
     const AUTH: &str = "The server rejected this device's sign-in.";
 
@@ -2565,10 +2565,10 @@ mod tests {
         let (window, _) = grace_window(&m.launch(None)).expect("window");
         let mut id = 1;
         for _ in 0..START_RETRIES {
-            let fx = m.start_failed_transient(id, "Can't reach the Orbit Gateway.".into(), None);
+            let fx = m.start_failed_transient(id, "Can't reach the Orbit Hub.".into(), None);
             id = retry_start(&fx).expect("retry").0;
         }
-        let fx = m.start_failed_transient(id, "Can't reach the Orbit Gateway.".into(), None);
+        let fx = m.start_failed_transient(id, "Can't reach the Orbit Hub.".into(), None);
         assert!(retry_start(&fx).is_none(), "the tries are used up");
         assert!(matches!(m.state().phase, FfiSessionPhase::Failed { .. }));
         assert!(
@@ -2763,7 +2763,7 @@ mod tests {
         let _ = m.launch(None);
         let mut id = 1;
         for expected in [500, 1000] {
-            let fx = m.start_failed_transient(id, "Can't reach the Orbit Gateway.".into(), None);
+            let fx = m.start_failed_transient(id, "Can't reach the Orbit Hub.".into(), None);
             let (next, after) = retry_start(&fx).expect("a transient failure schedules a retry");
             assert_eq!(after, Duration::from_millis(expected));
             assert!(!m.state().shows_offline, "waiting to retry is connecting");
@@ -2794,7 +2794,7 @@ mod tests {
         let mut id = 1;
         let mut delays = Vec::new();
         for _ in 0..START_RETRIES {
-            let fx = m.start_failed_transient(id, "Can't reach the Orbit Gateway.".into(), None);
+            let fx = m.start_failed_transient(id, "Can't reach the Orbit Hub.".into(), None);
             let (next, after) = retry_start(&fx).expect("retry");
             delays.push(after);
             assert!(!m.state().shows_offline);
@@ -2805,7 +2805,7 @@ mod tests {
             [500, 1000, 2000].map(Duration::from_millis),
             "the pause doubles"
         );
-        let fx = m.start_failed_transient(id, "Can't reach the Orbit Gateway.".into(), None);
+        let fx = m.start_failed_transient(id, "Can't reach the Orbit Hub.".into(), None);
         assert!(retry_start(&fx).is_none(), "the tries are used up");
         // The launch window is still open; a later test covers what it hides.
         let _ = m.end_grace(window);
@@ -2822,7 +2822,7 @@ mod tests {
             starts(&m.retry()),
             vec![(id + 1, FfiSessionTarget::PrimaryAgent)]
         );
-        let fx = m.start_failed_transient(id + 1, "Can't reach the Orbit Gateway.".into(), None);
+        let fx = m.start_failed_transient(id + 1, "Can't reach the Orbit Hub.".into(), None);
         assert_eq!(
             retry_start(&fx).map(|(_, after)| after),
             Some(START_RETRY_DELAY)
@@ -2909,7 +2909,7 @@ mod tests {
     fn a_retry_timer_for_a_replaced_or_cancelled_attempt_does_nothing() {
         let mut m = Machine::<FakeCore>::new();
         let _ = m.launch(None);
-        let fx = m.start_failed_transient(1, "Can't reach the Orbit Gateway.".into(), None);
+        let fx = m.start_failed_transient(1, "Can't reach the Orbit Hub.".into(), None);
         let (pending, _) = retry_start(&fx).expect("retry");
 
         // The user signs out while the timer runs.
@@ -2922,7 +2922,7 @@ mod tests {
         // A foreground starts a new attempt while an older timer is pending.
         let mut m = Machine::<FakeCore>::new();
         let _ = m.launch(None);
-        let fx = m.start_failed_transient(1, "Can't reach the Orbit Gateway.".into(), None);
+        let fx = m.start_failed_transient(1, "Can't reach the Orbit Hub.".into(), None);
         let (pending, _) = retry_start(&fx).expect("retry");
         let _ = m.connect_environment("inst-7".into());
         assert!(m.restart(pending).is_empty(), "replaced");
@@ -2936,7 +2936,7 @@ mod tests {
         // A late failure of a start the retry replaced is dropped too.
         let mut m = Machine::<FakeCore>::new();
         let _ = m.launch(None);
-        let fx = m.start_failed_transient(1, "Can't reach the Orbit Gateway.".into(), None);
+        let fx = m.start_failed_transient(1, "Can't reach the Orbit Hub.".into(), None);
         assert!(retry_start(&fx).is_some());
         assert!(
             m.start_failed_transient(1, "late".into(), None).is_empty(),
@@ -2967,8 +2967,8 @@ mod tests {
 
     #[test]
     fn a_saved_primary_discovers_other_registered_nodes_and_refuses_an_unknown_primary() {
-        use conn_orbit::gateway::GatewayResponse;
-        let gateway = MockGateway::new(|req| {
+        use conn_orbit::hub::HubResponse;
+        let hub = MockHub::new(|req| {
             let data = match req.path.as_str() {
                 "/me" => json!({"id":1,"name":"phone","wireguard_ip":"10.0.0.2"}),
                 "/nodes" | "/projects" => json!([]),
@@ -2982,13 +2982,13 @@ mod tests {
                 })).collect::<Vec<_>>()),
                 other => panic!("Unexpected discovery request: {other}"),
             };
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data":data}).to_string(),
             })
         });
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway).unwrap(),
+            OrbitCore::with_transport(hub).unwrap(),
             None,
             Arc::new(Recorder::default()),
         );
@@ -3020,8 +3020,8 @@ mod tests {
 
     #[test]
     fn discovery_auto_connects_granted_host_nodes_and_connects_instances_only_on_demand() {
-        use conn_orbit::gateway::GatewayResponse;
-        let gateway = MockGateway::new(|request| {
+        use conn_orbit::hub::HubResponse;
+        let hub = MockHub::new(|request| {
             let data = match request.path.as_str() {
                 "/me" => json!({"name": "polar", "profile": null}),
                 "/nodes" => json!([
@@ -3104,13 +3104,13 @@ mod tests {
                 "/projects" => json!([{"id": 1, "name": "Orbit"}]),
                 other => panic!("unexpected path: {other}"),
             };
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data": data}).to_string(),
             })
         });
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway).unwrap(),
+            OrbitCore::with_transport(hub).unwrap(),
             None,
             Arc::new(Recorder::default()),
         );
@@ -3185,11 +3185,11 @@ mod tests {
     /// Node without a saved session is too, and the primary agent comes from the same fleet read.
     #[test]
     fn draft_picker_machine_choices_list_every_node_and_the_primary_agent() {
-        use conn_orbit::gateway::GatewayResponse;
+        use conn_orbit::hub::HubResponse;
         use std::sync::atomic::{AtomicBool, Ordering};
         let agent_marked = Arc::new(AtomicBool::new(true));
         let marked = agent_marked.clone();
-        let gateway = MockGateway::new(move |request| {
+        let hub = MockHub::new(move |request| {
             let node = |name: &str, primary: bool| {
                 json!({
                     "name": name, "host": "10.44.0.17", "wireguard_ip": "10.44.0.17",
@@ -3215,13 +3215,13 @@ mod tests {
                 "/projects" => json!([{"id": 1, "name": "Orbit"}]),
                 other => panic!("unexpected path: {other}"),
             };
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data": data}).to_string(),
             })
         });
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway).unwrap(),
+            OrbitCore::with_transport(hub).unwrap(),
             None,
             Arc::new(Recorder::default()),
         );
@@ -3284,16 +3284,16 @@ mod tests {
     /// missing from the inventory reads as removed.
     #[test]
     fn draft_picker_machine_choices_survive_a_sibling_registry_outage() {
-        use conn_orbit::gateway::{GatewayError, GatewayResponse};
+        use conn_orbit::hub::{HubError, HubResponse};
         for sibling in ["/projects", "/instances"] {
             for timeout in [false, true] {
-                let gateway = MockGateway::new(move |request| {
+                let hub = MockHub::new(move |request| {
                     let path = request.path;
                     if path == sibling {
                         return if timeout {
-                            Err(GatewayError::Timeout)
+                            Err(HubError::Timeout)
                         } else {
-                            Ok(GatewayResponse {
+                            Ok(HubResponse {
                                 status: 503,
                                 body:
                                     json!({"error": {"code": "http.503", "message": "Unavailable"}})
@@ -3313,13 +3313,13 @@ mod tests {
                         "/instances" | "/projects" => json!([]),
                         other => panic!("unexpected path: {other}"),
                     };
-                    Ok(GatewayResponse {
+                    Ok(HubResponse {
                         status: 200,
                         body: json!({"data": data}).to_string(),
                     })
                 });
                 let session = ConnSession::with_orbit(
-                    OrbitCore::with_transport(gateway).unwrap(),
+                    OrbitCore::with_transport(hub).unwrap(),
                     None,
                     Arc::new(Recorder::default()),
                 );
@@ -3359,8 +3359,8 @@ mod tests {
 
     #[test]
     fn discovery_forgets_destroyed_instance_sessions_and_preserves_a_saved_node() {
-        use conn_orbit::gateway::GatewayResponse;
-        let gateway = MockGateway::new(|request| {
+        use conn_orbit::hub::HubResponse;
+        let hub = MockHub::new(|request| {
             let data = match request.path.as_str() {
                 "/me" => json!({"name":"phone","profile":null}),
                 "/nodes" | "/projects" => json!([]),
@@ -3372,12 +3372,12 @@ mod tests {
                 ]),
                 other => panic!("unexpected discovery path: {other}"),
             };
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data":data}).to_string(),
             })
         });
-        let orbit = OrbitCore::with_transport(gateway).unwrap();
+        let orbit = OrbitCore::with_transport(hub).unwrap();
         let primary = ConnSession::with_orbit(orbit.clone(), None, Arc::new(Recorder::default()));
         let mut tagged = saved(
             "http://10.44.0.5:4900",
@@ -3430,7 +3430,7 @@ mod tests {
             .build()
             .unwrap();
         let (url, saw_bearer) = runtime.block_on(server_named("current"));
-        let gateway = MockGateway::new(move |req| {
+        let hub = MockHub::new(move |req| {
             let data = match req.path.as_str() {
                 "/me" => json!({"id":1,"name":"phone","wireguard_ip":"10.0.0.2"}),
                 "/nodes" | "/projects" => json!([]),
@@ -3454,13 +3454,13 @@ mod tests {
                 }
                 other => panic!("Discovery must not mint pairings: {other}"),
             };
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data":data}).to_string(),
             })
         });
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway).unwrap(),
+            OrbitCore::with_transport(hub).unwrap(),
             None,
             Arc::new(Recorder::default()),
         );
@@ -3562,7 +3562,7 @@ mod tests {
             FfiLinkRoute::Here,
             "A's own link stays"
         );
-        let fx = m.start_failed(1, "Gateway down".to_owned(), None);
+        let fx = m.start_failed(1, "Hub down".to_owned(), None);
         assert!(starts(&fx).is_empty(), "A's failure doesn't turn into B");
         assert!(
             !fx.iter()
@@ -3783,7 +3783,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an authorized Orbit gateway and CONN_TEST_DESKTOP_ENV"]
+    #[ignore = "requires an authorized Orbit Hub and CONN_TEST_DESKTOP_ENV"]
     fn live_saved_primary_and_distinct_desktop_shell() {
         let desktop_id = std::env::var("CONN_TEST_DESKTOP_ENV").unwrap();
         let tmp = tempfile::tempdir().unwrap();
@@ -3897,18 +3897,16 @@ mod tests {
 
     #[test]
     fn a_delete_from_a_superseded_attempt_clears_nothing() {
-        // The Gateway holds every request until the test ends, so neither attempt finishes.
+        // The Hub holds every request until the test ends, so neither attempt finishes.
         let (release, held) = std::sync::mpsc::channel::<()>();
-        let gateway = MockGateway::new(move |_| {
+        let hub = MockHub::new(move |_| {
             let _ = held.recv();
-            Err(conn_orbit::gateway::GatewayError::Network(
-                "offline".to_owned(),
-            ))
+            Err(conn_orbit::hub::HubError::Network("offline".to_owned()))
         });
         let recorder = Arc::new(Recorder::default());
         let cache = tempfile::tempdir().expect("cache dir");
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway).expect("orbit"),
+            OrbitCore::with_transport(hub).expect("orbit"),
             Some(cache.path().join("thread-cache")),
             recorder.clone(),
         );
@@ -3939,12 +3937,12 @@ mod tests {
 
     #[test]
     fn a_session_whose_server_refuses_ends_failed_not_connecting() {
-        let gateway = MockGateway::new(move |req| match req.path.as_str() {
-            "/nodes" | "/projects" => Ok(conn_orbit::gateway::GatewayResponse {
+        let hub = MockHub::new(move |req| match req.path.as_str() {
+            "/nodes" | "/projects" => Ok(conn_orbit::hub::HubResponse {
                 status: 200,
                 body: json!({"data":[]}).to_string(),
             }),
-            "/instances" => Ok(conn_orbit::gateway::GatewayResponse {
+            "/instances" => Ok(conn_orbit::hub::HubResponse {
                 status: 200,
                 body: json!({"data":[{
                     "id":42,"name":"refused","status":"active","power":"awake",
@@ -3953,14 +3951,14 @@ mod tests {
                 .to_string(),
             }),
             "/environments/env-refused/session" => {
-                crate::orbit::tests::gateway_error(403, "node_access.required")
+                crate::orbit::tests::hub_error(403, "node_access.required")
             }
             other => panic!("unexpected route: {other}"),
         });
         let recorder = Arc::new(Recorder::default());
         let cache = tempfile::tempdir().expect("cache dir");
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway).expect("orbit"),
+            OrbitCore::with_transport(hub).expect("orbit"),
             Some(cache.path().join("thread-cache")),
             recorder.clone(),
         );
@@ -3986,9 +3984,9 @@ mod tests {
         assert!(session.core().is_none(), "no connection is left behind");
     }
 
-    fn awake_node(gw_url: String) -> Arc<MockGateway> {
-        MockGateway::new(move |req| {
-            assert_eq!(req.method, conn_orbit::gateway::GatewayMethod::Get);
+    fn awake_node(gw_url: String) -> Arc<MockHub> {
+        MockHub::new(move |req| {
+            assert_eq!(req.method, conn_orbit::hub::HubMethod::Get);
             let data = match req.path.as_str() {
                 "/nodes" | "/projects" => json!([]),
                 "/instances" => json!([{
@@ -4000,7 +3998,7 @@ mod tests {
                 }),
                 other => panic!("unexpected route: {other}"),
             };
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data":data}).to_string(),
             })
@@ -4009,10 +4007,10 @@ mod tests {
 
     /// Once the resolver says Live, the only request for these fixtures is the
     /// authorized environment's grant. No registry reads, wakes or retries.
-    fn peek_gateway(reply: GatewayResponse) -> Arc<MockGateway> {
+    fn peek_hub(reply: HubResponse) -> Arc<MockHub> {
         let mut reply = Some(reply);
-        MockGateway::new(move |req| {
-            assert_eq!(req.method, conn_orbit::gateway::GatewayMethod::Get);
+        MockHub::new(move |req| {
+            assert_eq!(req.method, conn_orbit::hub::HubMethod::Get);
             assert_eq!(req.path, "/environments/node-new/session");
             Ok(reply.take().expect("only one grant request per resolution"))
         })
@@ -4037,7 +4035,7 @@ mod tests {
             threads: Some(tx),
             ..Recorder::default()
         });
-        let gateway = peek_gateway(GatewayResponse {
+        let hub = peek_hub(HubResponse {
             status: 200,
             body: json!({"data":{
                 "environment_id":"node-new","url":url,"token_type":"Bearer",
@@ -4046,7 +4044,7 @@ mod tests {
             .to_string(),
         });
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway).expect("orbit"),
+            OrbitCore::with_transport(hub).expect("orbit"),
             None,
             recorder,
         );
@@ -4061,14 +4059,14 @@ mod tests {
     }
 
     #[test]
-    fn agent_links_live_session_denied_has_no_raw_detail_retry_or_station_contact() {
+    fn agent_links_live_session_denied_has_no_raw_detail_retry_or_conn_server_contact() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .expect("runtime");
-        let (url, connections) = rt.block_on(station_counter());
-        let gateway = peek_gateway(GatewayResponse {
+        let (url, connections) = rt.block_on(conn_server_counter());
+        let hub = peek_hub(HubResponse {
             status: 403,
             body: json!({"error":{
                 "code":"node_access.required","message":"synthetic-private-value",
@@ -4078,7 +4076,7 @@ mod tests {
         });
         let recorder = Arc::new(Recorder::default());
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway).expect("orbit"),
+            OrbitCore::with_transport(hub).expect("orbit"),
             None,
             recorder.clone(),
         );
@@ -4116,7 +4114,7 @@ mod tests {
             "fresh",
             "/srv/workspace",
         ));
-        let gateway = awake_node(gw_url);
+        let hub = awake_node(gw_url);
         // The old Node at this URL left its cache behind.
         let cache = tempfile::tempdir().expect("cache dir");
         let dir = cache.path().join("thread-cache");
@@ -4126,7 +4124,7 @@ mod tests {
 
         let recorder = Arc::new(Recorder::default());
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway).expect("orbit"),
+            OrbitCore::with_transport(hub).expect("orbit"),
             Some(dir.clone()),
             recorder.clone(),
         );
@@ -4195,8 +4193,8 @@ mod tests {
         (format!("http://{addr}/"), saw_bearer)
     }
 
-    /// A Station that only counts the connections it receives.
-    async fn station_counter() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    /// A Conn Server that only counts the connections it receives.
+    async fn conn_server_counter() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -4221,7 +4219,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("test tokio rt");
-        let (station_url, station_connections) = rt.block_on(station_counter());
+        let (conn_server_url, conn_server_connections) = rt.block_on(conn_server_counter());
         let (hub_url, hub_server) = rt.block_on(spawn_mock_conn_server(
             "node-hub",
             "held",
@@ -4229,18 +4227,18 @@ mod tests {
             "unused",
             "/srv/workspace",
         ));
-        let gateway = MockGateway::new(move |req| {
+        let mock_hub = MockHub::new(move |req| {
             let data = match req.path.as_str() {
                 "/environments/node-hub/session" => json!({
                     "environment_id":"node-hub","url":hub_url,"token_type":"Bearer",
                     "access_token":"held","expires_at":null
                 }),
                 path if path.starts_with("/environments/") => {
-                    return crate::orbit::tests::gateway_error(404, "conn.environment_not_found");
+                    return crate::orbit::tests::hub_error(404, "conn.environment_not_found");
                 }
                 _ => json!([]),
             };
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data":data}).to_string(),
             })
@@ -4249,14 +4247,14 @@ mod tests {
         let start = |scope: &str| {
             let recorder = Arc::new(Recorder::default());
             let session = ConnSession::with_orbit(
-                OrbitCore::with_transport(gateway.clone()).expect("orbit"),
+                OrbitCore::with_transport(mock_hub.clone()).expect("orbit"),
                 Some(cache.path().join(scope)),
                 recorder.clone(),
             );
             (session, recorder)
         };
-        // Saved before manual pairing was removed: a Station paired by URL, no Orbit server id.
-        let manual = saved(&station_url, None, Some("env-station"));
+        // Saved before manual pairing was removed: a Conn Server paired by URL, no Orbit server id.
+        let manual = saved(&conn_server_url, None, Some("env-conn-server"));
 
         // A linked scope whose saved session is the manual one restores nothing.
         let (legacy, legacy_events) = start("legacy");
@@ -4298,9 +4296,9 @@ mod tests {
         );
 
         assert_eq!(
-            station_connections.load(Ordering::SeqCst),
+            conn_server_connections.load(Ordering::SeqCst),
             0,
-            "the manual Station received no connection"
+            "the manual Conn Server received no connection"
         );
         for events in [&legacy_events, &hub_events, &primary_events] {
             assert!(
@@ -4321,15 +4319,15 @@ mod tests {
         hub_server.abort();
     }
 
-    /// A Gateway that lists no environment and has no held session for any.
-    fn gateway_without_environments() -> Arc<MockGateway> {
-        MockGateway::new(|req| match req.path.as_str() {
-            "/nodes" | "/instances" | "/projects" => Ok(GatewayResponse {
+    /// A Hub that lists no environment and has no held session for any.
+    fn hub_without_environments() -> Arc<MockHub> {
+        MockHub::new(|req| match req.path.as_str() {
+            "/nodes" | "/instances" | "/projects" => Ok(HubResponse {
                 status: 200,
                 body: json!({"data":[]}).to_string(),
             }),
             path if path.starts_with("/environments/") => {
-                crate::orbit::tests::gateway_error(404, "conn.environment_not_found")
+                crate::orbit::tests::hub_error(404, "conn.environment_not_found")
             }
             other => panic!("unexpected route: {other}"),
         })
@@ -4346,7 +4344,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let cache = tempfile::tempdir().expect("cache dir");
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway_without_environments()).expect("orbit"),
+            OrbitCore::with_transport(hub_without_environments()).expect("orbit"),
             Some(cache.path().join("thread-cache")),
             recorder.clone(),
         );
@@ -4374,7 +4372,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let cache = tempfile::tempdir().expect("cache dir");
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway_without_environments()).expect("orbit"),
+            OrbitCore::with_transport(hub_without_environments()).expect("orbit"),
             Some(cache.path().join("thread-cache")),
             recorder.clone(),
         );
@@ -4398,13 +4396,13 @@ mod tests {
         assert!(session.core().is_none(), "no connection was opened");
     }
 
-    /// A Gateway whose held-session read for every environment ends with `answer`.
-    fn gateway_holding(
-        answer: impl Fn() -> Result<GatewayResponse, conn_orbit::GatewayError> + Send + Sync + 'static,
-    ) -> Arc<MockGateway> {
-        MockGateway::new(move |req| match req.path.as_str() {
+    /// A Hub whose held-session read for every environment ends with `answer`.
+    fn hub_holding(
+        answer: impl Fn() -> Result<HubResponse, conn_orbit::HubError> + Send + Sync + 'static,
+    ) -> Arc<MockHub> {
+        MockHub::new(move |req| match req.path.as_str() {
             path if path.starts_with("/environments/") => answer(),
-            "/nodes" | "/instances" | "/projects" => Ok(GatewayResponse {
+            "/nodes" | "/instances" | "/projects" => Ok(HubResponse {
                 status: 200,
                 body: json!({"data":[]}).to_string(),
             }),
@@ -4426,33 +4424,33 @@ mod tests {
             "unused",
             "/srv/workspace",
         ));
-        let cases: Vec<(&str, Arc<MockGateway>)> = vec![
+        let cases: Vec<(&str, Arc<MockHub>)> = vec![
             (
-                "Gateway unreachable",
-                gateway_holding(|| {
-                    Err(conn_orbit::GatewayError::Network(
+                "Hub unreachable",
+                hub_holding(|| {
+                    Err(conn_orbit::HubError::Network(
                         "connection refused".to_owned(),
                     ))
                 }),
             ),
             (
                 "TLS failure",
-                gateway_holding(|| {
-                    Err(conn_orbit::GatewayError::Network(
+                hub_holding(|| {
+                    Err(conn_orbit::HubError::Network(
                         "invalid peer certificate: UnknownIssuer".to_owned(),
                     ))
                 }),
             ),
             (
                 "server error",
-                gateway_holding(|| crate::orbit::tests::gateway_error(502, "conn.session_failed")),
+                hub_holding(|| crate::orbit::tests::hub_error(502, "conn.session_failed")),
             ),
         ];
-        for (name, gateway) in cases {
+        for (name, hub) in cases {
             let recorder = Arc::new(Recorder::default());
             let cache = tempfile::tempdir().expect("cache dir");
             let session = ConnSession::with_orbit(
-                OrbitCore::with_transport(gateway).expect("orbit"),
+                OrbitCore::with_transport(hub).expect("orbit"),
                 Some(cache.path().join("thread-cache")),
                 recorder.clone(),
             );
@@ -4500,8 +4498,8 @@ mod tests {
             let recorder = Arc::new(Recorder::default());
             let cache = tempfile::tempdir().expect("cache dir");
             let session = ConnSession::with_orbit(
-                OrbitCore::with_transport(gateway_holding(move || {
-                    crate::orbit::tests::gateway_error(status, code)
+                OrbitCore::with_transport(hub_holding(move || {
+                    crate::orbit::tests::hub_error(status, code)
                 }))
                 .expect("orbit"),
                 Some(cache.path().join("thread-cache")),
@@ -4523,8 +4521,8 @@ mod tests {
         );
     }
 
-    /// A live Gateway that denies (401/403/404) but whose body is cut short is still a denial:
-    /// the restore fails and the saved bearer never reaches the Station.
+    /// A live Hub that denies (401/403/404) but whose body is cut short is still a denial:
+    /// the restore fails and the saved bearer never reaches the Conn Server.
     #[test]
     fn a_denial_cut_short_on_the_wire_is_not_bypassed() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4539,7 +4537,7 @@ mod tests {
             "HTTP/1.1 403 Forbidden",
             "HTTP/1.1 404 Not Found",
         ] {
-            let gateway = rt.block_on(async move {
+            let hub = rt.block_on(async move {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                     .await
                     .expect("bind");
@@ -4560,7 +4558,7 @@ mod tests {
             let recorder = Arc::new(Recorder::default());
             let cache = tempfile::tempdir().expect("cache dir");
             let session = ConnSession::with_orbit(
-                OrbitCore::new(Some(gateway)).expect("orbit"),
+                OrbitCore::new(Some(hub)).expect("orbit"),
                 Some(cache.path().join("thread-cache")),
                 recorder.clone(),
             );
@@ -4574,7 +4572,7 @@ mod tests {
         }
         assert!(
             !saw_bearer.load(std::sync::atomic::Ordering::SeqCst),
-            "the saved bearer never reached the Station"
+            "the saved bearer never reached the Conn Server"
         );
     }
 
@@ -4590,8 +4588,8 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let cache = tempfile::tempdir().expect("cache dir");
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway_holding(|| {
-                Err(conn_orbit::GatewayError::Network(
+            OrbitCore::with_transport(hub_holding(|| {
+                Err(conn_orbit::HubError::Network(
                     "invalid peer certificate: UnknownIssuer".to_owned(),
                 ))
             }))
@@ -4770,7 +4768,7 @@ mod tests {
         }
     }
 
-    /// Every History state and Revoked: the dispositions that must never reach a Station.
+    /// Every History state and Revoked: the dispositions that must never reach a Conn Server.
     fn held_dispositions() -> Vec<FfiAgentLinkDisposition> {
         vec![
             history_disposition(FfiAgentLinkHistoryState::Available),
@@ -4848,29 +4846,29 @@ mod tests {
         );
     }
 
-    /// A Gateway that records every request and answers none of them: any request at all means
-    /// a link reached the fleet, a wake or a Station session.
-    fn recording_gateway() -> (Arc<MockGateway>, Arc<Mutex<Vec<String>>>) {
+    /// A Hub that records every request and answers none of them: any request at all means
+    /// a link reached the fleet, a wake or a Conn Server session.
+    fn recording_hub() -> (Arc<MockHub>, Arc<Mutex<Vec<String>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
-        let gateway = MockGateway::new(move |req| {
+        let hub = MockHub::new(move |req| {
             log.lock()
                 .expect("seen")
                 .push(format!("{:?} {}", req.method, req.path));
-            Err(conn_orbit::gateway::GatewayError::Network(
+            Err(conn_orbit::hub::HubError::Network(
                 "ECONNREFUSED".to_owned(),
             ))
         });
-        (gateway, seen)
+        (hub, seen)
     }
 
     #[test]
     fn history_and_revoked_links_send_nothing_through_a_session() {
-        let (gateway, seen) = recording_gateway();
+        let (hub, seen) = recording_hub();
         let recorder = Arc::new(Recorder::default());
         let cache = tempfile::tempdir().expect("cache dir");
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway).expect("orbit"),
+            OrbitCore::with_transport(hub).expect("orbit"),
             Some(cache.path().join("thread-cache")),
             recorder.clone(),
         );
@@ -4889,7 +4887,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(
             seen.lock().expect("seen").is_empty(),
-            "no fleet read, wake or Station session: {:?}",
+            "no fleet read, wake or Conn Server session: {:?}",
             seen.lock().expect("seen")
         );
         assert!(session.core().is_none(), "no connection");
@@ -4908,16 +4906,16 @@ mod tests {
     fn a_link_to_an_asleep_instance_never_wakes_it() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
-        let gateway = MockGateway::new(move |req| {
+        let hub = MockHub::new(move |req| {
             log.lock()
                 .expect("seen")
                 .push(format!("{:?} {}", req.method, req.path));
             match req.path.as_str() {
-                "/nodes" | "/projects" => Ok(GatewayResponse {
+                "/nodes" | "/projects" => Ok(HubResponse {
                     status: 200,
                     body: json!({"data":[]}).to_string(),
                 }),
-                "/instances" => Ok(GatewayResponse {
+                "/instances" => Ok(HubResponse {
                     status: 200,
                     body: json!({"data":[{
                         "id":42,"name":"asleep","status":"active","power":"asleep",
@@ -4931,7 +4929,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let cache = tempfile::tempdir().expect("cache dir");
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway).expect("orbit"),
+            OrbitCore::with_transport(hub).expect("orbit"),
             Some(cache.path().join("thread-cache")),
             recorder.clone(),
         );
@@ -4950,7 +4948,7 @@ mod tests {
         assert!(
             seen.iter()
                 .all(|r| r.starts_with("Get ") && !r.contains("/wake") && !r.contains("/session")),
-            "passive fleet reads only, no wake or Station session: {seen:?}"
+            "passive fleet reads only, no wake or Conn Server session: {seen:?}"
         );
         assert!(session.core().is_none(), "no connection");
     }

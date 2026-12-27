@@ -4,11 +4,11 @@
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
-use orbit_proto::action;
+use orbit_proto::{ActionError, action};
 use serde_json::{Value, json};
 
 use super::tests::instance_on;
-use crate::api::tests::{TestState, call, state};
+use crate::api::tests::{TestState, call, finished, online_node, state};
 use crate::bus::{Bus, fake::Agent};
 use crate::db::{self, instances as idb, routes as rdb};
 use crate::operations;
@@ -76,6 +76,55 @@ async fn sleep_and_wake_start_operations_on_a_settled_instance(app: Application)
     assert_eq!(code(&res), "instance.lifecycle_conflict");
     let (status, _) = post(&s, "/api/v1/instances/99/sleep", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+fn sleeping_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = Agent::new_with_node(|node, _, _| match node {
+            "dev" => Ok(json!({"state": "frozen"})),
+            _ => Err(ActionError::coded(
+                "instance.sleep_failed",
+                "the freeze failed",
+            )),
+        });
+        state.bus = std::sync::Arc::new(
+            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// The agent's receipt decides the power: asleep once it slept, still awake when it could not.
+#[laravel::test(app = sleeping_agent)]
+async fn sleep_records_the_power_the_agent_confirms(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    for (node, slug) in [("dev", "shop"), ("broken", "blog")] {
+        online_node(&agent, node, &["app-dev"]).await;
+        let id = instance_on(node, slug, "laravel-app", "active").await;
+        let (status, res) = post(&s, &format!("/api/v1/instances/{id}/sleep"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        let i = idb::get(id).await.unwrap().unwrap();
+        if node == "dev" {
+            assert_eq!(done["status"], "succeeded", "{done}");
+            assert_eq!(
+                done["result"],
+                json!({"instance_id": id, "power": "asleep", "sleep": {"state": "frozen"}})
+            );
+            assert_eq!(i.power, "asleep");
+        } else {
+            assert_eq!(done["status"], "failed", "{done}");
+            assert_eq!(done["error_code"], "instance.sleep_failed", "{done}");
+            assert_eq!(i.power, "awake");
+        }
+        let run = agent.runs().pop().unwrap();
+        assert_eq!(
+            (run.node.as_str(), run.kind.as_str()),
+            (node, action::INSTANCE_SLEEP)
+        );
+        assert_eq!(run.params, crate::operations::power::sleep_params(&i));
+    }
+    assert_eq!(agent.runs().len(), 2);
 }
 
 async fn operations_of(kind: &str) -> Vec<db::OperationSummary> {
@@ -163,6 +212,45 @@ async fn transfer_admits_a_distinct_online_app_dev_node(app: Application) {
     assert_eq!(code(&busy), "instance.lifecycle_busy");
     s.bus.release_held();
     super::tests::settle(&s, &res["data"]).await;
+}
+
+#[laravel::test(app = transfer_admission_app)]
+async fn transfer_refuses_unknown_instances_and_missing_node_without_changes(app: Application) {
+    let s = state(&app).await;
+    dev_node("a", "10.9.0.5", true).await;
+    dev_node("b", "10.9.0.6", true).await;
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    let before = idb::list(&idb::Filter::default(), 50).await.unwrap();
+    let operations = crate::api::tests::operation_count().await;
+    for (target, body, status, expected) in [
+        (
+            999999,
+            json!({"node":"b"}),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            id,
+            json!({}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        ),
+    ] {
+        let (got, res) = post(
+            &s,
+            &format!("/api/v1/instances/{target}/transfer"),
+            Some(body),
+        )
+        .await;
+        assert_eq!(got, status, "{res}");
+        assert_eq!(code(&res), expected);
+        assert_eq!(
+            idb::list(&idb::Filter::default(), 50).await.unwrap(),
+            before
+        );
+        assert_eq!(crate::api::tests::operation_count().await, operations);
+        assert!(s.bus.agent().unwrap().runs().is_empty());
+    }
 }
 
 /// A database server the Instance attaches is moving (`database:server:transfer`): the Instance stays where it is until
@@ -605,7 +693,7 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
         .position(|x| *x == ("b", action::INSTANCE_WAKE))
         .unwrap();
     assert!(import_at < env_at && env_at < wake_at, "{kinds:?}");
-    // The source stages the export and offers it to the one node the ticket names; the destination gets the same ticket. No byte passes through the Gateway.
+    // The source stages the export and offers it to the one node the ticket names; the destination gets the same ticket. No byte passes through the Hub.
     let export_at = kinds
         .iter()
         .position(|x| *x == ("a", action::INSTANCE_TRANSFER_EXPORT))
@@ -919,7 +1007,7 @@ fn sleeping_lifecycle_app() -> Application {
 }
 
 #[laravel::test(app = sleeping_lifecycle_app)]
-async fn destroy_retry_withdraws_routes_after_gateway_restart(app: Application) {
+async fn destroy_retry_withdraws_routes_after_hub_restart(app: Application) {
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
     dev_node("dev", "10.9.0.5", true).await;
@@ -943,7 +1031,7 @@ async fn destroy_retry_withdraws_routes_after_gateway_restart(app: Application) 
         .await
         .unwrap()
         .unwrap();
-        // The stopping Gateway marked the Route before sending its updated site list to Caddy.
+        // The stopping Hub marked the Route before sending its updated site list to Caddy.
         rdb::set_status(route, "removing", now).await.unwrap();
         if recover {
             idb::set_status(id, idb::status::DESTROYING, now)
@@ -1205,7 +1293,7 @@ fn failing_transfer_app() -> Application {
 }
 
 /// A transfer of a sleeping Instance that fails before or after its export restores and wakes the source container, and
-/// the Gateway records the Instance `awake`, as the container now is.
+/// the Hub records the Instance `awake`, as the container now is.
 #[laravel::test(app = failing_transfer_app)]
 async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application) {
     use crate::operations::transfer::{Plan, TRANSFER, transfer};
@@ -2107,7 +2195,7 @@ fn legacy_agent_app() -> Application {
             }
             action::INSTANCE_WAKE => Ok(json!({"wake": "resumed"})),
             action::INSTANCE_SLEEP => panic!(
-                "mixed-version safety: Gateway must never send automatic INSTANCE_SLEEP to an older agent without automatic_sleep: true"
+                "mixed-version safety: Hub must never send automatic INSTANCE_SLEEP to an older agent without automatic_sleep: true"
             ),
             action::ROUTE_CADDY_CONVERGE | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
                 Ok(json!({"installed": []}))
@@ -2120,7 +2208,7 @@ fn legacy_agent_app() -> Application {
     })
 }
 
-/// Fleet upgrades Gateway first: an older agent that omits `automatic_sleep: true` in its create, deploy, and wake
+/// Fleet upgrades Hub first: an older agent that omits `automatic_sleep: true` in its create, deploy, and wake
 /// receipts must never receive automatic `instance.sleep` (preventing it from ignoring `respect_recent_activity` or
 /// `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` and freezing an actively used default).
 #[laravel::test(app = legacy_agent_app)]
@@ -2420,7 +2508,7 @@ async fn a_task_sleep_on_an_offline_node_leaves_the_instance_awake(app: Applicat
     assert_eq!(idb::get(id).await.unwrap().unwrap().power, "awake");
 }
 
-/// A Gateway restart while a task instance's freeze-only sleep runs resumes it: the Instance stays held, so a task step
+/// A Hub restart while a task instance's freeze-only sleep runs resumes it: the Instance stays held, so a task step
 /// that comes first goes through the wake; the node answers the same order and the Instance is recorded asleep. Any
 /// other sleep still ends interrupted.
 #[laravel::test(app = task_sleep_app)]
@@ -2432,7 +2520,7 @@ async fn a_restart_during_a_task_sleep_resumes_it_and_keeps_the_instance_held(ap
         .await
         .unwrap();
     let id = instance_on("dev", "shop", "laravel-app", idb::status::ACTIVE).await;
-    // The sleep was recorded and running when the Gateway stopped.
+    // The sleep was recorded and running when the Hub stopped.
     let parked = operations::record(
         "dev",
         operations::power::SLEEP,

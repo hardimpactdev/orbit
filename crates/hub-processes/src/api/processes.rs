@@ -4,7 +4,7 @@
 //! without a working directory it runs in the application folder, and it reads the
 //! application's `.env`.
 //!
-//! State changes answer 202 with an Operation; process:list reads only the Gateway's records
+//! State changes answer 202 with an Operation; process:list reads only the Hub's records
 //! and process:logs asks the agent directly. Environment values are secrets: answers show them
 //! as `[REDACTED]`, Operation inputs leave them out, and logs have them replaced.
 

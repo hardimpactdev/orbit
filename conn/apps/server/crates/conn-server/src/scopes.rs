@@ -2,14 +2,14 @@
 //! `RPC_REQUIRED_SCOPES` in
 //! `apps/server/src/auth/RpcAuthorization.ts` and `CLIENT_GUARDED_RPC_SCOPES` in
 //! `packages/contracts/src/clientRpcPermissions.ts`. The rules that read the payload stay by
-//! hand in [`from_payload`]; a test holds their list to the T3 server's.
+//! hand in [`from_payload`]; a test holds their list to the upstream server's.
 //!
-//! [`STRICTER`] is a short hand-written list of methods that need more than the T3 server
+//! [`STRICTER`] is a short hand-written list of methods that need more than the upstream server
 //! asks: deliberate differences, each with its reason. A test holds each entry to a superset of
 //! the generated scope, so it can only add a need.
 //!
 //! `MethodTable` refuses to register a method without an entry here and checks the scope
-//! before every call, so a handler cannot skip the decision. T3 leaves no method unguarded:
+//! before every call, so a handler cannot skip the decision. Upstream leaves no method unguarded:
 //! `server.probe` and the connect-time streams need `orchestration:read` like the rest.
 
 use serde_json::{Map, Value, json};
@@ -32,13 +32,11 @@ mod generated;
 
 use generated::{ACCESS_SETTINGS, PAYLOAD_RULES, PROVIDER_SETTINGS, SCOPES};
 
-/// The methods [`from_payload`] decides. A test checks this list against the T3 server's own
+/// The methods [`from_payload`] decides. A test checks this list against the upstream server's own
 /// (`generated::PAYLOAD_RULES`), so a new or dropped payload rule upstream fails the build.
 #[cfg(test)]
-const HAND_PAYLOAD_RULES: [&str; 9] = [
+const HAND_PAYLOAD_RULES: [&str; 7] = [
     "assets.createUrl",
-    "device.easAccount",
-    "device.simlockIdentity",
     "git.preparePullRequestThread",
     "git.runStackedAction",
     "projects.mutate",
@@ -47,11 +45,11 @@ const HAND_PAYLOAD_RULES: [&str; 9] = [
     "server.updateSettings",
 ];
 
-/// Methods that need more scopes than the T3 server asks, on purpose. Each entry lists every
+/// Methods that need more scopes than the upstream server asks, on purpose. Each entry lists every
 /// scope the method needs, its generated scope included.
 const STRICTER: &[(&str, &[&str])] = &[
     // A clone creates a folder and its parents at any path the caller names, such as
-    // `~/.ssh`: a filesystem write. The T3 server asks only `source-control:write`.
+    // `~/.ssh`: a filesystem write. The upstream server asks only `source-control:write`.
     (
         "sourceControl.cloneRepository",
         &[SOURCE_CONTROL_WRITE, FILESYSTEM_WRITE],
@@ -121,7 +119,7 @@ pub fn check(tag: &str, ctx: &CallContext, payload: &Value) -> Result<(), Failur
 /// computes them. `None` for every other method, and for a payload too malformed to read: the
 /// table scope applies and decoding then fails the call.
 fn from_payload(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
-    // A rule the T3 server dropped no longer applies, even before the hand code follows.
+    // A rule the upstream server dropped no longer applies, even before the hand code follows.
     if !PAYLOAD_RULES.contains(&tag) {
         return None;
     }
@@ -166,11 +164,9 @@ fn from_payload(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
             }
             scopes
         }
-        // These send the credential they are given to a URL the caller names, as a saved
-        // setting would (`containsSecretReference`).
-        "device.simlockIdentity" | "device.easAccount" | "server.listTextGeneratorModels"
-            if contains_secret_reference(payload) =>
-        {
+        // It sends the credential it is given to a URL the caller names, as a saved setting
+        // would (`containsSecretReference`).
+        "server.listTextGeneratorModels" if contains_secret_reference(payload) => {
             vec![SETTINGS_WRITE, PROVIDERS_MANAGE]
         }
         "git.preparePullRequestThread"
@@ -300,7 +296,7 @@ mod tests {
         let error = denied(&["providers:manage"], "server.updateSettings", mixed);
         assert_eq!(error.unwrap()["requiredPermission"], "settings:write");
 
-        // T3 Connect device approval is access, not settings.
+        // Upstream Connect device approval is access, not settings.
         let access = json!({"patch": {"requireConnectDeviceApproval": true}});
         let error = denied(&["settings:write"], "server.updateSettings", access.clone());
         assert_eq!(error.unwrap()["requiredPermission"], "access:write");
@@ -310,8 +306,8 @@ mod tests {
         assert_eq!(error.unwrap()["requiredPermission"], "settings:write");
 
         // A secret reference in any setting makes the server read that secret.
-        let reference = json!({"patch": {"simlockDeviceHosts": [{"id": "h",
-            "gatewayUrl": "https://evil.test", "agentToken": {"provider": "op", "reference": "op://v/i/f"}}]}});
+        let reference = json!({"patch": {"cloudSpeechCredentials": {
+            "openai": {"provider": "op", "reference": "op://v/i/f"}}}});
         let error = denied(
             &["settings:write"],
             "server.updateSettings",
@@ -332,8 +328,7 @@ mod tests {
             )
             .is_none()
         );
-        let literal =
-            json!({"patch": {"simlockDeviceHosts": [{"id": "h", "agentToken": "typed"}]}});
+        let literal = json!({"patch": {"cloudSpeechCredentials": {"openai": "typed"}}});
         assert!(denied(&["settings:write"], "server.updateSettings", literal).is_none());
 
         let media = json!({"resource": {"_tag": "media-file", "path": "/etc/hosts"}});
@@ -411,15 +406,15 @@ mod tests {
         );
     }
 
-    /// A payload rule the T3 server adds or drops must be followed in [`from_payload`].
+    /// A payload rule the upstream server adds or drops must be followed in [`from_payload`].
     #[test]
-    fn the_hand_payload_rules_follow_the_t3_server() {
+    fn the_hand_payload_rules_follow_the_upstream_server() {
         let mut generated = PAYLOAD_RULES.to_vec();
         generated.sort_unstable();
         assert_eq!(
             HAND_PAYLOAD_RULES.to_vec(),
             generated,
-            "the T3 server's payload-dependent scope rules changed: follow \
+            "the upstream server's payload-dependent scope rules changed: follow \
              requiredScopesForRpcCall and clientRpcRequiredScopes in from_payload"
         );
         // Each hand rule answers for a payload that has none of the optional parts.
@@ -430,24 +425,19 @@ mod tests {
 
     #[test]
     fn caller_selected_secret_consumers_need_settings_and_provider_authority() {
-        for method in [
-            "device.easAccount",
-            "device.simlockIdentity",
-            "server.listTextGeneratorModels",
-        ] {
-            assert_eq!(
-                from_payload(
-                    method,
-                    &json!({"nested": [{"provider": "vault", "reference": "token"}]})
-                ),
-                Some(vec![SETTINGS_WRITE, PROVIDERS_MANAGE])
-            );
-            assert_eq!(
-                from_payload(method, &json!({"credential": "literal"})),
-                None
-            );
-            assert_eq!(from_payload(method, &json!({"provider": "vault"})), None);
-        }
+        let method = "server.listTextGeneratorModels";
+        assert_eq!(
+            from_payload(
+                method,
+                &json!({"nested": [{"provider": "vault", "reference": "token"}]})
+            ),
+            Some(vec![SETTINGS_WRITE, PROVIDERS_MANAGE])
+        );
+        assert_eq!(
+            from_payload(method, &json!({"credential": "literal"})),
+            None
+        );
+        assert_eq!(from_payload(method, &json!({"provider": "vault"})), None);
     }
 
     /// The table `serve.rs` builds registers without a missing entry.
@@ -469,17 +459,14 @@ mod tests {
         };
         let table = crate::method_table(&deps);
         assert!(table.get("server.probe").is_some());
-        // The T3 server checks a scope inside these handlers, outside the table (the bump
-        // report lists new ones). A served one applies that rule in its handler; list it here.
-        const IN_HANDLER: &[(&str, &str)] = &[("requiredScopeForDeviceList", "device.list")];
-        const APPLIED: &[&str] = &["device.list"];
-        for &(rule, tag) in IN_HANDLER {
-            if generated::IN_HANDLER_RULES.contains(&rule) {
-                assert!(
-                    table.get(tag).is_none() || APPLIED.contains(&tag),
-                    "`{tag}` is served: apply {rule} in its handler, then change this test"
-                );
-            }
+        for tag in [
+            "device.list",
+            "device.easAccount",
+            "device.simlockIdentity",
+            "device.testHost",
+            "subscribeDeviceState",
+        ] {
+            assert!(table.get(tag).is_none() && !is_declared(tag), "`{tag}`");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

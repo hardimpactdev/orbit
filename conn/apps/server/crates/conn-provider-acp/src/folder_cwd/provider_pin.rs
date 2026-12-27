@@ -1,4 +1,4 @@
-//! Exercise the same instance settings and process launch as Station. The stand-in
+//! Exercise the same instance settings and process launch as Conn Server. The stand-in
 //! records predicates only. A raw environment or session/new would expose credentials.
 
 use super::{Agent, Fixture, entries, policy, selection};
@@ -110,7 +110,7 @@ async fn launch(agent: Agent, name: &str, mut instance: Value, succeeds: bool) -
         .await;
     assert_eq!(result.is_ok(), succeeds, "opening {name}");
     if let Ok(opened) = result {
-        // Antigravity defers session/new until Station binds the thread.
+        // Antigravity defers session/new until Conn Server binds the thread.
         opened
             .session
             .ensure_thread(EnsureThreadInput {
@@ -155,7 +155,7 @@ async fn provider_pin_agy_uses_private_profile_and_eager_bearer_free_bridge() {
 
 #[tokio::test]
 async fn provider_pin_grok_retries_with_external_router_auth() {
-    // Launch inherits Station's environment. Clear any ambient key (including
+    // Launch inherits Conn Server's environment. Clear any ambient key (including
     // the canary marker) so the command is the only possible source of auth.
     let instance = json!({"enabled":true, "environment":[
         {"name":"XAI_API_KEY","value":""},

@@ -45,7 +45,7 @@ pub(crate) struct Spawned {
     pub control: OwnedFd,
     pub child: Child,
     pub pid: i32,
-    /// The shell executable that started (`session.shell` in T3's manager).
+    /// The shell executable that started (`session.shell` in upstream's manager).
     pub shell: String,
 }
 
@@ -76,7 +76,7 @@ fn shell_env_from(
         .into_iter()
         .filter(|(key, _)| !is_dropped_env_key(key))
         .collect();
-    // The login shell's PATH, as T3's `process.env` carries it (`conn_support::login_env`).
+    // The login shell's PATH, as upstream's `process.env` carries it (`conn_support::login_env`).
     for (key, value) in conn_support::login_env::vars() {
         let key_os = OsString::from(key);
         if !is_dropped_env_key(&key_os) {
@@ -453,7 +453,7 @@ mod tests {
             .map(|(k, v)| (k.into_string().unwrap(), v.into_string().unwrap()))
             .collect();
         let home = std::env::var("HOME").unwrap();
-        // Values stay as given: only the home-folder variables expand `~` (T3).
+        // Values stay as given: only the home-folder variables expand `~` (upstream).
         assert_eq!(env["CONN_TEST"], "~/x:$HOME/y");
         assert_eq!(env["CODEX_HOME"], format!("{home}/codex"));
         assert_eq!(env["COLORTERM"], "");

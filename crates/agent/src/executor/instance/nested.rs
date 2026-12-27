@@ -625,7 +625,7 @@ impl FreshTask {
 pub(super) trait Outer {
     /// The container's status; none when it is gone.
     fn status(&mut self) -> Result<Option<String>, String>;
-    /// Stops the inner guests of `fleet`, nodes before the Gateway.
+    /// Stops the inner guests of `fleet`, nodes before the Hub.
     fn stop_guests(&mut self, fleet: &NestedFleet) -> Result<(), ActionError>;
     /// Stops the container (graceful, then forced) and waits for Incus's answer.
     fn stop(&mut self) -> Result<(), String>;

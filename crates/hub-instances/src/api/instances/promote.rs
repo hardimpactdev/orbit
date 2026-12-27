@@ -1,5 +1,5 @@
 //! instance:promote: a staged nested default becomes its Project's default, or the default a promotion replaced comes
-//! back (the rollback). Gateway records only, in one transaction: no node action, no Operation.
+//! back (the rollback). Hub records only, in one transaction: no node action, no Operation.
 //!
 //! The Project's current default is renamed `default-<id>` and kept as the previous default with its seed, so its copies
 //! keep their source and a rollback promotes it again. The promoted Instance is renamed `default`; new copies come from

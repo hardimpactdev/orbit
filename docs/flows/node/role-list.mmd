@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   C->>GW: node:role:list<br/>GET /api/v1/nodes/{node}/roles
   %%> Request:
   %%> - `GET /api/v1/nodes/{node}/roles`

@@ -38,7 +38,7 @@ const PLIST_KEY_BUNDLE_VERSION: &str = "CFBundleVersion";
 const CONN_BUNDLE: (&str, &str) = ("Conn.app", "dev.hardimpact.conn");
 
 /// The same before the rename, honored only for the one-time upgrade.
-pub(crate) const COMMANDER_BUNDLE: (&str, &str) = ("Commander.app", "com.nckrtl.conn");
+pub(crate) const CONN_MAC_BUNDLE: (&str, &str) = ("Commander.app", "com.nckrtl.conn");
 
 /// `CFBundleIdentifier` of the daily development app (`Conn Dev.app`), and what it was before the
 /// rename, installed as `Conn.app`.
@@ -157,14 +157,14 @@ pub(crate) fn app_bundle_root_from_exe(exe_path: &Path) -> Option<PathBuf> {
 pub(crate) const BUNDLE_IDS: [&str; 4] = [
     CONN_BUNDLE.1,
     DAILY_BUNDLE_ID,
-    COMMANDER_BUNDLE.1,
+    CONN_MAC_BUNDLE.1,
     OLD_DAILY_BUNDLE_ID,
 ];
 
 /// Whether `bundle_id` belongs to an app from before the rename.
 #[must_use]
 pub(crate) fn is_from_before_the_rename(bundle_id: &str) -> bool {
-    bundle_id == COMMANDER_BUNDLE.1 || bundle_id == OLD_DAILY_BUNDLE_ID
+    bundle_id == CONN_MAC_BUNDLE.1 || bundle_id == OLD_DAILY_BUNDLE_ID
 }
 
 /// Whether this process runs from a bundle with one of [`BUNDLE_IDS`]: not `cargo run`, say.
@@ -331,7 +331,7 @@ impl RunningBundle {
     /// Sibling `Conn.app` path when this process runs from a release `Commander.app`.
     fn renamed_transition_path(&self) -> Option<PathBuf> {
         let name = self.install_path.file_name()?.to_str()?;
-        ((name, self.running_bundle_identifier.as_deref()?) == COMMANDER_BUNDLE)
+        ((name, self.running_bundle_identifier.as_deref()?) == CONN_MAC_BUNDLE)
             .then(|| self.install_path.with_file_name(CONN_BUNDLE.0))
     }
 
@@ -782,17 +782,17 @@ mod tests {
         );
     }
 
-    fn commander_plist(commit: &str, version: &str) -> String {
+    fn conn_mac_plist(commit: &str, version: &str) -> String {
         plist_with_key("OrbitSourceCommit", commit, version)
             .replace("dev.hardimpact.conn", "com.nckrtl.conn")
     }
 
     #[test]
-    fn commander_app_follows_the_one_time_rename_upgrade_to_conn_app() {
+    fn conn_mac_app_follows_the_one_time_rename_upgrade_to_conn_app() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let commander_dir = dir.path().join("Commander.app");
+        let conn_mac_dir = dir.path().join("Commander.app");
         let conn_dir = dir.path().join("Conn.app");
-        let exe = write_test_bundle(&commander_dir, &commander_plist(COMMIT_A, "0.2.0"));
+        let exe = write_test_bundle(&conn_mac_dir, &conn_mac_plist(COMMIT_A, "0.2.0"));
         let running =
             RunningBundle::detect_from_exe_path(&exe).expect("Commander.app should be detected");
         assert_eq!(
@@ -806,7 +806,7 @@ mod tests {
             &conn_dir,
             &plist_with_key("OrbitSourceCommit", COMMIT_B, "0.3.0"),
         );
-        std::fs::remove_dir_all(&commander_dir).expect("retire Commander.app");
+        std::fs::remove_dir_all(&conn_mac_dir).expect("retire Commander.app");
         let update = running
             .check_for_update()
             .expect("the renamed Conn.app update must be reported");
@@ -839,7 +839,7 @@ mod tests {
             &plist_with_key("OrbitSourceCommit", COMMIT_B, "0.3.0"),
         );
         for (name, plist) in [
-            ("Other.app", commander_plist(COMMIT_A, "0.2.0")),
+            ("Other.app", conn_mac_plist(COMMIT_A, "0.2.0")),
             (
                 "Commander.app",
                 plist_with_key("OrbitSourceCommit", COMMIT_A, "0.2.0")

@@ -1,6 +1,6 @@
 # Slice 6 clone proofs
 
-Run the Rust proof executable on Beast in disposable fan-out clones. It checks the clone marker and uses the clone's private Gateway, app Nodes, Caddy, and Fleet Root CA. GitHub App registration and webhook deliveries use a fixture server inside the clone. The application checkout reads the public Laravel Prompts repository.
+Run the Rust proof executable on Beast in disposable fan-out clones. It checks the clone marker and uses the clone's private Hub, app Nodes, Caddy, and Fleet Root CA. GitHub App registration and webhook deliveries use a fixture server inside the clone. The application checkout reads the public Laravel Prompts repository.
 
 ## Run
 
@@ -10,7 +10,7 @@ Build the proof executable from this checkout.
 dev/cargo.sh build --locked -p orbit-slice6-proof
 ```
 
-Set each clone's checkout to the same full runtime SHA. Build and install it on the first clone with `orbit-clone.sh runtime`. Relay the built Gateway and agent to the other clones with `orbit-host-copy.sh --runtime`.
+Set each clone's checkout to the same full runtime SHA. Build and install it on the first clone with `orbit-clone.sh runtime`. Relay the built Hub and agent to the other clones with `orbit-host-copy.sh --runtime`.
 
 ```sh
 dev/fanout/orbit-clone.sh runtime orbit-s6-proof-release

@@ -1,4 +1,4 @@
-//! One HTTPS request at a time to a host's API, as the T3 server's drivers send them.
+//! One HTTPS request at a time to a host's API, as the upstream server's drivers send them.
 //!
 //! Each request opens its own connection and closes it after the answer: no pool, no
 //! keep-alive, nothing held between calls. The answer's body is read up to the caller's cap;
@@ -25,7 +25,7 @@ use crate::secret::Secret;
 
 /// `DEFAULT_MAX_RESPONSE_BYTES` in `GitHubRest.ts`.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-/// The T3 server's REST default.
+/// The upstream server's REST default.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -108,7 +108,7 @@ const GITHUB_ACCESS_GONE: &str = "github.runner_access_required";
 
 /// Reads the runner registration a retiring place still has on GitHub.
 ///
-/// Without repository access GitHub can no longer schedule a job on the runner, and the Gateway can neither see
+/// Without repository access GitHub can no longer schedule a job on the runner, and the Hub can neither see
 /// nor remove its registration. The local container and row are then removed anyway, so a deleted repository or
 /// an uninstalled App never wedges the place, its node or its Project.
 fn teardown_registration(

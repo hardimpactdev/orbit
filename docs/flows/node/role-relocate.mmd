@@ -1,6 +1,6 @@
 sequenceDiagram
   participant C as Caller
-  participant G as Gateway
+  participant G as Hub
   participant T as Destination Node
   participant S as Source Node
   C->>G: POST /api/v1/nodes/{node}/roles/{role}/relocate
@@ -19,7 +19,7 @@ sequenceDiagram
     Note over G: Imported peers (vpn.imported_peers_present), keyed operator devices (vpn.unmanaged_peers_present), no converged VPN, not the one active hub, offline or mixed-version peer, or a running VPN change
   else dns cannot move
     G-->>C: 409 or 422 with no Operation
-    Note over G: Not the one active dns Node, no converged VPN, offline Node or peer, Technician without dns.converge, no verified orbit-dns build, a running vpn or dns change, or a dns_server_override pinned to the source's WireGuard or LAN address (dns.override_pinned)
+    Note over G: Not the one active dns Node, no converged VPN, offline Node or peer, Orbit Agent without dns.converge, no verified orbit-dns build, a running vpn or dns change, or a dns_server_override pinned to the source's WireGuard or LAN address (dns.override_pinned)
   else database server cannot move
     G-->>C: 409 or 422 with no Operation
     Note over G: Inactive or busy server, offline Node, no private destination address, port in use, or busy Instance
@@ -148,8 +148,8 @@ sequenceDiagram
         Note over S: The fenced broker never starts again
         T->>S: Pull the archive over WireGuard HTTPS, import it and start the broker
         G->>T: Wait until the destination broker accepts connections
-        G->>G: Store the destination as the broker, then restart through the Gateway unit and resume on it
-        Note over G: A Gateway that stops before that dials the old broker while it answers, else the destination
+        G->>G: Store the destination as the broker, then restart through the Hub unit and resume on it
+        Note over G: A Hub that stops before that dials the old broker while it answers, else the destination
         G->>G: Confirm every agent's switch
         G->>G: Converge gateway firewalls without nats-agent and nats-ws
         alt fails after the cutover

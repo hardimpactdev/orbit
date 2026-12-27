@@ -62,7 +62,7 @@ to another one, the row asks for a refresh. Back returns to the Agents tab.
 ### Reconnecting a saved session
 
 A saved Orbit session reconnects with the held session the Hub confirms. When the Hub can't
-confirm for a reason that may pass (the Gateway is unreachable, a TLS failure, a hold that ran out
+confirm for a reason that may pass (the Hub is unreachable, a TLS failure, a hold that ran out
 of time, a `5xx` or an answer Conn can't use), the saved bearer reconnects over WireGuard if its
 server still answers as that environment (`conn-orbit` `HubFailure`, `conn-ffi`
 `OrbitCore::connect_environment_or_saved`). A Hub that refuses (not an Orbit Node, no access, an
@@ -74,24 +74,24 @@ unknown environment) is never bypassed. A launch that still can't reconnect show
 
 `scripts/thread-inventory-fixture.mjs` runs the inventory UI tests (`testAtomicThreadInventory`,
 `testChildArtifactFollowUpProject`, `testSavedSleepingMachineInventory`) against local synthetic Conn
-Servers and a mock Orbit Gateway. Run it with Bun from `conn/` in the Apple build guest:
+Servers and a mock Orbit Hub. Run it with Bun from `conn/` in the Apple build guest:
 `bun apps/ios/scripts/thread-inventory-fixture.mjs <simulator UDID> [inventory|child-project|archived-child-project|sleeping|session-open]`.
 
 `session-open` runs `testHeldSessionOpensLinkedThread`, the focused proof that the app opens a linked Instance
-thread through the shared client's held session. It needs no cached history. The Gateway first refuses the session
+thread through the shared client's held session. It needs no cached history. The Hub first refuses the session
 (403 `node_access.required`), then cancels its hold (`operation.cancelled`), then answers 409 `conn.session_pending`
 once, 202 with a running hold and 200 with the held bearer. The linked server accepts only that bearer. The test reads
 the fixture's redacted proof: the session reads, the holds, the Instance wakes, any retired calls, and which threads
 were subscribed with the held bearer.
 
-The Gateway mock is `scripts/thread-inventory-gateway.mjs`. By default it serves the current held-session
+The Hub mock is `scripts/thread-inventory-hub.mjs`. By default it serves the current held-session
 contract (`dev/conn-client.md` at the monorepo root): the core node, Instance and Project lists,
 `GET /api/v1/conn/environments/{environment}/session` with its `conn.session_hold` Operation, `operation:show`,
 `operation:cancel` and `instance:wake`. Its Operations carry the producer's public fields: a v4 UUID, the Instance's
 node, and the input `{held_id, instance_id, consumer}` with `held_id` from the held row. Retired discovery and pairing routes answer 404, and the run fails if the app calls them.
-`CONN_FIXTURE_GATEWAY=legacy-pairing-v0` replays the retired pairing Gateway for old builds only. Held bearers
+`CONN_FIXTURE_HUB=legacy-pairing-v0` replays the retired pairing Hub for old builds only. Held bearers
 are random per run and never printed. Check the mock on Linux with
-`node --test apps/ios/scripts/thread-inventory-gateway.test.mjs`; the iOS script tests
+`node --test apps/ios/scripts/thread-inventory-hub.test.mjs`; the iOS script tests
 (`scripts/test_scripts.py`) run it in CI, and it also compares the held-session answers with
 `contracts/conn-session.json` at the monorepo root.
 

@@ -1,4 +1,4 @@
-//! `CodexBar`'s collector response, projected from the Gateway's typed snapshot.
+//! `CodexBar`'s collector response, projected from the Hub's typed snapshot.
 
 use axum::Json;
 use chrono::{DateTime, Utc};

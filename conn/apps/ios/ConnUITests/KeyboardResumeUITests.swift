@@ -17,7 +17,7 @@ final class KeyboardResumeUITests: XCTestCase {
         _ = try Data(contentsOf: XCTUnwrap(URL(string: server + "/reset")))
         app.launchEnvironment["CONN_TEST_APPEARANCE"] = "dark"
         app.launchEnvironment["CONN_TEST_KEYBOARD_PROBE"] = "1"
-        app.launchEnvironment["CONN_TEST_TASK_GATEWAY"] = server
+        app.launchEnvironment["CONN_TEST_TASK_HUB"] = server
         app.launchEnvironment["CONN_TEST_SAVED_SESSION"] =
             #"{"serverURL":"\#(server)","bearerToken":"fixture","environmentId":"primary"}"#
         app.launchArguments = ["--reset-session"]

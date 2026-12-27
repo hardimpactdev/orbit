@@ -1,4 +1,4 @@
-// Manual Linux Claude proof. Exercises the real Station binary, helpers/sdk-host,
+// Manual Linux Claude proof. Exercises the real Conn Server binary, helpers/sdk-host,
 // @anthropic-ai/claude-agent-sdk and @anthropic-ai/claude-code-linux-x64 in OS isolation.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
@@ -23,22 +23,20 @@ combinations when only one side changes, freshly isolated per pair.
 Never uses moving latest URLs, old scratch paths, previously installed CLIs, accounts or secrets.
 
 Download and offline modes:
-  --from-state    Validates state checksum and pinned official npm URLs, then downloads those
-                  exact tarballs on the host before entering the offline loopback namespace.
-                  Supports both single-side (2 pairs) and dual-side (4 pairs) updates.
-  --from-rerun    Same exact-URL host download, driven by two offline provider-releases --rerun
-                  JSON files. Use only when both claude-code and claude-agent-sdk have pending
-                  updates (provider-releases --rerun only emits pending updates).
+  --download      Takes versions and digests, downloads the exact official npm tarballs on the
+                  host and checks them before entering the offline loopback namespace. Give the
+                  control again as the candidate of a side that does not change: one changed side
+                  runs 2 pairs, both run 4.
   (13-arg mode)   Completely offline using pre-downloaded verified tarballs; no downloads occur.
   claude-proof.mjs itself always runs offline inside the loopback-only namespace.
 
 Model mode (--model) checks one model on one CLI + SDK pair, normally the approved pins:
   the ID, its documented effort levels and its default are inputs, so no file changes. It runs the
-  full scenario below once per two levels, starting with the effort omitted, then starts Station
+  full scenario below once per two levels, starting with the effort omitted, then starts Conn Server
   with its Claude status probe on and requires the exact ID and every level in the model list.
   Use --efforts none --default-effort none for a model without effort levels.
 
-Inside each isolated pair, Station runs against synthetic loopback HTTP + stdio MCP fixtures:
+Inside each isolated pair, Conn Server runs against synthetic loopback HTTP + stdio MCP fixtures:
   - Verifies both declared archive digests and deduplicates identical version + actual bytes
     (rejecting changed bytes at the same version)
   - Captures actual first-query loaded SDK module path, version and source SHA-256 from drivers/claude.mjs
@@ -53,10 +51,10 @@ Exit 1 means setup, isolation, identity and cleanup succeeded, and one or more p
   or completion) with expected vs observed; independent pairs still run after mismatches.
 Exit 2 means setup, isolation, archive/byte integrity, identity, cleanup or an incomplete run failed.
 
-Use absolute paths for STATE_FILE, SERVER and rerun JSON files on a Linux x86_64 Orbit feature instance:
+Use absolute paths for SERVER and archives on a Linux x86_64 Orbit feature instance:
   tools/upkeep/claude-proof.sh --self-test
-  tools/upkeep/claude-proof.sh --from-state /abs/path/to/state.json /abs/path/to/conn-server
-  tools/upkeep/claude-proof.sh --from-rerun /abs/path/to/cli.json /abs/path/to/sdk.json /abs/path/to/conn-server
+  tools/upkeep/claude-proof.sh --download /abs/path/to/conn-server \\
+    CLI_CTRL_VER INTEGRITY CLI_CAND_VER INTEGRITY SDK_CTRL_VER INTEGRITY SDK_CAND_VER INTEGRITY
   tools/upkeep/claude-proof.sh /abs/path/to/conn-server \\
     CLI_CTRL_VER INTEGRITY /abs/path/to/cli-ctrl.tgz CLI_CAND_VER INTEGRITY /abs/path/to/cli-cand.tgz \\
     SDK_CTRL_VER INTEGRITY /abs/path/to/sdk-ctrl.tgz SDK_CAND_VER INTEGRITY /abs/path/to/sdk-cand.tgz
@@ -67,12 +65,12 @@ const VERSION_RE = /^\d+\.\d+\.\d+$/;
 const HOST = "127.0.0.1";
 const MODEL = "claude-sonnet-4-6";
 const TURN1_STREAM_PARA = "STREAM_PARAGRAPH_ONE";
-const TURN1_FINAL_LINE = "STATION_TURN1_STREAM_COMPLETE";
+const TURN1_FINAL_LINE = "CONN_SERVER_TURN1_STREAM_COMPLETE";
 const TURN1_ANSWER = `${TURN1_STREAM_PARA}\n\n${TURN1_FINAL_LINE}`;
-const TURN2_ANSWER = "STATION_TURN2_LOW_COMPLETE";
-const TURN4_ANSWER = "STATION_TURN4_RESUMED_COMPLETE";
-const FILE_TOKEN = "STATION_FILE_TOKEN_31415";
-const BLOCKED_TOKEN = "BLOCKED_STATION_9999";
+const TURN2_ANSWER = "CONN_SERVER_TURN2_LOW_COMPLETE";
+const TURN4_ANSWER = "CONN_SERVER_TURN4_RESUMED_COMPLETE";
+const FILE_TOKEN = "CONN_SERVER_FILE_TOKEN_31415";
+const BLOCKED_TOKEN = "BLOCKED_CONN_SERVER_9999";
 const ELICIT_PROMPT = "Confirm synthetic proof consent?";
 const ELICIT_TOKEN = "ELICITATION_ACCEPTED_TOKEN_8642";
 
@@ -181,7 +179,7 @@ function evaluateListing(entry, { model, efforts }) {
     .map((e) => makeFinding("listing", "effort", "effort-listed", e, "missing"));
 }
 
-// ---- Observation parsing (used both caller-side and in --self-test) ----
+// ---- Release parsing (used both caller-side and in --self-test) ----
 
 function parseIntegritySpec(spec) {
   assert.equal(typeof spec, "string", "integrity must be a string");
@@ -206,60 +204,27 @@ function parseIntegritySpec(spec) {
   assert.fail("unsupported integrity format");
 }
 
-function validatePinnedRelease(provider, release) {
-  assert.ok(release && typeof release === "object", `${provider} release object missing`);
-  assert.equal(typeof release.version, "string", `${provider} version missing`);
-  assert.match(release.version, VERSION_RE, `${provider} version must be exact semver`);
-  parseIntegritySpec(release.integrity);
-  const expectedUrl = provider === "claude-code"
-    ? `https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-${release.version}.tgz`
-    : `https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-${release.version}.tgz`;
-  assert.equal(release.url, expectedUrl, `${provider} URL must be exact pinned official tarball`);
-  return { version: release.version, integrity: release.integrity, url: release.url };
+// One release as the launcher takes it. The URL always follows from the version.
+function parseRelease(name, version, integrity) {
+  assert.match(version ?? "", VERSION_RE, `${name} version must be exact semver`);
+  parseIntegritySpec(integrity);
+  return { version, integrity, url: `https://registry.npmjs.org/@anthropic-ai/${name}/-/${name}-${version}.tgz` };
 }
 
-function parseObservationPair(provider, obs) {
-  assert.ok(obs && typeof obs === "object", `${provider} observation missing`);
-  return {
-    last_good: validatePinnedRelease(provider, obs.last_good),
-    seen: validatePinnedRelease(provider, obs.seen),
-  };
-}
-
-function parseStateDocument(raw) {
-  assert.ok(raw && typeof raw === "object" && raw.linux_x86_64 && typeof raw.linux_x86_64 === "object",
-    "invalid provider-releases state");
-  assert.equal(typeof raw.checksum, "string", "missing state checksum");
-  const expectedChecksum = createHash("sha256").update(JSON.stringify(raw.linux_x86_64)).digest("hex");
-  assert.equal(raw.checksum, expectedChecksum, "provider-releases state checksum mismatch");
-  return {
-    cli: parseObservationPair("claude-code", raw.linux_x86_64["claude-code"]),
-    sdk: parseObservationPair("claude-agent-sdk", raw.linux_x86_64["claude-agent-sdk"]),
-  };
-}
-
-function parseRerunDocuments(cliDoc, sdkDoc) {
-  assert.ok(cliDoc?.releases && typeof cliDoc.releases === "object", "missing cli rerun releases");
-  assert.ok(sdkDoc?.releases && typeof sdkDoc.releases === "object", "missing sdk rerun releases");
-  assert.equal(Object.keys(cliDoc.errors ?? {}).length, 0, "cli rerun contains errors");
-  assert.equal(Object.keys(sdkDoc.errors ?? {}).length, 0, "sdk rerun contains errors");
-  return {
-    cli: parseObservationPair("claude-code", cliDoc.releases["claude-code"]),
-    sdk: parseObservationPair("claude-agent-sdk", sdkDoc.releases["claude-agent-sdk"]),
-  };
-}
-
-function formatObservationTsv({ cli, sdk }) {
+function parseReleases(specs) {
+  assert.equal(specs.length, 8, "expected a version and integrity for each control and candidate");
+  const at = (name, i) => parseRelease(name, specs[i], specs[i + 1]);
+  const [cli, sdk] = ["claude-code-linux-x64", "claude-agent-sdk"];
+  const rows = [
+    ["cli-control", at(cli, 0)],
+    ["cli-candidate", at(cli, 2)],
+    ["sdk-control", at(sdk, 4)],
+    ["sdk-candidate", at(sdk, 6)],
+  ];
   assert.ok(
-    cli.last_good.version !== cli.seen.version || sdk.last_good.version !== sdk.seen.version,
+    specs[0] !== specs[2] || specs[4] !== specs[6],
     "at least one of claude-code or claude-agent-sdk must have distinct control and candidate versions",
   );
-  const rows = [
-    ["cli-control", cli.last_good],
-    ["cli-candidate", cli.seen],
-    ["sdk-control", sdk.last_good],
-    ["sdk-candidate", sdk.seen],
-  ];
   return rows.map(([role, r]) => `${role}\t${r.version}\t${r.integrity}\t${r.url}`).join("\n");
 }
 
@@ -269,26 +234,15 @@ if (rawArgs.length === 1 && rawArgs[0] === "--help") {
   console.log(USAGE);
   process.exit(0);
 }
-if (rawArgs[0] === "--parse-observations") {
+if (rawArgs[0] === "--parse-releases") {
   try {
-    let parsed;
-    if (rawArgs[1] === "--state" && rawArgs.length === 3) {
-      parsed = parseStateDocument(JSON.parse(fs.readFileSync(rawArgs[2], "utf8")));
-    } else if (rawArgs[1] === "--rerun" && rawArgs.length === 4) {
-      parsed = parseRerunDocuments(
-        JSON.parse(fs.readFileSync(rawArgs[2], "utf8")),
-        JSON.parse(fs.readFileSync(rawArgs[3], "utf8")),
-      );
-    } else {
-      assert.fail("usage: --parse-observations (--state FILE | --rerun CLI_JSON SDK_JSON)");
-    }
-    console.log(formatObservationTsv(parsed));
+    console.log(parseReleases(rawArgs.slice(1)));
     process.exit(0);
   } catch (error) {
     const msg = error instanceof assert.AssertionError && !error.generatedMessage
       ? sanitizeReason(error.message)
       : (error?.name ?? "Error");
-    console.error(`Invalid provider-releases observation: ${msg}`);
+    console.error(`Invalid releases: ${msg}`);
     process.exit(2);
   }
 }
@@ -506,7 +460,7 @@ function verifyClaudeIdentity(claudeProc, expected) {
   assert.equal(claudeProc.noNewPrivs, "1", "CLI missing NoNewPrivs");
 }
 
-async function inspectProcessTree(stationPid, sdkHostIndex, expectedCliPath) {
+async function inspectProcessTree(connServerPid, sdkHostIndex, expectedCliPath) {
   const procs = [];
   for (const entry of fs.readdirSync("/proc")) {
     if (!/^\d+$/.test(entry)) continue;
@@ -536,7 +490,7 @@ async function inspectProcessTree(stationPid, sdkHostIndex, expectedCliPath) {
     byParent.get(p.ppid).push(p);
   }
   const desc = [];
-  const queue = [stationPid];
+  const queue = [connServerPid];
   const seen = new Set(queue);
   while (queue.length) {
     const cur = queue.shift();
@@ -987,9 +941,9 @@ function readJsonl(file) {
   return fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 }
 
-// ---- Per-pair isolated end-to-end Station run ----
+// ---- Per-pair isolated end-to-end Conn Server run ----
 
-async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherSdk, target = RELEASE_TARGET, listing = null) {
+async function runPair(connServerBin, connServerHash, cliPkg, sdkPkg, otherCli, otherSdk, target = RELEASE_TARGET, listing = null) {
   activeContext.pair = `cli=${cliPkg.version}+sdk=${sdkPkg.version}`;
   activeContext.scenario = "setup";
   const pairDir = fs.mkdtempSync(join(root, `pair-cli-${cliPkg.version}-sdk-${sdkPkg.version}-`));
@@ -1062,7 +1016,7 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
 
   // Loopback Anthropic Messages SSE server.
   const httpRequests = [];
-  let activeStationPid = 0;
+  let activeConnServerPid = 0;
   let activeHandler = null;
   let serverFailure = null;
   const apiServer = createServer(async (req, res) => {
@@ -1084,7 +1038,7 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
         res.end(JSON.stringify({ error: { type: "not_found", message: "unexpected path" } }));
         return;
       }
-      const tree = activeStationPid ? await inspectProcessTree(activeStationPid, sdkHostIndex, cliPkg.path) : null;
+      const tree = activeConnServerPid ? await inspectProcessTree(activeConnServerPid, sdkHostIndex, cliPkg.path) : null;
       const rec = {
         seq: httpRequests.length + 1,
         model: body?.model ?? null,
@@ -1107,7 +1061,7 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
 
   // The turns run without a status probe, so a stored catalog lists their model.
   storeModelCatalog(stateDir, "claude", target.model);
-  // Configure isolated Station settings.json.
+  // Configure isolated Conn Server settings.json.
   fs.writeFileSync(
     join(stateDir, "settings.json"),
     JSON.stringify({
@@ -1134,30 +1088,30 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     }, null, 2),
   );
 
-  const targetExes = [stationBin, cliPkg.path];
+  const targetExes = [connServerBin, cliPkg.path];
   const targetSubstrings = [sdkHostIndex, mcpServerScript];
 
-  async function startStation(extraEnv = {}) {
+  async function startConnServer(extraEnv = {}) {
     const port = await freePort();
     const origin = `http://${HOST}:${port}`;
     const proc = spawn(
-      stationBin,
+      connServerBin,
       ["serve", `--host=${HOST}`, `--port=${port}`, "--no-browser", "--state-dir", stateDir, "--sdk-host", sdkHostIndex],
       { env: { ...env, ...extraEnv }, cwd: pairDir, stdio: "ignore" },
     );
-    activeStationPid = proc.pid;
+    activeConnServerPid = proc.pid;
     const exited = once(proc, "exit");
 
-    assert.equal(await digestFile(`/proc/${proc.pid}/exe`, "sha256", "hex"), stationHash, "Station binary digest changed");
+    assert.equal(await digestFile(`/proc/${proc.pid}/exe`, "sha256", "hex"), connServerHash, "Conn Server binary digest changed");
     let ready = false;
     for (let i = 0; i < 100 && !ready; i++) {
       ready = await fetch(`${origin}/.well-known/conn/environment`).then((r) => r.ok, () => false);
       if (!ready) await sleep(150);
     }
-    assert.ok(ready, "Station did not become ready");
+    assert.ok(ready, "Conn Server did not become ready");
 
     const token = runCmd(
-      stationBin,
+      connServerBin,
       ["auth", "session", "issue", "--token-only", "--label", "claude-proof", "--state-dir", stateDir],
       { cwd: pairDir, env },
     );
@@ -1197,13 +1151,13 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
         const force = setTimeout(() => proc.kill("SIGKILL"), 10000);
         const [code] = await exited;
         clearTimeout(force);
-        activeStationPid = 0;
-        assert.equal(code, 0, "graceful Station shutdown");
+        activeConnServerPid = 0;
+        assert.equal(code, 0, "graceful Conn Server shutdown");
         for (let i = 0; i < 40; i++) {
           if (countSurvivingTargetProcs(targetExes, targetSubstrings) === 0) break;
           await sleep(100);
         }
-        assert.equal(countSurvivingTargetProcs(targetExes, targetSubstrings), 0, "leftover processes after Station shutdown");
+        assert.equal(countSurvivingTargetProcs(targetExes, targetSubstrings), 0, "leftover processes after Conn Server shutdown");
       },
     };
   }
@@ -1253,10 +1207,10 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     return { host, claude, traceRec };
   }
 
-  let station = null;
+  let connServer = null;
   try {
     // === SESSION 1: Turn 1 (deny+allow+MCP elicitation+streaming) -> Turn 2 (effort=low+history) -> Turn 3 (interrupt) ===
-    station = await startStation();
+    connServer = await startConnServer();
     // The thread binds the workspace folder: no project row (7D-8d).
     const folderPath = fs.realpathSync(workspaceDir);
 
@@ -1274,16 +1228,16 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
       if (t1Step === 1) {
         t1FirstReq = rec;
         sendToolUseSse(res, body.model, "toolu_st_deny_1", "Bash",
-          { command: `touch blocked-station.flag && echo ${BLOCKED_TOKEN}` }, "msg_st_1_1");
+          { command: `touch blocked-tool.flag && echo ${BLOCKED_TOKEN}` }, "msg_st_1_1");
       } else if (t1Step === 2) {
         const lastUser = JSON.stringify(body.messages.at(-1));
-        t1DeniedBlockedFileAbsent = !fs.existsSync(join(workspaceDir, "blocked-station.flag"));
+        t1DeniedBlockedFileAbsent = !fs.existsSync(join(workspaceDir, "blocked-tool.flag"));
         t1DeniedTokenAbsent = !lastUser.includes(BLOCKED_TOKEN);
         sendToolUseSse(res, body.model, "toolu_st_allow_2", "Bash",
-          { command: "touch allowed-station.flag && cat proof-note.txt" }, "msg_st_1_2");
+          { command: "touch allowed-tool.flag && cat proof-note.txt" }, "msg_st_1_2");
       } else if (t1Step === 3) {
         const lastUser = JSON.stringify(body.messages.at(-1));
-        t1AllowedFilePresent = fs.existsSync(join(workspaceDir, "allowed-station.flag"));
+        t1AllowedFilePresent = fs.existsSync(join(workspaceDir, "allowed-tool.flag"));
         t1AllowedTokenSeen = lastUser.includes(FILE_TOKEN);
         t1McpToolExposed = rec.toolNames.includes("mcp__elicitproof__confirm_consent");
         if (t1McpToolExposed) {
@@ -1299,9 +1253,9 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
       }
     };
 
-    const launchRes = await station.mcp.callTool("conn_thread_launch", {
+    const launchRes = await connServer.mcp.callTool("conn_thread_launch", {
       projectId: projectIdFor(folderPath),
-      title: "Station Claude Proof",
+      title: "Conn Server Claude Proof",
       message: "Run denied command, allowed command, MCP consent elicitation, and reply.",
       modelSelection: selectionFor(target.model, target.first),
       runtimeMode: "approval-required",
@@ -1318,10 +1272,10 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     let elicitationPromptMatched = false;
 
     // 1. Decline blocked Bash tool
-    const pending1 = await waitPendingRequest(station.rpc, threadId, answeredIds, run1Id);
+    const pending1 = await waitPendingRequest(connServer.rpc, threadId, answeredIds, run1Id);
     if (pending1.request) {
       answeredIds.add(pending1.request.id);
-      const resp1 = await station.rpc("orchestration.dispatchCommand", {
+      const resp1 = await connServer.rpc("orchestration.dispatchCommand", {
         type: "runtime-request.respond", commandId: "cmd-deny-1", threadId, requestId: pending1.request.id, decision: "decline",
       });
       assert.equal(resp1?._tag, "Success", "decline runtimeRequest failed");
@@ -1329,10 +1283,10 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
 
     // 2. Accept allowed Bash tool
     if (!pending1.terminalStatus) {
-      const pending2 = await waitPendingRequest(station.rpc, threadId, answeredIds, run1Id);
+      const pending2 = await waitPendingRequest(connServer.rpc, threadId, answeredIds, run1Id);
       if (pending2.request) {
         answeredIds.add(pending2.request.id);
-        const resp2 = await station.rpc("orchestration.dispatchCommand", {
+        const resp2 = await connServer.rpc("orchestration.dispatchCommand", {
           type: "runtime-request.respond", commandId: "cmd-accept-2", threadId, requestId: pending2.request.id, decision: "accept",
         });
         assert.equal(resp2?._tag, "Success", "accept runtimeRequest failed");
@@ -1341,17 +1295,17 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
       // 3. Handle MCP tool permission (if prompted) and MCP consent elicitation approval card
       if (!pending2.terminalStatus) {
         for (let i = 0; i < 3 && !sawElicitationRequest; i++) {
-          const pending = await waitPendingRequest(station.rpc, threadId, answeredIds, run1Id);
+          const pending = await waitPendingRequest(connServer.rpc, threadId, answeredIds, run1Id);
           if (!pending.request) break;
           answeredIds.add(pending.request.id);
           if (pending.request.kind === "mcp-elicitation") {
-            const proj = (await station.rpc("orchestration.getThreadProjection", { threadId })).value;
+            const proj = (await connServer.rpc("orchestration.getThreadProjection", { threadId })).value;
             const item = listEntities(proj, "turnItems").find((it) => it.requestId === pending.request.id);
             sawElicitationRequest = true;
             elicitationPromptPresent = typeof item?.prompt === "string" && item.prompt.length > 0;
             elicitationPromptMatched = item?.prompt === ELICIT_PROMPT;
           }
-          const resp = await station.rpc("orchestration.dispatchCommand", {
+          const resp = await connServer.rpc("orchestration.dispatchCommand", {
             type: "runtime-request.respond", commandId: `cmd-mcp-${i}`, threadId, requestId: pending.request.id, decision: "accept",
           });
           assert.equal(resp?._tag, "Success", "accept MCP/elicitation runtimeRequest failed");
@@ -1359,7 +1313,7 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
       }
     }
 
-    const wait1 = await station.mcp.callTool("conn_thread_wait", { threadId, runId: run1Id, timeoutMs: 30000 });
+    const wait1 = await connServer.mcp.callTool("conn_thread_wait", { threadId, runId: run1Id, timeoutMs: 30000 });
     if (serverFailure) throw serverFailure;
     assert.equal(wait1.result?.isError, false, "wait1 failed");
     assert.ok(t1FirstReq, "missing Turn 1 HTTP request");
@@ -1373,7 +1327,7 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
 
     // === Turn 2: configure the second effort (low) and send follow-up on same live session ===
     activeContext.scenario = "turn2";
-    const cfgRes = await station.mcp.callTool("conn_thread_configure", {
+    const cfgRes = await connServer.mcp.callTool("conn_thread_configure", {
       threadId,
       modelSelection: selectionFor(target.model, target.second),
     });
@@ -1384,12 +1338,12 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
       t2Req = rec;
       await sendStreamedTextSse(res, body.model, [TURN2_ANSWER], "msg_st_2");
     };
-    const send2 = await station.mcp.callTool("conn_thread_send", {
+    const send2 = await connServer.mcp.callTool("conn_thread_send", {
       threadId, message: "Follow up at low effort.", clientRequestId: "claude-proof-send-2",
     });
     assert.equal(send2.result?.isError, false, "send2 failed");
     const run2Id = send2.result.structuredContent.runId;
-    const wait2 = await station.mcp.callTool("conn_thread_wait", { threadId, runId: run2Id, timeoutMs: 30000 });
+    const wait2 = await connServer.mcp.callTool("conn_thread_wait", { threadId, runId: run2Id, timeoutMs: 30000 });
     if (serverFailure) throw serverFailure;
     assert.equal(wait2.result?.isError, false, "wait2 failed");
     assert.ok(t2Req, "missing Turn 2 HTTP request");
@@ -1397,9 +1351,9 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
 
     // === Turn 3: interrupt mid-stream ===
     activeContext.scenario = "turn3";
-    let t3Started;
-    const t3Ready = new Promise((r) => { t3Started = r; });
-    let t3Release = null;
+    let upstreamStarted;
+    const upstreamReady = new Promise((r) => { upstreamStarted = r; });
+    let upstreamRelease = null;
     activeHandler = async (req, res, body) => {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       res.write(sseChunk("message_start", {
@@ -1407,54 +1361,54 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
         message: { id: "msg_st_3", type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 180, output_tokens: 1 } },
       }));
       res.write(sseChunk("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }));
-      res.write(sseChunk("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "PARTIAL_STATION_STREAM" } }));
-      t3Started();
-      await new Promise((r) => { t3Release = r; req.on("close", r); });
+      res.write(sseChunk("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "PARTIAL_CONN_SERVER_STREAM" } }));
+      upstreamStarted();
+      await new Promise((r) => { upstreamRelease = r; req.on("close", r); });
       try { res.end(); } catch {}
     };
-    const send3 = await station.mcp.callTool("conn_thread_send", {
+    const send3 = await connServer.mcp.callTool("conn_thread_send", {
       threadId, message: "Stream until interrupted.", clientRequestId: "claude-proof-send-3",
     });
     assert.equal(send3.result?.isError, false, "send3 failed");
     const run3Id = send3.result.structuredContent.runId;
-    await t3Ready;
+    await upstreamReady;
     await sleep(250);
-    const intrRes = await station.mcp.callTool("conn_thread_interrupt", { threadId, runId: run3Id });
+    const intrRes = await connServer.mcp.callTool("conn_thread_interrupt", { threadId, runId: run3Id });
     assert.equal(intrRes.result?.isError, false, "conn_thread_interrupt failed");
-    const wait3 = await station.mcp.callTool("conn_thread_wait", { threadId, runId: run3Id, timeoutMs: 30000 });
-    t3Release?.();
+    const wait3 = await connServer.mcp.callTool("conn_thread_wait", { threadId, runId: run3Id, timeoutMs: 30000 });
+    upstreamRelease?.();
     if (serverFailure) throw serverFailure;
     assert.equal(wait3.result?.isError, false, "wait3 failed");
     const turn3Status = wait3.result.structuredContent?.status ?? wait3.result.structuredContent?.run?.status ?? null;
 
     activeContext.scenario = "shutdown-session1";
-    await station.stop();
-    station = null;
+    await connServer.stop();
+    connServer = null;
 
-    // === SESSION 2: Restart Station + shared sdk-host on SAME stateDir, verify cold --resume ===
+    // === SESSION 2: Restart Conn Server + shared sdk-host on SAME stateDir, verify cold --resume ===
     activeContext.scenario = "turn4";
-    station = await startStation();
+    connServer = await startConnServer();
     let t4Req = null;
     activeHandler = async (_req, res, body, rec) => {
       t4Req = rec;
       await sendStreamedTextSse(res, body.model, [TURN4_ANSWER], "msg_st_4");
     };
-    const send4 = await station.mcp.callTool("conn_thread_send", {
-      threadId, message: "Resume after Station restart.", clientRequestId: "claude-proof-send-4",
+    const send4 = await connServer.mcp.callTool("conn_thread_send", {
+      threadId, message: "Resume after Conn Server restart.", clientRequestId: "claude-proof-send-4",
     });
     assert.equal(send4.result?.isError, false, "send4 failed");
     const run4Id = send4.result.structuredContent.runId;
-    const wait4 = await station.mcp.callTool("conn_thread_wait", { threadId, runId: run4Id, timeoutMs: 30000 });
+    const wait4 = await connServer.mcp.callTool("conn_thread_wait", { threadId, runId: run4Id, timeoutMs: 30000 });
     if (serverFailure) throw serverFailure;
     assert.equal(wait4.result?.isError, false, "wait4 failed");
     assert.ok(t4Req, "missing Turn 4 HTTP request");
     const id4 = assertTreeAndTrace(t4Req.tree);
-    const read4 = (await station.mcp.callTool("conn_thread_read", { threadId })).result.structuredContent;
+    const read4 = (await connServer.mcp.callTool("conn_thread_read", { threadId })).result.structuredContent;
     const turn4ReadPresent = JSON.stringify(read4).includes(TURN4_ANSWER);
 
     activeContext.scenario = "shutdown-session2";
-    await station.stop();
-    station = null;
+    await connServer.stop();
+    connServer = null;
 
     // === Audit engine.sqlite for streaming snapshot & single terminal outcomes ===
     activeContext.scenario = "sqlite-audit";
@@ -1468,23 +1422,23 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
       db.close();
     }
 
-    // === Model mode: the list Station offers, from the CLI and SDK under test ===
+    // === Model mode: the list Conn Server offers, from the CLI and SDK under test ===
     let listingFindings = [];
     if (listing) {
       activeContext.scenario = "listing";
       // The probe initializes the CLI only. A turn request here would be a defect.
       activeHandler = null;
       fs.rmSync(join(stateDir, "model-manifest.json"));
-      station = await startStation({ CONN_CLAUDE_STATUS_PROBE: "on" });
-      const refreshed = await station.rpc("server.refreshProviders", {});
+      connServer = await startConnServer({ CONN_CLAUDE_STATUS_PROBE: "on" });
+      const refreshed = await connServer.rpc("server.refreshProviders", {});
       assert.equal(refreshed?._tag, "Success", "server.refreshProviders failed");
-      const config = await station.rpc("server.getConfig", {});
+      const config = await connServer.rpc("server.getConfig", {});
       assert.equal(config?._tag, "Success", "server.getConfig failed");
       const entry = (config.value?.providers ?? []).find((p) => p.instanceId === "claudeProof");
       assert.equal(entry?.version, cliPkg.version, "status probe did not run the CLI under test");
       listingFindings = evaluateListing(entry, listing);
-      await station.stop();
-      station = null;
+      await connServer.stop();
+      connServer = null;
     }
 
     const findings = [
@@ -1548,7 +1502,7 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     );
     return { ok: true, cli: cliPkg.version, sdk: sdkPkg.version, findings: [] };
   } finally {
-    if (station) await station.stop().catch(() => {});
+    if (connServer) await connServer.stop().catch(() => {});
     apiServer.close();
     fs.rmSync(pairDir, { recursive: true, force: true });
   }
@@ -1558,50 +1512,23 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
 
 async function runSelfTest() {
   activeContext.pair = "self-test";
-  activeContext.scenario = "observations";
+  activeContext.scenario = "releases";
   const env = sealedRunEnv(root, { PATH: "/bin", TMPDIR: root });
 
-  // 1. Observation parsing negative controls (including single-side state updates)
-  const validCli = {
-    last_good: {
-      version: "2.1.337",
-      url: "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.337.tgz",
-      integrity: "sha256:" + "a".repeat(64),
-    },
-    seen: {
-      version: "2.1.346",
-      url: "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.346.tgz",
-      integrity: "sha512-" + Buffer.alloc(64, 1).toString("base64"),
-    },
-  };
-  const validSdk = {
-    last_good: {
-      version: "0.3.321",
-      url: "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.3.321.tgz",
-      integrity: "sha512-" + Buffer.alloc(64, 2).toString("base64"),
-    },
-    seen: {
-      version: "0.3.346",
-      url: "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.3.346.tgz",
-      integrity: "sha512-" + Buffer.alloc(64, 3).toString("base64"),
-    },
-  };
-  const linux = { "claude-code": validCli, "claude-agent-sdk": validSdk };
-  const checksum = createHash("sha256").update(JSON.stringify(linux)).digest("hex");
-  parseStateDocument({ linux_x86_64: linux, checksum });
-  assert.throws(() => parseStateDocument({ linux_x86_64: linux, checksum: "0".repeat(64) }), /checksum mismatch/);
-  assert.throws(() => validatePinnedRelease("claude-code", {
-    version: "2.1.346",
-    url: "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/latest",
-    integrity: "sha256:" + "a".repeat(64),
-  }), /exact pinned official tarball/);
-  assert.throws(() => validatePinnedRelease("claude-agent-sdk", {
-    version: "latest",
-    url: "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-latest.tgz",
-    integrity: "sha256:" + "a".repeat(64),
-  }), /exact semver/);
+  // 1. Release parsing negative controls (including single-side updates)
+  const sri = (byte) => `sha512-${Buffer.alloc(64, byte).toString("base64")}`;
+  const cliPin = ["2.1.337", `sha256:${"a".repeat(64)}`];
+  const sdkPin = ["0.3.321", sri(2)];
+  const both = parseReleases([...cliPin, "2.1.346", sri(1), ...sdkPin, "0.3.346", sri(3)]);
+  assert.equal(both.split("\n").length, 4);
+  assert.ok(both.includes(`cli-candidate\t2.1.346\t${sri(1)}\t`
+    + "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.346.tgz"));
+  parseReleases([...cliPin, "2.1.346", sri(1), ...sdkPin, ...sdkPin]);
+  assert.throws(() => parseReleases([...cliPin, ...cliPin, ...sdkPin, ...sdkPin]), /at least one of/);
+  assert.throws(() => parseReleases([...cliPin, "latest", sri(1), ...sdkPin, ...sdkPin]), /exact semver/);
+  assert.throws(() => parseReleases([...cliPin, "2.1.346", "sha512-short", ...sdkPin, ...sdkPin]), /SRI length/);
   assert.throws(() => parseIntegritySpec("md5-deadbeef"), /unsupported integrity/);
-  console.log("Rejected tampered state checksum, moving latest URLs and malformed integrity specs");
+  console.log("Rejected unchanged pairs, moving versions and malformed integrity specs");
 
   // 2. Archive, deduplication across digest formats, and changed-bytes-at-same-version controls
   activeContext.scenario = "archives-and-dedup";
@@ -1971,9 +1898,9 @@ async function main() {
   activeContext.scenario = "unpack-and-verify";
   if (modelMode) return runModelMode();
   const env = sealedRunEnv(root, { PATH: "/bin", TMPDIR: root });
-  const stationBin = fs.realpathSync(resolve(rawArgs[0]));
-  const stationHash = await digestFile(stationBin, "sha256", "hex");
-  console.log(`Station ${stationBin} sha256=${stationHash}`);
+  const connServerBin = fs.realpathSync(resolve(rawArgs[0]));
+  const connServerHash = await digestFile(connServerBin, "sha256", "hex");
+  console.log(`Conn Server ${connServerBin} sha256=${connServerHash}`);
 
   const cliPair = await resolvePackagePair(
     "CLI",
@@ -1989,7 +1916,7 @@ async function main() {
     unpackSdk,
     env,
   );
-  await runMatrix(stationBin, stationHash, buildMatrix(cliPair, sdkPair));
+  await runMatrix(connServerBin, connServerHash, buildMatrix(cliPair, sdkPair));
 }
 
 // One verified CLI and SDK. The model and its levels vary, so there is no control release.
@@ -1997,17 +1924,17 @@ async function runModelMode() {
   const target = parseModelTarget(rawArgs[1], rawArgs[2], rawArgs[3]);
   const [bin, cliVersion, cliIntegrity, cliArchive, sdkVersion, sdkIntegrity, sdkArchive] = rawArgs.slice(4);
   const env = sealedRunEnv(root, { PATH: "/bin", TMPDIR: root });
-  const stationBin = fs.realpathSync(resolve(bin));
-  const stationHash = await digestFile(stationBin, "sha256", "hex");
-  console.log(`Station ${stationBin} sha256=${stationHash}`);
+  const connServerBin = fs.realpathSync(resolve(bin));
+  const connServerHash = await digestFile(connServerBin, "sha256", "hex");
+  console.log(`Conn Server ${connServerBin} sha256=${connServerHash}`);
   const cliPkg = await unpackCli("pinned", cliVersion, cliIntegrity, cliArchive, env);
   const sdkPkg = await unpackSdk("pinned", sdkVersion, sdkIntegrity, sdkArchive, env);
-  await runMatrix(stationBin, stationHash, modelRuns(target).map((run, index) => ({
+  await runMatrix(connServerBin, connServerHash, modelRuns(target).map((run, index) => ({
     cliPkg, sdkPkg, otherCli: null, otherSdk: null, target: run, listing: index === 0 ? target : null,
   })));
 }
 
-async function runMatrix(stationBin, stationHash, matrix) {
+async function runMatrix(connServerBin, connServerHash, matrix) {
   const results = [];
   for (const { cliPkg, sdkPkg, otherCli, otherSdk, target, listing } of matrix) {
     const deadline = setTimeout(() => {
@@ -2015,7 +1942,7 @@ async function runMatrix(stationBin, stationHash, matrix) {
       process.exit(2);
     }, 120000);
     try {
-      results.push(await runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherSdk, target, listing));
+      results.push(await runPair(connServerBin, connServerHash, cliPkg, sdkPkg, otherCli, otherSdk, target, listing));
     } finally {
       clearTimeout(deadline);
     }
@@ -2037,7 +1964,7 @@ async function runMatrix(stationBin, stationHash, matrix) {
 try {
   await main();
 } catch (error) {
-  // Never print CLI output, credentials, request bodies, Station logs or raw vendor data.
+  // Never print CLI output, credentials, request bodies, Conn Server logs or raw vendor data.
   const label = error instanceof assert.AssertionError && !error.generatedMessage
     ? sanitizeReason(error.message)
     : (error?.name ?? "Error");

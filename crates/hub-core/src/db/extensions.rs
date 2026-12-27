@@ -41,7 +41,7 @@ pub async fn set(slug: &str, enabled: bool) -> Result<()> {
     Ok(())
 }
 
-/// The switches on the Gateway's database, for the registry's rules.
+/// The switches on the Hub's database, for the registry's rules.
 pub struct Store;
 
 impl Switches for Store {

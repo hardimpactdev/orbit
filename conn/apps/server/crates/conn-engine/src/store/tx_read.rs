@@ -7,7 +7,7 @@ use super::{StoreResult, Tx, entities, err, json_rows, parse, thread};
 
 /// [`Tx::checkpoint_capture_folder`].
 pub(crate) enum CaptureFolder {
-    /// No capture event: the checkpoint came from the T3 server's import.
+    /// No capture event: the checkpoint came from the upstream server's import.
     Imported,
     /// Captured here, before any event recorded the scope's folder.
     Unknown,
@@ -15,8 +15,8 @@ pub(crate) enum CaptureFolder {
 }
 
 impl Tx<'_> {
-    /// The ordinal of a thread's next run: one above its highest. A thread imported from T3
-    /// can have gaps (T3 moves a queued run past newer ones when it starts it), so the count
+    /// The ordinal of a thread's next run: one above its highest. A thread imported from upstream
+    /// can have gaps (upstream moves a queued run past newer ones when it starts it), so the count
     /// of runs would give an ordinal already taken. A thread the sweep cleaned has no runs left;
     /// its `legacy_cleanup` row keeps the highest, so `run:<thread>:1` is never given twice.
     pub(crate) fn next_run_ordinal(&self, thread_id: &str) -> StoreResult<u64> {
@@ -86,7 +86,7 @@ impl Tx<'_> {
     }
 
     /// Whether the thread's log holds a `checkpoint-scope.created`. A scope imported from the
-    /// T3 server has its row but none.
+    /// Upstream server has its row but none.
     pub(crate) fn has_scope_event(&self, thread_id: &str) -> StoreResult<bool> {
         self.tx
             .query_row(

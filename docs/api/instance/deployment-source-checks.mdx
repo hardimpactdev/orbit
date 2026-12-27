@@ -8,7 +8,7 @@ description: "Read the Required merge check runs on a commit for a production In
 Reads the check runs matching a production Instance's configured `merge_check` gate on a commit through the stored [GitHub App](/concepts/github-app). The automatic deployment tick uses the same check to decide whether a commit is green. Contacts no node and starts no Operation.
 
 ```sh
-curl  "https://gateway.example/api/v1/instances/14/deployment-source/checks?commit=2222222222222222222222222222222222222222"
+curl  "https://hub.example/api/v1/instances/14/deployment-source/checks?commit=2222222222222222222222222222222222222222"
 ```
 
 ## Query parameters
@@ -25,7 +25,7 @@ Unknown query parameters are rejected with `422`.
 - **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
 - **No gate configured**: When `auto_deploy.merge_check` is `null`, returns HTTP `200 OK` immediately with `{"gate": null, "checks": []}` (without a `state` field) and makes no GitHub API call.
 - **GitHub App requirement**: Reading a configured `merge_check` requires `source_access: "github_app"` on a `github.com/` repository, a stored GitHub App with a usable private key, and an installation of that App on the repository (`409 instance.auto_deploy_gate_unreadable`). Unlike `head` and `commits`, check runs are never read anonymously.
-- **Evaluation**: The Gateway mints a repository-scoped `checks: read` installation token, pages through every check run matching `merge_check` on `commit`, and returns `gate`, `state`, and `checks` (`name`, `status`, `conclusion`, `head_sha`, `app_slug`, `url`):
+- **Evaluation**: The Hub mints a repository-scoped `checks: read` installation token, pages through every check run matching `merge_check` on `commit`, and returns `gate`, `state`, and `checks` (`name`, `status`, `conclusion`, `head_sha`, `app_slug`, `url`):
   - `passed`: At least one run exists, and every matching run came from `github-actions` on that exact `commit` with `status: "completed"` and `conclusion: "success"`.
   - `pending`: Every matching run came from `github-actions` on that exact `commit`, and at least one is not yet `completed`.
   - `missing`: No run of that name exists on `commit` yet. Automatic deployment treats `missing` as `pending`.

@@ -1205,9 +1205,7 @@ async fn operation_count() -> usize {
 }
 
 #[laravel::test(app = relocation_app::<false, false>)]
-async fn hub_gateway_relocate_is_refused_with_or_without_force_before_any_operation(
-    app: Application,
-) {
+async fn hub_relocate_is_refused_with_or_without_force_before_any_operation(app: Application) {
     let state = state(&app).await;
     let agent = state.bus.agent().unwrap();
     relocation_node(agent, "source", "10.0.0.10", "gateway").await;
@@ -1244,7 +1242,7 @@ async fn hub_gateway_relocate_is_refused_with_or_without_force_before_any_operat
 }
 
 #[laravel::test(app = relocation_app::<false, false>)]
-async fn an_admitted_gateway_relocate_resumes_after_restart(app: Application) {
+async fn an_admitted_hub_relocate_resumes_after_restart(app: Application) {
     use crate::locks::{Key, ResourceKind};
     use orbit_proto::action;
 
@@ -1252,7 +1250,7 @@ async fn an_admitted_gateway_relocate_resumes_after_restart(app: Application) {
     let agent = state.bus.agent().unwrap();
     relocation_node(agent, "source", "10.0.0.10", "gateway").await;
     relocation_node(agent, "target", "10.0.0.11", "").await;
-    // Admitted before Hub moves were refused, and left running by the Gateway that stopped.
+    // Admitted before Hub moves were refused, and left running by the Hub that stopped.
     let op = crate::operations::record(
         "target",
         crate::operations::relocate::KIND,
@@ -1268,7 +1266,7 @@ async fn an_admitted_gateway_relocate_resumes_after_restart(app: Application) {
         agent.wait_for_held_receipt(),
     )
     .await
-    .expect("the restarted Gateway resumes the admitted gateway relocation");
+    .expect("the restarted Hub resumes the admitted Hub relocation");
     for node in ["source", "target"] {
         assert!(state.locks.held(&Key::new(ResourceKind::Node, node)));
     }

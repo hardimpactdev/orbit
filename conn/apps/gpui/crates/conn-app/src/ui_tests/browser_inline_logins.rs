@@ -11,7 +11,7 @@ use crate::panels::BrowserPanelHandle;
 type Page = gpui_kit::WeakEntity<BrowserPanelHandle>;
 
 /// The mounted app with a browser tab on `url`.
-fn open_page(cx: &mut TestAppContext, url: &str) -> (AnyWindowHandle, Entity<ConnApp>, Page) {
+fn open_page(cx: &mut TestAppContext, url: &str) -> (AnyWindowHandle, Entity<ConnMacApp>, Page) {
     // The Vault lookup runs on a Tokio thread and comes back to the panel.
     cx.executor().allow_parking();
     let (window, app) = mount_two_thread_app(cx);

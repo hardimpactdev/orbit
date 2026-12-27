@@ -2,7 +2,7 @@
 //! (`POST /instances/{instance}/environment/sync`), at Orbit's paths.
 //!
 //! A production Instance syncs through its live release (`env.sync`, Orbit's production `env:sync`): the release gets
-//! the `.env` the Gateway renders, its configuration cache again and a web server reload, and its running Processes
+//! the `.env` the Hub renders, its configuration cache again and a web server reload, and its running Processes
 //! that restart on deploy restart. `env:update` of a production Instance stores the value and starts that sync; before
 //! the first release the sync contacts no node and answers `release: pending`, and the first release renders the value.
 //!

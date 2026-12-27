@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end UI flow test suite for a live Commander (`Conn Dev.app` or `Conn.app`) window.
+"""End-to-end UI flow test suite for a live Conn (`Conn Dev.app` or `Conn.app`) window.
 
 Drives real GPUI mouse clicks, right-clicks, hover paths, keystrokes, text input,
 file attachment uploads, and CEF DOM actions over the `--features automation`
@@ -189,7 +189,7 @@ def flow_database_panel_click_and_vault(client: AutomationClient) -> None:
     time.sleep(0.5)
     if not ALLOW_NO_VAULT:
         refused = client.call({"cmd": "query", "label": "Vault refused"})
-        assert_eq(refused["matches"], [], "signed Commander bundle should not be refused by Vault")
+        assert_eq(refused["matches"], [], "signed Conn bundle should not be refused by Vault")
     client.call({"cmd": "press", "key": "escape"})
 
 

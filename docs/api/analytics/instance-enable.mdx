@@ -15,8 +15,8 @@ Orbit picks the tracked domain:
 - **Existing binding**: An Instance that already tracks a domain keeps it. To track another domain, run [`instance:analytics:disable`](/api/analytics/instance-disable) first. Plausible keeps the old site's history.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/instances/12/analytics"
-curl -s -X POST "$GATEWAY/api/v1/instances/12/analytics" \
+curl -s -X POST "$HUB/api/v1/instances/12/analytics"
+curl -s -X POST "$HUB/api/v1/instances/12/analytics" \
   -H 'Content-Type: application/json' -d '{"domain": "nckrtl.prod"}'
 ```
 

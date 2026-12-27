@@ -1,6 +1,6 @@
 # Schedule transport
 
-The Gateway sends sealed Schedule mutation orders to `<prefix>.agent.<node>.orders`. The agent journals the result and publishes a receipt. The order parser validates known fields and accepts additive fields.
+The Hub sends sealed Schedule mutation orders to `<prefix>.agent.<node>.orders`. The agent journals the result and publishes a receipt. The order parser validates known fields and accepts additive fields.
 
 ## Shared values
 
@@ -10,11 +10,11 @@ The Gateway sends sealed Schedule mutation orders to `<prefix>.agent.<node>.orde
 | `schedule_id` | string | Lower-case UUID, version 1 to 5 (Orbit's Schedule ids). |
 | `working_directory` | string | Absolute, inside `/srv/workspace`, no `..`. Orbit's rule: the application folder for a Laravel source, else the workspace. |
 | `calendar` | string | systemd `OnCalendar`, 1 to 255 printable ASCII; checked in the container with `systemd-analyze calendar`. |
-| `command` | string | Secret. 1 to 4,096 bytes, no NUL, CR or LF. The Gateway stores it encrypted. Keep it out of Operation records, events, and logs. |
+| `command` | string | Secret. 1 to 4,096 bytes, no NUL, CR or LF. The Hub stores it encrypted. Keep it out of Operation records, events, and logs. |
 | `timeout_seconds` | u32 | 1 to 86,400. |
 | `desired` | string | `enabled` or `disabled`. |
 
-The agent fixes the run account (`www-data`, home `/var/www`, `/bin/bash` as a login shell) and `PATH` (`roles::instances::path`), as it does for the Instance's Processes. The Gateway does not send them.
+The agent fixes the run account (`www-data`, home `/var/www`, `/bin/bash` as a login shell) and `PATH` (`roles::instances::path`), as it does for the Instance's Processes. The Hub does not send them.
 
 ## Actions
 
@@ -31,7 +31,7 @@ The agent fixes the run account (`www-data`, home `/var/www`, `/bin/bash` as a l
 
 ## Logs
 
-`schedule.logs` uses Core NATS request/reply on `<prefix>.agent.<node>.rpc`. The sealed request carries the Instance, Schedule, line limit, and redaction values. The agent reads through the Incus exec socket and redacts the output before replying. The Gateway also redacts the response. A reply contains `unit`, `output`, and `truncated`. Entries are newest first, at most 1,000 entries and 1 MiB.
+`schedule.logs` uses Core NATS request/reply on `<prefix>.agent.<node>.rpc`. The sealed request carries the Instance, Schedule, line limit, and redaction values. The agent reads through the Incus exec socket and redacts the output before replying. The Hub also redacts the response. A reply contains `unit`, `output`, and `truncated`. Entries are newest first, at most 1,000 entries and 1 MiB.
 
 ## Hook in `instance.create`
 
@@ -47,6 +47,6 @@ During `instance.create`, after the container starts:
 
 The service's `ExecStopPost` writes a run record under `/var/lib/<prefix>/schedule-runs`. A systemd path unit starts the reporter when records arrive or the agent recreates its socket. The reporter holds each record until the agent acknowledges it over the mounted Unix socket.
 
-The agent identifies the Instance from the caller's cgroup and writes the record to its durable queue. It sends a `ScheduleRun` request on `<prefix>.agent.<node>.schedule_runs` and removes the queued record after the Gateway commits and acknowledges it. Delivery wakes when the queue gets a record or the agent starts. A failed delivery retries with backoff.
+The agent identifies the Instance from the caller's cgroup and writes the record to its durable queue. It sends a `ScheduleRun` request on `<prefix>.agent.<node>.schedule_runs` and removes the queued record after the Hub commits and acknowledges it. Delivery wakes when the queue gets a record or the agent starts. A failed delivery retries with backoff.
 
 When a release stops, the agent collects remaining records through the Incus file API. One query reads the affected timers from the live release. A report without an observation preserves the stored timer state.

@@ -5,10 +5,10 @@ openapi: "/openapi.json POST /api/v1/annotations/resolve-target"
 description: "Resolve a captured origin, native app or Conn panel to the Project, and Instance, the caller may annotate."
 ---
 
-Before a capture surface creates a Hub annotation, it asks which Orbit Project, and which Instance when there is one, the capture belongs to. Chrome, through Annotator, and Commander Browser send the page's canonical HTTPS origin. A native app capture sends the app's bundle ID. A registered Conn panel sends its panel ID. The Gateway answers from its records with one typed outcome. Only `resolved` names a target.
+Before a capture surface creates a Hub annotation, it asks which Orbit Project, and which Instance when there is one, the capture belongs to. Chrome, through Annotator, and Conn's browser send the page's canonical HTTPS origin. A native app capture sends the app's bundle ID. A registered Conn panel sends its panel ID. The Hub answers from its records with one typed outcome. Only `resolved` names a target.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/annotations/resolve-target" \
+curl -s -X POST "$HUB/api/v1/annotations/resolve-target" \
   -H 'Content-Type: application/json' \
   -d '{"origin":"https://ludix.test","surface":"chrome"}'
 ```
@@ -20,7 +20,7 @@ curl -s -X POST "$GATEWAY/api/v1/annotations/resolve-target" \
 A native app capture, and the Project-only answer when the Project declares the bundle ID:
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/annotations/resolve-target" \
+curl -s -X POST "$HUB/api/v1/annotations/resolve-target" \
   -H 'Content-Type: application/json' \
   -d '{"app_bundle_id":"com.acme.desk","surface":"native_app"}'
 ```
@@ -41,9 +41,9 @@ This operation is HTTP only. No MCP tool offers it.
 - **Native app**: `app_bundle_id` is lowercased and matched exactly against the Projects' `app_bundle_ids`. One declaring Project resolves with `route` `app_bundle_id`.
 - **Registered panel**: `panel_id` must name an enabled Orbit panel in the Conn profile the calling node is bound to now. A built-in, disabled, removed or unknown panel, an unbound node and a disabled conn extension answer `unresolved`. The panel's `orbitProject` slug names its Project, which resolves with `route` `panel`. A slug that names no Project answers `unresolved`. An `orbitProjectId` that names another Project than the slug answers `ambiguous`.
 - **Project-only targets**: External-domain, bundle-ID and panel targets name the Project alone. Their `instance_id` is `null`, even when the Project has Instances.
-- **No guessing**: The Gateway never matches a suffix, a wildcard, a parent domain or an Instance name. The Instance's own `domain` field never matches without its Route. When two Projects declare the same external domain or bundle ID, the answer is `ambiguous`. The Gateway never picks one.
+- **No guessing**: The Hub never matches a suffix, a wildcard, a parent domain or an Instance name. The Instance's own `domain` field never matches without its Route. When two Projects declare the same external domain or bundle ID, the answer is `ambiguous`. The Hub never picks one.
 - **Running changes**: A running Route Operation can change a matched Route or move a Route onto a matched host. Either answers `ambiguous`.
-- **One transaction**: The lookup, the caller's access to the Project and, for an Instance, its own scope are read in one transaction. Ambiguity is decided before any access check. The Instance's scope needs grants to its node, and to its worker node when it has one, or Gateway authority. A Project-only target needs access to the Project: a grant to a node that hosts one of its Instances or its own node, or Gateway authority.
+- **One transaction**: The lookup, the caller's access to the Project and, for an Instance, its own scope are read in one transaction. Ambiguity is decided before any access check. The Instance's scope needs grants to its node, and to its worker node when it has one, or Hub authority. A Project-only target needs access to the Project: a grant to a node that hosts one of its Instances or its own node, or Hub authority.
 - **Requests never grant access**: `surface`, `app_bundle_id`, `panel_id` and `expected_target` never grant access. The caller's own grants decide.
 - **Stale bindings**: `stale` comes only after the caller may read the resolved target and that target differs from `expected_target`. An `expected_target` without `instance_id` compares the Project alone. An `expected_target` with an `instance_id` differs from a Project-only target. An unauthorized caller gets `unauthorized`, never `stale`.
 - **Nothing leaks**: `unresolved`, `ambiguous`, `stale` and `unauthorized` carry only `outcome`. They give no Project or Instance ID, upstream, Route or candidate list.

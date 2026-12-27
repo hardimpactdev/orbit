@@ -235,7 +235,7 @@ fn verified_claims<T: serde::de::DeserializeOwned, S: serde::de::DeserializeOwne
     serde_json::from_value(value).map_err(|_| Rejection::Malformed)
 }
 
-/// The guest port Remote Control listens on. Technician forwards the Instance's reserved Remote Control host port to it
+/// The guest port Remote Control listens on. Orbit Agent forwards the Instance's reserved Remote Control host port to it
 /// and publishes that host port on its private route, as it does Conn Server's.
 pub const GUEST_PORT: u16 = 3780;
 

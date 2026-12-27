@@ -494,7 +494,7 @@ mod tests {
             .collect()
     }
 
-    /// The T3 server lists a full-catalog driver's current models and leaves the legacy ones
+    /// The upstream server lists a full-catalog driver's current models and leaves the legacy ones
     /// out, counted in `omittedModels`.
     #[test]
     fn legacy_models_are_left_out_unless_searched() {

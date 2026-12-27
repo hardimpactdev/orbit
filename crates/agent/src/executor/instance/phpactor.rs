@@ -19,7 +19,7 @@ const HOME: &str = "/home/agent";
 const CACHE: &str = "/home/agent/.cache";
 const PRIORITY: &[&str] = &["/usr/bin/nice", "-n", "19", "/usr/bin/ionice", "-c", "3"];
 
-/// Source classification from the Gateway's Project type. A monorepo can have a PHP root or application.
+/// Source classification from the Hub's Project type. A monorepo can have a PHP root or application.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Policy {

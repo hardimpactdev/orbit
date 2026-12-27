@@ -1,4 +1,4 @@
-//! Project Document HTTP handlers, shared with the Gateway's MCP dispatcher.
+//! Project Document HTTP handlers, shared with the Hub's MCP dispatcher.
 
 use axum::{
     Extension, Json,

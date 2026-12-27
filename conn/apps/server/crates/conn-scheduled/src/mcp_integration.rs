@@ -295,7 +295,7 @@ fn ask_secret(
     })
 }
 
-/// T3 `sendToThread` refuses an archived thread (`ThreadManagementService.ts:872`), so a
+/// Upstream `sendToThread` refuses an archived thread (`ThreadManagementService.ts:872`), so a
 /// bound schedule records the failure and sends nothing, from Run now and from the timer.
 #[tokio::test(flavor = "current_thread")]
 async fn a_bound_schedule_never_sends_to_an_archived_thread() {

@@ -9,7 +9,7 @@ extension ThreadLink {
 }
 
 /// What the workspace tells the user about a task agent's link that does not open a
-/// conversation. None of these connected, woke or contacted a Station.
+/// conversation. None of these connected, woke or contacted a Conn Server.
 struct AgentLinkNotice: Equatable, Identifiable, Sendable {
     enum Kind: Equatable, Sendable {
         /// Hub kept only history: the task's record opens in the Tasks tab.

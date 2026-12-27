@@ -1,8 +1,8 @@
-//! Settings secrets in the T3 server's secret store (`apps/server/src/settingsSecrets.ts`,
+//! Settings secrets in the upstream server's secret store (`apps/server/src/settingsSecrets.ts`,
 //! `serverSettings.ts`): `settings.json` holds `••••••` where a secret is saved (a sensitive
 //! environment variable holds `""` and `valueRedacted: true`), and the value lives in
 //! `<state>/secrets/<name>.bin`. The names, when a value moves, and what a client sees follow
-//! the T3 server, so either server reads the other's state.
+//! the upstream server, so either server reads the other's state.
 //!
 //! Nothing here logs a value; errors name the secret, never its value.
 
@@ -12,8 +12,8 @@ use serde_json::{Map, Value, json};
 
 use super::SECRET_REDACTED;
 use super::generated::{
-    CLOUD_SPEECH, EAS_DEVICE_HOST, PROVIDER_CONFIG, SECRET_PROVIDER_KINDS, SIMLOCK_DEVICE_HOST,
-    SOURCE_CONTROL_HOST, TEXT_GENERATOR, USAGE_LIMIT_SOURCE,
+    CLOUD_SPEECH, PROVIDER_CONFIG, SECRET_PROVIDER_KINDS, SOURCE_CONTROL_HOST, TEXT_GENERATOR,
+    USAGE_LIMIT_SOURCE,
 };
 use conn_support::secret_store;
 
@@ -28,8 +28,6 @@ const NAME_PREFIXES: &[&str] = &[
     "source-control-",
     "usage-limit-source-",
     "text-generator-",
-    "device-host-",
-    "simlock-device-host-",
     "github-token-",
     "bitbucket-access-token",
     "bitbucket-api-token",
@@ -79,7 +77,7 @@ fn encode(text: &str) -> String {
 
 /// The secret store takes names of at most 200 bytes (`secret_store`). A longer slot name, as a
 /// 64-character instance id with a 128-character variable name gives, is stored under its
-/// first 100 characters and its SHA-256; every name that fits keeps its T3 form.
+/// first 100 characters and its SHA-256; every name that fits keeps its upstream form.
 fn bounded(name: String) -> String {
     const STORE_NAME_MAX: usize = 200;
     if name.len() <= STORE_NAME_MAX {
@@ -134,7 +132,7 @@ enum Visit<'a> {
 }
 
 /// Every field group and every provider environment, as `mapSecretFieldGroups` walks them,
-/// with the T3 server's store name for each slot.
+/// with the upstream server's store name for each slot.
 fn walk(settings: &mut Map<String, Value>, visit: &mut dyn FnMut(Visit<'_>)) {
     for (name, value) in settings.iter_mut() {
         match (name.as_str(), value) {
@@ -220,31 +218,6 @@ fn walk(settings: &mut Map<String, Value>, visit: &mut dyn FnMut(Visit<'_>)) {
                             format!(
                                 "text-generator-{}-{}{}",
                                 encode(id),
-                                encode(field),
-                                host_suffix(host)
-                            )
-                        }));
-                    }
-                }
-            }
-            (list @ ("easDeviceHosts" | "simlockDeviceHosts"), Value::Array(hosts)) => {
-                // Its own prefix: an EAS and a Simlock host may share an id.
-                let (fields_of, prefix) = if list == "easDeviceHosts" {
-                    (EAS_DEVICE_HOST, "device-host")
-                } else {
-                    (SIMLOCK_DEVICE_HOST, "simlock-device-host")
-                };
-                for fields in hosts.iter_mut() {
-                    if let Value::Object(fields) = fields {
-                        let id = fields
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
-                        visit(Visit::Group(fields, fields_of, &|field, host| {
-                            format!(
-                                "{prefix}-{}-{}{}",
-                                encode(&id),
                                 encode(field),
                                 host_suffix(host)
                             )
@@ -446,23 +419,6 @@ pub(super) fn without_redirected_secrets(
                     rebound(value, entry(section, id), secret, url);
                 }
             }
-        }
-    }
-    let previous_hosts: Vec<&Map<String, Value>> = current
-        .get("simlockDeviceHosts")
-        .and_then(Value::as_array)
-        .map(|hosts| hosts.iter().filter_map(Value::as_object).collect())
-        .unwrap_or_default();
-    if let Some(Value::Array(hosts)) = next.get_mut("simlockDeviceHosts") {
-        for host in hosts.iter_mut().filter_map(Value::as_object_mut) {
-            let Some(id) = host.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let previous = previous_hosts
-                .iter()
-                .find(|h| h.get("id").and_then(Value::as_str) == Some(id))
-                .copied();
-            rebound(host, previous, "agentToken", "gatewayUrl");
         }
     }
 }
@@ -755,6 +711,58 @@ impl Undo {
     }
 }
 
+/// The retired lists of cloud device hosts: the key, the field that held a secret and the start of
+/// that secret's store name.
+const RETIRED_DEVICE_HOSTS: [(&str, &str, &str); 2] = [
+    ("easDeviceHosts", "accessToken", "device-host"),
+    ("simlockDeviceHosts", "agentToken", "simlock-device-host"),
+];
+/// The other retired device settings, which held no secret.
+const RETIRED_DEVICE_KEYS: [&str; 5] = [
+    "deviceHosts",
+    "deviceOnboardingCompleted",
+    "enableAgentDeviceAccess",
+    "enableDeviceSupport",
+    "simlockDeviceHostsEnabled",
+];
+
+/// Drops the retired device settings from the file's settings, whatever they hold: which Macs
+/// agents may use is a setting of each Mac in Orbit. Returns the store names of the secrets the
+/// dropped hosts had, to remove once the file is written, or `None` when nothing was dropped.
+pub(super) fn drop_device_settings(settings: &mut Map<String, Value>) -> Option<Vec<String>> {
+    let mut dropped = false;
+    let mut names = Vec::new();
+    for (key, field, prefix) in RETIRED_DEVICE_HOSTS {
+        let Some(hosts) = settings.remove(key) else {
+            continue;
+        };
+        dropped = true;
+        for host in hosts.as_array().into_iter().flatten() {
+            if let Some(id) = host.get("id").and_then(Value::as_str) {
+                names.push(bounded(format!(
+                    "{prefix}-{}-{}",
+                    encode(id),
+                    encode(field)
+                )));
+            }
+        }
+    }
+    for key in RETIRED_DEVICE_KEYS {
+        dropped |= settings.remove(key).is_some();
+    }
+    if let Some(Value::Object(projects)) = settings.get_mut("projectSettingsOverrides") {
+        projects.retain(|_, project| {
+            let removed = project
+                .as_object_mut()
+                .is_some_and(|project| project.remove("enableAgentDeviceAccess").is_some());
+            dropped |= removed;
+            // An override that set nothing else is gone with it.
+            !(removed && project.as_object().is_some_and(Map::is_empty))
+        });
+    }
+    dropped.then_some(names)
+}
+
 /// Retired top-level source control objects (`LegacyProviderSettingsJson`); no client sees them.
 pub(super) const RETIRED_HOST_KEYS: [&str; 2] = ["github", "bitbucket"];
 
@@ -897,7 +905,7 @@ pub(super) fn move_inline(dir: &Path, settings: &mut Map<String, Value>) -> bool
 }
 
 /// `materializeSettingsSecrets`: the settings with each saved secret read from the store (a
-/// missing file reads as `""`). A variable keeps `valueRedacted` beside its value, as in T3.
+/// missing file reads as `""`). A variable keeps `valueRedacted` beside its value, as in upstream.
 pub(super) fn materialize(
     dir: &Path,
     settings: &Map<String, Value>,

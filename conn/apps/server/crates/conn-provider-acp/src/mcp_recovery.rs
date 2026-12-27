@@ -1,4 +1,4 @@
-//! Dropped Conn MCP tool results (T3 #41552, the ACP adapter's part). Antigravity 1.5.x may
+//! Dropped Conn MCP tool results (upstream #41552, the ACP adapter's part). Antigravity 1.5.x may
 //! complete a Conn MCP call with no output, or replace the output with a summary, although
 //! `/mcp` ran the tool: `send_to_user` then tells the model the text was shown while clients
 //! render nothing. `/mcp` keeps each call's compact result ([`McpToolResults`]); this takes it

@@ -1,8 +1,8 @@
-//! The standalone private DNS server (`orbit-dns`) build the Gateway hands the `dns` role owner.
+//! The standalone private DNS server (`orbit-dns`) build the Hub hands the `dns` role owner.
 //!
-//! The Gateway sends a [`DnsBinaryPin`] in `node.converge` params as `dns` when the node holds the `dns` role. The
-//! `url` is a short-lived download grant for the Gateway's own agent-asset route, bound to the node; the agent
-//! verifies the download against `sha256` before it stages the binary. The Gateway never hands out GitHub
+//! The Hub sends a [`DnsBinaryPin`] in `node.converge` params as `dns` when the node holds the `dns` role. The
+//! `url` is a short-lived download grant for the Hub's own agent-asset route, bound to the node; the agent
+//! verifies the download against `sha256` before it stages the binary. The Hub never hands out GitHub
 //! credentials: it downloads and verifies the published build itself.
 
 use std::fmt;
@@ -41,13 +41,13 @@ impl DnsBinaryPin {
     ///
     /// Returns a message that never echoes the URL.
     pub fn validate(&self) -> Result<(), String> {
-        if !crate::station::is_valid_commit(&self.commit) {
+        if !crate::conn_server::is_valid_commit(&self.commit) {
             return Err("dns.commit must be a 40-character lowercase hex commit".into());
         }
-        if !crate::station::is_valid_sha256(&self.sha256) {
+        if !crate::conn_server::is_valid_sha256(&self.sha256) {
             return Err("dns.sha256 must be a 64-character lowercase hex digest".into());
         }
-        crate::station::validate_url(&self.url)
+        crate::conn_server::validate_url(&self.url)
             .map_err(|message| message.replacen("station.url", "dns.url", 1))
     }
 }

@@ -689,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn this_repositorys_t3_json_declares_the_shared_core_and_server_checks() {
+    fn this_repositorys_upstream_json_declares_the_shared_core_and_server_checks() {
         // Desktop reads `t3.json` at the opened root; this one serves a checkout opened at `conn/`.
         let FileState::Valid(scripts) = parse_file(include_str!("../../../t3.json")) else {
             panic!("conn/t3.json does not parse");
@@ -712,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn a_t3_json_is_read_leniently_and_a_bad_action_voids_it() {
+    fn a_upstream_json_is_read_leniently_and_a_bad_action_voids_it() {
         let text = r#"{
             // shared actions
             "$schema": "https://t3.codes/schema/t3.json",

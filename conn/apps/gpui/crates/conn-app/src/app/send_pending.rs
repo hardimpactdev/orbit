@@ -27,7 +27,7 @@ use conn_contract::ChatAttachment;
 use futures::future::Either;
 use gpui_kit::Context;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::chat::{PendingSendRow, PendingSendState};
 
 /// How long one dispatch waits for the server before it counts as unanswered.
@@ -389,7 +389,7 @@ pub(super) enum SendOrigin {
     Generated,
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Whose outbox is in use: the Orbit server this app is paired through, else the direct
     /// server. Another pairing never sees or sends these messages.
     pub(super) fn outbox_account(&self) -> String {

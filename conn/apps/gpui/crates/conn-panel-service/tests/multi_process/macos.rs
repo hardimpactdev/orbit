@@ -848,7 +848,7 @@ fn a_rebuilt_service_at_the_same_path_is_replaced() {
     shutdown(client);
 }
 
-/// Commander's update restart, as from full screen with a panel open: it exits without stopping its
+/// Conn's update restart, as from full screen with a panel open: it exits without stopping its
 /// service, which keeps the session and the socket. `CONN_TEST_SHIPPED_PANEL_SERVICE` runs a
 /// service built from the shipped sources instead of this build.
 fn a_detached_service_of_the_old_identity_makes_way_for_ours() {
@@ -881,9 +881,9 @@ fn a_detached_service_of_the_old_identity_makes_way_for_ours() {
     std::fs::copy(shipped, &old).expect("copy");
     sign(&old, OLD);
     let mut service = start_direct(&old, &service_args(dir.path(), &[]));
-    let mut commander = options(dir.path());
-    commander.executable = old;
-    let mut shell = connect(&commander);
+    let mut conn_mac = options(dir.path());
+    conn_mac.executable = old;
+    let mut shell = connect(&conn_mac);
     let root = fixture(dir.path());
     let session = create(&mut shell, config(Some(&root)));
     assert_eq!(health(&session), Some(200), "a live panel");

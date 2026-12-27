@@ -5,7 +5,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, MouseButton, Pixels, Point, TestAppContext, px, size,
 };
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 
 use super::{
     TEST_WINDOW_WIDTH, click_row, mount_with_right_panel, release, render_twice, row_center,
@@ -38,7 +38,7 @@ fn drag_seam(
     to
 }
 
-fn layout_widths(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> (f32, f32) {
+fn layout_widths(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> (f32, f32) {
     cx.read(|cx| {
         let layout = app.read(cx).layout();
         (layout.sidebar_width, layout.right_panel_width)

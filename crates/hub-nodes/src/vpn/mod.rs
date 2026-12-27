@@ -1,4 +1,4 @@
-//! WireGuard peer and private DNS state sent by the Gateway to the fleet.
+//! WireGuard peer and private DNS state sent by the Hub to the fleet.
 //!
 //! Two publishers, each with its own lock and applied state:
 //!
@@ -213,14 +213,14 @@ fn macos_order_eligible(state: &AppState, hub: &Hub, node: &db::Node, removing: 
         && !removing
 }
 
-/// The Gateway's serving host (`ORBIT_SERVING_NODE` at `ORBIT_SERVING_ADDRESS`), independent of the VPN hub.
+/// The Hub's serving host (`ORBIT_SERVING_NODE` at `ORBIT_SERVING_ADDRESS`), independent of the VPN hub.
 pub fn serving(state: &AppState) -> Option<zone::Serving> {
     zone::serving(state.serving_node.as_deref(), state.node_http_address)
 }
 
-/// The private destination the zone answers the Hub's names ([`zone::HUB_NAMES`]) with ([`zone::gateway_answer`]): what a Node's private
+/// The private destination the zone answers the Hub's names ([`zone::HUB_NAMES`]) with ([`zone::hub_answer`]): what a Node's private
 /// route should resolve to.
-pub async fn gateway_destination(state: &AppState) -> db::Result<Option<Ipv4Addr>> {
+pub async fn hub_destination(state: &AppState) -> db::Result<Option<Ipv4Addr>> {
     let Some(serving) = serving(state) else {
         return Ok(None);
     };
@@ -228,7 +228,7 @@ pub async fn gateway_destination(state: &AppState) -> db::Result<Option<Ipv4Addr
         return Ok(Some(address));
     }
     let node = db::get_node(&serving.node).await?;
-    Ok(zone::gateway_answer(Some(&serving), |_| {
+    Ok(zone::hub_answer(Some(&serving), |_| {
         node.and_then(|n| n.wireguard_ip?.parse().ok())
     }))
 }

@@ -1,25 +1,25 @@
 //! A task agent's conversation, shown read-only as a page of the task panel that opened it
 //! (Nick, 2026-11-30): the agent of an Orbit task runs in the task's copy, a machine the user did
 //! not link, so its thread never takes over the main chat or lists in the sidebar. While the page is open the
-//! app holds that thread open and its machine connected (a reason in [`ConnApp::linked_demand`])
+//! app holds that thread open and its machine connected (a reason in [`ConnMacApp::linked_demand`])
 //! and feeds the page's own chat.
 //!
 //! The page is keyed by `(environment, thread)` throughout: it opens, reads and connects its
 //! thread on its own environment, never on the one the thread id alone resolves to, so a thread
-//! with the same id on the primary environment never takes its place. When the Gateway refuses
+//! with the same id on the primary environment never takes its place. When the Hub refuses
 //! the machine's session, the page ends with that error and shows nothing of the thread.
 //!
 //! Hub first (slice 4D-2): an agent row that names its task asks Hub where the link stands
 //! ([`crate::orbit_sync::resolve_agent_link`]) before the page reads a cached thread, wakes an
-//! Instance or contacts a Station. Only a fresh `Live` answer opens the conversation; `History`
+//! Instance or contacts a Conn Server. Only a fresh `Live` answer opens the conversation; `History`
 //! ends the page with what Hub kept (the task's history viewer has it), `Revoked` and a failed
-//! read end it with an error. None of them wakes the Instance or reaches its Station. A row
+//! read end it with an error. None of them wakes the Instance or reaches its Conn Server. A row
 //! without a task never guesses one from its thread id: it opens an awake machine as before and
-//! refuses an asleep or gone one ([`ConnApp::passive_link_blocked`]).
+//! refuses an asleep or gone one ([`ConnMacApp::passive_link_blocked`]).
 //!
 //! Active agents (slice 5C-5): when Hub's `Live` answer says the agent asks for input, awaits
-//! approval or failed, the page closes and the thread opens in the editable Commander chat on
-//! its own environment ([`ConnApp::open_remote_child`]), so the user can answer it. The main chat
+//! approval or failed, the page closes and the thread opens in the editable Conn chat on
+//! its own environment ([`ConnMacApp::open_remote_child`]), so the user can answer it. The main chat
 //! goes by thread id alone, so a thread whose id also names a thread on another environment, or
 //! a machine Orbit's cached fleet does not list awake, stays on the read-only page.
 
@@ -31,7 +31,7 @@ use conn_desktop::orbit::{
 };
 use gpui_kit::{AppContext as _, Context, Entity, Task, Window};
 
-use super::ConnApp;
+use super::ConnMacApp;
 use super::thread_links::LinkEnvironment;
 use crate::chat::ChatView;
 use crate::panels::TaskAgentPresentationPhase;
@@ -98,7 +98,7 @@ pub(crate) struct TaskAgentSnapshot {
     pub(crate) shows_conversation: bool,
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Shows `thread_id` on `environment_id` (as a task's agent row names it) in the Tasks
     /// panel's agent page. With `task_id`, Hub decides first whether the conversation is live
     /// ([`crate::orbit_sync::resolve_agent_link`]); nothing is read, woken or contacted for it
@@ -204,12 +204,12 @@ impl ConnApp {
         let task_id = view.task_id;
         match outcome {
             Ok(AgentLinkDisposition::Live(link)) => {
-                // Hub vouched for this Station and thread just now.
+                // Hub vouched for this Conn Server and thread just now.
                 let environment = self.task_agent_environment_of(&link.environment_id);
-                if link.state.is_some_and(opens_in_commander_chat)
-                    && self.commander_chat_can_open(&environment, &link.thread_id)
+                if link.state.is_some_and(opens_in_conn_mac_chat)
+                    && self.conn_mac_chat_can_open(&environment, &link.thread_id)
                 {
-                    self.open_task_agent_in_commander_chat(&environment, &link.thread_id, cx);
+                    self.open_task_agent_in_conn_mac_chat(&environment, &link.thread_id, cx);
                     return;
                 }
                 if let Some(view) = self.task_agent.as_mut() {
@@ -241,11 +241,11 @@ impl ConnApp {
     }
 
     /// Whether an active agent's thread (`thread_id` on `environment`, as Hub just confirmed it
-    /// live) can open in the editable Commander chat. The main chat goes by thread id alone, so
+    /// live) can open in the editable Conn chat. The main chat goes by thread id alone, so
     /// it opens only when that id names nothing on another environment; a machine Orbit's
     /// cached fleet still lists asleep or does not list is left to the read-only page as well,
     /// which re-reads the fleet and never wakes it.
-    fn commander_chat_can_open(&self, environment: &str, thread_id: &str) -> bool {
+    fn conn_mac_chat_can_open(&self, environment: &str, thread_id: &str) -> bool {
         let primary = self.primary_environment_id();
         if self.shell.find_thread(thread_id).is_some() {
             let owner = self
@@ -264,10 +264,10 @@ impl ConnApp {
                 .is_some_and(|target| target.is_awake())
     }
 
-    /// Opens an active agent's thread in the editable Commander chat: the read-only page closes
+    /// Opens an active agent's thread in the editable Conn chat: the read-only page closes
     /// and the main chat selects the thread on its own environment, connecting that machine
     /// through Orbit when it is not yet (never waking it).
-    fn open_task_agent_in_commander_chat(
+    fn open_task_agent_in_conn_mac_chat(
         &mut self,
         environment: &str,
         thread_id: &str,
@@ -327,7 +327,7 @@ impl ConnApp {
 
     /// Closes the task panel's agent page: its thread and, when nothing else needs it, its
     /// machine are let go.
-    /// When the panel still shows it (an editable Commander chat took it over), the panel clears
+    /// When the panel still shows it (an editable Conn chat took it over), the panel clears
     /// it in the same update, so it never stays resolving.
     pub(crate) fn close_task_agent(&mut self, cx: &mut Context<'_, Self>) {
         if self.task_agent.is_none() {
@@ -390,7 +390,7 @@ impl ConnApp {
         Some((env, view.thread.clone()))
     }
 
-    /// Ends the agent page with `message` when the Gateway refused the session of the machine
+    /// Ends the agent page with `message` when the Hub refused the session of the machine
     /// it runs on (`environment_id`): the page lets its thread and machine go, shows no row of
     /// the thread and asks no other machine for it. A refusal of another machine, or one that
     /// may pass on retry, changes nothing.
@@ -471,7 +471,7 @@ impl ConnApp {
         })
     }
 
-    /// Test helper: the Gateway refuses the session of `environment_id` with `status`, as
+    /// Test helper: the Hub refuses the session of `environment_id` with `status`, as
     /// pairing the agent page's machine reports it.
     #[cfg(test)]
     pub(crate) fn refuse_task_agent_session_for_test(
@@ -480,7 +480,7 @@ impl ConnApp {
         status: u16,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        let error = conn_desktop::orbit::ProfileError::Gateway {
+        let error = conn_desktop::orbit::ProfileError::Hub {
             code: "node_access.required".to_owned(),
             message: "Access required.".to_owned(),
             status,
@@ -498,17 +498,17 @@ impl ConnApp {
 }
 
 /// Whether Hub's state of an agent makes it one the user acts on now, so its thread opens in
-/// the editable Commander chat rather than the read-only page: it asks for input, awaits
+/// the editable Conn chat rather than the read-only page: it asks for input, awaits
 /// approval, or failed. A working, idle or finished agent stays on the read-only page.
-fn opens_in_commander_chat(state: AgentState) -> bool {
+fn opens_in_conn_mac_chat(state: AgentState) -> bool {
     state.needs_attention() || state == AgentState::Failed
 }
 
-/// The page's words for a refused session, when the refusal is final: the Gateway denied this
+/// The page's words for a refused session, when the refusal is final: the Hub denied this
 /// device the machine (`401`/`403`) or the machine is gone (`404`). `None` for a failure a later
 /// try may get past (unreachable, timed out, busy).
 fn session_denial_message(error: &conn_desktop::orbit::ProfileError) -> Option<String> {
-    let conn_desktop::orbit::ProfileError::Gateway { code, status, .. } = error else {
+    let conn_desktop::orbit::ProfileError::Hub { code, status, .. } = error else {
         return None;
     };
     match status {
@@ -569,7 +569,7 @@ fn revoked_message(revocation: &AgentLinkRevocation) -> String {
 }
 
 /// The page's words when Hub could not say where the link stands. None of these means the
-/// device lost access, and none falls back to a wake or the Station.
+/// device lost access, and none falls back to a wake or the Conn Server.
 fn error_message(error: &AgentLinkError, task_id: Option<i64>) -> String {
     let task = task_id.map_or_else(|| "this task".to_owned(), |id| format!("task #{id}"));
     match error.kind {

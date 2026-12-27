@@ -25,7 +25,7 @@ sequenceDiagram
   %% kind: instance.create
   autonumber
   participant C as Caller<br/>HTTP API · MCP
-  participant G as Gateway
+  participant G as Hub
   participant B as NATS
   participant A as app-dev agent<br/>orbit-agent
   participant K as Container<br/>via the agent
@@ -39,12 +39,12 @@ sequenceDiagram
   %%> - a web-serving Project names its PHP version, and the runtime folder holds that build
   %%> - deviation: no nested-fleet branch; no slice 2 Project is a nested-fleet Project
   %%> Result:
-  %%> - the default is reserved with its runtime record and Route; no T3/Conn port
+  %%> - the default is reserved with its runtime record and Route; no upstream/Conn port
   %%> - `.env` is rendered from the Project's env template
   %%> - deviation: the GitHub App read token goes into the fetch order, not a vault; the agent keeps it in memory only
   %%> - a retried create records the Project's current development Processes in this transaction
   Note over G: Commit, publish first orders<br/>answer 202
-  %%> deviation: the Gateway records step rows and publishes orders (ADR 0271 state machine), instead of starting one Swamp run
+  %%> deviation: the Hub records step rows and publishes orders (ADR 0271 state machine), instead of starting one Swamp run
   G-->>C: 202 Accepted<br/>Operation ID
   par Launch the container
     G->>B: orders: acl · launch · names · start
@@ -131,12 +131,12 @@ Names are Orbit's agent primitives on main (`apps/agent`), where one exists. **(
 | 9…n | `instance.run_step` **(new)** | Container, user `agent`, `HOME`, workdir, command, timeout, `required` | Run one deploy step | Exit 0 when required | Exit code, seconds | The step decides; Orbit's are installs and migrations. Journaled per (Operation, step) so a resent order answers the stored result |
 | n+1 | `file.ensure` (at) for each unit and env file; `systemd.manager.ensure` (at) **(at is new)**; `systemd.unit.ensure` (at) per unit | Unit texts, env files (root, 0600), desired states | FrankenPHP and Process units, daemon-reload, enable and start | Each running unit `active`, port 8080 answers (`http.probe` with `at`) | States | Yes |
 | opt | `route.caddy_converge` | Every site the node serves, and `keep` | Route family | Caddy applies it through `admin.sock` (`PATCH /id/route-<id>` or `POST /load`) | `applied`, `sites` | Yes |
-| last | `systemd.unit.ensure` (at) stop; `file.ensure` (at) seed files and manifest; `incus.snapshot.ensure` `next-<commit>`; `incus.snapshot.rename` **(new)**; `incus.snapshot.ensure` absent for older seeds; `systemd.unit.ensure` (at) start | Container, commit, units | The seed take | `seed-<commit>` exists; units active | Seed name | Yes. Orbit's docs say a rename is the caller's step; here the Gateway sends it only after `next-` exists |
+| last | `systemd.unit.ensure` (at) stop; `file.ensure` (at) seed files and manifest; `incus.snapshot.ensure` `next-<commit>`; `incus.snapshot.rename` **(new)**; `incus.snapshot.ensure` absent for older seeds; `systemd.unit.ensure` (at) start | Container, commit, units | The seed take | `seed-<commit>` exists; units active | Seed name | Yes. Orbit's docs say a rename is the caller's step; here the Hub sends it only after `next-` exists |
 
 Orders 1–4 and 5 start at once (Orbit's "first orders"). Order 6 waits for 4 and 5. The Route waits for the Processes; the seed
 waits for everything.
 
-## What the Gateway records between orders
+## What the Hub records between orders
 
 - After 2: the container's UUID; after 4: its address on the runtime.
 - After 5: the commit, which every later order uses.
@@ -155,7 +155,7 @@ waits for everything.
 
 - HTTP/MCP caller, no CLI lane: Omega has no CLI.
 - No node-access check by WireGuard address: Omega has no WireGuard identity yet.
-- Orders over NATS with step rows in the Gateway, instead of one Swamp run.
+- Orders over NATS with step rows in the Hub, instead of one Swamp run.
 - Read token in the order, not in a vault: Omega has no vault; the agent keeps it in memory.
 - Incus project `omega-instances` and Omega's own pool on Beast (ZFS) and on the nested app-dev (btrfs).
 - One order per deploy step: a failure names its step and a retry resumes there.
@@ -198,12 +198,12 @@ waits for everything.
   Mailpit before setup steps; `start` installs FrankenPHP and Process units and waits for them and port 8080. The seed
   writes `/etc/<prefix>/seed-manifest.json`, stops active units, takes `next-<commit>`, removes any existing
   `seed-<commit>`, renames `next-<commit>` to `seed-<commit>`, restarts the units and waits until they are active, and
-  deletes older `seed-*` snapshots. After `instance.create`, the Gateway installs Project schedules (disabled) and
+  deletes older `seed-*` snapshots. After `instance.create`, the Hub installs Project schedules (disabled) and
   publishes the reserved Route via `route.caddy_converge`; on failure, active Routes are withdrawn and the Instance is
-  marked `failed`. `instance.create` resumes across Gateway restarts via JetStream orders, receipts, and the agent's
+  marked `failed`. `instance.create` resumes across Hub restarts via JetStream orders, receipts, and the agent's
   results journal.
 - **Differs:**
-  - Runs as one whole `instance.create` action on the agent (followed by schedules and Route orders from the Gateway), not
+  - Runs as one whole `instance.create` action on the agent (followed by schedules and Route orders from the Hub), not
     one order per primitive or per setup step (as decided).
   - No per-container NIC ACL limiting port 8080 to Caddy (containers use the profile's guard ACL) and no `/etc/hostname`,
     `/etc/machine-info`, or `/etc/hosts` files written before the first start.

@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as Target node<br/>node · Instance container
   C->>GW: process:destroy<br/>DELETE /api/v1/processes/{process}
@@ -59,7 +59,7 @@ sequenceDiagram
       %% not built yet: emit process.deleted event after deletion
       Note over GW: Delete the record<br/>Process removed · succeeded
       %%> Result:
-      %%> - deletes the Process record and its encrypted spec from the Gateway database
+      %%> - deletes the Process record and its encrypted spec from the Hub database
       %%> - marks `process.destroy` as `succeeded` (`unit`, `removed`)
     else node offline, removal fails, or timeout
       N--xA: Step failed

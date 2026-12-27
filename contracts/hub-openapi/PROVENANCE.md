@@ -12,19 +12,19 @@
 
 Taken from `orbit-hub-openapi --check` against `5b43ef58`. Every other byte stayed the same.
 
-- `conn-environment-session` 200: adds a `Cache-Control` header (`const: no-store`). The Gateway already sent it, but the document described it only in prose.
+- `conn-environment-session` 200: adds a `Cache-Control` header (`const: no-store`). The Hub already sent it, but the document described it only in prose.
 - `conn-environment-session` 403: the inline answer `Forbidden (node_access.required)` became `$ref: #/components/responses/Forbidden`. That answer also names `peer.identity_unknown` and `peer.origin_forbidden`, which the admission middleware sends on this route (see `../hub-shared-operations/PROVENANCE.md`).
-- Both operations: add `x-orbit-http-only` (`true` for the held session, `false` for `operation-show`). The value comes from `Auth::http_only`. The Gateway's access does not change.
+- Both operations: add `x-orbit-http-only` (`true` for the held session, `false` for `operation-show`). The value comes from `Auth::http_only`. The Hub's access does not change.
 - `Operation.result`: `oneOf [object, null]` became `type: [object, null]` with `additionalProperties: true`. It accepts the same values.
-- `Operation.progress.items`: now `required: [phase, state, seconds]`, which the Gateway always writes. It also gains descriptions.
+- `Operation.progress.items`: now `required: [phase, state, seconds]`, which the Hub always writes. It also gains descriptions.
 - New descriptions, taken from the rustdoc of the wire types: `ConnHeldSession`, `Operation`, `ErrorResponse` and `ErrorResponse.error`.
 
 ## Stored shapes (`d1ae2d3b…` to `ee96d5f4…`)
 
-`operation:show` answers every Operation the Gateway stored, and the derived schema now says so:
+`operation:show` answers every Operation the Hub stored, and the derived schema now says so:
 
 - `Operation.input` and `Operation.result`: annotation-only schemas (any JSON value), no longer `type: object` and `type: [object, null]`. Both stay required. A `node.action` stores any JSON value.
-- `Operation.progress.items.state`: a string, no longer an enum of six. The Gateway keeps any state a node reports.
+- `Operation.progress.items.state`: a string, no longer an enum of six. The Hub keeps any state a node reports.
 
 The route, its method, path, statuses, codes and `x-orbit-http-only` are unchanged.
 

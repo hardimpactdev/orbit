@@ -69,7 +69,7 @@ export function MobileLab() {
 
   const [url, update] = useLabUrlState();
   const failure =
-    url.launch === "no-network" || url.launch === "no-gateway" ? url.launch : undefined;
+    url.launch === "no-network" || url.launch === "no-hub" ? url.launch : undefined;
   const setup =
     url.launch === "setup" || url.launch === "downloading" || url.launch === "finalizing";
   const workspace =

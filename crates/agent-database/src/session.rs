@@ -174,7 +174,7 @@ impl Admin {
 }
 
 /// The server's address from `params.address`: the node's private IPv4 address the server publishes
-/// on, as the Gateway recorded it at `database_server.create`. The server never publishes on 127.0.0.1.
+/// on, as the Hub recorded it at `database_server.create`. The server never publishes on 127.0.0.1.
 pub fn address(params: &serde_json::Value) -> Result<Ipv4Addr, String> {
     private_address(params["address"].as_str().unwrap_or_default())
 }

@@ -1,5 +1,5 @@
 //! Fail-closed GitHub CI provenance verification, fixed upstream download, narrow single-repo
-//! release publishing, and unauthenticated public download verification for the pinned Commander
+//! release publishing, and unauthenticated public download verification for the pinned Conn
 //! Chromium (CEF) runtime.
 //!
 //! Aligns strictly with `.github/workflows/ci.yml`, `tools/ci-plan/apple_signing_plan.py`, and
@@ -1544,7 +1544,7 @@ async fn stored_app_bot_login() -> std::result::Result<String, ChromiumPublishEr
         .map_err(|_| ChromiumPublishError::Unavailable("read stored GitHub App identity".into()))?
         .ok_or_else(|| ChromiumPublishError::AuthRefused {
             code: "macos_signing.github_not_configured",
-            message: "the Gateway has no GitHub App".into(),
+            message: "the Hub has no GitHub App".into(),
         })?;
     if app.identity.slug.is_empty() {
         return Err(ChromiumPublishError::AuthRefused {
@@ -1831,7 +1831,7 @@ async fn create_chromium_release(
                 "target_commitish": source_commit,
                 "name": format!("Chromium runtime {} ({})", policy.cef_version, policy.platform),
                 "body": format!(
-                    "Signed Commander Chromium (CEF) runtime for pinned CEF `{}` (`{}`).\n\nUpstream archive SHA-256: `{}` (`{}` bytes).",
+                    "Signed Conn Chromium (CEF) runtime for pinned CEF `{}` (`{}`).\n\nUpstream archive SHA-256: `{}` (`{}` bytes).",
                     policy.cef_version,
                     policy.platform,
                     policy.upstream_sha256,

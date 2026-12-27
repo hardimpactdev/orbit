@@ -2,7 +2,7 @@ sequenceDiagram
   autonumber
   participant M as macOS guest
   participant R as Remote Control
-  participant T as Host Technician
+  participant T as Host Orbit Agent
   Note over R: Serve viewers on TCP and UDP 3780 independently of the state link
   M-->>R: Read instance.json and watch for changes
   opt Missing or invalid Instance ID
@@ -15,7 +15,7 @@ sequenceDiagram
       R->>T: hello with Instance ID and version 1
       Note over T: Accept the matching Instance and mark it running
       R->>T: status with IPv4 address or null and helper readiness
-      Note over T: End UDP flows on link replacement or a change in address or readiness
+      Note over T: End UDP flows on link replacement or a change in address, and Remote Control's also on a change in readiness
       loop While connected
         opt Active private route and ready guest with a shared-network address
           T->>T: Check the running clone address with VMPal and renew the check while ready
@@ -39,7 +39,7 @@ sequenceDiagram
         end
         R->>T: ping every 5 seconds
         T-->>R: pong
-        opt Technician sends a ping
+        opt Orbit Agent sends a ping
           T->>R: ping
           R-->>T: pong
         end

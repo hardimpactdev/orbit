@@ -54,12 +54,7 @@ impl Workload {
         process.status == "active" && process.runtime_status.as_deref() == Some("running")
     }
 
-    pub(super) fn spec(
-        self,
-        placement: &Stack,
-        gateway: SocketAddr,
-        prefix: &str,
-    ) -> DockerProcess {
+    pub(super) fn spec(self, placement: &Stack, hub: SocketAddr, prefix: &str) -> DockerProcess {
         let (image, data, command, files, environment) = match self {
             Self::Prometheus => (
                 PROMETHEUS_IMAGE,
@@ -75,7 +70,7 @@ impl Workload {
                 BTreeMap::from([(
                     PROMETHEUS_CONFIG.into(),
                     format!(
-                        "scrape_configs:\n  - job_name: orbit\n    http_sd_configs:\n      - url: http://{gateway}/api/v1{DISCOVERY_PATH}\n        refresh_interval: 30s\n"
+                        "scrape_configs:\n  - job_name: orbit\n    http_sd_configs:\n      - url: http://{hub}/api/v1{DISCOVERY_PATH}\n        refresh_interval: 30s\n"
                     ),
                 )]),
                 BTreeMap::new(),
@@ -178,9 +173,9 @@ mod tests {
             route_id: None,
             readiness: crate::store::Readiness::Initializing,
         };
-        let gateway = "10.44.0.7:8080".parse().expect("fixture address");
-        let prometheus = Workload::Prometheus.spec(&stack, gateway, "orbit");
-        let grafana = Workload::Grafana.spec(&stack, gateway, "orbit");
+        let hub = "10.44.0.7:8080".parse().expect("fixture address");
+        let prometheus = Workload::Prometheus.spec(&stack, hub, "orbit");
+        let grafana = Workload::Grafana.spec(&stack, hub, "orbit");
         for spec in [&prometheus, &grafana] {
             assert!(spec.image.contains("@sha256:"));
             assert_eq!(spec.node, "services");

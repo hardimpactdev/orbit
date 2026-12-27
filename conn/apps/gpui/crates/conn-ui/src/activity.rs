@@ -1,6 +1,6 @@
 //! The app-wide clock of the user's last input: a key, a pointer button, a pointer move, a scroll
 //! or IME text in a GPUI window, or a mouse button or key a web surface reported
-//! (`SurfaceEvent::UserInput`). Commander's idle-gated auto-reload reads it; nothing here
+//! (`SurfaceEvent::UserInput`). Conn's idle-gated auto-reload reads it; nothing here
 //! is ever reset to "idle".
 
 use std::sync::Mutex;

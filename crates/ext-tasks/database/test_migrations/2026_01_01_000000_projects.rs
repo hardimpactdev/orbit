@@ -1,5 +1,5 @@
 //! The core `nodes`, `projects`, `instances`, `instance_vm_templates`, `extension_switches` and pull request columns the
-//! extension reads, and the AI Router's guard marker, for the crate's own tests. The Gateway's baseline creates the real
+//! extension reads, and the AI Router's guard marker, for the crate's own tests. The Hub's baseline creates the real
 //! tables.
 
 use laravel::db::Transaction;

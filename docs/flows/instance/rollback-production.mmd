@@ -14,8 +14,8 @@ sequenceDiagram
   %% lane N icon=workflow pill=bus tone=green
   %% lane A icon=server pill=executes tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant N as NATS JetStream<br/>orders · receipts · progress
   participant A as app-prod agent<br/>orbit-agent · Incus
   C->>G: Roll back a production Instance<br/>POST /api/v1/instances/{instance}/rollback

@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use super::question_recovery::STREAM_ERROR_RETRY_DELAYS_FOR_TEST;
 use super::reconnect_tests::{OPEN, shell_snapshot, thread_snapshot};
 use crate::live::RT;
@@ -194,7 +194,7 @@ fn mount_and_open(
     cx: &mut TestAppContext,
     server: &MockServer,
     seen: &mut Vec<SeenRequest>,
-) -> Entity<ConnApp> {
+) -> Entity<ConnMacApp> {
     cx.executor().allow_parking();
     let (_window, app) = mount_app_with_server(
         cx,
@@ -224,7 +224,7 @@ fn mount_and_open(
 const PUMP_DEADLINE: Duration = Duration::from_secs(15);
 
 /// Bounded stream retry state of the open thread as `(attempts, task_pending, unhealthy)`.
-fn open_retry_state(app: &ConnApp) -> Option<(u8, bool, bool)> {
+fn open_retry_state(app: &ConnMacApp) -> Option<(u8, bool, bool)> {
     app.thread_env(OPEN)
         .and_then(|env| app.stream_retry_state_for_test(env, OPEN))
 }
@@ -232,9 +232,9 @@ fn open_retry_state(app: &ConnApp) -> Option<(u8, bool, bool)> {
 /// Advances virtual time 25ms per step until `done` holds, with a real wall-clock deadline.
 fn pump_until(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     what: &str,
-    mut done: impl FnMut(&ConnApp, &gpui_kit::App, &[SeenRequest]) -> bool,
+    mut done: impl FnMut(&ConnMacApp, &gpui_kit::App, &[SeenRequest]) -> bool,
     seen: &mut Vec<SeenRequest>,
     server: &MockServer,
 ) {
@@ -258,9 +258,9 @@ fn pump_until(
 /// backoff timers only fire when a test steps them explicitly.
 fn pump_until_io(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     what: &str,
-    mut done: impl FnMut(&ConnApp, &gpui_kit::App, &[SeenRequest]) -> bool,
+    mut done: impl FnMut(&ConnMacApp, &gpui_kit::App, &[SeenRequest]) -> bool,
     seen: &mut Vec<SeenRequest>,
     server: &MockServer,
 ) {
@@ -281,7 +281,7 @@ fn pump_until_io(
 
 fn pump_timeout(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     what: &str,
     seen: &[SeenRequest],
 ) -> ! {
@@ -296,7 +296,7 @@ fn pump_timeout(
 /// steps virtual time by exactly that retry's delay so the next attempt fires.
 fn step_failed_attempt(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     sub_calls: &AtomicUsize,
     attempt: u8,
     seen: &mut Vec<SeenRequest>,
@@ -323,7 +323,7 @@ fn step_failed_attempt(
 /// attempt (1 initial + 3 retries) has failed and hit the retry bound.
 fn step_to_retry_bound(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     sub_calls: &AtomicUsize,
     what: &str,
     seen: &mut Vec<SeenRequest>,

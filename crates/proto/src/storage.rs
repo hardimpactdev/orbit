@@ -1,4 +1,4 @@
-//! Storage pool management types shared by the Gateway and the agent.
+//! Storage pool management types shared by the Hub and the agent.
 
 use serde::{Deserialize, Serialize};
 

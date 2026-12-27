@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::api::tests::GatewayRequests;
+use crate::api::tests::HubRequests;
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;

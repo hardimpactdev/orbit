@@ -1,5 +1,5 @@
 //! Webhook signatures: an HMAC-SHA256 of the body with the task's secret, in a header.
-//! Follows `webhookVerification.ts` in the T3 server, with Effect's `Hex.decode` and
+//! Follows `webhookVerification.ts` in the upstream server, with Effect's `Hex.decode` and
 //! `Base64.decode` rules for what a tag may look like.
 
 use conn_contract::{ScheduledTaskWebhookSignature, ScheduledTaskWebhookSignatureEncoding};

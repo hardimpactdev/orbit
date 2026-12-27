@@ -1,5 +1,5 @@
 //! `conn_thread_configure` on an idle Codex or Claude thread, before its first prompt: a new
-//! effort the selected model does not list in the Station's current listing is refused before
+//! effort the selected model does not list in the Conn Server's current listing is refused before
 //! the selection is saved. For Claude only a ranked effort is checked. Without a provider session the engine applies a selection change at the
 //! next turn without asking the provider, so nothing else stops it.
 
@@ -7,7 +7,7 @@ use super::*;
 
 /// A custom Codex instance; its slug is no driver name.
 const CODEX: &str = "codex-research";
-/// A custom Claude instance on the same Station; its slug is no driver name either.
+/// A custom Claude instance on the same Conn Server; its slug is no driver name either.
 const CLAUDE: &str = "claude-west";
 /// A custom Codex model.
 const MODEL: &str = "gpt-custom-7";
@@ -88,9 +88,9 @@ fn effort(value: &str) -> Value {
     json!([{"id": "reasoningEffort", "value": value}])
 }
 
-/// A Station with a ready custom Codex instance and a custom Claude instance on fake
+/// A Conn Server with a ready custom Codex instance and a custom Claude instance on fake
 /// providers. Both listings are live: a test changes them as discovery would.
-struct Station {
+struct ConnServer {
     f: Fixture,
     codex: Arc<std::sync::Mutex<Vec<Value>>>,
     codex_sessions: Arc<std::sync::atomic::AtomicUsize>,
@@ -100,7 +100,7 @@ struct Station {
     claude_calls: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
-fn station(name: &str, codex: Vec<Value>, claude: Vec<Value>) -> Station {
+fn conn_server(name: &str, codex: Vec<Value>, claude: Vec<Value>) -> ConnServer {
     let codex = Arc::new(std::sync::Mutex::new(codex));
     let codex_provider = FakeProvider::new(CODEX).with_driver("codex");
     let claude_provider = FakeProvider::new(CLAUDE);
@@ -134,7 +134,7 @@ fn station(name: &str, codex: Vec<Value>, claude: Vec<Value>) -> Station {
         None,
         None,
     );
-    Station {
+    ConnServer {
         f,
         codex,
         codex_sessions,
@@ -168,7 +168,7 @@ const IDLE: Work = Work {
     claude_starts: 0,
 };
 
-impl Station {
+impl ConnServer {
     async fn projection(&self, thread: &str) -> Value {
         self.f
             .service
@@ -309,7 +309,7 @@ async fn completed(c: &mut Client<'_>, thread: &str, run: &Value) {
 /// prompt, whose replay returns the same work after `medium` is dropped too.
 #[tokio::test(flavor = "current_thread")]
 async fn idle_configure_rejects_unsupported_codex_effort() {
-    let s = station(
+    let s = conn_server(
         "idle-configure-effort",
         vec![codex_model(MODEL, Some(&["low", "medium", "high"]))],
         vec![],
@@ -422,7 +422,7 @@ fn assert_claude_refusal(code: &str, message: &str, model: &str, offered: &str) 
 /// used by the first prompt, whose replay returns the same work after `medium` is dropped too.
 #[tokio::test(flavor = "current_thread")]
 async fn idle_configure_rejects_unsupported_claude_effort() {
-    let s = station(
+    let s = conn_server(
         "idle-configure-claude-effort",
         vec![],
         vec![claude_model(
@@ -537,7 +537,7 @@ async fn idle_configure_rejects_unsupported_claude_effort() {
 /// listed one switches.
 #[tokio::test(flavor = "current_thread")]
 async fn idle_configure_checks_switch_to_claude() {
-    let s = station(
+    let s = conn_server(
         "idle-configure-claude-switch",
         vec![codex_model(MODEL, Some(&["low", "medium"]))],
         vec![claude_model(CLAUDE_MODEL, Some(&["low", "medium"]), false)],
@@ -578,7 +578,7 @@ async fn idle_configure_checks_switch_to_claude() {
 /// effort.
 #[tokio::test(flavor = "current_thread")]
 async fn idle_configure_refuses_claude_effort_forms() {
-    let s = station(
+    let s = conn_server(
         "idle-configure-claude-forms",
         vec![],
         vec![claude_model(CLAUDE_MODEL, Some(&["low", "medium"]), true)],
@@ -623,7 +623,7 @@ async fn idle_configure_refuses_claude_effort_forms() {
 /// the dispatch's own refusal.
 #[tokio::test(flavor = "current_thread")]
 async fn idle_configure_keeps_other_claude_selections() {
-    let s = station(
+    let s = conn_server(
         "idle-configure-claude-controls",
         vec![codex_model("codex-model", Some(&["low"]))],
         vec![
@@ -710,7 +710,7 @@ async fn idle_configure_keeps_other_claude_selections() {
 /// listed one, on Codex and on Claude.
 #[tokio::test(flavor = "current_thread")]
 async fn idle_configure_checks_access_before_effort() {
-    let s = station(
+    let s = conn_server(
         "idle-configure-access",
         vec![codex_model(MODEL, Some(&["low", "medium"]))],
         vec![claude_model(CLAUDE_MODEL, Some(&["low", "medium"]), false)],
@@ -801,11 +801,11 @@ async fn idle_configure_checks_access_before_effort() {
 }
 
 /// Every other idle configure is saved as given: a listed effort in either form, a listed
-/// custom effort, another option beside a listed effort, and every selection the Station has
+/// custom effort, another option beside a listed effort, and every selection the Conn Server has
 /// no usable listing evidence for.
 #[tokio::test(flavor = "current_thread")]
 async fn idle_configure_keeps_other_codex_selections() {
-    let s = station(
+    let s = conn_server(
         "idle-configure-controls",
         vec![
             codex_model(MODEL, Some(&["low", "medium"])),
@@ -871,7 +871,7 @@ async fn idle_configure_keeps_other_codex_selections() {
 /// same rule, since any run leaves the idle check (`before_first_prompt`).
 #[tokio::test(flavor = "current_thread")]
 async fn idle_configure_leaves_threads_with_work() {
-    let s = station(
+    let s = conn_server(
         "idle-configure-exclusions",
         vec![codex_model(MODEL, Some(&["low", "medium", "high"]))],
         vec![claude_model(
@@ -981,7 +981,7 @@ fn neutral(instance: &str, model: &str, effort: Value) -> Value {
     json!({"instanceId": instance, "model": model, "effort": effort})
 }
 
-impl Station {
+impl ConnServer {
     /// A call the test expects to be refused: its code, message and `task_refusal` marker.
     async fn refused_call(
         &self,
@@ -1014,7 +1014,7 @@ fn launch_args(key: &str, selection: Value) -> Value {
 /// holds the option and no `effort`; no selection with an effort gets a default.
 #[tokio::test(flavor = "current_thread")]
 async fn neutral_effort_launch_maps_to_the_driver_option() {
-    let s = station(
+    let s = conn_server(
         "neutral-effort-launch",
         vec![codex_model(MODEL, Some(&["low", "medium", "high"]))],
         vec![claude_model(CLAUDE_MODEL, Some(&["low", "high"]), false)],
@@ -1065,7 +1065,7 @@ async fn neutral_effort_launch_maps_to_the_driver_option() {
 /// to nothing: tiered IDs, case and a model with no effort choices are all compared as given.
 #[tokio::test(flavor = "current_thread")]
 async fn neutral_effort_launch_refuses_what_the_listing_does_not_offer() {
-    let s = station(
+    let s = conn_server(
         "neutral-effort-refused",
         vec![
             codex_model(MODEL, Some(&["low", "medium"])),
@@ -1095,7 +1095,7 @@ async fn neutral_effort_launch_refuses_what_the_listing_does_not_offer() {
             neutral(CODEX, "claude-custom-9[1m]", json!("low")),
             "model_refused",
         ),
-        // An instance the Station does not offer.
+        // An instance the Conn Server does not offer.
         (neutral("codex-other", MODEL, json!("low")), "model_refused"),
     ];
     for (n, (selection, code)) in cases.into_iter().enumerate() {
@@ -1151,7 +1151,7 @@ async fn neutral_effort_launch_refuses_what_the_listing_does_not_offer() {
 /// A retry of an accepted launch replays it, though the listing changed since.
 #[tokio::test(flavor = "current_thread")]
 async fn neutral_effort_launch_retry_replays_after_the_listing_changed() {
-    let s = station(
+    let s = conn_server(
         "neutral-effort-replay",
         vec![codex_model(MODEL, Some(&["low", "high"]))],
         vec![],
@@ -1168,7 +1168,7 @@ async fn neutral_effort_launch_retry_replays_after_the_listing_changed() {
 /// `conn_thread_configure` maps the same way, and a refusal changes nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn neutral_effort_configure_maps_and_refuses_before_it_changes_the_thread() {
-    let s = station(
+    let s = conn_server(
         "neutral-effort-configure",
         vec![codex_model(MODEL, Some(&["low", "medium", "high"]))],
         vec![claude_model(CLAUDE_MODEL, Some(&["low", "high"]), false)],

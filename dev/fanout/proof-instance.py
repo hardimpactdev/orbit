@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Instance proof in a base clone: a small Laravel app on the inner app-dev, through the proxy. Runs as root in the clone
-(fanout-x.sh --root, or incus exec). Calls the inner Gateway without a bearer token; the Gateway identifies the caller by
+(fanout-x.sh --root, or incus exec). Calls the inner Hub without a bearer token; the Hub identifies the caller by
 the clone host's WireGuard peer address.
 
 Creates the laravel-app Project `proof-laravel` (laravel/laravel, branch 10.x: the pinned static PHP has no mbregex, which

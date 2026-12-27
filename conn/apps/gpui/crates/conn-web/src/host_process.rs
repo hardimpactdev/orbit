@@ -6,7 +6,7 @@
 //!   through [`sigterm_received`] and answers with the same clean shutdown as `ShutdownHost`.
 //! - **`SIGPIPE`.** [`ignore_sigpipe`]: a write to a closed pipe or socket fails with `EPIPE`
 //!   instead of ending the process.
-//! - **Pipe detach.** Commander reads the host's `stdout` up to `READY` and keeps a tail of its
+//! - **Pipe detach.** Conn reads the host's `stdout` up to `READY` and keeps a tail of its
 //!   `stderr`, then may close both or exit. [`detach_stdio_pipes`], called right after `READY` is
 //!   flushed, points a `stdout` or `stderr` that is a pipe at `/dev/null`, so a later log line
 //!   never fails (Rust's `eprintln!` panics on a failed write). Until then errors stream to the

@@ -104,7 +104,7 @@ final class ThreadLinkTests: XCTestCase {
         XCTAssertNil(store.agentLinkNotice)
     }
 
-    /// History opens no thread and no Station: the notice names Hub's state and the task whose
+    /// History opens no thread and no Conn Server: the notice names Hub's state and the task whose
     /// record the Tasks tab opens.
     @MainActor
     func testHistoryOpensNoThreadAndNamesItsState() async {

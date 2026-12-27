@@ -2,10 +2,10 @@ sequenceDiagram
   %% command: instance:replica:list
   autonumber
   participant C as Operator<br/>HTTP or MCP
-  participant G as Gateway
+  participant G as Hub
   participant D as SQLite
   C->>G: GET /api/v1/instances/{instance}/replicas
-  alt No Gateway authority or unknown Instance
+  alt No Hub authority or unknown Instance
     G--xC: 403 forbidden or 404 not_found
   else Known source
     G->>D: Read destinations, versions and latest Operations

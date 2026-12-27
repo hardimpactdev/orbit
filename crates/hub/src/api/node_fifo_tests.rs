@@ -946,7 +946,7 @@ async fn a_cancelled_converge_keeps_its_id_and_its_wait_hint_until_it_ends(app: 
 }
 
 /// Restart recovery (`operations::resume`) replays open operations in persisted SQLite `rowid`
-/// order, preserving FIFO sequencing and deferred fleet pins across a Gateway restart.
+/// order, preserving FIFO sequencing and deferred fleet pins across a Hub restart.
 #[laravel::test(app = fifo_app)]
 async fn restart_recovery_preserves_rowid_fifo_order_and_deferred_fleet_pin(app: Application) {
     let s = state(&app).await;
@@ -958,7 +958,7 @@ async fn restart_recovery_preserves_rowid_fifo_order_and_deferred_fleet_pin(app:
         .unwrap()
         .unwrap();
 
-    // Seed three persisted open operations directly in SQLite (simulating a Gateway crash before
+    // Seed three persisted open operations directly in SQLite (simulating a Hub crash before
     // any in-memory Locks exist):
     //   rowid 1: W1 (resumable node.converge on beast with deferred_agent_pin, Running)
     //   rowid 2: W2 (resumable node.converge on [beast, shark], Queued behind W1)
@@ -1317,7 +1317,7 @@ async fn node_remove_under_concurrent_claim_leaves_no_partial_state(app: Applica
 }
 
 /// Finding 4 regression: a persisted queued `node.role_relocate` continuation (`continued: true`)
-/// resumed after a Gateway restart ONLY retires the source and never repeats `prepare`/`cutover`.
+/// resumed after a Hub restart ONLY retires the source and never repeats `prepare`/`cutover`.
 #[laravel::test(app = fifo_app)]
 async fn queued_relocate_continuation_survives_restart_and_only_retires(app: Application) {
     let s = state(&app).await;
@@ -1469,7 +1469,7 @@ async fn two_distinct_valid_writers_queue_fifo_behind_reader_and_block_later_rea
     });
     let update_uri = format!("/api/v1/tools/{}/update", agent_tool.id);
     let w2_req = || {
-        use orbit_hub_core::testing::GatewayRequests as _;
+        use orbit_hub_core::testing::HubRequests as _;
         app.post(&update_uri)
             .header("Idempotency-Key", "fifo-writer-2-key")
             .json(&update_payload)

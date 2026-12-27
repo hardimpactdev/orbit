@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   %% lane GH icon=cloud pill=oauth tone=amber
   participant C as Browser on WireGuard Node<br/>identify_caller only
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>github_oauth_states · github_user_tokens
   participant GH as GitHub<br/>login/oauth/access_token · /user
   C->>G: GitHub redirect with code & state<br/>GET /api/v1/github/oauth/callback

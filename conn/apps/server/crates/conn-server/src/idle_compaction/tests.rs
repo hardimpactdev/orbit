@@ -1,4 +1,4 @@
-//! Cases from `IdleCompaction.test.ts` (each names the T3 case it ports), then the service on a
+//! Cases from `IdleCompaction.test.ts` (each names the upstream case it ports), then the service on a
 //! real engine and fake Claude, on a clock the test moves.
 
 use std::sync::Arc;
@@ -48,7 +48,7 @@ fn records(used_tokens: u64, cache_expires_in: Option<i64>) -> Value {
 /// `skips small contexts, unknown expiry, other providers, switched threads, compactions, and
 /// side chats`.
 #[test]
-fn skips_what_t3_skips() {
+fn skips_what_upstream_skips() {
     let hour = Some(60 * MINUTE_MS);
     assert!(
         window(&records(199_999, hour), &[], NOW_MS).is_none(),
@@ -338,7 +338,7 @@ fn expires_at(minutes: u64) -> String {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn an_idle_large_context_compacts_before_its_cache_expires() {
     let h = harness("compacts");
-    // A pull request watch is not work the next turn waits for: T3's window passes no links to
+    // A pull request watch is not work the next turn waits for: upstream's window passes no links to
     // `derivePendingBackgroundWork` (`IdleCompaction.ts:75`), so this thread compacts too.
     h.send("watched", "hello").await;
     h.engine
@@ -436,7 +436,7 @@ async fn an_idle_large_context_compacts_before_its_cache_expires() {
 }
 
 /// The final check at the deadline: a user turn in between takes the timer over, and that turn
-/// (a small context) does not compact. A restart forgets waiting timers, as T3's.
+/// (a small context) does not compact. A restart forgets waiting timers, as upstream's.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn user_activity_or_a_restart_before_the_deadline_sends_nothing() {
     let h = harness("activity");

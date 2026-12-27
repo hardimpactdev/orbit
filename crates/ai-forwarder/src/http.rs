@@ -30,7 +30,9 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::{
     Admission, CredentialVerifier, InstanceCredential, NODE_PROOF, PORT, Route, Router,
-    annotation_route, route,
+    annotation_route,
+    devices::{self, Caller, DeviceRoute, Devices, Refused},
+    route,
 };
 
 // Match Hub's screenshot limit and upload window.
@@ -178,13 +180,13 @@ fn claimed(headers: &HeaderMap) -> Option<(InstanceCredential, String)> {
 
 /// What the forwarder may do with a request at this moment. The agent answers it from its own memory.
 pub struct BridgeState {
-    /// Model forwarding is independent of the annotation routes.
+    /// Model forwarding is independent of the annotation and device routes.
     pub models: bool,
     /// The AI router and the node's own key. Absent until the Hub has sent them.
     pub router: Option<Router>,
-    /// The Hub's private endpoint, for the annotation routes.
+    /// The Hub's private endpoint, for the annotation and device routes.
     pub origin: Option<SocketAddr>,
-    /// The agent-signed proof of the node's identity, for the annotation routes.
+    /// The agent-signed proof of the node's identity, for the annotation and device routes.
     pub proof: String,
 }
 
@@ -206,6 +208,8 @@ pub struct Forwarder {
     models: reqwest::Client,
     annotations: Client<HttpConnector, Body>,
     peers: Option<PeerResolver>,
+    /// Absent on a door that serves no device routes.
+    devices: Option<Devices>,
 }
 
 /// What a node knows about the container behind a bridge peer address, read from its live container state.
@@ -266,6 +270,7 @@ impl Forwarder {
                 .context("build the AI router client")?,
             annotations: Client::builder(TokioExecutor::new()).build(connector),
             peers: None,
+            devices: None,
         })
     }
 
@@ -277,6 +282,13 @@ impl Forwarder {
         resolve: impl Fn(IpAddr) -> PeerLookup + Send + Sync + 'static,
     ) -> Self {
         self.peers = Some(Arc::new(resolve));
+        self
+    }
+
+    /// Serves the device routes too: the Macs an Instance's agents may use, and typed operations on their devices.
+    #[must_use]
+    pub fn with_devices(mut self) -> Self {
+        self.devices = Some(Devices::new());
         self
     }
 
@@ -369,24 +381,55 @@ impl Forwarder {
         }
     }
 
+    async fn forward_device(
+        &self,
+        devices: &Devices,
+        route: DeviceRoute,
+        headers: &HeaderMap,
+        peer: IpAddr,
+        body: Incoming,
+        caller: Caller,
+    ) -> Response<Body> {
+        let answer = match route {
+            DeviceRoute::Nodes => devices.nodes(&caller).await,
+            DeviceRoute::Operate(node) => {
+                let read = Limited::new(body, devices::MAX_REQUEST).collect();
+                let body = match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
+                    Ok(Ok(body)) => body.to_bytes(),
+                    Ok(Err(_)) => {
+                        return refusal(StatusCode::BAD_REQUEST, "devices.request_invalid");
+                    }
+                    Err(_) => return refusal(StatusCode::REQUEST_TIMEOUT, "request_body_timeout"),
+                };
+                match devices.turn(&caller, &node, &body).await {
+                    Ok(turn) => {
+                        // The body and the turn can take a while. The credential must still hold now.
+                        if let Err(refused) = self.authenticate(headers, peer).await {
+                            return refused;
+                        }
+                        devices.run(&caller, &node, turn).await
+                    }
+                    Err(refused) => Err(refused),
+                }
+            }
+        };
+        match answer {
+            Ok(body) => json(StatusCode::OK, body.into()),
+            Err(Refused(status, code)) => refusal(status, code),
+        }
+    }
+
     async fn forward_annotation(
         &self,
         parts: hyper::http::request::Parts,
         body: Incoming,
-        container: &str,
-        origin: Option<SocketAddr>,
-        proof: HeaderValue,
+        caller: Caller,
     ) -> Response<Body> {
-        let Some(id) = container
-            .strip_prefix("instance-")
-            .and_then(|id| id.parse::<i64>().ok())
-            .filter(|&id| id > 0)
-        else {
-            return refusal(StatusCode::UNAUTHORIZED, "invalid_model_key");
-        };
-        let Some(origin) = origin else {
-            return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
-        };
+        let Caller {
+            instance: id,
+            origin,
+            proof,
+        } = caller;
         let Some(path) = parts.uri.path_and_query() else {
             return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
         };
@@ -523,25 +566,46 @@ impl Forwarder {
 
     async fn forward(&self, request: Request<Incoming>, peer: IpAddr) -> Response<Body> {
         let (parts, body) = request.into_parts();
-        let annotation = annotation_route(&parts.method, &parts.uri);
+        let device = self.devices.as_ref().and_then(|devices| {
+            devices::route(&parts.method, &parts.uri).map(|route| (devices, route))
+        });
+        // The routes the door forwards to the Hub for one Instance, whatever model forwarding does.
+        let vouched = device.is_some() || annotation_route(&parts.method, &parts.uri);
         let Some(state) = (self.state)().await else {
             return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
         };
-        if !annotation && !state.models {
+        if !vouched && !state.models {
             return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
         }
         let container = match self.authenticate(&parts.headers, peer).await {
             Ok(container) => container,
             Err(refused) => return refused,
         };
-        if annotation {
-            let Ok(mut proof) = HeaderValue::from_str(&state.proof) else {
+        if vouched {
+            let Some(instance) = container
+                .strip_prefix("instance-")
+                .and_then(|id| id.parse::<i64>().ok())
+                .filter(|&id| id > 0)
+            else {
+                return refusal(StatusCode::UNAUTHORIZED, "invalid_model_key");
+            };
+            let (Some(origin), Ok(mut proof)) = (state.origin, HeaderValue::from_str(&state.proof))
+            else {
                 return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
             };
             proof.set_sensitive(true);
-            return self
-                .forward_annotation(parts, body, &container, state.origin, proof)
-                .await;
+            let caller = Caller {
+                instance,
+                origin,
+                proof,
+            };
+            return match device {
+                Some((devices, route)) => {
+                    self.forward_device(devices, route, &parts.headers, peer, body, caller)
+                        .await
+                }
+                None => self.forward_annotation(parts, body, caller).await,
+            };
         }
         let Some(route) = route(&parts.method, &parts.uri) else {
             return refusal(StatusCode::NOT_FOUND, "model_route_not_found");

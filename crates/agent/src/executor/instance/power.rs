@@ -10,7 +10,7 @@
 //!   swap limits opened, an Incus freeze, a plan of the resident memory, and a reclaim into swap. When the memory does
 //!   not fit in swap the container is stopped instead. A sleep that fails before the freeze swaps the upstream back.
 //! - Wake: read the planned memory back from swap, unfreeze (or boot a container that sleep stopped), write the
-//!   container's `instance.env` when the Gateway sent a newer one, wait until the web port answers, then swap the
+//!   container's `instance.env` when the Hub sent a newer one, wait until the web port answers, then swap the
 //!   upstream back to the container.
 
 use std::sync::OnceLock;
@@ -97,7 +97,7 @@ struct SleepParams {
     instance_id: u64,
     #[serde(default)]
     production: bool,
-    /// The address the Gateway records as the container's upstream. The sleep reserves it on the NIC first, so a
+    /// The address the Hub records as the container's upstream. The sleep reserves it on the NIC first, so a
     /// container that sleep stops boots with it again.
     #[serde(default)]
     address: Option<String>,
@@ -605,7 +605,7 @@ pub fn restore_autostart_if_running(
 
 /// Pure selection rule for startup/boot recovery: stopped development containers configured with `boot.autostart=false`
 /// that are not yet recorded in Caddy's `sleeping` map and not exempted by the Agent's `never_sleep` list need their
-/// routes moved to `wake.sock` and Gateway notified `asleep`.
+/// routes moved to `wake.sock` and Hub notified `asleep`.
 fn stopped_defaults_needing_recovery(
     containers: &[super::incus::ListedContainer],
     sleeping: &std::collections::BTreeMap<u64, Dial>,
@@ -625,7 +625,7 @@ fn stopped_defaults_needing_recovery(
 /// After a host reboot (or agent start), ensures any stopped non-exempt development default container with
 /// `boot.autostart=false` has its Caddy routes pointed at `wake.sock` (and recorded in `state.sleeping` for headless
 /// defaults too) and any stale freeze plan discarded, returning the recovered Instance IDs so the caller notifies the
-/// Gateway `asleep`.
+/// Hub `asleep`.
 pub fn reconcile_stopped_defaults(ctx: &Context) -> Result<Vec<u64>, String> {
     let sleeping = caddy::block_on(async {
         Ok::<_, String>(
@@ -679,7 +679,7 @@ pub fn reconcile_stopped_defaults(ctx: &Context) -> Result<Vec<u64>, String> {
 
 /// The sleep's order: `to_wake` (visits go to `wake.sock`), then `freeze`. When the freeze fails and the container
 /// still runs, `back` swaps the visits back to it; a container left frozen or stopped keeps the swap, so its next
-/// visit or the Gateway's rollback wake brings it back.
+/// visit or the Hub's rollback wake brings it back.
 fn sleep_with(
     to_wake: impl FnOnce() -> Result<(), String>,
     freeze: impl FnOnce() -> std::io::Result<orbit_power::Receipt>,
@@ -725,7 +725,7 @@ struct WakeParams {
     /// How long to wait for the web port; 30 seconds when absent.
     #[serde(default)]
     ready_seconds: Option<u64>,
-    /// The address the Gateway records as the container's upstream. A wake that boots the container reserves it on the
+    /// The address the Hub records as the container's upstream. A wake that boots the container reserves it on the
     /// NIC first and refuses (`instance.address_changed`) when the container comes up with another.
     #[serde(default)]
     address: Option<String>,
@@ -735,7 +735,7 @@ struct WakeParams {
     dev_env: Option<DevEnv>,
     /// Current websocket projection for an explicit wake; local wakes use the staged one.
     websocket_env: Option<InstanceEnv>,
-    /// True for internal Gateway lifecycle wakes (`deploy`, `setup`, `clone`, `destroy`), which should not count as
+    /// True for internal Hub lifecycle wakes (`deploy`, `setup`, `clone`, `destroy`), which should not count as
     /// explicit user activity.
     #[serde(default)]
     internal: bool,
@@ -757,6 +757,19 @@ impl WakeParams {
             WebProbe::NotConfigured
         }
     }
+
+    fn wake(&self) -> Wake<'_> {
+        Wake {
+            probe: self.probe(),
+            ready: self.ready_seconds.map(Duration::from_secs),
+            pin: self.address.as_deref(),
+            env: self.dev_env.as_ref(),
+            websocket_env: self.websocket_env.as_ref(),
+            // With `conn`, `ensure_ready` follows the wake and reconciles Conn Server itself.
+            conn: !self.conn,
+            ..Wake::headless(Visitors::Release)
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -768,7 +781,7 @@ fn yes() -> bool {
 pub enum Visitors {
     /// Swap them back to the container: visitors reach the app.
     Release,
-    /// Leave them as they are: the Gateway renders the Instance's stale Process units, then wakes it again to release
+    /// Leave them as they are: the Hub renders the Instance's stale Process units, then wakes it again to release
     /// visitors.
     Hold,
 }
@@ -860,6 +873,12 @@ fn wake_container_with_ready(
                 // A boot reads the container's node-bound files: they name this node's gateway, wherever the container
                 // or its image was made.
                 super::rebind::rewrite(ctx, &project, &name, None)?;
+                // Conn never keeps the application down: the next converge tries again.
+                if let Err(error) =
+                    super::conn::prepare_boot(&ctx.roles.effective(), &project, &name)
+                {
+                    tracing::warn!(instance_id, %error, "prepare Conn Server before the boot failed");
+                }
                 if let Some(ip) = wake.pin {
                     super::pin_address(&project, &name, ip)?;
                 }
@@ -966,6 +985,17 @@ fn wake_container_with_ready(
     {
         tracing::warn!(instance_id, %error, "converge GitHub credentials after wake");
     }
+    if let Ok((how, _)) = &result {
+        wake.reconcile_conn(how, instance_id, || {
+            super::conn::reconcile_resumed(
+                &ctx.roles.effective(),
+                &project,
+                &name,
+                instance_id,
+                &ctx.deferred_conn_servers,
+            )
+        });
+    }
     result
 }
 
@@ -1037,15 +1067,34 @@ pub(super) struct Wake<'a> {
     visitors: Visitors,
     /// Whether the wake brings the container's development mail path up to date.
     mail: bool,
+    /// Whether the wake reconciles the Conn Server of a container it resumed.
+    conn: bool,
 }
 
 impl Wake<'_> {
     /// The start of a container its create is still making. The create picks the Mailpit itself, from the holder the
-    /// Gateway named with it: the node's stored target may be a holder that is gone by now.
+    /// Hub named with it: the node's stored target may be a holder that is gone by now.
     pub(super) const fn for_create() -> Wake<'static> {
         Wake {
             mail: false,
+            conn: false,
             ..Wake::headless(Visitors::Release)
+        }
+    }
+
+    /// Runs `reconcile` for a container this wake resumed. The Instance is awake and its visits are released by then:
+    /// a failure is logged and reported with the node's state, and the next wake or converge tries again.
+    fn reconcile_conn(
+        &self,
+        how: &str,
+        instance_id: u64,
+        reconcile: impl FnOnce() -> Result<(), String>,
+    ) {
+        if self.conn
+            && how == "resumed"
+            && let Err(error) = reconcile()
+        {
+            tracing::warn!(instance_id, %error, "reconcile Conn Server after wake failed");
         }
     }
 
@@ -1066,11 +1115,12 @@ impl Wake<'_> {
             websocket_env: None,
             visitors,
             mail: true,
+            conn: true,
         }
     }
 }
 
-/// The running container holds `ip`, the address the Gateway records, and its NIC reserves it: a container that was
+/// The running container holds `ip`, the address the Hub records, and its NIC reserves it: a container that was
 /// running unpinned keeps it from now on. Refuses (`instance.address_changed`) a container that holds another address,
 /// which is not pinned, as the `app-dev` converge leaves it.
 fn check_address(project: &str, name: &str, ip: &str) -> Result<(), String> {
@@ -1146,9 +1196,13 @@ fn wake_and_wait(ctx: &Context, instance_id: u64, wake: Wake<'_>) -> Result<(), 
 }
 
 /// Wakes an existing development container through `orbit_power` as [`ensure_awake`] does, without waiting for systemd:
-/// for a caller that stops the container next.
+/// for a caller that stops the container next, so its Conn Server stays as it is.
 pub fn wake_headless(ctx: &Context, instance_id: u64) -> Result<(), String> {
-    wake_container(ctx, instance_id, Wake::headless(Visitors::Release)).map(|_| ())
+    let wake = Wake {
+        conn: false,
+        ..Wake::headless(Visitors::Release)
+    };
+    wake_container(ctx, instance_id, wake).map(|_| ())
 }
 
 /// Params [`WakeParams`]. Answers `{wake: "resumed"|"booted", restore, reason, processes, pages_read, ...}`. A failed
@@ -1161,16 +1215,7 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
     {
         return Err(format!("params.ready_seconds is 1 to {MAX_READY_SECONDS}"));
     }
-    let wake = Wake {
-        probe: p.probe(),
-        ready: p.ready_seconds.map(Duration::from_secs),
-        pin: p.address.as_deref(),
-        env: p.dev_env.as_ref(),
-        websocket_env: p.websocket_env.as_ref(),
-        visitors: Visitors::Release,
-        mail: true,
-    };
-    let (how, receipt) = wake_selected(ctx, p.instance_id, p.production, wake)?;
+    let (how, receipt) = wake_selected(ctx, p.instance_id, p.production, p.wake())?;
     if !p.production && p.conn {
         let project = project_of(&ctx.roles, p.instance_id)?;
         super::conn::ensure_ready(
@@ -1408,7 +1453,7 @@ mod tests {
         assert!(parse::<WakeParams>(&json!({"instance_id": 3})).unwrap().web);
         let p: WakeParams = parse(&json!({"instance_id": 3, "address": "10.253.0.30"})).unwrap();
         assert_eq!(p.address.as_deref(), Some("10.253.0.30"));
-        // A field this agent does not know is ignored: a Gateway with a newer order shape still wakes it.
+        // A field this agent does not know is ignored: a Hub with a newer order shape still wakes it.
         assert!(parse::<WakeParams>(&json!({"instance_id": 3, "extra": 1})).is_ok());
         assert!(parse::<SleepParams>(&json!({"instance_id": 3, "route": false})).is_ok());
         let probe = |v: Value| parse::<WakeParams>(&v).unwrap().probe();
@@ -1590,6 +1635,70 @@ mod tests {
         assert_eq!(refreshed.get(), 2);
         refresh_resumed("booted", 7, refresh(Ok(true)));
         assert_eq!(refreshed.get(), 2);
+    }
+
+    /// An Instance frozen across the update that brought QUIC: `instance:wake` sends no `conn`, and a visit has no params.
+    #[test]
+    fn an_ordinary_wake_migrates_a_resumed_conn_server_once_idle() {
+        use super::super::conn::{
+            ConnServerReconcileOutcome as Outcome, DeferReason, ReconcileDecision,
+            decide_conn_server_reconcile_with_socket as decide, reconcile_recorded,
+            tests::live_environment_is_current,
+        };
+        use orbit_agent::conn_guest::{DeferredConnServerSet, TurnActivity};
+
+        let current = live_environment_is_current(Some("0"));
+        let explicit: WakeParams = parse(&json!({"instance_id": 7})).unwrap();
+        let visit = Wake::headless(Visitors::Release);
+        for wake in [explicit.wake(), visit] {
+            for (turns, deferred) in [(TurnActivity::Idle, false), (TurnActivity::Active(1), true)]
+            {
+                let conn_servers = DeferredConnServerSet::default();
+                let decided = Cell::new(None);
+                wake.reconcile_conn("resumed", 7, || {
+                    reconcile_recorded(&conn_servers, ("p", "instance-7"), || {
+                        let (decision, _) = decide(Some("/exe"), "/exe", current, || Ok(turns));
+                        decided.set(Some(decision));
+                        let target = "active".to_owned();
+                        let outcome = match decision {
+                            ReconcileDecision::RestartNow => Outcome::Restarted { target },
+                            ReconcileDecision::DeferBusy(_) => Outcome::Deferred {
+                                target,
+                                reason: DeferReason::Busy,
+                            },
+                            other => panic!("{other:?}"),
+                        };
+                        (Ok(outcome), None)
+                    })
+                    .map(drop)
+                });
+                let wanted = if deferred {
+                    ReconcileDecision::DeferBusy(1)
+                } else {
+                    ReconcileDecision::RestartNow
+                };
+                assert_eq!(decided.get(), Some(wanted));
+                // The background sweep restarts a deferred Conn Server after its turns.
+                assert_eq!(!conn_servers.is_empty(), deferred);
+            }
+        }
+    }
+
+    #[test]
+    fn a_wake_leaves_conn_server_to_its_boot_create_or_readiness_check() {
+        let calls = Cell::new(0);
+        let count = || {
+            calls.set(calls.get() + 1);
+            Err("incus.unreachable".to_owned())
+        };
+        let with_conn: WakeParams = parse(&json!({"instance_id": 7, "conn": true})).unwrap();
+        Wake::headless(Visitors::Hold).reconcile_conn("booted", 7, count);
+        Wake::for_create().reconcile_conn("resumed", 7, count);
+        with_conn.wake().reconcile_conn("resumed", 7, count);
+        assert_eq!(calls.get(), 0);
+        // A failure ends in the log: the Instance is awake.
+        Wake::headless(Visitors::Hold).reconcile_conn("resumed", 7, count);
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

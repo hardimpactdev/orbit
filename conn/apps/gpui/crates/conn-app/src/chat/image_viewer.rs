@@ -8,7 +8,7 @@
 //! state when the picture does not load. It closes on Escape, on `Back` and on a click outside
 //! the picture, and gives the keyboard back to what had it before.
 //!
-//! Native keeps the same behavior. [`ImageViewer`] is a window-level overlay owned by `ConnApp`
+//! Native keeps the same behavior. [`ImageViewer`] is a window-level overlay owned by `ConnMacApp`
 //! (so it draws above the header and the right panel). The chat only asks for it with
 //! [`ChatEvent::OpenImageViewer`]. The thumbnails are decoded at tile size and kept in a bounded
 //! cache ([`super::thumb_cache`]), so the viewer downloads and decodes the whole picture itself,
@@ -122,7 +122,7 @@ pub(crate) struct ViewerOpen {
     pub(crate) return_focus: Option<FocusHandle>,
 }
 
-/// What the viewer tells `ConnApp`.
+/// What the viewer tells `ConnMacApp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImageViewerEvent {
     Close,
@@ -530,7 +530,7 @@ impl ImageViewer {
         }
     }
 
-    /// Stops running loads and frees every picture's texture. `ConnApp` calls it as the viewer
+    /// Stops running loads and frees every picture's texture. `ConnMacApp` calls it as the viewer
     /// closes; a picture that is dropped without it stays in the window's texture atlas.
     pub(crate) fn release_images(&mut self, cx: &mut Context<'_, Self>) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -951,7 +951,7 @@ impl Render for ImageViewer {
             }
             self.stage.window = (viewport_w, viewport_h);
         }
-        // Keys are routed here by `ConnApp`; keep typing out of the composer if focus is lost.
+        // Keys are routed here by `ConnMacApp`; keep typing out of the composer if focus is lost.
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }

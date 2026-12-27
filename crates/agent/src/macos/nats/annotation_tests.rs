@@ -60,7 +60,7 @@ async fn conn_server(status: StatusCode, body: Value) -> (u16, Arc<AtomicUsize>)
     (port, posts)
 }
 
-/// VMPal as the Technician sees it: one clone in `state`, whose CLI issues a prompt session. Every run is recorded.
+/// VMPal as the Orbit Agent sees it: one clone in `state`, whose CLI issues a prompt session. Every run is recorded.
 #[derive(Clone)]
 struct Vmpal {
     state: &'static str,
@@ -189,15 +189,15 @@ impl HostSystem for HostMac {
     }
 }
 
-/// The host delivery the handler makes, with the Station's CLI faked; `cli_runs` counts its runs.
+/// The host delivery the handler makes, with the Conn Server's CLI faked; `cli_runs` counts its runs.
 fn host_prompt(
     port: u16,
     cli_runs: Arc<AtomicUsize>,
 ) -> impl FnOnce(&str) -> Result<orbit_agent::conn_relay::Session, String> + Send + 'static {
     move |environment| {
-        let run = |station: &HostConnServer, args: &[&str]| {
+        let run = |conn_server: &HostConnServer, args: &[&str]| {
             cli_runs.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(station.port, port);
+            assert_eq!(conn_server.port, port);
             assert!(args.contains(&"orchestration:operate"));
             assert!(args.iter().all(|arg| !arg.contains(TOKEN)));
             Ok(Zeroizing::new(session_json()))
@@ -235,7 +235,7 @@ async fn annotation_deliver_mac_clone_posts() {
 }
 
 #[tokio::test]
-async fn annotation_deliver_mac_host_station_without_instance_facts_posts() {
+async fn annotation_deliver_mac_host_conn_server_without_instance_facts_posts() {
     let (port, posts) = conn_server(StatusCode::OK, json!({"posted":true})).await;
     // No clone is involved: VMPal is never asked.
     let mac = mac("running", 1024);
@@ -262,7 +262,7 @@ async fn annotation_deliver_mac_environment_mismatch_refused() {
         .unwrap_err();
     assert!(error.starts_with("conn.environment_mismatch:"), "{error}");
 
-    // The host Station serves env-1 too: no session is issued for env-2.
+    // The host Conn Server serves env-1 too: no session is issued for env-2.
     let cli_runs = Arc::new(AtomicUsize::new(0));
     let error = mac
         .relay
@@ -275,7 +275,7 @@ async fn annotation_deliver_mac_environment_mismatch_refused() {
 }
 
 #[test]
-fn annotation_deliver_mac_host_station_uses_its_own_listen_address_only() {
+fn annotation_deliver_mac_host_conn_server_uses_its_own_listen_address_only() {
     let runs = AtomicUsize::new(0);
     let run = |_: &HostConnServer, _: &[&str]| {
         runs.fetch_add(1, Ordering::SeqCst);

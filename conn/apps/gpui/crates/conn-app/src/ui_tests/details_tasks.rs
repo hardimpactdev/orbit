@@ -44,9 +44,9 @@ async fn reopened_thread_opens_older_task_from_details_after_disk_restore(cx: &m
 
 fn wait_until(
     cx: &mut TestAppContext,
-    app: &gpui_kit::Entity<ConnApp>,
+    app: &gpui_kit::Entity<ConnMacApp>,
     what: &str,
-    mut ready: impl FnMut(&ConnApp, &gpui_kit::App) -> bool,
+    mut ready: impl FnMut(&ConnMacApp, &gpui_kit::App) -> bool,
 ) {
     // Under allow_parking(), cx.condition enforces a 3 s real-time deadline that flakes under
     // parallel SQLite load. Pump the parked scheduler up to 15 s and name the timed-out wait.
@@ -175,7 +175,7 @@ async fn open_older_task(cx: &mut TestAppContext, db: Option<&std::path::Path>) 
             .iter()
             .any(|e| matches!(e, TimelineEntry::OrbitTask { .. }))
     );
-    let next = |app: &ConnApp| {
+    let next = |app: &ConnMacApp| {
         app.selected_timeline().and_then(|state| {
             state
                 .task_links

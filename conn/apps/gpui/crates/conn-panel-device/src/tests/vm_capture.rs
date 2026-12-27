@@ -60,7 +60,7 @@ fn capture_on(cx: &TestAppContext, panel: &Entity<DevicePanel>) -> bool {
     cx.read(|cx| panel.read(cx).vm.capture.on)
 }
 
-/// Re-reads permission as Commander becoming active does.
+/// Re-reads permission as Conn becoming active does.
 fn reactivate(cx: &mut TestAppContext, window: AnyWindowHandle, panel: &Entity<DevicePanel>) {
     update(cx, window, panel, |p, window, _| p.vm_track_focus(window));
 }
@@ -237,7 +237,7 @@ fn vm_capture_turns_on_only_while_every_condition_holds(cx: &mut TestAppContext)
     });
     reactivate(cx, window, &panel);
     assert!(!capture_on(cx, &panel), "still no Accessibility");
-    // A grant made in System Settings shows once Commander is active again.
+    // A grant made in System Settings shows once Conn is active again.
     update(cx, window, &panel, |p, _, _| {
         p.vm.capture.fake.os_permission = GRANTED
     });
@@ -279,7 +279,7 @@ fn vm_capture_turns_on_only_while_every_condition_holds(cx: &mut TestAppContext)
         if !capture_on(cx, &panel) {
             // A new socket waits for its config and a frame of it.
             update(cx, window, &panel, |p, _, _| {
-                p.vm.config = Some(VmConfig {
+                p.vm_session_mut().config = Some(VmConfig {
                     epoch: 1,
                     logical_width: 1440,
                     logical_height: 900,
@@ -288,7 +288,7 @@ fn vm_capture_turns_on_only_while_every_condition_holds(cx: &mut TestAppContext)
                     mode: None,
                     codec: ScreenCodec::H264,
                 });
-                p.vm.frame_epoch = Some(1);
+                p.vm_session_mut().frame_epoch = Some(1);
                 p.vm_announce_focus();
             });
         }
@@ -301,13 +301,13 @@ fn vm_capture_turns_on_only_while_every_condition_holds(cx: &mut TestAppContext)
     assert!(!capture_on(cx, &panel), "blurred");
     assert_eq!(sent(cx, &panel), [ScreenClientMessage::ReleaseAll], "once");
     update(cx, window, &panel, |p, window, cx| {
-        p.vm.frame_epoch = None;
+        p.vm_session_mut().frame_epoch = None;
         window.focus(&p.vm.focus, cx);
         p.vm_track_focus(window);
     });
     assert!(!capture_on(cx, &panel), "no frame of the epoch yet");
     update(cx, window, &panel, |p, _, _| {
-        p.vm.frame_epoch = Some(1);
+        p.vm_session_mut().frame_epoch = Some(1);
         p.vm_announce_focus();
     });
     assert!(capture_on(cx, &panel), "the frame shows");
@@ -460,7 +460,7 @@ fn vm_capture_a_display_change_forgets_held_keys_and_waits_for_its_frame(cx: &mu
         "nothing goes out without an epoch"
     );
     update(cx, window, &panel, |p, _, _| {
-        p.vm.frame_epoch = Some(2);
+        p.vm_session_mut().frame_epoch = Some(2);
         p.vm_announce_focus();
     });
     assert!(!cx.read(|cx| panel.read(cx).vm.capture.control.read(&mut None).blocked));
@@ -528,7 +528,7 @@ fn vm_capture_a_tap_macos_disabled_releases_and_returns_only_if_still_wanted(
 }
 
 /// After a release, a late focus event brings the viewport's focus back: until a click on
-/// the viewport, Commander keeps its shortcuts and nothing typed or forwarded reaches the VM.
+/// the viewport, Conn keeps its shortcuts and nothing typed or forwarded reaches the VM.
 fn assert_keyboard_stays_here(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
@@ -552,7 +552,7 @@ fn assert_keyboard_stays_here(
     );
     assert!(!capture_on(cx, panel), "focus alone does not capture");
     cx.simulate_keystrokes(window, "cmd-w");
-    assert_eq!(host.get(), 1, "Commander handles its own shortcut");
+    assert_eq!(host.get(), 1, "Conn handles its own shortcut");
     update(cx, window, panel, |p, window, cx| {
         use gpui_kit::EntityInputHandler as _;
         assert!(
@@ -963,7 +963,7 @@ fn vm_capture_todays_paste_path_keeps_writes_and_pastes_in_order(cx: &mut TestAp
         }),
     );
     update(cx, window, &panel, |p, _, _| {
-        p.vm.frame_epoch = Some(2);
+        p.vm_session_mut().frame_epoch = Some(2);
         p.vm_announce_focus();
     });
     vm_event(cx, &panel, VmEvent::ClipboardAck);
@@ -1088,17 +1088,17 @@ fn vm_capture_paste_is_dropped_by_timeout_epoch_change_release_and_focus_loss(
         }),
     );
     update(cx, window, &panel, |p, _, _| {
-        p.vm.frame_epoch = Some(2);
+        p.vm_session_mut().frame_epoch = Some(2);
         p.vm_announce_focus();
     });
     ack_does_nothing(cx, "epoch change");
     sent(cx, &panel);
     // Back on epoch 1 for the rest.
     update(cx, window, &panel, |p, _, _| {
-        if let Some(config) = p.vm.config.as_mut() {
+        if let Some(config) = p.vm_session_mut().config.as_mut() {
             config.epoch = 1;
         }
-        p.vm.frame_epoch = Some(1);
+        p.vm_session_mut().frame_epoch = Some(1);
         p.vm_announce_focus();
     });
 
@@ -1581,7 +1581,7 @@ fn vm_capture_an_input_monitoring_grant_replaces_a_keyless_tap(cx: &mut TestAppC
     VisualTestContext::from_window(window, cx).deactivate_window();
     assert!(!capture_on(cx, &panel));
     assert_eq!(fake(cx), (true, 1));
-    // Input Monitoring granted there; back in Commander a new tap is asked for.
+    // Input Monitoring granted there; back in Conn a new tap is asked for.
     update(cx, window, &panel, |p, _, _| {
         p.vm.capture.fake.os_permission = GRANTED
     });
@@ -1908,7 +1908,7 @@ fn vm_capture_the_toolbar_offers_the_settings_page_only_while_permission_is_miss
             1,
             vec![ACCESSIBILITY_SETTINGS_URL, ACCESSIBILITY_SETTINGS_URL]
         ),
-        "the first click also asks, so Commander is listed"
+        "the first click also asks, so Conn is listed"
     );
 
     update(cx, window, &panel, |p, _, _| {

@@ -167,7 +167,7 @@ fn linked(access: &'static str) -> Caller {
     Caller::Client(ClientCaller {
         session_id: "link-session".into(),
         max_runtime_mode: (access != "read-only").then_some(access),
-        label: "T3 Code · other".into(),
+        label: "Upstream · other".into(),
         linked: true,
         narrowed: None,
         sender_thread: None,
@@ -251,7 +251,7 @@ async fn forwards_with_the_callers_limits_and_a_scoped_retry_key() {
     assert_eq!(links["links"][0]["status"], "reachable");
 }
 
-/// Station forgets no link for an agent: `conn_environment_unlink` is not listed, is not
+/// Conn Server forgets no link for an agent: `conn_environment_unlink` is not listed, is not
 /// searchable, and a call finds no such tool, with links on or off. Nothing leaves for a peer.
 #[tokio::test(flavor = "current_thread")]
 async fn retired_environment_unlink_tool_is_unknown() {
@@ -389,7 +389,7 @@ async fn a_peer_links_work_stays_within_its_link() {
         .unwrap();
     assert_eq!(
         projection["thread"]["linkOrigin"],
-        json!({"sessionId": "link-session", "label": "T3 Code · other", "access": "auto"}),
+        json!({"sessionId": "link-session", "label": "Upstream · other", "access": "auto"}),
         "the thread carries its link"
     );
     let (code, message) = link

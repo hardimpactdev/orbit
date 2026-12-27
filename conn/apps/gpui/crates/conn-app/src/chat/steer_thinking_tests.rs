@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 
 use super::card_shots::settle;
-use crate::app::{ConnApp, register_keybindings};
+use crate::app::{ConnMacApp, register_keybindings};
 
 const WIDTH_PX: f32 = 1100.0;
 const HEIGHT_PX: f32 = 720.0;
@@ -122,7 +122,10 @@ fn headless() -> HeadlessAppContext {
     )
 }
 
-fn open(ctx: &mut HeadlessAppContext, thread: ThreadState) -> (AnyWindowHandle, Entity<ConnApp>) {
+fn open(
+    ctx: &mut HeadlessAppContext,
+    thread: ThreadState,
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let theme = conn_theme::theme_by_id("dark-ocean")
         .unwrap_or_else(|| panic!("dark-ocean is not a built-in theme"));
     let tokens = Tokens::derive(&theme);
@@ -144,7 +147,7 @@ fn open(ctx: &mut HeadlessAppContext, thread: ThreadState) -> (AnyWindowHandle, 
             cx,
             {
                 let tokens = tokens.clone();
-                move |window, cx| cx.new(|cx| ConnApp::new(theme.id, tokens, None, window, cx))
+                move |window, cx| cx.new(|cx| ConnMacApp::new(theme.id, tokens, None, window, cx))
             },
         )
         .unwrap_or_else(|error| panic!("no window: {error}"))
@@ -161,7 +164,7 @@ fn open(ctx: &mut HeadlessAppContext, thread: ThreadState) -> (AnyWindowHandle, 
 fn set_thread(
     ctx: &mut HeadlessAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     thread: ThreadState,
 ) {
     ctx.update(|cx| {

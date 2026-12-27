@@ -95,7 +95,7 @@ async fn serve_in(dir: TempDir, root: PathBuf) -> Server {
     serve_with(dir, root, projects).await
 }
 
-/// [`serve_in`] with `projects` as the Station's project rows: none for a rowless Station.
+/// [`serve_in`] with `projects` as the Conn Server's project rows: none for a rowless Conn Server.
 async fn serve_with(dir: TempDir, root: PathBuf, projects: Vec<ProjectConfig>) -> Server {
     let mut config = EngineConfig::new(dir.0.join("engine.sqlite"));
     config.projects = projects;
@@ -469,7 +469,7 @@ fn ids(ids: &[&str]) -> Vec<String> {
     ids.iter().map(|id| (*id).to_owned()).collect()
 }
 
-/// A Station with no project rows names each rowless thread's bound folder, once per folder,
+/// A Conn Server with no project rows names each rowless thread's bound folder, once per folder,
 /// with no project and every thread bound there.
 #[test]
 fn work_checkouts_name_rowless_bound_folders() {
@@ -624,11 +624,11 @@ fn work_checkouts_skip_malformed_folder_bindings() {
     }
 }
 
-/// A Station with no project rows, as a task instance boots: each rowless thread's folder is
+/// A Conn Server with no project rows, as a task instance boots: each rowless thread's folder is
 /// listed by `GET /api/orbit/work` with its threads and no project, archived threads still
 /// count, and a deleted thread no longer does.
 #[tokio::test(flavor = "current_thread")]
-async fn work_lists_rowless_bound_folders_on_a_station_with_no_projects() {
+async fn work_lists_rowless_bound_folders_on_a_conn_server_with_no_projects() {
     let dir = TempDir::new();
     clean_repo(&dir.0.join("workspace"));
     clean_repo(&dir.0.join("other"));
@@ -652,7 +652,7 @@ async fn work_lists_rowless_bound_folders_on_a_station_with_no_projects() {
     assert_eq!(
         server.engine.projects_snapshot().await.unwrap(),
         Vec::<Value>::new(),
-        "the Station holds no project row"
+        "the Conn Server holds no project row"
     );
     let row = |body: &Value, path: &std::path::Path| {
         body["checkouts"]
@@ -1054,3 +1054,237 @@ async fn orbit_delegated_children_are_listed_by_parent() {
 
 #[path = "orbit_delivery_tests.rs"]
 mod delivery;
+
+/// A server over `deps` with the methods in `table`, and its auth store.
+async fn serve_methods(
+    table: MethodTable,
+    deps: crate::methods::Deps,
+) -> (std::net::SocketAddr, Arc<auth::AuthStore>) {
+    let auth = auth::AuthStore::in_memory();
+    let state = AppState {
+        table: Arc::new(table),
+        auth: auth.clone(),
+        descriptor: crate::environment::fixed_descriptor(crate::environment::descriptor(
+            "env-test", "Test", false, None,
+        )),
+        engine: None,
+        deps,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, crate::http::router(state)).await });
+    (addr, auth)
+}
+
+fn session(auth: &auth::AuthStore, scope: &str, subject: &str) -> String {
+    auth.issue_session(auth::SessionRequest {
+        scopes: vec![scope.into()],
+        label: None,
+        subject: Some(subject.into()),
+        ttl_ms: auth::SESSION_TTL_MS,
+    })
+    .unwrap()
+    .token
+}
+
+/// One request, with the header the orchestration routes need: the status and the body as JSON.
+async fn request(
+    addr: std::net::SocketAddr,
+    route: &str,
+    token: Option<&str>,
+    body: &str,
+) -> (u16, Value) {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let auth = token.map_or(String::new(), |t| format!("authorization: Bearer {t}\r\n"));
+    let request = format!(
+        "{route} HTTP/1.1\r\nhost: x\r\n{auth}x-conn-orchestration-protocol: 2\r\n\
+         connection: close\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).await.unwrap();
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    (
+        text[9..12].parse().unwrap(),
+        serde_json::from_str(body).unwrap_or(Value::Null),
+    )
+}
+
+const CONFIG: &str = "GET /api/orbit/config";
+const REFRESH: &str = "POST /api/orbit/providers/refresh";
+
+/// Any session with `orchestration:read` gets the config and the refresh, whatever its subject:
+/// the Orbit Agent calls them with held, observer and rollout sessions.
+#[tokio::test(flavor = "current_thread")]
+async fn config_and_provider_refresh_need_only_orchestration_read() {
+    let dir = TempDir::new();
+    let environment = Arc::new(
+        crate::environment::Environment::load(
+            &dir.0,
+            Some("Sidecar".into()),
+            dir.0.clone(),
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let deps = crate::methods::Deps {
+        environment: Some(environment.clone()),
+        ..Default::default()
+    };
+    let (addr, auth) = serve_methods(crate::method_table(&deps), deps).await;
+    for subject in ["orbit-held-7", "orbit-agent-conn-observe", "orbit-rollout"] {
+        let token = session(&auth, "orchestration:read", subject);
+        let (status, config) = request(addr, CONFIG, Some(&token), "").await;
+        assert_eq!(status, 200, "{subject}: {config}");
+        assert_eq!(
+            config["environment"]["environmentId"],
+            environment.environment_id()
+        );
+        assert!(config["settings"].is_object(), "{config}");
+        let refreshed = request(addr, REFRESH, Some(&token), "").await;
+        assert_eq!(refreshed, (200, json!({"providers": []})), "{subject}");
+    }
+    let narrow = session(&auth, "terminal:read", "orbit-held-7");
+    for route in [CONFIG, REFRESH] {
+        let (status, body) = request(addr, route, None, "").await;
+        assert_eq!((status, &body["code"]), (401, &json!("auth_invalid")));
+        let (status, body) = request(addr, route, Some("not-a-token"), "").await;
+        assert_eq!(
+            (status, &body["reason"]),
+            (401, &json!("invalid_credential"))
+        );
+        let (status, body) = request(addr, route, Some(&narrow), "").await;
+        assert_eq!(status, 403, "{route}");
+        assert_eq!(body["requiredPermission"], "orchestration:read");
+    }
+}
+
+/// The refresh body is the method's input as sent, an empty one is `{}`, and the method's typed
+/// failure comes back whole.
+#[tokio::test(flavor = "current_thread")]
+async fn provider_refresh_passes_its_body_to_the_method() {
+    let mut table = MethodTable::new();
+    table.unary("server.refreshProviders", |_, input: Value| async move {
+        if input["instanceId"] == "broken" {
+            let error = json!({"_tag": "ProviderSetupError", "operation": "refresh-models"});
+            return Err(crate::table::Failure::Fail(error));
+        }
+        Ok(json!({"input": input}))
+    });
+    let (addr, auth) = serve_methods(table, Default::default()).await;
+    let token = session(&auth, "orchestration:read", "orbit-held-7");
+    let refresh = async |body: &str| request(addr, REFRESH, Some(&token), body).await;
+
+    assert_eq!(refresh("").await, (200, json!({"input": {}})));
+    let input = json!({"instanceId": "codex", "refreshModels": true, "omitProviders": true});
+    assert_eq!(
+        refresh(&input.to_string()).await,
+        (200, json!({"input": input}))
+    );
+    for body in ["{", "[]", "null"] {
+        let (status, error) = refresh(body).await;
+        assert_eq!((status, &error["reason"]), (400, &json!("invalid_body")));
+    }
+    let (status, error) = refresh(r#"{"instanceId":"broken"}"#).await;
+    assert_eq!(
+        (status, &error["_tag"]),
+        (502, &json!("ProviderSetupError"))
+    );
+}
+
+/// `?bounded=1` answers what a new `acceptBoundedSnapshot` stream opens with: the newest window,
+/// yet every provider session and all unfinished work, however old. Without it the route still
+/// answers the whole projection.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bounded_thread_read_is_the_streams_bounded_snapshot() {
+    let server = serve_folder().await;
+    server.create("t1").await;
+    server.send("t1", 1, "usage").await;
+    server.wait_shell("t1", "status", "completed").await;
+    // Old unfinished work under 600 later items, each row a copy of the real turn's.
+    let subagent = |id: &str, status: &str| {
+        json!({
+            "id": id, "threadId": "t1", "runId": "run:done", "parentNodeId": "node:gone",
+            "origin": "provider_native", "createdBy": "agent", "driver": "claudeAgent",
+            "providerInstanceId": "claudeAgent", "providerThreadId": null,
+            "childThreadId": null, "nativeTaskRef": null, "prompt": "Look", "title": null,
+            "model": null, "status": status, "result": null, "startedAt": null,
+            "completedAt": null, "updatedAt": "2026-01-01T00:00:00Z",
+        })
+        .to_string()
+    };
+    let db = rusqlite::Connection::open(server._dir.0.join("engine.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    for (n, id, status) in [
+        (2, "run:live", "running"),
+        (3, "run:done", "completed"),
+        (4, "run:latest", "completed"),
+    ] {
+        db.execute(
+            "INSERT INTO entities (thread_id,kind,id,first_seq,seq,ordinal,body)
+             SELECT thread_id, kind, ?1, 1000+?2, seq, ?2,
+                    json_set(body, '$.id', ?1, '$.ordinal', ?2, '$.status', ?3)
+             FROM entities WHERE thread_id='t1' AND kind='runs' LIMIT 1",
+            rusqlite::params![id, n, status],
+        )
+        .unwrap();
+    }
+    for (n, id, status) in [(1, "sub:live", "running"), (2, "sub:done", "completed")] {
+        db.execute(
+            "INSERT INTO entities (thread_id,kind,id,first_seq,seq,ordinal,body)
+             VALUES ('t1','subagents',?1,1100+?2,1,NULL,?3)",
+            rusqlite::params![id, n, subagent(id, status)],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<600),
+              item AS (SELECT * FROM entities WHERE thread_id='t1' AND kind='turnItems'
+                       AND body ->> '$.type'='user_message' LIMIT 1)
+         INSERT INTO entities (thread_id,kind,id,first_seq,seq,ordinal,body)
+         SELECT thread_id, kind, 'item:'||i, 2000+i, seq, 1000000+i,
+                json_set(body, '$.id', 'item:'||i, '$.ordinal', 1000000+i, '$.runId',
+                         iif(i<300, 'run:done', 'run:latest')) FROM item, n",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let get = async |path: &str| {
+        let route = format!("GET /api/orchestration/threads/{path}");
+        request(server.addr, &route, Some(&server.observer), "").await
+    };
+    let ids = |rows: &Value| -> Vec<String> {
+        let rows = rows.as_array().unwrap().iter();
+        rows.map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let (status, bounded) = get("t1?bounded=1").await;
+    assert_eq!(status, 200, "{bounded}");
+    let input = json!({"threadId": "t1", "acceptBoundedSnapshot": true});
+    let mut stream = server
+        .engine
+        .subscribe_thread(from_json(input).unwrap())
+        .await
+        .unwrap();
+    let first = stream.recv().await.unwrap().unwrap();
+    assert_eq!(bounded, conn_contract::to_json(&first));
+    assert_eq!(bounded["hasMoreHistory"], true);
+
+    let (status, full) = get("t1").await;
+    assert_eq!(status, 200);
+    assert_eq!(full.get("hasMoreHistory"), None);
+    assert_eq!(get("t1?bounded=0").await, (200, full.clone()));
+    let (window, whole) = (&bounded["projection"], &full["projection"]);
+    let items = |projection: &Value| projection["visibleTurnItems"].as_array().unwrap().len();
+    assert!(items(whole) > 600 && items(window) < 600);
+    assert_eq!(window["providerSessions"], whole["providerSessions"]);
+    assert!(!ids(&window["providerSessions"]).is_empty());
+    assert_eq!(ids(&whole["runs"]).len(), 4);
+    assert_eq!(ids(&window["runs"]), ["run:live", "run:latest"]);
+    assert_eq!(ids(&whole["subagents"]), ["sub:live", "sub:done"]);
+    assert_eq!(ids(&window["subagents"]), ["sub:live"]);
+
+    assert_eq!(get("nope?bounded=1").await, (404, Value::Null));
+}

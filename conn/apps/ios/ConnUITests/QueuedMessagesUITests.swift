@@ -16,7 +16,7 @@ final class QueuedMessagesUITests: XCTestCase {
         self.server = server
         _ = try Data(contentsOf: XCTUnwrap(URL(string: server + "/reset")))
         app.launchEnvironment["CONN_TEST_APPEARANCE"] = ProcessInfo.processInfo.environment["CONN_PROOF_APPEARANCE"] ?? "dark"
-        app.launchEnvironment["CONN_TEST_TASK_GATEWAY"] = server
+        app.launchEnvironment["CONN_TEST_TASK_HUB"] = server
         app.launchEnvironment["CONN_TEST_SAVED_SESSION"] =
             #"{"serverURL":"\#(server)","bearerToken":"fixture","environmentId":"primary"}"#
         app.launchArguments = ["--reset-session"]

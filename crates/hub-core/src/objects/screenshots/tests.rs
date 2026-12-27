@@ -253,7 +253,7 @@ async fn an_upload_dropped_half_way_leaves_no_file() {
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn sweep_removes_temp_files_a_stopped_gateway_left() {
+async fn sweep_removes_temp_files_a_stopped_hub_left() {
     let (_dir, store) = store();
     assert_eq!(store.sweep().await.unwrap(), Swept::default());
     std::fs::create_dir_all(store.temp_dir()).unwrap();

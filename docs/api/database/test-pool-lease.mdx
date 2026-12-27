@@ -20,7 +20,7 @@ description: "Lease one clean parallel test database slot from an Instance-owned
 <div className="flow-at" data-chart="database/test-pool-lease"></div>
 
 <Accordion title="Changes from Orbit">
-- Orbit let test runners pick `<DB_DATABASE>_test_<token>` directly without Gateway slot tracking; `database:test-pool:lease` adds atomic slot leasing in SQLite (`POST /api/v1/database-connections/{database_connection}/test-pool/lease`, `201 Created`) so parallel runs receive clean slots, expired slots remain reserved until cleaned, and `env.DB_HOST` resolves to the container-reachable bridge or private IPv4 address without returning passwords.
+- Orbit let test runners pick `<DB_DATABASE>_test_<token>` directly without Hub slot tracking; `database:test-pool:lease` adds atomic slot leasing in SQLite (`POST /api/v1/database-connections/{database_connection}/test-pool/lease`, `201 Created`) so parallel runs receive clean slots, expired slots remain reserved until cleaned, and `env.DB_HOST` resolves to the container-reachable bridge or private IPv4 address without returning passwords.
 </Accordion>
 
 ## Error codes

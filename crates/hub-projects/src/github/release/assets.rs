@@ -17,13 +17,13 @@ const MAX_CHECKSUM: u64 = 512;
 
 pub use orbit_hub_core::release_assets::Platform;
 
-/// A published build. Only Linux publishes a Gateway or the private DNS server, so neither has a platform.
+/// A published build. Only Linux publishes a Hub or the private DNS server, so neither has a platform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Binary {
-    Gateway,
+    Hub,
     Agent(Platform),
-    Station(Platform),
-    /// The standalone private DNS server, `orbit-dns`, a bare Linux binary like the Gateway's.
+    ConnServer(Platform),
+    /// The standalone private DNS server, `orbit-dns`, a bare Linux binary like the Hub's.
     Dns,
 }
 
@@ -31,14 +31,14 @@ impl Binary {
     /// The build's current asset name: the Hub's is `orbit-hub-<sha>`, the Conn Server's `conn-server-<sha>`.
     pub fn asset(self, sha: &str) -> String {
         match self {
-            Self::Gateway => format!("orbit-hub-{sha}-{}", Platform::LinuxX86_64.as_str()),
+            Self::Hub => format!("orbit-hub-{sha}-{}", Platform::LinuxX86_64.as_str()),
             Self::Dns => format!(
                 "{}-{sha}-{}",
                 orbit_proto::dns_binary::BINARY,
                 Platform::LinuxX86_64.as_str()
             ),
             Self::Agent(platform) => format!("orbit-agent-{sha}-{}.tar.gz", platform.as_str()),
-            Self::Station(platform) => format!("conn-server-{sha}-{}.tar.gz", platform.as_str()),
+            Self::ConnServer(platform) => format!("conn-server-{sha}-{}.tar.gz", platform.as_str()),
         }
     }
 
@@ -48,11 +48,11 @@ impl Binary {
     fn published_names(self, sha: &str) -> Vec<String> {
         let name = self.asset(sha);
         match self {
-            Self::Gateway => vec![
+            Self::Hub => vec![
                 name,
                 format!("orbit-gateway-{sha}-{}", Platform::LinuxX86_64.as_str()),
             ],
-            Self::Station(platform) => vec![
+            Self::ConnServer(platform) => vec![
                 name,
                 format!("orbit-station-{sha}-{}.tar.gz", platform.as_str()),
             ],
@@ -294,11 +294,11 @@ impl Settings {
     }
 
     /// Only publication is a precondition. Size, digest and contents are checked by the release job.
-    pub async fn gateway_published(&self, api: &str, sha: &str) -> Result<bool> {
+    pub async fn hub_published(&self, api: &str, sha: &str) -> Result<bool> {
         Ok(self
             .builds(api)
             .await?
-            .uploaded_pair(Binary::Gateway, sha)
+            .uploaded_pair(Binary::Hub, sha)
             .is_some())
     }
 
@@ -399,7 +399,7 @@ mod tests {
     fn asset_names_follow_the_binary_and_platform() {
         let sha = "a".repeat(40);
         assert_eq!(
-            Binary::Gateway.asset(&sha),
+            Binary::Hub.asset(&sha),
             format!("orbit-hub-{sha}-linux-x86_64")
         );
         assert_eq!(
@@ -411,7 +411,7 @@ mod tests {
             format!("orbit-agent-{sha}-darwin-arm64.tar.gz")
         );
         assert_eq!(
-            Binary::Station(Platform::LinuxX86_64).asset(&sha),
+            Binary::ConnServer(Platform::LinuxX86_64).asset(&sha),
             format!("conn-server-{sha}-linux-x86_64.tar.gz")
         );
         assert_eq!(
@@ -425,12 +425,12 @@ mod tests {
         let linux = Platform::LinuxX86_64;
         for (binary, new, old, suffix) in [
             (
-                Binary::Station(linux),
+                Binary::ConnServer(linux),
                 "conn-server",
                 "orbit-station",
                 ".tar.gz",
             ),
-            (Binary::Gateway, "orbit-hub", "orbit-gateway", ""),
+            (Binary::Hub, "orbit-hub", "orbit-gateway", ""),
         ] {
             assert_renamed_pairs(binary, new, old, suffix);
         }

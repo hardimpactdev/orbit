@@ -1,6 +1,6 @@
 //! The desktop Nodes relay of one bridged registration (the rules of `conn-panel-browser`'s
 //! `nodes_relay.rs`, hosted by the service so a selection and its paired broker connection
-//! outlive Commander).
+//! outlive Conn).
 //!
 //! - **Target.** The broker and the one selectable `(project_id, instance_id)` come from the
 //!   trusted registration alone: the WebSocket endpoint is the registered mounted origin plus
@@ -378,7 +378,7 @@ async fn session(
             .parse()
             .map_err(|_| "Invalid bridge origin")?,
     );
-    let tls = conn_orbit::gateway::platform_tls_config().map_err(|_| "Desktop TLS unavailable")?;
+    let tls = conn_orbit::hub::platform_tls_config().map_err(|_| "Desktop TLS unavailable")?;
     let connect = connect_async_tls_with_config(
         request,
         Some(ws_config()),

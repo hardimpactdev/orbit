@@ -5,7 +5,7 @@
 //! and `gh auth status --json hosts`, then `GET /user` when a token is saved in Settings or set
 //! in `GH_TOKEN`/`GITHUB_TOKEN`, because `gh auth status` may not know those.
 //!
-//! Not built: the GitHub App sign-in. This server behaves as a T3 server without
+//! Not built: the GitHub App sign-in. This server behaves as an upstream server without
 //! `T3CODE_GITHUB_APP_CLIENT_ID`: no `appSignIn` offer, and a saved sign-in is not used.
 
 use conn_contract::{
@@ -297,7 +297,7 @@ pub fn rest_root(host: &str) -> String {
     }
 }
 
-/// Why a REST request failed, with the T3 error's `message`.
+/// Why a REST request failed, with the upstream error's `message`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
     /// `GitHubApiAuthenticationError` (401).
@@ -399,7 +399,7 @@ fn is_rate_limited(response: &HttpResponse) -> bool {
     text.contains("rate limit") || text.contains("abuse detection mechanism")
 }
 
-/// A REST request (`GitHubRest.rest`): the T3 headers, a bearer token, 30 s, 8 MiB.
+/// A REST request (`GitHubRest.rest`): the upstream headers, a bearer token, 30 s, 8 MiB.
 #[derive(Clone, Debug)]
 pub struct RestRequest<'a> {
     pub host: &'a str,
@@ -472,7 +472,7 @@ pub async fn rest(
         401 => Err(ApiError::Authentication {
             host: request.host.to_owned(),
         }),
-        // T3's REST policy reports a 404 without GitHub's own text (`GitHubRequestPolicy.ts`).
+        // Upstream's REST policy reports a 404 without GitHub's own text (`GitHubRequestPolicy.ts`).
         404 => Err(ApiError::NotFound {
             messages: Vec::new(),
         }),
@@ -565,7 +565,7 @@ async fn token_from_gh(
 }
 
 /// `GitHubCredentials.get` for a host: the token saved in Settings, else the environment's,
-/// else `gh`'s (the account chosen in Settings first, then the active login). T3 keeps the
+/// else `gh`'s (the account chosen in Settings first, then the active login). Upstream keeps the
 /// `gh` answer 5 minutes; this server asks `gh` on each call.
 pub async fn credential(
     ctx: DiscoveryContext<'_>,
@@ -1207,7 +1207,7 @@ mod tests {
         assert_eq!(stubs.log("gh"), "", "gh not asked");
     }
 
-    // "picks up a changed account on the next request without a restart" (T3 also checks its
+    // "picks up a changed account on the next request without a restart" (upstream also checks its
     // 5-minute cache with a call count; this server has no cache).
     #[tokio::test(flavor = "current_thread")]
     async fn follows_the_account_chosen_in_settings() {
@@ -1279,7 +1279,7 @@ mod tests {
                 "argv auth token --hostname github.com --user=gone",
                 "argv auth token --hostname github.com"
             ],
-            "T3's argv"
+            "Upstream's argv"
         );
     }
 
@@ -1383,7 +1383,7 @@ mod tests {
                 "PUT /user/starred/pingdotgg/t3code",
                 "PUT /user/starred/pingdotgg/uploadthing",
             ],
-            "T3's requests"
+            "Upstream's requests"
         );
         let put = requests.get(2).expect("put");
         assert!(

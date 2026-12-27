@@ -89,7 +89,7 @@ const IPHONE_KEYS = [
   "scrollTop",
 ];
 
-const LOOPBACK: ConnPanelBridgeConfig = { url: "http://127.0.0.1:4100", token: "station-secret" };
+const LOOPBACK: ConnPanelBridgeConfig = { url: "http://127.0.0.1:4100", token: "conn-server-secret" };
 const WEBKIT: ConnPanelBridgeConfig = { url: "", token: "", transport: "webkit" };
 
 function handler(reply: (message: unknown) => unknown): WebKitMessageHandler & { posted: unknown[] } {
@@ -281,7 +281,7 @@ describe("dispatch", () => {
     await openPullRequestCode({ kind: "mac", bridge: LOOPBACK, environmentId: "env-a" }, IDENTITY, RENAME);
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe("http://127.0.0.1:4100/conn/host-action");
-    expect((calls[0].init?.headers as Record<string, string>).Authorization).toBe("Bearer station-secret");
+    expect((calls[0].init?.headers as Record<string, string>).Authorization).toBe("Bearer conn-server-secret");
     expect(calls[0].init?.body).toBe(MAC_FIXTURE);
   });
 

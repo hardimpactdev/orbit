@@ -1,7 +1,7 @@
 //! A real-window bench of the turning glyphs (`--features badge-bench`,
 //! `CONN_BADGE_BENCH=<turning badges>`). Never in a release build.
 //!
-//! Opens a `ConnApp` window on the demo path (no server; point `HOME` somewhere disposable),
+//! Opens a `ConnMacApp` window on the demo path (no server; point `HOME` somewhere disposable),
 //! and runs a fixed script: unfocused and focused (each turning, then held by reduced motion),
 //! scroll, resize, sidebar collapse and row reflow. Only `focused` activates the app. Each
 //! phase prints one `BENCH` line: app CPU (`getrusage`, all threads), GPUI frames (root renders)
@@ -24,7 +24,7 @@ use gpui_kit::{
     WindowOptions, point, px, size,
 };
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 
 /// Rows in the bench sidebar: enough to scroll.
 const ROWS: usize = 80;
@@ -193,7 +193,7 @@ pub(crate) fn run(turning: usize, theme_id: String, tokens: Tokens, cx: &mut App
         cx,
         move |window, cx| {
             cx.new(|cx| {
-                ConnApp::new_with_boot_theme(
+                ConnMacApp::new_with_boot_theme(
                     theme_id,
                     tokens,
                     crate::theme_boot::BootTheme::default(),

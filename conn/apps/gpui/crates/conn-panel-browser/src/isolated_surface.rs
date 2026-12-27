@@ -193,7 +193,7 @@ pub enum SurfaceEvent {
     /// A surface held to one origin asked to show a link in a browser tab: a user's click off
     /// that origin, or a new-tab link.
     OpenTab(conn_web::NewTabRequest),
-    /// The surface took over the page an earlier Commander left in the CEF host
+    /// The surface took over the page an earlier Conn left in the CEF host
     /// ([`IsolatedSurface::reattach_page`]); nothing was loaded, and no `PageLoaded` follows.
     Reattached(PageRecord),
     /// The page could not be taken over. A new page will load when needed.
@@ -251,7 +251,7 @@ pub struct IsolatedSurface {
     #[cfg(any(test, feature = "test-support"))]
     sent_pointer: Vec<(&'static str, i32, i32)>,
     view: Rc<RefCell<Option<HostView>>>,
-    /// The page of an earlier Commander to take over instead of making one, once.
+    /// The page of an earlier Conn to take over instead of making one, once.
     reattach: Rc<Cell<Option<RecordedPage>>>,
     annotator_surface: Option<PanelSurface>,
     /// Cached CDP hit-tester for the live `HostView`.
@@ -564,7 +564,7 @@ impl IsolatedSurface {
         }
     }
 
-    /// Takes over `page`, left by an earlier Commander in the host process `incarnation`,
+    /// Takes over `page`, left by an earlier Conn in the host process `incarnation`,
     /// instead of making a page, when the view is made: the host's check and the attach use one
     /// captured session, so a restarted host's page of the same id is never taken.
     /// [`SurfaceEvent::Reattached`] or [`SurfaceEvent::ReattachFailed`] tells how it went.

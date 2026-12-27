@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [features]
-# `testing::TestTransactions` for extension tests that run without a Gateway Host.
+# `testing::TestTransactions` for extension tests that run without a Hub Host.
 testing = []
 
 [dependencies]

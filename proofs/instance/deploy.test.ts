@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { api, get, observe, subscribe, uuid, operationFact } from "../lib/api";
-import { installedStation } from "../lib/apps";
+import { installedConnServer } from "../lib/apps";
 import { backend, capacity, inventory, sampleInventory, snapshots, type Container } from "../lib/containers";
 import { withCleanup } from "../lib/diagnostics";
 import { record, section } from "../lib/evidence";
@@ -19,9 +19,9 @@ test(
       const { facts, outcomes } = observations;
       const timed = <T>(name: string, work: () => T | Promise<T>) => section(observations, name, work);
       const commits = w.commits!;
-      const installed = installedStation(w, dev);
+      const installed = installedConnServer(w, dev);
       facts.push({ installed });
-      expect(installed).toBe(w.station!.sha256);
+      expect(installed).toBe(w.connServer!.sha256);
       const slug = "proof-release";
       project(w, slug, facts);
       const source = await create(w, facts, "/instances", { project: slug, node: dev, name: "default" });
@@ -194,6 +194,7 @@ test(
             expect(address).toBe(previous?.address);
           }
           previous = active;
+          await timed("release Process " + rev, around.work);
           // A successful deploy reports live/old and named step failures, no outcome code.
           outcomes.push({
             id: paths[rev],
@@ -265,6 +266,9 @@ test(
         before = after;
       }
       await timed("refused deploys", around.refusedDeploys);
+      await timed("capacity refusal", around.capacityRefusal);
+      await timed("switch refusal", around.switchRefusal);
+      await timed("public refusal", around.publicRefusal);
       await timed("rollbacks", around.rollbacks);
       await timed("targets", around.targets);
     }),

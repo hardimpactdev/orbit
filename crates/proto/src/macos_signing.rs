@@ -7,7 +7,7 @@
 //!    naming a closed [`ApprovedBundle`], its exact [`ApprovedHelper`] set, input digest/size,
 //!    release metadata, and out-bucket key.
 //! 2. **Standalone arm64 executables** ([`BinarySignOrder`] -> [`BinarySignReceipt`]): a bounded
-//!    single-file `tar.gz` naming a closed [`ApprovedBinary`] (Darwin Technician `orbit-agent`),
+//!    single-file `tar.gz` naming a closed [`ApprovedBinary`] (Darwin Agent `orbit-agent`),
 //!    its expected signing identifier, immutable source commit SHA, input digest/size, and
 //!    out-bucket key (no invented `Info.plist`).
 //! 3. **Standalone Chromium (CEF) runtime frameworks** ([`ChromiumSignOrder`] ->
@@ -197,13 +197,13 @@ pub const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
 /// Maximum number of entries allowed in an input or output ZIP.
 pub const MAX_ARCHIVE_ENTRIES: usize = 32_768;
 
-/// Exact filename of the standalone Darwin Technician binary inside its `tar.gz` archive.
+/// Exact filename of the standalone Darwin Agent binary inside its `tar.gz` archive.
 pub const ORBIT_AGENT_BINARY_NAME: &str = "orbit-agent";
 
-/// Primary launchd and code-signing identifier for the Darwin Technician.
+/// Primary launchd and code-signing identifier for the Darwin Agent.
 pub const ORBIT_AGENT_IDENTIFIER: &str = "dev.hardimpact.orbit.agent";
 
-/// The earlier identifier of the standalone Technician and the Orbit Agent bundle, still accepted
+/// The earlier identifier of the standalone Orbit Agent and the Orbit Agent bundle, still accepted
 /// for upgrades and rollback.
 const RETAINED_AGENT_IDENTIFIER: &str = "dev.hardimpact.orbit-agent";
 
@@ -334,14 +334,14 @@ pub const CHROMIUM_RECEIPT_FIELDS: &[&str] = &[
     "output",
 ];
 
-/// `Contents/Info.plist` string key on signed Commander release builds pinning [`CEF_VERSION`].
+/// `Contents/Info.plist` string key on signed Conn release builds pinning [`CEF_VERSION`].
 pub const ORBIT_CEF_VERSION_PLIST_KEY: &str = "OrbitCefVersion";
 
-/// `Contents/Info.plist` string key on signed Commander release builds pinning the SHA-256 hex
+/// `Contents/Info.plist` string key on signed Conn release builds pinning the SHA-256 hex
 /// digest of the official signed CEF runtime ZIP.
 pub const ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY: &str = "OrbitCefArchiveSha256";
 
-/// `Contents/Info.plist` integer key on signed Commander release builds pinning the exact byte
+/// `Contents/Info.plist` integer key on signed Conn release builds pinning the exact byte
 /// count of the official signed CEF runtime ZIP.
 pub const ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY: &str = "OrbitCefArchiveBytes";
 
@@ -449,7 +449,7 @@ impl<'de> Deserialize<'de> for ObjectKey {
 pub const SIGNED_CEF_RUNTIME_BINDING_FIELDS: &[&str] =
     &["cef_version", "platform", "archive_sha256", "archive_bytes"];
 
-/// Exact JSON field names permitted on a Station [`AppSignReceipt`] (`signed_cef_runtime` omitted).
+/// Exact JSON field names permitted on a Conn Server [`AppSignReceipt`] (`signed_cef_runtime` omitted).
 pub const APP_RECEIPT_FIELDS: &[&str] = &[
     "bundle",
     "bundle_id",
@@ -460,8 +460,8 @@ pub const APP_RECEIPT_FIELDS: &[&str] = &[
     "output",
 ];
 
-/// Exact JSON field names permitted on a Commander [`AppSignReceipt`] (`signed_cef_runtime` required).
-pub const COMMANDER_APP_RECEIPT_FIELDS: &[&str] = &[
+/// Exact JSON field names permitted on a Conn [`AppSignReceipt`] (`signed_cef_runtime` required).
+pub const CONN_MAC_APP_RECEIPT_FIELDS: &[&str] = &[
     "bundle",
     "bundle_id",
     "team_id",
@@ -473,7 +473,7 @@ pub const COMMANDER_APP_RECEIPT_FIELDS: &[&str] = &[
 ];
 
 /// `Contents/Info.plist` keys pinning official signed Chromium (CEF) runtime distribution on
-/// signed Commander release builds (never used for dev builds).
+/// signed Conn release builds (never used for dev builds).
 ///
 /// The GitHub Release download URL is derived statically from compile-time [`CEF_VERSION`] and
 /// architecture ([`CEF_PLATFORM`]) via [`cef_signed_release_url`], never from an untrusted plist
@@ -488,8 +488,8 @@ pub struct CefDistributionPlistKeys {
     pub archive_bytes: &'static str,
 }
 
-/// Exact `Contents/Info.plist` CEF runtime pin keys required for official signed Commander builds.
-pub const COMMANDER_CEF_PLIST_KEYS: CefDistributionPlistKeys = CefDistributionPlistKeys {
+/// Exact `Contents/Info.plist` CEF runtime pin keys required for official signed Conn builds.
+pub const CONN_MAC_CEF_PLIST_KEYS: CefDistributionPlistKeys = CefDistributionPlistKeys {
     version: ORBIT_CEF_VERSION_PLIST_KEY,
     archive_sha256: ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY,
     archive_bytes: ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
@@ -497,7 +497,7 @@ pub const COMMANDER_CEF_PLIST_KEYS: CefDistributionPlistKeys = CefDistributionPl
 
 /// Hub-verified binding to the official signed standalone Chromium (CEF) runtime ZIP.
 ///
-/// Carried exclusively on Commander ([`ApprovedBundle::ConnGpui`]) signing orders, receipts,
+/// Carried exclusively on Conn ([`ApprovedBundle::ConnGpui`]) signing orders, receipts,
 /// fingerprints, SQLite Operation records, and private retention bindings. Must be omitted on
 /// every other target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -615,20 +615,20 @@ impl SignedCefRuntimeBinding {
 pub const LEGACY_CONN_GPUI_BUNDLE_NAME: &str = "Conn GPUI.app";
 
 /// Bundle-relative path of the sealed nested CEF host bundle in `Conn.app`.
-pub const COMMANDER_CEF_HOST_BUNDLE_PATH: &str = "Contents/Helpers/Conn CEF Host.app";
+pub const CONN_MAC_CEF_HOST_BUNDLE_PATH: &str = "Contents/Helpers/Conn CEF Host.app";
 
-/// Legacy (rollback-compatible) Commander helper layout: four flat helpers under
+/// Legacy (rollback-compatible) Conn helper layout: four flat helpers under
 /// `Contents/MacOS/`, no nested CEF host bundle.
-pub const COMMANDER_FLAT_CEF_HELPERS: &[ApprovedHelper] = &[
+pub const CONN_MAC_FLAT_CEF_HELPERS: &[ApprovedHelper] = &[
     ApprovedHelper::ConnBrowserPanel,
     ApprovedHelper::ConnDatabaseHelper,
     ApprovedHelper::ConnCefHelper,
     ApprovedHelper::ConnCefRenderer,
 ];
 
-/// Legacy flat Commander helper layout plus the optional outer `Contents/MacOS/conn-panel-service`
+/// Legacy flat Conn helper layout plus the optional outer `Contents/MacOS/conn-panel-service`
 /// daemon. Listed in inside-out signing order.
-pub const COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS: &[ApprovedHelper] = &[
+pub const CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS: &[ApprovedHelper] = &[
     ApprovedHelper::ConnBrowserPanel,
     ApprovedHelper::ConnDatabaseHelper,
     ApprovedHelper::ConnCefHelper,
@@ -636,10 +636,10 @@ pub const COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS: &[ApprovedHelper] = &[
     ApprovedHelper::ConnPanelService,
 ];
 
-/// Nested CEF host Commander helper layout: `conn-browser-panel` and `conn-database-helper` under
-/// `Contents/MacOS/`, and the sealed [`COMMANDER_CEF_HOST_BUNDLE_PATH`] holding `conn-cef-host`,
+/// Nested CEF host Conn helper layout: `conn-browser-panel` and `conn-database-helper` under
+/// `Contents/MacOS/`, and the sealed [`CONN_MAC_CEF_HOST_BUNDLE_PATH`] holding `conn-cef-host`,
 /// `conn-cef-helper`, and `conn-cef-renderer`. Listed in inside-out signing order.
-pub const COMMANDER_NESTED_CEF_HOST_HELPERS: &[ApprovedHelper] = &[
+pub const CONN_MAC_NESTED_CEF_HOST_HELPERS: &[ApprovedHelper] = &[
     ApprovedHelper::ConnBrowserPanel,
     ApprovedHelper::ConnDatabaseHelper,
     ApprovedHelper::ConnCefHostHelper,
@@ -647,10 +647,10 @@ pub const COMMANDER_NESTED_CEF_HOST_HELPERS: &[ApprovedHelper] = &[
     ApprovedHelper::ConnCefHost,
 ];
 
-/// Nested CEF host Commander helper layout plus the optional outer
+/// Nested CEF host Conn helper layout plus the optional outer
 /// `Contents/MacOS/conn-panel-service` daemon. Listed in inside-out signing order: the outer flat
 /// helpers (including `conn-panel-service`) before the nested host's helpers and sealed bundle.
-pub const COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS: &[ApprovedHelper] = &[
+pub const CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS: &[ApprovedHelper] = &[
     ApprovedHelper::ConnBrowserPanel,
     ApprovedHelper::ConnDatabaseHelper,
     ApprovedHelper::ConnPanelService,
@@ -661,11 +661,11 @@ pub const COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS: &[ApprovedHelper
 
 /// Closed set of approved macOS `.app` bundles in the `macos.app_sign` schema.
 ///
-/// [`Self::Station`], [`Self::ConnGpui`], and [`Self::OrbitAgent`] are operable `.app` release
+/// [`Self::ConnServer`], [`Self::ConnGpui`], and [`Self::OrbitAgent`] are operable `.app` release
 /// signing targets. [`Self::ConnGpui`] requires exactly one of its helper layouts
-/// ([`COMMANDER_FLAT_CEF_HELPERS`], [`COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS`],
-/// [`COMMANDER_NESTED_CEF_HOST_HELPERS`], or
-/// [`COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS`]) and a Hub-verified
+/// ([`CONN_MAC_FLAT_CEF_HELPERS`], [`CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS`],
+/// [`CONN_MAC_NESTED_CEF_HOST_HELPERS`], or
+/// [`CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS`]) and a Hub-verified
 /// [`SignedCefRuntimeBinding`]. Standalone Chromium (CEF)
 /// runtime signing is gated separately via [`ApprovedChromium`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -673,7 +673,7 @@ pub const COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS: &[ApprovedHelper
 pub enum ApprovedBundle {
     /// Conn Server (`Conn Server.app`, `dev.hardimpact.conn.server`) — operable `.app` signing target.
     #[serde(rename = "conn_server", alias = "station")]
-    Station,
+    ConnServer,
     /// Standalone Orbit Remote Control service.
     RemoteControl,
     /// Conn desktop release bundle (`Conn.app`, `dev.hardimpact.conn`) — operable `.app` signing
@@ -681,7 +681,7 @@ pub enum ApprovedBundle {
     /// `conn_gpui` wire name. `Commander.app` (`com.nckrtl.conn`), its identity before the rename,
     /// stays approved for rollback.
     ConnGpui,
-    /// Orbit Agent Darwin Technician bundle (`Orbit Agent.app`, `dev.hardimpact.orbit.agent`) —
+    /// Orbit Agent Darwin Agent bundle (`Orbit Agent.app`, `dev.hardimpact.orbit.agent`) —
     /// operable `.app` signing target (zero helpers, zero entitlements).
     OrbitAgent,
     /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`, 0 helpers, 0 entitlements) —
@@ -703,10 +703,10 @@ pub enum ApprovedHelper {
     /// Standalone `conn-web` CEF renderer helper (`Contents/MacOS/conn-cef-renderer`, identical
     /// pre-sign bytes to [`Self::ConnCefHelper`], ONLY `com.apple.security.cs.allow-jit=true`).
     ConnCefRenderer,
-    /// Optional Commander panel service daemon (`Contents/MacOS/conn-panel-service`,
+    /// Optional Conn panel service daemon (`Contents/MacOS/conn-panel-service`,
     /// `dev.hardimpact.conn.panel-service`, hardened runtime, 0 entitlements). Declared between the
     /// flat CEF renderer and the nested host helpers so the derived `Ord` matches the documented
-    /// inside-out signing order of every Commander layout.
+    /// inside-out signing order of every Conn layout.
     ConnPanelService,
     /// CEF non-renderer helper inside the nested CEF host bundle
     /// (`Contents/Helpers/Conn CEF Host.app/Contents/MacOS/conn-cef-helper`, identical
@@ -792,7 +792,7 @@ impl ApprovedHelper {
             | Self::ConnPanelService
             | Self::ConnCefHostHelper
             | Self::ConnCefHostRenderer => None,
-            Self::ConnCefHost => Some(COMMANDER_CEF_HOST_BUNDLE_PATH),
+            Self::ConnCefHost => Some(CONN_MAC_CEF_HOST_BUNDLE_PATH),
             Self::RemoteControlHelper => Some("Contents/Helpers/Orbit Remote Control Helper.app"),
         }
     }
@@ -804,7 +804,7 @@ impl ApprovedHelper {
     pub const fn containing_bundle_path(self) -> Option<&'static str> {
         match self {
             Self::ConnCefHostHelper | Self::ConnCefHostRenderer => {
-                Some(COMMANDER_CEF_HOST_BUNDLE_PATH)
+                Some(CONN_MAC_CEF_HOST_BUNDLE_PATH)
             }
             Self::ConnBrowserPanel
             | Self::ConnDatabaseHelper
@@ -1070,7 +1070,7 @@ impl BundleIdentity {
             nested_bundle_path: role.nested_bundle_path(),
             containing_bundle_path: role.containing_bundle_path(),
         };
-        if self.identifier == RETAINED_COMMANDER_IDENTIFIER {
+        if self.identifier == RETAINED_CONN_MAC_IDENTIFIER {
             const HOST: &str = "Contents/Helpers/Commander CEF Host.app";
             helper.identifier = match role {
                 ApprovedHelper::ConnBrowserPanel => "com.nckrtl.conn.browser-panel",
@@ -1109,14 +1109,14 @@ impl BundleIdentity {
 }
 
 /// Identifier of the desktop app before it shipped as `Conn.app`, retained for rollback.
-const RETAINED_COMMANDER_IDENTIFIER: &str = "com.nckrtl.conn";
+const RETAINED_CONN_MAC_IDENTIFIER: &str = "com.nckrtl.conn";
 /// Earlier identifier of `Conn Server.app`, retained for rollback and earlier receipts.
-const RETAINED_STATION_IDENTIFIER: &str = "com.nckrtl.conn-server";
+const RETAINED_CONN_SERVER_IDENTIFIER: &str = "com.nckrtl.conn-server";
 
 impl ApprovedBundle {
     /// All legacy built-in bundles.
     pub const ALL: &'static [Self] = &[
-        Self::Station,
+        Self::ConnServer,
         Self::RemoteControl,
         Self::ConnGpui,
         Self::OrbitAgent,
@@ -1127,7 +1127,7 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn wire_name(self) -> &'static str {
         match self {
-            Self::Station => "conn_server",
+            Self::ConnServer => "conn_server",
             Self::RemoteControl => "remote_control",
             Self::ConnGpui => "conn_gpui",
             Self::OrbitAgent => "orbit_agent",
@@ -1140,7 +1140,7 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn former_wire_name(self) -> &'static str {
         match self {
-            Self::Station => "station",
+            Self::ConnServer => "station",
             _ => self.wire_name(),
         }
     }
@@ -1149,7 +1149,7 @@ impl ApprovedBundle {
     #[must_use]
     pub fn from_wire_name(name: &str) -> Option<Self> {
         match name {
-            "conn_server" | "station" => Some(Self::Station),
+            "conn_server" | "station" => Some(Self::ConnServer),
             "remote_control" => Some(Self::RemoteControl),
             "conn_gpui" => Some(Self::ConnGpui),
             "orbit_agent" => Some(Self::OrbitAgent),
@@ -1162,18 +1162,18 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn identities(self) -> &'static [BundleIdentity] {
         match self {
-            Self::Station => &[
+            Self::ConnServer => &[
                 BundleIdentity {
-                    bundle: Self::Station,
+                    bundle: Self::ConnServer,
                     names: &["Conn Server.app"],
                     identifier: "dev.hardimpact.conn.server",
                     executable: "conn-server",
                     executable_path: "Contents/MacOS/conn-server",
                 },
                 BundleIdentity {
-                    bundle: Self::Station,
+                    bundle: Self::ConnServer,
                     names: &["Conn Server.app"],
-                    identifier: RETAINED_STATION_IDENTIFIER,
+                    identifier: RETAINED_CONN_SERVER_IDENTIFIER,
                     executable: "conn-server",
                     executable_path: "Contents/MacOS/conn-server",
                 },
@@ -1189,7 +1189,7 @@ impl ApprovedBundle {
                 BundleIdentity {
                     bundle: Self::ConnGpui,
                     names: &["Commander.app", LEGACY_CONN_GPUI_BUNDLE_NAME],
-                    identifier: RETAINED_COMMANDER_IDENTIFIER,
+                    identifier: RETAINED_CONN_MAC_IDENTIFIER,
                     executable: "conn-app",
                     executable_path: "Contents/MacOS/conn-app",
                 },
@@ -1292,13 +1292,13 @@ impl ApprovedBundle {
     }
 
     /// The identifier of a release whose published manifest does not record one. Such manifests
-    /// predate the current identifiers of the desktop app, Station and Orbit Agent, so for those this
+    /// predate the current identifiers of the desktop app, Conn Server and Orbit Agent, so for those this
     /// is not the primary identity.
     #[must_use]
     pub const fn unrecorded_bundle_id(self) -> &'static str {
         match self {
-            Self::ConnGpui => RETAINED_COMMANDER_IDENTIFIER,
-            Self::Station => RETAINED_STATION_IDENTIFIER,
+            Self::ConnGpui => RETAINED_CONN_MAC_IDENTIFIER,
+            Self::ConnServer => RETAINED_CONN_SERVER_IDENTIFIER,
             Self::OrbitAgent => RETAINED_AGENT_IDENTIFIER,
             _ => self.bundle_id(),
         }
@@ -1320,7 +1320,7 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn icon_name(self) -> &'static str {
         match self {
-            Self::Station => "AppIcon",
+            Self::ConnServer => "AppIcon",
             Self::ConnGpui => "Conn",
             Self::RemoteControl | Self::OrbitAgent | Self::Orbit => "Orbit",
         }
@@ -1330,7 +1330,7 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn icon_relative_path(self) -> &'static str {
         match self {
-            Self::Station => "Contents/Resources/AppIcon.icns",
+            Self::ConnServer => "Contents/Resources/AppIcon.icns",
             Self::ConnGpui => "Contents/Resources/Conn.icns",
             Self::RemoteControl | Self::OrbitAgent | Self::Orbit => "Contents/Resources/Orbit.icns",
         }
@@ -1349,7 +1349,7 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn source_commit_plist_key(self) -> &'static str {
         match self {
-            Self::Station => "ConnServerCommit",
+            Self::ConnServer => "ConnServerCommit",
             Self::RemoteControl | Self::ConnGpui => "OrbitSourceCommit",
             Self::OrbitAgent => "OrbitAgentCommit",
             Self::Orbit => "OrbitAppCommit",
@@ -1361,7 +1361,7 @@ impl ApprovedBundle {
     pub const fn permitted_helpers(self) -> &'static [ApprovedHelper] {
         match self {
             Self::RemoteControl => &[ApprovedHelper::RemoteControlHelper],
-            Self::Station | Self::OrbitAgent | Self::Orbit => &[],
+            Self::ConnServer | Self::OrbitAgent | Self::Orbit => &[],
             Self::ConnGpui => &[
                 ApprovedHelper::ConnBrowserPanel,
                 ApprovedHelper::ConnDatabaseHelper,
@@ -1381,7 +1381,7 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn optional_helpers(self) -> &'static [ApprovedHelper] {
         match self {
-            Self::Station | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => &[],
+            Self::ConnServer | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => &[],
             Self::ConnGpui => &[ApprovedHelper::ConnPanelService],
         }
     }
@@ -1391,12 +1391,12 @@ impl ApprovedBundle {
     pub const fn helper_layouts(self) -> &'static [&'static [ApprovedHelper]] {
         match self {
             Self::RemoteControl => &[&[ApprovedHelper::RemoteControlHelper]],
-            Self::Station | Self::OrbitAgent | Self::Orbit => &[&[]],
+            Self::ConnServer | Self::OrbitAgent | Self::Orbit => &[&[]],
             Self::ConnGpui => &[
-                COMMANDER_FLAT_CEF_HELPERS,
-                COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
-                COMMANDER_NESTED_CEF_HOST_HELPERS,
-                COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+                CONN_MAC_FLAT_CEF_HELPERS,
+                CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+                CONN_MAC_NESTED_CEF_HOST_HELPERS,
+                CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
             ],
         }
     }
@@ -1443,7 +1443,7 @@ impl ApprovedBundle {
         self,
     ) -> &'static [(ApprovedHelper, ApprovedHelper)] {
         match self {
-            Self::Station | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => &[],
+            Self::ConnServer | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => &[],
             Self::ConnGpui => &[
                 (
                     ApprovedHelper::ConnCefHelper,
@@ -1480,8 +1480,8 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn cef_distribution_plist_keys(self) -> Option<CefDistributionPlistKeys> {
         match self {
-            Self::Station | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => None,
-            Self::ConnGpui => Some(COMMANDER_CEF_PLIST_KEYS),
+            Self::ConnServer | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => None,
+            Self::ConnGpui => Some(CONN_MAC_CEF_PLIST_KEYS),
         }
     }
 
@@ -1494,7 +1494,7 @@ impl ApprovedBundle {
 
     /// Whether `.app` release signing execution is currently enabled for this bundle.
     ///
-    /// Agent Station ([`Self::Station`]), Commander ([`Self::ConnGpui`], gated on a Hub-verified
+    /// Conn Server ([`Self::ConnServer`]), Conn ([`Self::ConnGpui`], gated on a Hub-verified
     /// [`SignedCefRuntimeBinding`]), Orbit Agent ([`Self::OrbitAgent`]), and Orbit ([`Self::Orbit`])
     /// are enabled. Standalone Chromium runtime signing remains gated separately via
     /// [`ApprovedChromium`].
@@ -1502,7 +1502,11 @@ impl ApprovedBundle {
     pub const fn is_release_signing_enabled(self) -> bool {
         matches!(
             self,
-            Self::Station | Self::RemoteControl | Self::ConnGpui | Self::OrbitAgent | Self::Orbit
+            Self::ConnServer
+                | Self::RemoteControl
+                | Self::ConnGpui
+                | Self::OrbitAgent
+                | Self::Orbit
         )
     }
 
@@ -1519,18 +1523,18 @@ impl ApprovedBundle {
 pub enum ApprovedBinary {
     /// Darwin Agent standalone arm64 `orbit-agent` executable (`dev.hardimpact.orbit.agent`).
     #[serde(rename = "darwin_agent", alias = "darwin_technician")]
-    DarwinTechnician,
+    DarwinAgent,
 }
 
 impl ApprovedBinary {
     /// All legacy built-in standalone binaries.
-    pub const ALL: &'static [Self] = &[Self::DarwinTechnician];
+    pub const ALL: &'static [Self] = &[Self::DarwinAgent];
 
     /// Wire snake_case identifier for this built-in standalone binary.
     #[must_use]
     pub const fn wire_name(self) -> &'static str {
         match self {
-            Self::DarwinTechnician => "darwin_agent",
+            Self::DarwinAgent => "darwin_agent",
         }
     }
 
@@ -1538,7 +1542,7 @@ impl ApprovedBinary {
     #[must_use]
     pub const fn former_wire_name(self) -> &'static str {
         match self {
-            Self::DarwinTechnician => "darwin_technician",
+            Self::DarwinAgent => "darwin_technician",
         }
     }
 
@@ -1546,7 +1550,7 @@ impl ApprovedBinary {
     #[must_use]
     pub fn from_wire_name(name: &str) -> Option<Self> {
         match name {
-            "darwin_agent" | "darwin_technician" => Some(Self::DarwinTechnician),
+            "darwin_agent" | "darwin_technician" => Some(Self::DarwinAgent),
             _ => None,
         }
     }
@@ -1555,7 +1559,7 @@ impl ApprovedBinary {
     #[must_use]
     pub const fn binary_name(self) -> &'static str {
         match self {
-            Self::DarwinTechnician => ORBIT_AGENT_BINARY_NAME,
+            Self::DarwinAgent => ORBIT_AGENT_BINARY_NAME,
         }
     }
 
@@ -1563,7 +1567,7 @@ impl ApprovedBinary {
     #[must_use]
     pub const fn identifiers(self) -> &'static [&'static str] {
         match self {
-            Self::DarwinTechnician => &[ORBIT_AGENT_IDENTIFIER, RETAINED_AGENT_IDENTIFIER],
+            Self::DarwinAgent => &[ORBIT_AGENT_IDENTIFIER, RETAINED_AGENT_IDENTIFIER],
         }
     }
 
@@ -1583,7 +1587,7 @@ impl ApprovedBinary {
     #[must_use]
     pub const fn is_release_signing_enabled(self) -> bool {
         match self {
-            Self::DarwinTechnician => true,
+            Self::DarwinAgent => true,
         }
     }
 
@@ -1596,7 +1600,7 @@ impl ApprovedBinary {
 
 /// Closed set of approved standalone macOS Chromium (CEF) runtime frameworks for signing on
 /// a configured signing Mac, independent of Conn/Orbit application releases and separate from
-/// Commander `.app` activation.
+/// Conn `.app` activation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedChromium {
@@ -1736,7 +1740,7 @@ impl ApprovedChromium {
         &[]
     }
 
-    /// Whether standalone Chromium runtime signing execution is enabled (independent of Commander
+    /// Whether standalone Chromium runtime signing execution is enabled (independent of Conn
     /// `.app` signing gate).
     #[must_use]
     pub const fn is_release_signing_enabled(self) -> bool {
@@ -1819,7 +1823,7 @@ pub fn is_valid_source_commit(commit: &str) -> bool {
 }
 
 /// Builds the strict Apple Developer ID designated requirement for `identifier` and `team_id`,
-/// matching Station's `conn/apps/server/tools/release/release-lib.mjs`.
+/// matching Conn Server's `conn/apps/server/tools/release/release-lib.mjs`.
 #[must_use]
 pub fn designated_requirement_for(identifier: &str, team_id: &str) -> String {
     format!(
@@ -1827,7 +1831,7 @@ pub fn designated_requirement_for(identifier: &str, team_id: &str) -> String {
     )
 }
 
-/// Immutable input archive reference staged by the Gateway in `<prefix>-in-<node>`.
+/// Immutable input archive reference staged by the Hub in `<prefix>-in-<node>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputArchive {
@@ -2891,7 +2895,7 @@ impl ChromiumSignReceipt {
 /// Closed union of sealed signing orders carried by [`crate::action::MACOS_APP_SIGN`].
 ///
 /// - [`SignOrder::App`] preserves the exact existing flat [`AppSignOrder`] wire format (keyed by
-///   `"bundle"`, zero wire changes for Station).
+///   `"bundle"`, zero wire changes for Conn Server).
 /// - [`SignOrder::Binary`] carries a flat [`BinarySignOrder`] (keyed by `"binary"`).
 /// - [`SignOrder::Chromium`] carries a flat [`ChromiumSignOrder`] (keyed by `"chromium"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3025,9 +3029,9 @@ mod tests {
         .expect("valid signed CEF binding")
     }
 
-    fn station_order() -> AppSignOrder {
+    fn conn_server_order() -> AppSignOrder {
         AppSignOrder {
-            bundle: ApprovedBundle::Station.into(),
+            bundle: ApprovedBundle::ConnServer.into(),
             helpers: vec![],
             expected_bundle_id: "dev.hardimpact.conn.server".into(),
             release_version: "1.2.3".into(),
@@ -3042,14 +3046,14 @@ mod tests {
         }
     }
 
-    fn commander_order() -> AppSignOrder {
+    fn conn_mac_order() -> AppSignOrder {
         AppSignOrder {
             bundle: ApprovedBundle::ConnGpui.into(),
-            helpers: commander_helpers().into_iter().map(Into::into).collect(),
+            helpers: conn_mac_helpers().into_iter().map(Into::into).collect(),
             expected_bundle_id: "dev.hardimpact.conn".into(),
             release_version: "0.2.0-rc.1".into(),
             signed_cef_runtime: Some(sample_signed_cef_binding()),
-            ..station_order()
+            ..conn_server_order()
         }
     }
 
@@ -3057,7 +3061,7 @@ mod tests {
         helpers.iter().copied().map(Into::into).collect()
     }
 
-    fn commander_helpers() -> Vec<ApprovedHelper> {
+    fn conn_mac_helpers() -> Vec<ApprovedHelper> {
         vec![
             ApprovedHelper::ConnBrowserPanel,
             ApprovedHelper::ConnDatabaseHelper,
@@ -3202,15 +3206,15 @@ mod tests {
     }
 
     #[test]
-    fn station_and_menu_bar_accept_only_complete_identities() {
+    fn conn_server_and_menu_bar_accept_only_complete_identities() {
         for id in ["com.nckrtl.conn-server", "dev.hardimpact.conn.server"] {
             let order = AppSignOrder {
                 expected_bundle_id: id.into(),
-                ..station_order()
+                ..conn_server_order()
             };
             order.validate().unwrap();
             assert!(
-                ApprovedBundle::Station
+                ApprovedBundle::ConnServer
                     .identity("Conn Server.app", id, "conn-server", &[])
                     .is_some()
             );
@@ -3232,7 +3236,7 @@ mod tests {
 
     #[test]
     fn remote_control_requires_its_own_sealed_helper() {
-        let mut order = station_order();
+        let mut order = conn_server_order();
         order.bundle = ApprovedBundle::RemoteControl.into();
         order.expected_bundle_id = ApprovedBundle::RemoteControl.bundle_id().into();
         assert!(order.validate().is_err());
@@ -3254,37 +3258,37 @@ mod tests {
         );
         assert!(helper.is_launchd_helper_bundle());
         assert!(helper.allowed_entitlements().is_empty());
-        order.bundle = ApprovedBundle::Station.into();
-        order.expected_bundle_id = ApprovedBundle::Station.bundle_id().into();
+        order.bundle = ApprovedBundle::ConnServer.into();
+        order.expected_bundle_id = ApprovedBundle::ConnServer.bundle_id().into();
         assert!(order.validate().is_err());
-        station_order().validate().unwrap();
+        conn_server_order().validate().unwrap();
     }
 
     #[test]
-    fn station_and_commander_packaging_inventory_match_contract() {
+    fn conn_server_and_conn_mac_packaging_inventory_match_contract() {
         assert_eq!(
-            ApprovedBundle::Station.designated_requirement(TEST_TEAM_ID),
+            ApprovedBundle::ConnServer.designated_requirement(TEST_TEAM_ID),
             r#"anchor apple generic and identifier "dev.hardimpact.conn.server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TEAMID1234""#
         );
         assert_eq!(
-            ApprovedBundle::Station.source_commit_plist_key(),
+            ApprovedBundle::ConnServer.source_commit_plist_key(),
             "ConnServerCommit"
         );
         assert_eq!(
             ApprovedBundle::ConnGpui.source_commit_plist_key(),
             "OrbitSourceCommit"
         );
-        assert_eq!(ApprovedBundle::Station.icon_name(), "AppIcon");
+        assert_eq!(ApprovedBundle::ConnServer.icon_name(), "AppIcon");
         assert_eq!(
-            ApprovedBundle::Station.icon_relative_path(),
+            ApprovedBundle::ConnServer.icon_relative_path(),
             "Contents/Resources/AppIcon.icns"
         );
-        assert!(ApprovedBundle::Station.matches_icon_plist_value("AppIcon"));
-        assert!(ApprovedBundle::Station.matches_icon_plist_value("AppIcon.icns"));
-        assert!(!ApprovedBundle::Station.matches_icon_plist_value("Conn"));
-        assert!(!ApprovedBundle::Station.matches_icon_plist_value("AppIcon.png"));
-        assert!(!ApprovedBundle::Station.matches_icon_plist_value("AppIcon.icns.icns"));
-        assert!(!ApprovedBundle::Station.matches_icon_plist_value(""));
+        assert!(ApprovedBundle::ConnServer.matches_icon_plist_value("AppIcon"));
+        assert!(ApprovedBundle::ConnServer.matches_icon_plist_value("AppIcon.icns"));
+        assert!(!ApprovedBundle::ConnServer.matches_icon_plist_value("Conn"));
+        assert!(!ApprovedBundle::ConnServer.matches_icon_plist_value("AppIcon.png"));
+        assert!(!ApprovedBundle::ConnServer.matches_icon_plist_value("AppIcon.icns.icns"));
+        assert!(!ApprovedBundle::ConnServer.matches_icon_plist_value(""));
 
         assert_eq!(ApprovedBundle::ConnGpui.icon_name(), "Conn");
         assert_eq!(
@@ -3326,13 +3330,13 @@ mod tests {
         assert!(!ApprovedBundle::ConnGpui.accepts_bundle_name("Conn Dev.app"));
         assert!(ApprovedBundle::ConnGpui.accepts_bundle_name("Conn.app"));
         assert!(!ApprovedBundle::ConnGpui.accepts_bundle_name("commander.app"));
-        // Station kept its name, but a manifest without an identifier predates its current one.
+        // Conn Server kept its name, but a manifest without an identifier predates its current one.
         assert_eq!(
-            ApprovedBundle::Station.bundle_id(),
+            ApprovedBundle::ConnServer.bundle_id(),
             "dev.hardimpact.conn.server"
         );
         assert_eq!(
-            ApprovedBundle::Station.unrecorded_bundle_id(),
+            ApprovedBundle::ConnServer.unrecorded_bundle_id(),
             "com.nckrtl.conn-server"
         );
         assert_eq!(
@@ -3344,7 +3348,7 @@ mod tests {
             "dev.hardimpact.orbit-agent"
         );
         for other in [
-            ApprovedBundle::Station,
+            ApprovedBundle::ConnServer,
             ApprovedBundle::OrbitAgent,
             ApprovedBundle::Orbit,
         ] {
@@ -3397,7 +3401,7 @@ mod tests {
             expected_bundle_id: "dev.hardimpact.orbit".into(),
             release_version: "0.1.0".into(),
             signed_cef_runtime: None,
-            ..station_order()
+            ..conn_server_order()
         };
         orbit_order.validate().expect("valid orbit signing order");
 
@@ -3426,17 +3430,17 @@ mod tests {
             .validate_against(&orbit_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
             .expect("valid orbit signing receipt");
 
-        assert!(ApprovedBundle::Station.is_release_signing_enabled());
+        assert!(ApprovedBundle::ConnServer.is_release_signing_enabled());
         assert!(ApprovedBundle::ConnGpui.is_release_signing_enabled());
-        assert!(!ApprovedBundle::Station.requires_signed_cef_runtime());
+        assert!(!ApprovedBundle::ConnServer.requires_signed_cef_runtime());
         assert!(ApprovedBundle::ConnGpui.requires_signed_cef_runtime());
         assert!(
-            ApprovedBundle::Station
+            ApprovedBundle::ConnServer
                 .cef_distribution_plist_keys()
                 .is_none()
         );
 
-        // Commander packaging inventory: exactly the legacy 4 flat helpers or the nested CEF host
+        // Conn packaging inventory: exactly the legacy 4 flat helpers or the nested CEF host
         // layout; only the CEF renderers get allow-jit, zero entitlements everywhere else,
         // library validation never disabled.
         assert_eq!(
@@ -3474,7 +3478,7 @@ mod tests {
         );
         assert_eq!(
             ApprovedBundle::ConnGpui
-                .identical_presign_helper_pairs_in(COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS)
+                .identical_presign_helper_pairs_in(CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS)
                 .collect::<Vec<_>>(),
             vec![(
                 ApprovedHelper::ConnCefHelper,
@@ -3484,7 +3488,7 @@ mod tests {
         assert_eq!(
             ApprovedBundle::ConnGpui
                 .identical_presign_helper_pairs_in(
-                    COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS
+                    CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS
                 )
                 .collect::<Vec<_>>(),
             vec![(
@@ -3528,7 +3532,7 @@ mod tests {
         assert!(ApprovedHelper::ConnPanelService < ApprovedHelper::ConnCefHostHelper);
         assert_eq!(
             ApprovedBundle::ConnGpui
-                .identical_presign_helper_pairs_in(COMMANDER_FLAT_CEF_HELPERS)
+                .identical_presign_helper_pairs_in(CONN_MAC_FLAT_CEF_HELPERS)
                 .collect::<Vec<_>>(),
             vec![(
                 ApprovedHelper::ConnCefHelper,
@@ -3537,7 +3541,7 @@ mod tests {
         );
         assert_eq!(
             ApprovedBundle::ConnGpui
-                .identical_presign_helper_pairs_in(COMMANDER_NESTED_CEF_HOST_HELPERS)
+                .identical_presign_helper_pairs_in(CONN_MAC_NESTED_CEF_HOST_HELPERS)
                 .collect::<Vec<_>>(),
             vec![(
                 ApprovedHelper::ConnCefHostHelper,
@@ -3601,7 +3605,7 @@ mod tests {
             assert_eq!(helper.nested_bundle_path(), None);
             assert_eq!(
                 helper.containing_bundle_path(),
-                Some(COMMANDER_CEF_HOST_BUNDLE_PATH)
+                Some(CONN_MAC_CEF_HOST_BUNDLE_PATH)
             );
         }
         assert_eq!(
@@ -3640,9 +3644,9 @@ mod tests {
             &[ALLOW_JIT_ENTITLEMENT]
         );
         assert!(ApprovedBundle::ConnGpui.allowed_entitlements().is_empty());
-        assert!(ApprovedBundle::Station.allowed_entitlements().is_empty());
+        assert!(ApprovedBundle::ConnServer.allowed_entitlements().is_empty());
         assert!(
-            ApprovedBinary::DarwinTechnician
+            ApprovedBinary::DarwinAgent
                 .allowed_entitlements()
                 .is_empty()
         );
@@ -3654,7 +3658,7 @@ mod tests {
 
         let plist_keys = ApprovedBundle::ConnGpui
             .cef_distribution_plist_keys()
-            .expect("Commander pins official signed CEF distribution keys");
+            .expect("Conn pins official signed CEF distribution keys");
         assert_eq!(plist_keys.version, "OrbitCefVersion");
         assert_eq!(plist_keys.archive_sha256, "OrbitCefArchiveSha256");
         assert_eq!(plist_keys.archive_bytes, "OrbitCefArchiveBytes");
@@ -3662,22 +3666,22 @@ mod tests {
 
     #[test]
     fn valid_orders_round_trip_and_validate() {
-        let station = station_order();
-        station.validate().expect("station order valid");
-        let wire = serde_json::to_value(&station).expect("serialize");
+        let conn_server = conn_server_order();
+        conn_server.validate().expect("Conn Server order valid");
+        let wire = serde_json::to_value(&conn_server).expect("serialize");
         assert!(
             wire.get("signed_cef_runtime").is_none(),
-            "Station wire JSON must omit signed_cef_runtime"
+            "Conn Server wire JSON must omit signed_cef_runtime"
         );
         let back: AppSignOrder = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(back, station);
+        assert_eq!(back, conn_server);
 
-        let conn = commander_order();
+        let conn = conn_mac_order();
         conn.validate()
             .expect("conn_gpui order valid with exact 4 helpers and signed CEF binding");
         let nested = AppSignOrder {
-            helpers: wrap_helpers(COMMANDER_NESTED_CEF_HOST_HELPERS),
-            ..commander_order()
+            helpers: wrap_helpers(CONN_MAC_NESTED_CEF_HOST_HELPERS),
+            ..conn_mac_order()
         };
         nested
             .validate()
@@ -3698,7 +3702,7 @@ mod tests {
         assert_eq!(nested_back, nested);
         for (layout, wire_helpers) in [
             (
-                COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+                CONN_MAC_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
                 json!([
                     "conn_browser_panel",
                     "conn_database_helper",
@@ -3708,7 +3712,7 @@ mod tests {
                 ]),
             ),
             (
-                COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+                CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
                 json!([
                     "conn_browser_panel",
                     "conn_database_helper",
@@ -3721,7 +3725,7 @@ mod tests {
         ] {
             let order = AppSignOrder {
                 helpers: wrap_helpers(layout),
-                ..commander_order()
+                ..conn_mac_order()
             };
             order
                 .validate()
@@ -3818,25 +3822,25 @@ mod tests {
         wire["url"] = json!("https://evil.test/cef.zip");
         assert!(serde_json::from_value::<SignedCefRuntimeBinding>(wire).is_err());
 
-        // Commander order without signed_cef_runtime is rejected; Station order with one is rejected.
-        let mut missing_cef = commander_order();
+        // Conn order without signed_cef_runtime is rejected; Conn Server order with one is rejected.
+        let mut missing_cef = conn_mac_order();
         missing_cef.signed_cef_runtime = None;
         assert!(missing_cef.validate().is_err());
 
-        let mut station_with_cef = station_order();
-        station_with_cef.signed_cef_runtime = Some(valid);
-        assert!(station_with_cef.validate().is_err());
+        let mut conn_server_with_cef = conn_server_order();
+        conn_server_with_cef.signed_cef_runtime = Some(valid);
+        assert!(conn_server_with_cef.validate().is_err());
     }
 
     #[test]
     fn rejects_mismatched_bundle_id_bad_release_metadata_incomplete_or_duplicate_helpers_and_bad_sizes()
      {
-        let mut wrong_id = station_order();
+        let mut wrong_id = conn_server_order();
         wrong_id.expected_bundle_id = "com.nckrtl.conn".into();
         assert!(wrong_id.validate().is_err());
 
         for bad_version in ["", "1.2", "01.2.3", "1.2.3-", "1.2.3+meta", "v1.2.3"] {
-            let mut order = station_order();
+            let mut order = conn_server_order();
             order.release_version = bad_version.into();
             assert!(order.validate().is_err(), "bad version {bad_version:?}");
         }
@@ -3847,16 +3851,16 @@ mod tests {
             "0123456789ABCDEF0123456789abcdef01234567",
             "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
         ] {
-            let mut order = station_order();
+            let mut order = conn_server_order();
             order.source_commit = bad_commit.into();
             assert!(order.validate().is_err(), "bad commit {bad_commit:?}");
         }
 
-        let mut bad_helper = station_order();
+        let mut bad_helper = conn_server_order();
         bad_helper.helpers = vec![ApprovedHelper::ConnBrowserPanel.into()];
         assert!(bad_helper.validate().is_err());
 
-        // Commander MUST carry exactly one approved layout; missing, extra, or mixed helpers are
+        // Conn MUST carry exactly one approved layout; missing, extra, or mixed helpers are
         // rejected.
         for incomplete in [
             vec![
@@ -3941,11 +3945,11 @@ mod tests {
         ] {
             let order = AppSignOrder {
                 helpers: wrap_helpers(&incomplete),
-                ..commander_order()
+                ..conn_mac_order()
             };
             assert!(
                 order.validate().is_err(),
-                "incomplete Commander helpers {incomplete:?} must be rejected"
+                "incomplete Conn helpers {incomplete:?} must be rejected"
             );
         }
 
@@ -3959,7 +3963,7 @@ mod tests {
                 ApprovedHelper::ConnCefRenderer,
             ]),
             expected_bundle_id: "dev.hardimpact.conn".into(),
-            ..station_order()
+            ..conn_server_order()
         };
         assert!(dup_helper.validate().is_err());
         let dup_panel_service = AppSignOrder {
@@ -3971,20 +3975,20 @@ mod tests {
                 ApprovedHelper::ConnPanelService,
                 ApprovedHelper::ConnPanelService,
             ]),
-            ..commander_order()
+            ..conn_mac_order()
         };
         assert!(dup_panel_service.validate().is_err());
-        let station_panel_service = AppSignOrder {
+        let conn_server_panel_service = AppSignOrder {
             helpers: wrap_helpers(&[ApprovedHelper::ConnPanelService]),
-            ..station_order()
+            ..conn_server_order()
         };
-        assert!(station_panel_service.validate().is_err());
+        assert!(conn_server_panel_service.validate().is_err());
 
-        let mut zero_bytes = station_order();
+        let mut zero_bytes = conn_server_order();
         zero_bytes.input.bytes = 0;
         assert!(zero_bytes.validate().is_err());
 
-        let mut too_large = station_order();
+        let mut too_large = conn_server_order();
         too_large.input.bytes = MAX_ARCHIVE_BYTES + 1;
         assert!(too_large.validate().is_err());
     }
@@ -4054,9 +4058,9 @@ mod tests {
 
     #[test]
     fn receipt_round_trips() {
-        let order = station_order();
+        let order = conn_server_order();
         let receipt = AppSignReceipt {
-            bundle: ApprovedBundle::Station.into(),
+            bundle: ApprovedBundle::ConnServer.into(),
             bundle_id: "dev.hardimpact.conn.server".into(),
             team_id: TEST_TEAM_ID.into(),
             signed_helpers: vec![],
@@ -4070,28 +4074,28 @@ mod tests {
         };
         receipt
             .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
-            .expect("station receipt validates");
+            .expect("Conn Server receipt validates");
         let wire = serde_json::to_value(&receipt).expect("serialize");
         assert!(
             wire.get("signed_cef_runtime").is_none(),
-            "Station receipt wire JSON must omit signed_cef_runtime"
+            "Conn Server receipt wire JSON must omit signed_cef_runtime"
         );
-        let station_keys: BTreeSet<&str> = wire
+        let conn_server_keys: BTreeSet<&str> = wire
             .as_object()
             .expect("receipt object")
             .keys()
             .map(String::as_str)
             .collect();
         assert_eq!(
-            station_keys,
+            conn_server_keys,
             APP_RECEIPT_FIELDS.iter().copied().collect::<BTreeSet<_>>()
         );
         let back: AppSignReceipt = serde_json::from_value(wire).expect("deserialize");
         assert_eq!(back, receipt);
 
-        let station = ApprovedBundle::Station;
-        assert!(station.permitted_helpers().is_empty());
-        assert_eq!(station.helper_layouts(), &[&[][..]]);
+        let conn_server = ApprovedBundle::ConnServer;
+        assert!(conn_server.permitted_helpers().is_empty());
+        assert_eq!(conn_server.helper_layouts(), &[&[][..]]);
         let mut legacy_order = order.clone();
         legacy_order.helpers = serde_json::from_str(r#"["factory_portal"]"#).unwrap();
         assert!(legacy_order.validate().is_err());
@@ -4107,22 +4111,22 @@ mod tests {
             );
         }
 
-        // Station receipt carrying signed_cef_runtime is rejected.
-        let mut bad_station_receipt = receipt;
-        bad_station_receipt.signed_cef_runtime = Some(sample_signed_cef_binding());
+        // Conn Server receipt carrying signed_cef_runtime is rejected.
+        let mut bad_conn_server_receipt = receipt;
+        bad_conn_server_receipt.signed_cef_runtime = Some(sample_signed_cef_binding());
         assert!(
-            bad_station_receipt
+            bad_conn_server_receipt
                 .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
 
-        // Commander receipt requires matching signed_cef_runtime.
-        let cmd_order = commander_order();
+        // Conn receipt requires matching signed_cef_runtime.
+        let cmd_order = conn_mac_order();
         let cmd_receipt = AppSignReceipt {
             bundle: ApprovedBundle::ConnGpui.into(),
             bundle_id: "dev.hardimpact.conn".into(),
             team_id: TEST_TEAM_ID.into(),
-            signed_helpers: wrap_helpers(&commander_helpers()),
+            signed_helpers: wrap_helpers(&conn_mac_helpers()),
             signed_cef_runtime: Some(sample_signed_cef_binding()),
             sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
             bytes: 234_567,
@@ -4133,32 +4137,32 @@ mod tests {
         };
         cmd_receipt
             .validate_against(&cmd_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
-            .expect("commander receipt validates");
-        let cmd_wire = serde_json::to_value(&cmd_receipt).expect("serialize commander receipt");
+            .expect("Conn receipt validates");
+        let cmd_wire = serde_json::to_value(&cmd_receipt).expect("serialize Conn receipt");
         let cmd_keys: BTreeSet<&str> = cmd_wire
             .as_object()
-            .expect("commander receipt object")
+            .expect("Conn receipt object")
             .keys()
             .map(String::as_str)
             .collect();
         assert_eq!(
             cmd_keys,
-            COMMANDER_APP_RECEIPT_FIELDS
+            CONN_MAC_APP_RECEIPT_FIELDS
                 .iter()
                 .copied()
                 .collect::<BTreeSet<_>>()
         );
         let cmd_back: AppSignReceipt =
-            serde_json::from_value(cmd_wire).expect("deserialize commander receipt");
+            serde_json::from_value(cmd_wire).expect("deserialize Conn receipt");
         assert_eq!(cmd_back, cmd_receipt);
 
         // Nested CEF host receipts validate only against a nested order, never across layouts.
         let nested_order = AppSignOrder {
-            helpers: wrap_helpers(COMMANDER_NESTED_CEF_HOST_HELPERS),
+            helpers: wrap_helpers(CONN_MAC_NESTED_CEF_HOST_HELPERS),
             ..cmd_order.clone()
         };
         let nested_receipt = AppSignReceipt {
-            signed_helpers: wrap_helpers(COMMANDER_NESTED_CEF_HOST_HELPERS),
+            signed_helpers: wrap_helpers(CONN_MAC_NESTED_CEF_HOST_HELPERS),
             ..cmd_receipt.clone()
         };
         nested_receipt
@@ -4174,7 +4178,7 @@ mod tests {
                 .validate_against(&nested_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
-        // Receipts bind exactly one of the four Commander layouts: each validates only against an
+        // Receipts bind exactly one of the four Conn layouts: each validates only against an
         // order for the same layout, so a receipt that adds or drops conn-panel-service is refused.
         let layouts = ApprovedBundle::ConnGpui.helper_layouts();
         for &order_layout in layouts {
@@ -4198,7 +4202,7 @@ mod tests {
         }
         let mixed_order = AppSignOrder {
             helpers: wrap_helpers(
-                &[COMMANDER_FLAT_CEF_HELPERS, &[ApprovedHelper::ConnCefHost]].concat(),
+                &[CONN_MAC_FLAT_CEF_HELPERS, &[ApprovedHelper::ConnCefHost]].concat(),
             ),
             ..cmd_order.clone()
         };
@@ -4230,9 +4234,9 @@ mod tests {
         );
     }
 
-    fn darwin_technician_order() -> BinarySignOrder {
+    fn darwin_agent_order() -> BinarySignOrder {
         BinarySignOrder {
-            binary: ApprovedBinary::DarwinTechnician.into(),
+            binary: ApprovedBinary::DarwinAgent.into(),
             expected_identifier: ORBIT_AGENT_IDENTIFIER.into(),
             source_commit: SAMPLE_COMMIT.into(),
             input: InputArchive {
@@ -4293,24 +4297,21 @@ mod tests {
         assert_eq!(retired.as_builtin(), None);
         let order = AppSignOrder {
             helpers: vec![retired],
-            ..station_order()
+            ..conn_server_order()
         };
         assert!(order.validate().is_err());
     }
 
     #[test]
-    fn darwin_technician_policy_and_designated_requirement_match_contract() {
+    fn darwin_agent_policy_and_designated_requirement_match_contract() {
+        assert_eq!(ApprovedBinary::DarwinAgent.binary_name(), "orbit-agent");
         assert_eq!(
-            ApprovedBinary::DarwinTechnician.binary_name(),
-            "orbit-agent"
-        );
-        assert_eq!(
-            ApprovedBinary::DarwinTechnician.identifier(),
+            ApprovedBinary::DarwinAgent.identifier(),
             "dev.hardimpact.orbit.agent"
         );
-        assert!(ApprovedBinary::DarwinTechnician.is_release_signing_enabled());
+        assert!(ApprovedBinary::DarwinAgent.is_release_signing_enabled());
         assert_eq!(
-            ApprovedBinary::DarwinTechnician.designated_requirement(TEST_TEAM_ID),
+            ApprovedBinary::DarwinAgent.designated_requirement(TEST_TEAM_ID),
             r#"anchor apple generic and identifier "dev.hardimpact.orbit.agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TEAMID1234""#
         );
     }
@@ -4356,7 +4357,7 @@ mod tests {
         assert!(target.is_release_signing_enabled());
         assert!(
             ApprovedBundle::ConnGpui.requires_signed_cef_runtime(),
-            "Commander activation stays gated on a Hub-verified signed CEF runtime binding"
+            "Conn activation stays gated on a Hub-verified signed CEF runtime binding"
         );
         assert_eq!(
             target.designated_requirement(TEST_TEAM_ID),
@@ -4381,20 +4382,20 @@ mod tests {
     }
 
     #[test]
-    fn sign_order_preserves_station_binary_and_round_trips_chromium() {
-        let station = station_order();
-        let flat_station = serde_json::to_value(&station).expect("serialize app order");
-        let wrapped_station =
-            serde_json::to_value(SignOrder::App(station.clone())).expect("serialize union app");
+    fn sign_order_preserves_conn_server_binary_and_round_trips_chromium() {
+        let conn_server = conn_server_order();
+        let flat_conn_server = serde_json::to_value(&conn_server).expect("serialize app order");
+        let wrapped_conn_server =
+            serde_json::to_value(SignOrder::App(conn_server.clone())).expect("serialize union app");
         assert_eq!(
-            wrapped_station, flat_station,
-            "SignOrder::App must preserve exact Station wire JSON"
+            wrapped_conn_server, flat_conn_server,
+            "SignOrder::App must preserve exact Conn Server wire JSON"
         );
-        let decoded_station: SignOrder =
-            serde_json::from_value(flat_station).expect("deserialize station");
-        assert_eq!(decoded_station, SignOrder::App(station));
+        let decoded_conn_server: SignOrder =
+            serde_json::from_value(flat_conn_server).expect("deserialize station");
+        assert_eq!(decoded_conn_server, SignOrder::App(conn_server));
 
-        let binary = darwin_technician_order();
+        let binary = darwin_agent_order();
         binary.validate().expect("binary order valid");
         let wire = serde_json::to_value(SignOrder::Binary(binary.clone()))
             .expect("serialize binary order");
@@ -4427,7 +4428,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_binary_and_chromium_orders_mixed_orders_and_out_of_scope_targets() {
-        let mut wrong_id = darwin_technician_order();
+        let mut wrong_id = darwin_agent_order();
         wrong_id.expected_identifier = "dev.hardimpact.conn.server".into();
         assert!(wrong_id.validate().is_err());
 
@@ -4437,7 +4438,7 @@ mod tests {
             "0123456789ABCDEF0123456789abcdef01234567",
             "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
         ] {
-            let mut order = darwin_technician_order();
+            let mut order = darwin_agent_order();
             order.source_commit = bad_commit.into();
             assert!(order.validate().is_err(), "bad commit {bad_commit:?}");
 
@@ -4446,11 +4447,11 @@ mod tests {
             assert!(c_order.validate().is_err(), "bad commit {bad_commit:?}");
         }
 
-        let mut zero_bytes = darwin_technician_order();
+        let mut zero_bytes = darwin_agent_order();
         zero_bytes.input.bytes = 0;
         assert!(zero_bytes.validate().is_err());
 
-        let mut too_large = darwin_technician_order();
+        let mut too_large = darwin_agent_order();
         too_large.input.bytes = MAX_BINARY_ARCHIVE_BYTES + 1;
         assert!(too_large.validate().is_err());
 
@@ -4522,7 +4523,7 @@ mod tests {
             ("upstream_url", json!("https://evil.test/cef.tar.bz2")),
             ("signing_flags", json!("--entitlements /tmp/evil.plist")),
         ] {
-            let mut bin_wire = serde_json::to_value(darwin_technician_order()).expect("serialize");
+            let mut bin_wire = serde_json::to_value(darwin_agent_order()).expect("serialize");
             bin_wire[field] = val.clone();
             assert!(
                 serde_json::from_value::<SignOrder>(bin_wire).is_err(),
@@ -4538,7 +4539,7 @@ mod tests {
         }
 
         // Mixed discriminators rejected; missing discriminator rejected.
-        let mut mixed_ab = serde_json::to_value(darwin_technician_order()).expect("serialize");
+        let mut mixed_ab = serde_json::to_value(darwin_agent_order()).expect("serialize");
         mixed_ab["bundle"] = json!("station");
         assert!(serde_json::from_value::<SignOrder>(mixed_ab).is_err());
 
@@ -4555,10 +4556,10 @@ mod tests {
 
     #[test]
     fn binary_and_chromium_receipts_round_trip_and_validate_against_orders() {
-        let order = darwin_technician_order();
+        let order = darwin_agent_order();
         let bin_sha = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         let receipt = BinarySignReceipt {
-            binary: ApprovedBinary::DarwinTechnician.into(),
+            binary: ApprovedBinary::DarwinAgent.into(),
             binary_name: ORBIT_AGENT_BINARY_NAME.into(),
             identifier: ORBIT_AGENT_IDENTIFIER.into(),
             team_id: TEST_TEAM_ID.into(),

@@ -1,4 +1,4 @@
-//! T3's `SourceControlProviderRegistry.test.ts` cases, on scratch repositories with stub host
+//! Upstream's `SourceControlProviderRegistry.test.ts` cases, on scratch repositories with stub host
 //! CLIs. The children's `PATH` is the stub folder and `/usr/bin:/bin` only, so no real `gh`,
 //! host CLI can run, and `HOME` is the stub folder.
 
@@ -309,7 +309,7 @@ async fn a_folder_that_is_no_repository_fails_detection() {
     let answer = Detector::default()
         .resolve(fixture.ctx(&stubs.dir), &outside, None)
         .await;
-    assert_eq!(answer, Err(DetectError), "T3's detectProvider error");
+    assert_eq!(answer, Err(DetectError), "Upstream's detectProvider error");
 }
 
 #[test]

@@ -376,7 +376,7 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
         .map_err(err)?;
     }
     if version < 3 {
-        // 3: streaming rows stay in the log (T3's buffered delivery), so the index for their
+        // 3: streaming rows stay in the log (upstream's buffered delivery), so the index for their
         // deletion goes. A log written before keeps its gaps; nothing reads it as dense.
         conn.execute_batch(
             "DROP INDEX IF EXISTS events_streaming;
@@ -419,7 +419,7 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
         version
     };
     if version <= 5 {
-        // 5: a receipt names what it answers for and records a refusal (T3's
+        // 5: a receipt names what it answers for and records a refusal (upstream's
         // `CommandReceiptV2`). A receipt from before names no owner, so a retry of it is
         // refused rather than replayed for a thread nothing proves. A store a pre-merge build
         // wrote may lack them at 5, so each column is added where it is missing. One
@@ -573,7 +573,7 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
     conn.execute_batch("CREATE INDEX IF NOT EXISTS receipts_by_created ON receipts(created_ms)")
         .map_err(err)?;
     // The index holds folded text as it reads, so a search without accents finds an accented
-    // message written before the upgrade (T3 indexes `remove_diacritics(readableSearchText)`).
+    // message written before the upgrade (upstream indexes `remove_diacritics(readableSearchText)`).
     refold_message_search_once(conn, &mut |event| {
         eprintln!("conn-engine: {}", event.line())
     })?;

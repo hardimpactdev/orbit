@@ -23,7 +23,7 @@ pub const OPERATION: Operation = Operation {
     method: Method::Get,
     path: "/api/v1/instances/resolve",
     summary: "Resolve a host name to its Instance",
-    description: "Returns only the numeric ID of the active Instance whose active, published Route binds this exact host name, when the caller may read that Instance now (grants to its node and to its worker node when it has one, or Gateway authority). The domain is trimmed and lowercased and matched exactly: no suffix, wildcard, parent-domain or Instance-name guess, and the Instance's own `domain` field never matches without its Route. A sleeping Instance answers with its ID and stays asleep. No node contact, Operation or cache. No match, an unsafe match and no access all answer the same `404`. Activity never keeps `domain`.",
+    description: "Returns only the numeric ID of the active Instance whose active, published Route binds this exact host name, when the caller may read that Instance now (grants to its node and to its worker node when it has one, or Hub authority). The domain is trimmed and lowercased and matched exactly: no suffix, wildcard, parent-domain or Instance-name guess, and the Instance's own `domain` field never matches without its Route. A sleeping Instance answers with its ID and stays asleep. No node contact, Operation or cache. No match, an unsafe match and no access all answer the same `404`. Activity never keeps `domain`.",
     tags: &["Instances"],
     auth: Auth {
         access: Access::AnyNodeGrant,

@@ -6,10 +6,10 @@
 //! The model is the `textGenerationModelSelection` setting, or the thread's project override.
 //! When it names a text generator, the prompt goes to that generator's API. When it names an
 //! agent provider instance (Codex by default), the prompt goes to that provider's own CLI or
-//! SDK through [`Provider::generate_text`], as T3's `TextGeneration` hands it to the instance's
+//! SDK through [`Provider::generate_text`], as upstream's `TextGeneration` hands it to the instance's
 //! `textGeneration` (Codex: `codex exec`). A provider without text generation fails the
 //! request without a call: an initial title keeps its seed and a regenerate reports
-//! [`AGENT_TITLES_NOT_SERVED`]. T3's fallback to another provider when the chosen one is
+//! [`AGENT_TITLES_NOT_SERVED`]. Upstream's fallback to another provider when the chosen one is
 //! unusable (`fallbackTextGenerationModelSelection`) is not built.
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -37,7 +37,7 @@ pub struct Titles {
     retry_delays: Vec<Duration>,
     /// The agent provider instances a title model can name.
     providers: conn_provider::ProviderSet,
-    /// T3's attachment store, where a title's image attachments are read from.
+    /// Upstream's attachment store, where a title's image attachments are read from.
     attachments_dir: Option<PathBuf>,
 }
 
@@ -337,7 +337,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_first_title_waits_as_t3_between_tries() {
+    fn a_first_title_waits_as_upstream_between_tries() {
         assert_eq!(
             INITIAL_RETRY_DELAYS,
             [Duration::from_secs(2), Duration::from_secs(4)]

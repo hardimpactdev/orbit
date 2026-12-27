@@ -4,7 +4,7 @@ import { appNodes } from "./topology";
 export const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 export type Request = {
-  // The guest that sends the request. The Gateway tells callers apart by address.
+  // The guest that sends the request. The Hub tells callers apart by address.
   as?: Guest;
   // The caller's source address, when the guest has more than one.
   source?: string;
@@ -78,7 +78,7 @@ export function api(w: World, path: string, method = "GET", body?: Body, options
     const { data, error, meta, credentials } = JSON.parse(text);
     return { status, data, code: error?.code, meta, credentials };
   } catch {
-    throw Error(`invalid Gateway reply to ${method} ${path} (HTTP ${status})`);
+    throw Error(`invalid Hub reply to ${method} ${path} (HTTP ${status})`);
   }
 }
 
@@ -102,8 +102,8 @@ export function tool(w: World, name: string, args: object = {}, options: Request
 const terminal = (status: string) => ["succeeded", "failed", "cancelled"].includes(status);
 
 // What every Operation of a proof cost, in the order they were asked for. Both times count from
-// the start of the request, and the end is the Gateway's own. World and Gateway share one clock.
-// One that the Gateway started by itself has no request, so its end counts from its own record.
+// the start of the request, and the end is the Hub's own. World and Hub share one clock.
+// One that the Hub started by itself has no request, so its end counts from its own record.
 export type Timing = {
   id: string;
   kind: string;
@@ -212,7 +212,7 @@ export async function subscribe(w: World) {
   const grant = api(w, "/realtime/auth", "POST");
   if (grant.status !== 200 || !grant.data?.token) throw Error("realtime discovery or grant failed");
   protect(grant.data.token);
-  // The disposable Gateway signs its own leaf. A TCP relay in that guest
+  // The disposable Hub signs its own leaf. A TCP relay in that guest
   // originates the connection from the grant's IP on the private bridge.
   const ws = new WebSocket(relayUrl(url, w.ips.gateway), {
     tls: {
@@ -236,7 +236,7 @@ export async function subscribe(w: World) {
       ready();
     };
     ws.onerror = () => {
-      events.error ??= Error("Gateway realtime WebSocket error");
+      events.error ??= Error("Hub realtime WebSocket error");
       ws.close();
       ready();
     };
@@ -282,7 +282,7 @@ export async function observe(
         finished(op);
         const readAt = Date.now();
         const terminalAt = event ?? performance.now();
-        // The Gateway publishes after commit, and the synchronous GET blocks
+        // The Hub publishes after commit, and the synchronous GET blocks
         // WebSocket callbacks. Yield without polling HTTP again or extending
         // the Operation deadline. HTTP-only callers have no subscription.
         const deadline = Math.min(start + limit, terminalAt + 2000);

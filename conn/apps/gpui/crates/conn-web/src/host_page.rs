@@ -2,7 +2,7 @@
 //!
 //! A host page's browser is created with an `extra_info` dictionary naming its **arm file**
 //! ([`EXTRA_ARM_PATH`]). Only such browsers are instrumented in the renderer; every other
-//! browser (Commander's in-process views) is left exactly as before.
+//! browser (Conn's in-process views) is left exactly as before.
 //!
 //! - **Document start.** Before a main-frame document exists, the host writes the page's arm
 //!   file: the [`ArmedDocument`] the next document becomes (its registry `DocumentId` and the

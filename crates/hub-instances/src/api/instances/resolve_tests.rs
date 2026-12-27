@@ -1,14 +1,14 @@
 //! `instance:resolve` over HTTP against the Instance routes and an in-memory database: the one safe match, every
 //! refusal, the resolved Instance's own access rule, and no side effects. Only HTTP and records, so the same file runs
 //! against a tree without the operation. The admission middleware, MCP and Activity are proven
-//! through the Gateway's full router in `orbit-hub` (`resolve_tests.rs`).
+//! through the Hub's full router in `orbit-hub` (`resolve_tests.rs`).
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
 use serde_json::{Value, json};
 
-use crate::api::tests::{GatewayRequests, call, instance_on, operation_count, state};
+use crate::api::tests::{HubRequests, call, instance_on, operation_count, state};
 use crate::db::{
     self,
     instances::{self as idb, power, status},

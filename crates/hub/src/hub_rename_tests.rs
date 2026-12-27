@@ -290,7 +290,7 @@ fn refused(result: Result<String>, code: &str) {
 }
 
 /// Another machine enrolled under the name the serving node left.
-const NODE_GATEWAY: &str = "INSERT INTO nodes (name, host, platform, agent, created_at)
+const NODE_HUB: &str = "INSERT INTO nodes (name, host, platform, agent, created_at)
      VALUES ('gateway', 'h', 'linux', 1, '2026-12-18 00:00:00+00:00')";
 
 /// An Operation the fleet admits on the node under its former name.
@@ -368,7 +368,7 @@ fn the_move_carries_every_record_and_leaves_the_vpn_hub_alone() {
     );
     refused(run(f.rename.rollback()), "hub_rename.confirmed");
     refused(run(f.rename.start()), "hub_rename.confirmed");
-    f.exec(NODE_GATEWAY);
+    f.exec(NODE_HUB);
 }
 
 /// Whichever step fails, the Hub serves as `gateway` again, with every record as it was and both users admitted.
@@ -572,7 +572,7 @@ fn the_other_name_is_reserved_until_the_move_is_over() {
     let mut f = Fixture::prepared();
     let before = f.records();
     run(f.rename.start()).unwrap();
-    assert!(taken(&f, NODE_GATEWAY));
+    assert!(taken(&f, NODE_HUB));
     assert!(taken(
         &f,
         "UPDATE nodes SET name = 'Gateway' WHERE name = 'edge'"
@@ -583,7 +583,7 @@ fn the_other_name_is_reserved_until_the_move_is_over() {
     // Even past the reservation, a node that is not the serving one is neither taken for it nor cleaned up after.
     run(f.rename.start()).unwrap();
     f.exec("DELETE FROM hub_rename");
-    f.exec(NODE_GATEWAY);
+    f.exec(NODE_HUB);
     f.rename.host.calls.clear();
     assert!(run(f.rename.rollback()).is_err());
     assert_eq!(f.names(), ("hub".into(), "hub".into()));

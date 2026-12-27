@@ -11,7 +11,7 @@
 //!   Actions Service registration, unique Scale Set and session lifecycle, fail-closed synthetic
 //!   job correlation, and one-use JIT config generation.
 //! - The one-use `encodedJITConfig` travels ONLY inside a libsodium-sealed `ci.scaleset_run` order
-//!   to the selected Technician and is never persisted or exposed in logs, Debug output, API
+//!   to the selected Orbit Agent and is never persisted or exposed in logs, Debug output, API
 //!   inputs, diagnostics, or receipts.
 
 pub mod auth;
@@ -71,7 +71,7 @@ pub const PRIVATE_PROOF_REPOSITORY_NAME: &str = "orbit-ci-sabre-proof-20261215";
 /// Must remain positive; a non-positive value fails closed on admission, auth, and recovery.
 pub const PRIVATE_PROOF_REPOSITORY_ID: i64 = 1_498_393_018;
 
-/// Environment variable configuring the approved Orbit Technician node name for private
+/// Environment variable configuring the approved Orbit Orbit Agent node name for private
 /// repository-scoped Scale Set proofs. Unset fails closed.
 pub const ENV_PRIVATE_PROOF_NODE: &str = "ORBIT_PRIVATE_PROOF_NODE";
 
@@ -113,7 +113,7 @@ pub(crate) fn with_test_private_proof_actor<T>(actor: Option<&str>, f: impl FnOn
     f()
 }
 
-/// Returns the configured private proof Technician node name from [`ENV_PRIVATE_PROOF_NODE`],
+/// Returns the configured private proof Orbit Agent node name from [`ENV_PRIVATE_PROOF_NODE`],
 /// or `None` (failing closed) when unset or blank.
 #[must_use]
 pub fn configured_private_proof_node() -> Option<String> {
@@ -265,7 +265,7 @@ impl fmt::Debug for RedactedSecret {
 /// None carries secret material or raw upstream error bodies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScaleSetError {
-    /// The Gateway has no configured GitHub App or its key cannot sign.
+    /// The Hub has no configured GitHub App or its key cannot sign.
     AppMissing,
     /// The GitHub App is not installed on the target org/repo, suspended, mismatched installation
     /// ID, or missing required runner write / actions read permissions.
@@ -331,7 +331,7 @@ impl ScaleSetError {
 impl fmt::Display for ScaleSetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AppMissing => f.write_str("the Gateway has no usable GitHub App"),
+            Self::AppMissing => f.write_str("the Hub has no usable GitHub App"),
             Self::NotAuthorized(msg)
             | Self::ScaleSetExists(msg)
             | Self::CorrelationMismatch(msg)

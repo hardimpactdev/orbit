@@ -1,8 +1,8 @@
-//! `instance.task_export`: the reviewed task branch as a Git bundle in the Gateway's artifact store.
+//! `instance.task_export`: the reviewed task branch as a Git bundle in the Hub's artifact store.
 //!
 //! Git builds the bundle inside the guest and `vmpal cp` brings it to a private host folder. The host then holds the bundle
 //! to the Linux executor's rules before anything leaves the node: at most 16 MiB, a header that names the task branch at
-//! the reviewed commit, and a guest checkout that still matches before and after. The Gateway's `task_publish.rs` reads
+//! the reviewed commit, and a guest checkout that still matches before and after. The Hub's `task_publish.rs` reads
 //! the artifact unchanged. The host folder and the guest copy are removed on every path.
 
 use std::io::Read as _;
@@ -31,7 +31,7 @@ size=$(( $(/usr/bin/wc -c < "$out") ))
 [ "$size" -le "$4" ]
 "#;
 
-/// Where a verified bundle goes: the Gateway's artifact store.
+/// Where a verified bundle goes: the Hub's artifact store.
 pub(crate) trait BundleSink {
     /// Stores `bundle` as the object `object`.
     ///
@@ -40,7 +40,7 @@ pub(crate) trait BundleSink {
     fn upload(&self, object: &str, bundle: &[u8]) -> Result<(), String>;
 }
 
-/// The Gateway's artifact store, written over the bulk lane from a blocking order thread.
+/// The Hub's artifact store, written over the bulk lane from a blocking order thread.
 pub(crate) struct LaneSink(pub(crate) std::sync::Arc<orbit_agent::lane::Lane>);
 
 impl BundleSink for LaneSink {

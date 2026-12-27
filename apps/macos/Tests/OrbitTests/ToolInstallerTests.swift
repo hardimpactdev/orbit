@@ -21,7 +21,7 @@ private final class StubHub: ToolHub {
 
     func searchTools(_ query: String) async throws -> ToolSearchResults {
         queries.append(query)
-        if offline { throw AgentClientError.gatewayUnreachable("Check your connection.") }
+        if offline { throw AgentClientError.hubUnreachable("Check your connection.") }
         if let searchReply { return searchReply }
         let json = """
             {"groups":[{"name":"Sample","recommended":{"manager":"brew","package":"sample"},"options":[
@@ -58,7 +58,7 @@ private final class StubHub: ToolHub {
 
     func toolOperation(_ id: UUID) async throws -> ToolOperation {
         polls.append(id)
-        if offline { throw AgentClientError.gatewayUnreachable("Check your connection.") }
+        if offline { throw AgentClientError.hubUnreachable("Check your connection.") }
         return ToolOperation(id: id, status: operationStatus, pollAfterSeconds: nil, errorCode: "tool.node_offline")
     }
 

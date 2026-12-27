@@ -1,4 +1,4 @@
-//! Shared HTTP response types and Gateway admissions.
+//! Shared HTTP response types and Hub admissions.
 pub mod operations;
 pub mod secret_json;
 pub use secret_json::{SecretJson, secret_json};
@@ -18,7 +18,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Checks `node`'s liveness at request time using the Gateway's single liveness rule: `offline()` unless it is
+/// Checks `node`'s liveness at request time using the Hub's single liveness rule: `offline()` unless it is
 /// online.
 pub fn require_online_at_request(
     state: &AppState,
@@ -49,7 +49,7 @@ pub fn require_linux(n: &crate::db::Node, code: &'static str, what: &str) -> Api
     }
 }
 
-/// Loads `node` and checks its liveness at request time using the Gateway's single liveness rule.
+/// Loads `node` and checks its liveness at request time using the Hub's single liveness rule.
 pub async fn require_named_node_online(
     state: &AppState,
     node: &str,

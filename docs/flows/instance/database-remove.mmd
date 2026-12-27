@@ -8,10 +8,10 @@ sequenceDiagram
   %% lane D icon=database pill=state tone=purple
   %% lane N icon=workflow pill=bus tone=green
   %% lane A icon=server pill=executes tone=amber
-  %% deviation: plain orbit-gateway, NATS JetStream, and Node agent lanes replace Rust handler and Gateway-only lanes — plain Orbit naming and live node execution
+  %% deviation: plain orbit-hub, NATS JetStream, and Node agent lanes replace Rust handler and Hub-only lanes — plain Orbit naming and live node execution
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant N as NATS JetStream<br/>orders · receipts
   participant A as Node agent<br/>orbit-agent · Incus
   %% not built yet: MCP tool instance-database-remove in POST /mcp catalog
@@ -26,7 +26,7 @@ sequenceDiagram
   %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`)
   %%> - database exists (`404 not_found`) and is attached to this Instance under `prefix` (`404 database.attachment_missing`)
   alt allowed
-    %% deviation: asynchronous instance.database_remove Operation (202 Accepted) over NATS JetStream replaces synchronous Gateway-only record write — removes Orbit-written .env lines by SHA-256 fingerprint and updates the container network ACL immediately before deleting the record
+    %% deviation: asynchronous instance.database_remove Operation (202 Accepted) over NATS JetStream replaces synchronous Hub-only record write — removes Orbit-written .env lines by SHA-256 fingerprint and updates the container network ACL immediately before deleting the record
     G->>D: Record Operation<br/>instance.database_remove
     %%> What it does:
     %%> - records `instance.database_remove` as `running`; keeps the attachment until the node answers
@@ -51,7 +51,7 @@ sequenceDiagram
       Note over A: Defer container update<br/>status: deferred
       %%> What it does:
       %%> - no release serves yet, so the node changes nothing and answers `environment.status: deferred`
-      %%> - the Gateway still deletes the attachment and stored keys so later releases do not receive them
+      %%> - the Hub still deletes the attachment and stored keys so later releases do not receive them
     end
     A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
     %%> What it does:

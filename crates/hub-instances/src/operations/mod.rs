@@ -9,7 +9,7 @@ pub mod transfer;
 pub use orbit_hub_processes::operations::processes;
 pub use orbit_hub_schedules::operations::schedules;
 
-/// Rebuilds the Instance jobs which keep their order IDs after Gateway restart.
+/// Rebuilds the Instance jobs which keep their order IDs after Hub restart.
 pub fn resumable(state: &crate::AppState, op: &crate::db::Operation) -> Option<Job> {
     let s = state.clone();
     let int = |key: &str| op.input[key].as_i64();

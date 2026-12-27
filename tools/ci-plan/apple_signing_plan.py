@@ -147,7 +147,7 @@ TARGETS = {
             "Confirm verified Remote Control artifact record",
         ),
     },
-    rs.COMMANDER_IOS: {
+    rs.CONN_IOS: {
         "output_key": POLAR_OUTPUT_KEY,
         "signing_enabled": True,
         "stage_artifact_prefix": "apple-signing-stage-commander-ios-arm64",
@@ -187,7 +187,7 @@ LEGACY_TARGETS = {rs.OTHER_IDS[target]: _respelled(target, label, legacy) for ta
 SIGNING_CONTRACTS = {
     **TARGETS,
     **LEGACY_TARGETS,
-    rs.OTHER_IDS[rs.COMMANDER_IOS]: _respelled(rs.COMMANDER_IOS, "iOS", "iOS"),
+    rs.OTHER_IDS[rs.CONN_IOS]: _respelled(rs.CONN_IOS, "iOS", "iOS"),
 }
 
 

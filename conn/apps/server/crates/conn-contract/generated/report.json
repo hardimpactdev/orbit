@@ -4,8 +4,8 @@
   "references": 1543,
   "rustItems": 1837,
   "literalTypes": 515,
-  "methods": 253,
-  "methodsFullyTyped": 253,
+  "methods": 242,
+  "methodsFullyTyped": 242,
   "opaqueFallbacks": 0,
   "lax": 13,
   "dedupedItems": 838,
@@ -194,96 +194,6 @@
       "payload": "ListSiteCredentialsInput",
       "success": "ListSiteCredentialsResult",
       "error": "EnvironmentAuthorizationError",
-      "typed": true
-    },
-    {
-      "tag": "device.action",
-      "stream": false,
-      "origin": "official",
-      "payload": "DeviceActionInput",
-      "success": "DeviceDetail",
-      "error": "DeviceListError",
-      "typed": true
-    },
-    {
-      "tag": "device.close",
-      "stream": false,
-      "origin": "official",
-      "payload": "DeviceCloseInput",
-      "success": "()",
-      "error": "DeviceListError",
-      "typed": true
-    },
-    {
-      "tag": "device.configure",
-      "stream": false,
-      "origin": "official",
-      "payload": "DeviceConfigureInput",
-      "success": "DeviceServiceState",
-      "error": "DeviceListError",
-      "typed": true
-    },
-    {
-      "tag": "device.detail",
-      "stream": false,
-      "origin": "official",
-      "payload": "DeviceDetailInput",
-      "success": "DeviceDetail",
-      "error": "DeviceListError",
-      "typed": true
-    },
-    {
-      "tag": "device.easAccount",
-      "stream": false,
-      "origin": "official",
-      "payload": "DeviceEasAccountInput",
-      "success": "DeviceEasAccount",
-      "error": "DeviceEasAccountError",
-      "typed": true
-    },
-    {
-      "tag": "device.list",
-      "stream": false,
-      "origin": "official",
-      "payload": "DeviceListInput",
-      "success": "DeviceServiceState",
-      "error": "DeviceListError",
-      "typed": true
-    },
-    {
-      "tag": "device.open",
-      "stream": false,
-      "origin": "official",
-      "payload": "DeviceOpenInput",
-      "success": "DeviceSession",
-      "error": "DeviceListError",
-      "typed": true
-    },
-    {
-      "tag": "device.shutdown",
-      "stream": false,
-      "origin": "official",
-      "payload": "DeviceShutdownInput",
-      "success": "()",
-      "error": "DeviceListError",
-      "typed": true
-    },
-    {
-      "tag": "device.simlockIdentity",
-      "stream": false,
-      "origin": "official",
-      "payload": "DeviceSimlockIdentityInput",
-      "success": "DeviceSimlockIdentity",
-      "error": "DeviceSimlockIdentityError",
-      "typed": true
-    },
-    {
-      "tag": "device.testHost",
-      "stream": false,
-      "origin": "official",
-      "payload": "SshDeviceHostConfig",
-      "success": "DeviceHostSummary",
-      "error": "DeviceListError",
       "typed": true
     },
     {
@@ -2048,15 +1958,6 @@
       "payload": "ServerProbePayload",
       "item": "AuthAccessStreamEvent",
       "error": "SubscribeAuthAccessError",
-      "typed": true
-    },
-    {
-      "tag": "subscribeDeviceState",
-      "stream": true,
-      "origin": "official",
-      "payload": "ServerProbePayload",
-      "item": "DeviceServiceState",
-      "error": "EnvironmentAuthorizationError",
       "typed": true
     },
     {

@@ -630,7 +630,7 @@ async fn peer_endpoint(
     {
         return Err(vpn_error());
     }
-    // Use the exact input the Gateway issues. This checks hub_node, convergence,
+    // Use the exact input the Hub issues. This checks hub_node, convergence,
     // the peer address, hub public key, and Orbit's endpoint fallback together.
     let input = vpn::bootstrap_peer_input(&node.name)
         .await
@@ -820,13 +820,13 @@ pub(super) async fn observe(
         .map_err(storage)?
         .ok_or_else(|| Refusal::new(404, "not_found", "Node not found."))?;
     let state = laravel::resolve::<AppState>().await.map_err(storage)?;
-    // The serving Gateway may be an agentless record without any roles. The
+    // The serving Hub may be an agentless record without any roles. The
     // configured VPN hub can also outlive its role during a transition.
     let control = |role: &str| role == "vpn" || orbit_proto::is_hub_role(role);
     let unsupported = || {
         Refusal::conflict(
             "upcloud.unsupported",
-            "This profile cannot protect a Gateway, VPN hub or Node without an agent.",
+            "This profile cannot protect a Hub, VPN hub or Node without an agent.",
         )
     };
     if !node.agent

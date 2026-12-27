@@ -1,9 +1,9 @@
 //! The guest side of a task Instance on a Mac: the Conn relay's view of the clone's Conn Server, and the task orders'
 //! commands through `vmpal exec` and files through `vmpal cp`.
 //!
-//! The Gateway never connects to a guest. The agent reaches the server at `127.0.0.1:<host_port>`, the port VMPal
+//! The Hub never connects to a guest. The agent reaches the server at `127.0.0.1:<host_port>`, the port VMPal
 //! forwards to the guest's 3773, and runs the server's CLI and reads turn receipts inside the guest with `vmpal exec`.
-//! Callers the Gateway granted a held session reach the same server through the Instance's private route
+//! Callers the Hub granted a held session reach the same server through the Instance's private route
 //! ([`super::route`]); `conn.session_revoke` revokes those sessions here, as on Linux.
 //!
 //! # Guest template contract
@@ -26,7 +26,8 @@
 //!   so the task agent's commits work. The host's Git calls in the guest use none of it.
 //! - Codex and the other model clients read `~/.codex/config.toml` and `~/.config/orbit/model.env`, which
 //!   `instance.create` writes; the template carries neither. `model.env` also names the host's Orbit-services door
-//!   (`ORBIT_SERVICES_URL`) and, when the order names the Instance's Project, the Instance facts file
+//!   (`ORBIT_SERVICES_URL`), opens Conn Server's QUIC listener on UDP 3773 to the host bridge alone (`CONN_QUIC_HOST`,
+//!   `CONN_QUIC_ALLOW_PEER`) and, when the order names the Instance's Project, the Instance facts file
 //!   `~/.config/orbit/instance` by its absolute path (`ORBIT_INSTANCE_FILE`).
 //!
 //! These names are pinned here so the host and the template agree in one place.

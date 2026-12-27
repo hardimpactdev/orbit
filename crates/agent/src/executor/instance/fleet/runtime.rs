@@ -1,8 +1,8 @@
-//! The `runtime` step of the fleet phase: where the inner Gateway's runtime for the Instance's commit comes from, and
+//! The `runtime` step of the fleet phase: where the inner Hub's runtime for the Instance's commit comes from, and
 //! what proves it.
 //!
-//! **Identity** ([`Identity`]): what the Gateway's guest actually holds and runs: the runtime id `current` names, the
-//! SHA-256 of its Gateway and `nats-server`, of the executables their units run, and of the Gateway's agent.
+//! **Identity** ([`Identity`]): what the Hub's guest actually holds and runs: the runtime id `current` names, the
+//! SHA-256 of its Hub and `nats-server`, of the executables their units run, and of the Hub's agent.
 //! A runtime counts only when both units run `current`'s binaries ([`Identity::consistent`]); an unfinished publish
 //! (`current` or `VERSION` moved, the units still on the old binaries, or the agent folder not moved yet) never does.
 //!
@@ -22,13 +22,13 @@
 //!    - the recorded binary, still in `target/release`, when the planner finds its inputs unchanged since the record;
 //!    - else the newest complete `builds-main` pair on the commit's first-parent chain at a `main` commit whose planner
 //!      finds its inputs unchanged, downloaded by the agent and verified twice (by the agent, and in the container: the
-//!      SHA-256, the Gateway's `--version`, the agent tarball's single `orbit-agent`). A pair that is missing,
+//!      SHA-256, the Hub's `--version`, the agent tarball's single `orbit-agent`). A pair that is missing,
 //!      unreadable or does not verify is never installed, and the answer says why;
 //!    - else the local build (`cargo build --locked --release -p <package>`).
 //! 6. Anything else builds both binaries locally.
 //!
 //! The binaries go into the workspace's `target/release`, which the fan-out tooling's `orbit-runtime-refresh` publishes.
-//! The fleet phase then reads the identity again: `VERSION` must name the commit, `current` and the Gateway's agent must
+//! The fleet phase then reads the identity again: `VERSION` must name the commit, `current` and the Hub's agent must
 //! hold the binaries that were published, and both units must run them.
 
 use orbit_proto::ActionError;
@@ -67,26 +67,28 @@ pub enum Built {
 pub struct Record {
     /// The commit the runtime was proved for.
     pub commit: String,
-    /// `readlink /opt/orbit-runtime/current` in the Gateway's guest.
+    /// `readlink /opt/orbit-runtime/current` in the Hub's guest.
     pub runtime_id: String,
-    /// The SHA-256 of the runtime's Gateway.
-    pub gateway_sha256: String,
-    /// The SHA-256 of the Gateway's agent.
+    /// The SHA-256 of the runtime's Hub.
+    #[serde(rename = "gateway_sha256")]
+    pub hub_sha256: String,
+    /// The SHA-256 of the Hub's agent.
     pub agent_sha256: String,
-    pub gateway: Built,
+    #[serde(rename = "gateway")]
+    pub hub: Built,
     pub agent: Built,
 }
 
 impl Record {
     fn names(&self, id: &Identity) -> bool {
         self.runtime_id == id.runtime_id
-            && self.gateway_sha256 == id.gateway
+            && self.hub_sha256 == id.hub
             && self.agent_sha256 == id.agent
     }
 
     fn built(&self, binary: Binary) -> (&Built, &str) {
         match binary {
-            Binary::Gateway => (&self.gateway, &self.gateway_sha256),
+            Binary::Hub => (&self.hub, &self.hub_sha256),
             Binary::Agent => (&self.agent, &self.agent_sha256),
         }
     }
@@ -96,31 +98,33 @@ impl Record {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
     pub commit: String,
-    pub gateway_sha256: String,
+    #[serde(rename = "gateway_sha256")]
+    pub hub_sha256: String,
     pub agent_sha256: String,
-    pub gateway: Built,
+    #[serde(rename = "gateway")]
+    pub hub: Built,
     pub agent: Built,
 }
 
-/// What the Gateway's guest holds and runs. Empty strings where it holds or runs nothing.
+/// What the Hub's guest holds and runs. Empty strings where it holds or runs nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Identity {
     /// The runtime id `current` names.
     pub runtime_id: String,
-    /// The SHA-256 of the selected Gateway and `nats-server` in `current/bin`.
-    pub gateway: String,
+    /// The SHA-256 of the selected Hub and `nats-server` in `current/bin`.
+    pub hub: String,
     pub nats: String,
     /// The SHA-256 of the executable each unit's main process runs.
-    pub running_gateway: String,
+    pub running_hub: String,
     pub running_nats: String,
-    /// The SHA-256 of the Gateway's agent (`/opt/orbit-agent/current/bin/orbit-agent`).
+    /// The SHA-256 of the Hub's agent (`/opt/orbit-agent/current/bin/orbit-agent`).
     pub agent: String,
     /// `systemctl is-system-running` in the guest, and each unit's `ActiveState`: whether it may still be starting.
     pub system: String,
-    pub state_gateway: String,
+    pub state_hub: String,
     pub state_nats: String,
     /// Two installations are ambiguous even when they have identical bytes.
-    conflicting_gateways: bool,
+    conflicting_hubs: bool,
 }
 
 /// Prints one `<name> <value>` line per [`Identity`] member; a missing file or process prints nothing for it.
@@ -166,23 +170,23 @@ impl Identity {
     #[must_use]
     pub fn parse(out: &str) -> Self {
         let mut id = Self::default();
-        let mut gateway_unit = None;
+        let mut hub_unit = None;
         for line in out.lines() {
             let Some((key, value)) = line.split_once(' ') else {
                 continue;
             };
             let value = value.trim().to_owned();
             if let Some((field, unit @ ("orbit-gateway" | "orbit-hub"))) = key.split_once('_') {
-                if gateway_unit.replace(unit).is_some_and(|seen| seen != unit) {
+                if hub_unit.replace(unit).is_some_and(|seen| seen != unit) {
                     return Self {
-                        conflicting_gateways: true,
+                        conflicting_hubs: true,
                         ..Self::default()
                     };
                 }
                 match field {
-                    "current" => id.gateway = value,
-                    "running" => id.running_gateway = value,
-                    "state" => id.state_gateway = value,
+                    "current" => id.hub = value,
+                    "running" => id.running_hub = value,
+                    "state" => id.state_hub = value,
                     _ => {}
                 }
                 continue;
@@ -207,27 +211,26 @@ impl Identity {
     #[must_use]
     pub fn starting(&self) -> bool {
         // Units that run are judged as they are, however the rest of the guest's boot goes.
-        if self.conflicting_gateways
-            || (!self.running_gateway.is_empty() && !self.running_nats.is_empty())
+        if self.conflicting_hubs || (!self.running_hub.is_empty() && !self.running_nats.is_empty())
         {
             return false;
         }
         let unit = |state: &str| matches!(state, "activating" | "reloading" | "active");
         matches!(self.system.as_str(), "" | "initializing" | "starting")
-            || unit(&self.state_gateway)
+            || unit(&self.state_hub)
             || unit(&self.state_nats)
     }
 
-    /// Both units run `current`'s binaries, and the Gateway has an agent.
+    /// Both units run `current`'s binaries, and the Hub has an agent.
     #[must_use]
     pub fn consistent(&self) -> bool {
         let hex = |d: &str| published::is_hex(d, 64);
-        !self.conflicting_gateways
+        !self.conflicting_hubs
             && !self.runtime_id.is_empty()
-            && hex(&self.gateway)
+            && hex(&self.hub)
             && hex(&self.nats)
             && hex(&self.agent)
-            && self.running_gateway == self.gateway
+            && self.running_hub == self.hub
             && self.running_nats == self.nats
     }
 }
@@ -238,7 +241,7 @@ pub struct Runtime {
     /// The runtime was published (a switch), or kept (`kept` names why).
     pub published: bool,
     pub kept: Option<&'static str>,
-    pub gateway: Built,
+    pub hub: Built,
     pub agent: Built,
     /// What a publish handed over: the SHA-256 of `orbit-hub` and `orbit-agent`, which the identity must then show.
     pub expected: Option<(String, String)>,
@@ -250,17 +253,17 @@ impl Runtime {
     pub fn value(&self) -> Value {
         json!({
             "kept": self.kept,
-            "gateway": self.gateway,
+            "gateway": self.hub,
             "agent": self.agent,
             "notes": self.notes,
         })
     }
 
-    fn kept(why: &'static str, gateway: Built, agent: Built, notes: Vec<String>) -> Self {
+    fn kept(why: &'static str, hub: Built, agent: Built, notes: Vec<String>) -> Self {
         Self {
             published: false,
             kept: Some(why),
-            gateway,
+            hub,
             agent,
             expected: None,
             notes,
@@ -307,7 +310,7 @@ pub(super) fn ensure(
     pending_path: &str,
 ) -> Result<Runtime, ActionError> {
     let id = found.identity;
-    if id.conflicting_gateways {
+    if id.conflicting_hubs {
         return Err(unhealthy(
             "runtime",
             "the guest has both orbit-gateway and orbit-hub",
@@ -317,7 +320,7 @@ pub(super) fn ensure(
     let consistent = id.consistent();
     if !consistent {
         notes.push(
-            "the Gateway's guest does not run its runtime's binaries, or has no agent: an unfinished publish".into(),
+            "the Hub's guest does not run its runtime's binaries, or has no agent: an unfinished publish".into(),
         );
     }
     // A record counts only for the identity it was proved with, and only while that identity runs.
@@ -325,7 +328,7 @@ pub(super) fn ensure(
     if let Some(r) = record.as_ref().filter(|r| r.commit == commit) {
         return Ok(Runtime::kept(
             "record",
-            r.gateway.clone(),
+            r.hub.clone(),
             r.agent.clone(),
             notes,
         ));
@@ -340,19 +343,20 @@ pub(super) fn ensure(
     // exactly the pending binaries, so it stays, under the sources the publish used.
     if consistent
         && found.version == Some(commit)
-        && let Some(p) = found.pending.as_ref().filter(|p| {
-            p.commit == commit && p.gateway_sha256 == id.gateway && p.agent_sha256 == id.agent
-        })
+        && let Some(p) = found
+            .pending
+            .as_ref()
+            .filter(|p| p.commit == commit && p.hub_sha256 == id.hub && p.agent_sha256 == id.agent)
     {
         return Ok(Runtime::kept(
             "pending",
-            p.gateway.clone(),
+            p.hub.clone(),
             p.agent.clone(),
             notes,
         ));
     }
     if consistent && found.version == Some(commit) {
-        if target == Some(&(id.gateway.clone(), id.agent.clone())) {
+        if target == Some(&(id.hub.clone(), id.agent.clone())) {
             let v = Built::Version {
                 commit: commit.to_owned(),
             };
@@ -365,7 +369,7 @@ pub(super) fn ensure(
     }
     // An unfinished publish of this commit whose binaries are still in place: publish them again.
     if let Some(p) = found.pending.filter(|p| p.commit == commit)
-        && target == Some(&(p.gateway_sha256.clone(), p.agent_sha256.clone()))
+        && target == Some(&(p.hub_sha256.clone(), p.agent_sha256.clone()))
     {
         notes.push("an unfinished publish of the commit runs again".into());
         return publish(sh, budget, pending_path, p, notes, &origin.tools);
@@ -391,7 +395,7 @@ pub(super) fn ensure(
                 Ok(changed) if changed.is_empty() => {
                     return Ok(Runtime::kept(
                         "unchanged",
-                        r.gateway.clone(),
+                        r.hub.clone(),
                         r.agent.clone(),
                         notes,
                     ));
@@ -428,7 +432,7 @@ pub(super) fn ensure(
         {
             let (built, digest) = r.built(binary);
             let held = target.as_ref().map(|(g, a)| match binary {
-                Binary::Gateway => g,
+                Binary::Hub => g,
                 Binary::Agent => a,
             });
             if held.map(String::as_str) == Some(digest) {
@@ -484,14 +488,14 @@ pub(super) fn ensure(
         .map(|(b, _)| b.names())
         .collect();
     tool(sh, RUNTIME_REFRESH, "runtime")?;
-    // The name the Gateway's binary goes into target/release under; none when it is already there.
-    let mut gateway_name = fetched
-        .contains(&Binary::Gateway)
-        .then(|| Binary::Gateway.names().executable);
-    if let Some(gateway) = builds.iter_mut().find(|b| b.role == Binary::Gateway) {
-        let (package, executable) = gateway_target(sh, budget)?;
-        gateway.cargo_package = package;
-        gateway_name = Some(executable);
+    // The name the Hub's binary goes into target/release under; none when it is already there.
+    let mut hub_name = fetched
+        .contains(&Binary::Hub)
+        .then(|| Binary::Hub.names().executable);
+    if let Some(hub) = builds.iter_mut().find(|b| b.role == Binary::Hub) {
+        let (package, executable) = hub_target(sh, budget)?;
+        hub.cargo_package = package;
+        hub_name = Some(executable);
     }
     if !builds.is_empty() {
         let secs = budget.secs(sh, budget::BUILD, "build")?;
@@ -502,30 +506,30 @@ pub(super) fn ensure(
     for binary in &fetched {
         install(sh, binary.names()).map_err(|e| unhealthy("runtime", e))?;
     }
-    if let Some(name) = gateway_name {
-        share_name(sh, Binary::Gateway.names(), name).map_err(|e| unhealthy("runtime", e))?;
+    if let Some(name) = hub_name {
+        share_name(sh, Binary::Hub.names(), name).map_err(|e| unhealthy("runtime", e))?;
     }
     let _ = sh.outer(30, &["rm", "-rf", "--", staging]);
-    let (gateway_sha256, agent_sha256) = release_digests(sh).ok_or_else(|| {
+    let (hub_sha256, agent_sha256) = release_digests(sh).ok_or_else(|| {
         unhealthy(
             "runtime",
             format_args!("{RELEASE} does not hold both binaries"),
         )
     })?;
-    let [gateway, agent] = sources;
+    let [hub, agent] = sources;
     let pending = Pending {
         commit: commit.to_owned(),
-        gateway_sha256,
+        hub_sha256,
         agent_sha256,
-        gateway,
+        hub,
         agent,
     };
     publish(sh, budget, pending_path, pending, notes, &origin.tools)
 }
 
-/// The checkout's Cargo package and executable of the Gateway. The checkout can be on either side of the crate move and
+/// The checkout's Cargo package and executable of the Hub. The checkout can be on either side of the crate move and
 /// of the binary's rename, independently of the running Agent.
-fn gateway_target(
+fn hub_target(
     sh: &mut impl Inside,
     budget: &Budget,
 ) -> Result<(&'static str, &'static str), ActionError> {
@@ -535,8 +539,8 @@ fn gateway_target(
         secs,
         r#"for crate in gateway hub; do if test -f "crates/$crate/Cargo.toml"; then echo "$crate"; fi; done; if grep -qsx 'name = "orbit-gateway"' crates/hub/Cargo.toml; then echo former; fi"#,
     )
-    .map_err(|_| unhealthy("build", "could not check the Gateway and Hub manifests"))?;
-    let names = Binary::Gateway.names();
+    .map_err(|_| unhealthy("build", "could not check the former and current Hub manifests"))?;
+    let names = Binary::Hub.names();
     match manifests.trim() {
         "gateway" => Ok(("orbit-gateway", "orbit-gateway")),
         "hub" => Ok((names.cargo_package, names.executable)),
@@ -551,7 +555,7 @@ fn gateway_target(
         )),
         _ => Err(unhealthy(
             "build",
-            "unexpected Gateway and Hub manifest probe output",
+            "unexpected former and current Hub manifest probe output",
         )),
     }
 }
@@ -587,24 +591,24 @@ fn publish(
     Ok(Runtime {
         published: true,
         kept: None,
-        expected: Some((pending.gateway_sha256, pending.agent_sha256)),
-        gateway: pending.gateway,
+        expected: Some((pending.hub_sha256, pending.agent_sha256)),
+        hub: pending.hub,
         agent: pending.agent,
         notes,
     })
 }
 
 /// The SHA-256 of `target/release/orbit-hub` and `orbit-agent`; none unless both are there. An Agent from before the
-/// rename left the Gateway's binary only under its former name.
+/// rename left the Hub's binary only under its former name.
 fn release_digests(sh: &mut impl Inside) -> Option<(String, String)> {
-    let gateway = Binary::Gateway.names();
+    let hub = Binary::Hub.names();
     let agent = format!("{RELEASE}/{}", Binary::Agent.names().executable);
-    let out = [gateway.executable]
+    let out = [hub.executable]
         .into_iter()
-        .chain(gateway.former)
+        .chain(hub.former)
         .find_map(|name| {
-            let gateway = format!("{RELEASE}/{name}");
-            sh.outer(120, &["sha256sum", "--", &gateway, &agent]).ok()
+            let hub = format!("{RELEASE}/{name}");
+            sh.outer(120, &["sha256sum", "--", &hub, &agent]).ok()
         })?;
     let mut digests = out.lines().filter_map(|l| l.split_whitespace().next());
     let (g, a) = (digests.next()?, digests.next()?);
@@ -786,7 +790,7 @@ fn install_check(
     Ok(fetched)
 }
 
-/// In the container: the staged file's SHA-256 is the verified one, the Gateway names `from` as its build, and the
+/// In the container: the staged file's SHA-256 is the verified one, the Hub names `from` as its build, and the
 /// agent tarball holds one regular file `orbit-agent`. The checked binary waits as `target/release/.<executable>.published`.
 fn check_staged(
     sh: &mut impl Inside,
@@ -796,7 +800,7 @@ fn check_staged(
     from: &str,
 ) -> Result<(), String> {
     let script = match binary.role {
-        Binary::Gateway => CHECK_GATEWAY,
+        Binary::Hub => CHECK_HUB,
         Binary::Agent => CHECK_AGENT,
     };
     sh.outer(
@@ -817,9 +821,9 @@ fn check_staged(
     .map_err(|e| format!("the staged build does not verify: {e}"))
 }
 
-/// `$1` staged file, `$2` SHA-256, `$3` commit, `$4` `target/release`, `$5` executable name. The Gateway may name itself
+/// `$1` staged file, `$2` SHA-256, `$3` commit, `$4` `target/release`, `$5` executable name. The Hub may name itself
 /// `orbit-hub` or `orbit-gateway`, whatever name it was published or is installed under.
-pub(super) const CHECK_GATEWAY: &str = r#"set -eu
+pub(super) const CHECK_HUB: &str = r#"set -eu
 [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ] || { echo "SHA-256 changed in the container" >&2; exit 1; }
 runuser -u agent -- mkdir -p "$4"
 new="$4/.$5.published"
@@ -930,21 +934,21 @@ mod tests {
         let probe = |unit: &str| {
             format!("current_{unit} {digest}\nrunning_{unit} {digest}\nstate_{unit} active\n")
         };
-        let gateway = probe("orbit-gateway");
+        let former = probe("orbit-gateway");
         let hub = probe("orbit-hub");
-        for unit in [&gateway, &hub] {
+        for unit in [&former, &hub] {
             let id = Identity::parse(&format!("{common}{unit}"));
             assert!(id.consistent());
-            assert_eq!(id.state_gateway, "active");
+            assert_eq!(id.state_hub, "active");
         }
-        let conflict = Identity::parse(&format!("{common}{gateway}{hub}"));
+        let conflict = Identity::parse(&format!("{common}{former}{hub}"));
         assert!(!conflict.consistent());
         assert!(!conflict.starting());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn guest_probe_refuses_two_installed_or_active_gateways_before_publish() {
+    fn guest_probe_refuses_two_installed_or_active_hubs_before_publish() {
         use std::{fs, os::unix::fs::symlink, process::Command};
 
         let dir = tempfile::tempdir().unwrap();
@@ -987,10 +991,10 @@ systemctl() {{
             fs::remove_file(file).unwrap();
         }
         fs::write(root.join("bin/orbit-hub"), "hub").unwrap();
-        assert!(probe("orbit-gateway").conflicting_gateways);
+        assert!(probe("orbit-gateway").conflicting_hubs);
         fs::write(root.join("bin/orbit-gateway"), "gateway").unwrap();
         let id = probe("orbit-hub");
-        assert!(id.conflicting_gateways);
+        assert!(id.conflicting_hubs);
         let mut sh = Container::default();
         assert!(
             ensure(
@@ -1056,7 +1060,7 @@ systemctl() {{
     }
 
     struct Builds {
-        fail_gateway: bool,
+        fail_hub: bool,
         batches: usize,
     }
 
@@ -1075,7 +1079,7 @@ systemctl() {{
             requests
                 .iter()
                 .map(|&(binary, from)| {
-                    if self.fail_gateway && binary == Binary::Gateway {
+                    if self.fail_hub && binary == Binary::Hub {
                         return Err("bad checksum".into());
                     }
                     Ok(Fetched {
@@ -1173,7 +1177,7 @@ systemctl() {{
                 [
                     "sh",
                     "-c",
-                    CHECK_GATEWAY | CHECK_AGENT,
+                    CHECK_HUB | CHECK_AGENT,
                     "sh",
                     path,
                     _,
@@ -1203,7 +1207,7 @@ systemctl() {{
     }
 
     #[test]
-    fn local_build_requires_exactly_one_gateway_or_hub_manifest() {
+    fn local_build_requires_exactly_one_hub_or_hub_manifest() {
         const HUB: &str = "[package]\nname = \"orbit-hub\"\n\n[[bin]]\nname = \"orbit-hub\"\n";
         const FORMER: &str =
             "[package]\nname = \"orbit-hub\"\n\n[[bin]]\nname = \"orbit-gateway\"\n";
@@ -1302,9 +1306,9 @@ systemctl() {{
         assert_eq!(sh.installed, [format!("{RELEASE}/installed-bin")]);
     }
 
-    /// Runs [`CHECK_GATEWAY`] for real, with only the calls that need root or an `agent` user replaced.
+    /// Runs [`CHECK_HUB`] for real, with only the calls that need root or an `agent` user replaced.
     #[test]
-    fn a_staged_gateway_may_name_itself_hub_or_gateway_at_its_commit() {
+    fn a_staged_hub_may_name_itself_hub_or_hub_at_its_commit() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let script = |path: &std::path::Path, body: &str| {
@@ -1334,7 +1338,7 @@ systemctl() {{
             });
             let out = std::process::Command::new("sh")
                 .env("PATH", &path)
-                .args(["-c", CHECK_GATEWAY, "sh"])
+                .args(["-c", CHECK_HUB, "sh"])
                 .arg(&staged)
                 .args([&digest, COMMIT])
                 .arg(&release)
@@ -1348,13 +1352,13 @@ systemctl() {{
 
     #[test]
     fn batches_both_candidates_and_builds_only_a_failed_download() {
-        for fail_gateway in [false, true] {
+        for fail_hub in [false, true] {
             let mut releases = Builds {
-                fail_gateway,
+                fail_hub,
                 batches: 0,
             };
             let mut sh = Container {
-                manifests: fail_gateway.then_some(&[("gateway", "")]),
+                manifests: fail_hub.then_some(&[("gateway", "")]),
                 ..Container::default()
             };
             let runtime = ensure(
@@ -1377,7 +1381,7 @@ systemctl() {{
             )
             .unwrap();
             assert_eq!(releases.batches, 1);
-            let successful = &Binary::ALL[usize::from(fail_gateway)..];
+            let successful = &Binary::ALL[usize::from(fail_hub)..];
             assert_eq!(
                 sh.pushed,
                 successful
@@ -1394,8 +1398,8 @@ systemctl() {{
                     .collect::<Vec<_>>()
             );
             assert!(matches!(runtime.agent, Built::Published { .. }));
-            if fail_gateway {
-                assert!(matches!(runtime.gateway, Built::Build { .. }));
+            if fail_hub {
+                assert!(matches!(runtime.hub, Built::Build { .. }));
                 assert!(runtime.notes.iter().any(|n| n == "orbit-hub: bad checksum"));
                 assert_eq!(
                     sh.builds,
@@ -1408,7 +1412,7 @@ systemctl() {{
                     sh.shared,
                     [("orbit-hub".to_owned(), "orbit-gateway".to_owned())]
                 );
-                assert!(matches!(runtime.gateway, Built::Published { .. }));
+                assert!(matches!(runtime.hub, Built::Published { .. }));
                 assert!(sh.builds.is_empty());
             }
         }
@@ -1424,7 +1428,7 @@ systemctl() {{
     impl Releases for StaleAgent {
         fn has(&mut self, binary: Binary, commit: &str) -> Result<bool, String> {
             Ok(match binary {
-                Binary::Gateway => commit == COMMIT,
+                Binary::Hub => commit == COMMIT,
                 Binary::Agent => commit == OLD,
             })
         }
@@ -1450,7 +1454,7 @@ systemctl() {{
     /// A candidate whose own planner crashes is incompatible: its old `orbit-agent` is never fetched and builds
     /// locally, while the current `orbit-hub` pair still installs.
     #[test]
-    fn a_crashed_historical_planner_rejects_the_old_agent_and_keeps_the_current_gateway() {
+    fn a_crashed_historical_planner_rejects_the_old_agent_and_keeps_the_current_hub() {
         for error in [
             "exited with 1: FileNotFoundError: bundled-panels.txt",
             "timed out",
@@ -1488,13 +1492,10 @@ systemctl() {{
         )
         .unwrap();
         assert_eq!(sh.planned, [OLD]);
-        assert_eq!(releases.fetched, [(Binary::Gateway, COMMIT.to_owned())]);
-        assert_eq!(
-            sh.pushed,
-            [staged("/stage", Binary::Gateway.names(), COMMIT)]
-        );
+        assert_eq!(releases.fetched, [(Binary::Hub, COMMIT.to_owned())]);
+        assert_eq!(sh.pushed, [staged("/stage", Binary::Hub.names(), COMMIT)]);
         assert_eq!(sh.installed, [format!("{RELEASE}/orbit-hub")]);
-        assert!(matches!(&runtime.gateway, Built::Published { commit, .. } if commit == COMMIT));
+        assert!(matches!(&runtime.hub, Built::Published { commit, .. } if commit == COMMIT));
         assert!(matches!(&runtime.agent, Built::Build { commit } if commit == COMMIT));
         assert_eq!(
             sh.builds,

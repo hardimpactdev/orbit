@@ -3,7 +3,7 @@
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
 
-use crate::api::tests::{GatewayRequests, record_serving, state};
+use crate::api::tests::{HubRequests, record_serving, state};
 
 const SENTINEL: &str = "sentinel-hunter2-4d1e";
 /// A numeric secret: serde quotes it in `invalid type: integer `...`, expected a string`.

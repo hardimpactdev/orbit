@@ -1,4 +1,4 @@
-//! `/api/hooks/<hook id>/<token>`: webhook deliveries for scheduled tasks, as the T3 server's
+//! `/api/hooks/<hook id>/<token>`: webhook deliveries for scheduled tasks, as the upstream server's
 //! `webhookRoute.ts`. No session: the token in the path and the task's signature check are the
 //! only gate. The body is read only up to 1 MiB, also when chunked; every answer names its
 //! outcome in `x-conn-hook-outcome`.

@@ -82,7 +82,7 @@ mod tests {
     }
 
     #[test]
-    fn chip_never_uses_the_old_t3_scheme() {
+    fn chip_never_uses_the_old_upstream_scheme() {
         assert!(!chip("e", "t", "T").contains("t3-thread"));
     }
 

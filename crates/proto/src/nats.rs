@@ -14,10 +14,10 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-/// The account the Gateway and every node user join: the one that holds the streams.
+/// The account the Hub and every node user join: the one that holds the streams.
 pub const ACCOUNT: &str = "ORBIT";
 
-/// The prefix of the `nats-server` system requests the Gateway may call through its account.
+/// The prefix of the `nats-server` system requests the Hub may call through its account.
 pub const SERVER_REQUEST: &str = "$SYS.REQ.SERVER";
 
 /// The `CONNZ` system request scoped to [`ACCOUNT`]. The Hub reads every account through [`SERVER_REQUEST`]; the broker
@@ -32,6 +32,11 @@ pub const DISCONNECT_ADVISORY: &str = "$SYS.ACCOUNT.*.DISCONNECT";
 
 /// Matches what [`CONNECT_ADVISORY`] and [`DISCONNECT_ADVISORY`] match, on one ordered subscription.
 pub const ACCOUNT_ADVISORY_WILDCARD: &str = "$SYS.ACCOUNT.*.*";
+
+/// The JetStream limits of [`ACCOUNT`]. The memory cap keeps the account's streams from growing to the server's default,
+/// 75% of the host's RAM; a server whose own memory limit is lower refuses to start. Files keep no account cap
+/// (`-1`), so the server's own limit, 75% of the disk space free at start, still bounds them.
+const ACCOUNT_JETSTREAM: &str = "{ max_mem: 512M, max_file: -1 }";
 
 /// Where the managed broker keeps its JetStream store.
 pub const STORE_DIR: &str = "/var/lib/nats";
@@ -91,14 +96,15 @@ pub struct Authorization {
     pub hub: Option<String>,
     /// The Hub's former user `orbit-nats-user:gateway`, only while a rotation admits it beside [`Self::hub`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gateway: Option<String>,
+    #[serde(rename = "gateway")]
+    pub former: Option<String>,
 }
 
 impl Authorization {
     /// The Hub's allowlisted users, the new one first. A usable authorization has at least one.
     #[must_use]
     pub fn users(&self) -> Vec<&str> {
-        [&self.hub, &self.gateway]
+        [&self.hub, &self.former]
             .into_iter()
             .flatten()
             .map(String::as_str)
@@ -144,7 +150,7 @@ impl ServerBinary {
 /// `role.add` or `node.converge` order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrokerConfig {
-    /// The client listener, which the Gateway and the agents connect to.
+    /// The client listener, which the Hub and the agents connect to.
     pub listen: SocketAddr,
     /// The JetStream store directory.
     pub store_dir: String,
@@ -197,7 +203,7 @@ pub fn authorization(keys: &Authorization) -> String {
              {{ stream: \"{CONNECT_ADVISORY}\", accounts: [{ACCOUNT}] }}\n\
              {{ stream: \"{DISCONNECT_ADVISORY}\", accounts: [{ACCOUNT}] }}\n\
            ] }}\n\
-           {ACCOUNT} {{ jetstream: enabled, users: [ {users} ]\n\
+           {ACCOUNT} {{ jetstream: {ACCOUNT_JETSTREAM}, users: [ {users} ]\n\
              imports: [\n\
                {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.CONNZ\" }} }}\n\
                {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.KICK\" }} }}\n\
@@ -234,7 +240,7 @@ mod tests {
         Authorization {
             issuer: "AISSUER".into(),
             hub: Some("UGATEWAY".into()),
-            gateway: None,
+            former: None,
         }
     }
 
@@ -314,14 +320,14 @@ mod tests {
             serde_json::json!({"issuer": "AISSUER", "hub": "UGATEWAY"}),
             "before a rotation the Hub's one user is `hub`"
         );
-        keys.gateway = keys.hub.replace("UHUB".into());
+        keys.former = keys.hub.replace("UHUB".into());
         let both = authorization(&keys);
         assert!(both.contains("auth_users: [ UHUB, UGATEWAY ] }"), "{both}");
         for user in ["UHUB", "UGATEWAY"] {
             let user = format!("{{ nkey: {user}, allowed_connection_types: [ STANDARD ] }}");
             assert!(both.contains(&user), "{both}");
         }
-        keys.gateway = None;
+        keys.former = None;
         let hub = authorization(&keys);
         assert!(hub.contains("auth_users: [ UHUB ] }"), "{hub}");
         assert!(!hub.contains("UGATEWAY"), "{hub}");
@@ -339,6 +345,23 @@ mod tests {
             "websocket {\n  listen: \"10.44.0.9:4223\"\n  tls { cert_file: \"/etc/nats/ws.pem\", key_file: \"/etc/nats/ws.pem\" }\n}\n"
         ));
         assert!(!wss.contains("BEGIN"));
+    }
+
+    /// The account's cap sits beside the one top-level `jetstream` block, which names only the store: a
+    /// `max_file_store` there would replace the server's own disk limit.
+    #[test]
+    fn caps_the_accounts_jetstream_memory_and_leaves_files_to_the_server() {
+        for websocket in [false, true] {
+            let text = config(websocket).render("/etc/nats/ws.pem");
+            assert!(text.contains("ORBIT { jetstream: { max_mem: 512M, max_file: -1 }, users: ["));
+            assert!(text.contains("ping_interval: 20s\nping_max: 2\n"));
+            assert_eq!(text.matches("jetstream").count(), 2, "{text}");
+            let top = |line: &&str| line.starts_with("jetstream");
+            assert_eq!(text.lines().filter(top).count(), 1, "{text}");
+            assert!(!text.contains("max_file_store"), "{text}");
+        }
+        let include = with_websocket(&keys(), "10.44.0.9:4223", "/etc/nats/ws.pem");
+        assert_eq!(include.matches("jetstream").count(), 1, "{include}");
     }
 
     #[test]

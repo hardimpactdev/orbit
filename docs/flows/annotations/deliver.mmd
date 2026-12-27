@@ -2,16 +2,16 @@ sequenceDiagram
   %% command: annotation:deliver
   %% kind: annotation.deliver
   %% scope: one annotation delivered to its owning thread, after an intake from an Instance caller, an intake with `notify_owner: true`, or a reassignment
-  %% not built yet: Technician forwarding, Factory posting
+  %% not built yet: Orbit Agent forwarding, Conn Server posting
   autonumber
   %% lane G icon=gateway pill=hub tone=blue
   %% lane D icon=database pill=records tone=purple
   %% lane T icon=server pill=node tone=teal
   %% lane F icon=workflow pill=factory tone=green
-  participant G as Hub<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>annotations · deliveries
-  participant T as Technician<br/>orbit-agent on the serving node
-  participant F as Factory<br/>Conn Server · owning thread
+  participant T as Orbit Agent<br/>orbit-agent on the serving node
+  participant F as Conn Server<br/>owning thread
   Note over G,D: An intake or reassignment commits<br/>with one pending delivery in the same transaction
   %%> What it does:
   %%> - an intake from an Instance caller, an intake with `notify_owner: true`, and a reassignment (for the new owner) each record one pending delivery for `(annotation id, revision)`
@@ -38,7 +38,7 @@ sequenceDiagram
   else unsupported call or other error
     Note over G: Keep the delivery pending
   else delivered
-    T->>F: Hand the annotation to the Factory<br/>Instance Factory or host Factory
+    T->>F: Hand the annotation to the Conn Server<br/>Instance Conn Server or host Conn Server
     F->>F: Post one user message into the thread<br/>idempotent on annotation id and revision
     %%> What it does:
     %%> - the same annotation id and revision posted again changes nothing, so a resend never duplicates the message

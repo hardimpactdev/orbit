@@ -26,7 +26,7 @@
 //! - Independent cancellation per Operation, distinguishing proven `CancelOrderReply::Fenced`
 //!   pre-start from timeouts, evidence-based `MacosCleanupEvidence` verification, never deleting a
 //!   busy/online runner, fail-closed DB persistence, and one unified reconciliation engine for both
-//!   Gateway restart recovery and verified quarantine recovery.
+//!   Hub restart recovery and verified quarantine recovery.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -596,7 +596,7 @@ pub async fn run_macos_assignment(
             reasons.push(format!("hub cleanup unverified: {err}"));
         }
         if !tech_clean {
-            reasons.push("technician macos_native slot cleanup unverified or ambiguous".into());
+            reasons.push("Orbit Agent macos_native slot cleanup unverified or ambiguous".into());
         }
         let reason = reasons.join("; ");
         if let Err(err) =
@@ -634,7 +634,7 @@ pub async fn run_macos_assignment(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "single-job execution binds Gateway state, operation ID, GitHub client/tokens, config, deadline, and teardown ownership"
+    reason = "single-job execution binds Hub state, operation ID, GitHub client/tokens, config, deadline, and teardown ownership"
 )]
 async fn execute_single_job_assignment(
     state: &AppState,
@@ -809,7 +809,7 @@ async fn execute_single_job_assignment(
     .await?
     {
         OrderReceiptOutcome::FencedPreStart => {
-            // Technician positively proved pre-start fence: no worker was created and the agent
+            // Orbit Agent positively proved pre-start fence: no worker was created and the agent
             // journal permanently fenced future delivery.
             mdb::mark_agent_cleanup_verified(operation_id, None, None, Utc::now())
                 .await
@@ -832,7 +832,7 @@ async fn execute_single_job_assignment(
             Err(err) => err,
             Ok(_) => JobError::coded(
                 "ci.scaleset_receipt_invalid",
-                "Technician returned a malformed macos_native failure receipt",
+                "Orbit Agent returned a malformed macos_native failure receipt",
             ),
         });
     }
@@ -842,7 +842,7 @@ async fn execute_single_job_assignment(
         Ok(RunOutcome::LinuxIncus(_)) | Err(_) => {
             return Err(JobError::coded(
                 "ci.scaleset_receipt_invalid",
-                "Technician returned an invalid or non-macos_native ci.scaleset_run receipt",
+                "Orbit Agent returned an invalid or non-macos_native ci.scaleset_run receipt",
             ));
         }
     };
@@ -854,7 +854,7 @@ async fn execute_single_job_assignment(
     {
         return Err(JobError::coded(
             "ci.scaleset_receipt_invalid",
-            "Technician macos_native receipt did not match the dispatched assignment",
+            "Orbit Agent macos_native receipt did not match the dispatched assignment",
         ));
     }
 
@@ -871,7 +871,7 @@ async fn execute_single_job_assignment(
     } else {
         return Err(JobError::coded(
             "ci.runner_cleanup_failed",
-            "Technician did not verify native macOS slot cleanup",
+            "Orbit Agent did not verify native macOS slot cleanup",
         ));
     }
 
@@ -1418,10 +1418,10 @@ async fn observe_macos_job_completion(
 }
 
 /// Fail-closed Hub restart recovery for a `ci.scaleset_macos_native` Operation left `running` when
-/// the Gateway stopped.
+/// the Hub stopped.
 ///
 /// NEVER replays the job, NEVER mints a new JIT config, and NEVER resends `ci.scaleset_run`.
-/// Reuses the unified reconciliation engine to query existing Technician cancel/journal evidence,
+/// Reuses the unified reconciliation engine to query existing Orbit Agent cancel/journal evidence,
 /// never deletes a busy/online GitHub runner, and keeps any unverified slot durably quarantined.
 pub async fn resume_interrupted_macos_assignment(
     state: AppState,
@@ -1435,7 +1435,7 @@ pub async fn resume_interrupted_macos_assignment(
     match reconcile_assignment_record(&state, &hub, operation_id).await? {
         ReconcileAssignmentOutcome::AlreadyCleaned => Err(JobError::coded(
             "scaleset.interrupted_recovered",
-            "Gateway restarted after native macOS assignment cleanup was already verified; not replayed",
+            "Hub restarted after native macOS assignment cleanup was already verified; not replayed",
         )),
         ReconcileAssignmentOutcome::Cleaned {
             run_id,
@@ -1443,11 +1443,11 @@ pub async fn resume_interrupted_macos_assignment(
         } => {
             let msg = if waiting_slot {
                 format!(
-                    "Gateway restarted while native macOS assignment {run_id} waited for a host slot; cleaned with no replay"
+                    "Hub restarted while native macOS assignment {run_id} waited for a host slot; cleaned with no replay"
                 )
             } else {
                 format!(
-                    "Gateway restarted during native macOS assignment {run_id}; verified cleanup completed with no replay"
+                    "Hub restarted during native macOS assignment {run_id}; verified cleanup completed with no replay"
                 )
             };
             Err(JobError::coded("scaleset.interrupted_recovered", msg))
@@ -1459,7 +1459,7 @@ pub async fn resume_interrupted_macos_assignment(
 }
 
 /// Reconciles previously quarantined native macOS Scale Set assignments and Scale Set incarnations
-/// on Gateway startup (after `operations::resume`). Never replays jobs or deletes busy runners.
+/// on Hub startup (after `operations::resume`). Never replays jobs or deletes busy runners.
 pub async fn reconcile_quarantined_macos_on_startup(state: AppState, hub: MacosScaleSetHub) {
     let Some(node) = configured_macos_native_node() else {
         tracing::debug!(
@@ -1478,9 +1478,9 @@ pub async fn reconcile_quarantined_macos_on_startup(state: AppState, hub: MacosS
 
 /// Verified quarantine recovery path reusing the unified restart reconciliation engine.
 ///
-/// Called both on Gateway startup and pre-admission when quarantine blocks a host slot or target
+/// Called both on Hub startup and pre-admission when quarantine blocks a host slot or target
 /// `scale_set_name`. Short-circuits with zero NATS/GitHub calls when no quarantined rows exist.
-/// Clears quarantine ONLY when BOTH Technician and Hub cleanup positively verify; otherwise leaves
+/// Clears quarantine ONLY when BOTH Orbit Agent and Hub cleanup positively verify; otherwise leaves
 /// the durable quarantine record intact.
 pub async fn reconcile_quarantined_macos_state(
     state: &AppState,
@@ -1575,7 +1575,7 @@ async fn reconcile_assignment_record(
         return Ok(ReconcileAssignmentOutcome::AlreadyCleaned);
     }
 
-    // Validate immutable durable ownership pins before touching Technician or GitHub.
+    // Validate immutable durable ownership pins before touching Orbit Agent or GitHub.
     let approved_node = configured_macos_native_node();
     if approved_node.as_deref() != Some(record.node.as_str())
         || record.runner_group_id != DEFAULT_RUNNER_GROUP_ID
@@ -1637,7 +1637,7 @@ async fn reconcile_assignment_record(
         }
     };
 
-    // Interrupted while still waiting for a slot: zero GitHub or Technician side effects.
+    // Interrupted while still waiting for a slot: zero GitHub or Orbit Agent side effects.
     if record.phase == AssignmentPhase::WaitingSlot && record.host_slot.is_none() {
         mdb::mark_assignment_cleaned(operation_id, Utc::now())
             .await
@@ -1649,8 +1649,8 @@ async fn reconcile_assignment_record(
         });
     }
 
-    // Step 1: Reconcile Technician cleanup using existing agent cancel/journal evidence.
-    let tech_result = reconcile_technician_cleanup(state, &mut record).await;
+    // Step 1: Reconcile Orbit Agent cleanup using existing agent cancel/journal evidence.
+    let tech_result = reconcile_agent_cleanup(state, &mut record).await;
     let tech_clean = tech_result.is_ok();
 
     // Step 2: Reconcile Hub cleanup (owned GitHub runner + Scale Set), never deleting a busy or
@@ -1947,10 +1947,10 @@ async fn reconcile_standalone_quarantined_set(
     }
 }
 
-/// Reconciles Technician slot cleanup for an interrupted or quarantined assignment using ONLY
+/// Reconciles Orbit Agent slot cleanup for an interrupted or quarantined assignment using ONLY
 /// existing agent `CancelOrder` RPC and expired empty-params journal recall (never replaying an
 /// order or minting JIT config).
-async fn reconcile_technician_cleanup(
+async fn reconcile_agent_cleanup(
     state: &AppState,
     record: &mut mdb::AssignmentRecord,
 ) -> Result<(), String> {
@@ -1960,20 +1960,20 @@ async fn reconcile_technician_cleanup(
     if !record.phase.may_have_dispatched_order() && record.order_id.is_none() {
         mdb::mark_agent_cleanup_verified(record.operation_id, None, None, Utc::now())
             .await
-            .map_err(|err| format!("failed to persist pre-dispatch technician cleanup: {err}"))?;
+            .map_err(|err| format!("failed to persist pre-dispatch Orbit Agent cleanup: {err}"))?;
         record.agent_cleanup_verified = true;
         return Ok(());
     }
     let Some(order_id) = record.order_id.clone() else {
         return Err(format!(
-            "native macOS assignment {} in phase {:?} lacks persisted order_id; Technician cleanup unverified",
+            "native macOS assignment {} in phase {:?} lacks persisted order_id; Orbit Agent cleanup unverified",
             record.run_id, record.phase
         ));
     };
 
     if !state.presence.is_online(&record.node) {
         return Err(format!(
-            "Technician node {} is offline; cannot verify cleanup for order {order_id}",
+            "Orbit Agent node {} is offline; cannot verify cleanup for order {order_id}",
             record.node
         ));
     }
@@ -1981,7 +1981,7 @@ async fn reconcile_technician_cleanup(
         Ok(Some(Some(key))) => key,
         Ok(_) => {
             return Err(format!(
-                "Technician node {} has no active seal key; cannot verify cleanup for order {order_id}",
+                "Orbit Agent node {} has no active seal key; cannot verify cleanup for order {order_id}",
                 record.node
             ));
         }
@@ -2003,7 +2003,7 @@ async fn reconcile_technician_cleanup(
         .await
         .map_err(|_| {
             format!(
-                "CancelOrder probe to {} for order {order_id} failed; Technician cleanup unverified",
+                "CancelOrder probe to {} for order {order_id} failed; Orbit Agent cleanup unverified",
                 record.node
             )
         })?;
@@ -2012,7 +2012,7 @@ async fn reconcile_technician_cleanup(
         CancelOrderReply::Fenced => {
             mdb::mark_agent_cleanup_verified(record.operation_id, None, None, Utc::now())
                 .await
-                .map_err(|err| format!("failed to persist fenced technician cleanup: {err}"))?;
+                .map_err(|err| format!("failed to persist fenced Orbit Agent cleanup: {err}"))?;
             record.agent_cleanup_verified = true;
             Ok(())
         }
@@ -2030,7 +2030,7 @@ async fn reconcile_technician_cleanup(
             {
                 Ok(receipt) => verify_and_persist_reconciled_receipt(record, &receipt).await,
                 Err(_) => {
-                    // Handle the narrow race where the Technician finished and journaled the
+                    // Handle the narrow race where the Orbit Agent finished and journaled the
                     // receipt right after `Signaled` before `wait_order_receipt` subscribed.
                     match state
                         .bus
@@ -2054,13 +2054,13 @@ async fn reconcile_technician_cleanup(
                             )
                             .await
                             .map_err(|err| {
-                                format!("failed to persist fenced technician cleanup: {err}")
+                                format!("failed to persist fenced Orbit Agent cleanup: {err}")
                             })?;
                             record.agent_cleanup_verified = true;
                             Ok(())
                         }
                         Ok(other) => Err(format!(
-                            "Technician order {order_id} on {} remained {other:?} after cancellation signal; cleanup unverified",
+                            "Orbit Agent order {order_id} on {} remained {other:?} after cancellation signal; cleanup unverified",
                             record.node
                         )),
                         Err(_) => Err(format!(
@@ -2072,7 +2072,7 @@ async fn reconcile_technician_cleanup(
             }
         }
         CancelOrderReply::Recovering => Err(format!(
-            "Technician node {} reports order {order_id} is Recovering; cleanup unverified",
+            "Orbit Agent node {} reports order {order_id} is Recovering; cleanup unverified",
             record.node
         )),
     }
@@ -2093,7 +2093,7 @@ async fn recall_and_verify_journal_receipt(
     .await
     .map_err(|err| {
         format!(
-            "journal recall for finished order {order_id} on {} failed ({}); Technician cleanup unverified",
+            "journal recall for finished order {order_id} on {} failed ({}); Orbit Agent cleanup unverified",
             record.node, err
         )
     })?;
@@ -2106,18 +2106,18 @@ async fn verify_and_persist_reconciled_receipt(
 ) -> Result<(), String> {
     let Some(expected_runner_name) = record.runner_name.as_deref() else {
         // Without a persisted runner_name, only a journaled pre-start fence (which created no
-        // worker at all) can verify Technician cleanup.
+        // worker at all) can verify Orbit Agent cleanup.
         if is_journaled_prestart_fence(receipt) {
             mdb::mark_agent_cleanup_verified(record.operation_id, None, None, Utc::now())
                 .await
                 .map_err(|err| {
-                    format!("failed to persist journaled fence technician cleanup: {err}")
+                    format!("failed to persist journaled fence Orbit Agent cleanup: {err}")
                 })?;
             record.agent_cleanup_verified = true;
             return Ok(());
         }
         return Err(format!(
-            "reconciled assignment {} lacks persisted runner_name to match Technician receipt",
+            "reconciled assignment {} lacks persisted runner_name to match Orbit Agent receipt",
             record.run_id
         ));
     };
@@ -2144,7 +2144,7 @@ async fn verify_and_persist_reconciled_receipt(
         }
         mdb::mark_agent_cleanup_verified(record.operation_id, Some(&res.slot), None, Utc::now())
             .await
-            .map_err(|err| format!("failed to persist verified technician cleanup: {err}"))?;
+            .map_err(|err| format!("failed to persist verified Orbit Agent cleanup: {err}"))?;
         record.agent_cleanup_verified = true;
         return Ok(());
     }
@@ -2153,7 +2153,7 @@ async fn verify_and_persist_reconciled_receipt(
         mdb::mark_agent_cleanup_verified(record.operation_id, None, None, Utc::now())
             .await
             .map_err(|err| {
-                format!("failed to persist verified failure technician cleanup: {err}")
+                format!("failed to persist verified failure Orbit Agent cleanup: {err}")
             })?;
         record.agent_cleanup_verified = true;
         Ok(())

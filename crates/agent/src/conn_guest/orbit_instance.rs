@@ -2,7 +2,7 @@
 //! `conn/apps/server/crates/conn-server/src/environment.rs`), rendered once for both platforms: Linux writes it to
 //! `/etc/orbit/instance`, macOS to the guest account's `~/.config/orbit/instance`. It holds no secret.
 
-/// The facts the Gateway's `conn` order names for an Instance. An older Gateway leaves out every identity field.
+/// The facts the Hub's `conn` order names for an Instance. An older Hub leaves out every identity field.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OrbitInstance<'a> {
     /// The Orbit Project's id.
@@ -22,7 +22,7 @@ pub struct OrbitInstance<'a> {
 }
 
 impl OrbitInstance<'_> {
-    /// The file's text, or `None` without both ids (an older Gateway's order). The ids are positive decimals without
+    /// The file's text, or `None` without both ids (an older Hub's order). The ids are positive decimals without
     /// leading zeros; an optional fact Conn Server would refuse is left out.
     #[must_use]
     pub fn file(&self) -> Option<String> {

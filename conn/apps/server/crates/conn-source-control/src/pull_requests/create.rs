@@ -2,11 +2,11 @@
 //! branch, or return the one already open (`openPrFromBranch` with the caller's title and
 //! body), then make it a draft when asked.
 //!
-//! The order of the steps, and every request to GitHub, follow T3: read the branch (after the
-//! upstream fetch T3's status read makes), work out where its head lives
+//! The order of the steps, and every request to GitHub, follow upstream: read the branch (after the
+//! upstream fetch upstream's status read makes), work out where its head lives
 //! (`resolveBranchHeadContext`), look for an open pull request on each head selector, refuse
 //! unpushed commits, pick the base (`resolvePrBase`), `POST repos/{o}/{n}/pulls`, and look the
-//! new pull request up again. `create-cases.json` holds T3's recorded runs; the test replays
+//! new pull request up again. `create-cases.json` holds upstream's recorded runs; the test replays
 //! them.
 
 use std::path::Path;
@@ -33,7 +33,7 @@ pub struct CreateRequest<'a> {
     pub draft: bool,
 }
 
-/// `GitManagerError` or `SourceControlProviderError`, as T3 words them.
+/// `GitManagerError` or `SourceControlProviderError`, as upstream words them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CreateError {
     Manager {
@@ -91,7 +91,7 @@ pub trait Drafts {
     fn make_draft(&self, target: &DraftTarget) -> impl Future<Output = Result<(), String>>;
 }
 
-/// `createPullRequest`: the result T3 returns (`status`, and the pull request when GitHub lists
+/// `createPullRequest`: the result upstream returns (`status`, and the pull request when GitHub lists
 /// it), or its error.
 pub async fn create_pull_request(
     ctx: DiscoveryContext<'_>,
@@ -146,7 +146,7 @@ fn draft_target(url: &str) -> Option<DraftTarget> {
     })
 }
 
-/// The branch as T3's `statusDetails` reads it.
+/// The branch as upstream's `statusDetails` reads it.
 struct BranchDetails {
     branch: Option<String>,
     upstream_ref: Option<String>,
@@ -542,7 +542,7 @@ fn usable(node: &Value) -> bool {
             .all(|key| present(key))
 }
 
-/// The steps that talk to GitHub, with the repository read once per call as T3 reads it.
+/// The steps that talk to GitHub, with the repository read once per call as upstream reads it.
 struct GitHub<'a> {
     ctx: DiscoveryContext<'a>,
 }

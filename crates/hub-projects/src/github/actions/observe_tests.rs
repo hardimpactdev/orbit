@@ -1,4 +1,4 @@
-//! The Actions observer against a fake GitHub reached through the Gateway's configured GitHub base: startup and
+//! The Actions observer against a fake GitHub reached through the Hub's configured GitHub base: startup and
 //! scheduled passes, every job transition, reruns, incomplete and changing page sets, the per-pass budget and its
 //! committed checkpoint, rate limits, lost authorization, coalesced refreshes, and the summary `github:app:show`
 //! reports.
@@ -16,7 +16,7 @@ use crate::db::actions::{self as store, SourceState};
 use crate::github::tests::TEST_KEY;
 use orbit_hub_test_support::github::store_app;
 
-/// The fake GitHub's base, set as the Gateway's `github_api` the way `ORBIT_GITHUB_API_URL` sets it.
+/// The fake GitHub's base, set as the Hub's `github_api` the way `ORBIT_GITHUB_API_URL` sets it.
 const API: &str = "http://github.fake";
 const REPOSITORY: i64 = ORBIT.repository_id;
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";

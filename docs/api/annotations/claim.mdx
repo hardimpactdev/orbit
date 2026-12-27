@@ -8,7 +8,7 @@ description: "Claim a todo Hub annotation for a thread."
 Claims the owner thread's `todo` annotation for a thread in one statement. The annotation becomes `in_progress` and its revision grows.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/annotations/12/claim" \
+curl -s -X POST "$HUB/api/v1/annotations/12/claim" \
   -H 'Content-Type: application/json' \
   -d '{"environment_id":"env-acme-dev","thread_id":"thread-1","claimant_thread_id":"thread-7"}'
 ```
@@ -19,7 +19,7 @@ curl -s -X POST "$GATEWAY/api/v1/annotations/12/claim" \
 - **Retries**: A retry by the thread that holds the claim answers the annotation unchanged.
 - **Held claims**: Another claimant of an `in_progress` annotation gets `409 annotation.claimed`. The holder is not named.
 - **Project access**: The caller must reach the annotation's Project, or the answer is `403 node_access.required`.
-- **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Gateway authority alone does not reach another node's threads.
+- **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Hub authority alone does not reach another node's threads.
 - **Sibling threads**: Only the owner thread's annotations are read or changed. An annotation another thread owns answers exactly as one that does not exist. No list count, claim error, replay or conflict names it.
 - **Activity**: Activity records the command with the method and the literal path. It never keeps the body, the comment or the capture.
 

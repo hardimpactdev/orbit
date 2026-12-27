@@ -1,4 +1,4 @@
-//! A setup failure the node's structured `monorepo/task-check.sh` report declares waits in its check for the Gateway to
+//! A setup failure the node's structured `monorepo/task-check.sh` report declares waits in its check for the Hub to
 //! run it again, without a repair turn, at most `SETUP_FAILURE_RECOVERY_LIMIT` times per delivery; then the task flags
 //! `check_failed`. A raw exit status 2 without a valid report stays an ordinary check failure that spends a repair
 //! attempt.

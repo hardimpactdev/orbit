@@ -1321,7 +1321,7 @@ fn an_apt_update_that_breaks_a_process_reinstalls_the_previous_version_when_offe
     assert_eq!(error.code, "tool.upgrade_rolled_back", "{error}");
     assert_eq!(fake.version("jq").as_deref(), Some("1.7"));
 
-    // The repository no longer offers 1.7: the new version stays and the Gateway is told.
+    // The repository no longer offers 1.7: the new version stays and the Hub is told.
     fake.offer("jq", &["1.8"]);
     let error = write(&apt, Kind::Update, &jq(), true).unwrap_err();
     assert_eq!(error.code, "tool.rollback_unavailable", "{error}");

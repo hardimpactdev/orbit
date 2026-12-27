@@ -290,7 +290,7 @@ mod tests {
         }
     }
 
-    /// Admission takes exactly what the agent's Docker rules take: a spec the Gateway accepts is never one the agent
+    /// Admission takes exactly what the agent's Docker rules take: a spec the Hub accepts is never one the agent
     /// refuses after the Process is recorded.
     #[test]
     fn images_and_volumes_follow_the_agents_docker_rules() {

@@ -1,4 +1,4 @@
-//! A thread bound to its own folder with no matching Station project row (7D-8a). The launch
+//! A thread bound to its own folder with no matching Conn Server project row (7D-8a). The launch
 //! names a project id this server has no row for and an `existing_folder` strategy. The thread
 //! then works end to end in that folder: its launch, a retry, its first turn, its title, a
 //! follow-up on the warm session, a shared child, a cold resume after a restart, and the

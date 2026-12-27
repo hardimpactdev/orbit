@@ -429,7 +429,7 @@ impl Pattern {
             Regex::new(&format!("{prefix}{s}"))
                 .map_err(|e| format!("Invalid generated pattern: {e}"))
         };
-        // Rust has no lookaround; T3 theme ids use a leading negative lookahead.
+        // Rust has no lookaround; upstream theme ids use a leading negative lookahead.
         if let Some(rest) = source.strip_prefix("^(?!")
             && let Some(end) = group_end(rest)
         {

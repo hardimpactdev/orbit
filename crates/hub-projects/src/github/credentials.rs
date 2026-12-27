@@ -197,11 +197,11 @@ mod tests {
         let github = FakeGitHub::start();
         store_app(TEST_KEY).await;
 
-        let gateway = live.gateway.clone();
-        let requests = crate::objects::node_requests(&gateway, "alt")
+        let app_state = live.hub.clone();
+        let requests = crate::objects::node_requests(&app_state, "alt")
             .await
             .unwrap();
-        gateway.flush().await.unwrap();
+        app_state.flush().await.unwrap();
         let api = github.api.clone();
         let relay = laravel::task::spawn(async move {
             crate::objects::relay(

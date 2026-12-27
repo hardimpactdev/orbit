@@ -18,7 +18,7 @@ pub(super) const SHELL_WORD: &str =
 pub(super) const NAMED_CHANGE_REQUEST: &str =
     "^(?:--?[0-9A-Za-z_-]+=)?#?([0-9]+)$|^\\S*\\/(?:pulls?|merge_requests)\\/([0-9]+)\\/?$";
 
-/// T3's answers: `None` for no close command, an empty list for `"any"`.
+/// Upstream's answers: `None` for no close command, an empty list for `"any"`.
 #[cfg(test)]
 pub(super) const CLOSED_BY_CASES: &[(&str, Option<&[u64]>)] = &[
     ("gh pr merge 19 --squash", Some(&[19])),
@@ -73,7 +73,7 @@ pub(super) const CLOSED_BY_CASES: &[(&str, Option<&[u64]>)] = &[
     ("az repos pr update --id 19 --status active", None),
     ("ghost pr merge 1", None),
 ];
-/// T3's `toolOutputIndicatesFailure` answers.
+/// Upstream's `toolOutputIndicatesFailure` answers.
 #[cfg(test)]
 pub(super) const FAILURE_CASES: &[(&str, bool)] = &[
     ("FILE NOT FOUND", true),
@@ -109,7 +109,7 @@ pub(super) const FAILURE_CASES: &[(&str, bool)] = &[
     ("exit code 10", true),
     ("exit code:   0 then exit code 5", true),
 ];
-/// T3's `commandIndicatesFailure` answers for long outputs: (unit, count, suffix, failed).
+/// Upstream's `commandIndicatesFailure` answers for long outputs: (unit, count, suffix, failed).
 #[cfg(test)]
 pub(super) const COMMAND_FAILURE_CASES: &[(&str, usize, &str, bool)] = &[
     ("中", 12000, "exit code: 1", true),

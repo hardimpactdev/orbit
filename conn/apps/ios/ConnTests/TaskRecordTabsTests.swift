@@ -217,7 +217,7 @@ extension TaskRecordTabsTests {
         await rows.select(agent)?.value
         let held = try XCTUnwrap(peek.destination)
         var state = try XCTUnwrap(fixture.sessions.last).state()
-        state.phase = .agentLinkFailed(reason: .gatewayUnreachable)
+        state.phase = .agentLinkFailed(reason: .hubUnreachable)
         held.owner.handleState(state)
         XCTAssertNil(peek.destination)
         XCTAssertEqual(peek.notice, .opening)

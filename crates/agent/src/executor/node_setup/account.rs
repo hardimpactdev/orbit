@@ -386,7 +386,7 @@ pub fn check_key_login(account: &Account, key: &(String, String)) -> Result<(), 
     if !content.lines().any(|line| holds_key(line, key)) {
         return Err(SetupError::failed(
             "authorized-keys",
-            format!("{} does not hold the Gateway's key", keys.display()),
+            format!("{} does not hold the Hub's key", keys.display()),
         ));
     }
     Ok(())

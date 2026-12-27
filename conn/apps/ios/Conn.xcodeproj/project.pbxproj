@@ -78,7 +78,7 @@
 		E00624BFC10B35AF8A078566 /* ConnSymbolNames.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D3FE73635BB92AB18553D21 /* ConnSymbolNames.swift */; };
 		E35DDD6B7B13228C6407AF5D /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0372F9496D36F878DF86AD20 /* Security.framework */; };
 		EC602C005CDBAD412B78016A /* VoiceDictationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F44243218813D735ECAC6D0A /* VoiceDictationTests.swift */; };
-		F20503BB181FBB6D34D73724 /* ConnApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AF68E89FDEB6E0FCFB1897A /* ConnApp.swift */; };
+		F20503BB181FBB6D34D73724 /* ConnPhoneApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AF68E89FDEB6E0FCFB1897A /* ConnPhoneApp.swift */; };
 		F65939B5990CC2E7B70683E0 /* ThreadText.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FD5FA009FB12D3D66A47B57 /* ThreadText.swift */; };
 /* End PBXBuildFile section */
 
@@ -104,7 +104,7 @@
 		0372F9496D36F878DF86AD20 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		070B85D9B8F0787AF450159A /* PendingUserInputCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PendingUserInputCard.swift; sourceTree = "<group>"; };
 		08955710D4B4F71E878E8C41 /* TaskRecordTabsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskRecordTabsTests.swift; sourceTree = "<group>"; };
-		0AF68E89FDEB6E0FCFB1897A /* ConnApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnApp.swift; sourceTree = "<group>"; };
+		0AF68E89FDEB6E0FCFB1897A /* ConnPhoneApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnPhoneApp.swift; sourceTree = "<group>"; };
 		0B4B7310FB74040F17F70675 /* PullRequestsHubTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PullRequestsHubTests.swift; sourceTree = "<group>"; };
 		0BE9E75FB8EF9857CA143CC1 /* ComposerDraft.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerDraft.swift; sourceTree = "<group>"; };
 		1124C8596181165D405995EB /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
@@ -275,7 +275,7 @@
 				4ACDAF1FE7D50A1A99F759F1 /* BodyCount.swift */,
 				0BE9E75FB8EF9857CA143CC1 /* ComposerDraft.swift */,
 				1A1EC2E9D961B52A03AA5595 /* ComposerUploads.swift */,
-				0AF68E89FDEB6E0FCFB1897A /* ConnApp.swift */,
+				0AF68E89FDEB6E0FCFB1897A /* ConnPhoneApp.swift */,
 				F68DE7A95743889502EF21AA /* ConnComposerPill.swift */,
 				79DE46450E24FDC86CEC7BD4 /* ConnIcon.icon */,
 				3D3FE73635BB92AB18553D21 /* ConnSymbolNames.swift */,
@@ -478,7 +478,7 @@
 				AD936B4569A796FCEB7F800B /* BodyCount.swift in Sources */,
 				B795481020E8CC028303C92C /* ComposerDraft.swift in Sources */,
 				126C19B374C5E0A4AEF38770 /* ComposerUploads.swift in Sources */,
-				F20503BB181FBB6D34D73724 /* ConnApp.swift in Sources */,
+				F20503BB181FBB6D34D73724 /* ConnPhoneApp.swift in Sources */,
 				8C2418FCEB0B7E3BDBDBF3A3 /* ConnComposerPill.swift in Sources */,
 				E00624BFC10B35AF8A078566 /* ConnSymbolNames.swift in Sources */,
 				6A166A14F61CD909AA333A65 /* ConnSymbols.swift in Sources */,
@@ -738,7 +738,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.nckrtl.ConnTests;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.hardimpact.conn.tests;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Conn.app/Conn";
@@ -759,7 +759,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.nckrtl.ConnTests;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.hardimpact.conn.tests;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Conn.app/Conn";

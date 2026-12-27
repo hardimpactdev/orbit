@@ -8,7 +8,7 @@
     python3 monorepo/check.py workspaces      # `cargo metadata --locked` in every Cargo workspace, lockfiles unchanged
     python3 monorepo/check.py verify-import   # the Conn snapshot, its Orbit parent and the history's roots, offline
     python3 monorepo/check.py api-drift [--catalogue F]   # conn-hub-api's operations and pin against Orbit's
-                                              # docs/openapi.json, then the Gateway inventory's counts (F: the router export)
+                                              # docs/openapi.json, then the Hub inventory's counts (F: the router export)
     python3 monorepo/check.py prose P...      # links in exempt standalone prose (what a prose-only change runs)
     python3 monorepo/check.py typescript      # contracts/typescript/check.sh with its pinned Bun and Node 24
 
@@ -294,9 +294,8 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         if "orbit-agent" in orbit.packages:
             steps.append(Step("orbit", "macOS agent tests", ".", ["cargo", "test", "--locked", "--package", "orbit-agent", "--bin", "orbit-agent", "macos::"], needs="" if IS_MAC else "macos", kind="platform"))
     if orbit.nightly:
-        # Match CI's offline checks for the two feature-gated Core YAML binaries.
-        nightly = ["-p", "orbit-core-yaml", "--features", "nightly,provider-releases",
-                   "--bin", "core-yaml-nightly", "--bin", "provider-releases"]
+        # Match CI's offline checks for the feature-gated Core YAML binary.
+        nightly = ["-p", "orbit-core-yaml", "--features", "nightly", "--bin", "core-yaml-nightly"]
         steps += [
             Step("orbit-core-yaml-nightly", "clippy", ".", [*orbit_cargo(), "clippy", "--locked", *nightly, "--tests", "--", "-D", "warnings"], {"CARGO_INCREMENTAL": "0"}),
             Step("orbit-core-yaml-nightly", "test", ".", [*orbit_cargo(), "test", "--locked", *nightly], {"CARGO_INCREMENTAL": "0"}),
@@ -336,18 +335,13 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             Step("orbit-docs", "flow renderer test", ".", ["node", "--test", "docs/flows/render_test.mjs",
                                                            "tools/sequence-diagram/test/conn-site.test.mjs"]),
         ]
-    if orbit.swamp:
-        steps += [
-            Step("orbit-swamp", "runner unit tests", ".", ["python3", "-m", "unittest", "discover", "-s", "swamp/proof/runner/tests"]),
-            Step("orbit-swamp", "proof coverage", ".", ["python3", "swamp/proof/runner/runner.py", "validate"]),
-        ]
     if sel.core:
         steps += cargo_group("conn-core", "conn", None if "" in sel.core else sorted(sel.core), True)
     if sel.gpui:
         steps += cargo_group("conn-desktop", "conn/apps/gpui", None, False)
     if sel.server:
         # The groups CI runs (conn-server-checks.yml): fmt, clippy, tests, decode-check,
-        # gateway-api --check, cargo-deny, the sealed runner; then the release-build flows.
+        # hub-api --check, cargo-deny, the sealed runner; then the release-build flows.
         for group in ("rust", "flows"):
             env = conn_cargo_env()
             if group == "rust":
@@ -366,7 +360,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         else:
             steps.append(Step("conn-server", "musl release build", "conn/apps/server", ["cargo", "build-musl-release"],
                               needs="linux (x86_64 musl production build)", kind="platform"))
-    if sel.gateway_api:
+    if sel.hub_api:
         # The full local check, negative proofs included; hosted CI runs it with --no-negative.
         steps += [
             Step("api-contract", "operations against docs/openapi.json", ".", [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "api-drift"]),
@@ -377,7 +371,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         ]
     if sel.contracts:
         steps += cargo_group("contracts", "contracts", None, True)
-        if not sel.gateway_api:
+        if not sel.hub_api:
             # CI's contracts job runs the exporter's shape proofs; the full local
             # check-hub-api.sh (above) already runs them as its step 5g.
             steps += [
@@ -388,6 +382,9 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         steps += [
             Step("contracts", "boundary check unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_check_boundaries.py"]),
             Step("contracts", "Cargo dependency boundaries", ".", [sys.executable, "-I", "contracts/check_boundaries.py"]),
+            # CI's lint job runs these two on every change, whatever its paths select.
+            Step("contracts", "naming audit unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_check_naming_audit.py"]),
+            Step("contracts", "naming audit", ".", [sys.executable, "-I", "contracts/check_naming_audit.py"]),
         ]
     if sel.typescript:
         steps += typescript_steps()
@@ -423,15 +420,15 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             Step("conn-ios", "UniFFI bindings current", "conn", ["apps/ios/scripts/ios-bindings.sh", "--check"], conn_cargo_env()),
             Step("conn-ios", "ConnCore.xcframework", "conn", ["apps/ios/scripts/build-core.sh"], needs=mac, kind="platform"),
         ]
-    if sel.gateway_inventory:
+    if sel.hub_inventory:
         # CI's tooling step: the static inventory, the caller scan and the gate scripts' test names. No
         # build and no catalogue; the API steps above join the real router's.
         steps += [
-            Step("gateway-inventory", "callers", ".", [sys.executable, "-I", "contracts/hub-inventory/callers.py", "check"]),
-            Step("gateway-inventory", "inventory (no catalogue)", ".",
+            Step("hub-inventory", "callers", ".", [sys.executable, "-I", "contracts/hub-inventory/callers.py", "check"]),
+            Step("hub-inventory", "inventory (no catalogue)", ".",
                  [sys.executable, "-I", "contracts/hub_inventory.py", "check", "--require-callers"]),
-            Step("gateway-inventory", "gate test names", ".", [sys.executable, "-I", "tools/ci-plan/gate_names.py", "check"]),
-            Step("gateway-inventory", "unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_hub_inventory.py",
+            Step("hub-inventory", "gate test names", ".", [sys.executable, "-I", "tools/ci-plan/gate_names.py", "check"]),
+            Step("hub-inventory", "unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_hub_inventory.py",
                                                           "contracts/hub-inventory/test_callers.py",
                                                           "contracts/hub-inventory/test_production_hub.py"]),
         ]
@@ -442,9 +439,8 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             Step("tooling", "actionlint", ".", ["actionlint"], needs="" if shutil.which("actionlint") else "actionlint"),
         ]
     if prose_only(paths) and not steps:
-        # Only exempt prose changed (no CI job reads it), perhaps with the agent instructions that
-        # select nothing either: their links, offline. Anything else that selected no step still
-        # fails strict runs.
+        # Only exempt prose or AGENTS.md files changed (no CI job reads them): their links, offline.
+        # Anything else that selected no step still fails strict runs.
         steps.append(Step("prose", "links in the changed prose", ".",
                           [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "prose", *sorted(set(paths))]))
     info = {
@@ -655,9 +651,9 @@ def static_step(s: Step) -> bool:
         return "--check" in s.argv
     return (s.group, s.label) in {
         ("api-contract", "operations against docs/openapi.json"),
-        ("orbit-docs", "flows check"), ("orbit-swamp", "proof coverage"),
-        ("gateway-inventory", "callers"), ("gateway-inventory", "inventory (no catalogue)"),
-        ("gateway-inventory", "gate test names"), ("tooling", "actionlint"),
+        ("orbit-docs", "flows check"),
+        ("hub-inventory", "callers"), ("hub-inventory", "inventory (no catalogue)"),
+        ("hub-inventory", "gate test names"), ("tooling", "actionlint"),
     }
 
 
@@ -801,8 +797,9 @@ def digest(rel: str) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else ""
 
 
-# --task-check (monorepo/task-check.sh): fast local lint/compile/static checks on Linux. Heavy Rust test
-# suites, multi-target/release builds, and negative proofs run on Hosted Draft PR CI's parallel runners
+# --task-check (monorepo/task-check.sh): fast local lint/compile/static checks on Linux, and the unit tests of a
+# few directly changed crates (add_direct_tests). Heavy Rust test suites, multi-target/release builds, and negative
+# proofs run on Hosted Draft PR CI's parallel runners
 # (`rust` shards, `nats` shards, `conn-server-checks`, `conn-server-ci`, `conn-checks`, `remote-control`).
 TASK_CHECK_DEFERRED = {
     ("api-contract", "contracts/check-hub-api.sh"),
@@ -821,6 +818,12 @@ LINUX_TASK_CHECK_DEFERRED_STEPS = {
     ("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)"),
 }
 DEFERRED_REASON = "deferred to hosted CI in --task-check mode"
+# The workspaces whose directly changed crates run their unit tests on Linux, by step group.
+DIRECT_TEST_WORKSPACES = {"orbit": ".", "conn-core": "conn", "contracts": "contracts"}
+DIRECT_TEST_LABEL = "unit tests of directly changed crates"
+DIRECT_TEST_LIMIT = 4  # directly changed crates, over all three workspaces
+# Too slow for a local check (over half of Orbit's test time), or outside CI's default test filter.
+HOSTED_TEST_PACKAGES = {"orbit-hub", ci_plan.PROOF}
 
 # --task-check on a Mac: a macOS task VM (two slots per host) runs macOS checks, Remote Control and the prose check
 # that a prose-only change selects. Every other step Linux can run is deferred to hosted Linux CI, which runs it for
@@ -893,8 +896,70 @@ def narrow_orbit(paths: set[str], steps: list[Step], info: dict, workspace: ci_p
     ))
 
 
+def workspace_wide(path: str) -> bool:
+    """Whether a path reaches every crate of a workspace in DIRECT_TEST_WORKSPACES, or the selector itself."""
+    folder, _, name = path.rpartition("/")
+    return (path.startswith("tools/ci-plan/") or path in ci_plan.CONFIG | ci_plan.TEST_CONFIG
+            or (folder or ".") in DIRECT_TEST_WORKSPACES.values() and name in surfaces.WORKSPACE_FILES)
+
+
+def direct_test_crates(paths: list[str], info: dict, groups, *, graphs, workspace) -> dict[str, dict[str, str]]:
+    """The directly changed crates of each step group, as {name: folder}; never their reverse dependents."""
+    crates = {}
+    if "orbit" in groups:
+        workspace = workspace if workspace is not None else _root_workspace()
+        orbit_paths = surfaces.select(set(paths), ROOT, graphs).orbit_paths
+        crates["orbit"] = {name: workspace.paths[name]
+                           for name in direct_orbit_packages(workspace, orbit_paths, info.get("orbit_packages", []))}
+    changed = [p for p in paths if not any(surfaces.match(p, pattern) for pattern in surfaces.CONTRACTS_INERT)]
+    if "conn-core" in groups:
+        graph = graphs() if callable(graphs) else graphs
+        crates["conn-core"] = {name: folder for folder, name in graph.members["conn-core"].items()
+                               if name in info.get("conn_core", ()) and any(p.startswith(folder + "/") for p in changed)}
+    if "contracts" in groups:
+        # The planner reads no graph of this workspace.
+        folders = (f"contracts/{member}" for member in
+                   ci_plan.read_toml(ROOT / "contracts/Cargo.toml")["workspace"]["members"])
+        crates["contracts"] = {ci_plan.read_toml(ROOT / folder / "Cargo.toml")["package"]["name"]: folder
+                               for folder in folders if any(p.startswith(folder + "/") for p in changed)}
+    return crates
+
+
+def add_direct_tests(paths: list[str], steps: list[Step], info: dict, *, graphs=None, workspace=None) -> None:
+    """Run the unit tests of a few directly changed crates beside each workspace's `test` step, which stays deferred:
+    hosted CI runs their integration tests and every reverse dependent. A wide change gets no local test step."""
+    tests = {s.group: s for s in steps
+             if s.group in DIRECT_TEST_WORKSPACES and s.label == "test" and not s.deferred and not s.needs}
+    if not tests:
+        return
+    crates, reason = {}, ""
+    if info.get("full") or "<workspace>" in info.get("conn_core", ()) or any(map(workspace_wide, paths)):
+        reason = "the change is cross-cutting"
+    else:
+        crates = direct_test_crates(paths, info, tests, graphs=graphs if graphs is not None else _root_graphs,
+                                    workspace=workspace)
+        count = len({name for group in crates.values() for name in group})
+        if count > DIRECT_TEST_LIMIT:
+            reason = f"{count} directly changed crates, over the limit of {DIRECT_TEST_LIMIT}"
+    for group, step in tests.items():
+        if reason:
+            step.deferred = f"{DEFERRED_REASON}: {reason}"
+            continue
+        # Some contracts crates are Orbit members too: their own workspace tests them once.
+        elsewhere = HOSTED_TEST_PACKAGES | (set(crates.get("contracts", ())) if group == "orbit" else set())
+        local = {name: folder for name, folder in crates[group].items() if name not in elsewhere}
+        if not local:
+            continue
+        # --lib errors on a selection of binary-only crates such as orbit-dns.
+        lib = ["--lib"] if any((ROOT / folder / "src/lib.rs").is_file() for folder in local.values()) else []
+        cargo = orbit_cargo() if group == "orbit" else ("cargo",)
+        steps.insert(steps.index(step), Step(
+            group, DIRECT_TEST_LABEL, step.cwd,
+            [*cargo, "test", "--locked", *package_args(sorted(local)), *lib, "--bins"], step.env))
+
+
 PROVIDER_PROOF_SUITES = ("ai-router-release", "managed-cli")
-GENERATED_API = {f"{surfaces.GATEWAY_API}/{name}" for name in
+GENERATED_API = {f"{surfaces.HUB_API}/{name}" for name in
                  ("src/types.rs", "src/ops.rs", "tests/pin.rs", "operations.txt")}
 
 
@@ -927,14 +992,12 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
     if not sel.ios_rust:
         steps = [s for s in steps if s.deferred or (s.group, s.label) != ("conn-ios", "UniFFI bindings current")]
     tools = {
-        ("gateway-inventory", "unit tests"): "tools/ci-plan/gate_names.py" in trusted or any(
-            surfaces.match(p, pattern) for p in paths for pattern in surfaces.GATEWAY_INVENTORY_TOOLS),
+        ("hub-inventory", "unit tests"): "tools/ci-plan/gate_names.py" in trusted or any(
+            surfaces.match(p, pattern) for p in paths for pattern in surfaces.HUB_INVENTORY_TOOLS),
         ("orbit-docs", "flows unit tests"): any(p.startswith("docs/flows/") and p.endswith(".py") for p in paths),
         ("orbit-docs", "flow renderer test"): any(
             p.startswith("tools/sequence-diagram/") or p in surfaces.CONN_RENDERER_FILES
             or p in ("docs/flow.js", "docs/sequence-diagram.js", "docs/flows/render_test.mjs") for p in paths),
-        ("orbit-swamp", "runner unit tests"): any(
-            p.startswith(("swamp/proof/runner/", *surfaces.SWAMP_FIXTURES)) for p in paths),
         **{("provider-proofs", f"{name} unit tests"): any(p.startswith("tools/provider-proofs/") for p in paths)
            for name in PROVIDER_PROOF_SUITES},
         ("conn-ios", "iOS script tests"): any(p.startswith("conn/apps/ios/scripts/") for p in paths),
@@ -981,8 +1044,8 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
             and ("conn-server-release-tools", "release tools") not in scoped):
         kept.append(release_tools_step())
     groups = {"tooling"}
-    if any(surfaces.gateway_inventory_input(p, ROOT) or p == "tools/ci-plan/gate_names.py" for p in paths):
-        groups.add("gateway-inventory")
+    if any(surfaces.hub_inventory_input(p, ROOT) or p == "tools/ci-plan/gate_names.py" for p in paths):
+        groups.add("hub-inventory")
     if any(surfaces.proofs_offline_input(p) for p in paths):
         groups.add("proofs")
     # List the local checks first so the receipt cap doesn't hide them behind deferred steps.
@@ -999,8 +1062,9 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
 
 
 def task_check_profile(steps: list[Step]) -> list[Step]:
-    """The task check's selection. On Linux: keep fast fmt/clippy/fast-lint/static validators local and
-    defer heavy Rust test suites, flows, musl release builds, and gateway-api negative proofs to Hosted CI.
+    """The task check's selection. On Linux: keep fast fmt/clippy/fast-lint/static validators and
+    add_direct_tests' steps local and defer heavy Rust test suites, flows, musl release builds, and hub-api
+    negative proofs to Hosted CI.
     On a Mac: defer checks outside MAC_TASK_CHECK_GROUPS and MAC_TASK_CHECK_STEPS. Either way a
     step this platform cannot run stays inapplicable with its own reason: there is nothing here to defer."""
     extra_deferred: list[Step] = []
@@ -1141,10 +1205,10 @@ def load_inventory_module():
 
 
 def cmd_api_drift(catalogue: Path | None = None) -> int:
-    """conn-hub-api's operation list against the document Orbit's Gateway serves, docs/openapi.json.
+    """conn-hub-api's operation list against the document Orbit's Hub serves, docs/openapi.json.
 
     Generated and `contract` ids must be served, and `unsupported` ids must not be. Nothing pins the
-    whole document's sha256: the generator's `--check` proves src/ is current. A `contract <id>` is defined once in Rust in contracts/hub-shared-operations (the Gateway answers
+    whole document's sha256: the generator's `--check` proves src/ is current. A `contract <id>` is defined once in Rust in contracts/hub-shared-operations (the Hub answers
     from it and the exporter writes it into the document), so its definition must name that id. contracts/check-hub-api.sh proves the same
     from the served bytes; the generator checks each contract's method and path."""
     api = ROOT / "conn/apps/server/crates/conn-hub-api"
@@ -1184,9 +1248,9 @@ def cmd_api_drift(catalogue: Path | None = None) -> int:
     problems += [f"contract but not served: {o}" for o in contract if o not in orbit]
     problems += [f"contract but not defined in {SHARED_OPERATIONS}: {o}" for o in contract if o not in defined]
     problems += [f"unsupported but served: {o} {orbit[o]}" for o in unsupported if o in orbit]
-    # The joined inventory of every Gateway operation (contracts/hub_inventory.py): counts here, the full JSON from
+    # The joined inventory of every Hub operation (contracts/hub_inventory.py): counts here, the full JSON from
     # its `report`. Without a catalogue it checks the document against the registering source; with the one the
-    # Gateway's route export test wrote, against the real router too.
+    # Hub's route export test wrote, against the real router too.
     inventory = load_inventory_module()
     try:
         joined, inventory_problems = inventory.build(ROOT, document, catalogue, False)
@@ -1217,24 +1281,23 @@ def relative_links(file: str, text: str) -> list[tuple[str, str]]:
     return out
 
 
-# Agent instructions that no check reads. Alone they still select no step; beside exempt prose
-# they are checked with it.
-PROSE_COMPANIONS = ("AGENTS.md", "conn/AGENTS.md")
+def link_checked(path: str) -> bool:
+    """Exempt prose or a repository AGENTS.md: no CI job reads it, so cmd_prose is its check."""
+    return surfaces.is_prose(path) or path in surfaces.AGENT_INSTRUCTIONS
 
 
 def prose_only(paths: list[str]) -> bool:
-    """At least one exempt prose file, and otherwise only PROSE_COMPANIONS."""
-    return any(surfaces.is_prose(p) for p in paths) and all(
-        surfaces.is_prose(p) or p in PROSE_COMPANIONS for p in paths)
+    """At least one path, and only ones cmd_prose checks."""
+    return bool(paths) and all(link_checked(p) for p in paths)
 
 
 def cmd_prose(paths: list[str]) -> int:
-    """The exempt prose's own check: a present file's relative links resolve and it has no conflict
-    markers; a deleted file is linked from no tracked Markdown. Refuses any other path, and
-    companions without exempt prose."""
+    """The check of the exempt prose and the AGENTS.md files: a present file's relative links resolve
+    and it has no conflict markers; a deleted file is linked from no tracked Markdown. Refuses any
+    other path."""
     if not prose_only(paths):
-        other = [p for p in paths if not surfaces.is_prose(p) and p not in PROSE_COMPANIONS]
-        print(f"FAIL  not exempt prose: {', '.join(other or paths) or '(no path)'}")
+        other = [p for p in paths if not link_checked(p)]
+        print(f"FAIL  not exempt prose: {', '.join(other) or '(no path)'}")
         return 2
     problems = []
     markdown = None
@@ -1299,8 +1362,8 @@ def main() -> int:
     sub.add_parser("verify-import")
     ad = sub.add_parser("api-drift")
     ad.add_argument("--catalogue", type=Path,
-                    help="the route catalogue the Gateway's export test wrote ($ORBIT_ROUTE_EXPORT), to join the real router")
-    pr = sub.add_parser("prose", help="links in exempt standalone prose (a prose-only change's check)")
+                    help="the route catalogue the Hub's export test wrote ($ORBIT_ROUTE_EXPORT), to join the real router")
+    pr = sub.add_parser("prose", help="links in exempt standalone prose and AGENTS.md files (a prose-only change's check)")
     pr.add_argument("paths", nargs="*")
     bv = sub.add_parser("bun-version")
     bv.add_argument("pin", nargs="+", help="every pin must be the same version, and bun --version that one")
@@ -1355,6 +1418,7 @@ def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
         if task_check:
             if IS_LINUX:
                 steps = linux_task_check_steps(paths, steps, info)
+                add_direct_tests(paths, steps, info)
             steps = task_check_profile(steps)
             info["deferred"] = [f"[{s.group}] {s.label}" for s in steps if s.deferred]
     except FileNotFoundError as error:

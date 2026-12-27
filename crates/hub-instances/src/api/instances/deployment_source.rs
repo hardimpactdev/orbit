@@ -1,6 +1,6 @@
 //! Deployment source evidence for a production Instance (`instance:deployment-source:{head,commits,checks}`): the
 //! deployment branch's head, its first-parent commits back to a base, and the gate's check runs on a commit. The
-//! Gateway reads them itself; the automatic deployment tick uses the same reads.
+//! Hub reads them itself; the automatic deployment tick uses the same reads.
 
 use axum::extract::{Path, Query, rejection::QueryRejection};
 use laravel::container::Inject;

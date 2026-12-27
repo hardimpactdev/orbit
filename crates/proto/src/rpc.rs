@@ -1,9 +1,9 @@
 //! Calls: the agent's fast answers over Core NATS request/reply, beside the JetStream orders.
 //!
-//! The Gateway sends one [`Order`] whose params are a [`Call`], sealed to the node's key as every order is, as a request
+//! The Hub sends one [`Order`] whose params are a [`Call`], sealed to the node's key as every order is, as a request
 //! on `<prefix>.agent.<node>.rpc` ([`crate::subject::rpc`]). The agent answers once on the request's reply subject with
 //! an [`Answer`] of the call's [`Call::Reply`]. Nothing is stored: a call that gets no answer in time failed, and the
-//! caller asks again. Only the Gateway may publish on a node's `.rpc` subject, and a node may publish one answer to the
+//! caller asks again. Only the Hub may publish on a node's `.rpc` subject, and a node may publish one answer to the
 //! reply subject of a request it received, within a minute ([`crate::subject::rpc`]); it has no other way to reach
 //! another inbox.
 //!
@@ -464,7 +464,7 @@ impl Call for ModelCatalogDeliver {
     type Reply = ModelCatalogReply;
 }
 
-/// Identifies a capture for the owning Factory without forwarding its contents.
+/// Identifies a capture for the owning Conn Server without forwarding its contents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnnotationDeliver {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -541,7 +541,7 @@ pub enum TaskTurnTarget {
     },
 }
 
-/// The model a task turn asks for. The Technician maps `effort` to the option its Conn Server
+/// The model a task turn asks for. The Orbit Agent maps `effort` to the option its Conn Server
 /// advertises for this provider instance and model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -586,10 +586,10 @@ impl Call for TaskMetrics {
     type Reply = TaskMetricsReply;
 }
 
-/// Reads Station's unsaved-work snapshot of a task Instance (`GET /api/orbit/work`) with a
-/// read-only session. It never wakes the Instance. The reply keeps every checkout row as Station
+/// Reads Conn Server's unsaved-work snapshot of a task Instance (`GET /api/orbit/work`) with a
+/// read-only session. It never wakes the Instance. The reply keeps every checkout row as Conn Server
 /// sent it: a `not_a_repository` row or an empty list is not reported as clean work. It holds at
-/// most [`crate::conn::MAX_WORK_BYTES`] of Station's JSON, so it fits one NATS message.
+/// most [`crate::conn::MAX_WORK_BYTES`] of Conn Server's JSON, so it fits one NATS message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskWork {
     pub instance_id: u64,
@@ -1378,7 +1378,7 @@ mod tests {
         assert!(answer.len() < 1024 * 1024, "{}", answer.len());
     }
 
-    /// Station's `/work` rows keep their meaning: an unread or non-repository checkout stays
+    /// Conn Server's `/work` rows keep their meaning: an unread or non-repository checkout stays
     /// unread, never clean, and a state this agent does not know reads as unknown.
     #[test]
     fn a_task_work_reply_keeps_unread_checkouts_and_unknown_states() {
@@ -1387,7 +1387,7 @@ mod tests {
         assert_eq!(call.instance_id, 7);
         assert!(kind::ALL.contains(&TaskWork::KIND));
 
-        let station = json!({
+        let conn_server = json!({
             "readAt": "2026-12-18T10:00:00.000Z",
             "state": "clean",
             "truncated": false,
@@ -1407,7 +1407,7 @@ mod tests {
                  "work": {"state": "conflicted"}, "reason": null}
             ]
         });
-        let work: Work = serde_json::from_value(station).unwrap();
+        let work: Work = serde_json::from_value(conn_server).unwrap();
         assert_eq!(work.state, WorkSummary::Clean);
         let dirty = work.checkouts[0].work.as_ref().unwrap();
         assert_eq!(dirty.state, CheckoutState::Dirty);
@@ -1438,7 +1438,7 @@ mod tests {
 
     #[test]
     fn a_task_metrics_reply_without_activity_still_decodes() {
-        // An older agent sends no `activity`; a newer Gateway reads it as absent.
+        // An older agent sends no `activity`; a newer Hub reads it as absent.
         let old = json!({
             "usage": {"Err": "conn.request_failed: Conn returned HTTP 503"},
             "line_diff": {"Ok": {"threadId": "t1", "turns": 1, "files": 2, "additions": 3, "deletions": 4}}
@@ -1463,7 +1463,7 @@ mod tests {
 
     /// Conn Server's `/export` answer, as `conn-engine/src/task_history.rs` builds it: the
     /// entries its `project` test asserts and the envelope of `ExportPage::finish`.
-    fn station_export() -> serde_json::Value {
+    fn conn_server_export() -> serde_json::Value {
         json!({
             "version": 1,
             "threadId": "t1",
@@ -1491,7 +1491,7 @@ mod tests {
     }
 
     /// Conn Server's `/children` answer (`store/task_history.rs`, `task_history_children`).
-    fn station_children() -> serde_json::Value {
+    fn conn_server_children() -> serde_json::Value {
         json!({
             "version": 1,
             "threadId": "t1",
@@ -1509,10 +1509,10 @@ mod tests {
     }
 
     #[test]
-    fn a_station_task_history_page_decodes_into_the_typed_mirror() {
+    fn a_conn_server_task_history_page_decodes_into_the_typed_mirror() {
         use crate::conn::{HistoryChildrenPage, HistoryExportPage, HistoryItemKind, HistoryPhase};
 
-        let page: HistoryExportPage = serde_json::from_value(station_export()).unwrap();
+        let page: HistoryExportPage = serde_json::from_value(conn_server_export()).unwrap();
         assert_eq!(page.version, crate::conn::TASK_HISTORY_VERSION);
         assert_eq!(page.omitted_items, 3);
         assert_eq!(page.items.len(), 5);
@@ -1520,22 +1520,22 @@ mod tests {
         assert_eq!(page.items[2].phase, Some(HistoryPhase::FinalAnswer));
         assert_eq!(page.items[3].kind, HistoryItemKind::ProposedPlan);
         assert!(page.items[4].text_omitted && page.items[4].text.is_none());
-        // Re-encoded for the Gateway, an entry keeps Conn's field names and drops absent ones.
+        // Re-encoded for the Hub, an entry keeps Conn's field names and drops absent ones.
         assert_eq!(
             serde_json::to_value(&page.items[1]).unwrap(),
-            station_export()["items"][1]
+            conn_server_export()["items"][1]
         );
         assert_eq!(
             serde_json::to_value(&page.items[4]).unwrap(),
-            station_export()["items"][4]
+            conn_server_export()["items"][4]
         );
 
-        let children: HistoryChildrenPage = serde_json::from_value(station_children()).unwrap();
+        let children: HistoryChildrenPage = serde_json::from_value(conn_server_children()).unwrap();
         assert_eq!(children.children.len(), 2);
         assert!(children.children[1].archived);
         assert_eq!(
             serde_json::to_value(&children.children[0]).unwrap(),
-            station_children()["children"][0]
+            conn_server_children()["children"][0]
         );
     }
 
@@ -1543,19 +1543,19 @@ mod tests {
     fn a_task_history_page_with_an_unknown_field_or_value_is_refused() {
         use crate::conn::{HistoryChildrenPage, HistoryExportPage};
 
-        let mut extra = station_export();
+        let mut extra = conn_server_export();
         extra["items"][0]["context"] = json!({"files": ["SECRET"]});
         assert!(serde_json::from_value::<HistoryExportPage>(extra).is_err());
-        let mut envelope = station_export();
+        let mut envelope = conn_server_export();
         envelope["title"] = json!("SECRET-TITLE");
         assert!(serde_json::from_value::<HistoryExportPage>(envelope).is_err());
-        let mut status = station_export();
+        let mut status = conn_server_export();
         status["items"][0]["status"] = json!("SECRET-STATUS");
         assert!(serde_json::from_value::<HistoryExportPage>(status).is_err());
-        let mut kind = station_export();
+        let mut kind = conn_server_export();
         kind["items"][0]["type"] = json!("command_execution");
         assert!(serde_json::from_value::<HistoryExportPage>(kind).is_err());
-        let mut child = station_children();
+        let mut child = conn_server_children();
         child["children"][0]["title"] = json!("SECRET");
         assert!(serde_json::from_value::<HistoryChildrenPage>(child).is_err());
     }
@@ -1564,7 +1564,7 @@ mod tests {
     fn a_task_history_entry_must_have_its_types_fields() {
         use crate::conn::{HistoryActor, HistoryExportPage, HistoryRole};
 
-        let page: HistoryExportPage = serde_json::from_value(station_export()).unwrap();
+        let page: HistoryExportPage = serde_json::from_value(conn_server_export()).unwrap();
         let [user, assistant, _, plan, omitted] = &page.items[..] else {
             unreachable!()
         };

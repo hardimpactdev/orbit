@@ -1,6 +1,6 @@
 //! The shared, ordered pending-input queue of an update handover.
 //!
-//! From the moment the outgoing Commander freezes its pages until it stops capturing, and from
+//! From the moment the outgoing Conn freezes its pages until it stops capturing, and from
 //! its start until the new copy wins `outcome.json`, keyboard events and edit commands meant for
 //! a handed-over page are not sent to it: they are appended to `pending-input.jsonl` in the
 //! handover's channel folder, each stamped with `(page, ReplayId { handover_nonce, seq })` and a

@@ -1,5 +1,5 @@
 //! `POST /api/v1/annotations/resolve-target` (`annotation:resolve-target`): the Orbit Project, and the Instance when
-//! there is one, that a capture belongs to, for Chrome (through Annotator), Commander Browser, a native app capture
+//! there is one, that a capture belongs to, for Chrome (through Annotator), Conn Browser, a native app capture
 //! and a registered Conn panel before they create a Hub annotation.
 //!
 //! The lookup context decides, in this order, and nothing else:
@@ -55,7 +55,7 @@ pub fn routes(route: &mut super::Api<'_>) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Surface {
     Chrome,
-    CommanderBrowser,
+    ConnMacBrowser,
     NativeApp,
     ConnPanel,
 }
@@ -189,7 +189,7 @@ struct Context {
 const CONTEXTS: [Context; 3] = [
     Context {
         field: "origin",
-        surfaces: &[Surface::Chrome, Surface::CommanderBrowser],
+        surfaces: &[Surface::Chrome, Surface::ConnMacBrowser],
         rule: ORIGIN_RULE,
         forbidden: ORIGIN_FORBIDDEN,
         parse: |value| origin_host(value).map(Lookup::Origin),
@@ -218,7 +218,7 @@ fn request(body: &Map<String, Value>) -> Result<Request, Vec<(&'static str, &'st
     }
     let surface = match body.get("surface").and_then(Value::as_str) {
         Some("chrome") => Some(Surface::Chrome),
-        Some("commander_browser") => Some(Surface::CommanderBrowser),
+        Some("commander_browser") => Some(Surface::ConnMacBrowser),
         Some("native_app") => Some(Surface::NativeApp),
         Some("conn_panel") => Some(Surface::ConnPanel),
         _ => None,
@@ -379,7 +379,7 @@ impl TargetLookup {
     pub const fn surface(&self) -> &'static str {
         match self.0.surface {
             Surface::Chrome => "chrome",
-            Surface::CommanderBrowser => "commander_browser",
+            Surface::ConnMacBrowser => "commander_browser",
             Surface::NativeApp => "native_app",
             Surface::ConnPanel => "conn_panel",
         }
@@ -519,7 +519,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok.lookup, Lookup::Origin("app.test".into()));
-        assert_eq!(ok.surface, Surface::CommanderBrowser);
+        assert_eq!(ok.surface, Surface::ConnMacBrowser);
         assert_eq!(
             ok.expected,
             Some(ExpectedTarget {

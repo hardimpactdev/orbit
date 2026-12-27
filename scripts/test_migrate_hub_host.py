@@ -77,7 +77,7 @@ class Fixture(unittest.TestCase):
         (self.tmp / "bin").mkdir()
         self.script(self.tmp / "bin/systemctl", SYSTEMCTL)
         self.commit = COMMIT  # What the Hub's /health reports; None while it is broken.
-        self.gateway_unit, self.hub_unit = f"{self.prefix}-gateway.service", f"{self.prefix}-hub.service"
+        self.former_unit, self.hub_unit = f"{self.prefix}-gateway.service", f"{self.prefix}-hub.service"
         self.serve()
         self.install()
 
@@ -133,16 +133,16 @@ class Fixture(unittest.TestCase):
                     + ("" if self.prefix == "orbit" else f"ORBIT_NAME_PREFIX={self.prefix}\n"))
         self.at("/etc/PREFIX/gateway.env").write_text(self.env, encoding="utf-8")
         self.at("/etc/PREFIX/gateway.env").chmod(0o600)
-        self.at(f"/etc/systemd/system/{self.gateway_unit}").write_text(
+        self.at(f"/etc/systemd/system/{self.former_unit}").write_text(
             f"[Unit]\nDescription=Orbit Gateway\nAfter=network-online.target orbit-nats.service\n\n"
             f"[Service]\nUser=orbit-gateway\nEnvironmentFile=/etc/{self.prefix}/gateway.env\n"
             f"ExecStart=/opt/{self.prefix}-gateway/current/bin/orbit-gateway\nProtectSystem=strict\n"
             f"ReadWritePaths=/var/lib/{self.prefix} /opt/{self.prefix}-gateway\n\n[Install]\nWantedBy=multi-user.target\n")
-        dropin = self.at(f"/etc/systemd/system/{self.gateway_unit}.d/proxy.conf")
+        dropin = self.at(f"/etc/systemd/system/{self.former_unit}.d/proxy.conf")
         dropin.parent.mkdir()
         dropin.write_text("[Service]\nEnvironment=HTTPS_PROXY=http://10.0.0.1:3128\n")
         for state in ("active", "enabled"):
-            (self.state / f"{state}-{self.gateway_unit}").touch()
+            (self.state / f"{state}-{self.former_unit}").touch()
         database = self.at("/var/lib/PREFIX/gateway.db")
         with contextlib.closing(sqlite3.connect(database)) as db:
             db.execute("PRAGMA journal_mode = WAL")
@@ -219,8 +219,8 @@ class Fixture(unittest.TestCase):
 
     def assert_put_back(self, before):
         """The old Hub serves the same data again, and nothing of the new names is left to confuse a later release."""
-        self.assertEqual((self.active(self.gateway_unit), self.active(self.hub_unit)), (True, False))
-        self.assertEqual((self.enabled(self.gateway_unit), self.enabled(self.hub_unit)), (True, False))
+        self.assertEqual((self.active(self.former_unit), self.active(self.hub_unit)), (True, False))
+        self.assertEqual((self.enabled(self.former_unit), self.enabled(self.hub_unit)), (True, False))
         self.assertEqual(self.rows("gateway.db"), [1, 42])
 
         def settled(files):
@@ -246,10 +246,10 @@ class MoveTests(Fixture):
             self.assertEqual(db.execute("SELECT count(*) FROM sample").fetchone(), (2,))
         # The database existed when the Hub opened it, so no blank one was made.
         self.assertEqual((self.state / "opened").read_text(), f"{self.hub_unit} hub.db True\n")
-        self.assertEqual((self.active(self.gateway_unit), self.active(self.hub_unit)), (False, True))
-        self.assertEqual((self.enabled(self.gateway_unit), self.enabled(self.hub_unit)), (False, True))
+        self.assertEqual((self.active(self.former_unit), self.active(self.hub_unit)), (False, True))
+        self.assertEqual((self.enabled(self.former_unit), self.enabled(self.hub_unit)), (False, True))
         log = self.log()
-        self.assertLess(log.index(f"stop {self.gateway_unit}"), log.index(f"start {self.hub_unit}"))
+        self.assertLess(log.index(f"stop {self.former_unit}"), log.index(f"start {self.hub_unit}"))
 
     def test_keeps_the_ssh_key_bytes_private_under_the_new_names(self):
         self.migrate()
@@ -274,30 +274,30 @@ class MoveTests(Fixture):
         self.migrate()
         units = self.at("/etc/systemd/system")
         self.assertEqual((units / self.hub_unit).read_text(),
-                         f"[Unit]\nConflicts={self.gateway_unit}\nDescription=Orbit Hub\n"
+                         f"[Unit]\nConflicts={self.former_unit}\nDescription=Orbit Hub\n"
                          "After=network-online.target orbit-nats.service\n\n"
                          f"[Service]\nUser=orbit-gateway\nEnvironmentFile=/etc/{self.prefix}/hub.env\n"
                          f"ExecStart=/opt/{self.prefix}-hub/current/bin/orbit-hub\nProtectSystem=strict\n"
                          f"ReadWritePaths=/var/lib/{self.prefix} /opt/{self.prefix}-gateway /opt/{self.prefix}-hub\n\n"
                          "[Install]\nWantedBy=multi-user.target\n")
         self.assertEqual((units / f"{self.hub_unit}.d/proxy.conf").read_text(),
-                         (units / f"{self.gateway_unit}.d/proxy.conf").read_text())
+                         (units / f"{self.former_unit}.d/proxy.conf").read_text())
 
     def test_the_serving_release_moves_and_the_retained_one_stays_for_a_rollback(self):
         self.migrate()
-        hub, gateway = self.at("/opt/PREFIX-hub"), self.at("/opt/PREFIX-gateway")
+        hub, former = self.at("/opt/PREFIX-hub"), self.at("/opt/PREFIX-gateway")
         self.assertEqual(os.readlink(hub / "current"), RELEASE)
         manifest = json.loads((hub / RELEASE / "release.json").read_text())
         binary = (hub / RELEASE / "bin/orbit-hub").read_bytes()
         self.assertEqual(manifest, {"commit": COMMIT, "sha256": hashlib.sha256(binary).hexdigest()})
         # The Hub refuses a commit that both layouts hold, staged or retained.
-        self.assertFalse((gateway / RELEASE).exists())
-        self.assertFalse((gateway / "artifacts" / COMMIT).exists())
+        self.assertFalse((former / RELEASE).exists())
+        self.assertFalse((former / "artifacts" / COMMIT).exists())
         self.assertEqual((hub / RELEASE / "backups/op-0/gateway.db").read_text(), "older backup")
         # The rollback target, its snapshot and the unit that runs it.
-        self.assertTrue((gateway / RETAINED / "bin/orbit-gateway").is_file())
-        self.assertEqual((gateway / RETAINED / "backups/op-1/gateway.db").read_text(), "historical backup")
-        dropin = self.at(f"/etc/systemd/system/{self.gateway_unit}.d/50-hub-migration.conf").read_text()
+        self.assertTrue((former / RETAINED / "bin/orbit-gateway").is_file())
+        self.assertEqual((former / RETAINED / "backups/op-1/gateway.db").read_text(), "historical backup")
+        dropin = self.at(f"/etc/systemd/system/{self.former_unit}.d/50-hub-migration.conf").read_text()
         self.assertEqual(dropin, f"[Unit]\nConflicts={self.hub_unit}\n\n[Service]\nReadWritePaths=-/opt/{self.prefix}-hub\n")
 
     def test_a_second_run_changes_nothing(self):
@@ -319,8 +319,8 @@ class MoveTests(Fixture):
         self.assertNotRegex(self.log(), r"(?m)^(stop|start|enable|disable|daemon-reload)")
 
     def test_warns_about_a_unit_that_would_start_the_old_one(self):
-        self.at("/etc/systemd/system/report.service").write_text(f"[Unit]\nRequires={self.gateway_unit}\n")
-        self.assertIn(f"report.service starts {self.gateway_unit}: point it at {self.hub_unit}", self.migrate().stdout)
+        self.at("/etc/systemd/system/report.service").write_text(f"[Unit]\nRequires={self.former_unit}\n")
+        self.assertIn(f"report.service starts {self.former_unit}: point it at {self.hub_unit}", self.migrate().stdout)
 
     def test_a_run_cut_off_after_the_rename_continues(self):
         self.migrate()
@@ -330,11 +330,11 @@ class MoveTests(Fixture):
         self.at("/opt/PREFIX-gateway/.retired").mkdir()
         for state in ("active", "enabled"):
             (self.state / f"{state}-{self.hub_unit}").unlink()
-        (self.state / f"enabled-{self.gateway_unit}").touch()
+        (self.state / f"enabled-{self.former_unit}").touch()
         self.migrate()
         self.assertEqual(self.rows("hub.db"), [1, 42])
         self.assertEqual(os.readlink(self.at("/var/lib/PREFIX/gateway.db")), "hub.db")
-        self.assertEqual((self.active(self.hub_unit), self.enabled(self.gateway_unit)), (True, False))
+        self.assertEqual((self.active(self.hub_unit), self.enabled(self.former_unit)), (True, False))
         self.assertFalse(self.at(f"/opt/PREFIX-gateway/{RELEASE}").exists())
         self.assertFalse(self.at("/opt/PREFIX-gateway/.retired").exists())
 
@@ -383,7 +383,7 @@ class RefusalTests(Fixture):
             self.refuse("queued or running")
 
     def test_refuses_a_unit_that_does_not_run_the_managed_release(self):
-        dropin = self.at(f"/etc/systemd/system/{self.gateway_unit}.d/99-dev.conf")
+        dropin = self.at(f"/etc/systemd/system/{self.former_unit}.d/99-dev.conf")
         dropin.write_text("[Service]\nExecStart=\nExecStart=/home/dev/orbit-gateway\n")
         self.refuse("does not run /opt/")
         dropin.write_text("[Service]\nEnvironment=ORBIT_DB=/srv/other.db\n")
@@ -392,13 +392,13 @@ class RefusalTests(Fixture):
     def test_refuses_to_undo_a_rollback(self):
         self.migrate()
         (self.state / f"active-{self.hub_unit}").unlink()
-        (self.state / f"active-{self.gateway_unit}").touch()
+        (self.state / f"active-{self.former_unit}").touch()
         (self.state / "log").unlink()
         self.refuse("after a rollback")
         # Also while the rolled-back Hub is down, such as during a reboot.
-        (self.state / f"active-{self.gateway_unit}").unlink()
+        (self.state / f"active-{self.former_unit}").unlink()
         (self.state / f"enabled-{self.hub_unit}").unlink()
-        (self.state / f"enabled-{self.gateway_unit}").touch()
+        (self.state / f"enabled-{self.former_unit}").touch()
         current = self.at("/opt/PREFIX-gateway/current")
         current.unlink()
         current.symlink_to(RETAINED)
@@ -413,7 +413,7 @@ class PutBackTests(Fixture):
         self.commit = PREVIOUS
         done = self.run_script(timeout="1")
         self.assertEqual(done.returncode, 1)
-        self.assertRegex(done.stderr, f"did not serve /health at release {RELEASE}.*{self.gateway_unit} serves again")
+        self.assertRegex(done.stderr, f"did not serve /health at release {RELEASE}.*{self.former_unit} serves again")
         self.assert_put_back(before)
         self.commit = COMMIT
         self.migrate()

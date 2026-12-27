@@ -86,7 +86,7 @@ pub struct ServeArgs {
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Serve(ServeArgs),
-    /// `acp-mcp-bridge`: the stdio MCP bridge an ACP agent starts (unlisted, as in T3).
+    /// `acp-mcp-bridge`: the stdio MCP bridge an ACP agent starts (unlisted, as in upstream).
     AcpMcpBridge,
     Pair {
         state_dir: PathBuf,
@@ -231,7 +231,7 @@ impl Args {
         home::resolve_state_dir(self.value("--state-dir").map(PathBuf::from), base_dir)
     }
 
-    /// A repeated `--scope` (the T3 CLI's flag) or `--scopes <list>`; both replace the
+    /// A repeated `--scope` (the upstream CLI's flag) or `--scopes <list>`; both replace the
     /// standard set. Duplicates go; the first place counts.
     fn scopes(&self) -> Result<Vec<String>, String> {
         let repeated = self.values("--scope");
@@ -564,7 +564,7 @@ fn print(text: String) {
     let _ = out.flush();
 }
 
-/// What the T3 CLI's `auth` commands print: the formatted text, whose last line already ends
+/// What the upstream CLI's `auth` commands print: the formatted text, whose last line already ends
 /// in a newline, through `Console.log`, which adds one more.
 fn log(text: String) {
     print(format!("{text}\n"));

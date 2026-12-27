@@ -1,4 +1,4 @@
-//! `/goal` through a scripted app-server: the native `thread/goal/*` operations T3's
+//! `/goal` through a scripted app-server: the native `thread/goal/*` operations upstream's
 //! `CodexAdapterV2` sends (`runGoalCommand`, `activateGoal`, the goal hold), compared on the
 //! wire and in the events. Ports the "native goals" cases of `CodexAdapterV2.test.ts`.
 
@@ -265,7 +265,7 @@ fn turn_frame(method: &str, id: &str, status: &str) -> String {
 }
 
 /// `keeps a /goal run open across the turns Codex continues on its own`: the objective is set
-/// paused, the first turn starts with T3's prompt, then the goal goes active. Codex's own
+/// paused, the first turn starts with upstream's prompt, then the goal goes active. Codex's own
 /// continuation joins the same run, and only its end settles the run.
 #[tokio::test(flavor = "current_thread")]
 async fn a_goal_run_stays_open_across_codexs_continuation() {
@@ -566,7 +566,7 @@ async fn stop_continued_goal_turn(name: &str, cases: &str, ended: &str) {
     fixture.finish().await;
 }
 
-/// T3 interrupts an abandoned `startTurn` at its next wait: a `/goal clear` whose start Stop
+/// Upstream interrupts an abandoned `startTurn` at its next wait: a `/goal clear` whose start Stop
 /// abandoned while `thread/goal/get` was in flight sends nothing more.
 #[tokio::test(flavor = "current_thread")]
 async fn an_abandoned_goal_command_sends_nothing_more() {

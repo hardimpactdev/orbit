@@ -1,5 +1,5 @@
 //! The `release` Tool Manager: a binary Tool from a checksummed tarball, such as the Conn Server or an agent CLI. The
-//! Gateway sends the pinned version, the tarball URL, its SHA-256, the binary's path in the tarball and, for a service,
+//! Hub sends the pinned version, the tarball URL, its SHA-256, the binary's path in the tarball and, for a service,
 //! its systemd unit.
 //!
 //! Release Tool behavior follows Orbit ADR 0274.
@@ -14,7 +14,7 @@
 //! A Tool with a `unit` restarts it after the switch and checks that it is active. If the check fails, the agent
 //! restores a usable previous binary and restarts the unit again. The tarball's
 //! SHA-256 is kept as `.orbit-sha256` so a new pin for the same version reinstalls, and the result reports both digests
-//! so the Gateway can compare them with the observer's. Versions other than the new and the previous one are pruned.
+//! so the Hub can compare them with the observer's. Versions other than the new and the previous one are pruned.
 
 use std::fs;
 use std::os::unix::fs::DirBuilderExt as _;

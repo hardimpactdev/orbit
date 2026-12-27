@@ -33,7 +33,7 @@
 //! protocol version, `--test-exit-already-running-once <marker>` exits 75 at once, consuming
 //! the marker file, when it exists, and `--test-hub-url <url>` with `--test-hub-address <ip>`
 //! (repeatable) replace the Orbit Hub `/api/send` screens with a fixed one that never resolves,
-//! and `--test-nodes-url <url>` reads the Nodes relay's list from another gateway (`https`, or
+//! and `--test-nodes-url <url>` reads the Nodes relay's list from another Hub (`https`, or
 //! `http` on loopback). A release build refuses each at run time (`overrides`).
 
 #![forbid(unsafe_code)]
@@ -208,7 +208,7 @@ mod macos {
         };
         log.starting(channel::channel_name(channel));
         host_process::install_sigterm_flag().map_err(|err| format!("SIGTERM: {err}"))?;
-        let mut config = DaemonConfig::new(channel, PeerRequirement::for_role(PeerRole::Commander));
+        let mut config = DaemonConfig::new(channel, PeerRequirement::for_role(PeerRole::ConnMac));
         config.log = log.clone();
         config.disconnect_grace = disconnect_grace;
         config.idle_exit = idle_exit;

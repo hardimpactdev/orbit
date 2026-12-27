@@ -199,7 +199,10 @@ fn open_card(cx: &mut TestAppContext, window: AnyWindowHandle) {
 }
 
 /// Mounts the app on the local thread, connected to `primary`.
-fn mount_local(cx: &mut TestAppContext, primary: url::Url) -> (AnyWindowHandle, Entity<ConnApp>) {
+fn mount_local(
+    cx: &mut TestAppContext,
+    primary: url::Url,
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     cx.executor().allow_parking();
     let (window, app) = mount_app_with_server(cx, Some(startup(primary)));
     cx.update(|cx| {
@@ -216,7 +219,7 @@ fn mount_linked(
     cx: &mut TestAppContext,
     primary: url::Url,
     mini: url::Url,
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_local(cx, primary);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -511,7 +514,7 @@ fn render_details_schedules_screenshots() {
                 cx,
                 |window, cx| {
                     let tokens = tokens.clone();
-                    cx.new(|cx| ConnApp::new(theme.id, tokens, Some(server), window, cx))
+                    cx.new(|cx| ConnMacApp::new(theme.id, tokens, Some(server), window, cx))
                 },
             )
             .expect("a window")

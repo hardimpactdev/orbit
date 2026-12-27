@@ -1,4 +1,4 @@
-//! Shared Gateway state, persistence, transport, and operation runner.
+//! Shared Hub state, persistence, transport, and operation runner.
 
 #![cfg_attr(
     not(test),
@@ -17,12 +17,12 @@ pub const BUILD_COMMIT: Option<&str> = match option_env!("ORBIT_HUB_BUILD_COMMIT
     None => option_env!("ORBIT_GATEWAY_BUILD_COMMIT"),
 };
 
-// Cargo unifies features across selected packages. A stamped Gateway must never
+// Cargo unifies features across selected packages. A stamped Hub must never
 // ship the loopback-only provider client from a test dependency.
 #[cfg(feature = "test-fixtures")]
 const _: () = assert!(
     BUILD_COMMIT.is_none(),
-    "build the Gateway release without test-fixtures"
+    "build the Hub release without test-fixtures"
 );
 
 pub mod api;

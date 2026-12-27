@@ -1,9 +1,9 @@
-//! Desktop-private wire protocol between Commander (`conn-app`) and the persistent CEF host.
+//! Desktop-private wire protocol between Conn (`conn-app`) and the persistent CEF host.
 //!
 //! The protocol has two layers:
 //!
 //! - The **preamble** ([`Preamble`]): `HELLO` and `SHUTDOWN`. Its encoding is frozen across every
-//!   protocol version so that any Commander and any host can tell each other they do not match.
+//!   protocol version so that any Conn and any host can tell each other they do not match.
 //!   The peers proceed only when `(protocol_version, cef_archive_sha256, channel)` match exactly;
 //!   there is no compatibility layer between versions.
 //! - The **control messages** ([`ClientToHost`], [`HostToClient`]) and the types they carry. They

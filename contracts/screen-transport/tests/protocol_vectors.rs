@@ -153,6 +153,27 @@ fn helper_to_client_vectors_round_trip_byte_for_byte() {
     }
 }
 
+/// A lock update is the `hello` every installed viewer reads, with nothing else changed: no new
+/// message type or field that an older viewer or service would refuse.
+#[test]
+fn a_lock_update_is_the_same_hello_with_only_the_lock_state_changed() {
+    let v = vectors();
+    let hello = |wanted: &str| {
+        named(&v, "helper_to_client")
+            .find(|(name, _)| *name == wanted)
+            .map(|(_, vector)| vector["json"].clone())
+            .unwrap()
+    };
+    let mut first = hello("hello_with_display");
+    let update = hello("hello_again_after_a_lock");
+    assert_eq!(
+        (&first["screen_locked"], &update["screen_locked"]),
+        (&Value::Bool(false), &Value::Bool(true))
+    );
+    first["screen_locked"] = Value::Bool(true);
+    assert_eq!(first, update);
+}
+
 #[test]
 fn frame_vectors_encode_decode_and_match_the_ws_message() {
     let v = vectors();

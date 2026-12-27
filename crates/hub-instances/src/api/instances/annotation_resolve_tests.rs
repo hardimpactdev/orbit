@@ -1,7 +1,7 @@
 //! `annotation:resolve-target` over HTTP against the Instance routes and an in-memory database: both browser surfaces
 //! and native apps, every typed outcome, direct and single-hop public-proxy targets, Project-only external-domain and
 //! bundle-ID targets, the access rules read now, and no leak of an inaccessible ID, an upstream or a candidate in any
-//! answer other than `resolved`. Registered Conn panels and Activity are proven through the Gateway's full router, with
+//! answer other than `resolved`. Registered Conn panels and Activity are proven through the Hub's full router, with
 //! the conn extension, in `orbit-hub` (`resolve_tests.rs`).
 
 use axum::http::StatusCode;
@@ -9,7 +9,7 @@ use chrono::Utc;
 use laravel::Application;
 use serde_json::{Value, json};
 
-use crate::api::tests::{GatewayRequests, instance_on, operation_count};
+use crate::api::tests::{HubRequests, instance_on, operation_count};
 use crate::db::{
     self,
     instances::{self as idb, power, status},
@@ -733,7 +733,7 @@ async fn routes_take_precedence_over_external_domains(app: Application) {
 }
 
 /// Two Projects declaring one external domain or bundle ID are `ambiguous` for every caller, naming neither: the
-/// Gateway never picks the first.
+/// Hub never picks the first.
 #[laravel::test(app = crate::app::testing)]
 async fn a_value_two_projects_declare_is_ambiguous(app: Application) {
     fleet().await;

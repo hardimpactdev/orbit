@@ -89,7 +89,7 @@ incus project list --format csv --columns n | sed 's/ (current)//' | grep '^orbi
         expect(ok("GET", device + "/maintenance/receipts").data).toEqual([]);
       }
 
-      // One Node changes from serving production to hosting development while the Gateway
+      // One Node changes from serving production to hosting development while the Hub
       // and every other Node keep running.
       async function converts() {
         const name = "node-b";
@@ -317,7 +317,7 @@ incus project list --format csv --columns n | sed 's/ (current)//' | grep '^orbi
       async function maintains() {
         const receipts = (name: string) => ok("GET", `/nodes/${name}/maintenance/receipts`).data;
         expect(receipts("node-a")).toEqual([]);
-        // The Gateway goes away in the middle. Its receipt must not stay open for ever.
+        // The Hub goes away in the middle. Its receipt must not stay open for ever.
         const lost = admit("POST", "/nodes/node-b/maintenance/run", undefined, { kind: "node.maintenance", node: "node-b" }).id;
         await until("maintenance to start", 20, () => ok("GET", "/operations/" + lost).data.status === "running");
         facts.push({ restarted: await restartHub(w) });

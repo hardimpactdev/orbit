@@ -5,10 +5,10 @@ openapi: "/openapi.json GET /api/v1/instances/{instance}/replicas"
 description: "Check each development replica's version, readiness and latest failure."
 ---
 
-With Gateway access, read the destinations configured for the default Instance. An empty list means no destination has been selected.
+With Hub access, read the destinations configured for the default Instance. An empty list means no destination has been selected.
 
 ```sh
-curl https://gateway.example/api/v1/instances/12/replicas
+curl https://hub.example/api/v1/instances/12/replicas
 ```
 
 Each row reports the source, destination, Cluster, opt-in and latest [Operation](/api/operation/show). The `intended_version` is the requested seed commit. The `verified_version` holds the last successful commit and can be null. A commit can be seeded again, so check `readiness` even when versions match.
@@ -18,7 +18,7 @@ Each row reports the source, destination, Cluster, opt-in and latest [Operation]
 | `ready` | [Create a feature](/api/instance/create) on this destination. |
 | `refreshing` | Wait for the current Operation. |
 | `stale` | Check the default, Cluster membership and node availability. |
-| `failed` | Inspect `error_code` and `error`. Orbit [retries by itself](/api/instance/replica-set#refresh-and-recovery) at the next Gateway start, deployment or node signal; correct the cause and retry to run it at once. |
+| `failed` | Inspect `error_code` and `error`. Orbit [retries by itself](/api/instance/replica-set#refresh-and-recovery) at the next Hub start, deployment or node signal; correct the cause and retry to run it at once. |
 | `disabled` | New copies and automatic refreshes are off. |
 
 For `instance.replica_lan`, check the direct routes and available [source LAN ports](/api/instance/replica-set). For `instance.replica_capacity`, check free pool space and the nested memory limit. For `instance.default_seed_unpaired`, verify the default's paired seed before retrying.

@@ -9,7 +9,7 @@ Conn runs coding-agent threads across a native macOS desktop app (`conn-app`, Ru
 
 ## 1. Why Conn felt slower than direct CLIs
 
-Early versions of Conn inherited T3 Code's TypeScript/browser event-sourced pipeline and added client-side SQLite caching on top. Direct CLIs (`claude`, `codex`, `agy`) felt noticeably snappier for seven compounding reasons:
+Early versions of Conn inherited upstream's TypeScript/browser event-sourced pipeline and added client-side SQLite caching on top. Direct CLIs (`claude`, `codex`, `agy`) felt noticeably snappier for seven compounding reasons:
 
 1. **Paragraph-buffered durable writes on the streaming hot path:** Every streaming token waited for provider flush timers (50 ms), `AssistantStreaming` paragraph/fence buffering (up to ~770 ms freeze inside fenced code blocks), a full SQLite transaction commit, and JSON event fan-out before reaching the UI.
 2. **Nagle's algorithm (`TCP_NODELAY` unset):** Small RPC frames and WebSocket `Ack` / delta packets stalled waiting on TCP delayed ACK timers.
@@ -31,13 +31,13 @@ Every design choice in this document obeys five hard constraints:
 
 ## 3. Architectural decisions & review rationale
 
-Before writing code, we ran a first-principles comparison against T3 Code and had independent architecture reviews from **Astra 6.3 High** and **Fable 5.2 High**. Those reviews drove four core decisions:
+Before writing code, we ran a first-principles comparison against upstream and had independent architecture reviews from **Astra 6.3 High** and **Fable 5.2 High**. Those reviews drove four core decisions:
 
 ### Decision A: Two-lane streaming instead of SQLite-first streaming or direct JSONL tailing
 
 | Option considered | Verdict | Why |
 | --- | --- | --- |
-| Keep T3 Code's SQLite-first streaming | Rejected | Couples visual smoothness to disk commits and paragraph buffering (~180–770 ms stalls). |
+| Keep upstream's SQLite-first streaming | Rejected | Couples visual smoothness to disk commits and paragraph buffering (~180–770 ms stalls). |
 | Stream provider CLI JSONL directly to clients / drop SQLite | Rejected | Breaks multi-device sync, offline/instant cold opens, crash recovery, subagent orchestration, and remote Orbit containers over WireGuard. |
 | **Two-lane architecture: bounded in-memory `LivePreviewHub` + durable SQLite authority** | **Chosen** | Delivers 2–6 ms TTFT and 16 ms burst-paced UTF-8 offset deltas while keeping SQLite as the durable source of truth and 100% wire compatibility for legacy clients. |
 
@@ -51,7 +51,7 @@ Before writing code, we ran a first-principles comparison against T3 Code and ha
 Reviewers highlighted that combining protocol rewrites with immediate latency fixes would delay user-visible wins and complicate debugging. We therefore split execution into two clean tracks:
 
 - **Track 0 + Track 1 (zero breaking wire changes, shipped first):** Fixes daily pain points (M0.1 upward-scroll snap-back) and eliminates every measurable server, IPC, and client hot-path bottleneck (M1.1–M1.5) while keeping `orchestrationProtocol=2` untouched.
-- **Track 2 (dual-protocol Rust-native vNext, stacked behind negotiation):** Sheds the remaining TypeScript/browser abstractions inherited from T3 Code (26k-line JSON contract DOMs, TCP head-of-line blocking over WireGuard, multi-table per-token event-sourcing) in two cleanly isolated phases: **Track 2A (wire & transport)** followed by **Track 2B (server & client turn-blob storage)**.
+- **Track 2 (dual-protocol Rust-native vNext, stacked behind negotiation):** Sheds the remaining TypeScript/browser abstractions inherited from upstream (26k-line JSON contract DOMs, TCP head-of-line blocking over WireGuard, multi-table per-token event-sourcing) in two cleanly isolated phases: **Track 2A (wire & transport)** followed by **Track 2B (server & client turn-blob storage)**.
 
 ### Decision C: Why Track 1 chose these exact five server/client speedups
 
@@ -85,7 +85,7 @@ Production profiling on long-running agent nodes showed SQLite growing into hund
 
 Real-world testing over WireGuard, Wi-Fi ↔ 5G handoffs, and TCP-only Incus guests revealed four remaining client UX paper cuts that we fixed from first principles:
 
-1. **250 ms QUIC head-start raced against Binary WS v3 + fail-closed trust:** Instead of blocking for a full 5 s UDP timeout when UDP is unavailable (e.g., Incus guests routed over TCP-only `proxy` devices), `conn-client` gives QUIC a 250 ms head-start and then races a concurrent Binary WS v3 handshake (cancelling the loser before subscribing so duplicate subscriptions never occur). `QuicConnectError::TrustRejected` (cert/pin mismatch) is strictly separated from `Transport` errors and **never** downgrades to WebSocket; 0-RTT early data is disabled; per-endpoint `UdpNegativeHint` caches UDP unreachability for 60 s; and Orbit's Incus guest systemd unit sets `Environment=CONN_QUIC=0`.
+1. **250 ms QUIC head-start raced against Binary WS v3 + fail-closed trust:** Instead of blocking for a full 5 s UDP timeout when UDP is unavailable (e.g., Incus guests routed over TCP-only `proxy` devices), `conn-client` gives QUIC a 250 ms head-start and then races a concurrent Binary WS v3 handshake (cancelling the loser before subscribing so duplicate subscriptions never occur). `QuicConnectError::TrustRejected` (cert/pin mismatch) is strictly separated from `Transport` errors and **never** downgrades to WebSocket; 0-RTT early data is disabled; per-endpoint `UdpNegativeHint` caches UDP unreachability for 60 s; and Orbit publishes an Incus guest's UDP port through a second `proxy` device, `conn-udp`, beside the TCP one.
 2. **Bounded wake/foreground probing (`Command::Probe { rebind_quic }`):** Returning from macOS sleep (≥10 s wall-clock jump or ≥15 s window idle) or iOS foregrounding no longer tears down live sockets blindly. Instead, `conn-client` runs a bounded 1.5 s health probe (`rebind_quic = true` on iOS to refresh ephemeral UDP sockets after cellular/Wi-Fi changes) and reconnects only if the probe fails.
 3. **Single shared 3-thread iOS Tokio runtime (`conn-ffi-rt`):** `ConnCore` and `OrbitCore` share one `OnceLock<tokio::runtime::Runtime>` (3 worker threads) instead of spinning up separate runtimes on iPhone.
 4. **No-eviction loaded-page scrolling (`conn-state`, GPUI, iOS):** Removing the 3-page sliding-window eviction (`trim_pages` / `bound_live`) keeps pages already loaded in the open thread in memory. Upward prepends preserve GPUI `ListState` measured heights via `common_suffix`, scrolling back down triggers zero `Newer` refetches or scrollbar jumps, and the desktop `"↓ Latest"` pill hides accurately via `viewport_at_end()`.

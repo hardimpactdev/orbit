@@ -67,6 +67,24 @@ impl NodeDevices {
     };
 }
 
+/// A Mac whose devices an Instance's agents may use. It carries no address: the Instance's host connects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AgentDeviceNode {
+    /// The Mac's node name.
+    pub name: String,
+    /// Each device platform's status. Empty until the Mac reports one.
+    pub platforms: NodeDevices,
+}
+
+/// The Macs whose devices an Instance's agents may use now, by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AgentDeviceNodes {
+    /// The Macs.
+    pub nodes: Vec<AgentDeviceNode>,
+}
+
 /// A connect token for a Mac's device relay. The token's format and claims are `orbit_proto::remote_control`'s; the
 /// relay's port, path and operations are `orbit_hub_shared_operations::device_relay`'s.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

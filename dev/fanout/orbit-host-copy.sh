@@ -16,11 +16,11 @@
 #   2. The ACL orbit-base (the base's rules with the host's bridge address); on a first copy, the container record.
 #   3. The root file system updated in place (rsync from the holding snapshot), so the base keeps the snapshots its clones use.
 #   4. The inner volume: a new Incus volume per base snapshot, a ZFS clone of the holding snapshot, pointed at by inner-pool.
-#   5. (The fence of T3 and the GitHub token timer is in the base already: orbit-base.sh seed pushed it.)
+#   5. (The fence of upstream and the GitHub token timer is in the base already: orbit-base.sh seed pushed it.)
 #   6. Beast's bridge address rebound to the host's in the container (when different) and fanout-inner-proxy.service DNATs
 #      10.232.2.1:3128 to the host's proxy; the inner `base` snapshots retaken; a reboot (never an nftables restart: it flushes
 #      Incus's NAT); egress checked; one full node.converge of the inner nodes (fanout-fleet converge).
-#   7. Readiness (a healthy inner Gateway), then orbit-base.sh snapshot on the host.
+#   7. Readiness (a healthy inner Hub), then orbit-base.sh snapshot on the host.
 #
 # Steps 1, 3 and 4 run `sudo -n zfs`, `mount` and `rsync` as root on Beast and the host.
 
@@ -124,7 +124,7 @@ if [ -n "$RUNTIME_FROM" ]; then
       $unpack < /tmp/fanout-runtime-$dst_ct.tar
       rm -f /tmp/fanout-runtime-$dst_ct.tar" || die "cannot unpack the runtime in $dst_host:$dst_ct"
   fi
-  runtime_on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; gateway_env_ensure $dst_ct; gateway_proxy_ensure $dst_ct; tooling_push $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; gateway_db_ready $dst_ct; nats_auth_ensure $dst_ct; wait_fleet $dst_ct 120; gateway_ca_trust $dst_ct; fleet_join $dst_ct'"
+  runtime_on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; hub_env_ensure $dst_ct; hub_proxy_ensure $dst_ct; tooling_push $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; hub_db_ready $dst_ct; nats_auth_ensure $dst_ct; wait_fleet $dst_ct 120; hub_ca_trust $dst_ct; fleet_join $dst_ct'"
   say "$dst_host:$dst_ct runs the runtime of ${commit:0:12}"
   exit 0
 fi
@@ -211,7 +211,7 @@ rebind_inner() {
   say "rebinding $BEAST_BRIDGE to $INNER_PROXY (the container's own fleet address) in the inner fleet, then retaking its base snapshots"
   # shellcheck disable=SC2086 # one word per guest
   inc_on "$HOST" exec "$NAME" -- sh -c "$INNER_REBIND" rebind "${BEAST_BRIDGE//./\\.}" "$INNER_PROXY" $INNER_GUESTS || die "the inner rebind in $HOST's $NAME failed"
-  on_fanout "gateway_proxy_ensure $NAME"
+  on_fanout "hub_proxy_ensure $NAME"
   # No service restarts in place: restarting nftables in the container flushes the ruleset, Incus's NAT for the inner bridge
   # with it. The inner base is retaken with the guests stopped, then the container reboots and comes up as a clone would.
   on_fanout "inner_retake_base $NAME"
@@ -219,7 +219,7 @@ rebind_inner() {
   inc_on "$HOST" stop "$NAME" --timeout 90 || inc_on "$HOST" stop "$NAME" --force || die "$HOST's $NAME did not stop"
   start_destination_base
   on_fanout "wait_fleet $NAME"
-  on_fanout "gateway_github_check $NAME" \
+  on_fanout "hub_github_check $NAME" \
     || die "the inner gateway in $HOST's $NAME cannot reach api.github.com through its proxy after the rebind"
   say "the inner gateway reaches https://api.github.com through $INNER_PROXY:3128 (to $bridge_ip:3128)"
   # The rebind edits files, not what the inner nodes' Incus holds (the Instance profile's proxy, the Instance image). One

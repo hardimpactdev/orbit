@@ -1,4 +1,4 @@
-//! JavaScript string rules that the T3 server's text code depends on. JavaScript measures and
+//! JavaScript string rules that the upstream server's text code depends on. JavaScript measures and
 //! slices strings in UTF-16 code units, and `localeCompare` sorts by the ICU root collation;
 //! the prompts and the model lists must come out the same here.
 
@@ -10,7 +10,7 @@ pub fn len16(value: &str) -> usize {
 }
 
 /// `value.slice(start, end)` on UTF-16 units. A cut through a surrogate pair keeps the lone
-/// half as U+FFFD, where JavaScript keeps the lone surrogate; the T3 code avoids those cuts.
+/// half as U+FFFD, where JavaScript keeps the lone surrogate; the upstream code avoids those cuts.
 pub fn slice16(value: &str, start: usize, end: usize) -> String {
     let units: Vec<u16> = value.encode_utf16().collect();
     let end = end.min(units.len());

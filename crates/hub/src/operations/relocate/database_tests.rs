@@ -1,5 +1,5 @@
 //! `database` relocation against the fake agent: admission, the ordered per-server moves of mixed engines, a failure
-//! before and after a server's switch and its continuation, a failed target preparation, a Gateway restart between two
+//! before and after a server's switch and its continuation, a failed target preparation, a Hub restart between two
 //! servers, and the placement freeze.
 
 use std::sync::{
@@ -591,7 +591,7 @@ async fn a_failed_target_preparation_moves_no_server(app: Application) {
     );
 }
 
-/// The first Gateway stops while the agent holds the receipt of the second server's export; the second Gateway resumes
+/// The first Hub stops while the agent holds the receipt of the second server's export; the second Hub resumes
 /// the relocation on the same database file. The first server's transfer is not run again, the second's export is
 /// answered from the agent's journal, and every server ends on the target.
 #[test]

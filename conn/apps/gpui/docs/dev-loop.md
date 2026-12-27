@@ -94,7 +94,7 @@ and a production Vault requires Hardened Runtime with Developer ID, so a dev bun
 unavailable there. Conn decides which Vault it trusts from its own signature, not from the Cargo
 profile: every bundle without Hardened Runtime (`debug`, `release`, `dev-daily`, `dx`) also trusts
 a development-signed Debug Vault, and only the notarized `dev.hardimpact.conn` release pins production
-Vault alone. Commander never falls back to another transport. Because Orbit's `macos.app_sign` signing contract rejects any input containing
+Vault alone. Conn never falls back to another transport. Because Orbit's `macos.app_sign` signing contract rejects any input containing
 `Contents/_CodeSignature`, use the explicit unsigned release mode to assemble a release input for
 remote signing:
 
@@ -128,7 +128,7 @@ scripts/bundle-app.sh release --unsigned \
 > (`crates/conn-web/src/mac/host.rs`, `loader_support.rs`), then creates ad-hoc-signed
 > `Conn Helper*.app` bundles at runtime (`archive.rs`). Under `macos.app_sign`'s hardened runtime
 > (`--options runtime`) with zero entitlements, macOS Library Validation blocks `conn-app` from
-> `dlopen`ing the unsigned/third-party CEF framework. Do not release Commander under hardened
+> `dlopen`ing the unsigned/third-party CEF framework. Do not release Conn under hardened
 > runtime until an approved CEF signing/distribution or entitlement policy decision is in place and
 > verified on Apple Silicon hardware.
 

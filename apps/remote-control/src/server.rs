@@ -16,7 +16,8 @@
 //! viewer takes over, [`CLOSE_REVOKED`] when trust or host access ends,
 //! [`CLOSE_SCREEN_DISABLED`](screen_transport::CLOSE_SCREEN_DISABLED) when the screen view is
 //! turned off, [`CLOSE_HELPER_GONE`](screen_transport::CLOSE_HELPER_GONE) when the helper goes
-//! away and [`CLOSE_TOO_SLOW`](screen_transport::CLOSE_TOO_SLOW) when the viewer does not read.
+//! away and [`CLOSE_TOO_SLOW`](screen_transport::CLOSE_TOO_SLOW) when the viewer does not read, or
+//! sent nothing for 45 seconds.
 //!
 //! The host checks its WireGuard subnet and a guest checks its gateway before reading any bytes.
 
@@ -35,7 +36,9 @@ use axum::{
     routing::get,
 };
 use futures_util::{SinkExt as _, StreamExt as _};
-use screen_transport::{CLOSE_REVOKED, CLOSE_REVOKED_REASON, MAX_SCREEN_FRAME_BYTES, ViewerText};
+use screen_transport::{
+    CLOSE_REVOKED, CLOSE_REVOKED_REASON, CLOSE_TOO_SLOW, MAX_SCREEN_FRAME_BYTES, ViewerText,
+};
 use serde_json::json;
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -58,6 +61,11 @@ pub const DESCRIPTOR_VERSION: u32 = 1;
 const MAX_CLIENT_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 /// What may wait in the WebSocket's send buffer, about two large keyframes.
 const SEND_HIGH_WATER_BYTES: usize = 4 * 1024 * 1024;
+/// How long a viewer may send nothing before it counts as gone. Conn pings every 15 s, also while
+/// parked. A viewer that drops off the network never closes its socket, and on a still desktop
+/// nothing is sent that would fail: without this it would hold the helper, and the Mac's display
+/// awake, for good.
+const VIEWER_SILENCE: Duration = Duration::from_secs(45);
 /// How long a close frame may take to send.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -314,7 +322,15 @@ async fn pump(
         let (reports, feedback) = mpsc::channel(64);
         let down = udp::send(&mut client_tx, handle, endpoint, feedback, viewer_ip);
         let up = async {
-            while let Some(Ok(message)) = client_rx.next().await {
+            loop {
+                let message = match tokio::time::timeout(VIEWER_SILENCE, client_rx.next()).await {
+                    Ok(Some(Ok(message))) => message,
+                    Ok(_) => return None,
+                    Err(_) => {
+                        crate::log!("remote-control: the viewer went quiet; closing it");
+                        return Some((CLOSE_TOO_SLOW, "the viewer went quiet"));
+                    }
+                };
                 match message {
                     Message::Text(text) => match ViewerText::parse(text.as_str()) {
                         Some(ViewerText::Client(message)) => handle.on_client(message),
@@ -330,7 +346,7 @@ async fn pump(
                             "clients send JSON text messages",
                         ));
                     }
-                    Message::Close(_) => break,
+                    Message::Close(_) => return None,
                     Message::Ping(_) | Message::Pong(_) => {}
                 }
             }
@@ -339,7 +355,7 @@ async fn pump(
             biased;
             close = stop => Some(close),
             close = handle.closed() => Some(close),
-            () = up => None,
+            close = up => close,
             close = down => close,
         }
     };

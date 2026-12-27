@@ -1107,7 +1107,7 @@ pub fn abandon(node: &Node, plan: &swap::Plan, code: &str, reason: &str) {
 }
 
 /// Records that `busy` kept `plan`'s swap from starting (`tool.agent_update_busy`), so the running
-/// version stays. The Gateway reads `busy` from the record, never the text.
+/// version stays. The Hub reads `busy` from the record, never the text.
 pub fn abandon_busy(
     node: &Node,
     plan: &swap::Plan,

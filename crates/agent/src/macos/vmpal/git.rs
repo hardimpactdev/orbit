@@ -1,7 +1,7 @@
 //! `instance.task_verify` and `instance.task_merge_base` for a task clone.
 //!
 //! Git that needs a credential runs on the host. `instance.task_merge_base` fetches the pinned default-branch commit into
-//! a host mirror with the Gateway's short-lived read `source_token`, bundles what the clone lacks, copies that bundle into
+//! a host mirror with the Hub's short-lived read `source_token`, bundles what the clone lacks, copies that bundle into
 //! the guest with `vmpal cp` and unpacks it there, so the token never reaches the guest. Both orders keep the Linux
 //! executor's error codes (`executor/instance/publish.rs`).
 //!

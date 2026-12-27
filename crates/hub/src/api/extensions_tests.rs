@@ -1,26 +1,26 @@
 //! The extension switch over the API and MCP, with the test-only extensions `probe` and `probe-dependent`.
 
-use crate::api::tests::GatewayRequests;
+use crate::api::tests::HubRequests;
 use axum::http::{Method, StatusCode};
 use laravel::Application;
 use serde_json::{Map, Value, json};
 
 use crate::api::tests::{TestState, call, state};
 
-#[path = "extensions_tests/factory_dependencies.rs"]
-mod factory_dependencies;
+#[path = "extensions_tests/tasks_dependencies.rs"]
+mod tasks_dependencies;
 
 #[path = "extensions_tests/model_families.rs"]
 mod model_families;
 
-#[path = "extensions_tests/factory_insights.rs"]
-mod factory_insights;
+#[path = "extensions_tests/tasks_insights.rs"]
+mod tasks_insights;
 
 #[path = "extensions_tests/tasks_merge.rs"]
 mod tasks_merge;
 
-#[path = "extensions_tests/factory_runners.rs"]
-mod factory_runners;
+#[path = "extensions_tests/tasks_runners.rs"]
+mod tasks_runners;
 
 #[path = "extensions_tests/unconfigured.rs"]
 mod unconfigured;
@@ -334,7 +334,7 @@ async fn project_document_bodies_over_max_request_are_refused_before_the_handler
     ] {
         let reply = app.request(method, path).json(&body).await;
         assert_eq!(reply.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
-        // The Gateway wraps framework errors in its generic API envelope.
+        // The Hub wraps framework errors in its generic API envelope.
         reply.assert_json(json!({"error": {"code": "bad_request"}}));
     }
 }
@@ -548,6 +548,78 @@ async fn project_documents_version_routes_share_http_and_mcp_preconditions(app: 
     assert_eq!(code(&mcp), "project_documents.revision_conflict");
 }
 
+/// `media_type` on `project:document:create` and `:write`. Without storage a request that would store a body ends at
+/// `project_documents.storage_not_configured`, past every check of its input.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn project_document_media_types_are_checked_before_storage(app: Application) {
+    const PATH: &str = "/api/v1/projects/library/documents";
+    const CONTENT: &str = "/api/v1/projects/library/documents/1/content";
+    let s = state(&app).await;
+    seed_document_versions(&s).await;
+    let create = async |body: Value| {
+        let mut body = body;
+        body["kind"] = json!("file");
+        body["name"] = json!("typed");
+        call(&s, Method::POST, PATH, Some(body)).await
+    };
+    let write = async |body: Value| {
+        let mut body = body;
+        body["expected_version"] = json!(20);
+        call(&s, Method::PUT, CONTENT, Some(body)).await
+    };
+
+    let markdown = json!({"content_text": "", "media_type": "text/markdown"});
+    let image = json!({"content_base64": "AAE=", "media_type": "image/png"});
+    for body in [&markdown, &image] {
+        // The stored file is empty text/plain, so another type is a new version even with the same bytes.
+        for (status, reply) in [create(body.clone()).await, write(body.clone()).await] {
+            assert_eq!(status, StatusCode::CONFLICT, "{body}: {reply}");
+            assert_eq!(code(&reply), "project_documents.storage_not_configured");
+        }
+    }
+    // Its own type changes nothing, so the write needs no storage.
+    let (status, same) = write(json!({"content_text": "", "media_type": "text/plain"})).await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+    assert_eq!(same["data"]["current_version"]["id"], 20);
+    assert_eq!(same["data"]["current_version"]["media_type"], "text/plain");
+
+    for media_type in [
+        "markdown",
+        "text/",
+        "Text/Markdown",
+        "text/markdown; charset=utf-8",
+        &format!("text/{}", "a".repeat(123)),
+    ] {
+        let body = json!({"content_text": "", "media_type": media_type});
+        for (status, reply) in [create(body.clone()).await, write(body.clone()).await] {
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{media_type}: {reply}"
+            );
+            assert_eq!(code(&reply), "validation.failed", "{media_type}");
+            assert!(
+                reply["error"]["details"]["media_type"].is_array(),
+                "{reply}"
+            );
+        }
+    }
+    // Text content takes only the types that can be edited inline.
+    let body = json!({"content_text": "", "media_type": "image/png"});
+    for (status, reply) in [create(body.clone()).await, write(body).await] {
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(code(&reply), "project_documents.not_editable");
+    }
+    let folder = json!({"kind": "folder", "name": "typed", "media_type": "text/plain"});
+    let (status, reply) = call(&s, Method::POST, PATH, Some(folder)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(reply["error"]["details"]["kind"].is_array(), "{reply}");
+
+    let (_, listed) = call(&s, Method::GET, PATH, None).await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["data"][0]["revision"], 2);
+}
+
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn project_documents_http_accepts_a_project_node_grant(app: Application) {
     let s = state(&app).await;
@@ -599,7 +671,7 @@ async fn project_documents_http_accepts_a_project_node_grant(app: Application) {
         .await
         .unwrap();
     assert_eq!(request().await.status(), StatusCode::OK);
-    // MCP's connection still requires its usual Gateway grant before dispatching tools.
+    // MCP's connection still requires its usual Hub grant before dispatching tools.
     assert_eq!(rpc().await.status(), StatusCode::FORBIDDEN);
     crate::db::access::add_grant("operator", crate::api::tests::SERVING_NODE, now)
         .await
@@ -790,7 +862,7 @@ async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_swi
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let nats = server.gateway.clone();
+    let nats = server.hub.clone();
     let js = async_nats::jetstream::new(nats.clone());
     let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
     app.scope(async || {
@@ -965,8 +1037,8 @@ async fn live_nats_ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
     use crate::db::{self, Encrypted};
 
     let server = crate::nats_auth::tests::Live::boot().await;
-    let js = async_nats::jetstream::new(server.gateway.clone());
-    let nats = server.gateway.clone();
+    let js = async_nats::jetstream::new(server.hub.clone());
+    let nats = server.hub.clone();
     let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
     app.scope(async || {
         let s = state(&app).await;
@@ -1188,8 +1260,8 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
     });
     let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    let js = async_nats::jetstream::new(server.gateway.clone());
-    let nats = server.gateway.clone();
+    let js = async_nats::jetstream::new(server.hub.clone());
+    let nats = server.hub.clone();
     let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
     app.scope(async || {
         let s = state(&app).await;
@@ -1292,7 +1364,7 @@ async fn the_list_shows_every_extension_and_a_new_install_starts_with_all_off(ap
     assert_eq!(
         Value::Array(probes),
         json!([
-            {"name": "probe", "description": "A test extension that exercises the switch and Gateway hooks.",
+            {"name": "probe", "description": "A test extension that exercises the switch and Hub hooks.",
              "dependencies": [], "enabled": false},
             {"name": "probe-dependent", "description": "A test extension that needs the probe extension.",
              "dependencies": ["probe"], "enabled": false},
@@ -1719,7 +1791,7 @@ async fn live_nats_probe_committed_settings_are_published_to_real_nats(app: Appl
     client.flush().await.unwrap();
 
     let mut publisher = (*s).clone();
-    publisher.nats = server.gateway.clone();
+    publisher.nats = server.hub.clone();
     publisher.subject_prefix = "alt".into();
     let publisher = tokio::spawn(crate::realtime::run(publisher));
 
@@ -1742,7 +1814,7 @@ async fn live_nats_probe_committed_settings_are_published_to_real_nats(app: Appl
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn the_retired_factory_switch_is_unknown(app: Application) {
+async fn the_retired_tasks_switch_is_unknown(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
     let (_, list) = call(&s, Method::GET, E, None).await;

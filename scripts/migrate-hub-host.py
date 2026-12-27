@@ -141,12 +141,12 @@ class Host:
         self.root = Path(root)
         self.prefix = prefix
         self.health_timeout = health_timeout
-        self.gateway_unit, self.hub_unit = f"{prefix}-gateway.service", f"{prefix}-hub.service"
-        self.gateway_opt, self.hub_opt = f"/opt/{prefix}-gateway", f"/opt/{prefix}-hub"
-        self.gateway_db_name, self.hub_db_name = (f"/var/lib/{prefix}/{name}.db" for name in ("gateway", "hub"))
-        self.gateway_env_name, self.hub_env_name = (f"/etc/{prefix}/{name}.env" for name in ("gateway", "hub"))
-        self.gateway_db, self.hub_db = self.at(self.gateway_db_name), self.at(self.hub_db_name)
-        self.gateway_env, self.hub_env = self.at(self.gateway_env_name), self.at(self.hub_env_name)
+        self.former_unit, self.hub_unit = f"{prefix}-gateway.service", f"{prefix}-hub.service"
+        self.former_opt, self.hub_opt = f"/opt/{prefix}-gateway", f"/opt/{prefix}-hub"
+        self.former_db_name, self.hub_db_name = (f"/var/lib/{prefix}/{name}.db" for name in ("gateway", "hub"))
+        self.former_env_name, self.hub_env_name = (f"/etc/{prefix}/{name}.env" for name in ("gateway", "hub"))
+        self.former_db, self.hub_db = self.at(self.former_db_name), self.at(self.hub_db_name)
+        self.former_env, self.hub_env = self.at(self.former_env_name), self.at(self.hub_env_name)
         self.warnings = []
 
     def at(self, path):
@@ -179,17 +179,17 @@ class Host:
 
     def moved(self):
         """Whether the database already has its new name. Refuses every state that could start a blank or a wrong Hub."""
-        old, new = os.path.lexists(self.gateway_db), os.path.lexists(self.hub_db)
-        linked = self.gateway_db.is_symlink() and os.readlink(self.gateway_db) in ("hub.db", self.hub_db_name)
-        ensure(old or new, f"no Hub database: neither {self.gateway_db_name} nor {self.hub_db_name} exists")
+        old, new = os.path.lexists(self.former_db), os.path.lexists(self.hub_db)
+        linked = self.former_db.is_symlink() and os.readlink(self.former_db) in ("hub.db", self.hub_db_name)
+        ensure(old or new, f"no Hub database: neither {self.former_db_name} nor {self.hub_db_name} exists")
         if new:
             ensure(self.hub_db.is_file() and not self.hub_db.is_symlink(), f"{self.hub_db_name} is not a regular file")
             ensure(not old or linked,
-                   f"{self.gateway_db_name} and {self.hub_db_name} compete as the Hub's database. Keep the one that "
+                   f"{self.former_db_name} and {self.hub_db_name} compete as the Hub's database. Keep the one that "
                    "holds the Hub's data and move the other away")
             return True
-        ensure(self.gateway_db.is_file() and not self.gateway_db.is_symlink(),
-               f"{self.gateway_db_name} is not a regular file")
+        ensure(self.former_db.is_file() and not self.former_db.is_symlink(),
+               f"{self.former_db_name} is not a regular file")
         for suffix in ("-wal", "-shm", "-journal"):
             ensure(not os.path.lexists(f"{self.hub_db}{suffix}"),
                    f"{self.hub_db_name}{suffix} exists without its database; move it away")
@@ -260,10 +260,10 @@ class Host:
 
     def hub_environment(self):
         """gateway.env with the new database and setting names. Every other line, secrets included, stays byte for byte."""
-        text = read(self.gateway_env)
+        text = read(self.former_env)
         values = assignments(text)
-        ensure(values.get("ORBIT_DB") == self.gateway_db_name,
-               f"{self.gateway_env_name} does not set ORBIT_DB={self.gateway_db_name}")
+        ensure(values.get("ORBIT_DB") == self.former_db_name,
+               f"{self.former_env_name} does not set ORBIT_DB={self.former_db_name}")
         renamed = {f"ORBIT_GATEWAY_{name}": f"ORBIT_HUB_{name}" for name in SETTINGS}
         lines = []
         for line in lines_of(text):
@@ -280,10 +280,10 @@ class Host:
 
     def hub_units(self):
         """The installed unit and its drop-ins under the new names: {file name in the units folder: text}."""
-        main = self.unit_file(self.gateway_unit)
-        ensure(main.is_file(), f"{UNITS}/{self.gateway_unit} is not installed")
+        main = self.unit_file(self.former_unit)
+        ensure(main.is_file(), f"{UNITS}/{self.former_unit} is not installed")
         files = {self.hub_unit: self.translated(read(main), main=True)}
-        dropins = self.unit_file(f"{self.gateway_unit}.d")
+        dropins = self.unit_file(f"{self.former_unit}.d")
         for path in sorted(dropins.glob("*.conf")) if dropins.is_dir() else ():
             if path.name != ROLLBACK_DROPIN:
                 files[f"{self.hub_unit}.d/{path.name}"] = self.translated(read(path))
@@ -297,10 +297,10 @@ class Host:
                         values.clear()
         binary = f"{self.hub_opt}/current/bin/orbit-hub"
         ensure(len(starts) == 1 and starts[0].split()[0] == binary,
-               f"{self.gateway_unit} does not run {self.gateway_opt}/current/bin/orbit-gateway")
-        ensure(self.hub_env_name in environments, f"{self.gateway_unit} does not read {self.gateway_env_name}")
+               f"{self.former_unit} does not run {self.former_opt}/current/bin/orbit-gateway")
+        ensure(self.hub_env_name in environments, f"{self.former_unit} does not read {self.former_env_name}")
         ensure(not any("ORBIT_DB=" in text for text in files.values()),
-               f"{self.gateway_unit} sets ORBIT_DB itself; set it only in {self.gateway_env_name}")
+               f"{self.former_unit} sets ORBIT_DB itself; set it only in {self.former_env_name}")
         return files
 
     def translated(self, text, main=False):
@@ -310,17 +310,17 @@ class Host:
             key = line.split("=", 1)[0].strip()
             if key == "ReadWritePaths":
                 # The Hub settles the journal of a release that the other layout launched.
-                line = re.sub(rf"(-?){re.escape(self.gateway_opt)}{end}(\S*)", rf"\g<0> \g<1>{self.hub_opt}\2", line)
+                line = re.sub(rf"(-?){re.escape(self.former_opt)}{end}(\S*)", rf"\g<0> \g<1>{self.hub_opt}\2", line)
             elif key == "Description" and main:
                 line = "Description=Orbit Hub"
             else:
-                line = re.sub(re.escape(self.gateway_opt) + end, self.hub_opt, line)
+                line = re.sub(re.escape(self.former_opt) + end, self.hub_opt, line)
                 line = re.sub(rf"/bin/orbit-gateway{end}", "/bin/orbit-hub", line)
-                line = re.sub(re.escape(self.gateway_env_name) + end, self.hub_env_name, line)
+                line = re.sub(re.escape(self.former_env_name) + end, self.hub_env_name, line)
             lines.append(line)
             if main and line.strip() == "[Unit]":
-                lines.append(f"Conflicts={self.gateway_unit}")
-        ensure(not main or f"Conflicts={self.gateway_unit}" in lines, f"{self.gateway_unit} has no [Unit] section")
+                lines.append(f"Conflicts={self.former_unit}")
+        ensure(not main or f"Conflicts={self.former_unit}" in lines, f"{self.former_unit} has no [Unit] section")
         return "\n".join(lines) + "\n"
 
     # ------------------------------------------------------------ the move
@@ -328,58 +328,58 @@ class Host:
     def inspect(self):
         """Everything that can refuse the move, before anything changes."""
         moved = self.moved()
-        env = self.environment(self.hub_env if moved and self.hub_env.is_file() else self.gateway_env)
+        env = self.environment(self.hub_env if moved and self.hub_env.is_file() else self.former_env)
         self.check_keys(env)
-        self.check_no_release(self.hub_db if moved else self.gateway_db)
+        self.check_no_release(self.hub_db if moved else self.former_db)
         if moved:
             hub = self.release(self.hub_opt, "orbit-hub")
             ensure(hub, f"{self.hub_opt}/current selects no release")
             # A rollback makes the old unit start at boot again. A cut-off move leaves both at the same release.
-            rolled_back = self.is_active(self.gateway_unit) or (
-                self.is_enabled(self.gateway_unit)
-                and self.release(self.gateway_opt, "orbit-gateway") not in (None, hub))
+            rolled_back = self.is_active(self.former_unit) or (
+                self.is_enabled(self.former_unit)
+                and self.release(self.former_opt, "orbit-gateway") not in (None, hub))
             ensure(not rolled_back,
-                   f"{self.gateway_unit} serves the migrated database after a rollback. Deploy a release from "
+                   f"{self.former_unit} serves the migrated database after a rollback. Deploy a release from "
                    f"{self.hub_opt} to move forward again")
         else:
-            selected = self.release(self.gateway_opt, "orbit-gateway")
-            ensure(selected, f"{self.gateway_opt}/current selects no release")
+            selected = self.release(self.former_opt, "orbit-gateway")
+            ensure(selected, f"{self.former_opt}/current selects no release")
             release, manifest = selected
-            version = subprocess.run([self.at(self.gateway_opt) / release / "bin/orbit-gateway", "--version"],
+            version = subprocess.run([self.at(self.former_opt) / release / "bin/orbit-gateway", "--version"],
                                      env={"PATH": os.defpath}, stdin=subprocess.DEVNULL, capture_output=True,
                                      text=True, timeout=30).stdout.strip()
             ensure(version == f"orbit-hub {manifest['commit']}",
                    f"the serving release {release} names itself {version[:80]!r}, not orbit-hub: deploy a release "
                    "that is built as orbit-hub first")
-            ensure(not self.is_active(self.hub_unit), f"{self.hub_unit} already runs on {self.gateway_db_name}")
+            ensure(not self.is_active(self.hub_unit), f"{self.hub_unit} already runs on {self.former_db_name}")
             hub = self.at(self.hub_opt)
             ensure(not os.path.lexists(hub / "current") or os.readlink(hub / "current") == release,
                    f"{self.hub_opt}/current already selects another release")
             ensure(not (hub / release).exists() or self.manifest(self.hub_opt, release, "orbit-hub") == manifest,
                    f"{self.hub_opt}/{release} already holds another artifact")
             self.hub_environment()
-            size = self.gateway_db.stat().st_size
-            wal = Path(f"{self.gateway_db}-wal")
+            size = self.former_db.stat().st_size
+            wal = Path(f"{self.former_db}-wal")
             size += wal.stat().st_size if wal.is_file() else 0
-            ensure(shutil.disk_usage(self.gateway_db.parent).free > size + (64 << 20),
+            ensure(shutil.disk_usage(self.former_db.parent).free > size + (64 << 20),
                    f"/var/lib/{self.prefix} has no room for a copy of the database")
         if not moved or not self.unit_file(self.hub_unit).is_file():
             self.hub_units()
         # Conflicts= means that starting the old unit stops the new one, so nothing else may pull it in.
-        pulls = re.compile(rf"^(?:Requires|Wants|BindsTo|Upholds)=.*\b{re.escape(self.gateway_unit)}", re.MULTILINE)
-        own = (self.gateway_unit, self.hub_unit)
+        pulls = re.compile(rf"^(?:Requires|Wants|BindsTo|Upholds)=.*\b{re.escape(self.former_unit)}", re.MULTILINE)
+        own = (self.former_unit, self.hub_unit)
         for path in sorted(self.at(UNITS).rglob("*")):
             relative = path.relative_to(self.at(UNITS))
             if path.is_file() and not path.is_symlink() and not relative.parts[0].startswith(own) and pulls.search(read(path)):
-                self.warnings.append(f"{UNITS}/{relative} starts {self.gateway_unit}: point it at {self.hub_unit}")
+                self.warnings.append(f"{UNITS}/{relative} starts {self.former_unit}: point it at {self.hub_unit}")
         return moved
 
     def install_files(self, regenerate):
         """Write the environment, keys, units and release. A migrated host only gets what it lacks."""
         if regenerate or not self.hub_env.is_file():
-            found = self.gateway_env.stat()
+            found = self.former_env.stat()
             write(self.hub_env, encoded(self.hub_environment()), stat.S_IMODE(found.st_mode) & 0o640,
-                  owner(self.gateway_env))
+                  owner(self.former_env))
         folder = self.key_dir(assignments(read(self.hub_env)))
         for suffix in ("", ".pub"):
             old, new = folder / f"gateway{suffix}", folder / f"hub{suffix}"
@@ -388,15 +388,15 @@ class Host:
         if regenerate or not self.unit_file(self.hub_unit).is_file():
             self.at(f"{UNITS}/{self.hub_unit}.d").mkdir(exist_ok=True)
             for name, text in self.hub_units().items():
-                write(self.at(f"{UNITS}/{name}"), encoded(text), 0o644, owner(self.unit_file(self.gateway_unit)))
+                write(self.at(f"{UNITS}/{name}"), encoded(text), 0o644, owner(self.unit_file(self.former_unit)))
         if regenerate:
             self.install_release()
         self.systemctl("daemon-reload")
 
     def install_release(self):
         """The serving release as `<prefix>-hub` installs it: the same commit and bytes under the new binary name."""
-        release, manifest = self.release(self.gateway_opt, "orbit-gateway")
-        source, target = self.at(self.gateway_opt), self.at(self.hub_opt)
+        release, manifest = self.release(self.former_opt, "orbit-gateway")
+        source, target = self.at(self.former_opt), self.at(self.hub_opt)
         if not target.is_dir():
             target.mkdir(mode=stat.S_IMODE(source.stat().st_mode))
             os.chown(target, *owner(source))
@@ -421,28 +421,28 @@ class Host:
 
     def move_database(self):
         """With the Hub stopped: fold the write-ahead log in, keep a copy, and give the one file its new name."""
-        checkpoint(self.gateway_db)
-        keep = self.gateway_db.with_name("pre-hub-migration")
+        checkpoint(self.former_db)
+        keep = self.former_db.with_name("pre-hub-migration")
         keep.mkdir(mode=0o700, exist_ok=True)
-        os.chown(keep, *owner(self.gateway_db))
+        os.chown(keep, *owner(self.former_db))
         staged = keep / ".gateway.db"
-        with open(self.gateway_db, "rb") as source, open(
+        with open(self.former_db, "rb") as source, open(
                 os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as copy:
             shutil.copyfileobj(source, copy, 1 << 20)
-            os.fchown(copy.fileno(), *owner(self.gateway_db))
+            os.fchown(copy.fileno(), *owner(self.former_db))
             copy.flush()
             os.fsync(copy.fileno())
         os.replace(staged, keep / "gateway.db")
         sync(keep)
         ensure(not os.path.lexists(self.hub_db), f"{self.hub_db_name} appeared during the move")
-        os.rename(self.gateway_db, self.hub_db)
+        os.rename(self.former_db, self.hub_db)
         sync(self.hub_db.parent)
 
     def start(self):
         # Never leave the host without a unit to start at boot. Conflicts= keeps the two from running together.
         self.systemctl("enable", self.hub_unit)
-        if self.is_enabled(self.gateway_unit):
-            self.systemctl("disable", self.gateway_unit)
+        if self.is_enabled(self.former_unit):
+            self.systemctl("disable", self.former_unit)
         self.systemctl("reset-failed", self.hub_unit, check=False)
         self.systemctl("start", self.hub_unit)
         release, manifest = self.release(self.hub_opt, "orbit-hub")
@@ -474,15 +474,15 @@ class Host:
 
     def retire_copies(self):
         """The serving release must have one layout: the Hub refuses to deploy or roll back to a commit in both."""
-        retired = self.at(self.gateway_opt) / ".retired"
+        retired = self.at(self.former_opt) / ".retired"
         shutil.rmtree(retired, ignore_errors=True)
         for folder in sorted(self.at(self.hub_opt).iterdir()):
-            old = self.at(self.gateway_opt) / folder.name
+            old = self.at(self.former_opt) / folder.name
             if not re.fullmatch(r"[0-9a-f]{12}", folder.name) or not (old / "release.json").is_file():
                 continue
             manifest = self.manifest(self.hub_opt, folder.name, "orbit-hub")
             ensure(json.loads((old / "release.json").read_text()) == manifest,
-                   f"{self.gateway_opt}/{folder.name} and {self.hub_opt}/{folder.name} hold different artifacts")
+                   f"{self.former_opt}/{folder.name} and {self.hub_opt}/{folder.name} hold different artifacts")
             if (old / "backups").is_dir():
                 kept = folder / "backups"
                 if not kept.is_dir():
@@ -492,22 +492,22 @@ class Host:
                     ensure(not os.path.lexists(kept / backup.name), f"{kept}/{backup.name} already exists")
                     shutil.move(backup, kept / backup.name)
                 sync(kept)
-            shutil.rmtree(self.at(self.gateway_opt) / "artifacts" / manifest["commit"], ignore_errors=True)
+            shutil.rmtree(self.at(self.former_opt) / "artifacts" / manifest["commit"], ignore_errors=True)
             # A release that is only half removed would still count as retained.
             os.rename(old, retired)
             shutil.rmtree(retired)
-        if self.unit_file(self.gateway_unit).is_file():
-            path = self.unit_file(f"{self.gateway_unit}.d") / ROLLBACK_DROPIN
+        if self.unit_file(self.former_unit).is_file():
+            path = self.unit_file(f"{self.former_unit}.d") / ROLLBACK_DROPIN
             path.parent.mkdir(exist_ok=True)
             text = f"[Unit]\nConflicts={self.hub_unit}\n\n[Service]\nReadWritePaths=-{self.hub_opt}\n"
             if not path.is_file() or read(path) != text:
-                write(path, encoded(text), 0o644, owner(self.unit_file(self.gateway_unit)))
+                write(path, encoded(text), 0o644, owner(self.unit_file(self.former_unit)))
                 self.systemctl("daemon-reload")
 
     def can_put_back(self):
         """Only until `retire_copies`: both layouts still select the same release."""
         try:
-            old = self.release(self.gateway_opt, "orbit-gateway")
+            old = self.release(self.former_opt, "orbit-gateway")
             new = self.release(self.hub_opt, "orbit-hub")
         except (Refused, OSError):
             return False
@@ -520,37 +520,37 @@ class Host:
             self.systemctl("disable", self.hub_unit, check=False)
         if self.hub_db.is_file():
             checkpoint(self.hub_db)
-            if self.gateway_db.is_symlink():
-                self.gateway_db.unlink()
-            ensure(not os.path.lexists(self.gateway_db), f"{self.gateway_db_name} appeared during the move")
-            os.rename(self.hub_db, self.gateway_db)
-            sync(self.gateway_db.parent)
-        keys = self.key_dir(assignments(read(self.gateway_env)))
+            if self.former_db.is_symlink():
+                self.former_db.unlink()
+            ensure(not os.path.lexists(self.former_db), f"{self.former_db_name} appeared during the move")
+            os.rename(self.hub_db, self.former_db)
+            sync(self.former_db.parent)
+        keys = self.key_dir(assignments(read(self.former_env)))
         for path in (self.hub_env, self.unit_file(self.hub_unit), self.at(self.hub_opt) / "current",
                      *(keys / f"hub{suffix}" for suffix in ("", ".pub") if (keys / f"gateway{suffix}").is_file())):
             path.unlink(missing_ok=True)
         shutil.rmtree(self.unit_file(f"{self.hub_unit}.d"), ignore_errors=True)
-        release, _ = self.release(self.gateway_opt, "orbit-gateway")
+        release, _ = self.release(self.former_opt, "orbit-gateway")
         shutil.rmtree(self.at(self.hub_opt) / release, ignore_errors=True)
         self.systemctl("daemon-reload")
         if enabled:
-            self.systemctl("enable", self.gateway_unit)
-        self.systemctl("start", self.gateway_unit)
+            self.systemctl("enable", self.former_unit)
+        self.systemctl("start", self.former_unit)
 
     def migrate(self):
         moved = self.inspect()
-        enabled = self.is_enabled(self.gateway_unit) or self.is_enabled(self.hub_unit)
+        enabled = self.is_enabled(self.former_unit) or self.is_enabled(self.hub_unit)
         try:
             if not moved:
-                say(f"stopping {self.gateway_unit}")
-                self.stop(self.gateway_unit)
-                self.check_no_release(self.gateway_db)
+                say(f"stopping {self.former_unit}")
+                self.stop(self.former_unit)
+                self.check_no_release(self.former_db)
             self.install_files(regenerate=not moved)
             if not moved:
                 self.move_database()
-            if not self.gateway_db.is_symlink():
+            if not self.former_db.is_symlink():
                 # The old unit's environment still names gateway.db, so a rollback opens the same database.
-                link("hub.db", self.gateway_db)
+                link("hub.db", self.former_db)
             say(f"starting {self.hub_unit}")
             self.start()
         except BaseException as error:
@@ -558,14 +558,14 @@ class Host:
                 signal.signal(number, signal.SIG_IGN)
             reason = str(error) or type(error).__name__
             if not self.can_put_back():
-                raise Refused(f"{reason}. {self.gateway_unit} has no release to go back to") from error
-            say(f"the move failed; putting {self.gateway_unit} back")
+                raise Refused(f"{reason}. {self.former_unit} has no release to go back to") from error
+            say(f"the move failed; putting {self.former_unit} back")
             try:
                 self.put_back(enabled)
             except Exception as failure:
-                raise Refused(f"{reason}. {self.gateway_unit} could not be put back either: {failure}. Fix that and "
+                raise Refused(f"{reason}. {self.former_unit} could not be put back either: {failure}. Fix that and "
                               "run this again; it never starts a Hub on a blank database") from error
-            raise Refused(f"{reason}. {self.gateway_unit} serves again") from error
+            raise Refused(f"{reason}. {self.former_unit} serves again") from error
         self.retire_copies()
         return moved
 

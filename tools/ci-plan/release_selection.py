@@ -5,14 +5,14 @@
 `select()` answers, for a list of changed paths, three separate things:
 
 - `current_releases`: what a main push would build and publish today: plan.py's Orbit binaries
-  (ci.yml), unchanged, and the Linux Conn Server when `station_linux` selects it
+  (ci.yml), unchanged, and the Linux Conn Server when `conn_server_linux` selects it
   (conn-server-linux.yml, while builds-main is on). Versioned Conn Server releases stay tag-gated
   (conn-server-release.yml) and Conn's clients have none.
 - `artifacts`: the dry-run target. Each shipped artifact (COMPONENTS) whose bytes the change can
   reach through its real build: today's planner for Orbit's binaries, the resolved Cargo graphs
   surfaces.py loads for Conn (normal and build edges, production targets and resolved features),
   the files the packaging scripts copy, and the release jobs of the workflows that build them.
-- `manifest_simulation`: the same target if crates/core-yaml/core.yaml were fed to the Gateway
+- `manifest_simulation`: the same target if crates/core-yaml/core.yaml were fed to the Hub
   and the agents as a manifest instead of being compiled into them (`include_str!` today). Only the
   recipe's own cause is removed: Orbit's part is plan.py rerun on the diff without core.yaml (and
   without the feature-gated files the target excludes), so a manifest, lockfile or other base
@@ -48,11 +48,11 @@ DNS_LINUX = "dns-linux-x86_64"
 CONN_SERVER_LINUX = "conn-server-linux-x86_64"
 CONN_SERVER_DARWIN = "conn-server-darwin-arm64"
 CONN_MACOS = "conn-darwin-arm64"
-COMMANDER_IOS = "commander-ios-arm64"
+CONN_IOS = "commander-ios-arm64"
 REMOTE_CONTROL = "remote-control-darwin-arm64"
 ORBIT_MACOS = "orbit-darwin-arm64"
 
-# Every shipped artifact, by stable ID. Hub is the Orbit Gateway, DNS the hub's standalone private DNS
+# Every shipped artifact, by stable ID. Hub is the Orbit Hub, DNS the hub's standalone private DNS
 # server (orbit-dns, Linux only), and Orbit the macOS menu-bar app (Orbit.app). The others are
 # named after Orbit Agent, Conn Server and Conn (GPUI). Conn for iPhone still carries the older component name,
 # commander: the Hub's stored iOS pipeline finds its artifact by that prefix.
@@ -64,7 +64,7 @@ COMPONENTS = {
     CONN_SERVER_LINUX: {"component": "conn-server", "platform": "linux-x86_64"},
     CONN_SERVER_DARWIN: {"component": "conn-server", "platform": "darwin-arm64"},
     CONN_MACOS: {"component": "conn", "platform": "darwin-arm64"},
-    COMMANDER_IOS: {"component": "commander", "platform": "ios-arm64"},
+    CONN_IOS: {"component": "commander", "platform": "ios-arm64"},
     REMOTE_CONTROL: {"component": "remote-control", "platform": "darwin-arm64"},
     ORBIT_MACOS: {"component": "orbit", "platform": "darwin-arm64"},
 }
@@ -77,7 +77,7 @@ OTHER_IDS = {
     CONN_MACOS: "commander-darwin-arm64",
     AGENT_LINUX: "technician-linux-x86_64",
     CONN_SERVER_LINUX: "station-linux-x86_64",
-    COMMANDER_IOS: "conn-ios-arm64",
+    CONN_IOS: "conn-ios-arm64",
 }
 _LOGICAL_IDS = {other: name for name, other in OTHER_IDS.items()}
 
@@ -87,7 +87,7 @@ def logical_artifact(name):
     return _LOGICAL_IDS.get(name, name)
 
 
-STATION = (CONN_SERVER_LINUX, CONN_SERVER_DARWIN)
+CONN_SERVERS = (CONN_SERVER_LINUX, CONN_SERVER_DARWIN)
 LINUX_SERVER_WORKFLOW = ".github/workflows/conn-server-linux.yml"
 LINUX_SERVER_BUILD = ".github/workflows/conn-server-linux-build.yml"
 # The names a diff from a commit before the rename still carries.
@@ -110,11 +110,11 @@ assert set(BINARY_ARTIFACTS) == set(plan.BINARIES)
 # conn-server: release-tarball.mjs. conn-app, conn-browser-panel and conn-database (its
 # conn-database-helper bin): bundle-app.sh. conn-ffi: build-core.sh's ConnCore.xcframework.
 CONN_PRODUCTS = {
-    "conn/apps/server/crates/conn-server": STATION,
+    "conn/apps/server/crates/conn-server": CONN_SERVERS,
     "conn/apps/gpui/crates/conn-app": (CONN_MACOS,),
     "conn/crates/conn-browser-panel": (CONN_MACOS,),
     "conn/crates/conn-database": (CONN_MACOS,),
-    "conn/crates/conn-ffi": (COMMANDER_IOS,),
+    "conn/crates/conn-ffi": (CONN_IOS,),
 }
 
 SERVER = "conn/apps/server"
@@ -125,19 +125,19 @@ GPUI = "conn/apps/gpui"
 IOS = "conn/apps/ios"
 # Files the packaging scripts copy into, or run to make, a shipped artifact.
 PACKAGING = {
-    TARBALL: (STATION, "builds and packs the Conn Server release folder"),
-    f"{SERVER}/tools/sealed-env.mjs": (STATION, "the build environment release-tarball.mjs runs cargo and npm in"),
-    f"{SERVER}/crates/conn-preview/chrome.json": (STATION, "copied into the release folder by release-tarball.mjs"),
-    f"{SERVER}/tools/release/release.mjs": (STATION, "names and manifests the release files"),
-    f"{SERVER}/tools/release/release-lib.mjs": (STATION, "names and manifests the release files"),
+    TARBALL: (CONN_SERVERS, "builds and packs the Conn Server release folder"),
+    f"{SERVER}/tools/sealed-env.mjs": (CONN_SERVERS, "the build environment release-tarball.mjs runs cargo and npm in"),
+    f"{SERVER}/crates/conn-preview/chrome.json": (CONN_SERVERS, "copied into the release folder by release-tarball.mjs"),
+    f"{SERVER}/tools/release/release.mjs": (CONN_SERVERS, "names and manifests the release files"),
+    f"{SERVER}/tools/release/release-lib.mjs": (CONN_SERVERS, "names and manifests the release files"),
     MACOS_APP: ((CONN_SERVER_DARWIN,), "wraps the macOS folder in Conn Server.app"),
     f"{SERVER}/tools/release/sign-macos.sh": ((CONN_SERVER_DARWIN,), "signs Conn Server.app"),
     f"{GPUI}/icons/Conn.icns": ((CONN_MACOS, CONN_SERVER_DARWIN),
                                 "copied into Conn.app (bundle-app.sh) and Conn Server.app (macos-app.sh)"),
     f"{GPUI}/scripts/bundle-app.sh": ((CONN_MACOS,), "assembles Conn.app"),
-    f"{IOS}/project.yml": ((COMMANDER_IOS,), "the iPhone app's XcodeGen spec"),
-    f"{IOS}/scripts/build-core.sh": ((COMMANDER_IOS,), "builds ConnCore.xcframework from conn-ffi"),
-    f"{IOS}/scripts/ios-bindings.sh": ((COMMANDER_IOS,), "generates the committed Swift bindings"),
+    f"{IOS}/project.yml": ((CONN_IOS,), "the iPhone app's XcodeGen spec"),
+    f"{IOS}/scripts/build-core.sh": ((CONN_IOS,), "builds ConnCore.xcframework from conn-ffi"),
+    f"{IOS}/scripts/ios-bindings.sh": ((CONN_IOS,), "generates the committed Swift bindings"),
     **{path: ((CONN_SERVER_LINUX,), why) for path, why in (
         (LINUX_SERVER_WORKFLOW, "builds, publishes and verifies the Linux Conn Server on main"),
         (LINUX_SERVER_BUILD, "the Linux Conn Server build and archive checks that main runs"),
@@ -146,9 +146,9 @@ PACKAGING = {
     )},
 }
 PACKAGING_TREES = {
-    f"{IOS}/Conn/": ((COMMANDER_IOS,), "iPhone app source or resource"),
-    f"{IOS}/ConnCore/Generated/": ((COMMANDER_IOS,), "generated Swift bindings compiled into the app"),
-    f"{IOS}/Conn.xcodeproj/": ((COMMANDER_IOS,), "the iPhone app's Xcode project"),
+    f"{IOS}/Conn/": ((CONN_IOS,), "iPhone app source or resource"),
+    f"{IOS}/ConnCore/Generated/": ((CONN_IOS,), "generated Swift bindings compiled into the app"),
+    f"{IOS}/Conn.xcodeproj/": ((CONN_IOS,), "the iPhone app's Xcode project"),
 }
 # The release workflows' build jobs (and everything above `jobs:`, such as `env:`).
 RELEASE_WORKFLOWS = {
@@ -186,7 +186,7 @@ CONN_NONE = (
     ((f"{IOS}/scripts/**",), "iPhone check or QA script"),
     ((f"{SDK_HOST}/**",), "SDK host file release-tarball.mjs does not copy"),
 )
-SIMULATION_NOTE = ("Simulated: crates/core-yaml/core.yaml fed to the Gateway and the agents as a manifest "
+SIMULATION_NOTE = ("Simulated: crates/core-yaml/core.yaml fed to the Hub and the agents as a manifest "
                    "instead of include_str! into orbit-core-yaml. Its edits then change recipes, not binaries; "
                    "every other input keeps its real build.")
 PER_PATH_LIMIT = 400  # past this, Orbit releases are attributed to the whole diff (plan.py is per call)
@@ -212,7 +212,7 @@ RUST_TARGETS = {
         "target_os": {"linux"}, "target_arch": {"x86_64"}, "target_abi": {""}}),),
     CONN_SERVER_DARWIN: (_DARWIN,),
     CONN_MACOS: (_DARWIN,),
-    COMMANDER_IOS: (("aarch64-apple-ios", {**_APPLE, "target_os": {"ios"}, "target_arch": {"aarch64"},
+    CONN_IOS: (("aarch64-apple-ios", {**_APPLE, "target_os": {"ios"}, "target_arch": {"aarch64"},
                                            "target_abi": {""}}),
                     ("aarch64-apple-ios-sim", {**_APPLE, "target_os": {"ios"}, "target_arch": {"aarch64"},
                                                "target_abi": {"sim"}})),
@@ -875,7 +875,7 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
     """The dry-run release selection for `paths` (repository-relative, as `git diff --name-only`).
 
     `generated_unchanged`: the caller proved docs/openapi.json, the exporter's only output, is
-    byte-identical to what the changed exporter inputs write (CI's Gateway API job exports and
+    byte-identical to what the changed exporter inputs write (CI's Hub API job exports and
     compares). `base`: the commit `paths` were diffed from; manifests, lockfiles, release
     workflows and core.yaml entries are compared with it. Without it they are uncertain."""
     root = Path(root).resolve()
@@ -906,8 +906,8 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
         if older is not None:
             older.close()
     _remote_control(root, paths, result, base)
-    station = _station_verdict(result, before, selection)
-    if station["selected"] and publishing.enabled("builds-main"):
+    conn_server = _conn_server_verdict(result, before, selection)
+    if conn_server["selected"] and publishing.enabled("builds-main"):
         current_releases.append(CONN_SERVER_LINUX)
 
     # The simulation removes only the recipe's own cause. Orbit's binaries are what plan.py releases for
@@ -946,7 +946,7 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
     recipes, simulated_uncertain = {}, []
     if CORE_YAML in paths:
         if not (root / CORE_YAML).exists():
-            result.uncertain(CORE_YAML, "removed: the Gateway and the agents compile it in")
+            result.uncertain(CORE_YAML, "removed: the Hub and the agents compile it in")
         if base:
             recipes = {name: [why] for name, why in recipe_changes(root, base).items()}
             if "core.yaml" in recipes and recipes["core.yaml"][0].startswith("changed"):
@@ -970,20 +970,20 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
             "note": SIMULATION_NOTE,
         },
         "uncertainties": result.uncertainties,
-        "station_linux": station,
+        "conn_server_linux": conn_server,
     }
 
 
 # The workflows whose Linux jobs build the Linux Conn Server (RELEASE_WORKFLOWS).
-STATION_WORKFLOWS = tuple(path for path, jobs in RELEASE_WORKFLOWS.items()
+CONN_SERVER_WORKFLOWS = tuple(path for path, jobs in RELEASE_WORKFLOWS.items()
                           if any(CONN_SERVER_LINUX in ids for ids in jobs.values()))
 
 
-def _station_verdict(result, before, selection):
+def _conn_server_verdict(result, before, selection):
     """Whether a change selects the Linux Conn Server, and why. `before` is the uncertainty list before
     the Conn rules ran. Conservative: a cold run of every check (a CI definition or the selector
     changed, an import-sized diff, no base), an unknown path outside conn/, or any doubt the Conn
-    rules or the Station's release workflows raised selects it. The Conn rules place unknown Conn
+    rules or the Conn Server's release workflows raised selects it. The Conn rules place unknown Conn
     paths themselves, and a check-coverage fallback (surfaces.py running every check for a file no
     check reads) is no release input. Orbit-only doubts (Orbit.app, a crates/ path in no member)
     never reach its build."""
@@ -993,17 +993,17 @@ def _station_verdict(result, before, selection):
     reasons += [f"{path}: unknown path, selected conservatively" for path in sorted(selection.unknown)
                 if not surfaces.under(path, "conn")]
     doubts = [line for line in result.uncertainties if line not in before]
-    doubts += [line for line in before if line.startswith(tuple(f"{path}:" for path in STATION_WORKFLOWS))]
+    doubts += [line for line in before if line.startswith(tuple(f"{path}:" for path in CONN_SERVER_WORKFLOWS))]
     reasons += [f"uncertain, selected conservatively: {line}" for line in doubts]
     return {"selected": bool(reasons), "reasons": list(dict.fromkeys(reasons))}
 
 
-def station_linux(root: Path, paths: list[str], *, base: str | None = None, graph=None,
+def conn_server_linux(root: Path, paths: list[str], *, base: str | None = None, graph=None,
                   selection=None, generated_unchanged: bool = False) -> dict:
     """The Linux Conn Server part of `select()` alone: {"selected": bool, "reasons": [...]}.
 
     The decision conn-server-linux.yml's main push (conn_server.py select) uses. It runs only the Conn rules and the
-    Station's release workflows, not plan.py's per-path Orbit attribution. `graph` is a callable
+    Conn Server's release workflows, not plan.py's per-path Orbit attribution. `graph` is a callable
     that returns a ConnGraph and `selection` a surfaces.Selection of the same paths, so a caller
     that already loaded Conn's Cargo graphs for its plan reads them once per run."""
     root = Path(root).resolve()
@@ -1022,7 +1022,7 @@ def station_linux(root: Path, paths: list[str], *, base: str | None = None, grap
         selection = surfaces.select(set(paths), root, lambda: conn().graphs)
     result = Result()
     for path in paths:
-        if path in STATION_WORKFLOWS:
+        if path in CONN_SERVER_WORKFLOWS:
             _workflow(root, path, base, result)
     before = list(result.uncertainties)
     older = Base(root, base) if base else None
@@ -1031,11 +1031,11 @@ def station_linux(root: Path, paths: list[str], *, base: str | None = None, grap
     finally:
         if older is not None:
             older.close()
-    return _station_verdict(result, before, selection)
+    return _conn_server_verdict(result, before, selection)
 
 
 def _orbit(root, paths, result, current, base, unknown):
-    """Hub and Technician: plan.py's releases, attributed path by path.
+    """Hub and Orbit Agent: plan.py's releases, attributed path by path.
 
     Returns {"releases": the binaries selected, "gated": the feature-gated paths left out of them,
     "attributed": binary -> the paths other than core.yaml whose own plan releases it}. A release no
@@ -1126,7 +1126,7 @@ def _workflow(root, path, base, result):
 
 
 def _conn(root, paths, result, graph, older, generated_unchanged, unknown):
-    """Station and Commander, plus the shared contracts crates, through Conn's Cargo graphs."""
+    """Conn Server and Conn, plus the shared contracts crates, through Conn's Cargo graphs."""
     includes = surfaces.included_by(root)
     test_only = surfaces.test_readers(root)
     exporter_inputs = []
@@ -1218,7 +1218,7 @@ def _conn(root, paths, result, graph, older, generated_unchanged, unknown):
             shipped = sdk_host_files(root)
             rel = path.removeprefix(SDK_HOST + "/")
             if any(rel == f or rel.startswith(f + "/") for f in shipped) and not plan.test_path(path):
-                result.add(STATION, f"{path}: SDK host file release-tarball.mjs copies", path)
+                result.add(CONN_SERVERS, f"{path}: SDK host file release-tarball.mjs copies", path)
                 continue
         if path in surfaces.CONN_ALL:
             for ids in CONN_PRODUCTS.values():
@@ -1239,7 +1239,7 @@ def _conn(root, paths, result, graph, older, generated_unchanged, unknown):
                 _workspace_lock(root, path, folder, result, graph(), older)
                 continue
         # When the Mac packager drops its entire source tree, its own change already
-        # selects Station. A new or surviving file must still have a packaging rule.
+        # selects Conn Server. A new or surviving file must still have a packaging rule.
         if path.startswith(f"{SERVER}/macos/") and MACOS_APP in paths and not (root / SERVER / "macos").exists():
             result.excluded[path] = f"removed Mac sources covered by {MACOS_APP}"
             continue

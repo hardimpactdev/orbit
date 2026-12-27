@@ -36,7 +36,7 @@ async fn post(s: &TestState, uri: &str, body: Option<Value>) -> (StatusCode, Val
 
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn schedule_show_is_a_tool_with_a_safe_response(app: Application) {
-    use crate::api::tests::GatewayRequests;
+    use crate::api::tests::HubRequests;
     let s = state(&app).await;
     let i = instance("shop", instance_status::ACTIVE).await;
     let (_, op) = post(&s, S, Some(body(i))).await;

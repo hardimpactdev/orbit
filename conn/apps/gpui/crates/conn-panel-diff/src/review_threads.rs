@@ -1,7 +1,7 @@
 //! Inline pull request review threads, bound to the pinned revision a [`PullRequestDiffSource`]
 //! shows.
 //!
-//! Station's `pullRequests.activity`, `pullRequests.threadComments`, `pullRequests.replyToThread`
+//! Conn Server's `pullRequests.activity`, `pullRequests.threadComments`, `pullRequests.replyToThread`
 //! and `pullRequests.setThreadResolution` carry no `(baseSha, headSha)` pair, unlike the diff
 //! read. So every load and every write here is fenced by `pullRequests.detail`: the pull request
 //! must still compare the pinned pair before a write is sent and after a load returns, or the
@@ -77,7 +77,7 @@ impl fmt::Display for ReviewThreadError {
 }
 
 impl ReviewThreadError {
-    /// Maps a Station failure or transport error the same way the diff read does.
+    /// Maps a Conn Server failure or transport error the same way the diff read does.
     #[must_use]
     pub fn from_client(error: &conn_client::ClientError) -> Self {
         match PullRequestDiffError::from_client(error) {
@@ -90,7 +90,7 @@ impl ReviewThreadError {
     }
 }
 
-/// A pending Station call.
+/// A pending Conn Server call.
 pub type ReviewThreadFuture<T> = Pin<Box<dyn Future<Output = Result<T, ReviewThreadError>>>>;
 
 /// The revision the pull request compares now, from `pullRequests.detail`.
@@ -100,9 +100,9 @@ pub struct CurrentRevision {
     pub head_sha: Option<String>,
 }
 
-/// The Station calls review threads need. [`PullRequestThreadsLoader::station`] uses the
+/// The Conn Server calls review threads need. [`PullRequestThreadsLoader::conn_server`] uses the
 /// authorized environment connection; tests substitute their own.
-pub trait PullRequestThreadsStation {
+pub trait PullRequestThreadsConnServer {
     fn revision(&self, input: PullRequestRef) -> ReviewThreadFuture<CurrentRevision>;
     fn activity(&self, input: PullRequestRef) -> ReviewThreadFuture<PullRequestActivity>;
     fn thread_comments(
@@ -116,13 +116,13 @@ pub trait PullRequestThreadsStation {
     ) -> ReviewThreadFuture<()>;
 }
 
-struct StationThreads(Connection);
+struct ConnServerThreads(Connection);
 
 fn map<T>(result: Result<T, conn_client::ClientError>) -> Result<T, ReviewThreadError> {
     result.map_err(|error| ReviewThreadError::from_client(&error))
 }
 
-impl PullRequestThreadsStation for StationThreads {
+impl PullRequestThreadsConnServer for ConnServerThreads {
     fn revision(&self, input: PullRequestRef) -> ReviewThreadFuture<CurrentRevision> {
         let connection = self.0.clone();
         Box::pin(async move {
@@ -163,7 +163,7 @@ impl PullRequestThreadsStation for StationThreads {
 
 /// Loads and changes the review threads of one pinned pull request file.
 #[derive(Clone)]
-pub struct PullRequestThreadsLoader(Rc<dyn PullRequestThreadsStation>);
+pub struct PullRequestThreadsLoader(Rc<dyn PullRequestThreadsConnServer>);
 
 impl fmt::Debug for PullRequestThreadsLoader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -172,15 +172,15 @@ impl fmt::Debug for PullRequestThreadsLoader {
 }
 
 impl PullRequestThreadsLoader {
-    /// Reads and writes through the authorized environment's Station connection.
+    /// Reads and writes through the authorized environment's Conn Server connection.
     #[must_use]
-    pub fn station(connection: Connection) -> Self {
-        Self(Rc::new(StationThreads(connection)))
+    pub fn conn_server(connection: Connection) -> Self {
+        Self(Rc::new(ConnServerThreads(connection)))
     }
 
     /// Any other implementation, such as a test double.
-    pub fn new(station: impl PullRequestThreadsStation + 'static) -> Self {
-        Self(Rc::new(station))
+    pub fn new(conn_server: impl PullRequestThreadsConnServer + 'static) -> Self {
+        Self(Rc::new(conn_server))
     }
 
     /// Fails unless the pull request still compares the pinned pair.
@@ -210,7 +210,7 @@ impl PullRequestThreadsLoader {
     ///
     /// # Errors
     ///
-    /// Returns the Station failure, or [`ReviewThreadError::RevisionChanged`] when the pull
+    /// Returns the Conn Server failure, or [`ReviewThreadError::RevisionChanged`] when the pull
     /// request does not compare the pinned pair on either side of the read.
     pub async fn load(
         &self,
@@ -232,7 +232,7 @@ impl PullRequestThreadsLoader {
     ///
     /// # Errors
     ///
-    /// Returns the Station failure or [`ReviewThreadError::RevisionChanged`].
+    /// Returns the Conn Server failure or [`ReviewThreadError::RevisionChanged`].
     pub async fn comments_page(
         &self,
         source: &PullRequestDiffSource,
@@ -383,7 +383,7 @@ pub struct UnplacedThread {
 pub struct ReviewThreadLayout {
     pub placed: Vec<PlacedThread>,
     pub unplaced: Vec<UnplacedThread>,
-    /// Station returned only some of the pull request's threads.
+    /// Conn Server returned only some of the pull request's threads.
     pub truncated: bool,
 }
 

@@ -9,14 +9,14 @@ use serde_json::Value;
 
 use conn_hub_api::contract::device_relay::{self, DeviceScope};
 
-use super::gateway::{GatewayRequest, GatewayTransport, OrbitGateway, contract_request};
 use super::held_session::{HeldSessionError, HeldSessionRequest, read_held_session};
+use super::hub::{HubRequest, HubTransport, OrbitHub, contract_request};
 use super::profile::{ProfileError, ProfileResult};
 use super::projects::list_rows;
 use super::tasks::PowerState;
 use super::thread_start::{decode_operation, poll_operation, response_data};
 
-/// Registration status of an Orbit Node or Instance on the Gateway.
+/// Registration status of an Orbit Node or Instance on the Hub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrbitTargetStatus {
@@ -33,7 +33,7 @@ pub enum OrbitTargetKind {
         node_name: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         roles: Vec<String>,
-        /// The Gateway's `is_primary_agent`: this Node is the fleet's primary Conn entry point.
+        /// The Hub's `is_primary_agent`: this Node is the fleet's primary Conn entry point.
         #[serde(default)]
         is_primary_agent: bool,
     },
@@ -53,7 +53,7 @@ pub enum OrbitTargetKind {
 /// One registered Orbit `conn-server` target — either a Node or an Instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrbitServerTarget {
-    /// Gateway wire identifier (`environment_id` on the wire).
+    /// Hub wire identifier (`environment_id` on the wire).
     pub server_id: String,
     pub label: String,
     pub url: String,
@@ -137,7 +137,7 @@ impl OrbitServerTarget {
         }
     }
 
-    /// True when the Gateway marks this Node as the primary agent (`is_primary_agent`).
+    /// True when the Hub marks this Node as the primary agent (`is_primary_agent`).
     #[must_use]
     pub fn is_primary_agent(&self) -> bool {
         matches!(
@@ -226,7 +226,7 @@ pub struct OrbitFleetNode {
     /// Only an explicit offline report should suppress automatic phone connections.
     pub confirmed_offline: bool,
     pub version: Option<String>,
-    /// Operating system reported by the Gateway (`"macos"`, `"linux"`, `"ipados"`).
+    /// Operating system reported by the Hub (`"macos"`, `"linux"`, `"ipados"`).
     pub platform: Option<String>,
     /// Effective host opt-in. Absent settings mean off.
     pub remote_control_enabled: bool,
@@ -240,6 +240,10 @@ pub struct OrbitFleetNode {
     /// [`DevicePlatformStatus::Offline`] on both. Empty with Simulators off, before the Mac's first
     /// report and from an older Hub.
     pub devices: OrbitNodeDevices,
+    /// When the Hub last heard from the node, or since when it knows it offline (RFC 3339).
+    pub last_seen: Option<String>,
+    /// Whether an Orbit Agent runs the node, so its Mac switches can apply. An operator device has none.
+    pub managed: bool,
     roles: Vec<NodeRole>,
 }
 
@@ -266,7 +270,7 @@ pub enum DevicePlatformStatus {
     Unknown,
 }
 
-/// The Gateway's Node row, before its settings become switches.
+/// The Hub's Node row, before its settings become switches.
 #[derive(Deserialize)]
 struct NodeRow {
     name: String,
@@ -285,7 +289,18 @@ struct NodeRow {
     #[serde(default)]
     devices: Option<OrbitNodeDevices>,
     #[serde(default)]
+    last_seen: Option<String>,
+    #[serde(default)]
+    agent: Option<NodeAgentRow>,
+    #[serde(default)]
     roles: Vec<NodeRole>,
+}
+
+#[derive(Deserialize)]
+struct NodeAgentRow {
+    state: String,
+    #[serde(default)]
+    since: Option<String>,
 }
 
 impl From<NodeRow> for OrbitFleetNode {
@@ -304,6 +319,14 @@ impl From<NodeRow> for OrbitFleetNode {
             platform: row.platform,
             remote_control: row.remote_control,
             devices: row.devices.unwrap_or_default(),
+            managed: row
+                .agent
+                .as_ref()
+                .is_none_or(|agent| agent.state != "agentless"),
+            // The Hub forgets `last_seen` when it restarts and keeps the time the node went offline.
+            last_seen: row
+                .last_seen
+                .or_else(|| row.agent.and_then(|agent| agent.since)),
             roles: row.roles,
         }
     }
@@ -321,6 +344,20 @@ pub struct NodeSwitches {
     /// Let agents use the devices this Mac offers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub devices_allow_agents: Option<bool>,
+}
+
+/// A Tool the Hub records for a node (`tool:list`), as far as Devices shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OrbitNodeTool {
+    pub manager: String,
+    pub package: String,
+    /// `pending`, `installing`, `installed`, `updating`, `removing` or `failed`.
+    pub status: String,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    /// The code of the last failure, such as `tool.manager_failed`.
+    #[serde(default)]
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -342,25 +379,26 @@ pub fn is_legacy_instance_url(raw: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrbitInstanceAvailability {
-    /// Active, with a Station, and awake (or with no power report).
+    /// Active, with a Conn Server, and awake (or with no power report).
     Awake,
-    /// Active, with a Station, and asleep. Opening it would need an explicit wake.
+    /// Active, with a Conn Server, and asleep. Opening it would need an explicit wake.
     Sleeping,
     /// Not active on the Hub (provisioning, failed, archived, …).
     Unavailable,
-    /// Active, but the Hub lists no Factory (`conn` environment) for it.
-    NoStation,
+    /// Active, but the Hub lists no Conn Server (`conn` environment) for it.
+    #[serde(rename = "no_station")]
+    NoConnServer,
 }
 
 impl OrbitInstanceAvailability {
-    /// Short human label (`awake`, `sleeping`, `unavailable`, `no Factory`).
+    /// Short human label (`awake`, `sleeping`, `unavailable`, `no Conn Server`).
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Awake => "awake",
             Self::Sleeping => "sleeping",
             Self::Unavailable => "unavailable",
-            Self::NoStation => "no Factory",
+            Self::NoConnServer => "no Conn Server",
         }
     }
 }
@@ -384,7 +422,7 @@ pub struct OrbitFleetInstance {
     /// Only an explicit ready report from the Hub permits screen discovery.
     #[serde(default)]
     pub remote_control_ready: bool,
-    /// The Conn environment ID of its Station, when the Hub lists one.
+    /// The Conn environment ID of its Conn Server, when the Hub lists one.
     pub environment_id: Option<String>,
     pub availability: OrbitInstanceAvailability,
 }
@@ -412,7 +450,7 @@ pub struct OrbitFleet {
     pub instance_environment_ids: Option<std::collections::HashSet<String>>,
     /// Orbit Nodes visible in the registry, including those without a Conn Server.
     pub registry_nodes: Vec<OrbitFleetNode>,
-    /// Every authorized Hub Instance record (sleeping, unavailable and Station-less included),
+    /// Every authorized Hub Instance record (sleeping, unavailable and Conn Server-less included),
     /// sorted by Node, then title, then ID. Display only: connection targets stay in
     /// [`Self::instances`].
     pub inventory: Vec<OrbitFleetInstance>,
@@ -423,7 +461,7 @@ pub struct OrbitFleet {
 }
 
 impl OrbitFleet {
-    /// Splits raw Gateway targets into sorted `nodes` (local node first) and `instances`
+    /// Splits raw Hub targets into sorted `nodes` (local node first) and `instances`
     /// (running instances first, then alphabetical by title).
     #[must_use]
     pub fn from_targets(targets: Vec<OrbitServerTarget>, local_node_name: Option<&str>) -> Self {
@@ -521,7 +559,7 @@ impl OrbitFleet {
             .find(|record| record.instance_id == instance_id)
     }
 
-    /// Looks up any Node or Instance by its Gateway `server_id`.
+    /// Looks up any Node or Instance by its Hub `server_id`.
     #[must_use]
     pub fn find_by_server_id(&self, server_id: &str) -> Option<&OrbitServerTarget> {
         self.nodes
@@ -540,7 +578,7 @@ impl OrbitFleet {
             .find(|t| t.url.trim_end_matches('/') == needle)
     }
 
-    /// Platform reported by the Gateway registry for `node_name` (`"macos"`, `"linux"`, ...).
+    /// Platform reported by the Hub registry for `node_name` (`"macos"`, `"linux"`, ...).
     #[must_use]
     pub fn node_platform(&self, node_name: &str) -> Option<&str> {
         self.registry_nodes
@@ -549,9 +587,9 @@ impl OrbitFleet {
             .and_then(|node| node.platform.as_deref())
     }
 
-    /// True when `node_name` is a granted host Node in [`Self::nodes`]. The Gateway's
+    /// True when `node_name` is a granted host Node in [`Self::nodes`]. The Hub's
     /// `GET /api/v1/nodes` populates `conn` only for nodes this device has an Orbit grant to
-    /// (or itself), so [`Self::nodes`] is the set of granted host nodes in Commander's fleet.
+    /// (or itself), so [`Self::nodes`] is the set of granted host nodes in Conn's fleet.
     #[must_use]
     pub fn has_granted_node(&self, node_name: &str) -> bool {
         self.nodes.iter().any(|node| {
@@ -560,7 +598,7 @@ impl OrbitFleet {
         })
     }
 
-    /// Running Mac VMs accepting viewers, independent of any Factory registration.
+    /// Running Mac VMs accepting viewers, independent of any Conn Server registration.
     /// A stopped VM can still carry the previous readiness observation.
     pub fn screen_discovery_instances(&self) -> impl Iterator<Item = &OrbitFleetInstance> {
         self.inventory.iter().filter(|vm| {
@@ -604,7 +642,7 @@ impl OrbitFleet {
     /// `local_node_name` when that local host Node is registered (otherwise `None`, e.g. on iOS).
     ///
     /// Delegates to [`select_primary_agent_node`]; see its docs for the full selection order and
-    /// the Gateway pairing + token-exchange flow needed to connect to the selected node.
+    /// the Hub pairing + token-exchange flow needed to connect to the selected node.
     #[must_use]
     pub fn select_primary_agent_node(
         &self,
@@ -648,7 +686,7 @@ pub fn select_primary_agent_node<'a>(
     })
 }
 
-/// The agent entry point among registered host Nodes: the Node the Gateway marks
+/// The agent entry point among registered host Nodes: the Node the Hub marks
 /// `is_primary_agent`, else the only Node with the `"agent"` role. `None` when no Node is primary
 /// and zero or several Nodes carry the role. `local_node_name` only breaks ties.
 fn agent_entry_node<'a>(
@@ -676,7 +714,7 @@ fn eligible_nodes(targets: &[OrbitServerTarget]) -> impl Iterator<Item = &OrbitS
     })
 }
 
-/// One-time pairing link minted by Orbit Gateway for a Node or Instance.
+/// One-time pairing link minted by Orbit Hub for a Node or Instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrbitPairingTicket {
     pub server_id: String,
@@ -711,7 +749,7 @@ impl OrbitPairingTicket {
 /// A connection the Hub confirmed: the held session it holds for one environment, read just now.
 ///
 /// Only [`OrbitFleetClient::resolve_environment_connect_for`] builds one, from a held session the
-/// Gateway confirmed for the requested environment. A saved session, a cached bearer or an old
+/// Hub confirmed for the requested environment. A saved session, a cached bearer or an old
 /// link cannot become one, so a client that connects only with a plan never reuses a bearer the
 /// Hub did not confirm.
 #[derive(Clone, PartialEq, Eq)]
@@ -779,7 +817,7 @@ pub enum RemoteControlError {
     /// `403`: no grant to the node.
     #[error("access removed")]
     AccessRemoved,
-    /// `401`: the Hub refused Commander's credentials.
+    /// `401`: the Hub refused Conn's credentials.
     #[error("the Hub refused this Mac's sign-in")]
     Unauthorized,
     /// `409 node.unsupported_platform`: not a macOS `VMPal` Instance.
@@ -885,7 +923,7 @@ pub enum DeviceGrantError {
 /// Client for Orbit Node & Instance discovery, pairing, and waking.
 #[derive(Clone)]
 pub struct OrbitFleetClient {
-    transport: Arc<dyn GatewayTransport>,
+    transport: Arc<dyn HubTransport>,
 }
 
 impl std::fmt::Debug for OrbitFleetClient {
@@ -895,14 +933,14 @@ impl std::fmt::Debug for OrbitFleetClient {
 }
 
 impl OrbitFleetClient {
-    /// Builds a fleet client backed by the live macOS `OrbitGateway`.
-    pub fn live() -> Result<Self, super::gateway::GatewayError> {
-        Ok(Self::new(Arc::new(OrbitGateway::new()?)))
+    /// Builds a fleet client backed by the live macOS `OrbitHub`.
+    pub fn live() -> Result<Self, super::hub::HubError> {
+        Ok(Self::new(Arc::new(OrbitHub::new()?)))
     }
 
-    /// Builds a fleet client backed by an arbitrary [`GatewayTransport`] (live or mock).
+    /// Builds a fleet client backed by an arbitrary [`HubTransport`] (live or mock).
     #[must_use]
-    pub fn new(transport: Arc<dyn GatewayTransport>) -> Self {
+    pub fn new(transport: Arc<dyn HubTransport>) -> Self {
         Self { transport }
     }
 
@@ -915,11 +953,8 @@ impl OrbitFleetClient {
     pub async fn list_fleet(&self, local_node_name: Option<&str>) -> ProfileResult<OrbitFleet> {
         let (nodes, instances, projects) = tokio::join!(
             self.node_rows(),
-            list_rows(
-                &*self.transport,
-                GatewayRequest::get("/instances").at_root()
-            ),
-            list_rows(&*self.transport, GatewayRequest::get("/projects").at_root()),
+            list_rows(&*self.transport, HubRequest::get("/instances").at_root()),
+            list_rows(&*self.transport, HubRequest::get("/projects").at_root()),
         );
         let nodes = nodes?;
         let (instances, projects) = (instances?, projects?);
@@ -968,7 +1003,7 @@ impl OrbitFleetClient {
 
     /// Every row of the Node registry (`GET /nodes`).
     async fn node_rows(&self) -> ProfileResult<Vec<Value>> {
-        list_rows(&*self.transport, GatewayRequest::get("/nodes").at_root()).await
+        list_rows(&*self.transport, HubRequest::get("/nodes").at_root()).await
     }
 
     /// Asks the Hub for one connection to this VM. The response never enters the session store.
@@ -976,9 +1011,9 @@ impl OrbitFleetClient {
         &self,
         instance: i64,
     ) -> Result<RemoteControlGrant, RemoteControlError> {
-        use conn_hub_api::{GatewayOperation, ops::RemoteControlToken};
+        use conn_hub_api::{HubOperation, ops::RemoteControlToken};
         let request =
-            GatewayRequest::post(format!("/instances/{instance}/remote-control/token")).at_root();
+            HubRequest::post(format!("/instances/{instance}/remote-control/token")).at_root();
         self.request_remote_control(request, |status, body| {
             RemoteControlToken::decode_success(status, body)
                 .ok()
@@ -992,11 +1027,11 @@ impl OrbitFleetClient {
         &self,
         node: &str,
     ) -> Result<RemoteControlGrant, RemoteControlError> {
-        use conn_hub_api::{GatewayOperation, ops::RemoteControlNodeToken};
-        if !super::gateway::is_node_name(node) {
+        use conn_hub_api::{HubOperation, ops::RemoteControlNodeToken};
+        if !super::hub::is_node_name(node) {
             return Err(RemoteControlError::Unavailable);
         }
-        let request = GatewayRequest::post(format!("/nodes/{node}/remote-control/token")).at_root();
+        let request = HubRequest::post(format!("/nodes/{node}/remote-control/token")).at_root();
         self.request_remote_control(request, |status, body| {
             RemoteControlNodeToken::decode_success(status, body)
                 .ok()
@@ -1012,11 +1047,11 @@ impl OrbitFleetClient {
         node: &str,
         access: DeviceAccess,
     ) -> Result<DeviceGrant, DeviceGrantError> {
-        use conn_hub_api::{GatewayOperation, ops::DevicesNodeToken};
-        if !super::gateway::is_node_name(node) {
+        use conn_hub_api::{HubOperation, ops::DevicesNodeToken};
+        if !super::hub::is_node_name(node) {
             return Err(DeviceGrantError::Unavailable);
         }
-        let request = GatewayRequest::post(format!("/nodes/{node}/devices/token"))
+        let request = HubRequest::post(format!("/nodes/{node}/devices/token"))
             .at_root()
             .with_query("scope", access.scope().as_str());
         let reply = self
@@ -1058,8 +1093,24 @@ impl OrbitFleetClient {
         })
     }
 
+    /// The Tools the Hub records for `node`. Reads Hub records only and contacts no node.
+    pub async fn node_tools(&self, node: &str) -> ProfileResult<Vec<OrbitNodeTool>> {
+        const PATH: &str = "/tools";
+        let request = HubRequest::get("/tools").at_root().with_query("node", node);
+        let reply = self
+            .transport
+            .send(request)
+            .await
+            .map_err(|error| ProfileError::Unreachable(error.to_string()))?;
+        serde_json::from_value(response_data(PATH, reply)?).map_err(|_| {
+            ProfileError::InvalidResponse {
+                path: PATH.to_owned(),
+            }
+        })
+    }
+
     /// Changes a Mac's Screen and Simulators switches and answers its new record. Hub takes this
-    /// from a device with Gateway authority only, and applies the change to the Mac by itself.
+    /// from a device with Hub authority only, and applies the change to the Mac by itself.
     pub async fn update_node_switches(
         &self,
         node: &str,
@@ -1070,7 +1121,7 @@ impl OrbitFleetClient {
             path: PATH.to_owned(),
         };
         let body = serde_json::to_string(&switches).map_err(|_| invalid())?;
-        let request = GatewayRequest::patch(format!("/nodes/{node}/settings"))
+        let request = HubRequest::patch(format!("/nodes/{node}/settings"))
             .at_root()
             .with_body(body);
         let reply = self
@@ -1083,7 +1134,7 @@ impl OrbitFleetClient {
 
     async fn request_remote_control(
         &self,
-        request: GatewayRequest,
+        request: HubRequest,
         decode: impl FnOnce(u16, &[u8]) -> Option<conn_hub_api::types::RemoteControlToken>,
     ) -> Result<RemoteControlGrant, RemoteControlError> {
         let reply = self
@@ -1133,7 +1184,7 @@ impl OrbitFleetClient {
     }
 
     /// Reads the environment's held session within 60 s, following a hold Operation when the
-    /// Gateway starts one. See [`crate::held_session`] for the rules; errors keep the Gateway's
+    /// Hub starts one. See [`crate::held_session`] for the rules; errors keep the Hub's
     /// status and code.
     pub async fn held_session(&self, server_id: &str) -> ProfileResult<OrbitHeldSession> {
         self.read_held_session(&HeldSessionRequest::new(server_id))
@@ -1181,14 +1232,14 @@ impl OrbitFleetClient {
             Ok(Reply::Answer(op)) => {
                 decode_operation(&serde_json::to_value(&op).unwrap_or(Value::Null), &path)
             }
-            Ok(Reply::Refusal(code, body)) => Err(ProfileError::Gateway {
+            Ok(Reply::Refusal(code, body)) => Err(ProfileError::Hub {
                 code: code.code.to_owned(),
                 message: body.error.message,
                 status: response.status,
             }),
             // An answer the definition does not document: another 2xx, an Operation state or
-            // shape an older or newer Gateway sends, a code it does not list, a body that is not
-            // the Gateway's. Read exactly as before; nothing is sent again.
+            // shape an older or newer Hub sends, a code it does not list, a body that is not
+            // the Hub's. Read exactly as before; nothing is sent again.
             Err(_) => decode_operation(&response_data(&path, response)?, &path),
         }
     }
@@ -1208,10 +1259,10 @@ impl OrbitFleetClient {
     /// The connection plan for `server_id`, once the Hub confirms its held session.
     ///
     /// This is the one rule for every saved Orbit remote session on Mac and iPhone: a new
-    /// connection opens only with the held session the Gateway confirms now for this environment
+    /// connection opens only with the held session the Hub confirms now for this environment
     /// (`GET /api/v1/conn/environments/{id}/session`, following a `202` hold Operation and
     /// `409 conn.session_pending`). Any other end (a refusal, a missing environment, an
-    /// unavailable Gateway, a malformed or unknown answer, another environment's session) is an
+    /// unavailable Hub, a malformed or unknown answer, another environment's session) is an
     /// error, and no saved bearer stands in for it.
     pub async fn resolve_environment_connect(
         &self,
@@ -1252,7 +1303,7 @@ impl OrbitFleetClient {
     pub async fn instance_work(&self, environment_id: &str) -> ProfileResult<Value> {
         let client = reqwest::Client::builder()
             .use_preconfigured_tls(
-                super::gateway::http_tls_config()
+                super::hub::http_tls_config()
                     .map_err(|error| ProfileError::Unreachable(error.to_string()))?,
             )
             .redirect(reqwest::redirect::Policy::none())
@@ -1275,7 +1326,7 @@ impl OrbitFleetClient {
                 continue;
             }
             if !response.status().is_success() {
-                return Err(ProfileError::Gateway {
+                return Err(ProfileError::Hub {
                     code: "conn.work_read_failed".to_owned(),
                     message: format!(
                         "Conn Server answered {} while reading unpushed work.",
@@ -1300,7 +1351,7 @@ fn confirmed_plan(
     session: OrbitHeldSession,
 ) -> ProfileResult<EnvironmentConnectPlan> {
     if session.environment_id != request.environment_id {
-        return Err(ProfileError::Gateway {
+        return Err(ProfileError::Hub {
             code: "conn.session_mismatch".to_owned(),
             message: "The Hub confirmed a session for another environment.".to_owned(),
             status: 200,
@@ -1454,12 +1505,12 @@ pub(crate) fn decode_instance_record(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let has_station =
+    let has_conn_server =
         environment_id.is_some() && row["conn"]["url"].as_str().and_then(server_url).is_some();
     let availability = if status != "active" {
         OrbitInstanceAvailability::Unavailable
-    } else if !has_station {
-        OrbitInstanceAvailability::NoStation
+    } else if !has_conn_server {
+        OrbitInstanceAvailability::NoConnServer
     } else if power_state == Some(PowerState::Stopped) {
         OrbitInstanceAvailability::Sleeping
     } else {
@@ -1520,16 +1571,15 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::gateway::{BoxFuture, GatewayError, GatewayResponse};
+    use crate::hub::{BoxFuture, HubError, HubResponse};
 
-    struct MockGateway {
-        handler:
-            Mutex<Box<dyn FnMut(GatewayRequest) -> Result<GatewayResponse, GatewayError> + Send>>,
+    struct MockHub {
+        handler: Mutex<Box<dyn FnMut(HubRequest) -> Result<HubResponse, HubError> + Send>>,
     }
 
-    impl MockGateway {
+    impl MockHub {
         fn new(
-            f: impl FnMut(GatewayRequest) -> Result<GatewayResponse, GatewayError> + Send + 'static,
+            f: impl FnMut(HubRequest) -> Result<HubResponse, HubError> + Send + 'static,
         ) -> Arc<Self> {
             Arc::new(Self {
                 handler: Mutex::new(Box::new(f)),
@@ -1537,25 +1587,22 @@ mod tests {
         }
     }
 
-    impl GatewayTransport for MockGateway {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for MockHub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             let res = (self.handler.lock().unwrap_or_else(|e| e.into_inner()))(request);
             Box::pin(async move { res })
         }
     }
 
-    fn rows(data: serde_json::Value) -> Result<GatewayResponse, GatewayError> {
-        Ok(GatewayResponse {
+    fn rows(data: serde_json::Value) -> Result<HubResponse, HubError> {
+        Ok(HubResponse {
             status: 200,
             body: serde_json::json!({"data": data, "meta": {"next_cursor": null}}).to_string(),
         })
     }
 
-    fn refusal(status: u16, code: &str) -> Result<GatewayResponse, GatewayError> {
-        Ok(GatewayResponse {
+    fn refusal(status: u16, code: &str) -> Result<HubResponse, HubError> {
+        Ok(HubResponse {
             status,
             body: serde_json::json!({"error": {"code": code, "message": code}}).to_string(),
         })
@@ -1565,7 +1612,7 @@ mod tests {
     /// first, so a `503` from `/projects` never hides it.
     #[tokio::test]
     async fn a_node_registry_denial_wins_over_a_sibling_outage() {
-        let transport = MockGateway::new(|request| match request.path.as_str() {
+        let transport = MockHub::new(|request| match request.path.as_str() {
             "/nodes" => refusal(403, "node_access.required"),
             "/projects" | "/instances" => refusal(503, "http.503"),
             other => panic!("unexpected path: {other}"),
@@ -1573,18 +1620,18 @@ mod tests {
         let client = OrbitFleetClient::new(transport);
         let err = client.list_fleet(None).await.expect_err("denied");
         assert!(
-            matches!(&err, ProfileError::Gateway { status: 403, code, .. } if code == "node_access.required"),
+            matches!(&err, ProfileError::Hub { status: 403, code, .. } if code == "node_access.required"),
             "the /nodes denial is the answer: {err:?}"
         );
         let err = client.list_nodes(None).await.expect_err("denied");
-        assert!(matches!(err, ProfileError::Gateway { status: 403, .. }));
+        assert!(matches!(err, ProfileError::Hub { status: 403, .. }));
     }
 
     /// The Node registry alone answers which host Nodes this device holds: a `/projects` outage
     /// neither hides an empty grant nor reaches `list_nodes`.
     #[tokio::test]
     async fn list_nodes_reads_only_the_node_registry() {
-        let transport = MockGateway::new(|request| match request.path.as_str() {
+        let transport = MockHub::new(|request| match request.path.as_str() {
             "/nodes" => rows(serde_json::json!([])),
             "/projects" | "/instances" => refusal(503, "http.503"),
             other => panic!("unexpected path: {other}"),
@@ -1598,7 +1645,7 @@ mod tests {
             .await
             .expect_err("a sibling is down");
         assert!(
-            matches!(err, ProfileError::Gateway { status: 503, .. }),
+            matches!(err, ProfileError::Hub { status: 503, .. }),
             "{err:?}"
         );
     }
@@ -1608,13 +1655,13 @@ mod tests {
         let session_path = "/environments/env-demo/session";
         let id = "9e0ca5d8-da15-4f2c-a30a-5e11629c94ec";
         let mut calls = 0;
-        let transport = MockGateway::new(move |request| {
-            assert!(super::super::gateway::checked_url(&request).is_ok());
+        let transport = MockHub::new(move |request| {
+            assert!(super::super::hub::checked_url(&request).is_ok());
             let (path, status, data) = match calls {
                 0 => (
                     session_path,
                     202,
-                    // The Gateway's Operation shape (`contracts/conn-session.json`, `pending`).
+                    // The Hub's Operation shape (`contracts/conn-session.json`, `pending`).
                     serde_json::json!({
                         "id": id, "node": "dev", "kind": "conn.session_hold",
                         "input": {"held_id": 7, "instance_id": 42, "consumer": "phone"},
@@ -1653,7 +1700,7 @@ mod tests {
             };
             calls += 1;
             assert_eq!(request.path, path);
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status,
                 body: serde_json::json!({"data":data}).to_string(),
             })
@@ -1775,7 +1822,7 @@ mod tests {
         );
         let instance = make_instance("inst-1", "orbit / main", 42);
 
-        // 1. The Gateway's primary agent wins over the local node and the alphabetical order.
+        // 1. The Hub's primary agent wins over the local node and the alphabetical order.
         let targets = vec![
             instance.clone(),
             nick.clone(),
@@ -1934,7 +1981,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_fleet_decodes_granted_host_nodes_and_instances() {
-        let transport = MockGateway::new(|request| {
+        let transport = MockHub::new(|request| {
             let data = match request.path.as_str() {
                 "/nodes" => serde_json::json!([
                     {
@@ -2006,7 +2053,7 @@ mod tests {
                 "/projects" => serde_json::json!([{"id": 7, "name": "Orbit"}]),
                 other => panic!("unexpected path: {other}"),
             };
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: serde_json::json!({"data": data}).to_string(),
             })
@@ -2016,7 +2063,7 @@ mod tests {
             .await
             .expect("fleet");
         assert_eq!(fleet.nodes.len(), 2);
-        // Connection targets keep the strict rule: active with a Station (awake or asleep).
+        // Connection targets keep the strict rule: active with a Conn Server (awake or asleep).
         let mut targets: Vec<_> = fleet
             .instances
             .iter()
@@ -2036,13 +2083,15 @@ mod tests {
                 (42, OrbitInstanceAvailability::Awake),
                 (43, OrbitInstanceAvailability::Sleeping),
                 (44, OrbitInstanceAvailability::Unavailable),
-                (45, OrbitInstanceAvailability::NoStation),
+                (45, OrbitInstanceAvailability::NoConnServer),
             ]
         );
-        let station_less = fleet.inventory_instance(45).expect("Station-less record");
-        assert_eq!(station_less.environment_id, None);
-        assert_eq!(station_less.node_name.as_deref(), Some("mini"));
-        assert_eq!(station_less.display_title(), "Orbit / task-45");
+        let conn_server_less = fleet
+            .inventory_instance(45)
+            .expect("Conn Server-less record");
+        assert_eq!(conn_server_less.environment_id, None);
+        assert_eq!(conn_server_less.node_name.as_deref(), Some("mini"));
+        assert_eq!(conn_server_less.display_title(), "Orbit / task-45");
         assert_eq!(
             fleet.inventory_instance(44).map(|r| r.status.as_str()),
             Some("failed")
@@ -2069,7 +2118,7 @@ mod tests {
     #[tokio::test]
     async fn screen_discovery_requires_running_and_ready_without_factory() {
         let mut stopped = false;
-        let transport = MockGateway::new(move |request| match request.path.as_str() {
+        let transport = MockHub::new(move |request| match request.path.as_str() {
             "/nodes" => rows(serde_json::json!([
                 {"name":"studio","host":"studio","platform":"macos","online":true,"wireguard_ip":"10.44.0.18"},
                 {"name":"other","host":"other","platform":"linux","online":true,"wireguard_ip":"10.44.0.19"}
@@ -2105,22 +2154,20 @@ mod tests {
 
     #[tokio::test]
     async fn node_remote_control_reads_reports_and_requests_a_host_grant() {
-        let client = OrbitFleetClient::new(MockGateway::new(|request| {
-            match request.path.as_str() {
-                "/nodes" => rows(serde_json::json!([
-                    {"name":"old","host":"old"},
-                    {"name":"mini","host":"mini","settings":{"remote_control":true},"remote_control":"needs_permissions"}
-                ])),
-                _ => {
-                    assert_eq!(
-                        request,
-                        GatewayRequest::post("/nodes/mini/remote-control/token").at_root()
-                    );
-                    answer(
-                        200,
-                        serde_json::json!({"data":{"token":"synthetic","expires_at":1766000060,"url":"http://10.44.0.9:3780"}}),
-                    )
-                }
+        let client = OrbitFleetClient::new(MockHub::new(|request| match request.path.as_str() {
+            "/nodes" => rows(serde_json::json!([
+                {"name":"old","host":"old"},
+                {"name":"mini","host":"mini","settings":{"remote_control":true},"remote_control":"needs_permissions"}
+            ])),
+            _ => {
+                assert_eq!(
+                    request,
+                    HubRequest::post("/nodes/mini/remote-control/token").at_root()
+                );
+                answer(
+                    200,
+                    serde_json::json!({"data":{"token":"synthetic","expires_at":1766000060,"url":"http://10.44.0.9:3780"}}),
+                )
             }
         }));
         let nodes = client.list_nodes(None).await.unwrap().registry_nodes;
@@ -2141,10 +2188,10 @@ mod tests {
     async fn devices_registry_refresh_reads_switches_and_effective_platforms() {
         // Each refresh reads what Hub decided then: Simulators on and starting, ready, then offline.
         let mut reads = 0;
-        let client = OrbitFleetClient::new(MockGateway::new(move |request| {
+        let client = OrbitFleetClient::new(MockHub::new(move |request| {
             assert_eq!(
                 request,
-                GatewayRequest::get("/nodes")
+                HubRequest::get("/nodes")
                     .at_root()
                     .with_query("limit", "200")
             );
@@ -2198,10 +2245,10 @@ mod tests {
             (DeviceAccess::Read, "read"),
             (DeviceAccess::Operate, "operate"),
         ] {
-            let client = OrbitFleetClient::new(MockGateway::new(move |request| {
+            let client = OrbitFleetClient::new(MockHub::new(move |request| {
                 assert_eq!(
                     request,
-                    GatewayRequest::post("/nodes/mini/devices/token")
+                    HubRequest::post("/nodes/mini/devices/token")
                         .at_root()
                         .with_query("scope", scope)
                 );
@@ -2217,7 +2264,7 @@ mod tests {
         }
         // The Screen port, and any path, is no device relay.
         for url in ["http://10.44.0.9:3780", "http://10.44.0.9:3790/proxy"] {
-            let client = OrbitFleetClient::new(MockGateway::new(move |_| {
+            let client = OrbitFleetClient::new(MockHub::new(move |_| {
                 answer(
                     200,
                     serde_json::json!({"data": {"token": "synthetic", "expires_at": 1766000060, "url": url}}),
@@ -2247,7 +2294,7 @@ mod tests {
             (409, "node.offline", DeviceGrantError::Offline),
             (503, "busy", DeviceGrantError::Retry),
         ] {
-            let client = OrbitFleetClient::new(MockGateway::new(move |_| refusal(status, code)));
+            let client = OrbitFleetClient::new(MockHub::new(move |_| refusal(status, code)));
             assert_eq!(
                 client
                     .node_device_token("mini", DeviceAccess::Operate)
@@ -2260,10 +2307,10 @@ mod tests {
 
     #[tokio::test]
     async fn devices_switch_changes_alone_and_reads_the_new_record() {
-        let client = OrbitFleetClient::new(MockGateway::new(|request| {
+        let client = OrbitFleetClient::new(MockHub::new(|request| {
             assert_eq!(
                 request,
-                GatewayRequest::patch("/nodes/mini/settings")
+                HubRequest::patch("/nodes/mini/settings")
                     .at_root()
                     .with_body(r#"{"devices":true}"#)
             );
@@ -2284,6 +2331,41 @@ mod tests {
             .await
             .unwrap();
         assert!(node.devices_enabled && !node.remote_control_enabled);
+    }
+
+    #[tokio::test]
+    async fn devices_tools_and_reachability_come_from_hub_records() {
+        let client = OrbitFleetClient::new(MockHub::new(|request| {
+            if request.path == "/nodes" {
+                return rows(serde_json::json!([
+                    {"name": "seen", "host": "a", "last_seen": "2026-12-26T09:00:00Z",
+                     "agent": {"state": "online", "since": null}},
+                    {"name": "away", "host": "b", "last_seen": null,
+                     "agent": {"state": "offline", "since": "2026-12-26T08:00:00Z"}},
+                    {"name": "operator", "host": "c", "agent": {"state": "agentless", "since": null}}
+                ]));
+            }
+            assert_eq!(
+                request,
+                HubRequest::get("/tools")
+                    .at_root()
+                    .with_query("node", "mini")
+            );
+            rows(serde_json::json!([
+                {"id": 1, "manager": "npm", "package": "agent-device", "status": "failed",
+                 "installed_version": null, "error_code": "tool.manager_failed"}
+            ]))
+        }));
+        let nodes = client.list_nodes(None).await.unwrap().registry_nodes;
+        assert_eq!(nodes[0].last_seen.as_deref(), Some("2026-12-26T09:00:00Z"));
+        assert_eq!(nodes[1].last_seen.as_deref(), Some("2026-12-26T08:00:00Z"));
+        assert_eq!(
+            nodes.iter().map(|node| node.managed).collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        let tools = client.node_tools("mini").await.unwrap();
+        assert_eq!(tools[0].package, "agent-device");
+        assert_eq!(tools[0].error_code.as_deref(), Some("tool.manager_failed"));
     }
 
     #[tokio::test]
@@ -2345,10 +2427,10 @@ mod tests {
                 "hub_http_503",
             ),
         ] {
-            let client = OrbitFleetClient::new(MockGateway::new(move |request| {
+            let client = OrbitFleetClient::new(MockHub::new(move |request| {
                 assert_eq!(
                     request,
-                    GatewayRequest::post("/instances/12/remote-control/token").at_root()
+                    HubRequest::post("/instances/12/remote-control/token").at_root()
                 );
                 refusal(status, code)
             }));
@@ -2363,8 +2445,8 @@ mod tests {
             // The Hub's body (here its code as the message) never reaches the reason.
             assert!(!refused.to_string().contains(code), "{refused}");
         }
-        let unreachable = OrbitFleetClient::new(MockGateway::new(|_| {
-            Err(GatewayError::Network("synthetic outage".to_owned()))
+        let unreachable = OrbitFleetClient::new(MockHub::new(|_| {
+            Err(HubError::Network("synthetic outage".to_owned()))
         }));
         let refused = unreachable.remote_control_token(12).await.unwrap_err();
         assert_eq!(
@@ -2382,26 +2464,27 @@ mod tests {
                 "id": 7, "name": "main", "status": status, "power": power, "conn": conn
             })
         };
-        let station = serde_json::json!({"environment_id": "env-7", "url": "http://10.0.0.1:3800"});
+        let conn_server =
+            serde_json::json!({"environment_id": "env-7", "url": "http://10.0.0.1:3800"});
         let cases = [
             (
-                row("active", "awake", station.clone()),
+                row("active", "awake", conn_server.clone()),
                 OrbitInstanceAvailability::Awake,
                 true,
             ),
             (
-                row("active", "asleep", station.clone()),
+                row("active", "asleep", conn_server.clone()),
                 OrbitInstanceAvailability::Sleeping,
                 true,
             ),
             (
-                row("archived", "awake", station),
+                row("archived", "awake", conn_server),
                 OrbitInstanceAvailability::Unavailable,
                 false,
             ),
             (
                 row("active", "awake", Value::Null),
-                OrbitInstanceAvailability::NoStation,
+                OrbitInstanceAvailability::NoConnServer,
                 false,
             ),
             (
@@ -2410,7 +2493,7 @@ mod tests {
                     "awake",
                     serde_json::json!({"environment_id": "env-7", "url": "not a url"}),
                 ),
-                OrbitInstanceAvailability::NoStation,
+                OrbitInstanceAvailability::NoConnServer,
                 false,
             ),
         ];
@@ -2453,17 +2536,15 @@ mod tests {
     }
 
     /// Every request a wake sends, recorded with the URL the allowlist resolves it to.
-    type Sent = Arc<Mutex<Vec<(GatewayRequest, String)>>>;
+    type Sent = Arc<Mutex<Vec<(HubRequest, String)>>>;
 
-    /// A Gateway that records each request and answers from `answers` in order.
-    fn wake_gateway(
-        answers: Vec<Result<GatewayResponse, GatewayError>>,
-    ) -> (Arc<MockGateway>, Sent) {
+    /// A Hub that records each request and answers from `answers` in order.
+    fn wake_hub(answers: Vec<Result<HubResponse, HubError>>) -> (Arc<MockHub>, Sent) {
         let sent: Sent = Arc::default();
         let log = Arc::clone(&sent);
         let mut answers = answers.into_iter();
-        let transport = MockGateway::new(move |request| {
-            let url = super::super::gateway::checked_url(&request)
+        let transport = MockHub::new(move |request| {
+            let url = super::super::hub::checked_url(&request)
                 .expect("the allowlist admits every request a wake sends")
                 .to_string();
             log.lock().unwrap().push((request, url));
@@ -2474,8 +2555,8 @@ mod tests {
         (transport, sent)
     }
 
-    fn answer(status: u16, body: serde_json::Value) -> Result<GatewayResponse, GatewayError> {
-        Ok(GatewayResponse {
+    fn answer(status: u16, body: serde_json::Value) -> Result<HubResponse, HubError> {
+        Ok(HubResponse {
             status,
             body: body.to_string(),
         })
@@ -2483,7 +2564,7 @@ mod tests {
 
     const WAKE_ID: &str = "9e0ca5d8-da15-4f2c-a30a-5e11629c94ec";
 
-    /// The Gateway's running `instance.wake` Operation (`OperationEnvelope`), with `extra` merged in.
+    /// The Hub's running `instance.wake` Operation (`OperationEnvelope`), with `extra` merged in.
     fn wake_operation(status: &str, extra: serde_json::Value) -> serde_json::Value {
         let mut data = serde_json::json!({
             "id": WAKE_ID, "node": "dev", "kind": "instance.wake",
@@ -2501,7 +2582,7 @@ mod tests {
     #[tokio::test]
     async fn wake_posts_once_to_the_instance_and_returns_the_operation_id() {
         for status in [202, 200] {
-            let (transport, sent) = wake_gateway(vec![answer(
+            let (transport, sent) = wake_hub(vec![answer(
                 status,
                 wake_operation("running", serde_json::json!({})),
             )]);
@@ -2523,20 +2604,13 @@ mod tests {
                     request.idempotency_key.as_deref(),
                     request.query.is_empty(),
                 ),
-                (
-                    crate::gateway::GatewayMethod::Post,
-                    true,
-                    None,
-                    None,
-                    None,
-                    true
-                ),
+                (crate::hub::HubMethod::Post, true, None, None, None, true),
                 "no body, default timeout, no idempotency key, no query"
             );
         }
     }
 
-    /// Older and newer Gateways answer more or fewer Operation fields, and states this Conn reads
+    /// Older and newer Hubs answer more or fewer Operation fields, and states this Conn reads
     /// as their own (`waiting`, `interrupted`); a wake still starts.
     #[tokio::test]
     async fn wake_reads_tolerant_operation_answers() {
@@ -2554,7 +2628,7 @@ mod tests {
             ),
         ];
         for body in cases {
-            let (transport, sent) = wake_gateway(vec![answer(202, body.clone())]);
+            let (transport, sent) = wake_hub(vec![answer(202, body.clone())]);
             let id = OrbitFleetClient::new(transport).wake_instance(42).await;
             assert_eq!(id.ok().flatten().as_deref(), Some(WAKE_ID), "{body}");
             assert_eq!(sent.lock().unwrap().len(), 1, "{body}");
@@ -2571,10 +2645,10 @@ mod tests {
                 serde_json::json!({"error": {"code": code, "message": format!("{code} message")}}),
             )
         };
-        let cases: Vec<(Result<GatewayResponse, GatewayError>, ProfileError)> = vec![
+        let cases: Vec<(Result<HubResponse, HubError>, ProfileError)> = vec![
             (
                 refusal(403, "node_access.required"),
-                ProfileError::Gateway {
+                ProfileError::Hub {
                     code: "node_access.required".to_owned(),
                     message: "node_access.required message".to_owned(),
                     status: 403,
@@ -2582,7 +2656,7 @@ mod tests {
             ),
             (
                 refusal(404, "not_found"),
-                ProfileError::Gateway {
+                ProfileError::Hub {
                     code: "not_found".to_owned(),
                     message: "not_found message".to_owned(),
                     status: 404,
@@ -2590,7 +2664,7 @@ mod tests {
             ),
             (
                 refusal(409, "instance.lifecycle_busy"),
-                ProfileError::Gateway {
+                ProfileError::Hub {
                     code: "instance.lifecycle_busy".to_owned(),
                     message: "instance.lifecycle_busy message".to_owned(),
                     status: 409,
@@ -2598,7 +2672,7 @@ mod tests {
             ),
             (
                 refusal(409, "instance.some_future_code"),
-                ProfileError::Gateway {
+                ProfileError::Hub {
                     code: "instance.some_future_code".to_owned(),
                     message: "instance.some_future_code message".to_owned(),
                     status: 409,
@@ -2606,26 +2680,26 @@ mod tests {
             ),
             (
                 refusal(422, "validation.failed"),
-                ProfileError::Gateway {
+                ProfileError::Hub {
                     code: "validation.failed".to_owned(),
                     message: "validation.failed message".to_owned(),
                     status: 422,
                 },
             ),
             (
-                Ok(GatewayResponse {
+                Ok(HubResponse {
                     status: 500,
                     body: "<html>upstream</html>".to_owned(),
                 }),
-                ProfileError::Gateway {
+                ProfileError::Hub {
                     code: "gateway.request_failed".to_owned(),
-                    message: "The Orbit Gateway answered 500.".to_owned(),
+                    message: "The Orbit Hub answered 500.".to_owned(),
                     status: 500,
                 },
             ),
             (
                 refusal(503, "gateway.unavailable"),
-                ProfileError::Gateway {
+                ProfileError::Hub {
                     code: "gateway.unavailable".to_owned(),
                     message: "gateway.unavailable message".to_owned(),
                     status: 503,
@@ -2653,7 +2727,7 @@ mod tests {
                 },
             ),
             (
-                Ok(GatewayResponse {
+                Ok(HubResponse {
                     status: 202,
                     body: "not json".to_owned(),
                 }),
@@ -2662,12 +2736,12 @@ mod tests {
                 },
             ),
             (
-                Err(GatewayError::Timeout),
-                ProfileError::Unreachable(GatewayError::Timeout.to_string()),
+                Err(HubError::Timeout),
+                ProfileError::Unreachable(HubError::Timeout.to_string()),
             ),
         ];
         for (reply, expected) in cases {
-            let (transport, sent) = wake_gateway(vec![reply]);
+            let (transport, sent) = wake_hub(vec![reply]);
             let client = OrbitFleetClient::new(transport);
             assert_eq!(
                 client.wake_instance(42).await.unwrap_err(),
@@ -2687,7 +2761,7 @@ mod tests {
     async fn wake_and_wait_follows_the_operation_until_it_ends() {
         let finished =
             |status: &str, extra: serde_json::Value| answer(200, wake_operation(status, extra));
-        let (transport, sent) = wake_gateway(vec![
+        let (transport, sent) = wake_hub(vec![
             answer(202, wake_operation("queued", serde_json::json!({}))),
             finished("running", serde_json::json!({"progress": []})),
             finished(
@@ -2715,7 +2789,7 @@ mod tests {
             ]
         );
 
-        let (transport, _) = wake_gateway(vec![
+        let (transport, _) = wake_hub(vec![
             answer(202, wake_operation("running", serde_json::json!({}))),
             finished(
                 "failed",
@@ -2727,7 +2801,7 @@ mod tests {
                 .wake_and_wait_instance(42)
                 .await
                 .unwrap_err(),
-            ProfileError::Gateway {
+            ProfileError::Hub {
                 code: "instance.release_unavailable".to_owned(),
                 message: "asleep".to_owned(),
                 status: 500,
@@ -2756,7 +2830,7 @@ mod tests {
             instance_wake::decode(status, body.to_string().as_bytes()),
             Ok(Reply::Answer(_))
         ));
-        let (transport, sent) = wake_gateway(vec![answer(status, body.clone())]);
+        let (transport, sent) = wake_hub(vec![answer(status, body.clone())]);
         let id = OrbitFleetClient::new(transport).wake_instance(12).await;
         assert_eq!(id.ok().flatten().as_deref(), body["data"]["id"].as_str());
         assert_eq!(
@@ -2779,13 +2853,13 @@ mod tests {
                 ),
                 "{case} is documented"
             );
-            let (transport, sent) = wake_gateway(vec![answer(status, body.clone())]);
+            let (transport, sent) = wake_hub(vec![answer(status, body.clone())]);
             assert_eq!(
                 OrbitFleetClient::new(transport)
                     .wake_instance(12)
                     .await
                     .unwrap_err(),
-                ProfileError::Gateway {
+                ProfileError::Hub {
                     code: body["error"]["code"].as_str().unwrap().to_owned(),
                     message: body["error"]["message"].as_str().unwrap().to_owned(),
                     status,

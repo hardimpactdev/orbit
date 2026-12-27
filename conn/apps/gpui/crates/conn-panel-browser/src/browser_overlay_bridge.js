@@ -62,7 +62,7 @@
   // Vault credentials never enter this script: the CEF host inserts them itself (its atomic
   // `FillCredential`), checking the document and origin where the value goes in.
 
-  // ── Inline Vault login suggestions (port of T3's `credentialInline.ts` watcher) ─
+  // ── Inline Vault login suggestions (port of upstream's `credentialInline.ts` watcher) ─
   // The page reports only the kind of the focused sign-in field and its rectangle. Account
   // labels, usernames and values never enter the page: Conn draws the picker itself.
   function startCredentialInlineWatcher() {
@@ -120,7 +120,7 @@
       if (r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) return null;
       return { field, page: pageFields(), x: r.x, y: r.y, width: r.width, height: r.height, viewportWidth: innerWidth, viewportHeight: innerHeight };
     };
-    // Which sign-in fields the page shows, so one pick fills them like T3's `fieldsToFill`.
+    // Which sign-in fields the page shows, so one pick fills them like upstream's `fieldsToFill`.
     // Booleans only.
     const pageFields = () => {
       const page = { username: false, password: false, otp: false };

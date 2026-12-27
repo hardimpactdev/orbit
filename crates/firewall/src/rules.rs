@@ -1,12 +1,12 @@
 //! Orbit's operator rules: one allow or deny by port, protocol and source, its checks, its order on the node, and the
 //! table rules it renders as.
 //!
-//! A rule's identity on a node is its port, protocol and source (ADR 0245). The Gateway sends sources in canonical form;
+//! A rule's identity on a node is its port, protocol and source (ADR 0245). The Hub sends sources in canonical form;
 //! the agent refuses any other form rather than guess. The order is `FirewallRuleOrder`: by id, each rule placed above
 //! the first earlier rule that overlaps it and is broader, so one address sits above a CIDR above anywhere, allow or
 //! deny alike.
 //!
-//! Ported from the PHP Gateway's `FirewallPort`, `FirewallSource` and `FirewallRuleOrder`, and the old Rust Gateway's
+//! Ported from the PHP Hub's `FirewallPort`, `FirewallSource` and `FirewallRuleOrder`, and the old Rust Hub's
 //! `firewall_policy.rs` (`order`, `contains`, `overlap`, `operator_input`, `operator_forward`).
 
 use std::net::IpAddr;

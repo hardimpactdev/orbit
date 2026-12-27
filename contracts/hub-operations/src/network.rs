@@ -185,7 +185,7 @@ pub struct DnsProbeObservation {
     #[serde(default)]
     pub outcome: Option<DnsProbeOutcome>,
     /// The answered IPv4 addresses, sorted; null unless `outcome` is `resolved`. For the private probe this is the
-    /// Node's active private destination for its Gateway.
+    /// Node's active private destination for its Hub.
     #[serde(default)]
     pub addresses: Option<Vec<String>>,
     /// UTC time the query was sent (RFC 3339).

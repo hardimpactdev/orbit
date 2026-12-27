@@ -121,7 +121,7 @@ async fn forbid_two_active_hubs() {
 }
 
 /// Hub `src` (10.44.0.1, with `vpn` and `dns`), role-free `dst` (10.44.0.5) and peer `peer` (10.44.0.6), all online on
-/// one Technician version, with a converged VPN.
+/// one Orbit Agent version, with a converged VPN.
 async fn fleet(agent: &Agent) {
     online(
         agent,
@@ -283,7 +283,7 @@ async fn moves_the_hub_with_one_active_holder_and_keeps_dns_and_the_broker(app: 
     );
 }
 
-/// An operator device (a Mac or a Conn device) with a WireGuard key is a hub peer that runs no Technician: Orbit cannot
+/// An operator device (a Mac or a Conn device) with a WireGuard key is a hub peer that runs no Orbit Agent: Orbit cannot
 /// restage it, so the move is refused until it leaves the hub. One without a key is no hub peer and blocks nothing.
 #[laravel::test(app = app::<OK>)]
 async fn unmanaged_hub_peers_refuse_the_move_before_anything_changes(app: Application) {
@@ -377,7 +377,7 @@ async fn admission_refuses_an_unsafe_move_before_anything_changes(app: Applicati
         assert_eq!(role("src", "vpn").await.as_deref(), Some("active"));
     };
 
-    // A peer on another Technician version.
+    // A peer on another Orbit Agent version.
     crate::presence::test_seen("peer", "0.0.9", Utc::now())
         .await
         .unwrap();

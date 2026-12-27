@@ -34,9 +34,16 @@ SOURCES = {
         '#[cfg(test)]\nmod tests {\n    fn t() { route.get("fake:route", "/x", f); }\n}\n'),
     "crates/ext-conn/src/lib.rs": "use orbit_hub_shared_operations::conn_me;\napi.defined(&conn_me::OPERATION, me);\n",
     "crates/ext-probe/src/lib.rs": 'api.get("probe:ping", "/probe/ping", ping);\n',
+    # One Rust test calls each documented route. The synthetic trees below change or replace these calls.
+    "crates/hub/src/api/tests.rs": (
+        '#[test]\nasync fn routes_answer(app: Application) {\n    app.get("/health").await;\n'
+        '    call(&s, Method::GET, "/api/v1/nodes", None).await;\n'
+        '    call(&s, Method::DELETE, "/api/v1/nodes/beast", None).await;\n'
+        '    call(&s, Method::GET, "/api/v1/conn/me", None).await;\n'
+        '    call(&s, Method::GET, "/api/v1/servers/pg", None).await;\n}\n'),
 }
 DATA = {
-    "schema": "orbit-gateway-inventory-data/1",
+    "schema": "orbit-hub-inventory-data/1",
     "open_admission": {"hub-health": "probe"},
     "non_api": {"hub-health": "probe"},
     "test_probes": {"probe": "test only"},
@@ -57,7 +64,7 @@ def route(op_id, method, path, **extra):
     return base
 
 
-CATALOGUE = {"schema": "orbit-gateway-routes/1", "routes": [
+CATALOGUE = {"schema": "orbit-hub-routes/1", "routes": [
     route("hub-health", "GET", "/health", tool=False, admission="open"),
     route("node-list", "GET", "/api/v1/nodes", access="collection"),
     route("node-destroy", "DELETE", "/api/v1/nodes/{node}",
@@ -66,11 +73,6 @@ CATALOGUE = {"schema": "orbit-gateway-routes/1", "routes": [
     route("server-show", "GET", "/api/v1/servers/{server}"),
     route("probe-ping", "GET", "/api/v1/probe/ping", extension="probe", test_only=True),
 ]}
-
-
-def fake_swamp(root, ops, problems):
-    return {"declared": {o["id"]: "swamp/proof/x.cases.yaml" for o in ops},
-            "exercised": {o["id"]: ["swamp/proof/x.cases.yaml"] for o in ops}}
 
 
 class Tree:
@@ -109,7 +111,7 @@ class Tree:
     def build(self, catalogue=True, require_callers=False):
         self.write()
         return inv.build(self.root, self.root / "docs/openapi.json",
-                         self.root / "catalogue.json" if catalogue else None, require_callers, swamp=fake_swamp)
+                         self.root / "catalogue.json" if catalogue else None, require_callers)
 
 
 class Inventory(unittest.TestCase):
@@ -130,7 +132,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual(ops["hub-health"]["class"], "non-api")
         self.assertEqual(ops["conn-me"]["producer"], {"crate": "ext-conn", "source": "crates/ext-conn/src/lib.rs:2",
                                                       "kind": "extension", "extension": "conn"})
-        self.assertEqual(ops["conn-me"]["contract"]["owner"], "orbit:gateway-operations")
+        self.assertEqual(ops["conn-me"]["contract"]["owner"], "orbit:hub-shared-operations")
         self.assertEqual(ops["conn-me"]["contract"]["consumers"], ["conn-hub-api:contract"])
         self.assertEqual(ops["conn-me"]["evidence"]["fixtures"], ["contracts/conn-me.json"])
         self.assertEqual(ops["node-destroy"]["producer"]["source"], "crates/hub-nodes/src/api/nodes.rs:3")
@@ -149,13 +151,15 @@ class Inventory(unittest.TestCase):
                                                                    "x-orbit-http-only": False}}
         t.sources["crates/hub-instances/src/api/instances.rs"] = (
             "use orbit_hub_operations::instance_resolve;\napi.defined(&instance_resolve::OPERATION, resolve);\n")
+        t.sources["crates/hub/src/api/resolve_tests.rs"] = (
+            '#[test] async fn resolves() { app.get("/api/v1/instances/resolve?path=x").await; }\n')
         t.sources["contracts/hub-operations/src/instance_resolve.rs"] = 'operation_id: "instance-resolve",\n'
         inventory, problems = t.build(catalogue=False)
         self.assertEqual(problems, [])
         ops = {o["id"]: o for o in inventory["operations"]}
         self.assertEqual(ops["instance-resolve"]["contract"]["owner"], "orbit:hub-operations")
         self.assertEqual(ops["instance-resolve"]["producer"]["source"], "crates/hub-instances/src/api/instances.rs:2")
-        self.assertEqual(ops["conn-me"]["contract"]["owner"], "orbit:gateway-operations")
+        self.assertEqual(ops["conn-me"]["contract"]["owner"], "orbit:hub-shared-operations")
         self.assertEqual(inventory["counts"]["defined_in_rust"], 2)
         t.operations_txt = t.operations_txt.replace("unsupported pad-00 # no caller\n", "contract instance-resolve\n")
         t.history = [h for h in t.history if h != "pad-00"] + ["instance-resolve"]
@@ -282,7 +286,7 @@ class Inventory(unittest.TestCase):
         "    assert {o['id'] for o in document['operations']} >= {'conn-me'}\n"
         "    assert any(h['id'] == 'old-gap' and h['gap'] for h in document['historical'])\n"
         "    return [\n"
-        "        call(id='conn-me', path='/api/v1/conn/me', source='conn/x.rs:1', kind='gateway-request',\n"
+        "        call(id='conn-me', path='/api/v1/conn/me', source='conn/x.rs:1', kind='hub-request',\n"
         "             status='supported', fixture='contracts/conn-me.json'),\n"
         "        call(id='conn-me', path='/api/v1/conn/me', source='conn/gateway.rs:9', kind='allowlist',\n"
         "             status='supported', client='conn-orbit allowlist'),\n"
@@ -293,7 +297,7 @@ class Inventory(unittest.TestCase):
         "        call(id='old-gap', path='/api/v1/old-gap', source='conn/caller.rs:2', kind='literal',\n"
         "             status='retirement-candidate', client='conn-server',\n"
         "             retirement={'owner': 'conn-server', 'caller': 'conn/caller.rs'}),\n"
-        "        call(id=None, path='/api/v1/conn/panels', source='conn/panels.rs:4', kind='gateway-request',\n"
+        "        call(id=None, path='/api/v1/conn/panels', source='conn/panels.rs:4', kind='hub-request',\n"
         "             status='test-only', retirement={'owner': 'Conn', 'reason': 'only its own tests call it'}),\n"
         "        call(id=None, path='/api/v1/conn/me/beacon', method='PUT', source='conn/ios/B.swift:5',\n"
         "             kind='relative', status='deferred', client='iPhone',\n"
@@ -314,7 +318,7 @@ class Inventory(unittest.TestCase):
         shipped, arm = ops["conn-me"]["callers"]
         self.assertEqual((shipped["use"], shipped["product"], shipped["status"], shipped["scope"], shipped["fixture"],
                           shipped["kind"], shipped["contract_owner"], shipped["source"]),
-                         ("shipped", "conn", "supported", "hub", "contracts/conn-me.json", "gateway-request", "Orbit",
+                         ("shipped", "conn", "supported", "hub", "contracts/conn-me.json", "hub-request", "Orbit",
                           "conn/x.rs:1"))
         self.assertEqual(arm["use"], "declared")
         # conn-me: a shipped Conn call; node-list: only an allowlist arm; node-destroy: Orbit's agent, local scope.
@@ -351,7 +355,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual((k["no_in_tree_client_ids"], k["no_in_tree_client_mcp"]), (2, 1))
         lines = inv.summary_lines(inventory)
         self.assertIn("   callers (not measured: a static source scan; no live telemetry): 2 served ids called from "
-                      "shipped code: Conn 1, Orbit's own clients 1 (1 on a nested fleet's local Gateway); declared only "
+                      "shipped code: Conn 1, Orbit's own clients 1 (1 on a nested fleet's local Hub); declared only "
                       "(a generated client or an allowlist arm, no call site) 1; test-only 0; conn-orbit allowlist arms 2",
                       lines)
         self.assertIn("   test-only GET /api/v1/conn/panels (no id): conn-orbit at conn/panels.rs:4; owner Conn", lines)
@@ -365,13 +369,13 @@ class Inventory(unittest.TestCase):
             "    call = dict(method='GET', client='conn-orbit', source='conn/x.rs:1', problems=[])\n"
             "    return [dict(call, id='old-unused', path='/api/v1/old-unused'),\n"
             "            dict(call, id='nope', path='/api/v1/nope'),\n"
-            "            dict(call, id=None, path='/api/v1/new', problems=['undocumented Gateway call'])]\n")
+            "            dict(call, id=None, path='/api/v1/new', problems=['undocumented Hub call'])]\n")
         inventory, problems = self.tree.build()
         self.assertEqual(problems, [
             "caller conn-orbit GET /api/v1/old-unused at conn/x.rs:1: calls unsupported old-unused, "
             "which operations.txt does not mark GAP",
             "caller conn-orbit GET /api/v1/nope at conn/x.rs:1: calls nope, which the inventory does not know",
-            "caller conn-orbit GET /api/v1/new at conn/x.rs:1: undocumented Gateway call",
+            "caller conn-orbit GET /api/v1/new at conn/x.rs:1: undocumented Hub call",
         ])
         # A failing call is not counted as a use, and a module without `inventory()` has no classified non-calls.
         self.assertEqual(inventory["unserved_calls"], [])
@@ -408,38 +412,395 @@ class Inventory(unittest.TestCase):
     def test_cli_exit_codes_and_report(self):
         self.tree.write()
         root = str(self.tree.root)
-        build = inv.build
-        inv.build = lambda *a: build(*a, swamp=fake_swamp)
-        try:
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                self.assertEqual(inv.main(["check", "--root", root, "--catalogue", f"{root}/catalogue.json"]), 0)
-            self.assertIn("inventory: 5 documented operations over 5 paths (4 API, 1 non-API), 1 from extensions",
-                          out.getvalue())
-            report = Path(root) / "report.json"
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(inv.main(["report", "--root", root, "--catalogue", f"{root}/catalogue.json",
-                                           "--json", str(report)]), 0)
-            self.assertEqual(json.loads(report.read_text())["schema"], inv.INVENTORY_SCHEMA)
-            catalogue = json.loads((Path(root) / "catalogue.json").read_text())
-            catalogue["routes"] = [r for r in catalogue["routes"] if r["id"] != "conn-me"]
-            (Path(root) / "catalogue.json").write_text(json.dumps(catalogue))
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                self.assertEqual(inv.main(["check", "--root", root, "--catalogue", f"{root}/catalogue.json"]), 1)
-            self.assertEqual([line for line in out.getvalue().splitlines() if line.startswith("FAIL")],
-                             ["FAIL documented but not registered: GET /api/v1/conn/me (conn-me)"])
-            (Path(root) / "catalogue.json").write_text("{")
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(inv.main(["check", "--root", root, "--catalogue", f"{root}/catalogue.json"]), 2)
-            self.assertIn("ERROR cannot read", err.getvalue())
-        finally:
-            inv.build = build
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(inv.main(["check", "--root", root, "--catalogue", f"{root}/catalogue.json"]), 0)
+        self.assertIn("inventory: 5 documented operations over 5 paths (4 API, 1 non-API), 1 from extensions",
+                      out.getvalue())
+        report = Path(root) / "report.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(inv.main(["report", "--root", root, "--catalogue", f"{root}/catalogue.json",
+                                       "--json", str(report)]), 0)
+        self.assertEqual(json.loads(report.read_text())["schema"], inv.INVENTORY_SCHEMA)
+        catalogue = json.loads((Path(root) / "catalogue.json").read_text())
+        catalogue["routes"] = [r for r in catalogue["routes"] if r["id"] != "conn-me"]
+        (Path(root) / "catalogue.json").write_text(json.dumps(catalogue))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(inv.main(["check", "--root", root, "--catalogue", f"{root}/catalogue.json"]), 1)
+        self.assertEqual([line for line in out.getvalue().splitlines() if line.startswith("FAIL")],
+                         ["FAIL documented but not registered: GET /api/v1/conn/me (conn-me)"])
+        (Path(root) / "catalogue.json").write_text("{")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(inv.main(["check", "--root", root, "--catalogue", f"{root}/catalogue.json"]), 2)
+        self.assertIn("ERROR cannot read", err.getvalue())
+
+
+class RouteTests(unittest.TestCase):
+    """Each documented operation needs a Rust test that sends its method and path, or an `untested_routes` reason."""
+
+    TESTS = "crates/hub/src/api/tests.rs"
+    DESTROY = '    call(&s, Method::DELETE, "/api/v1/nodes/beast", None).await;\n'
+    MISSING = "no Rust test calls DELETE /api/v1/nodes/{node} (node-destroy): "
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def tree(self, sources=(), untested=None):
+        """The synthetic tree without its node-destroy test, plus `sources`."""
+        tree = Tree(tempfile.mkdtemp(dir=self.tmp.name))
+        tree.sources[self.TESTS] = tree.sources[self.TESTS].replace(self.DESTROY, "")
+        for path, text in dict(sources).items():
+            tree.sources[path] = tree.sources.get(path, "") + text
+        tree.data["untested_routes"] = untested or {}
+        return tree
+
+    def assert_covered(self, sources):
+        inventory, problems = self.tree(sources).build(catalogue=False)
+        self.assertEqual(problems, [])
+        self.assertEqual(inventory["counts"]["route_tested"], inventory["counts"]["documented"])
+
+    def assert_missing(self, sources):
+        problems = self.tree(sources).build(catalogue=False)[1]
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith(self.MISSING), problems)
+
+    def test_each_request_form_covers_its_route(self):
+        forms = {
+            "call": 'call(&s, Method::DELETE, "/api/v1/nodes/beast", None).await;',
+            "call_raw": 'testing::call_raw(&s, Method::DELETE, "/api/v1/nodes/beast", "{").await;',
+            "fluent": 's.app\n        .delete("/api/v1/nodes/beast").await;',
+            "fluent request": 'app.request(Method::DELETE, "/api/v1/nodes/beast?force=1").await;',
+            "builder": 'let r = Request::builder().method(Method::DELETE).header("a", "b").uri("/api/v1/nodes/beast");',
+            "format!": 'call(&s, Method::DELETE, &format!("/api/v1/nodes/{name}"), None).await;',
+            "format! arguments": 'call(&s, Method::DELETE, &format!("{}/{}", "/api/v1/nodes", node.name), None).await;',
+            "const": 'const NODES: &str = "/api/v1/nodes";\n'
+                     'let path = format!("{NODES}/{id}");\ncall(&s, Method::DELETE, &path, None).await;',
+            "loop over suffixes": 'for suffix in ["", "/beast"] {\n'
+                                  'call(&s, Method::DELETE, &format!("/api/v1/nodes{suffix}"), None).await;\n}',
+            "loop over requests": 'let cases = [(Method::GET, "/api/v1/nodes"), (Method::DELETE, "/api/v1/nodes/beast")];\n'
+                                  'for (method, path) in cases {\napp.request(method, path).await;\n}',
+            "closure": 'let send = async |method: Method, path: String| { app.request(method, path).await };\n'
+                       'send(Method::DELETE, format!("/api/v1/nodes/{id}")).await;',
+        }
+        for form, body in forms.items():
+            with self.subTest(form):
+                self.assert_covered({self.TESTS: f"#[test] async fn destroys(app: Application) {{\n{body}\n}}\n"})
+
+    def test_a_helper_binds_its_parameters_at_each_call(self):
+        """One level of helper: its method, its path, or a part of the path comes from the caller."""
+        helpers = {
+            "method and path": ('async fn send(app: &Application, method: Method, uri: &str) { app.request(method, uri).await }',
+                                'send(&app, Method::DELETE, "/api/v1/nodes/beast").await;'),
+            "path": ('async fn remove(s: &TestState, uri: &str) { call(s, Method::DELETE, uri, None).await }',
+                     'remove(&s, &format!("/api/v1/nodes/{node}")).await;'),
+            "suffix": ('async fn remove(s: &S, rest: &str) { call(s, Method::DELETE, &format!("/api/v1/{rest}"), None).await }',
+                       'remove(&s, "nodes/beast").await;'),
+            "path builder": ('fn node(name: &str) -> String { let n = name; format!("/api/v1/nodes/{n}") }',
+                             'call(&s, Method::DELETE, &node("beast"), None).await;'),
+        }
+        for name, (helper, use) in helpers.items():
+            with self.subTest(name):
+                self.assert_covered({self.TESTS: f"{helper}\n#[test] async fn destroys() {{ {use} }}\n"})
+        with self.subTest("a helper in a parent test module"):
+            self.assert_covered({self.TESTS: f"mod nodes;\npub {helpers['path'][0]}\n",
+                                 "crates/hub/src/api/tests/nodes.rs": f"use super::*;\n#[test] async fn t() {{ {helpers['path'][1]} }}\n"})
+        with self.subTest("a helper that nothing calls"):
+            self.assert_missing({self.TESTS: helpers["path"][0] + "\n"})
+
+    def assert_tested(self, sources, expected, extra):
+        """Which of the node routes `extra` adds, and node-destroy, the tests in `sources` cover."""
+        tree = self.tree(sources)
+        for op_id, (method, path) in extra.items():
+            tree.document["paths"].setdefault(f"/api/v1{path}", {})[method] = {"operationId": op_id}
+            tree.sources["crates/hub-core/src/api/extra.rs"] = tree.sources.get("crates/hub-core/src/api/extra.rs", "") + (
+                f'route.{method}("{op_id.replace("-", ":")}", "{path}", handler);\n')
+        inventory, _ = tree.build(catalogue=False)
+        tested = {o["id"] for o in inventory["operations"] if o["evidence"]["route_test"]}
+        self.assertEqual(tested & {"node-destroy", *extra}, set(expected))
+
+    def test_a_method_is_not_the_free_helper_of_the_same_name(self):
+        helper = 'async fn request(s: &TestState, path: &str) { call(s, Method::DELETE, path, None).await }\n'
+        update = {"node-update": ("put", "/nodes/{node}")}
+        put = 'app.request(Method::PUT, "/api/v1/nodes/beast").await;'
+        test = "#[test] async fn t(app: Application) {{ {} }}\n"
+        self.assert_tested({self.TESTS: helper + test.format(f'request(&s, "/api/v1/nodes").await; {put}')},
+                           ["node-update"], update)
+        self.assert_tested({self.TESTS: helper + test.format(f'request(&s, "/api/v1/nodes/beast").await; {put}')},
+                           ["node-destroy", "node-update"], update)
+
+    def test_a_helper_is_the_one_its_module_or_import_names(self):
+        """Two modules hold a `send`: only `deletes`' sends DELETE."""
+        modules = ("mod deletes {{ pub async fn send(s: &S, uri: &str) {{ call(s, Method::DELETE, uri, None).await }} }}\n"
+                   "mod reads {{ pub async fn send(s: &S, uri: &str) {{ call(s, Method::GET, uri, None).await }} }}\n"
+                   "mod reexports {{ pub use super::deletes::*; }}\n"
+                   "{use}\n#[test] async fn t() {{ {name}(&s, \"/api/v1/nodes/beast\").await; }}\n")
+        show = {"node-show": ("get", "/nodes/{node}")}
+        for use, name, expected in (
+                ("", "deletes::send", ["node-destroy"]), ("", "reads::send", ["node-show"]),
+                ("use deletes::send;", "send", ["node-destroy"]), ("use self::reads::{send};", "send", ["node-show"]),
+                ("use reads::send as read;", "read", ["node-show"]), ("use reexports::*;", "send", ["node-destroy"]),
+                ("", "send", []), ("use elsewhere::send;", "send", [])):
+            with self.subTest(use=use, name=name):
+                self.assert_tested({self.TESTS: modules.format(use=use, name=name)}, expected, show)
+
+    def test_a_method_helper_belongs_to_its_receivers_type(self):
+        source = ("struct Fixture { app: Application }\nstruct Store { rows: Vec<i64> }\n"
+                  "impl Fixture {\n    fn new() -> Self { todo!() }\n"
+                  "    async fn remove(&self, uri: &str) { self.app.delete(uri).await; }\n}\n"
+                  "impl Store {\n    async fn remove(&self, key: &str) { self.rows.clear(); }\n}\n"
+                  "#[test] async fn t(store: &Store) {{ {} }}\n")
+        source = source.replace("{{ {} }}", "{ BODY }")
+        for body, expected in (('let f = Fixture::new(); f.remove("/api/v1/nodes/beast").await;', ["node-destroy"]),
+                               ('store.remove("/api/v1/nodes/beast").await;', [])):
+            with self.subTest(body):
+                self.assert_tested({self.TESTS: source.replace("BODY", body)}, expected, {})
+
+    def test_types_of_one_name_in_two_modules_keep_their_own_methods(self):
+        """Sibling test modules each define a `Fixture` with `send`: the first sends DELETE, the second PUT."""
+        update = {"node-update": ("put", "/nodes/{node}")}
+        kinds = {
+            "a struct": ("struct Fixture { app: Application }", "impl Fixture", "&self", "self.app", "f: &Fixture"),
+            "a tuple struct": ("struct Fixture(Application);", "impl Fixture", "&self", "self.0", "f: &Fixture"),
+            "a trait on the application": ("trait Fixture { async fn send(&self, uri: &str); }",
+                                           "impl Fixture for Application", "&self", "self", "f: &Application"),
+        }
+        for kind, (item, block, receiver, app, parameter) in kinds.items():
+            module = ("mod {name} {{ use super::*;\n{item}\n{block} {{\n"
+                      "async fn send({receiver}, uri: &str) {{ {app}.{verb}(uri).await; }}\n}}\n"
+                      "#[test] async fn t({parameter}) {{ f.send(\"{path}\").await; }}\n}}\n")
+            for first, second, expected in (("/api/v1/nodes", "/api/v1/nodes/beast", ["node-update"]),
+                                            ("/api/v1/nodes/beast", "/api/v1/nodes", ["node-destroy"])):
+                with self.subTest(kind, expected=expected):
+                    self.assert_tested({self.TESTS: "use laravel::Application;\n" + "".join(
+                        module.format(name=name, verb=verb, path=path, item=item, block=block, receiver=receiver, app=app,
+                                      parameter=parameter)
+                        for name, verb, path in (("deletes", "delete", first), ("puts", "put", second)))}, expected, update)
+
+    # The Hub's own import layout: its tests re-export the support crate, which re-exports the core's test state.
+    SUPPORT = {
+        "crates/hub-core/src/lib.rs": '#[cfg(any(test, feature = "test-fixtures"))]\npub mod testing;\n',
+        "crates/hub-core/src/testing.rs": (
+            "use laravel::Application;\npub struct TestState {\n    pub app: Application,\n    state: Inject<AppState>,\n}\n"
+            "pub async fn state(app: &Application) -> TestState { todo!() }\n"),
+        "crates/hub-test-support/src/lib.rs": "pub use orbit_hub_core::testing::*;\npub mod nodes;\n",
+        "crates/hub-test-support/src/nodes.rs": (
+            "use crate::TestState;\npub async fn remove(s: &TestState) { s.app.delete(\"/api/v1/nodes/beast\").await; }\n"),
+        "crates/hub/src/main.rs": "mod api;\n",
+        "crates/hub/src/api/mod.rs": "#[cfg(test)]\npub(crate) mod tests;\n#[cfg(test)]\nmod resource_tests;\n",
+        TESTS: "pub use orbit_hub_test_support::*;\n",
+    }
+
+    def test_the_test_state_is_known_through_the_support_crates_re_exports(self):
+        show = {"node-show": ("get", "/nodes/{node}")}
+        test = "use crate::api::tests::state;\n#[test] async fn t(app: Application) {{\n    let s = state(&app).await;\n    {}\n}}\n"
+        for body, expected in (('let hub = &s.app;\n    hub.get("/api/v1/nodes/beast").await;', ["node-show"]),
+                               ('s.state.get("/api/v1/nodes/beast");', []),
+                               ("orbit_hub_test_support::nodes::remove(&s).await;", ["node-destroy"])):
+            with self.subTest(body):
+                self.assert_tested({**self.SUPPORT, "crates/hub/src/api/resource_tests.rs": test.format(body)}, expected, show)
+
+    def test_an_integration_test_is_its_own_crate(self):
+        """Two of them share `tests/support/mod.rs`, as Cargo lays it out."""
+        show = {"node-show": ("get", "/nodes/{node}")}
+        test = "mod support;\nuse support::{};\n#[test] async fn t() {{ {}(&s, \"{}\").await; }}\n"
+        self.assert_tested({
+            "crates/hub/tests/support/mod.rs": "mod requests;\npub use requests::*;\n"
+                                               "pub async fn send(s: &S, uri: &str) { call(s, Method::GET, uri, None).await; }\n",
+            "crates/hub/tests/support/requests.rs": "pub async fn remove(s: &S, uri: &str) {\n"
+                                                    "    call(s, Method::DELETE, uri, None).await;\n}\n",
+            "crates/hub/tests/documents.rs": test.format("send", "send", "/api/v1/nodes/beast"),
+            "crates/hub/tests/nodes.rs": test.format("remove", "remove", "/api/v1/nodes/beast"),
+            "crates/hub/tests/wide/main.rs": "mod local;\nuse crate::local::send;\n#[test] async fn t() { send(\"/api/v1/x\"); }\n",
+            "crates/hub/tests/wide/local.rs": "pub fn send(uri: &str) {}\n",
+        }, ["node-destroy", "node-show"], show)
+
+    def test_a_shared_support_module_keeps_each_crate_that_declares_it(self):
+        """Two integration tests share a helper that takes its route prefix from the test crate that declares it."""
+        routes = {"node-show": ("get", "/nodes/{node}"), "instance-list": ("get", "/instances"),
+                  "instance-show": ("get", "/instances/{instance}"), "instance-create": ("post", "/instances")}
+        crate = ('mod support;\nuse support::{{create, send}};\nconst ROOT: &str = "/api/v1/{}";\n'
+                 '#[test]\nasync fn t() {{ {} }}\n')
+        helpers = ('pub async fn send(s: &S, suffix: &str) { call(s, Method::GET, &format!("{ROOT}{suffix}"), None).await; }\n'
+                   "pub async fn create(s: &S) { call(s, Method::POST, ROOT, None).await; }\n")
+        layouts = {
+            "super": {"mod.rs": "use super::ROOT;\n" + helpers},
+            "crate": {"mod.rs": "use crate::ROOT;\n" + helpers},
+            "a module below": {"mod.rs": "mod requests;\npub use requests::*;\n",
+                               "requests.rs": "use super::super::ROOT;\n" + helpers},
+        }
+        for layout, files in layouts.items():
+            support = {f"crates/hub/tests/support/{name}": text for name, text in files.items()}
+            for nodes, instances, expected in (
+                    ('send(&s, "").await;', 'send(&s, "/dev").await;', ["instance-show"]),
+                    ('send(&s, "/dev").await;', 'send(&s, "").await;', ["node-show", "instance-list"]),
+                    ('send(&s, "").await;', "create(&s).await;", ["instance-create"]),
+                    # `create` is compiled into both crates, but only the nodes test calls it.
+                    ("create(&s).await;", 'send(&s, "").await;', ["instance-list"])):
+                with self.subTest(layout, nodes=nodes, instances=instances):
+                    self.assert_tested({**support, "crates/hub/tests/nodes.rs": crate.format("nodes", nodes),
+                                        "crates/hub/tests/instances.rs": crate.format("instances", instances)},
+                                       expected, routes)
+
+    def test_a_helper_keeps_its_route_under_a_re_exported_name(self):
+        """The new name is written in neither the helper's file nor the caller's, and says nothing by itself."""
+        helper = "pub async fn remove(s: &TestState) { call(s, Method::DELETE, \"/api/v1/nodes/beast\", None).await; }\n"
+        layouts = {
+            "one rename": {"mod.rs": "mod nodes;\npub use nodes::remove as remove_node;\n", "nodes.rs": helper},
+            "a rename of a rename": {"mod.rs": "mod nodes;\nmod names;\npub use names::drop_node as remove_node;\n",
+                                     "names.rs": "pub use super::nodes::{remove as drop_node};\n", "nodes.rs": helper},
+            "another function's name": {"mod.rs": "mod nodes;\nmod reads;\npub use reads::list as remove_node;\n"
+                                                  "pub use nodes::remove as unused;\n",
+                                        "reads.rs": "pub async fn list(s: &TestState) {}\n", "nodes.rs": helper},
+        }
+        for layout, files in layouts.items():
+            support = {f"crates/hub/tests/support/{name}": text for name, text in files.items()}
+            credited = [] if layout == "another function's name" else ["node-destroy"]
+            for imports, body, expected in (("", "support::remove_node(&s).await;", credited),
+                                            ("use support::*;\n", "remove_node(&s).await;", credited),
+                                            ("use support::remove_node as gone;\n", "gone(&s).await;", credited),
+                                            ("use support::remove_node;\n", "", [])):
+                with self.subTest(layout, imports=imports, body=body):
+                    self.assert_tested({**support, "crates/hub/tests/nodes.rs":
+                                        f"mod support;\n{imports}#[tokio::test]\nasync fn t() {{ {body} }}\n"}, expected, {})
+        with self.subTest("a stale exception"):
+            tree = self.tree({"crates/hub/tests/nodes.rs": "mod support;\n#[tokio::test]\n"
+                                                           "async fn t() { support::remove_node(&s).await; }\n",
+                              **{f"crates/hub/tests/support/{n}": text for n, text in layouts["one rename"].items()}},
+                             {"node-destroy": "needs a real node"})
+            self.assertEqual([p.split(" calls ")[0] for p in tree.build()[1]],
+                             ["untested_routes lists node-destroy, but crates/hub/tests/nodes.rs:3"])
+
+    def test_a_request_counts_only_when_a_test_reaches_it(self):
+        remove = f"async fn remove(s: &S) {{\n{self.DESTROY}}}\n"
+        for source, expected in ((remove, []), (remove + "async fn both(s: &S) { remove(s).await; }\n", []),
+                                 (remove + "#[test]\nasync fn t() { remove(&s).await; }\n", ["node-destroy"]),
+                                 (remove + "#[laravel::test(app = testing)]\n#[ignore]\nasync fn t() { remove(&s).await; }\n",
+                                  ["node-destroy"])):
+            with self.subTest(source):
+                self.assert_tested({self.TESTS: source}, expected, {})
+
+    def test_a_helpers_parameter_counts_only_as_a_call_binds_it(self):
+        """A helper called only with `search` calls /nodes/search, and never /nodes/{node}."""
+        reads = {"node-show": ("get", "/nodes/{node}"), "node-search": ("get", "/nodes/search")}
+        bodies = {
+            "in the path": 'app.get(format!("/api/v1/nodes/{tail}")).await;',
+            "through a let": 'let path = format!("/api/v1/nodes/{}", tail); app.get(path).await;',
+            "through a path helper": 'app.get(node(tail)).await;',
+        }
+        for name, body in bodies.items():
+            helper = (f"async fn read(app: &Application, tail: &str) {{ {body} }}\n"
+                      'fn node(name: &str) -> String { format!("/api/v1/nodes/{name}") }\n'
+                      "async fn read_twice(app: &Application, last: &str) { read(app, last).await; }\n")
+            for use, expected in (('read(&app, "search")', ["node-search"]), ("read(&app, &node.name)", ["node-show"]),
+                                  ('read_twice(&app, "search")', ["node-search"]), ("other()", [])):
+                with self.subTest(name, use=use):
+                    self.assert_tested({self.TESTS: f"{helper}#[test] async fn t(app: Application) {{ {use}.await; }}\n"},
+                                       expected, reads)
+        with self.subTest("text made from the parameter"):
+            self.assert_tested({self.TESTS: "async fn read(app: &Application, tail: &str) {\n"
+                                            'app.get(format!("/api/v1/nodes/{}", tail.trim())).await;\n}\n'
+                                            '#[test] async fn t(app: Application) { read(&app, "search").await; }\n'}, [], reads)
+
+    def test_the_application_is_known_by_its_type(self):
+        delete = '.delete("/api/v1/nodes/beast").await;'
+        routes = {
+            "a renamed parameter": f"#[test] async fn t(hub: &Application) {{ hub{delete} }}",
+            "a renamed helper parameter": "async fn remove(hub: &laravel::Application, uri: &str) { hub.delete(uri).await; }\n"
+                                          '#[test] async fn t() { remove(&app, "/api/v1/nodes/beast").await; }',
+            "an alias": f"#[test] async fn t(app: Application) {{ let hub = &app; let again = hub.clone(); again{delete} }}",
+            "an imported alias": f"use laravel::Application as Hub;\n#[test] async fn t(hub: Arc<Hub>) {{ hub{delete} }}",
+            "a field": f"struct World {{ hub: Application, name: String }}\n#[test] async fn t(world: &World) {{ world.hub{delete} }}",
+            "a function's result": "async fn boot() -> (Application, i64) { todo!() }\n"
+                                   f"#[test] async fn t() {{ let (hub, id) = boot().await; hub{delete} }}",
+        }
+        for name, source in routes.items():
+            with self.subTest(name):
+                self.assert_tested({self.TESTS: source + "\n"}, ["node-destroy"], {})
+        others = {
+            "a map": f"#[test] fn t(hub: &HashMap<String, i64>) {{ hub{delete} }}",
+            "a map named app": f"#[test] fn t(app: &BTreeMap<String, i64>) {{ app{delete} }}",
+            "a map field": f"struct World {{ hub: Application, seen: Seen }}\n#[test] fn t(world: &World) {{ world.seen{delete} }}",
+            "an undeclared name": f"#[test] fn t() {{ documented{delete} }}",
+        }
+        for name, source in others.items():
+            with self.subTest(name):
+                self.assert_tested({self.TESTS: source + "\n"}, [], {})
+
+    def test_every_kind_of_test_code_is_read(self):
+        test = f"#[test] async fn t() {{\n{self.DESTROY}}}\n"
+        cases = {
+            "inline module": {"crates/hub-nodes/src/api/more.rs": f"fn live() {{}}\n#[cfg(test)]\nmod tests {{\n{test}}}\n"},
+            "*_tests.rs": {"crates/hub-nodes/src/api/nodes_tests.rs": test},
+            "declared module": {"crates/hub-nodes/src/lib.rs": "#[cfg(test)]\nmod node_specs;\n",
+                                "crates/hub-nodes/src/node_specs.rs": test},
+            "integration test": {"crates/hub/tests/support/nodes.rs": test},
+        }
+        for name, sources in cases.items():
+            with self.subTest(name):
+                self.assert_covered(sources)
+
+    def test_a_route_without_a_test_fails_with_both_ways_to_fix_it(self):
+        self.assertEqual(self.tree().build()[1], [
+            "no Rust test calls DELETE /api/v1/nodes/{node} (node-destroy): add a test that sends this method and path, "
+            'such as call(&state, Method::DELETE, "/api/v1/nodes/{node}", ..). If the route cannot have one yet, add '
+            "node-destroy with a reason to untested_routes in contracts/hub-inventory/inventory.json"])
+
+    def test_what_is_not_a_test_request_does_not_count(self):
+        call = self.DESTROY.strip()
+        cases = {
+            "production code": {"crates/hub-nodes/src/api/more.rs":
+                                f"async fn live() {{ {call} }}\n#[cfg(test)]\nmod tests {{\n#[test] fn t() {{}}\n}}\n"
+                                f"async fn later() {{ {call} }}\n"},
+            "comments": {self.TESTS: f"/// {call}\n#[test] fn t() {{\n// {call}\n/* /* */ {call} */\n}}\n"},
+            "a string": {self.TESTS: f"#[test] fn t() {{ let source = r#\"{call}\"#; }}\n"},
+            "a path without a request": {self.TESTS: '#[test] fn t() { assert_eq!(path, "/api/v1/nodes/beast"); '
+                                                     'documented.get("/api/v1/nodes/beast"); }\n'},
+            "the probe of every route": {"crates/hub/src/api/tests/route_inventory_tests.rs": f"#[test] fn t() {{ {call} }}\n"},
+        }
+        for name, sources in cases.items():
+            with self.subTest(name):
+                self.assert_missing(sources)
+
+    def test_another_method_or_path_does_not_count(self):
+        cases = {
+            "method": 'call(&s, Method::PUT, "/api/v1/nodes/beast", None).await;',
+            "path": 'call(&s, Method::DELETE, "/api/v1/nodes/beast/doctor", None).await;',
+            "a method from another row": 'for (method, path) in [(Method::DELETE, "/api/v1/nodes"), '
+                                         '(Method::GET, "/api/v1/nodes/beast")] {\ncall(&s, method, path, None).await;\n}',
+            "an unknown path": "call(&s, Method::DELETE, &path, None).await;",
+            "an unknown tail": 'call(&s, Method::DELETE, &format!("/api/v1/nodes/{id}{tail}"), None).await;',
+        }
+        for name, body in cases.items():
+            with self.subTest(name):
+                self.assert_missing({self.TESTS: f"#[test] async fn t() {{\n{body}\n}}\n"})
+
+    def test_a_fixed_path_is_not_the_parameter_beside_it(self):
+        tree = self.tree({self.TESTS: '#[test] fn t() { call(&s, Method::DELETE, "/api/v1/nodes/whoami", None); }\n'})
+        tree.document["paths"]["/api/v1/nodes/whoami"] = {"get": {"operationId": "node-whoami"}}
+        tree.sources["crates/hub-nodes/src/api/whoami.rs"] = 'route.get("node:whoami", "/nodes/whoami", whoami);\n'
+        problems = tree.build(catalogue=False)[1]
+        self.assertEqual(sorted(p.split(": ")[0] for p in problems),
+                         ["no Rust test calls DELETE /api/v1/nodes/{node} (node-destroy)",
+                          "no Rust test calls GET /api/v1/nodes/whoami (node-whoami)"])
+
+    def test_the_allowlist_holds_only_untested_documented_routes(self):
+        self.assertEqual(self.tree(untested={"node-destroy": "needs a real node"}).build()[1], [])
+        stale = self.tree({self.TESTS: f"#[test] fn t() {{\n{self.DESTROY}}}\n"}, {"node-destroy": "needs a real node"})
+        self.assertEqual(stale.build()[1], [
+            "untested_routes lists node-destroy, but crates/hub/src/api/tests.rs:9 calls DELETE /api/v1/nodes/{node}: "
+            "remove the entry from contracts/hub-inventory/inventory.json"])
+        problems = self.tree(untested={"node-destroy": " ", "node-gone": "retired"}).build()[1]
+        self.assertEqual(problems, [
+            "untested_routes lists node-gone, which is not documented: remove the entry from "
+            "contracts/hub-inventory/inventory.json",
+            "untested_routes lists node-destroy without a reason"])
 
 
 class RealTree(unittest.TestCase):
-    """This checkout, statically: the document, the registering source, Swamp and the historical fixture agree."""
+    """This checkout, statically: the document, the registering source and the historical fixture agree."""
 
     @classmethod
     def setUpClass(cls):
@@ -449,12 +810,12 @@ class RealTree(unittest.TestCase):
         inventory, problems = self.inventory, self.problems
         self.assertEqual([p for p in problems if not p.startswith("caller")], [])
         c = inventory["counts"]
-        # Live totals move with every new Gateway operation; hold them to structure, not to numbers.
+        # Live totals move with every new Hub operation; hold them to structure, not to numbers.
         for key in ("documented", "paths", "extension", "defined_in_rust"):
             self.assertGreater(c[key], 0, key)
         # Both contract crates define operations in Rust; Conn's contracts name only the shared crate's.
         owners = {o["contract"]["owner"] for o in inventory["operations"]}
-        self.assertLessEqual({"orbit:gateway-operations", "orbit:hub-operations"}, owners)
+        self.assertLessEqual({"orbit:hub-shared-operations", "orbit:hub-operations"}, owners)
         shared = set(inv.shared_definitions(inv.ROOT).values())
         for o in inventory["operations"]:
             if o["contract"]["owner"] == "orbit:hub-operations":
@@ -462,12 +823,10 @@ class RealTree(unittest.TestCase):
                 self.assertNotIn("conn-hub-api:contract", o["contract"]["consumers"], o["id"])
         # Release 2214 is a frozen fixture of 46 historical ids.
         self.assertEqual(c["historical"], 46)
-        # Every documented operation is exercised by a Swamp proof.
-        self.assertEqual(c["swamp_exercised"], c["documented"])
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
-        # 2D-7 removed Station's thread title upload, the last caller of an unserved id.
+        # 2D-7 removed Conn Server's thread title upload, the last caller of an unserved id.
         self.assertEqual(gaps, [])
-        # 2B-7 retired Station's pairing calls: still historical ids, no longer GAPs.
+        # 2B-7 retired Conn Server's pairing calls: still historical ids, no longer GAPs.
         historical = {h["id"] for h in inventory["historical"]}
         for retired in ("conn-pairing-create", "conn-pairing-show"):
             self.assertIn(retired, historical)
@@ -521,9 +880,9 @@ class RealTree(unittest.TestCase):
         self.assertTrue(all(ops[i]["use"]["in_tree"] == "shipped" for i in armed))
         self.assertEqual(sorted(i for i, o in ops.items() if o["use"]["in_tree"] == "declared"),
                          ["conn-environment-unregister", "operation-cancel"])
-        # 8B-1a: annotation:resolve-target has no in-tree client until Commander (8D) and Annotator (8F) call it.
+        # 8B-1a: annotation:resolve-target has no in-tree client until Conn (8D) and Annotator (8F) call it.
         self.assertEqual(ops["annotation-resolve-target"]["use"]["in_tree"], "none")
-        # 8B-2a, 8D-1a Pt2b: the canonical Hub annotation routes. 8D-1a Pt2c-i: Station's orbit_link is their first
+        # 8B-2a, 8D-1a Pt2b: the canonical Hub annotation routes. 8D-1a Pt2c-i: Conn Server's orbit_link is their first
         # in-tree client, for the Orbit-managed checkout's annotations. 8D-1b Pt2: the Mac's Move to… (conn-orbit)
         # calls annotation-reassign too, on its own allowlist arm.
         for served in ("annotation-create", "annotation-list", "annotation-claim", "annotation-reassign",
@@ -685,7 +1044,7 @@ class AiRouterModels(unittest.TestCase):
 class CredentialGuard(unittest.TestCase):
     """Enforces Conn's `/api/send` credential-endpoint guard against `docs/openapi.json` on Linux.
 
-    Runs in the static Gateway inventory step whenever `docs/openapi.json`, `crates/*/src/**`,
+    Runs in the static Hub inventory step whenever `docs/openapi.json`, `crates/*/src/**`,
     or `conn/**/*.rs` changes, so an OpenAPI change that adds a credential-shaped response fails
     on the introducing PR without fanning out to macOS GPUI builds.
     """

@@ -1,8 +1,8 @@
-//! What a web panel's bridge serves, as Commander describes it to the persistent panel service
+//! What a web panel's bridge serves, as Conn describes it to the persistent panel service
 //! (`conn-panel-service`), which runs the bridge itself: per-panel loopback HTTP with static
 //! files, `/health`, `/api/send`, `/api/requests`, `/conn/*`, `/mcp` and the desktop Nodes relay.
 //!
-//! Commander no longer serves any of it in process; [`crate::web_panel::WebPanelHost`] turns
+//! Conn no longer serves any of it in process; [`crate::web_panel::WebPanelHost`] turns
 //! this configuration into a service session ([`crate::panel_session`]).
 
 use std::collections::{HashMap, HashSet};

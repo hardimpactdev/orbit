@@ -12,7 +12,7 @@ use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 use serde_json::{Value, json};
 
 use super::{kitchen_sink_shell, labelled, mount_app, settle_timeline};
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 
 const FIXTURE: &str =
     include_str!("../../../../../../crates/conn-state/tests/fixtures/open_thread_transitions.json");
@@ -201,7 +201,7 @@ fn render(cx: &mut TestAppContext, window: AnyWindowHandle) {
 fn set_step(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     shell: conn_state::ShellState,
     timeline: ThreadState,
 ) {

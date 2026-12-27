@@ -1,6 +1,6 @@
 sequenceDiagram
   %% command: websocket:registry:show
   participant C as Caller
-  participant G as Gateway
+  participant G as Hub
   C->>G: GET /api/v1/websocket-registry
   G-->>C: 200 OK · registry version and Instance listeners

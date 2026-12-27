@@ -2,7 +2,7 @@
 //!
 //! Each test runs the real `conn-server` binary on a temp `--state-dir` with synthetic data:
 //!
-//! - start prints no pairing URL and leaves an old `peer-links.json` and Gateway file as they were,
+//! - start prints no pairing URL and leaves an old `peer-links.json` and Hub file as they were,
 //! - `environment link-orbit` is an unknown command and writes nothing,
 //! - only explicit `serve screen` opens a folder named `screen` when invoked by that name,
 //! - `--help` lists no peer-link command,
@@ -69,7 +69,7 @@ fn command(args: &[&str]) -> Command {
         // The status probes run no provider CLI.
         .env("CONN_CLAUDE_STATUS_PROBE", "off")
         .env("CONN_CODEX_STATUS_PROBE", "off")
-        // Any Gateway address stays on loopback.
+        // Any Hub address stays on loopback.
         .env("ORBIT_GATEWAY_URL", "https://127.0.0.1:1")
         .stdin(Stdio::null());
     command
@@ -301,8 +301,8 @@ const OLD_PEER_LINKS: &str = r#"{
 }
 "#;
 
-/// The Gateway address an older `environment link-orbit` saved. Nothing reads it now.
-const OLD_GATEWAY_FILE: &str = "https://127.0.0.1:1\n";
+/// The Hub address an older `environment link-orbit` saved. Nothing reads it now.
+const OLD_HUB_FILE: &str = "https://127.0.0.1:1\n";
 
 const RETIRED: [&str; 3] = ["pairingUrl", "/pair#token", "link-orbit"];
 
@@ -313,7 +313,7 @@ fn startup_prints_no_pairing_url_and_keeps_an_old_link_file() {
     let workdir = dir.folder("work");
     let seeded = [
         (state.join("peer-links.json"), OLD_PEER_LINKS),
-        (state.join("orbit-gateway-url"), OLD_GATEWAY_FILE),
+        (state.join("orbit-gateway-url"), OLD_HUB_FILE),
     ];
     for (file, content) in &seeded {
         fs::write(file, content).expect("seed state file");

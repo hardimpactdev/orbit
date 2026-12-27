@@ -10,12 +10,12 @@ Withdraw the node's scrape targets and keep its existing selection in [Metrics s
 In host mode, Orbit stops the native exporter and keeps its package installed. On Linux, Orbit removes the systemd drop-in, clears the Caddy metrics listener, and removes any managed exporter Processes. On macOS, Orbit unloads and removes its launchd job. External exporters keep running under their existing management.
 
 ```bash
-curl -s -X DELETE "$GATEWAY/api/v1/metrics/exporters/beast"
+curl -s -X DELETE "$HUB/api/v1/metrics/exporters/beast"
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `metrics` extension to be enabled (`409 extension.disabled` when off).
 - **Asynchronous**: Returns HTTP `202 Accepted` with a running Operation and `poll_after_seconds`.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `metrics-exporter-disable` when `metrics` is enabled.
@@ -24,7 +24,7 @@ curl -s -X DELETE "$GATEWAY/api/v1/metrics/exporters/beast"
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Node not found. |
 | `409` | `extension.disabled` or `operation.target_busy` | The `metrics` switch is off, or another Operation holds the node. |
 | `422` | `validation.failed` | Invalid node identifier. |

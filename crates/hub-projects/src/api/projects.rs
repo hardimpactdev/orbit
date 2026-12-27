@@ -1,9 +1,9 @@
 //! Project routes: create, list, show, update and destroy Projects, found by slug.
 //!
-//! Fields, rules and refusal codes follow Orbit's Laravel Gateway (StoreProjectRequest,
+//! Fields, rules and refusal codes follow Orbit's Laravel Hub (StoreProjectRequest,
 //! UpdateProjectRequest, CreateProjectAction, UpdateProjectAction, DestroyProjectAction),
 //! minus task, maintenance, review-and-merge, container and engine settings. Projects are
-//! Gateway records only: no Node contact and no Operation.
+//! Hub records only: no Node contact and no Operation.
 
 mod destination;
 #[cfg(test)]

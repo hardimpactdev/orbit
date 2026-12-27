@@ -52,14 +52,14 @@ const MOVED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const PENDING: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const WRONG_CHECK: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const BRANCH: &str = "task-1-d3b88a7cb0954fe7adfe94c539c4aec2";
-const TOKEN: &str = "ghs_factory_merge";
+const TOKEN: &str = "ghs_tasks_merge";
 /// The merge-queue token GitHub mints once [`TOKEN`] is revoked.
-const REFRESHED: &str = "ghs_factory_merge_refreshed";
-const READ_TOKEN: &str = "ghs_factory_read";
+const REFRESHED: &str = "ghs_tasks_merge_refreshed";
+const READ_TOKEN: &str = "ghs_tasks_read";
 const BASE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 /// A synthetic merge group commit.
 const GROUP: &str = "ffffffffffffffffffffffffffffffffffffffff";
-const ACTIONS_TOKEN: &str = "ghs_factory_actions";
+const ACTIONS_TOKEN: &str = "ghs_tasks_actions";
 /// The first job ID the fixture gives a run with a log.
 const JOB: u64 = 9000;
 const BUILD_NODE: &str = "factory-build";
@@ -120,6 +120,8 @@ struct GitHub {
     no_merge_queue: bool,
     merges: Vec<(u64, String)>,
     merge_status: StatusCode,
+    break_merge_response: bool,
+    enqueue_error: Option<Value>,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -569,13 +571,20 @@ async fn merge_pull(
     Path(number): Path<u64>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> StatusCode {
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
     token_auth(&headers);
     let mut github = github.lock().unwrap();
     let sha = body["sha"].as_str().unwrap();
     github.merges.push((number, sha.to_owned()));
     assert!(github.no_merge_queue);
     assert_eq!(body["merge_method"], "squash");
+    if github.break_merge_response {
+        let broken = futures::stream::iter([Err::<String, _>(std::io::Error::from(
+            std::io::ErrorKind::BrokenPipe,
+        ))]);
+        return axum::body::Body::from_stream(broken).into_response();
+    }
     if github.merge_status == StatusCode::OK {
         let pull = github.pulls.get_mut(&number).unwrap();
         assert_eq!(pull["head"]["sha"], sha);
@@ -583,7 +592,7 @@ async fn merge_pull(
         pull["merged"] = json!(true);
         pull["state"] = json!("closed");
     }
-    github.merge_status
+    github.merge_status.into_response()
 }
 
 async fn graphql(
@@ -639,6 +648,9 @@ async fn graphql(
     let input = &body["variables"]["input"];
     let number = pr_number(&input["pullRequestId"]);
     github.enqueues.push(number);
+    if let Some(error) = &github.enqueue_error {
+        return Json(json!({"errors": [error]}));
+    }
     if github.no_merge_queue {
         return Json(json!({"errors":[{"message":"Merge queue is not enabled for this branch"}]}));
     }

@@ -132,7 +132,7 @@ pub use volume::{
 pub struct Failure {
     /// The code the receipt carries.
     pub code: &'static str,
-    /// What the executor logs, such as Incus's own error. Never sent to the Gateway.
+    /// What the executor logs, such as Incus's own error. Never sent to the Hub.
     pub detail: String,
 }
 

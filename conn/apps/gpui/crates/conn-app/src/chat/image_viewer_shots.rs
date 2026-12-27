@@ -8,7 +8,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
 
 use super::image_viewer::{TestLoad, ViewerItem};
-use crate::app::{ConnApp, register_keybindings};
+use crate::app::{ConnMacApp, register_keybindings};
 
 const WIDTH_PX: f32 = 1100.0;
 const HEIGHT_PX: f32 = 720.0;
@@ -116,7 +116,7 @@ fn render_image_viewer_screenshots() {
                     cx,
                     |window, cx| {
                         let tokens = tokens.clone();
-                        cx.new(|cx| ConnApp::new(theme.id, tokens, None, window, cx))
+                        cx.new(|cx| ConnMacApp::new(theme.id, tokens, None, window, cx))
                     },
                 )
                 .expect("a window")

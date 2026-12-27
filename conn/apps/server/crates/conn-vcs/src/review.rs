@@ -58,7 +58,7 @@ fn literal_pathspec(path: &str) -> String {
 pub struct FileStat {
     pub path: String,
     pub previous_path: Option<String>,
-    /// From the `--raw` record before the numstat; T3 leaves the key out when there is none.
+    /// From the `--raw` record before the numstat; upstream leaves the key out when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_type: Option<ChangeType>,
     pub additions: u64,
@@ -88,7 +88,7 @@ fn raw_change_type(status: &str) -> ChangeType {
     }
 }
 
-/// Parses `git diff --raw --numstat -z` as T3's `parseReviewNumstat` does. `--raw` records
+/// Parses `git diff --raw --numstat -z` as upstream's `parseReviewNumstat` does. `--raw` records
 /// (`:<modes> <ids> <status>`, then the path, or the old and the new path for a rename or copy)
 /// give each file's change type, keyed by its path. A numstat rename has an empty path field
 /// followed by the old and the new path. Binary files count 0/0.
@@ -208,7 +208,7 @@ impl Untracked {
 pub const UNTRACKED_TOTALS_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Whether a nested repository's HEAD names a commit. Only "no such commit" (exit 1) says no,
-/// as in T3: another exit leaves the folder to Git, and a probe that does not finish (a timeout
+/// as in upstream: another exit leaves the folder to Git, and a probe that does not finish (a timeout
 /// or a signal) fails the review.
 async fn nested_repository_has_head(dir: &Path) -> VcsResult<bool> {
     let probe = git(
@@ -964,7 +964,7 @@ async fn show_file(cwd: &Path, revision: &str, path: &str) -> VcsResult<String> 
 
 /// The working copy as Git compares it: a file Git expands `$Id$` in (the `ident` attribute)
 /// shows the keyword collapsed, as the base does, when Git's own conversion of the path
-/// confirms it (T3's `readWorkingTreeReviewFile`). Literal text and other filters stay as read.
+/// confirms it (upstream's `readWorkingTreeReviewFile`). Literal text and other filters stay as read.
 async fn working_text_as_git_diffs_it(root: &Path, path: &str, text: String) -> VcsResult<String> {
     if !text.contains("$Id:") {
         return Ok(text);
@@ -1019,7 +1019,7 @@ async fn working_text_as_git_diffs_it(root: &Path, path: &str, text: String) -> 
 }
 
 /// Whether the `filter.unspecified.*` lookup found no such filter: exit 1 with nothing listed.
-/// As T3, another completed exit (a malformed `GIT_CONFIG`) keeps the text read, and a lookup
+/// As upstream, another completed exit (a malformed `GIT_CONFIG`) keeps the text read, and a lookup
 /// that does not finish (a timeout or a signal) fails the request.
 fn no_unspecified_filter(lookup: Result<GitOutput, ProcessError>) -> VcsResult<bool> {
     match lookup {
@@ -1249,7 +1249,7 @@ mod tests {
         }
     }
 
-    /// T3's `allowNonZeroExit` lookup: a completed exit other than 1 keeps the text read, and
+    /// Upstream's `allowNonZeroExit` lookup: a completed exit other than 1 keeps the text read, and
     /// a lookup that a signal ends propagates the interruption.
     #[tokio::test]
     async fn filter_lookup_keeps_text_only_after_a_completed_exit() {
@@ -1327,7 +1327,7 @@ mod tests {
         );
     }
 
-    /// A probe that a signal ends never finished: T3 fails the command before any exit code
+    /// A probe that a signal ends never finished: upstream fails the command before any exit code
     /// reaches the caller.
     #[cfg(unix)]
     #[tokio::test]
@@ -1398,7 +1398,7 @@ mod tests {
             r#"["d\n",[{"path":"a","previousPath":null,"additions":1,"deletions":0}]]"#
         );
         assert_eq!(diff_hash("d\n", &files).len(), 64);
-        // T3 puts `changeType` between `previousPath` and `additions` when the raw record has one.
+        // Upstream puts `changeType` between `previousPath` and `additions` when the raw record has one.
         let files = [FileStat {
             change_type: Some(ChangeType::New),
             ..files[0].clone()
@@ -1411,7 +1411,7 @@ mod tests {
 
     #[test]
     fn raw_records_give_change_types() {
-        // `git diff --raw --numstat -z`, as T3's parseReviewNumstat reads it.
+        // `git diff --raw --numstat -z`, as upstream's parseReviewNumstat reads it.
         let out = ":100644 100644 aaa bbb M\0src/a.rs\0\
                    :000000 100644 000 ccc A\0new.rs\0\
                    :100644 000000 ddd 000 D\0gone.rs\0\

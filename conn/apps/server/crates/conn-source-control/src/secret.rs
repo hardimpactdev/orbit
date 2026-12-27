@@ -12,7 +12,7 @@ use std::fmt;
 pub struct Secret(String);
 
 impl Secret {
-    /// Wraps a credential. Leading and trailing white space is dropped, as the T3 server's
+    /// Wraps a credential. Leading and trailing white space is dropped, as the upstream server's
     /// settings (`TrimmedString`) and its CLI token reads trim it.
     pub fn new(value: impl Into<String>) -> Self {
         let value = value.into();
@@ -24,7 +24,7 @@ impl Secret {
         }
     }
 
-    /// `None` for an empty or blank value: the T3 server treats those as unset.
+    /// `None` for an empty or blank value: the upstream server treats those as unset.
     pub fn non_empty(value: impl Into<String>) -> Option<Self> {
         let secret = Self::new(value);
         (!secret.0.is_empty()).then_some(secret)

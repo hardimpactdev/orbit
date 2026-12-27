@@ -319,7 +319,7 @@ pub(crate) async fn completion(
 mod tests {
     use super::*;
 
-    /// Runs a wrapped POSIX command as T3's live tests do: `/bin/bash -c`, Enter as newline.
+    /// Runs a wrapped POSIX command as upstream's live tests do: `/bin/bash -c`, Enter as newline.
     fn run_posix(command: &str) -> (String, Vec<String>, Option<i64>) {
         let sentinel = sentinel("0123abcd");
         let submitted = wrap(command, CompletionShell::Posix, &sentinel);
@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn reports_a_nonzero_completion() {
         assert_eq!(run_posix("exit 7").2, Some(7));
-        // bash 5 (T3's CI) reports a syntax error as 2; macOS's bash 3.2 as 1.
+        // bash 5 (upstream's CI) reports a syntax error as 2; macOS's bash 3.2 as 1.
         let syntax = run_posix("if then").2;
         if cfg!(target_os = "linux") {
             assert_eq!(syntax, Some(2));

@@ -1,4 +1,4 @@
-//! A node's Caddy PKI: the Fleet Root CA certificate and the node's own intermediate CA. The Gateway holds the one Fleet
+//! A node's Caddy PKI: the Fleet Root CA certificate and the node's own intermediate CA. The Hub holds the one Fleet
 //! Root CA and signs each node an intermediate. It sends both certificates and the intermediate's key in the sealed
 //! params of `role.add` and `node.converge`. The agent loads them into Caddy's PKI app, which issues the certificates
 //! of the node's private sites, and bakes the root into the node's Instance images.
@@ -28,7 +28,7 @@ impl std::fmt::Debug for NodePki {
 }
 
 impl NodePki {
-    /// The digest the node reports in its state and the Gateway compares: SHA-256 over both certificates. A new root or
+    /// The digest the node reports in its state and the Hub compares: SHA-256 over both certificates. A new root or
     /// a new intermediate changes it; the key belongs to the intermediate, so it needs no part.
     pub fn digest(&self) -> String {
         let mut h = Sha256::new();

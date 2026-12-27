@@ -97,11 +97,11 @@ write_files:
 CI
   if [ "$6" = gw ]; then
     cat >> "/tmp/ci-$n.yaml" <<CI
-# Explicit Gateway egress drop-in (same file orbit-base.sh refresh maintains).
+# Explicit Hub egress drop-in (same file orbit-base.sh refresh maintains).
 - path: /etc/systemd/system/orbit-hub.service.d/orbit-egress-proxy.conf
   permissions: '0644'
   content: |
-    # Managed by Orbit fan-out: inner Gateway egress through the fleet proxy.
+    # Managed by Orbit fan-out: inner Hub egress through the fleet proxy.
     [Service]
     Environment="HTTP_PROXY=$PROXY"
     Environment="HTTPS_PROXY=$PROXY"
@@ -128,7 +128,7 @@ CI
     incus storage volume create inner "$n-$pool" </dev/null 2>/dev/null || true
     incus config device add "$n" "$pool" disk pool=inner "source=$n-$pool" "path=/var/lib/orbit/$pool" </dev/null
   fi
-  # Only the gateway runs from the base's folders: the runtime (Gateway and NATS) and the agent folder node:add copies
+  # Only the gateway runs from the base's folders: the runtime (Hub and NATS) and the agent folder node:add copies
   # the agent from. App nodes fill their own /opt/orbit-agent and /opt/orbit-runtime, as real nodes do.
   if [ "$6" != app ]; then
     incus config device add "$n" runtime disk source=/srv/orbit-runtime path=/opt/orbit-runtime readonly=true shift=false </dev/null
@@ -148,7 +148,7 @@ CI
   fi
 }
 
-bootstrap_gateway() {
+bootstrap_hub() {
   # Idempotent setup of system users, SSH key, NATS config, hub.env and systemd units in gateway.
   incus exec gateway -- sh -s <<'GW'
 set -eu
@@ -205,7 +205,7 @@ WantedBy=multi-user.target
 UNIT
 cat > /etc/systemd/system/orbit-hub.service <<'UNIT'
 [Unit]
-Description=Orbit Gateway (inner fleet)
+Description=Orbit Hub (inner fleet)
 After=network-online.target nats-server.service
 Wants=nats-server.service
 
@@ -237,5 +237,5 @@ for row in "${ROWS[@]}"; do
   # shellcheck disable=SC2086 # the table's fields
   mk $row </dev/null
 done
-bootstrap_gateway
+bootstrap_hub
 incus list -c ns4 -f csv

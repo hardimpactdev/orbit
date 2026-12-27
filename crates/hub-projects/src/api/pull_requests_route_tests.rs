@@ -1,0 +1,708 @@
+//! Every pull request write, refresh and view option over its HTTP route, against the shared fake GitHub.
+
+use axum::http::{Method, StatusCode};
+use laravel::Application;
+use orbit_hub_test_support::github::{
+    BASE_SHA, COMMIT_SHA, FORK_PULL, GitHub, HEAD_SHA, INSTALLATION_TOKEN, PARENT_SHA,
+    PERSONAL_TOKEN, PULL, REPOSITORY, THREAD, assert_no_secret, grant_write, project,
+};
+use serde_json::{Value, json};
+
+use crate::api::tests::{TestState, call, operation_count, state};
+use crate::github::pull_requests::observe::PrObserver;
+use crate::github::read_cache::ReadCache;
+
+/// Posts to `path` below `/pull-requests/`. No answer may hold a credential.
+async fn post(s: &TestState, path: &str, body: Value) -> (StatusCode, Value) {
+    let uri = format!("/api/v1/pull-requests/{path}");
+    let (status, res) = call(s, Method::POST, &uri, Some(body)).await;
+    assert_no_secret(&res.to_string());
+    (status, res)
+}
+
+/// Posts a write that succeeds and returns its `data`.
+async fn write(s: &TestState, operation: &str, body: Value) -> Value {
+    let (status, mut res) = post(s, &format!("shop/{PULL}/{operation}"), body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{operation} {body}: {res}");
+    res["data"].take()
+}
+
+/// What GitHub got since the last call, all of it with the caller's own token.
+#[track_caller]
+fn sent_by_user(github: &GitHub) -> Vec<(String, Value)> {
+    github
+        .sent()
+        .into_iter()
+        .map(|sent| {
+            assert_eq!(sent.bearer, PERSONAL_TOKEN, "{}", sent.call);
+            (sent.call, sent.body)
+        })
+        .collect()
+}
+
+/// The read that resolves a pull request's node ID, head and branch.
+fn pr_id(number: i64) -> (String, Value) {
+    (
+        "OrbitPrId".into(),
+        json!({"owner": "acme", "name": "shop", "number": number}),
+    )
+}
+
+fn rest(method: &str, path: &str) -> String {
+    format!("{method} /repos/{REPOSITORY}/{path}")
+}
+
+/// Runs the queued observer work.
+async fn drain(app: &Application, s: &TestState) {
+    let observer = app.resolve::<PrObserver>().await;
+    let cache = app.resolve::<ReadCache>().await;
+    observer.drain_once(s.github_api.as_ref(), &cache).await;
+}
+
+/// Drains the refresh a write queued and returns the stored entry.
+async fn refreshed(app: &Application, s: &TestState, github: &GitHub) -> Value {
+    drain(app, s).await;
+    let reads = github.sent();
+    let read = reads.last().expect("the write queued a refresh");
+    assert_eq!(read.call, "OrbitInstallationPrSummary");
+    assert_eq!(read.bearer, INSTALLATION_TOKEN);
+    assert_eq!(read.body["number"], PULL);
+    let (_, mut res) = call(s, Method::GET, "/api/v1/pull-requests?state=all", None).await;
+    res["data"]["entries"][0].take()
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn every_action_reaches_github_and_refreshes_the_stored_pull_request(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::writable().await;
+    let merge = |method: &str| {
+        (
+            rest("PUT", "pulls/12/merge"),
+            json!({"merge_method": method, "sha": HEAD_SHA}),
+        )
+    };
+    let patch = |state: &str| (rest("PATCH", "pulls/12"), json!({"state": state}));
+    let by_id = |name: &str| (name.to_owned(), json!({"id": "PR_12"}));
+    for (body, expected, listed) in [
+        (
+            json!({"action": "draft"}),
+            by_id("OrbitPrDraft"),
+            ("open", true),
+        ),
+        (
+            json!({"action": " ready "}),
+            by_id("OrbitPrReady"),
+            ("open", false),
+        ),
+        (
+            json!({"action": "close"}),
+            patch("closed"),
+            ("closed", false),
+        ),
+        (json!({"action": "reopen"}), patch("open"), ("open", false)),
+        (
+            json!({"action": "update-branch", "expectedHead": HEAD_SHA}),
+            (
+                rest("PUT", "pulls/12/update-branch"),
+                json!({"expected_head_sha": HEAD_SHA}),
+            ),
+            ("open", false),
+        ),
+        (
+            json!({"action": "merge", "mergeMethod": "merge"}),
+            merge("merge"),
+            ("merged", false),
+        ),
+        (
+            json!({"action": "merge", "mergeMethod": "rebase", "expectedHead": HEAD_SHA}),
+            merge("rebase"),
+            ("merged", false),
+        ),
+        (
+            json!({"action": "merge", "mergeMethod": "squash"}),
+            merge("squash"),
+            ("merged", false),
+        ),
+        // Without a method the Hub squashes.
+        (
+            json!({"action": "merge"}),
+            merge("squash"),
+            ("merged", false),
+        ),
+        (
+            json!({"action": "delete-branch"}),
+            (rest("DELETE", "git/refs/heads/feat/cart"), Value::Null),
+            ("merged", false),
+        ),
+    ] {
+        let data = write(&s, "actions", body.clone()).await;
+        assert_eq!(
+            sent_by_user(&github),
+            [pr_id(PULL), expected],
+            "{body} sent something else"
+        );
+        if body["action"] == "delete-branch" {
+            assert_eq!(data, json!({"deleted": true, "branch": "feat/cart"}));
+        }
+        let entry = refreshed(&app, &s, &github).await;
+        assert_eq!(
+            (&entry["state"], &entry["isDraft"]),
+            (&json!(listed.0), &json!(listed.1)),
+            "{body}: {entry}"
+        );
+    }
+    assert_eq!(operation_count().await, 0);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_refused_action_never_reaches_a_github_write(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::writable().await;
+    let stale = json!({"action": "merge", "expectedHead": BASE_SHA});
+    let stale_update = json!({"action": "update-branch", "expectedHead": BASE_SHA});
+    for (path, body, status, code, looked_up) in [
+        (
+            "shop/12",
+            json!({"action": "merge", "mergeMethod": "octopus"}),
+            422,
+            "validation.failed",
+            Some(PULL),
+        ),
+        (
+            "shop/12",
+            json!({"action": "approve"}),
+            422,
+            "validation.failed",
+            Some(PULL),
+        ),
+        ("shop/12", stale, 409, "github.conflict", Some(PULL)),
+        ("shop/12", stale_update, 409, "github.conflict", Some(PULL)),
+        // The fork's branch name also exists in this repository, so a delete would hit the wrong branch.
+        (
+            "shop/13",
+            json!({"action": "delete-branch"}),
+            403,
+            "github.forbidden",
+            Some(FORK_PULL),
+        ),
+        (
+            "shop/404",
+            json!({"action": "close"}),
+            404,
+            "not_found",
+            Some(404),
+        ),
+        (
+            "shop/0",
+            json!({"action": "close"}),
+            422,
+            "validation.failed",
+            None,
+        ),
+        (
+            "missing/12",
+            json!({"action": "close"}),
+            404,
+            "not_found",
+            None,
+        ),
+    ] {
+        let (got, res) = post(&s, &format!("{path}/actions"), body.clone()).await;
+        assert_eq!(got.as_u16(), status, "{path} {body}: {res}");
+        assert_eq!(res["error"]["code"], code, "{path} {body}: {res}");
+        let expected: Vec<_> = looked_up.map(pr_id).into_iter().collect();
+        assert_eq!(sent_by_user(&github), expected, "{path} {body}");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_write_needs_the_nodes_grant_and_a_github_account(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::start().await;
+    let writes = [
+        ("actions", json!({"action": "merge"})),
+        ("comment", json!({"body": "Hi"})),
+        ("review", json!({"verdict": "approve"})),
+        ("reply", json!({"threadId": THREAD, "body": "Hi"})),
+        ("resolution", json!({"threadId": THREAD, "resolved": true})),
+        ("reaction", json!({"content": "eyes", "reacted": true})),
+        ("edit", json!({"title": "New"})),
+    ];
+    for (granted, status, code) in [
+        (false, StatusCode::FORBIDDEN, "github.write_denied"),
+        (true, StatusCode::UNAUTHORIZED, "github.auth_required"),
+    ] {
+        grant_write(granted).await;
+        for (operation, body) in &writes {
+            let (got, res) = post(&s, &format!("shop/12/{operation}"), body.clone()).await;
+            assert_eq!(got, status, "{operation}: {res}");
+            assert_eq!(res["error"]["code"], code, "{operation}: {res}");
+        }
+    }
+    assert_eq!(github.sent(), []);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn githubs_refusal_of_a_write_keeps_its_reason_without_a_credential(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::writable().await;
+    let merge = json!({"action": "merge"});
+    let resolve = json!({"threadId": THREAD, "resolved": true});
+    for (operation, body, refusal, status, code) in [
+        ("actions", &merge, 409, 409, "github.conflict"),
+        ("actions", &merge, 403, 403, "github.forbidden"),
+        ("actions", &merge, 422, 422, "validation.failed"),
+        ("actions", &merge, 500, 502, "github.unavailable"),
+        ("resolution", &resolve, 403, 403, "github.forbidden"),
+    ] {
+        github.refuse_next_write(refusal, format!("Head moved for {PERSONAL_TOKEN}"));
+        let (got, res) = post(&s, &format!("shop/12/{operation}"), body.clone()).await;
+        assert_eq!(got.as_u16(), status, "{refusal}: {res}");
+        assert_eq!(res["error"]["code"], code, "{refusal}: {res}");
+        let message = res["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("Head moved for [REDACTED]"),
+            "{refusal}: {message}"
+        );
+    }
+    // A refused write changed nothing, so it queues no refresh.
+    github.sent();
+    drain(&app, &s).await;
+    assert_eq!(github.sent(), []);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_review_sends_its_verdict_commit_and_inline_comments(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::writable().await;
+    for (body, expected) in [
+        (
+            json!({"verdict": "approve"}),
+            json!({"event": "APPROVE", "body": ""}),
+        ),
+        (
+            json!({"verdict": "request-changes", "body": "Not yet"}),
+            json!({"event": "REQUEST_CHANGES", "body": "Not yet"}),
+        ),
+        (
+            json!({"verdict": "comment", "body": "Looks odd", "commitId": HEAD_SHA}),
+            json!({"event": "COMMENT", "body": "Looks odd", "commit_id": HEAD_SHA}),
+        ),
+        (
+            json!({"verdict": "comment", "commitId": COMMIT_SHA, "comments": [
+                {"path": "src/cart.rs", "body": "One line", "line": 7, "side": "right"},
+                {"path": "src/cart.rs", "body": "A range", "line": 9, "side": "RIGHT",
+                 "startLine": 4, "startSide": "left"},
+                {"path": "src/new.rs", "body": "The file"},
+            ]}),
+            json!({"event": "COMMENT", "body": "", "commit_id": COMMIT_SHA, "comments": [
+                {"path": "src/cart.rs", "body": "One line", "line": 7, "side": "RIGHT"},
+                {"path": "src/cart.rs", "body": "A range", "line": 9, "side": "RIGHT",
+                 "start_line": 4, "start_side": "LEFT"},
+                {"path": "src/new.rs", "body": "The file"},
+            ]}),
+        ),
+    ] {
+        let data = write(&s, "review", body).await;
+        assert_eq!(data["id"], 80);
+        assert_eq!(
+            sent_by_user(&github),
+            [(rest("POST", "pulls/12/reviews"), expected)]
+        );
+    }
+
+    let (status, res) = post(&s, "shop/12/review", json!({"verdict": "dismiss"})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["error"]["code"], "validation.failed");
+    assert_eq!(github.sent(), []);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_edit_changes_the_pull_request_or_one_comment(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::writable().await;
+    let patch = |body: Value| (rest("PATCH", "pulls/12"), body);
+    for (body, expected) in [
+        (json!({"body": ""}), patch(json!({"body": ""}))),
+        (
+            json!({"title": " Add the cart ", "body": "Why"}),
+            patch(json!({"title": "Add the cart", "body": "Why"})),
+        ),
+        (
+            json!({"title": "Only a title"}),
+            patch(json!({"title": "Only a title"})),
+        ),
+        (
+            json!({"commentId": "IC_1", "body": " Fixed "}),
+            (
+                "OrbitEditComment".into(),
+                json!({"id": "IC_1", "body": "Fixed"}),
+            ),
+        ),
+    ] {
+        write(&s, "edit", body).await;
+        assert_eq!(sent_by_user(&github), [expected]);
+    }
+    assert_eq!(refreshed(&app, &s, &github).await["title"], "Only a title");
+
+    for body in [
+        json!({}),
+        json!({"title": "  "}),
+        json!({"commentId": "IC_1", "body": " "}),
+        json!({"commentId": "IC_1", "title": "A comment has none"}),
+    ] {
+        let (status, res) = post(&s, "shop/12/edit", body.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
+        assert_eq!(res["error"]["code"], "validation.failed", "{body}");
+    }
+    assert_eq!(github.sent(), []);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_reaction_is_added_and_removed_on_the_pull_request_or_a_comment(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::writable().await;
+    for (content, sent) in [
+        ("thumbs-up", "THUMBS_UP"),
+        ("+1", "THUMBS_UP"),
+        ("thumbs-down", "THUMBS_DOWN"),
+        ("-1", "THUMBS_DOWN"),
+        ("laugh", "LAUGH"),
+        ("hooray", "HOORAY"),
+        ("confused", "CONFUSED"),
+        ("heart", "HEART"),
+        ("rocket", "ROCKET"),
+        ("EYES", "EYES"),
+    ] {
+        for (reacted, name, field) in [
+            (true, "OrbitAddReaction", "addReaction"),
+            (false, "OrbitRemoveReaction", "removeReaction"),
+        ] {
+            let mutation = |subject: &str| {
+                (
+                    name.to_owned(),
+                    json!({"subjectId": subject, "content": sent}),
+                )
+            };
+            let on_comment = json!({"subjectId": "IC_1", "content": content, "reacted": reacted});
+            let data = write(&s, "reaction", on_comment).await;
+            assert_eq!(data[field]["reaction"]["content"], sent, "{data}");
+            assert_eq!(sent_by_user(&github), [mutation("IC_1")]);
+
+            // Without a subject the reaction goes to the pull request itself.
+            let on_pull = json!({"content": content, "reacted": reacted});
+            write(&s, "reaction", on_pull).await;
+            assert_eq!(sent_by_user(&github), [pr_id(PULL), mutation("PR_12")]);
+        }
+    }
+
+    let unknown = json!({"content": "party", "reacted": true});
+    let (status, res) = post(&s, "shop/12/reaction", unknown).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["error"]["code"], "validation.failed");
+    assert_eq!(github.sent(), []);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_thread_is_answered_and_resolved_only_in_its_own_pull_request(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::writable().await;
+    let verify = |thread: &str| ("OrbitVerifyThread".to_owned(), json!({"id": thread}));
+
+    let data = write(
+        &s,
+        "reply",
+        json!({"threadId": format!(" {THREAD} "), "body": " Done "}),
+    )
+    .await;
+    assert_eq!(
+        data["addPullRequestReviewThreadReply"]["comment"]["body"],
+        "Done"
+    );
+    let reply = json!({"threadId": THREAD, "body": "Done"});
+    assert_eq!(
+        sent_by_user(&github),
+        [verify(THREAD), ("OrbitReplyThread".into(), reply)]
+    );
+
+    for (resolved, name, field) in [
+        (true, "OrbitResolveThread", "resolveReviewThread"),
+        (false, "OrbitUnresolveThread", "unresolveReviewThread"),
+    ] {
+        let body = json!({"threadId": THREAD, "resolved": resolved});
+        let data = write(&s, "resolution", body).await;
+        assert_eq!(data[field]["thread"]["isResolved"], resolved, "{data}");
+        assert_eq!(
+            sent_by_user(&github),
+            [verify(THREAD), (name.into(), json!({"threadId": THREAD}))]
+        );
+    }
+
+    for (operation, body) in [
+        ("reply", json!({"threadId": "PRRT_other", "body": "Done"})),
+        (
+            "resolution",
+            json!({"threadId": "PRRT_other", "resolved": true}),
+        ),
+        (
+            "resolution",
+            json!({"threadId": "PRRT_other", "resolved": false}),
+        ),
+    ] {
+        let (status, res) = post(&s, &format!("shop/12/{operation}"), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{operation}: {res}");
+        assert_eq!(res["error"]["code"], "github.forbidden", "{operation}");
+        assert_eq!(sent_by_user(&github), [verify("PRRT_other")]);
+    }
+
+    let empty = json!({"threadId": THREAD, "body": " "});
+    let (status, res) = post(&s, "shop/12/reply", empty).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(github.sent(), []);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_comment_is_posted_trimmed_and_never_empty(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::writable().await;
+    let data = write(&s, "comment", json!({"body": "\n Ship it \n"})).await;
+    assert_eq!(data, json!({"id": 99, "body": "Ship it"}));
+    assert_eq!(
+        sent_by_user(&github),
+        [(
+            rest("POST", "issues/12/comments"),
+            json!({"body": "Ship it"})
+        )]
+    );
+
+    let (status, res) = post(&s, "shop/12/comment", json!({"body": " \n"})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["error"]["code"], "validation.failed");
+    assert_eq!(github.sent(), []);
+}
+
+/// The repositories whose pull requests GitHub listed since the last call, each with the states it was asked for.
+fn listed(github: &GitHub) -> Vec<(String, Value)> {
+    github
+        .sent()
+        .into_iter()
+        .filter(|sent| sent.call == "OrbitInstallationPrListPage")
+        .map(|mut sent| {
+            let name = sent.body["name"].as_str().unwrap().to_owned();
+            (name, sent.body["states"].take())
+        })
+        .collect()
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_refresh_rereads_one_project_or_all_of_them(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::start().await;
+    project("docs", "DO", "acme/docs", "github_app").await;
+    let scan = |name: &str| {
+        [
+            (name.to_owned(), json!(["OPEN"])),
+            (name.to_owned(), json!(["CLOSED", "MERGED"])),
+        ]
+    };
+    // The observer takes Projects by name.
+    let both = [scan("docs"), scan("shop")].concat();
+    for (body, expected, stored) in [
+        (json!({"project": "docs"}), scan("docs").to_vec(), 1),
+        (json!({}), both.clone(), 2),
+        // A blank slug names no Project.
+        (json!({"project": " "}), both, 2),
+    ] {
+        // Both details are cached now, so only an invalidated one is read again below.
+        for slug in ["shop", "docs"] {
+            show(&s, slug, "view=detail").await;
+        }
+        github.sent();
+
+        let (status, res) = post(&s, "refresh", body.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}: {res}");
+        assert_eq!(res["data"]["queued"], true, "{body}: {res}");
+        assert_eq!(github.sent(), [], "{body} must not wait for GitHub");
+
+        let rereads = usize::from(expected.len() > 2);
+        for (slug, reads) in [("shop", rereads), ("docs", 1)] {
+            show(&s, slug, "view=detail").await;
+            let details = github.sent();
+            let details = details
+                .iter()
+                .filter(|sent| sent.call == "OrbitInstallationPrDetail");
+            assert_eq!(details.count(), reads, "{body} {slug}");
+        }
+
+        drain(&app, &s).await;
+        assert_eq!(listed(&github), expected, "{body}");
+        let (_, res) = call(&s, Method::GET, "/api/v1/pull-requests", None).await;
+        assert_eq!(
+            res["data"]["entries"].as_array().unwrap().len(),
+            stored,
+            "{body}: {res}"
+        );
+    }
+
+    let (status, res) = post(&s, "refresh", json!({"project": "missing"})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{res}");
+    let (status, res) = post(&s, "refresh", json!({"project": "shop", "number": 0})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    drain(&app, &s).await;
+    assert_eq!(github.sent(), [], "a refused refresh queues nothing");
+}
+
+/// `GET /pull-requests/{slug}/12?{query}`.
+async fn show(s: &TestState, slug: &str, query: &str) -> (StatusCode, Value) {
+    let uri = format!("/api/v1/pull-requests/{slug}/{PULL}?{query}");
+    let (status, res) = call(s, Method::GET, &uri, None).await;
+    assert_no_secret(&res.to_string());
+    (status, res)
+}
+
+/// The paths below the repository that GitHub served since the last call, all with the App's token.
+fn served(github: &GitHub) -> Vec<String> {
+    let prefix = format!("GET /repos/{REPOSITORY}/");
+    github
+        .sent()
+        .into_iter()
+        .filter(|sent| !sent.call.contains("/installation"))
+        .map(|sent| {
+            assert_eq!(sent.bearer, INSTALLATION_TOKEN, "{}", sent.call);
+            sent.call.strip_prefix(&prefix).unwrap().to_owned()
+        })
+        .collect()
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_diff_is_read_whole_by_page_or_by_commit(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::start().await;
+    let commit = format!("commits/{COMMIT_SHA}?per_page=100&page=");
+    for (query, path, file, next) in [
+        (
+            "view=diff".to_owned(),
+            "pulls/12".to_owned(),
+            "src/cart.rs",
+            Value::Null,
+        ),
+        (
+            "view=diff&cursor=1".into(),
+            "pulls/12/files?per_page=100&page=1".into(),
+            "gen/0.rs",
+            json!("2"),
+        ),
+        (
+            "view=diff&cursor=2".into(),
+            "pulls/12/files?per_page=100&page=2".into(),
+            "docs/after.md",
+            Value::Null,
+        ),
+        (
+            format!("view=diff&commit={COMMIT_SHA}"),
+            format!("{commit}1"),
+            "src/cart.rs",
+            Value::Null,
+        ),
+        (
+            format!("view=diff&commit={COMMIT_SHA}&cursor=3"),
+            format!("{commit}3"),
+            "src/cart.rs",
+            Value::Null,
+        ),
+    ] {
+        // The whole diff and its first page share a cache entry, which a refresh drops.
+        let refresh = json!({"project": "shop", "number": PULL});
+        assert_eq!(post(&s, "refresh", refresh).await.0, StatusCode::ACCEPTED);
+        let (status, res) = show(&s, "shop", &query).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {res}");
+        assert_eq!(res["data"]["view"], "diff");
+        let diff = &res["data"]["data"];
+        assert!(
+            diff["patch"].as_str().unwrap().contains(file),
+            "{query}: {diff}"
+        );
+        assert_eq!(diff["nextCursor"], next, "{query}");
+        assert_eq!(served(&github), [path], "{query}");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn file_contents_come_from_both_sides_of_the_change(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::start().await;
+    let at = |path: &str, sha: &str| format!("{path}@{sha}");
+    let commit = format!("old_path=src/cart.rs&new_path=src/cart.rs&commit={COMMIT_SHA}");
+    for (query, old, new) in [
+        (
+            "old_path=src/cart.rs&new_path=src/cart.rs",
+            at("src/cart.rs", BASE_SHA),
+            at("src/cart.rs", HEAD_SHA),
+        ),
+        (
+            "old_path=src/new.rs&new_path=src/new.rs&change_type=added",
+            String::new(),
+            at("src/new.rs", HEAD_SHA),
+        ),
+        (
+            "old_path=src/old.rs&new_path=src/old.rs&change_type=deleted",
+            at("src/old.rs", BASE_SHA),
+            String::new(),
+        ),
+        // Only the second page of changed files names this one.
+        (
+            "old_path=docs/before.md&new_path=docs/after.md&change_type=renamed",
+            at("docs/before.md", BASE_SHA),
+            at("docs/after.md", HEAD_SHA),
+        ),
+        (
+            &commit,
+            at("src/cart.rs", PARENT_SHA),
+            at("src/cart.rs", COMMIT_SHA),
+        ),
+    ] {
+        let (status, res) = show(&s, "shop", &format!("view=file_contents&{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {res}");
+        assert_eq!(
+            res["data"]["data"],
+            json!({"oldContents": old, "newContents": new}),
+            "{query}"
+        );
+    }
+    github.sent();
+
+    // The file must be one the pull request, or the named commit, changed.
+    let outside = format!("old_path=src/new.rs&new_path=src/new.rs&commit={COMMIT_SHA}");
+    for query in ["old_path=.env&new_path=.env", &outside] {
+        let (status, res) = show(&s, "shop", &format!("view=file_contents&{query}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {res}");
+        assert!(
+            served(&github)
+                .iter()
+                .all(|path| !path.starts_with("contents/")),
+            "{query}"
+        );
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_view_refuses_malformed_options_before_it_asks_github(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::start().await;
+    for query in [
+        "view=timeline",
+        "view=diff&cursor=0",
+        "view=diff&cursor=next",
+        "view=diff&commit=main",
+        "view=file_contents",
+        "view=file_contents&old_path=src/cart.rs",
+        "view=file_contents&old_path=src/cart.rs&new_path=src/cart.rs&commit=main",
+    ] {
+        let (status, res) = show(&s, "shop", query).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {res}");
+        assert_eq!(res["error"]["code"], "validation.failed", "{query}: {res}");
+    }
+    let (status, res) = show(&s, "missing", "view=diff").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{res}");
+    assert_eq!(github.sent(), []);
+}

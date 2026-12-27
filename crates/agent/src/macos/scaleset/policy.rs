@@ -79,7 +79,7 @@ pub struct HostProfile {
     /// Headless verification specifically for `ci-runner` (UID 503), catching console login or
     /// Fast User Switching GUI sessions even when another user owns `/dev/console`.
     pub runner_session: RunnerSessionState,
-    /// Current effective UID of the Technician controller process (must be `0`, root LaunchDaemon).
+    /// Current effective UID of the Orbit Agent controller process (must be `0`, root LaunchDaemon).
     pub effective_uid: u32,
     /// Stable per-boot identifier (e.g. `kern.bootsessionuuid` on macOS) used during crash
     /// recovery to distinguish live same-boot PGIDs from dead previous-boot PGIDs.

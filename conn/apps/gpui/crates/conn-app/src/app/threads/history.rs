@@ -8,7 +8,7 @@ use conn_client::ClientError;
 use conn_contract::OrchestrationV2ThreadHistoryPage;
 use gpui_kit::{App, Context, px};
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::chat::{HistoryAction, ReadingPosition};
 use crate::session_state::{SavedReadingPosition, sanitize_reading_positions};
 
@@ -142,7 +142,7 @@ impl Read {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Called before sync_open_threads closes the previous stream or set_thread resets its list.
     pub(in crate::app) fn prepare_history(&mut self, cx: &mut Context<'_, Self>) {
         let next = self
@@ -835,7 +835,7 @@ mod tests {
                 app.status = Some(conn_client::ConnectionStatus::Connected);
                 app.threads.history.plain_requests = Some(Vec::new());
                 app.set_thread_for_test(THREAD.into(), state, cx);
-                let request = |app: &mut ConnApp| {
+                let request = |app: &mut ConnMacApp| {
                     let requests = app
                         .threads
                         .history
@@ -954,7 +954,7 @@ mod tests {
                         offset_px,
                     }]
                 };
-                let heading = |app: &ConnApp| {
+                let heading = |app: &ConnMacApp| {
                     let history = &app.threads.history;
                     let read = history
                         .destination

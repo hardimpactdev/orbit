@@ -1,7 +1,7 @@
 //! The NATS-independent transport of a broker handoff: the encrypted archive of a stopped JetStream store and its
 //! staged pull over direct WireGuard HTTPS.
 //!
-//! Nothing here knows the agent's `Context` or NATS, so the Gateway can run the same code in-process for a local
+//! Nothing here knows the agent's `Context` or NATS, so the Hub can run the same code in-process for a local
 //! agentless Hub. The functions take paths, the operation key and plain values.
 //!
 //! - **Archive.** The whole stopped store is one tar stream (the `store/` folder, every file and folder with its mode
@@ -1014,7 +1014,7 @@ impl Pull {
     }
 }
 
-/// The fixtures the handoff's tests share, here and in the Technician: an operation key, a populated store and a tree
+/// The fixtures the handoff's tests share, here and in the Orbit Agent: an operation key, a populated store and a tree
 /// reader.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

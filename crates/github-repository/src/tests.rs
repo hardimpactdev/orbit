@@ -14,7 +14,7 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 
 const HEAD: &str = "0123456789012345678901234567890123456789";
 const STALE: &str = "0000000000000000000000000000000000000000";
-const TOKEN: &str = "ghs_factory_fixture";
+const TOKEN: &str = "ghs_tasks_fixture";
 
 struct Server(String, JoinHandle<()>);
 
@@ -45,7 +45,7 @@ impl Drop for Server {
 }
 
 fn app_headers(headers: &HeaderMap) {
-    assert_eq!(headers[AUTHORIZATION], "Bearer ghs_factory_fixture");
+    assert_eq!(headers[AUTHORIZATION], "Bearer ghs_tasks_fixture");
     assert_eq!(headers["accept"], "application/vnd.github+json");
     assert_eq!(headers["x-github-api-version"], "2022-11-28");
     assert_eq!(headers["user-agent"], "orbit-gateway");
@@ -241,6 +241,14 @@ async fn enqueue_binds_the_expected_head_and_refuses_graphql_errors() {
         .expect("enqueue at the approved head");
     assert_eq!(entry.id, "MQE_42");
     assert_eq!(client.enqueue("PR_42", STALE).await, Err(Error::GraphQl));
+    assert_eq!(
+        client.enqueue_detailed("PR_42", STALE).await,
+        Err(QueueError {
+            error: Error::GraphQl,
+            kind: None,
+            message: Some("head changed".into()),
+        })
+    );
     assert_eq!(
         client.enqueue("PR_42", "main").await,
         Err(Error::Invalid("head SHA"))

@@ -267,7 +267,7 @@ mod tests {
     };
     use std::sync::Arc;
     #[test]
-    fn conventional_prefix_and_whole_word_match_t3() {
+    fn conventional_prefix_and_whole_word_match_upstream() {
         for (input, expected) in [
             ("feat(scope: detail): Word", "feat(scope: detail): word"),
             ("feat(scope)): Word", "feat(scope)): Word"),

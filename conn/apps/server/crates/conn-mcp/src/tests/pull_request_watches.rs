@@ -86,7 +86,7 @@ fn with_host(base: Fixture, state: &'static str) -> Fixture {
 const URL: &str = "https://github.com/o/r/pull/7";
 
 #[tokio::test(flavor = "current_thread")]
-async fn watches_start_link_and_stop_as_t3() {
+async fn watches_start_link_and_stop_as_upstream() {
     let f = with_host(fixture("pr-watch"), "open");
     let mut swamp = Client::open(&f.service, client(true)).await;
     let thread = launch_as_swamp(&mut swamp, "Watch", "hang", "full-access", "default").await;
@@ -232,7 +232,7 @@ async fn guides_read_the_store_and_writes_start_or_join_runs() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn create_links_the_opened_pull_request_as_t3() {
+async fn create_links_the_opened_pull_request_as_upstream() {
     let f = with_host(fixture("pr-create"), "open");
     let mut swamp = Client::open(&f.service, client(true)).await;
     let thread = launch_as_swamp(&mut swamp, "Create", "hang", "full-access", "default").await;
@@ -289,7 +289,7 @@ async fn search_sources(swamp: &mut Client<'_>, thread: &str, query: &str) -> Ve
         .collect()
 }
 
-/// T3's `searchThreads` reads a thread's linked pull requests (`threadSearchPullRequests`).
+/// Upstream's `searchThreads` reads a thread's linked pull requests (`threadSearchPullRequests`).
 #[tokio::test(flavor = "current_thread")]
 async fn search_finds_a_thread_by_its_linked_pull_request() {
     let f = with_host(fixture("pr-search"), "open");

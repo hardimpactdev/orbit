@@ -5,9 +5,9 @@
 
 `publishing.json` holds one switch per publisher:
 
-- `builds-main`: the rolling `builds-main` release: ci.yml's Gateway and Agent builds (github.py
-  publish) and conn-server-linux.yml's Linux Conn Server archives (github.py station-publish and
-  station-prune);
+- `builds-main`: the rolling `builds-main` release: ci.yml's Hub and Agent builds (github.py
+  publish) and conn-server-linux.yml's Linux Conn Server archives (github.py conn-server-publish and
+  conn-server-prune);
 - `builds-rehearsal`: the isolated rolling `builds-rehearsal` release, the same publishers run with
   `--rehearsal` (github.py REHEARSAL). It is its own switch: turning it on never turns on, or stands
   in for, `builds-main`, and a rehearsal never reads, writes or prunes a `builds-main` asset;
@@ -15,8 +15,8 @@
 - `core-yaml-nightly`: core-yaml-nightly.yml's upgrade job, which also needs its repository
   variables and runner.
 
-`builds-main` is on: it keeps Orbit's existing main builds, which the Gateway and agents fetch
-(fleet releases). They run only for a main push that changed the Gateway or the Agent. The Linux
+`builds-main` is on: it keeps Orbit's existing main builds, which the Hub and agents fetch
+(fleet releases). They run only for a main push that changed the Hub or the Agent. The Linux
 Conn Server builds only for a main push that selects it (conn_server.py select). `builds-rehearsal`,
 `static-php` and `core-yaml-nightly` are off until their own reviewed opt-in. Changing a switch is a reviewed
 change to this file: it sits under tools/ci-plan, so the change runs every check cold, and a main push reuses

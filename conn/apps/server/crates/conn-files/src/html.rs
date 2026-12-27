@@ -134,7 +134,7 @@ pub fn read_source(files: &Files, path: &str) -> Result<String, HtmlError> {
     Ok(text)
 }
 
-/// Prepares an inline page with T3's bootstrap and validated, inlined local images.
+/// Prepares an inline page with upstream's bootstrap and validated, inlined local images.
 pub fn prepare(source: &str) -> Result<String, HtmlError> {
     reject_viewport_height(source)?;
     let (html, missing) = inline_images(&inject_bootstrap(source)?)?;

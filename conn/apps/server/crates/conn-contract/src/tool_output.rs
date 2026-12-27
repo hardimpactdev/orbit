@@ -353,7 +353,7 @@ pub fn read_brief_proposal(value: &Value) -> Option<OrbitTaskBriefProposal> {
     OrbitTaskBriefProposal::parse(result.data?.get(ORBIT_TASK_BRIEF_PROPOSAL_KEY)?).ok()
 }
 
-/// The task row fields an Orbit task card reads (T3's `ORBIT_TASK_CARD_FIELDS`).
+/// The task row fields an Orbit task card reads (upstream's `ORBIT_TASK_CARD_FIELDS`).
 const ORBIT_TASK_CARD_FIELDS: [&str; 11] = [
     "id",
     "title",
@@ -771,7 +771,7 @@ mod tests {
         })
     }
 
-    /// The envelopes a Station result reaches compaction in.
+    /// The envelopes a Conn Server result reaches compaction in.
     fn envelopes(body: &Value) -> Vec<Value> {
         let text = body.to_string();
         vec![

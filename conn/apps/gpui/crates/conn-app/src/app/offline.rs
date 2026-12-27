@@ -2,7 +2,7 @@
 //!
 //! A row wears the red bolt only for an environment the user keeps connected: the primary
 //! connection, a linked machine, or an Instance chosen for linking. An environment switched off
-//! or connected only while work needs it ([`ConnApp::linked_demand`]) never does. Lost means the
+//! or connected only while work needs it ([`ConnMacApp::linked_demand`]) never does. Lost means the
 //! connection failed, or it has not connected for [`GRACE`], however many reconnect attempts
 //! that took: a server restart or a laptop waking is not worth a badge (and the bolt would hide
 //! an Approval or a Question meanwhile).
@@ -15,7 +15,7 @@ use gpui_kit::Context;
 
 use conn_desktop::orbit::OrbitFleet;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use super::linked::LinkedEnvironments;
 use crate::sidebar::row_status::Offline;
 
@@ -97,7 +97,7 @@ fn lost(status: Option<&ConnectionStatus>, past_grace: bool) -> bool {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Records the primary connection's `status`.
     pub(super) fn watch_primary_status(
         &mut self,
@@ -173,7 +173,7 @@ impl ConnApp {
     }
 }
 
-/// [`ConnApp::offline_environments`] from the app's parts, for a caller that borrows others.
+/// [`ConnMacApp::offline_environments`] from the app's parts, for a caller that borrows others.
 /// `primary` is the primary connection's status, `None` without a connection.
 pub(super) fn offline_environments<'a>(
     linked: &'a LinkedEnvironments,

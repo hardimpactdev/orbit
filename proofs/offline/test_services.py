@@ -1,4 +1,4 @@
-"""The services a proof puts beside a Gateway: they answer what they claim to, and refuse what a real one would."""
+"""The services a proof puts beside a Hub: they answer what they claim to, and refuse what a real one would."""
 import base64
 import hashlib
 import json

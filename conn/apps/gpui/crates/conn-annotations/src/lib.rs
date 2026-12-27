@@ -39,7 +39,7 @@ const PIN_SIZE_PX: f32 = 22.0;
 const POPOVER_WIDTH_PX: f32 = 348.0;
 const COMPOSER_WIDTH_PX: f32 = 296.0;
 
-/// Actions emitted by a panel's annotation controls up to `RightPanel` -> `ConnApp`.
+/// Actions emitted by a panel's annotation controls up to `RightPanel` -> `ConnMacApp`.
 #[derive(Clone, Debug)]
 pub enum AnnotationAction {
     /// A new pin. The shell saves it (`annotations.create`) in the project of the thread that
@@ -90,8 +90,8 @@ pub enum MoveTargets {
 /// The largest integer a JSON number holds exactly.
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
-/// Whether `id` is a Hub annotation id: a plain positive decimal number, as Station shows Hub ids.
-/// Only a secondary check: a local Station can number its own annotations too.
+/// Whether `id` is a Hub annotation id: a plain positive decimal number, as Conn Server shows Hub ids.
+/// Only a secondary check: a local Conn Server can number its own annotations too.
 #[must_use]
 pub fn is_hub_annotation_id(id: &str) -> bool {
     let bytes = id.as_bytes();
@@ -646,7 +646,7 @@ fn popover_surface(tokens: &Tokens) -> conn_theme::Rgba {
     }
 }
 
-/// The name of an annotation's state and its status dot, mapped as T3's `StatusDotBadge` does:
+/// The name of an annotation's state and its status dot, mapped as upstream's `StatusDotBadge` does:
 /// done is success, working is info. A question gets the warning colour. `Waiting` is the resting
 /// state, so it shows no dot.
 pub fn annotation_status(

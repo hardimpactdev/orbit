@@ -290,7 +290,7 @@ async fn a_missing_generator_and_an_unreadable_reference_fail_in_words() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_marker_reads_the_key_from_the_t3_secret_store() {
+async fn a_marker_reads_the_key_from_the_upstream_secret_store() {
     let stub = Stub::start(|_| (200, json!({"data": []}).to_string())).await;
     let dir = temp_dir("store");
     let Value::Object(settings) = generator(
@@ -324,7 +324,7 @@ async fn a_marker_reads_the_key_from_the_t3_secret_store() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn replies_the_t3_server_cannot_read_fail_as_it_does() {
+async fn replies_the_upstream_server_cannot_read_fail_as_it_does() {
     let stub = Stub::start(|_| (200, "not json".into())).await;
     let f = fixture(
         "unreadable",
@@ -463,7 +463,7 @@ mod titles {
         assert!(stub.taken().is_empty(), "no request");
     }
 
-    /// The default title model is Codex: the prompt goes to the Codex instance with T3's
+    /// The default title model is Codex: the prompt goes to the Codex instance with upstream's
     /// schema text and the whole selection, and its answer is the title.
     #[tokio::test(flavor = "current_thread")]
     async fn an_agent_title_model_asks_its_provider() {
@@ -549,7 +549,7 @@ mod titles {
         );
     }
 
-    /// T3 waits 2 s, then 4 s (`Schedule.exponential("2 seconds")`); the test waits 1 ms on
+    /// Upstream waits 2 s, then 4 s (`Schedule.exponential("2 seconds")`); the test waits 1 ms on
     /// the real clock, because a paused clock moves on while loopback I/O is pending.
     #[tokio::test(flavor = "current_thread")]
     async fn a_first_title_tries_three_times_and_a_regenerate_once() {
@@ -582,7 +582,7 @@ mod titles {
         };
         titles.title(regenerate).await.unwrap_err();
         assert_eq!(stub.taken().len(), 1, "no retry");
-        // Only white space is still a message: the T3 server sends it too.
+        // Only white space is still a message: the upstream server sends it too.
         assert!(titles.title(initial("   ")).await.is_err());
         assert_eq!(stub.taken().len(), 3);
         let empty = titles.title(initial("")).await.unwrap_err();
@@ -614,7 +614,7 @@ mod titles {
     }
 }
 
-/// A deliberate difference from the T3 server: a link-local base URL (a cloud host's metadata
+/// A deliberate difference from the upstream server: a link-local base URL (a cloud host's metadata
 /// service) is refused without a connection; loopback, as every case here shows, stays open.
 #[tokio::test(flavor = "current_thread")]
 async fn a_link_local_base_url_is_refused_without_a_call() {

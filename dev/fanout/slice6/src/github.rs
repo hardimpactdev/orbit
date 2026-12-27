@@ -103,7 +103,7 @@ pub(crate) async fn run(fleet: &Fleet) -> Result<()> {
             }
         })
         .await
-        .context("Gateway did not return after installing the GitHub fixture")?;
+        .context("Hub did not return after installing the GitHub fixture")?;
         check(fleet, &calls).await
     }
     .await;

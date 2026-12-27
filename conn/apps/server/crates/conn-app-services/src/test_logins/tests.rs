@@ -335,7 +335,7 @@ async fn concurrent_saves_preserve_both_entries() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn reads_t3_records_and_refuses_corruption_without_overwriting_it() {
+async fn reads_upstream_records_and_refuses_corruption_without_overwriting_it() {
     let dir = TempDir::new("t3-valid");
     let record = json!({
         "version": 1,
@@ -509,13 +509,13 @@ async fn test_login_model_debug_redacts_password_and_otp_secret() {
     app.shutdown().await;
 }
 
-/// T3's `matchingOrigin`, `parseSavedUrl`, `parseTotpSetup` and `totpCode`
-/// (recorded once from T3's code).
+/// Upstream's `matchingOrigin`, `parseSavedUrl`, `parseTotpSetup` and `totpCode`
+/// (recorded once from upstream's code).
 #[test]
 fn fill_rules_match_t3s_functions() {
     let cases: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("credential-cases.json")).expect("T3 cases");
-    assert_eq!(cases.len(), 299, "expected all 299 T3 parity cases");
+        serde_json::from_str(include_str!("credential-cases.json")).expect("Upstream cases");
+    assert_eq!(cases.len(), 299, "expected all 299 upstream parity cases");
     for case in cases {
         let actual = match case["kind"].as_str().expect("kind") {
             "origin" => {

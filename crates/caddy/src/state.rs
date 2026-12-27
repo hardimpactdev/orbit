@@ -1,5 +1,5 @@
 //! What the node's Caddy configuration is built from, kept by the agent in one root-only file so it outlives an agent
-//! restart: the Gateway's sites, each production Instance's live release, each sleeping Instance's swapped upstream,
+//! restart: the Hub's sites, each production Instance's live release, each sleeping Instance's swapped upstream,
 //! and the websocket role's servers.
 
 use std::collections::BTreeMap;
@@ -17,7 +17,7 @@ use super::site::{Dial, Site};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
-    /// The Gateway's sites, by Route id.
+    /// The Hub's sites, by Route id.
     #[serde(default)]
     pub sites: BTreeMap<i64, Site>,
     /// Cluster proxies and source rules survive ordinary Route convergence and agent restarts.

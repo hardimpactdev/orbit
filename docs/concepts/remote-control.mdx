@@ -14,7 +14,7 @@ Remote Control shows a macOS VM Instance's screen and sends it keyboard, mouse a
 Send `POST /api/v1/instances/{instance}/remote-control/token` with no body over HTTP from the viewer's Node. There is no MCP tool, so a token never appears in a transcript.
 
 ```sh
-curl -X POST https://gateway.orbit/api/v1/instances/263/remote-control/token
+curl -X POST https://hub.orbit/api/v1/instances/263/remote-control/token
 ```
 
 ```json
@@ -25,7 +25,7 @@ The answer carries `Cache-Control: no-store`. `expires_at` is in Unix seconds, 6
 
 The Hub issues a token only when all of these hold:
 
-- the calling Node has a grant to the Instance's Node, or has Gateway authority
+- the calling Node has a grant to the Instance's Node, or has Hub authority
 - the Instance is a macOS VMPal Instance, one cloned from a VM template
 - the Instance has its own Remote Control port
 - the Instance is `active` and `awake`
@@ -35,7 +35,7 @@ A grant to the Instance's Node means full control: the viewer may watch, type an
 | Status | Code | When |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden` | The caller is not a registered WireGuard peer, or the request comes from a browser origin. |
-| `403` | `node_access.required` | The caller has no grant to the Instance's Node. Without Gateway authority an unknown Instance is refused this way too. |
+| `403` | `node_access.required` | The caller has no grant to the Instance's Node. Without Hub authority an unknown Instance is refused this way too. |
 | `404` | `not_found` | No Instance has this ID. |
 | `409` | `node.unsupported_platform` | The Instance is not a macOS VMPal Instance. |
 | `409` | `remote_control.unavailable` | The VM was created before Remote Control had its own port. Create it again to use Remote Control. |
@@ -56,11 +56,11 @@ VMs created before Remote Control had its own port keep working as they are. The
 
 ## Revocation
 
-A token lives 60 seconds, so the Hub ends the Remote Control connections a revocation no longer allows. A Mac host's Remote Control route records each connection's peer, the viewer's WireGuard address. When access is removed, the Hub sends the Technician action `remote_control.drop_peer` with `peer_ip`, and with `instance_id` to limit it to one Instance:
+A token lives 60 seconds, so the Hub ends the Remote Control connections a revocation no longer allows. A Mac host's Remote Control route records each connection's peer, the viewer's WireGuard address. When access is removed, the Hub sends the Orbit Agent action `remote_control.drop_peer` with `peer_ip`, and with `instance_id` to limit it to one Instance:
 
 | Change | Peer address | Hosts |
 | --- | --- | --- |
-| [Grant removal](/api/node/access-remove) | The consumer's | The serving node, when it is a Mac host. Every Mac host when the serving node is the Gateway node. |
+| [Grant removal](/api/node/access-remove) | The consumer's | The serving node, when it is a Mac host. Every Mac host when the serving node is the Hub node. |
 | Identity change (name, address or key) | The node's address before the change | Every other Mac host |
 | Node removal | The node's | Every other Mac host |
 

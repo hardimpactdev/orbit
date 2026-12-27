@@ -10,7 +10,7 @@ Set an Instance's FrankenPHP scrape preference or idle sleep policy. For product
 ```sh
 curl -X PATCH -H "Content-Type: application/json" \
   -d '{"metrics":true}' \
-  https://gateway.example/api/v1/instances/14
+  https://hub.example/api/v1/instances/14
 ```
 
 ## Request
@@ -38,7 +38,7 @@ Each entry in `shared_paths` must follow these rules (the whole request is rejec
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Eligibility**: For `branch` and `shared_paths`, the ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
 - **Execution**: Updates the supplied fields in one transaction and returns HTTP `200 OK` with the Instance and its effective boolean `never_sleep` and `metrics` values. Omitted settings keep their current values.
-- **FrankenPHP metrics**. Update `metrics` even while an Instance is asleep or its node is unreachable. The Gateway stores the setting without contacting the node or restarting FrankenPHP. Prometheus picks up the change on its next 30-second [discovery refresh](/api/metrics/discovery).
+- **FrankenPHP metrics**. Update `metrics` even while an Instance is asleep or its node is unreachable. The Hub stores the setting without contacting the node or restarting FrankenPHP. Prometheus picks up the change on its next 30-second [discovery refresh](/api/metrics/discovery).
 - **Automatic deploys**: Updating the deployment branch does not change `auto_deploy` settings, pause state, or history, but the next automatic deployment tick reads the new branch head. Use [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable) and [`instance:auto-deploy:disable`](/api/instance/auto-deploy-disable) to manage automatic deployments.
 
 ## Flow

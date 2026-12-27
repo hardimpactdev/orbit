@@ -3,7 +3,7 @@
 //! - `PATCH /nodes/{node}` with `name`, `platform` or `wireguard_public_key`. A node's name is its agent's NATS identity
 //!   (subjects, consumer, permissions), so only a node whose agent never connected (an operator device) is renamed. The
 //!   WireGuard key is set only for an operator device: a Linux node's agent makes its own key. Setting
-//!   `wireguard_ip` or `wireguard_public_key` needs Gateway authority; a grant to the node is not enough.
+//!   `wireguard_ip` or `wireguard_public_key` needs Hub authority; a grant to the node is not enough.
 //! - `dns_server_override` names the node's private resolver: the active `dns` holder's WireGuard address or its
 //!   recorded `lan_ip`, never another address. `null` clears it back to the holder's WireGuard address. A change
 //!   re-converges only that node's WireGuard peer; a `lan_ip` resolver must answer the node's check there, or the change
@@ -109,7 +109,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "task_slots",
 ];
 
-/// The switches of a macOS host. Each is off by default, only Gateway authority changes one, and none needs another.
+/// The switches of a macOS host. Each is off by default, only Hub authority changes one, and none needs another.
 const MAC_SWITCHES: &[&str] = &["remote_control", "devices", "devices_allow_agents"];
 
 /// Whether `body` changes Mac switches and nothing else. The Hub applies them itself, so such a change is saved while
@@ -563,20 +563,20 @@ async fn update_node(
     let name = requested_name.filter(|n| *n != current.name);
     let platform = string(&body, "platform")?.filter(|p| *p != current.platform);
     // The name is the node's identity and its platform decides what enrollment admits (`nodes/whoami/enroll` takes
-    // Linux and macOS peers), so only Gateway authority changes either. A grant to the node is not enough.
+    // Linux and macOS peers), so only Hub authority changes either. A grant to the node is not enough.
     if name.is_some() || platform.is_some() {
-        super::require_access(state, caller, &access::Scope::Gateway).await?;
+        super::require_access(state, caller, &access::Scope::Hub).await?;
     }
-    // A WireGuard key is the node's network identity. Like its address, only Gateway authority sets it: whoever
+    // A WireGuard key is the node's network identity. Like its address, only Hub authority sets it: whoever
     // holds the matching private key becomes the node.
     if body.contains_key("wireguard_public_key") {
-        super::require_access(state, caller, &access::Scope::Gateway).await?;
+        super::require_access(state, caller, &access::Scope::Hub).await?;
     }
     let key = string(&body, "wireguard_public_key")?
         .filter(|k| current.wireguard_public_key.as_deref() != Some(*k));
     let address = match string(&body, "wireguard_ip")? {
         Some(raw) => {
-            super::require_access(state, caller, &access::Scope::Gateway).await?;
+            super::require_access(state, caller, &access::Scope::Hub).await?;
             let address = access::WireGuardNetwork::configured()
                 .address(raw)
                 .ok_or_else(|| {
@@ -593,7 +593,7 @@ async fn update_node(
     if address.is_some() && state.serving_node.as_deref() == Some(node) {
         return Err(ApiError::conflict(
             "node.serving_host",
-            "The serving host's address is configured by the Gateway.",
+            "The serving host's address is configured by the Hub.",
         ));
     }
     if address.is_some()
@@ -614,19 +614,19 @@ async fn update_node(
         Some(raw) => {
             let next = raw.as_deref().map(parse_resolver).transpose()?;
             if next.map(|ip| ip.to_string()) != current.dns_server_override {
-                super::require_access(state, caller, &access::Scope::Gateway).await?;
+                super::require_access(state, caller, &access::Scope::Hub).await?;
                 Some((next, check_resolver(state, &current, next).await?))
             } else {
                 None
             }
         }
     };
-    // A grant holder cannot opt a screen or devices into use. Role addition already requires Gateway authority.
+    // A grant holder cannot opt a screen or devices into use. Role addition already requires Hub authority.
     if body
         .get("settings")
         .is_some_and(|patch| MAC_SWITCHES.iter().any(|key| patch.get(key).is_some()))
     {
-        super::require_access(state, caller, &access::Scope::Gateway).await?;
+        super::require_access(state, caller, &access::Scope::Hub).await?;
     }
     let settings_patch = body.get("settings");
     let settings = changed_settings(&current, platform, settings_patch).await?;
@@ -716,7 +716,7 @@ async fn update_node(
         if state.serving_node.as_deref() == Some(node) {
             return Err(ApiError::conflict(
                 "node.serving_host",
-                "The Gateway's serving host cannot be renamed.",
+                "The Hub's serving host cannot be renamed.",
             ));
         }
         if db::get_node(new).await?.is_some() {
@@ -1111,7 +1111,7 @@ async fn update_node(
                 approval: &db::provider_approval::load().await?,
                 task_slots_used,
                 default_resolver: crate::vpn::default_resolver().await?,
-                gateway_destination: crate::vpn::gateway_destination(state).await?,
+                hub_destination: crate::vpn::hub_destination(state).await?,
             },
         )
     });
@@ -1361,7 +1361,7 @@ fn parse_resolver(raw: &str) -> ApiResult<Ipv4Addr> {
 }
 
 /// Refuses a resolver change before anything is written: the `dns` holder must be one node, a set resolver must be
-/// one of its addresses, and only a managed Linux peer, the node the Gateway converges, takes one. A `lan_ip` resolver
+/// one of its addresses, and only a managed Linux peer, the node the Hub converges, takes one. A `lan_ip` resolver
 /// is proven from the node itself, so that node must be online. Answers whether the change needs that proof.
 async fn check_resolver(
     state: &AppState,
@@ -1394,7 +1394,7 @@ async fn check_resolver(
         return Err(ApiError::conflict(
             "node.dns_server_override_unmanaged",
             format!(
-                "Node {} is not a managed Linux VPN peer: the Gateway does not set its resolver.",
+                "Node {} is not a managed Linux VPN peer: the Hub does not set its resolver.",
                 node.name
             ),
         ));

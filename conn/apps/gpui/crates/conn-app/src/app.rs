@@ -1,4 +1,4 @@
-//! Root [`ConnApp`] GPUI view holding shell state, layout state, and theme tokens.
+//! Root [`ConnMacApp`] GPUI view holding shell state, layout state, and theme tokens.
 
 use std::collections::{HashMap, HashSet};
 
@@ -252,7 +252,8 @@ fn draft_workspace_strategy(draft: &DraftThreadState) -> serde_json::Value {
 }
 
 /// Why an agent's panel request reached Conn before the primary server said who it is.
-pub(crate) const PRIMARY_NOT_READY: &str = "Commander is still connecting to this server, so it did not open the panel. Try again in a moment.";
+pub(crate) const PRIMARY_NOT_READY: &str =
+    "Conn is still connecting to this server, so it did not open the panel. Try again in a moment.";
 
 /// The connection an agent's panel request came from.
 pub(super) enum PanelOrigin {
@@ -297,12 +298,12 @@ struct FilesSubscription {
 }
 
 /// Root view of the Conn native desktop shell.
-pub(crate) struct ConnApp {
+pub(crate) struct ConnMacApp {
     tokens: Tokens,
     geometry: ShellGeometry,
     shell: ShellState,
     /// What the primary shell items applied since the app last caught up with them changed
-    /// ([`ConnApp::settle_shell`]): a burst of items is settled once.
+    /// ([`ConnMacApp::settle_shell`]): a burst of items is settled once.
     pending_shell: Option<conn_state::ShellChange>,
     layout: LayoutState,
     active_workspace: Option<String>,
@@ -372,7 +373,7 @@ pub(crate) struct ConnApp {
     /// Debounced persistence of `session_state.json`.
     session_saves: session::SessionSaves,
     /// How quitting leaves the browser host: shut down on an explicit quit (the default), left
-    /// running for the next Commander on an update restart or a completed handover.
+    /// running for the next Conn on an update restart or a completed handover.
     host_quit_mode: crate::runtime_warmup::HostQuitMode,
     /// The outgoing app of an update handover detached its preview tabs (from GO until it quits,
     /// or until the handover is called off): no sync hosts them again meanwhile.
@@ -428,7 +429,7 @@ pub(crate) struct ConnApp {
     pending_recovered_panel_owners: std::collections::BTreeSet<String>,
     /// Where every thread's panel is saved, and its pending and last writes.
     panel_saves: thread_panels::PanelSaves,
-    /// Hosts the browser tabs for agents, as T3's desktop does (`hostDesktopTab`).
+    /// Hosts the browser tabs for agents, as upstream's desktop does (`hostDesktopTab`).
     preview_host: crate::preview_host::PreviewHost,
     /// The window that makes the pages agents ask for.
     preview_window: Option<gpui_kit::AnyWindowHandle>,
@@ -522,7 +523,7 @@ pub(crate) struct ConnApp {
     server_label: Option<String>,
     /// Monotonic counter incremented on every live server switch so stale event pumps stop cleanly.
     connection_gen: u64,
-    /// Orbit Gateway Nodes/Instances, profile, workspace, theme, and desktop settings sync state.
+    /// Orbit Hub Nodes/Instances, profile, workspace, theme, and desktop settings sync state.
     orbit: crate::orbit_sync::OrbitSyncState,
     /// Thread id requested via `conn://thread/...` or control socket while switching servers.
     pending_open_thread: Option<String>,
@@ -556,9 +557,9 @@ pub(crate) struct ConnApp {
     annotations: Vec<conn_state::AnnotationRecord>,
 }
 
-impl std::fmt::Debug for ConnApp {
+impl std::fmt::Debug for ConnMacApp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConnApp")
+        f.debug_struct("ConnMacApp")
             .field("layout", &self.layout)
             .field("active_workspace", &self.active_workspace)
             .field("projects", &self.shell.projects.len())
@@ -567,7 +568,7 @@ impl std::fmt::Debug for ConnApp {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// [`Self::new_with_boot_theme`] with the saved theme record (none under `cfg(test)`).
     #[cfg(test)]
     #[must_use]
@@ -1357,7 +1358,7 @@ impl ConnApp {
                 });
             });
         });
-        // A recovery pass that found the panel service an earlier Commander left: mount the
+        // A recovery pass that found the panel service an earlier Conn left: mount the
         // panels its sessions belong to, open and parked, so they reattach before their grace
         // ends.
         let weak = cx.weak_entity();
@@ -1378,8 +1379,8 @@ impl ConnApp {
             app.leave_preview_tabs_on_quit(mode);
             crate::panels::annotator_surfaces::shutdown();
             // After the pages. An explicit quit cancels a start under way (its child reaped) and
-            // asks a running host to exit, so no host outlives Commander; an update restart or a
-            // completed handover detaches instead, so the next Commander reattaches to it.
+            // asks a running host to exit, so no host outlives Conn; an update restart or a
+            // completed handover detaches instead, so the next Conn reattaches to it.
             app.host_quit_mode.apply();
             app.quit_saves(cx)
         })
@@ -1521,7 +1522,7 @@ impl ConnApp {
     not(feature = "automation"),
     expect(dead_code, reason = "called by views wired in later phases")
 )]
-impl ConnApp {
+impl ConnMacApp {
     /// The selected thread for its details: the shell row, else the open thread's record.
     pub(crate) fn selected_thread_record(&self) -> Option<ThreadRecord<'_>> {
         let id = self.layout.selected_thread_id.as_deref()?;
@@ -1572,7 +1573,7 @@ enum ThemeSource {
     Automation,
 }
 
-impl Focusable for ConnApp {
+impl Focusable for ConnMacApp {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }

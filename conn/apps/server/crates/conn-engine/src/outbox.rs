@@ -1,20 +1,20 @@
-//! The effect outbox (T3's `EffectOutbox.ts`, the `orchestration_v2_effect_outbox` table).
+//! The effect outbox (upstream's `EffectOutbox.ts`, the `orchestration_v2_effect_outbox` table).
 //!
 //! A command's effects are rows written in the transaction that commits the command, so work
 //! the store holds never depends on the caller that asked for it. A worker claims the rows
 //! later and runs them (`EffectWorker.ts`).
 //!
-//! Rows of one thread run one at a time, in commit order, in their lane. T3 keeps title
+//! Rows of one thread run one at a time, in commit order, in their lane. Upstream keeps title
 //! generation apart from the thread's other work (`claimableCandidatePredicate`); so does
 //! [`Lane::Title`]. [`Lane::Free`] is ours: a Stop's `AbandonStart` must reach the provider while
-//! the start it abandons still runs, where T3 signals the running effect's cancellation instead,
+//! the start it abandons still runs, where upstream signals the running effect's cancellation instead,
 //! `RemoteTaskChanged` only wakes a follower, and `DisableSchedules` must not wait for a settled
 //! thread's sessions to close.
 //!
 //! What a server process left `pending` or `running` when it stopped is reconciled at the next
 //! start (`reconcileAfterProcessLoss`): see [`PROCESS_BOUND`].
 //!
-//! A rollback keeps its phase in its row's `progress` (`rollback.rs`): T3 has no such journal;
+//! A rollback keeps its phase in its row's `progress` (`rollback.rs`): upstream has no such journal;
 //! it lets a restart tell whether the provider was asked to roll back.
 
 use rusqlite::{Connection, params};
@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS settle_scripts (
 );
 ";
 
-/// `SETTLED_EFFECT_RETENTION`: settled rows are kept 7 days. Failed rows stay, as in T3.
+/// `SETTLED_EFFECT_RETENTION`: settled rows are kept 7 days. Failed rows stay, as in upstream.
 pub(crate) const SETTLED_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// `PRUNE_BATCH_SIZE`: each delete is its own statement, and the worker lets the store go
 /// between batches.
@@ -104,7 +104,7 @@ pub(crate) const PROCESS_BOUND: [&str; 9] = [
 const DISABLE_SCHEDULES: &str = "thread.disable-schedules";
 
 impl Effect {
-    /// The row's `effect_type`: T3's name where T3 has the effect.
+    /// The row's `effect_type`: upstream's name where upstream has the effect.
     pub(crate) fn effect_type(&self) -> &'static str {
         match self {
             Self::Rollback(_) => "provider-thread.rollback",
@@ -504,7 +504,7 @@ impl Store {
                 }
             }
             claimed.sort_by_key(|c| c.id);
-            // A failed row frees its lane: claim again, as T3's claim loop does.
+            // A failed row frees its lane: claim again, as upstream's claim loop does.
             if claimed.is_empty() && unreadable {
                 continue;
             }

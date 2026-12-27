@@ -2,7 +2,7 @@
 //! first, each with its eight delivery stages.
 //!
 //! The read is strictly passive, like the rest of the evidence: it reads `task_published_revisions`, the review and
-//! delivery handoffs, the Gateway's checks, the remembered pull request state and the task's own merge and deployment
+//! delivery handoffs, the Hub's checks, the remembered pull request state and the task's own merge and deployment
 //! columns. It never asks GitHub and never wakes the task instance.
 //!
 //! Only the latest revision (`current`) has a live pull request, queue, merge, deployment, verification or preview; an
@@ -45,7 +45,7 @@ struct ReviewFact {
     at: String,
 }
 
-/// The latest check the Gateway ran on a delivered commit.
+/// The latest check the Hub ran on a delivered commit.
 #[derive(Debug, Clone)]
 struct CheckFact {
     status: String,
@@ -711,7 +711,7 @@ mod tests {
             );
             assert_eq!(s.checks.state, state);
         }
-        // A red GitHub check on the current head wins over a green Gateway check.
+        // A red GitHub check on the current head wins over a green Hub check.
         let red = PullState {
             failed_sha: Some(A.into()),
             failed_check: Some("ci / test".into()),

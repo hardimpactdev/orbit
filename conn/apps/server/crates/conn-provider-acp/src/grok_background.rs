@@ -2,7 +2,7 @@
 //! which tool starts a background shell task or a monitor, which tool or text ends one, and
 //! the `x.ai/task_*` lifecycle notifications. Pure functions on tool state and text.
 //!
-//! T3 matches with regular expressions; this crate has no regex dependency, so each pattern
+//! Upstream matches with regular expressions; this crate has no regex dependency, so each pattern
 //! is a small hand-written matcher. The patterns are named next to each matcher. `\s` is
 //! taken as ASCII white space.
 

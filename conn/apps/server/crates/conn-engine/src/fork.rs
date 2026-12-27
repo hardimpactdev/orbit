@@ -1,4 +1,4 @@
-//! `thread.fork`, as the T3 server forks (`Orchestrator.ts` `dispatchThreadFork`,
+//! `thread.fork`, as the upstream server forks (`Orchestrator.ts` `dispatchThreadFork`,
 //! `ThreadForkService.ts`, `CommandPolicy.ts` `decideForkExecution`, and the native fork in
 //! `ProviderTurnStartService.ts`).
 //!

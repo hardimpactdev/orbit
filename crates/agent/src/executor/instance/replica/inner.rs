@@ -300,7 +300,7 @@ impl<'a> Stage<'a> {
         if digest(&snapshot, &self.plan.snapshot)? != expected {
             return Err(invalid());
         }
-        // No instance lock during a potentially full local copy. Gateway rechecks both halves.
+        // No instance lock during a potentially full local copy. Hub rechecks both halves.
         let lock = migration_lock((
             self.store.project.clone(),
             self.store.pool.clone(),

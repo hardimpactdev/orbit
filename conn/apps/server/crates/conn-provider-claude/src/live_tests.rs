@@ -265,7 +265,7 @@ async fn live_one_turn() {
 #[ignore = "runs the real claude CLI"]
 async fn live_permission_round_trip() {
     let scratch = Scratch::new("perm");
-    // The user's own allow rules would answer the prompt before T3 sees it.
+    // The user's own allow rules would answer the prompt before upstream sees it.
     let config = IsolatedConfig::new();
     let provider = ClaudeProvider::new(
         "claudeAgent".into(),
@@ -369,7 +369,7 @@ async fn live_interrupt_then_continue() {
             .clone(),
     )
     .unwrap();
-    // As T3: the interrupt closed the query, and the CLI exited before it returned.
+    // As upstream: the interrupt closed the query, and the CLI exited before it returned.
     assert!(
         session.live_query().is_none(),
         "the interrupt closed the query"
@@ -976,7 +976,7 @@ async fn live_subagent_runs_bash() {
     session.close().await;
 }
 
-/// An image attachment, read from the attachments directory as T3 stores it.
+/// An image attachment, read from the attachments directory as upstream stores it.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "runs the real claude CLI"]
 async fn live_image_turn() {

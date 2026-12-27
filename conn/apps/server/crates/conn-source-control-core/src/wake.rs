@@ -1,4 +1,4 @@
-//! A pull request watch's wake and how several become one, as T3's
+//! A pull request watch's wake and how several become one, as upstream's
 //! `apps/server/src/orchestration-v2/pullRequestWatch.ts` does it
 //! (`combinePullRequestWatchWakes`). The engine rebuilds a queued wake with it; what a wake
 //! says is written in `conn-source-control` (`pull_requests/watch.rs`).

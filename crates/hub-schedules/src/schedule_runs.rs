@@ -2,7 +2,7 @@
 //! `CompleteScheduleAction`, which took `POST /schedules/{id}/complete` from the old agent).
 //!
 //! Orbit's rules: only the Schedule's host node may report its runs, and a Schedule being removed takes none. A run is
-//! recorded once: the node keeps its record until the Gateway answers `ok`, so a run can arrive again.
+//! recorded once: the node keeps its record until the Hub answers `ok`, so a run can arrive again.
 
 use chrono::Utc;
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
@@ -210,10 +210,10 @@ mod tests {
         let key = nkeys::KeyPair::new_user();
         let live = Live::start(&[("n1", &key)]).await;
         let node = live.node("n1", &key).await;
-        let mut gateway = (*state(&app).await).clone();
-        gateway.nats = live.gateway.clone();
-        gateway.subject_prefix = PREFIX.into();
-        let sub = subscribe(&gateway).await.unwrap();
+        let mut app_state = (*state(&app).await).clone();
+        app_state.nats = live.hub.clone();
+        app_state.subject_prefix = PREFIX.into();
+        let sub = subscribe(&app_state).await.unwrap();
         let listener = laravel::task::spawn(receive(sub));
 
         let s = schedule().await;

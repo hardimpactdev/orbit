@@ -552,7 +552,7 @@ pub fn destroy(s: &Settings, id: u64) -> Result<Value, ActionError> {
         s,
         &super::split::split_lan_peer_prefix(id),
     )?;
-    // Its sites answer 503 until the Gateway withdraws them; the node forgets the release.
+    // Its sites answer 503 until the Hub withdraws them; the node forgets the release.
     let caddy = crate::executor::roles::caddy::node(s);
     orbit_caddy::block_on(caddy.switch_release(id, None))??;
     let paths = Paths::new(s, id);
@@ -570,7 +570,7 @@ fn mirror(s: &Settings, id: u64) -> String {
     format!("{}/release-repositories/{id}.git", s.lib())
 }
 
-/// Reports the host, pool and cgroup measurements that the Gateway uses to admit a deploy.
+/// Reports the host, pool and cgroup measurements that the Hub uses to admit a deploy.
 pub fn capacity_read(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let id = params["instance_id"]
         .as_u64()
@@ -842,7 +842,7 @@ impl<'a> Node<'a> {
         }))
     }
 
-    /// Writes the Gateway's `.env` into the live release and refreshes its runtime (Orbit's production `env:sync`): when
+    /// Writes the Hub's `.env` into the live release and refreshes its runtime (Orbit's production `env:sync`): when
     /// the release caches its configuration, `php artisan config:cache` again as `agent`; when `role` is not
     /// [`ReleaseRole::Worker`], the web server reloads (a fresh PHP worker reads the new values); and the running
     /// Processes in `restart` restart. Answers the live commit, whether the cache was built, and the restarted units.

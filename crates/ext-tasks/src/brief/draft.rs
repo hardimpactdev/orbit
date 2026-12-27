@@ -8,7 +8,7 @@
 //! - provenance: `repo` (the Project's GitHub repository, `owner/name`), `base_ref` with the full lower-case
 //!   `base_commit` it pointed to, `excluded_changes`, and `source_link`, a private opaque reference to where the brief
 //!   came from. A source link carries no credentials and no transcript text: its characters leave no room for a user
-//!   name, a query string or prose. It authorizes nothing, and only a caller with Gateway access reads it back.
+//!   name, a query string or prose. It authorizes nothing, and only a caller with Hub access reads it back.
 //!
 //! - `start: true`, Save and start: the same transaction that saves the draft (or answers the earlier one) also records
 //!   that a start was requested. It needs a `submission_id`, so a lost reply is retried without a second task.
@@ -305,7 +305,7 @@ fn write_canonical(out: &mut String, value: &Value) {
 /// Who may submit `draft` for Project `project`, checked before the create transaction because it asks the Host.
 ///
 /// - A submission ID is scoped to an identified caller.
-/// - A draft with a source link is a private-thread draft: only a caller with Gateway access, never a restricted task
+/// - A draft with a source link is a private-thread draft: only a caller with Hub access, never a restricted task
 ///   instance, may record one, as only such a caller reads it back.
 /// - A named `repo` must be the Project's own GitHub repository.
 ///
@@ -325,11 +325,11 @@ pub(crate) async fn authorize(
         ));
     }
     let provenance = draft.provenance.as_ref();
-    if provenance.is_some_and(|p| p.source_link.is_some()) && !host.gateway_access(caller).await? {
+    if provenance.is_some_and(|p| p.source_link.is_some()) && !host.hub_access(caller).await? {
         return Err(Refusal::new(
             403,
             "node_access.required",
-            "Saving a draft with a source link needs Gateway access; a task instance cannot submit one.",
+            "Saving a draft with a source link needs Hub access; a task instance cannot submit one.",
         ));
     }
     if let Some(repo) = provenance.and_then(|p| p.repo.as_deref()) {
@@ -525,7 +525,7 @@ pub(crate) async fn previewed_base(task: i64) -> Result<Option<PreviewedBase>, R
     }))
 }
 
-/// Whether a view shows the private source link: only to a caller with Gateway access.
+/// Whether a view shows the private source link: only to a caller with Hub access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceLink {
     Shown,

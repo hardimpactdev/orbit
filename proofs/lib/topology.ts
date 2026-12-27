@@ -1,6 +1,6 @@
 const nested = { gateway: 1024, "app-a": 6144, "app-b": 6144, allowed: 512 };
 export const topologies = {
-  // World A: a managed Gateway, one bare Node, one that already serves production, and
+  // World A: a managed Hub, one bare Node, one that already serves production, and
   // two plain peers. The packages every role needs are installed on both Nodes.
   control: {
     memory: { gateway: 2048, "node-a": 2048, "node-b": 2048, allowed: 512, denied: 512, machine: 1536 },

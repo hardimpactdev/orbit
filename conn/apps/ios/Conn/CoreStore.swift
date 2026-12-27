@@ -284,7 +284,7 @@ final class CoreStore {
     /// The Hub client shared by task agents' links and the Pull requests page, made on first use.
     private func hubClient() throws -> OrbitCore {
         if let linkOrbit { return linkOrbit }
-        let created = try OrbitCore(gatewayUrl: Self.taskGateway)
+        let created = try OrbitCore(hubUrl: Self.taskHub)
         linkOrbit = created
         return created
     }
@@ -489,10 +489,10 @@ final class CoreStore {
         }
     }
 
-    /// The same Gateway serves the board, the resolver and the held session.
-    static var taskGateway: String? {
+    /// The same Hub serves the board, the resolver and the held session.
+    static var taskHub: String? {
         #if DEBUG && targetEnvironment(simulator)
-        ProcessInfo.processInfo.environment["CONN_TEST_TASK_GATEWAY"]
+        ProcessInfo.processInfo.environment["CONN_TEST_TASK_HUB"]
         #else
         nil
         #endif
@@ -525,14 +525,14 @@ final class CoreStore {
             KeychainStore.clearSession(scope: scope)
             try? FileManager.default.removeItem(at: Self.cacheDirectory(scope))
         }
-        var gatewayURL = Self.taskGateway
+        var hubURL = Self.taskHub
         #if DEBUG && targetEnvironment(simulator)
-        if arguments.contains("--test-unreachable-gateway") { gatewayURL = "https://127.0.0.1:1" }
+        if arguments.contains("--test-unreachable-hub") { hubURL = "https://127.0.0.1:1" }
         #endif
         perfMark(stage: "swift.store_session_new")
         do {
             session = try ConnSession(
-                gatewayUrl: gatewayURL,
+                hubUrl: hubURL,
                 cacheDirectory: Self.cacheDirectory(scope).path,
                 listener: SessionBridge(store: self, scope: scope)
             )
@@ -540,7 +540,7 @@ final class CoreStore {
             lastError = error.localizedDescription
         }
         // A session saved by the removed manual pairing (no Orbit server id) is discarded: it
-        // neither reconnects nor draws its old Station's threads at launch.
+        // neither reconnects nor draws its old Conn Server's threads at launch.
         let saved = KeychainStore.loadSession(scope: scope).flatMap { $0.orbitServerId == nil ? nil : $0 }.map {
             FfiSavedSession(
                 serverUrl: $0.serverURL,

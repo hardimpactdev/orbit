@@ -1,13 +1,13 @@
-//! A node's Gateway-managed (adopted) Tools and Processes, requested over Core NATS Request/Reply.
+//! A node's Hub-managed (adopted) Tools and Processes, requested over Core NATS Request/Reply.
 
 use serde::{Deserialize, Serialize};
 
-/// Subject on which node `node` requests its Gateway-managed Tools and Processes.
+/// Subject on which node `node` requests its Hub-managed Tools and Processes.
 pub fn subject(prefix: &str, node: &str) -> String {
     format!("{prefix}.agent.{node}.managed")
 }
 
-/// Subject on which the Gateway notifies node `node` that its managed policy changed.
+/// Subject on which the Hub notifies node `node` that its managed policy changed.
 pub fn changed_subject(prefix: &str, node: &str) -> String {
     format!("{prefix}.agent.{node}.managed.changed")
 }

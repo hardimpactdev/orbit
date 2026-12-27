@@ -1,7 +1,7 @@
 //! The diagram viewer: a diagram block of a chat message or a Files Markdown preview in a large
 //! dialog styled like Settings.
 //!
-//! It is a window-level overlay owned by `ConnApp`, like the image viewer, opened with
+//! It is a window-level overlay owned by `ConnMacApp`, like the image viewer, opened with
 //! [`ChatEvent::OpenDiagram`](super::ChatEvent::OpenDiagram) or the Files panel's
 //! `FilesEvent::OpenDiagram`. Closing it tells the [`DiagramOrigin`] that opened it. Its canvas is the Files panel's
 //! ([`chat_mermaid`], [`Placement::Expanded`]): the dot grid, drag and wheel to pan, pinch or
@@ -52,7 +52,7 @@ pub(crate) struct DiagramOpen {
     pub(crate) reduce_transparency: bool,
 }
 
-/// What the viewer tells `ConnApp`.
+/// What the viewer tells `ConnMacApp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DiagramViewerEvent {
     Close,

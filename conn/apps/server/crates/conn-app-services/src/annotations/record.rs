@@ -1,4 +1,4 @@
-//! Legacy disk annotation record decoder matching T3's `Schema.fromJsonString(AnnotationRecord)`.
+//! Legacy disk annotation record decoder matching upstream's `Schema.fromJsonString(AnnotationRecord)`.
 
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -174,7 +174,7 @@ fn project_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::E
     }
 }
 
-/// The record as T3 decodes it, or why T3 would skip it.
+/// The record as upstream decodes it, or why upstream would skip it.
 pub(super) fn decode(record: Map<String, Value>) -> Result<Map<String, Value>, serde_json::Error> {
     let record: Record = serde_json::from_value(Value::Object(record))?;
     match serde_json::to_value(record)? {

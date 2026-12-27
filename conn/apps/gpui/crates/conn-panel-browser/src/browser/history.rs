@@ -6,7 +6,7 @@
 //! [`BrowserHistory::global`]; it loads `browser-history.json` once and saves every change from a
 //! writer thread, so callers only take a short lock.
 //!
-//! Rules carried over from T3 Code:
+//! Rules carried over from upstream:
 //! - Only absolute http(s) URLs are kept, as the address bar resolved them. Credentials are dropped
 //!   and a URL over 2048 bytes is refused.
 //! - `localhost`, `127.x.x.x`, `::1`, `0.0.0.0` and the environment's own host are one page.

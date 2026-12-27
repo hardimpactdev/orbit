@@ -1,8 +1,8 @@
 //! The broker handoff: moving the live NATS broker, with its populated JetStream store, to another node.
 //!
 //! Every function here takes paths, the handoff's folder ([`Handoff`]) and the host's service manager ([`Service`]),
-//! never the agent's `Context` or a NATS client. The Technician's `broker.*` orders call them on a managed node, and
-//! the Gateway calls them in-process when the source is the local agentless serving Hub ([`Systemd`] is its service
+//! never the agent's `Context` or a NATS client. The Orbit Agent's `broker.*` orders call them on a managed node, and
+//! the Hub calls them in-process when the source is the local agentless serving Hub ([`Systemd`] is its service
 //! manager there). [`transfer`] is the encrypted archive and its staged WireGuard HTTPS pull.
 
 #![cfg_attr(
@@ -769,7 +769,7 @@ pub fn wait_exit(pid: u32, budget: std::time::Duration) -> Result<(), String> {
     }
 }
 
-/// The host's own systemd and `chown`, run directly: the service manager of a host without a Technician, such as the
+/// The host's own systemd and `chown`, run directly: the service manager of a host without an Orbit Agent, such as the
 /// local agentless serving Hub. Every argument is a fixed unit name or a store path; none is secret.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Systemd;

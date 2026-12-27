@@ -468,7 +468,7 @@ export const reviewSamples: Record<LabPullRequest["number"], ReviewSample> = {
         additions: 64,
         deletions: 18,
         excerpt: [
-          " public function handle(Gateway $gateway): void",
+          " public function handle(Hub $gateway): void",
           " {",
           "     $certificate = $gateway->certificate();",
           "-    if (! $certificate->isExpired()) {",

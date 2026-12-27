@@ -2,10 +2,10 @@ sequenceDiagram
   %% command: upcloud:settings
   autonumber
   participant C as HTTP / MCP
-  participant G as Gateway
-  participant D as Gateway records
+  participant G as Hub
+  participant D as Hub records
   C->>G: upcloud:settings, upcloud:configure, upcloud:firewall:show or upcloud:firewall:deselect
-  alt No Gateway authority or switch off
+  alt No Hub authority or switch off
     G--xC: 403 or 409 extension.disabled
   else Invalid field or missing token for opt-in
     G--xC: 422 validation.failed or 409 upcloud.not_configured

@@ -1,4 +1,4 @@
-//! GitHub source control for the Conn Server, reached as the T3 server reaches it
+//! GitHub source control for the Conn Server, reached as the upstream server reaches it
 //! (`packages/source-control-*`). See `README.md` for the map of the whole area and what is
 //! served.
 

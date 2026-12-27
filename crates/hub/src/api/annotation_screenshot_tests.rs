@@ -1,6 +1,6 @@
 //! `annotation:screenshot:upload` and `annotation:screenshot:download` through the real router, on the fleet of
 //! [`super::annotations_tests`]: `mac` reaches the Instance environment `env-inst` and Project `shop`; `polar` reaches
-//! nothing. Each test Gateway keeps its screenshots in its own directory.
+//! nothing. Each test Hub keeps its screenshots in its own directory.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::annotations_tests::{MAC, POLAR, capture, create, fleet, project_id, remove};
 use crate::AppState;
-use crate::api::tests::GatewayRequests as _;
+use crate::api::tests::HubRequests as _;
 use crate::db;
 
 /// The screenshot route of annotation `id` for `thread` of `env-inst`.

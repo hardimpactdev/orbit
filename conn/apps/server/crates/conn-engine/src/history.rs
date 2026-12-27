@@ -1,4 +1,4 @@
-//! Bounded thread snapshots and older history pages, as T3's `threadHistoryPaging.ts`.
+//! Bounded thread snapshots and older history pages, as upstream's `threadHistoryPaging.ts`.
 //!
 //! A subscriber that sends `acceptBoundedSnapshot` gets the newest window of the timeline
 //! (10 user turns, or 75 rows when the window holds no user turn, within a byte budget) and a
@@ -6,7 +6,7 @@
 //!
 //! The store reads the timeline as an index first (`IndexRows`): per visible row, the fields
 //! these rules read and the row's encoded size, never the bodies. The window or page is chosen
-//! on the index; the store then loads the bodies of the chosen rows only (T3's
+//! on the index; the store then loads the bodies of the chosen rows only (upstream's
 //! `readSnapshotTimelineIndex`, then `materializeHistoryRows`).
 
 use std::collections::{HashMap, HashSet};
@@ -589,7 +589,7 @@ pub(crate) fn select_window(
     })
 }
 
-/// The runs a window keeps (T3's cohort): those of its rows, the live ones and the latest.
+/// The runs a window keeps (upstream's cohort): those of its rows, the live ones and the latest.
 pub(crate) fn cohort_runs(control: &Value, rows: &[Value]) -> Vec<String> {
     let runs = array(&control["runs"]);
     let latest = runs
@@ -772,7 +772,7 @@ pub(crate) fn window_turn_items(
         .collect()
 }
 
-/// T3's `omitLocalVisibleTurnItems` (`acceptCompactTurnItems`): when `turnItems` starts with
+/// Upstream's `omitLocalVisibleTurnItems` (`acceptCompactTurnItems`): when `turnItems` starts with
 /// the items of the local visible rows, in order, it drops them, and the client restores them
 /// from `visibleTurnItems`. Whether it dropped any; otherwise the projection is unchanged.
 pub(crate) fn omit_local_items(projection: &mut Value) -> bool {
@@ -961,7 +961,7 @@ mod tests {
             .collect()
     }
 
-    /// T3 `threadHistoryPaging.test.ts`, "keeps the newest user turns and pages back": the
+    /// Upstream `threadHistoryPaging.test.ts`, "keeps the newest user turns and pages back": the
     /// window holds the newest 10 user turns; the cursor reads the 6 before them, and the last
     /// page has no cursor.
     #[test]
@@ -979,7 +979,7 @@ mod tests {
     }
 
     /// When the byte budget trims an older page, the next cursor starts at the trimmed page,
-    /// so paging still reaches every row (T3's `getThreadHistoryPage`).
+    /// so paging still reaches every row (upstream's `getThreadHistoryPage`).
     #[test]
     fn paging_reaches_every_row_when_a_page_exceeds_its_byte_budget() {
         let index = index_of(

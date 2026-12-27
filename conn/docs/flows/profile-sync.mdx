@@ -1,6 +1,6 @@
 ---
 title: "Orbit Profile & Settings Sync"
-description: "Interactive sequence diagram of synchronizing workspaces, themes, desktop preferences, and web panels across Desktop and iPhone via Orbit Gateway and NATS WSS."
+description: "Interactive sequence diagram of synchronizing workspaces, themes, desktop preferences, and web panels across Desktop and iPhone via Orbit Hub and NATS WSS."
 ---
 
 Desktop and iPhone share `crates/conn-orbit` for all Orbit profile reads, optimistic section merges, `409` conflict retries, and NATS WebSocket invalidation handling. Click any step below to inspect endpoints, limits, and recovery behavior.

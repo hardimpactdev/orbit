@@ -1,4 +1,4 @@
-//! Engine rows (shell rows, thread projections) shaped as the T3 tool results
+//! Engine rows (shell rows, thread projections) shaped as the upstream tool results
 //! (`packages/contracts/src/orchestratorMcp.ts`), as `OrchestratorMcpService.ts` builds them.
 
 use serde_json::{Value, json};
@@ -40,7 +40,7 @@ pub(crate) fn inherited_selection(projection: &Value) -> &Value {
     )
 }
 
-/// T3's `latestSteerableRun`: the latest running run whose active attempt has a running
+/// Upstream's `latestSteerableRun`: the latest running run whose active attempt has a running
 /// provider turn. A run that is still preparing or starting its turn has none yet.
 pub(crate) fn steerable_run(projection: &Value) -> Option<&Value> {
     let turns = projection["providerTurns"].as_array();
@@ -347,7 +347,7 @@ fn pull_request_updated_ms(link: &Value) -> i64 {
 /// `threadPullRequests` (`OrchestratorMcpService.ts`): `pullRequestCount` always. With
 /// `include_links`: the visible links that are not merged or closed, watched first and then
 /// newest first, the first five as `pullRequests`, and their number as `openPullRequestCount`.
-/// The host is the link's authority or host, trimmed and lower case; the T3 server also maps
+/// The host is the link's authority or host, trimmed and lower case; the upstream server also maps
 /// host aliases through the source control registry, which this does not.
 fn insert_pull_requests(out: &mut Value, links: &Value, include_links: bool) {
     let visible: Vec<&Value> = visible_pull_requests(links).collect();
@@ -406,7 +406,7 @@ fn title_regeneration(running: &Value) -> Value {
     }
 }
 
-/// The model the provider reported for the run, if any: T3's `runExecutedModel`, the model of
+/// The model the provider reported for the run, if any: upstream's `runExecutedModel`, the model of
 /// the latest provider turn of the run's active attempt (`latestProviderTurnForAttempt`).
 pub(crate) fn executed_model(projection: &Value, run: &Value) -> Value {
     let turns = projection["providerTurns"]
@@ -424,7 +424,7 @@ pub(crate) fn executed_model_from_turns(turns: &[Value], run: &Value) -> Value {
     turns
         .iter()
         .filter(|turn| &turn["runAttemptId"] == attempt)
-        // The first of equal ordinals, as T3's loop keeps it.
+        // The first of equal ordinals, as upstream's loop keeps it.
         .reduce(|latest, turn| {
             let ordinal = |t: &Value| t["ordinal"].as_u64().unwrap_or(0);
             if ordinal(turn) > ordinal(latest) {
@@ -547,7 +547,7 @@ pub(crate) fn turn_item_text(item: &Value) -> Option<String> {
     })
 }
 
-/// The end of a text page that starts at `offset`, in UTF-16 units, as the T3 server counts
+/// The end of a text page that starts at `offset`, in UTF-16 units, as the upstream server counts
 /// text (`textPageEnd`). A cut inside a surrogate pair moves to the pair's edge, so no page
 /// holds half an emoji.
 fn text_page_end(units: &[u16], offset: usize, max_chars: usize) -> usize {
@@ -578,7 +578,7 @@ fn utf16_slice(units: &[u16], start: usize, end: usize) -> String {
 }
 
 /// `OrchestratorMcpThreadTimelineItem` for one visible row, its text cut to a page of
-/// `max_chars` UTF-16 units from `offset` (the T3 server's `text.slice`).
+/// `max_chars` UTF-16 units from `offset` (the upstream server's `text.slice`).
 pub(crate) fn timeline_item(
     row: &Value,
     messages: &[Value],
@@ -632,13 +632,13 @@ pub(crate) fn timeline_item(
     out
 }
 
-/// The size a value has on the wire: bytes of its compact JSON, as the T3 server measures
+/// The size a value has on the wire: bytes of its compact JSON, as the upstream server measures
 /// (`jsonBytes`).
 pub(crate) fn json_bytes(value: &Value) -> usize {
     value.to_string().len()
 }
 
-/// The longest length in `[low, high]` that `fits`, else `low - 1`: the T3 server's binary
+/// The longest length in `[low, high]` that `fits`, else `low - 1`: the upstream server's binary
 /// search (`longestFitting`), which assumes a longer cut never fits when a shorter one does not.
 fn longest_fitting(low: i64, high: i64, fits: impl Fn(i64) -> bool) -> i64 {
     let (mut low, mut high, mut best) = (low, high, low - 1);
@@ -703,7 +703,7 @@ pub(crate) fn timeline_item_within(
 mod tests {
     use super::*;
 
-    /// T3's `runExecutedModel`: the model of the latest provider turn of the run's active
+    /// Upstream's `runExecutedModel`: the model of the latest provider turn of the run's active
     /// attempt (`latestProviderTurnForAttempt`, by `runAttemptId` and `ordinal`).
     #[test]
     fn the_executed_model_is_the_latest_turn_of_the_active_attempt() {
@@ -716,7 +716,7 @@ mod tests {
             turn("run:t:1:attempt:1", 4, json!("model-old")),
         ]);
         assert_eq!(executed_model(&p, &run), "model-b");
-        // A later turn that reports no model yet reports none, as T3's.
+        // A later turn that reports no model yet reports none, as upstream's.
         let p = projection(vec![
             turn("run:t:1:attempt:2", 2, json!("model-a")),
             turn("run:t:1:attempt:2", 3, Value::Null),
@@ -762,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn pull_requests_follow_the_t3_list_rules() {
+    fn pull_requests_follow_the_upstream_list_rules() {
         let links = json!([
             { "host": "GitHub.com ", "repository": "a/b", "number": 1, "url": "u1", "source": "agent",
               "snapshot": { "state": "open" }, "watch": { "startedAt": "2026-01-01T00:00:00.000Z" } },
@@ -895,7 +895,7 @@ mod tests {
     }
 
     #[test]
-    fn longest_fitting_is_the_t3_binary_search() {
+    fn longest_fitting_is_the_upstream_binary_search() {
         assert_eq!(longest_fitting(2, 100, |n| n <= 37), 37);
         assert_eq!(longest_fitting(2, 100, |_| false), 1);
         assert_eq!(longest_fitting(1, 0, |_| true), 0);

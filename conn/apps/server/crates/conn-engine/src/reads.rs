@@ -524,7 +524,7 @@ impl StoreRead<'_> {
             .and_then(millis_from_iso)
             .unwrap_or(i64::MAX);
         let after_id = input["before"]["threadId"].as_str();
-        // `orbitProjectIds` from an older client is accepted and its ids ignored: Station no
+        // `orbitProjectIds` from an older client is accepted and its ids ignored: Conn Server no
         // longer files threads, the Hub does. Such a client scoped by filing sent the rest of its
         // scope as `projectIds`, so that filter would hide every filed row: page every project
         // and let the client match the rows instead.
@@ -856,7 +856,7 @@ fn count_occurrences(text: &str, needle: &str) -> u64 {
 
 /// `buildSearchSnippet` in `ThreadSearch.ts`: up to 240 UTF-16 units of `text` from a few words
 /// before the match that starts `at` units in, emphasis and code marks dropped, whitespace
-/// collapsed, with ellipses where the text was cut. A lone surrogate, where T3 would leave one,
+/// collapsed, with ellipses where the text was cut. A lone surrogate, where upstream would leave one,
 /// reads as U+FFFD.
 fn snippet(text: &str, at: usize) -> String {
     let units: Vec<u16> = text.encode_utf16().collect();
@@ -954,7 +954,7 @@ mod tests {
         snippet(text, folded.find(needle).unwrap_or(0))
     }
 
-    /// `buildSearchSnippet` in `ThreadSearch.ts`, each row's snippet from T3's own function: 24
+    /// `buildSearchSnippet` in `ThreadSearch.ts`, each row's snippet from upstream's own function: 24
     /// UTF-16 units before the match, from the next word start, emphasis and code marks gone,
     /// whitespace collapsed, ellipses where the text was cut. `İ` (U+0130) lowercases to two
     /// characters, so a lowercase index is not an index into the original text: before the fix
@@ -1066,12 +1066,12 @@ mod tests {
         MessageSearch::new(query).and_then(|search| search.accept(text))
     }
 
-    /// `messageMatcher` gives the snippet's offset in UTF-16 units, as T3 does: an emoji is two.
+    /// `messageMatcher` gives the snippet's offset in UTF-16 units, as upstream does: an emoji is two.
     /// Words written together as typed come before the shortest stretch that holds them.
     #[test]
     fn the_snippet_offset_counts_utf16_units_and_prefers_the_phrase() {
         // By characters the emoji stretch is shorter (47 against 67); by UTF-16 units it is
-        // longer (87), so T3 shows the later pair.
+        // longer (87), so upstream shows the later pair.
         let emoji = format!(
             "alpha {} beta {} alpha {} beta",
             "😀".repeat(40),

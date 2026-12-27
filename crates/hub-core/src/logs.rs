@@ -1,6 +1,6 @@
 //! Live logs: `instance:logs` and `process:logs` with `follow=true` stream over one HTTP response.
 //!
-//! The Gateway keeps every node's open streams here. Opening, renewing and closing a stream sends the node its whole list
+//! The Hub keeps every node's open streams here. Opening, renewing and closing a stream sends the node its whole list
 //! (`log.streams_apply`); while a stream is open its relay sends the list again every [`RENEW`], since the agent ends
 //! every stream after 60 seconds without one. The agent publishes each stream's frames on `<prefix>.logs.<node>.<stream>`;
 //! the relay redacts them again against the stored environment values and writes one JSON frame per line

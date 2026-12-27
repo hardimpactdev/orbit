@@ -901,7 +901,7 @@ mod tests {
     }
 
     /// systemd reads a unit's environment file as root, so a Project process names one only inside the Instance's
-    /// workspace: never a node's Gateway or agent secrets or another Process's root-only file.
+    /// workspace: never a node's Hub or agent secrets or another Process's root-only file.
     #[test]
     fn the_environment_file_stays_in_the_workspace() {
         let spec =

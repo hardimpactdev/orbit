@@ -80,7 +80,6 @@ pub mod lit {
     literal!(CheckpointRollback = "checkpoint.rollback");
     literal!(CheckpointRollbackRequested = "checkpoint.rollback-requested");
     literal!(CheckpointScopeCreated = "checkpoint-scope.created");
-    literal!(ClearLocation = "clearLocation");
     literal!(Cleared = "cleared");
     literal!(ClientRemoved = "clientRemoved");
     literal!(ClientUpserted = "clientUpserted");
@@ -117,19 +116,10 @@ pub mod lit {
     literal!(DeltaContext = "delta_context");
     literal!(Deny = "deny");
     literal!(DesktopTabRelayError = "DesktopTabRelayError");
-    literal!(DeviceActionUnavailableError = "DeviceActionUnavailableError");
-    literal!(DeviceBootError = "DeviceBootError");
-    literal!(DeviceEasAccountError = "DeviceEasAccountError");
-    literal!(DeviceHostUnavailableError = "DeviceHostUnavailableError");
-    literal!(DeviceNotFoundError = "DeviceNotFoundError");
-    literal!(DeviceOperationError = "DeviceOperationError");
-    literal!(DevicePlatformUnavailableError = "DevicePlatformUnavailableError");
-    literal!(DeviceSimlockIdentityError = "DeviceSimlockIdentityError");
     literal!(Diagnostics = "diagnostics");
     literal!(DisplayName = "display-name");
     literal!(DraftWorkspaceFile = "draft-workspace-file");
     literal!(DynamicTool = "dynamic_tool");
-    literal!(Eas = "eas");
     literal!(ElementTree = "element-tree");
     literal!(EmitInbound = "emit_inbound");
     literal!(Emoji = "emoji");
@@ -198,7 +188,6 @@ pub mod lit {
     literal!(KeybindingsMalformedConfig = "keybindings.malformed-config");
     literal!(KeybindingsUpdated = "keybindingsUpdated");
     literal!(LatestStable = "latest_stable");
-    literal!(LaunchApp = "launchApp");
     literal!(LegacyThreadMigration = "legacyThreadMigration");
     literal!(Link = "link");
     literal!(LinkRequest = "link_request");
@@ -240,7 +229,6 @@ pub mod lit {
     literal!(Off = "off");
     literal!(Once = "once");
     literal!(OpenPr = "open_pr");
-    literal!(OpenUrl = "openUrl");
     literal!(Opened = "opened");
     literal!(OperationForbidden = "operation_forbidden");
     literal!(Or = "or");
@@ -407,7 +395,6 @@ pub mod lit {
     literal!(SecretRequest = "secret_request");
     literal!(SecretRequestError = "SecretRequestError");
     literal!(Select = "select");
-    literal!(SendPush = "sendPush");
     literal!(ServerConfig = "server-config");
     literal!(ServerNpmReleaseError = "ServerNpmReleaseError");
     literal!(ServerPrepareTriageError = "ServerPrepareTriageError");
@@ -415,17 +402,7 @@ pub mod lit {
     literal!(ServerRestartError = "ServerRestartError");
     literal!(ServerSelfUpdateError = "ServerSelfUpdateError");
     literal!(ServerSettingsError = "ServerSettingsError");
-    literal!(SetAppearance = "setAppearance");
-    literal!(SetColorFilter = "setColorFilter");
-    literal!(SetLiquidGlass = "setLiquidGlass");
-    literal!(SetLocation = "setLocation");
-    literal!(SetOrientation = "setOrientation");
-    literal!(SetPermission = "setPermission");
-    literal!(SetTextSize = "setTextSize");
-    literal!(SetToggle = "setToggle");
     literal!(SettingsUpdated = "settingsUpdated");
-    literal!(Shake = "shake");
-    literal!(Simlock = "simlock");
     literal!(SnapShot = "snap-shot");
     literal!(Snapshot = "snapshot");
     literal!(SnapshotRequired = "snapshot-required");
@@ -433,7 +410,6 @@ pub mod lit {
     literal!(SourceControlProviderError = "SourceControlProviderError");
     literal!(SourceControlRepositoryError = "SourceControlRepositoryError");
     literal!(SourceControlSignInError = "SourceControlSignInError");
-    literal!(Ssh = "ssh");
     literal!(StartImmediately = "start_immediately");
     literal!(SteerActive = "steer_active");
     literal!(SteerUpdated = "steer.updated");
@@ -457,7 +433,6 @@ pub mod lit {
     literal!(TerminalResizeError = "TerminalResizeError");
     literal!(TerminalSessionLookupError = "TerminalSessionLookupError");
     literal!(TerminalWriteError = "TerminalWriteError");
-    literal!(TerminateApp = "terminateApp");
     literal!(TestLoginNotFoundError = "TestLoginNotFoundError");
     literal!(TestLoginStoreError = "TestLoginStoreError");
     literal!(TextGenerationError = "TextGenerationError");
@@ -3720,7 +3695,7 @@ pub struct OrchestrationV2CommandThreadPullRequestSyncExpected {
     pub worktree_path: Option<String>,
     pub linked_pull_request: Option<ThreadLinkedPullRequest>,
     pub branch_pull_request: Option<ThreadLinkedPullRequest>,
-    /// Not in T3: the folder binding (`folderPath`) of a bound thread the lookup read. Absent
+    /// Not in upstream: the folder binding (`folderPath`) of a bound thread the lookup read. Absent
     /// for a thread without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_path: Option<String>,
@@ -9580,7 +9555,8 @@ pub struct ProviderAdapterEventStreamError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detached_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raised_by_t3: Option<bool>,
+    #[serde(rename = "raisedByT3")]
+    pub raised_by_upstream: Option<bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -11856,834 +11832,9 @@ pub enum DeviceAppearance {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DeviceActionInputSetAppearance {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub r#type: lit::SetAppearance,
-    pub value: DeviceAppearance,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DeviceTextSize {
-    #[serde(rename = "small")]
-    Small,
-    #[serde(rename = "default")]
-    Default,
-    #[serde(rename = "large")]
-    Large,
-    #[serde(rename = "extra-large")]
-    ExtraLarge,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceActionInputSetTextSize {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub r#type: lit::SetTextSize,
-    pub value: DeviceTextSize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DeviceActionInputSetToggleSetting {
-    #[serde(rename = "reduceMotion")]
-    ReduceMotion,
-    #[serde(rename = "increaseContrast")]
-    IncreaseContrast,
-    #[serde(rename = "reduceTransparency")]
-    ReduceTransparency,
-    #[serde(rename = "showBorders")]
-    ShowBorders,
-    #[serde(rename = "voiceOver")]
-    VoiceOver,
-    #[serde(rename = "networkEnabled")]
-    NetworkEnabled,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceActionInputSetToggle {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub r#type: lit::SetToggle,
-    pub setting: DeviceActionInputSetToggleSetting,
-    pub value: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceActionInputSetLiquidGlass {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub r#type: lit::SetLiquidGlass,
-    pub value: DeviceSettingsLiquidGlass,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DeviceColorFilter {
-    #[serde(rename = "none")]
-    None,
-    #[serde(rename = "grayscale")]
-    Grayscale,
-    #[serde(rename = "red-green")]
-    RedGreen,
-    #[serde(rename = "green-red")]
-    GreenRed,
-    #[serde(rename = "blue-yellow")]
-    BlueYellow,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceActionInputSetColorFilter {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub r#type: lit::SetColorFilter,
-    pub value: DeviceColorFilter,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DeviceOrientation {
-    #[serde(rename = "portrait")]
-    Portrait,
-    #[serde(rename = "landscape_left")]
-    LandscapeLeft,
-    #[serde(rename = "portrait_upside_down")]
-    PortraitUpsideDown,
-    #[serde(rename = "landscape_right")]
-    LandscapeRight,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceActionInputSetOrientation {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub r#type: lit::SetOrientation,
-    pub value: DeviceOrientation,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceActionInputSetLocation {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub r#type: lit::SetLocation,
-    pub latitude: JsNumber,
-    pub longitude: JsNumber,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceActionInputClearLocation {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub r#type: lit::ClearLocation,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DevicePermission {
-    #[serde(rename = "camera")]
-    Camera,
-    #[serde(rename = "microphone")]
-    Microphone,
-    #[serde(rename = "photos")]
-    Photos,
-    #[serde(rename = "contacts")]
-    Contacts,
-    #[serde(rename = "calendar")]
-    Calendar,
-    #[serde(rename = "reminders")]
-    Reminders,
-    #[serde(rename = "location")]
-    Location,
-    #[serde(rename = "notifications")]
-    Notifications,
-    #[serde(rename = "motion")]
-    Motion,
-    #[serde(rename = "media-library")]
-    MediaLibrary,
-    #[serde(rename = "faceid")]
-    Faceid,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DeviceActionInputSetPermissionDecision {
-    #[serde(rename = "grant")]
-    Grant,
-    #[serde(rename = "revoke")]
-    Revoke,
-    #[serde(rename = "reset")]
-    Reset,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceActionInputSetPermission {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub r#type: lit::SetPermission,
-    pub app_id: String,
-    pub permission: DevicePermission,
-    pub decision: DeviceActionInputSetPermissionDecision,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceActionInputOpenUrl {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub r#type: lit::OpenUrl,
-    pub url: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceActionInputLaunchApp {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub r#type: lit::LaunchApp,
-    pub app_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceActionInputTerminateApp {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub r#type: lit::TerminateApp,
-    pub app_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceActionInputShake {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub r#type: lit::Shake,
-}
-
-kind_union! {
-    DeviceActionInputSendPushPayload, {
-        string => String(String),
-        object => Object(Map<String, Json>),
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceActionInputSendPush {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub r#type: lit::SendPush,
-    pub app_id: String,
-    pub payload: DeviceActionInputSendPushPayload,
-}
-
-tagged_union! {
-    DeviceActionInput, "type",
-    variants { SetAppearance(DeviceActionInputSetAppearance), SetTextSize(DeviceActionInputSetTextSize), SetToggle(DeviceActionInputSetToggle), SetLiquidGlass(DeviceActionInputSetLiquidGlass), SetColorFilter(DeviceActionInputSetColorFilter), SetOrientation(DeviceActionInputSetOrientation), SetLocation(DeviceActionInputSetLocation), ClearLocation(DeviceActionInputClearLocation), SetPermission(DeviceActionInputSetPermission), OpenUrl(DeviceActionInputOpenUrl), LaunchApp(DeviceActionInputLaunchApp), TerminateApp(DeviceActionInputTerminateApp), Shake(DeviceActionInputShake), SendPush(DeviceActionInputSendPush) },
-    dispatch {
-        "setAppearance" => [SetAppearance(DeviceActionInputSetAppearance)],
-        "setTextSize" => [SetTextSize(DeviceActionInputSetTextSize)],
-        "setToggle" => [SetToggle(DeviceActionInputSetToggle)],
-        "setLiquidGlass" => [SetLiquidGlass(DeviceActionInputSetLiquidGlass)],
-        "setColorFilter" => [SetColorFilter(DeviceActionInputSetColorFilter)],
-        "setOrientation" => [SetOrientation(DeviceActionInputSetOrientation)],
-        "setLocation" => [SetLocation(DeviceActionInputSetLocation)],
-        "clearLocation" => [ClearLocation(DeviceActionInputClearLocation)],
-        "setPermission" => [SetPermission(DeviceActionInputSetPermission)],
-        "openUrl" => [OpenUrl(DeviceActionInputOpenUrl)],
-        "launchApp" => [LaunchApp(DeviceActionInputLaunchApp)],
-        "terminateApp" => [TerminateApp(DeviceActionInputTerminateApp)],
-        "shake" => [Shake(DeviceActionInputShake)],
-        "sendPush" => [SendPush(DeviceActionInputSendPush)],
-    },
-    fallback []
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DeviceSettingsLiquidGlass {
-    #[serde(rename = "clear")]
-    Clear,
-    #[serde(rename = "tinted")]
-    Tinted,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceSettingsLocation {
-    pub latitude: JsNumber,
-    pub longitude: JsNumber,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceSettings {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub appearance: Option<DeviceAppearance>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text_size: Option<DeviceTextSize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reduce_motion: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub increase_contrast: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reduce_transparency: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub show_borders: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub voice_over: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub liquid_glass: Option<DeviceSettingsLiquidGlass>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color_filter: Option<DeviceColorFilter>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network_enabled: Option<bool>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "crate::support::double_option"
-    )]
-    pub location: Option<Option<DeviceSettingsLocation>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceForegroundApp {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceDetail {
-    pub host_id: String,
-    pub device_id: String,
-    pub settings: DeviceSettings,
-    pub foreground_app: Option<DeviceForegroundApp>,
-    pub read_at: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceHostUnavailableError {
-    #[serde(rename = "_tag")]
-    pub tag: lit::DeviceHostUnavailableError,
-    pub host_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_label: Option<String>,
-    pub reason: String,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "crate::support::double_option"
-    )]
-    pub cause: Option<Option<Json>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DevicePlatform {
-    #[serde(rename = "ios")]
-    Ios,
-    #[serde(rename = "android")]
-    Android,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DevicePlatformUnavailableError {
-    #[serde(rename = "_tag")]
-    pub tag: lit::DevicePlatformUnavailableError,
-    pub host_id: String,
-    pub platform: DevicePlatform,
-    pub reason: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceNotFoundError {
-    #[serde(rename = "_tag")]
-    pub tag: lit::DeviceNotFoundError,
-    pub host_id: String,
-    pub device_id: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DeviceBootErrorReason {
-    #[serde(rename = "disk_space")]
-    DiskSpace,
-    #[serde(rename = "timeout")]
-    Timeout,
-    #[serde(rename = "launch_failed")]
-    LaunchFailed,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceBootError {
-    #[serde(rename = "_tag")]
-    pub tag: lit::DeviceBootError,
-    pub host_id: String,
-    pub device_id: String,
-    pub reason: DeviceBootErrorReason,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diagnostics: Option<String>,
-    pub cause: Json,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DeviceOperationErrorReason {
-    #[serde(rename = "command_failed")]
-    CommandFailed,
-    #[serde(rename = "request_failed")]
-    RequestFailed,
-    #[serde(rename = "invalid_payload")]
-    InvalidPayload,
-    #[serde(rename = "settings_failed")]
-    SettingsFailed,
-    #[serde(rename = "hub_rejected")]
-    HubRejected,
-    #[serde(rename = "package_manager_missing")]
-    PackageManagerMissing,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceOperationError {
-    #[serde(rename = "_tag")]
-    pub tag: lit::DeviceOperationError,
-    pub operation: String,
-    pub reason: DeviceOperationErrorReason,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<JsNumber>,
-    pub cause: Json,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DeviceActionUnavailableErrorReason {
-    #[serde(rename = "unsupported")]
-    Unsupported,
-    #[serde(rename = "helper_missing")]
-    HelperMissing,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceActionUnavailableError {
-    #[serde(rename = "_tag")]
-    pub tag: lit::DeviceActionUnavailableError,
-    pub operation: String,
-    pub platform: DevicePlatform,
-    pub reason: DeviceActionUnavailableErrorReason,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceCloseInput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub thread_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shutdown: Option<bool>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceConfigureInput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_access_enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub onboarding_completed: Option<bool>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DeviceHostStatus {
-    #[serde(rename = "disabled")]
-    Disabled,
-    #[serde(rename = "idle")]
-    Idle,
-    #[serde(rename = "installing")]
-    Installing,
-    #[serde(rename = "starting")]
-    Starting,
-    #[serde(rename = "ready")]
-    Ready,
-    #[serde(rename = "failed")]
-    Failed,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceHostStatusesValue {
-    pub status: DeviceHostStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub android_discovery_incomplete: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incomplete_platforms: Option<Vec<DevicePlatform>>,
-}
-
-pub type DeviceHostStatuses = Map<String, DeviceHostStatusesValue>;
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceSummary {
-    pub host_id: String,
-    pub id: String,
-    pub platform: DevicePlatform,
-    pub name: String,
-    pub version: String,
-    pub booted: bool,
-    pub physical: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceSession {
-    pub thread_id: String,
-    pub host_id: String,
-    pub device_id: String,
-    pub platform: DevicePlatform,
-    pub opened_at: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceServiceStateBootingDevicesItem {
-    pub host_id: String,
-    pub id: String,
-    pub platform: DevicePlatform,
-    pub name: String,
-    pub version: String,
-    pub booted: bool,
-    pub physical: bool,
-    pub thread_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DevicePlatformAvailability {
-    pub platform: DevicePlatform,
-    pub available: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceToolVersion {
-    pub required_version: String,
-    pub installed_versions: Vec<String>,
-    pub running_version: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceToolVersions {
-    pub hub: DeviceToolVersion,
-    pub agent: DeviceToolVersion,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DeviceServiceStateHostsItemKind {
-    #[serde(rename = "local")]
-    Local,
-    #[serde(rename = "ssh")]
-    Ssh,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceServiceStateHostsItem {
-    pub id: String,
-    pub label: String,
-    pub platforms: Vec<DevicePlatformAvailability>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<DeviceToolVersions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_inspection_error: Option<String>,
-    pub hub_installed: bool,
-    pub agent_device_installed: bool,
-    pub kind: DeviceServiceStateHostsItemKind,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceServiceStateEasHostsItem {
-    pub id: String,
-    pub label: String,
-    pub platforms: Vec<DevicePlatformAvailability>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<DeviceToolVersions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_inspection_error: Option<String>,
-    pub hub_installed: bool,
-    pub agent_device_installed: bool,
-    pub kind: lit::Eas,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceServiceStateSimlockHostsItem {
-    pub id: String,
-    pub label: String,
-    pub platforms: Vec<DevicePlatformAvailability>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<DeviceToolVersions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_inspection_error: Option<String>,
-    pub hub_installed: bool,
-    pub agent_device_installed: bool,
-    pub kind: lit::Simlock,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceServiceState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_host_retry: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_tool_update: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_tool_inspection: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_eas_hosts: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_simlock_hosts: Option<bool>,
-    pub host_status: DeviceHostStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_status_detail: Option<String>,
-    pub host_statuses: DeviceHostStatuses,
-    pub devices: Vec<DeviceSummary>,
-    pub sessions: Vec<DeviceSession>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub booting_devices: Option<Vec<DeviceServiceStateBootingDevicesItem>>,
-    pub onboarding_completed: bool,
-    pub agent_access_enabled: bool,
-    pub hub_base_path: String,
-    pub revision: i64,
-    pub hosts: Vec<DeviceServiceStateHostsItem>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eas_hosts: Option<Vec<DeviceServiceStateEasHostsItem>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub simlock_hosts: Option<Vec<DeviceServiceStateSimlockHostsItem>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceDetailInput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SecretReference {
     pub provider: String,
     pub reference: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceEasAccountInput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access_token: Option<SettingsSecretValue>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DeviceEasAccountCredentialSource {
-    #[serde(rename = "settings")]
-    Settings,
-    #[serde(rename = "env")]
-    Env,
-    #[serde(rename = "eas-login")]
-    EasLogin,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceEasAccountAppsItem {
-    pub id: String,
-    pub full_name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceEasAccount {
-    pub signed_in_as: String,
-    pub credential_source: DeviceEasAccountCredentialSource,
-    pub apps: Vec<DeviceEasAccountAppsItem>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceEasAccountError2 {
-    #[serde(rename = "_tag")]
-    pub tag: lit::DeviceEasAccountError,
-    pub reason: String,
-}
-
-tagged_union! {
-    DeviceEasAccountError, "_tag",
-    variants { DeviceEasAccountError(DeviceEasAccountError2), EnvironmentAuthorizationError(EnvironmentAuthorizationError) },
-    dispatch {
-        "DeviceEasAccountError" => [DeviceEasAccountError(DeviceEasAccountError2)],
-        "EnvironmentAuthorizationError" => [EnvironmentAuthorizationError(EnvironmentAuthorizationError)],
-    },
-    fallback []
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DeviceListInputUpdateTool {
-    #[serde(rename = "hub")]
-    Hub,
-    #[serde(rename = "agent")]
-    Agent,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceListInput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub update_tool: Option<DeviceListInputUpdateTool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inspect_only: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_host_id: Option<String>,
-}
-
-tagged_union! {
-    DeviceListError, "_tag",
-    variants { DeviceHostUnavailableError(DeviceHostUnavailableError), DevicePlatformUnavailableError(DevicePlatformUnavailableError), DeviceNotFoundError(DeviceNotFoundError), DeviceBootError(DeviceBootError), DeviceOperationError(DeviceOperationError), DeviceActionUnavailableError(DeviceActionUnavailableError), EnvironmentAuthorizationError(EnvironmentAuthorizationError) },
-    dispatch {
-        "DeviceHostUnavailableError" => [DeviceHostUnavailableError(DeviceHostUnavailableError)],
-        "DevicePlatformUnavailableError" => [DevicePlatformUnavailableError(DevicePlatformUnavailableError)],
-        "DeviceNotFoundError" => [DeviceNotFoundError(DeviceNotFoundError)],
-        "DeviceBootError" => [DeviceBootError(DeviceBootError)],
-        "DeviceOperationError" => [DeviceOperationError(DeviceOperationError)],
-        "DeviceActionUnavailableError" => [DeviceActionUnavailableError(DeviceActionUnavailableError)],
-        "EnvironmentAuthorizationError" => [EnvironmentAuthorizationError(EnvironmentAuthorizationError)],
-    },
-    fallback []
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceOpenInput {
-    pub thread_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub platform: DevicePlatform,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub boot: Option<bool>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceShutdownInput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    pub device_id: String,
-    pub platform: DevicePlatform,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceSimlockIdentityInput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gateway_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_token: Option<SettingsSecretValue>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DeviceSimlockIdentityTokenSource {
-    #[serde(rename = "entered")]
-    Entered,
-    #[serde(rename = "settings")]
-    Settings,
-    #[serde(rename = "env")]
-    Env,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceSimlockIdentity {
-    pub gateway_url: String,
-    pub signed_in_as: String,
-    pub token_source: DeviceSimlockIdentityTokenSource,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceSimlockIdentityError2 {
-    #[serde(rename = "_tag")]
-    pub tag: lit::DeviceSimlockIdentityError,
-    pub reason: String,
-}
-
-tagged_union! {
-    DeviceSimlockIdentityError, "_tag",
-    variants { DeviceSimlockIdentityError(DeviceSimlockIdentityError2), EnvironmentAuthorizationError(EnvironmentAuthorizationError) },
-    dispatch {
-        "DeviceSimlockIdentityError" => [DeviceSimlockIdentityError(DeviceSimlockIdentityError2)],
-        "EnvironmentAuthorizationError" => [EnvironmentAuthorizationError(EnvironmentAuthorizationError)],
-    },
-    fallback []
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SshDeviceHostConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<lit::Ssh>,
-    pub id: String,
-    pub label: String,
-    pub target: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port: Option<i64>,
-}
-
-tagged_union! {
-    DeviceHostSummary, "kind",
-    variants { Local(DeviceServiceStateHostsItem), Eas(DeviceServiceStateEasHostsItem), Simlock(DeviceServiceStateSimlockHostsItem) },
-    dispatch {
-        "local" | "ssh" => [Local(DeviceServiceStateHostsItem)],
-        "eas" => [Eas(DeviceServiceStateEasHostsItem)],
-        "simlock" => [Simlock(DeviceServiceStateSimlockHostsItem)],
-    },
-    fallback []
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -20273,8 +19424,6 @@ pub struct ServerSettingsProjectSettingsOverridesValue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_agent_browser_access: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enable_agent_device_access: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_generation_model_selection: Option<ModelSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_title_instructions: Option<String>,
@@ -20328,68 +19477,6 @@ pub struct ServerSettingsProjectSettingsOverridesValue {
     pub provider_instances: Option<Map<String, ProjectProviderInstanceOverride>>,
     #[serde(flatten)]
     pub extra: Map<String, Json>,
-}
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServerSettingsEasDeviceHostsItem {
-    pub kind: lit::Eas,
-    pub id: String,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access_token: Option<SettingsSecretValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_session_minutes: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idle_minutes: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_concurrent_sessions: Option<i64>,
-}
-
-impl ::std::fmt::Debug for ServerSettingsEasDeviceHostsItem {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        f.debug_struct("ServerSettingsEasDeviceHostsItem")
-            .field("kind", &self.kind)
-            .field("id", &self.id)
-            .field("label", &self.label)
-            .field("app_id", &self.app_id)
-            .field("access_token", &"<redacted>")
-            .field("max_session_minutes", &self.max_session_minutes)
-            .field("idle_minutes", &self.idle_minutes)
-            .field("max_concurrent_sessions", &self.max_concurrent_sessions)
-            .finish()
-    }
-}
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServerSettingsSimlockDeviceHostsItem {
-    pub kind: lit::Simlock,
-    pub id: String,
-    pub label: String,
-    pub gateway_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_token: Option<SettingsSecretValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_leases: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_lease_minutes: Option<i64>,
-}
-
-impl ::std::fmt::Debug for ServerSettingsSimlockDeviceHostsItem {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        f.debug_struct("ServerSettingsSimlockDeviceHostsItem")
-            .field("kind", &self.kind)
-            .field("id", &self.id)
-            .field("label", &self.label)
-            .field("gateway_url", &self.gateway_url)
-            .field("agent_token", &"<redacted>")
-            .field("max_leases", &self.max_leases)
-            .field("max_lease_minutes", &self.max_lease_minutes)
-            .finish()
-    }
 }
 
 kind_union! {
@@ -20726,20 +19813,6 @@ pub struct ServerSettings {
         Option<Map<String, ServerSettingsProjectSettingsOverridesValue>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_settings_folded: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enable_agent_device_access: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enable_device_support: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_onboarding_completed: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_hosts: Option<Vec<SshDeviceHostConfig>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eas_device_hosts: Option<Vec<ServerSettingsEasDeviceHostsItem>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub simlock_device_hosts: Option<Vec<ServerSettingsSimlockDeviceHostsItem>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub simlock_device_hosts_enabled: Option<bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -22489,7 +21562,8 @@ pub struct ResourceTelemetryGroups {
     pub backend: ResourceTelemetryAggregate,
     pub electron: ResourceTelemetryAggregate,
     pub monitor: ResourceTelemetryAggregate,
-    pub all_t3: ResourceTelemetryAggregate,
+    #[serde(rename = "allT3")]
+    pub all_upstream: ResourceTelemetryAggregate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -23016,8 +22090,6 @@ pub struct ClientServerSettingsPatchProjectSettingsOverridesValue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_agent_browser_access: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enable_agent_device_access: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_generation_model_selection: Option<ModelSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_title_instructions: Option<String>,
@@ -23072,74 +22144,6 @@ pub struct ClientServerSettingsPatchProjectSettingsOverridesValue {
     #[serde(flatten)]
     pub extra: Map<String, Json>,
 }
-
-pub type SshDeviceHostConfigs = Vec<SshDeviceHostConfig>;
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EasDeviceHostConfig {
-    pub kind: lit::Eas,
-    pub id: String,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access_token: Option<SettingsSecretValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_session_minutes: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idle_minutes: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_concurrent_sessions: Option<i64>,
-}
-
-impl ::std::fmt::Debug for EasDeviceHostConfig {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        f.debug_struct("EasDeviceHostConfig")
-            .field("kind", &self.kind)
-            .field("id", &self.id)
-            .field("label", &self.label)
-            .field("app_id", &self.app_id)
-            .field("access_token", &"<redacted>")
-            .field("max_session_minutes", &self.max_session_minutes)
-            .field("idle_minutes", &self.idle_minutes)
-            .field("max_concurrent_sessions", &self.max_concurrent_sessions)
-            .finish()
-    }
-}
-
-pub type EasDeviceHostConfigs = Vec<EasDeviceHostConfig>;
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SimlockDeviceHostConfig {
-    pub kind: lit::Simlock,
-    pub id: String,
-    pub label: String,
-    pub gateway_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_token: Option<SettingsSecretValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_leases: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_lease_minutes: Option<i64>,
-}
-
-impl ::std::fmt::Debug for SimlockDeviceHostConfig {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        f.debug_struct("SimlockDeviceHostConfig")
-            .field("kind", &self.kind)
-            .field("id", &self.id)
-            .field("label", &self.label)
-            .field("gateway_url", &self.gateway_url)
-            .field("agent_token", &"<redacted>")
-            .field("max_leases", &self.max_leases)
-            .field("max_lease_minutes", &self.max_lease_minutes)
-            .finish()
-    }
-}
-
-pub type SimlockDeviceHostConfigs = Vec<SimlockDeviceHostConfig>;
 
 pub type SnoozePresetSettings = Vec<SnoozePresetSetting>;
 
@@ -23399,20 +22403,6 @@ pub struct ClientServerSettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_settings_overrides:
         Option<Map<String, Option<ClientServerSettingsPatchProjectSettingsOverridesValue>>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enable_agent_device_access: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enable_device_support: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_onboarding_completed: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_hosts: Option<SshDeviceHostConfigs>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eas_device_hosts: Option<EasDeviceHostConfigs>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub simlock_device_hosts: Option<SimlockDeviceHostConfigs>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub simlock_device_hosts_enabled: Option<bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -25449,78 +24439,6 @@ pub mod rpc {
             pub type Error = EnvironmentAuthorizationError;
         }
     }
-    pub mod device {
-        /// `device.action`
-        pub mod action {
-            use crate::{support::*, *};
-            pub type Payload = DeviceActionInput;
-            pub type Success = DeviceDetail;
-            pub type Error = DeviceListError;
-        }
-        /// `device.close`
-        pub mod close {
-            use crate::{support::*, *};
-            pub type Payload = DeviceCloseInput;
-            pub type Success = ();
-            pub type Error = DeviceListError;
-        }
-        /// `device.configure`
-        pub mod configure {
-            use crate::{support::*, *};
-            pub type Payload = DeviceConfigureInput;
-            pub type Success = DeviceServiceState;
-            pub type Error = DeviceListError;
-        }
-        /// `device.detail`
-        pub mod detail {
-            use crate::{support::*, *};
-            pub type Payload = DeviceDetailInput;
-            pub type Success = DeviceDetail;
-            pub type Error = DeviceListError;
-        }
-        /// `device.easAccount`
-        pub mod eas_account {
-            use crate::{support::*, *};
-            pub type Payload = DeviceEasAccountInput;
-            pub type Success = DeviceEasAccount;
-            pub type Error = DeviceEasAccountError;
-        }
-        /// `device.list`
-        pub mod list {
-            use crate::{support::*, *};
-            pub type Payload = DeviceListInput;
-            pub type Success = DeviceServiceState;
-            pub type Error = DeviceListError;
-        }
-        /// `device.open`
-        pub mod open {
-            use crate::{support::*, *};
-            pub type Payload = DeviceOpenInput;
-            pub type Success = DeviceSession;
-            pub type Error = DeviceListError;
-        }
-        /// `device.shutdown`
-        pub mod shutdown {
-            use crate::{support::*, *};
-            pub type Payload = DeviceShutdownInput;
-            pub type Success = ();
-            pub type Error = DeviceListError;
-        }
-        /// `device.simlockIdentity`
-        pub mod simlock_identity {
-            use crate::{support::*, *};
-            pub type Payload = DeviceSimlockIdentityInput;
-            pub type Success = DeviceSimlockIdentity;
-            pub type Error = DeviceSimlockIdentityError;
-        }
-        /// `device.testHost`
-        pub mod test_host {
-            use crate::{support::*, *};
-            pub type Payload = SshDeviceHostConfig;
-            pub type Success = DeviceHostSummary;
-            pub type Error = DeviceListError;
-        }
-    }
     pub mod filesystem {
         /// `filesystem.browse`
         pub mod browse {
@@ -26931,15 +25849,6 @@ pub mod rpc {
             pub type Payload = ServerProbePayload;
             pub type Item = AuthAccessStreamEvent;
             pub type Error = SubscribeAuthAccessError;
-        }
-    }
-    pub mod subscribe_device_state {
-        /// `subscribeDeviceState`
-        pub mod field {
-            use crate::{support::*, *};
-            pub type Payload = ServerProbePayload;
-            pub type Item = DeviceServiceState;
-            pub type Error = EnvironmentAuthorizationError;
         }
     }
     pub mod subscribe_discovered_local_servers {

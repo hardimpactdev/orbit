@@ -1,4 +1,4 @@
-name: Conn GPUI checks
+name: Conn for Mac checks
 
 # The shared Rust core (conn/) on GitHub-hosted Linux, and the macOS GPUI desktop workspace
 # (conn/apps/gpui) with its `early_malloc_zone` and `sqlite_across_cef` integration tests on
@@ -573,7 +573,7 @@ jobs:
 
   # The caller sees one result for this workflow. Each requested job must have run and passed.
   checks:
-    name: Conn GPUI checks
+    name: Conn for Mac checks
     if: always()
     needs: [core, macos, scripts]
     runs-on: ubuntu-24.04

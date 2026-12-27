@@ -12,7 +12,7 @@ use super::{
 
 pub(super) fn thread_settle(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
-    // T3's `thread.auto-settle` rechecks the live thread against the sweep's snapshot: a user's
+    // Upstream's `thread.auto-settle` rechecks the live thread against the sweep's snapshot: a user's
     // own choice or any change since wins. Then it is a settle.
     if command["type"] == "thread.auto-settle" {
         let thread = live_thread(tx, &thread_id)?;
@@ -30,7 +30,7 @@ pub(super) fn thread_settle(tx: &mut Tx<'_>, command: Value) -> Outcome {
         }
     }
     refuse_archived(tx, &command)?;
-    // T3 compares every run, queued ones too, and refuses when the latest is another.
+    // Upstream compares every run, queued ones too, and refuses when the latest is another.
     if let Some(expected) = command["expectedLatestRunId"].as_str() {
         let latest = tx
             .entities(&thread_id, "runs")?
@@ -45,7 +45,7 @@ pub(super) fn thread_settle(tx: &mut Tx<'_>, command: Value) -> Outcome {
             "Thread {thread_id} is still running and cannot be settled."
         ));
     }
-    // T3 settles past a queued message the server or a schedule sent, never a user's own, and
+    // Upstream settles past a queued message the server or a schedule sent, never a user's own, and
     // cancels those automatic runs so a later resume never starts them.
     let mut automatic_runs = vec![];
     for run in queued_runs(tx, &thread_id)? {
@@ -96,7 +96,7 @@ pub(super) fn thread_settle(tx: &mut Tx<'_>, command: Value) -> Outcome {
         ] {
             t[field] = Value::Null;
         }
-        // T3 moves a settled thread that was still snoozed.
+        // Upstream moves a settled thread that was still snoozed.
         if !already || snoozed {
             t["updatedAt"] = json!(now);
         }
@@ -129,7 +129,7 @@ pub(super) fn thread_settle(tx: &mut Tx<'_>, command: Value) -> Outcome {
 /// `thread.unsettle` as `Orchestrator.ts`. An undo of a settle sends `restoreUnsettledAt`, the
 /// Active anchor the settle cleared, so the thread goes back to its place, not to the top. An
 /// archived thread refuses it before the anchor is read. A thread already active keeps its
-/// anchor and `updatedAt`, but a fresh command still records `thread.unsettled`, as T3 does.
+/// anchor and `updatedAt`, but a fresh command still records `thread.unsettled`, as upstream does.
 pub(super) fn thread_unsettle(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
     refuse_archived(tx, &command)?;

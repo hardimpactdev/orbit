@@ -7,20 +7,16 @@ use axum::Router;
 use crate::AppState;
 
 mod assets;
-mod device_hub;
+mod device_command;
 mod hooks;
 pub mod mcp;
 mod orbit;
-pub(crate) mod preview;
-pub(crate) mod preview_tunnel;
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .merge(mcp::router())
         .merge(assets::router())
-        .merge(device_hub::router())
+        .merge(device_command::router())
         .merge(hooks::router())
         .merge(orbit::router())
-        .merge(preview::router())
-        .merge(preview_tunnel::router())
 }

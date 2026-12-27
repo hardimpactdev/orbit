@@ -2,18 +2,18 @@
 
 Read routes for a process on the same host as a Conn Server: Orbit's agent (`orbit-agent`) in
 a task instance. The agent follows the server's events, pulls usage, line diffs, unpushed
-work and the task history export, and relays them to the Gateway over NATS. **The Conn
-Server never calls the Gateway for these.** Code: `crates/conn-server/src/routes/orbit.rs`
+work and the task history export, and relays them to the Hub over NATS. **The Conn
+Server never calls the Hub for these.** Code: `crates/conn-server/src/routes/orbit.rs`
 and `src/orbit_events.rs`; `crates/conn-engine/src/usage.rs`, `checkpoint.rs` (`line_diff`),
 `task_history.rs` and `store/task_history.rs`; `crates/conn-vcs/src/work.rs`.
 
 ## Task review access
 
-Only the Agent prompt session with `orchestration:operate` can launch a task reviewer. After the Gateway probes `task.review.ready`, the Agent uses `orbit_review_launch`, checks `orbit_review_ready` on every turn and sends through `orbit_review_send`. An explicit refusal stops delivery. A temporary Agent outage leaves the turn pending for retry. The immutable `mcp:review:` thread ID keeps the read-only policy through configuration, resume and retry. The Agent supplies the checked commit, task base and optional round and repair bases. Conn binds these to the handoff in the run’s user message ID and verifies HEAD before dispatch.
+Only the Agent prompt session with `orchestration:operate` can launch a task reviewer. After the Hub probes `task.review.ready`, the Agent uses `orbit_review_launch`, checks `orbit_review_ready` on every turn and sends through `orbit_review_send`. An explicit refusal stops delivery. A temporary Agent outage leaves the turn pending for retry. The immutable `mcp:review:` thread ID keeps the read-only policy through configuration, resume and retry. The Agent supplies the checked commit, task base and optional round and repair bases. Conn binds these to the handoff in the run’s user message ID and verifies HEAD before dispatch.
 
 The engine applies `readOnly` and `never` after resolving the provider. Claude uses read tools and a strict MCP configuration, Codex disables shell and delegation, and Grok ACP denies non-read permissions. Other drivers fail closed. An implementer keeps the ordinary writable task launch. A reviewer’s Conn credential exposes two tools for its running provider and checked HEAD.
 
-- `orbit_review_read` pages through changed paths (`files`), a binary-capable patch (`diff`), a committed blob or directory listing (`file`, omit `path` or pass `.` for the root tree), or a bounded committed-tree search (`search` with `pattern`, optional `fixed_strings: true` for `-F` instead of POSIX extended regex `-E`, and optional literal `path` filter; capped at 20 matches per file, 200 total, 400 chars per line, and 10 seconds, skipping lines with NUL bytes and ignoring uncommitted `.gitattributes`). The task, round and repair scopes compare the candidate with the task base, the previous approval or pre-fixup head, and the last rejected candidate respectively. Git reads symlinks as link text and never reads uncommitted working-tree files. Continue from each byte `next_offset` until null. Pages contain `text` or `base64` for non-UTF-8 data.
+- `orbit_review_read` pages through changed paths (`files`), a binary-capable patch (`diff`), a committed blob or directory listing (`file`, omit `path` or pass `.` for the root tree), or a bounded committed-tree search (`search` with `pattern`, optional `fixed_strings: true` for `-F` instead of POSIX extended regex `-E`, and optional literal `path` filter; capped at 20 matches per file, 200 total, 400 chars per line, and 10 seconds, skipping lines with NUL bytes and ignoring uncommitted `.gitattributes`). The task, round and repair scopes compare the candidate with the task base, the previous approval or pre-fixup head, and the last rejected candidate or the approved head whose CI failed, respectively. Git reads symlinks as link text and never reads uncommitted working-tree files. Continue from each byte `next_offset` until null. Pages contain `text` or `base64` for non-UTF-8 data.
 - `orbit_review_receipt` accepts a structured verdict for the active handoff and commit and runs the installed validator. The caller cannot select a path or command. The reviewer gets bounded field diagnostics for invalid verdicts. A stale handoff or HEAD receives a generic refusal.
 
 ## Read access
@@ -25,9 +25,12 @@ The engine applies `readOnly` and `never` after resolving the provider. Claude u
 - A session without the scope: `403` with `"requiredPermission": "orchestration:read"`.
 - Answers hold IDs, counts, times, model and provider names, error classes and codes, branch
   names, paths and commit subjects. They never hold message text, thread titles, error
-  messages or credentials. The server logs no token.
-- **One exception:** the task history export (section 4) holds the text of user messages,
-  assistant messages and proposed plans, and nothing else of the conversation. Its two
+  messages or credentials, except as the next two points say. The server logs no token.
+- **Config and provider refresh** (section 7) answer what `server.getConfig` and
+  `server.refreshProviders` answer the same scope: settings redacted for clients, and provider
+  status messages. Any session subject may call them.
+- **Observer session only:** the task history export (section 4) holds the text of user
+  messages, assistant messages and proposed plans, and nothing else of the conversation. Its two
   routes, `/export` and `/children`, also need the observer session: the session's
   `Principal.subject` must be `orbit-agent-conn-observe`, the read-only relay session
   `orbit-agent` holds. Any other session, a generic `orchestration:read` bearer or one with
@@ -105,7 +108,7 @@ no state to the engine. Each connection holds one small entry per followed threa
 - `turnsWithoutUsage`: turns still running, or whose provider reported no usage.
 - `costUsd` is the sum of USD costs providers reported (ACP providers do); `costSource` is
   `provider_reported`. Claude and Codex report none, so `costUsd` is `null` and `costSource` is
-  `unreported`: the Gateway prices the tokens with its model prices.
+  `unreported`: the Hub prices the tokens with its model prices.
 - `404` with `"reason": "thread_not_found"` for an unknown or deleted thread.
 
 ## 2b. Line diff: `GET /api/orbit/threads/{threadId}/line-diff`
@@ -275,17 +278,17 @@ Deleted children are left out; archived ones are listed. Export each child with 
 
 ## 5. Annotation delivery
 
-The Technician sends `POST /api/orbit/annotations/deliver` with its `orbit-agent-conn-prompt`
+The Orbit Agent sends `POST /api/orbit/annotations/deliver` with its `orbit-agent-conn-prompt`
 bearer session and the `orchestration:operate` scope. The JSON body identifies the delivery.
 
 ```json
 {"environmentId":"env-1","threadId":"t1","annotationId":42,"revision":3}
 ```
 
-The Factory checks its environment and the live thread. It reads the annotation from
+The Conn Server checks its environment and the live thread. It reads the annotation from
 Hub as that owner, including a stored screenshot. On a busy thread the user message
 waits behind the active turn. The engine records `annotation:42:3` with the command,
-so the Technician can retry after a timeout or restart.
+so the Orbit Agent can retry after a timeout or restart.
 
 | HTTP status | Body | Meaning |
 | --- | --- | --- |
@@ -293,12 +296,12 @@ so the Technician can retry after a timeout or restart.
 | 200 | `{"posted":false}` | The engine already accepted this delivery or the annotation is done. |
 | 404 | `{"reason":"thread_not_found"}` | The thread is missing or deleted. |
 | 404 | `{"reason":"annotation_not_found"}` | Hub no longer shows this annotation to the owner. |
-| 409 | `{"reason":"environment_mismatch"}` | The delivery names another Factory. |
-| 502 | `{"reason":"hub_unavailable"}` | The Factory could not read from Hub. |
+| 409 | `{"reason":"environment_mismatch"}` | The delivery names another Conn Server. |
+| 502 | `{"reason":"hub_unavailable"}` | The Conn Server could not read from Hub. |
 
 ## 6. Rollout message
 
-Before an Orbit rollout gives other machines a new AI Router, CLI or model version, the Technician sends
+Before an Orbit rollout gives other machines a new AI Router, CLI or model version, the Orbit Agent sends
 `POST /api/orbit/message` to the first machine's own Conn Server, with the same session and scope as an annotation
 delivery.
 
@@ -322,3 +325,27 @@ profile, sends nothing either.
 | 200 | `{"answered":false,"sent":true,"reason":"..."}` | The CLI was asked and gave no answer within 120 seconds. The reason is redacted and at most 300 characters. |
 | 200 | `{"answered":false,"sent":false,"reason":"..."}` | Nothing was sent: this provider cannot prove the versions. |
 | 409 | `{"reason":"environment_mismatch"}` | The request names another Conn Server. |
+
+## 7. Config and provider refresh
+
+Two RPC methods over HTTP, for a process that holds no socket. Both need a bearer session with
+`orchestration:read`, from any subject.
+
+- `GET /api/orbit/config` answers `server.getConfig`: the `ServerConfig` object, with
+  `environment.environmentId`, `providers` and the redacted `settings`.
+- `POST /api/orbit/providers/refresh` runs `server.refreshProviders` and answers
+  `{"providers": [...]}` when the probes end. The JSON body is that method's input: `instanceId`,
+  `modelCatalogOnly`, `cwd`, `refreshModels`, `omitProviders`, `workspaceSnapshotsOnDemand` and
+  `usageLimitsCommand`, all optional. An empty body is `{}`.
+
+| Status | Body | When |
+| --- | --- | --- |
+| `401`, `403` | as in Read access | No valid session, or one without the scope. |
+| `400` | `"reason": "invalid_body"` | The body is not a JSON object. |
+| `502` | the method's error, such as `ProviderSetupError` | `refreshModels` failed for a provider. |
+| `500` | `"reason": "orbit_config_failed"` or `"orbit_providers_refresh_failed"` | The method failed; the cause is logged, never sent. |
+
+For one thread's state without a socket, `GET /api/orchestration/threads/{threadId}?bounded=1`
+(with `x-conn-orchestration-protocol: 2`) answers the snapshot item `orchestration.subscribeThread`
+opens with for `acceptBoundedSnapshot: true`: the newest window of history, with every provider
+session, unfinished run and unfinished subagent. An unknown thread is an empty `404`.

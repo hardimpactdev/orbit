@@ -1,8 +1,8 @@
-//! The legacy `thread_push_outbox` table of the retired Orbit Gateway thread index
+//! The legacy `thread_push_outbox` table of the retired Orbit Hub thread index
 //! (`conn:thread:record`).
 //!
 //! Plan 227, phase 2D-7 removed the thread title upload: the engine no longer inserts, refreshes,
-//! reads, delivers or retries rows here, and Station has no sender. [`SCHEMA`] stays as it was, so
+//! reads, delivers or retries rows here, and Conn Server has no sender. [`SCHEMA`] stays as it was, so
 //! every store opens and migrates as before, and the rows an older release left stay byte for
 //! byte. Retention still treats a thread with a row as protected and compaction copies the table
 //! verbatim (`retention.rs`). Nothing else reads, sends or deletes the rows.

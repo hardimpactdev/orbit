@@ -381,7 +381,7 @@ pub(crate) fn is_push_command(input: &str) -> bool {
 mod tests {
     use super::is_push_command;
 
-    /// The inputs of T3's `PullRequestSyncReactor.test.ts` ("reopens a watch's checks when its
+    /// The inputs of upstream's `PullRequestSyncReactor.test.ts` ("reopens a watch's checks when its
     /// thread's agent pushes", "a Codex shell wrapper after a push"), and more.
     #[test]
     fn pushes_are_told_apart_from_text_about_them() {

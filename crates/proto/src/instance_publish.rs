@@ -38,7 +38,7 @@ pub struct Export {
     pub checkout: TaskCheckout,
     /// A unique subject token for this transfer.
     pub object: Uuid,
-    /// The commit the task Instance was cloned from. The Gateway fetches it from origin.
+    /// The commit the task Instance was cloned from. The Hub fetches it from origin.
     pub base: Commit,
 }
 

@@ -17,7 +17,7 @@
 //!
 //! TODO: Enforce the direct Hub block after accounting for Conn Server's thread filings
 //! (`thread_filings.rs`), peer discovery, held sessions and operation reads (`orbit_link.rs`),
-//! and annotations in containers without a credential. Host Stations still need direct access.
+//! and annotations in containers without a credential. Host Conn Servers still need direct access.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -272,6 +272,25 @@ mod tests {
             BTreeSet::from([3128, orbit_ai_forwarder::PORT])
         );
         assert_eq!(bridge_ports(Flavor::Production), BTreeSet::from([3128]));
+    }
+
+    /// Devices use the services door the guard already opens. No rule names a Mac, its device relay or the Hub.
+    #[test]
+    fn devices_wiring_opens_no_wireguard_route_to_a_mac() {
+        let bridge = Ipv4Addr::new(10, 253, 2, 1);
+        let (egress, _) = guard_rules(bridge, &bridge_ports(Flavor::Development), &[]);
+        let opened: BTreeSet<_> = egress
+            .iter()
+            .map(|rule| (rule.destination.as_str(), rule.destination_port.as_str()))
+            .collect();
+        assert_eq!(
+            opened,
+            BTreeSet::from([("10.253.2.1/32", "3128"), ("10.253.2.1/32", "8319")])
+        );
+        assert!(instance_rules(&BTreeSet::new()).is_empty());
+        let nic = nic("orbitinst0", "orbit-instances,orbit-instance-3");
+        assert_eq!(nic["security.acls.default.egress.action"], "reject");
+        assert!(!bridge_ports(Flavor::Development).contains(&orbit_proto::device_relay::PORT));
     }
 
     #[test]

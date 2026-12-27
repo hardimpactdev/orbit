@@ -271,7 +271,7 @@ async fn uploads_and_serves_attachments_over_http() {
 }
 
 /// A worktree under `<state>/worktrees` reads like any workspace; the server's internal files
-/// (T3's set plus `auth.json` and `terminals/`) stay out of reads, listings and searches,
+/// (upstream's set plus `auth.json` and `terminals/`) stay out of reads, listings and searches,
 /// even when the search root holds the state folder.
 #[tokio::test(flavor = "current_thread")]
 async fn worktrees_in_the_state_folder_read_and_internal_files_stay_hidden() {
@@ -345,7 +345,7 @@ async fn worktrees_in_the_state_folder_read_and_internal_files_stay_hidden() {
         .unwrap();
         assert!(meta["entries"][0].is_null(), "{internal}: {meta}");
     }
-    // As in T3, other state files are not internal.
+    // As in upstream, other state files are not internal.
     let settings = call(
         &s.table,
         ctx(),

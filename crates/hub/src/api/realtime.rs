@@ -1,4 +1,4 @@
-//! Discovery and peer-bound WebSocket grants for Gateway record events.
+//! Discovery and peer-bound WebSocket grants for Hub record events.
 
 use std::net::SocketAddr;
 
@@ -423,7 +423,7 @@ mod tests {
         keys
     }
 
-    /// The replay request Conn sends (`contracts/realtime-auth.json`) is one the Gateway accepts.
+    /// The replay request Conn sends (`contracts/realtime-auth.json`) is one the Hub accepts.
     #[test]
     fn the_shared_replay_request_is_accepted() {
         let fixture: Value =
@@ -503,7 +503,7 @@ mod tests {
             .await
             .assert_ok();
 
-        // Each refusal answers before the Gateway touches JetStream, so none of them needs NATS.
+        // Each refusal answers before the Hub touches JetStream, so none of them needs NATS.
         for (body, status, code) in [
             (
                 json!({"replay": {"after": 0}}),

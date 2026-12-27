@@ -85,7 +85,7 @@ export async function copyRpc(side, command, threadId, runId, stored) {
     };
     await new Promise((resolve, reject) => {
       socket.onopen = resolve;
-      socket.onerror = () => reject(new Error("T3 refused the RPC socket."));
+      socket.onerror = () => reject(new Error("upstream refused the RPC socket."));
     });
     const call = (tag, payload) =>
       new Promise((resolve, reject) => {

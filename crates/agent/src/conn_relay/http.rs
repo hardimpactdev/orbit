@@ -346,8 +346,8 @@ impl Session {
         }
     }
 
-    /// Station's unsaved-work snapshot of every checkout it knows (`GET /api/orbit/work`),
-    /// passed on as Station sent it. A Station that cannot be reached, answers anything but
+    /// Conn Server's unsaved-work snapshot of every checkout it knows (`GET /api/orbit/work`),
+    /// passed on as Conn Server sent it. A Conn Server that cannot be reached, answers anything but
     /// HTTP 200, or sends a body that is unreadable or over [`MAX_WORK_BYTES`] is an error, never
     /// clean work.
     pub(super) async fn work(&self, http: &Client, timeout: Duration) -> Result<Work, String> {
@@ -665,7 +665,7 @@ async fn prompt(
         TaskTurnTarget::Existing { thread_id } => thread_id,
         TaskTurnTarget::New { title, model } => {
             let selection = model_selection(&model);
-            // The thread runs in the bound task checkout itself: Station needs no project row for it,
+            // The thread runs in the bound task checkout itself: Conn Server needs no project row for it,
             // only the project id an MCP client outside a Conn thread must name.
             let launched = tool::<Thread>(
                 mcp,
@@ -789,7 +789,7 @@ fn selection_saved(model: &TaskTurnModel, saved: &serde_json::Value) -> bool {
 const EFFORT_NOT_APPLIED_TEXT: &str =
     "The Conn Server did not apply the task's reasoning effort. Update the Conn Server.";
 
-/// The coded task error for a refusal made on the Station side.
+/// The coded task error for a refusal made on the Conn Server side.
 fn refuse(code: &str, text: &str) -> String {
     orbit_proto::ActionError::coded(code, text)
         .message()
@@ -1023,12 +1023,12 @@ mod tests {
 
     use super::*;
 
-    /// Each tool call the Station answered, as `(name, arguments)`.
+    /// Each tool call the Conn Server answered, as `(name, arguments)`.
     type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 
-    /// A Station with no project rows. As Conn Server does for an MCP client outside a Conn thread, it refuses a launch
+    /// A Conn Server with no project rows. As Conn Server does for an MCP client outside a Conn thread, it refuses a launch
     /// without `projectId` (`target_required`); it refuses `conn_project_list` and launches a thread bound to a folder.
-    async fn station(
+    async fn conn_server(
         State(calls): State<Calls>,
         headers: HeaderMap,
         Json(request): Json<Value>,
@@ -1089,7 +1089,7 @@ mod tests {
         let app = Router::new()
             .route(
                 "/mcp",
-                post(station).delete(|| async { Status::NO_CONTENT }),
+                post(conn_server).delete(|| async { Status::NO_CONTENT }),
             )
             .with_state(calls.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1149,7 +1149,7 @@ mod tests {
         let app = Router::new()
             .route(
                 "/mcp",
-                post(station).delete(|| async { Status::NO_CONTENT }),
+                post(conn_server).delete(|| async { Status::NO_CONTENT }),
             )
             .with_state(calls.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

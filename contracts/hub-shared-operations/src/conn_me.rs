@@ -1,7 +1,7 @@
 //! `GET /api/v1/conn/me` (`conn:me`), a route of the `conn` extension.
 //!
 //! The calling node and the Conn profile it is bound to, or `null` before it binds. While the
-//! extension is off the Gateway refuses it with `409 extension.disabled`.
+//! extension is off the Hub refuses it with `409 extension.disabled`.
 
 use crate::{
     Access, Auth, Body, ConnMe, DecodeError, EXTENSION_DISABLED, FORBIDDEN, Method, Operation,

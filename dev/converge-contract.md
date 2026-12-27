@@ -1,10 +1,10 @@
 # Converge contract: node state digest, skip rule and Tool hand-off
 
-How node, role and Tool convergence decide what to run. The Gateway records intent and compares; the agent reports state (`observer/`) and carries out whole actions (`executor/`). User-facing behavior is in `docs/api/node/converge.mdx` (one node at `POST /nodes/{node}/converge`, several or all at `POST /nodes/converge`) and `docs/api/tool/converge.mdx`.
+How node, role and Tool convergence decide what to run. The Hub records intent and compares; the agent reports state (`observer/`) and carries out whole actions (`executor/`). User-facing behavior is in `docs/api/node/converge.mdx` (one node at `POST /nodes/{node}/converge`, several or all at `POST /nodes/converge`) and `docs/api/tool/converge.mdx`.
 
-## 1. Node state (agent → Gateway)
+## 1. Node state (agent → Hub)
 
-JetStream KV bucket `<prefix>_node_state` (max age 75 s), key `<node>`, put on `$KV.<prefix>_node_state.<node>`; payload `orbit_proto::state::NodeState` (`crates/proto/src/state.rs`). The Gateway seeds its view from the bucket at start and follows it with a KV watch:
+JetStream KV bucket `<prefix>_node_state` (max age 75 s), key `<node>`, put on `$KV.<prefix>_node_state.<node>`; payload `orbit_proto::state::NodeState` (`crates/proto/src/state.rs`). The Hub seeds its view from the bucket at start and follows it with a KV watch:
 
 ```json
 {
@@ -25,7 +25,7 @@ JetStream KV bucket `<prefix>_node_state` (max age 75 s), key `<node>`, put on `
 - `roles` lists each role with a mark in `/var/lib/<prefix>/agent/roles/`. A mark holds the SHA-256 of the role's planned steps (`roles::check::plan_digest`, the `Debug` form of `roles::install(role, settings)`) from its last successful apply. The mark is emptied before each apply and written only after success, so a failed or interrupted apply leaves no record.
 - `planned` and `applied` are HMAC-SHA256 (first 16 bytes, hex) of those digests under a random key the agent makes at start and never sends. They compare equal only within one agent run, and reveal nothing about what they cover (the plan can include `ORBIT_INSTANCE_PROXY`, which may carry a login). `settings` is the same keyed digest of the agent settings.
 - `drift` names each install step whose result is not in place: package missing (from one read of `/var/lib/dpkg/status`), file content or owner or mode differs, folder, link or user missing, service not enabled and active (one `systemctl show` for all units), and `zram swap` while swap is off on a non-nested `app-prod` node. A secret file is checked for presence, owner and mode only; its content is never read. Downloads, runtime and Caddy installs, the image build and HTTP waits are not read; the plan digest covers them.
-- `role_settings` is the SHA-256 of the Gateway role settings the node holds, and `pki` the `NodePki::digest` (SHA-256 over the Fleet Root CA and node intermediate certificates) of the PKI it holds, absent when it holds none. Neither covers a secret: the intermediate's key is in no digest and no `Debug` form (`roles::Secret`).
+- `role_settings` is the SHA-256 of the Hub role settings the node holds, and `pki` the `NodePki::digest` (SHA-256 over the Fleet Root CA and node intermediate certificates) of the PKI it holds, absent when it holds none. Neither covers a secret: the intermediate's key is in no digest and no `Debug` form (`roles::Secret`).
 - `tools.apt` is every installed dpkg package with its version.
 - `tools.release` is each release Tool in place: every link in `/opt/<prefix>/tools/bin/` that points into `<package>/<version folder>`, with the version from that folder's `.orbit-version` (`observer::packages::release_versions`). A link Orbit did not make is left out.
 - `tools.agent` is `orbit-agent` at the agent folder version the agent runs from (`/opt/<prefix>-agent/<version>`), or empty outside the agent folder.
@@ -33,9 +33,9 @@ JetStream KV bucket `<prefix>_node_state` (max age 75 s), key `<node>`, put on `
 
 When it is sent: after every action the executor answers, when dpkg's status or a role mark changes (stat every 5 s), and at least every `STATE_INTERVAL_SECS` (30 s). The observer publishes when the content (all but `observed_at`) changed or was not sent for 30 s. This is the change-or-resync rule of `FactSender` in old `apps/agent/src/facts.rs`.
 
-The Gateway keeps the newest state per known node in memory (`converge::NodeStates`) and trusts one younger than `STATE_FRESH_SECS` (75 s). The subject names the node; a payload naming another node is dropped. After a Gateway restart the states return within 30 s; until then every node gets work.
+The Hub keeps the newest state per known node in memory (`converge::NodeStates`) and trusts one younger than `STATE_FRESH_SECS` (75 s). The subject names the node; a payload naming another node is dropped. After a Hub restart the states return within 30 s; until then every node gets work.
 
-## 2. Skip rule (Gateway)
+## 2. Skip rule (Hub)
 
 `converge::plan(desired, observed, full)`, a pure function:
 
@@ -46,7 +46,7 @@ The Gateway keeps the newest state per known node in memory (`converge::NodeStat
 
 No fresh state, or `full: true`: nothing matches. A Tool that is `removing`, whose removal failed, or the agent Tool without a release pin is not compared (`converge::desired_tool`). A node with no differing item gets no request. Roles are sent in `orbit_proto::ROLES` order.
 
-## 3. Actions (Gateway → agent)
+## 3. Actions (Hub → agent)
 
 All target nodes run concurrently (`operations::converge::run`, `join_all`), one request per node per action, each with the role timeout (30 min) as its deadline. One exception: when more than one node's plan changes the agent Tool, one of them runs first; the others with an agent change run only when it succeeded, and otherwise fail with `not converged: the agent change failed on node <name> first`. Nodes without an agent change run in parallel with the rest.
 
@@ -57,7 +57,7 @@ All target nodes run concurrently (`operations::converge::run`, `join_all`), one
 | `node.converge` | `{"roles": [..], "full": bool, "settings": {..}, "pki"?: {"root", "intermediate", "key"}}` (the PKI only for a node with a serving role; [`crate::pki::for_roles`] issues or reissues the intermediate first) | `{"roles": {role: {"status": "unchanged"\|"converged"\|"failed", "changed": [step..], "steps", "duration_ms", "error"?}}, "state": NodeState}` |
 | `tool.converge` | `{"repositories": [{"repository", "packages"}..], "tools": [<tool input>..]}` | the Tool family's answer, stored as `result.nodes.<node>.tools` |
 
-The agent reads the node again and skips a role in sync by now unless `full`, runs the rest in order and stops at the first failure. The Gateway records the returned `state` at once.
+The agent reads the node again and skips a role in sync by now unless `full`, runs the rest in order and stops at the first failure. The Hub records the returned `state` at once.
 
 ## 4. Tools in converge
 
@@ -72,7 +72,7 @@ Tools are wired into converge. The Tool family's records (`db::tools`, `docs/api
 
 ## 5. Drift record (no doctor endpoint)
 
-Orbit has no doctor endpoint. Drift comes from the reports in section 1: the Gateway records the newest report per node on arrival (`NodeStates::record`) and compares it with what the node should have now, item by item, whenever the node is read (`converge::items`, `converge::health`). Comparing at read time means a role added or removed since the report shows at once, without waiting for the next report. The comparison is the same rule the skip uses.
+Orbit has no doctor endpoint. Drift comes from the reports in section 1: the Hub records the newest report per node on arrival (`NodeStates::record`) and compares it with what the node should have now, item by item, whenever the node is read (`converge::items`, `converge::health`). Comparing at read time means a role added or removed since the report shows at once, without waiting for the next report. The comparison is the same rule the skip uses.
 
 | Field | Values |
 | --- | --- |
@@ -84,7 +84,7 @@ Orbit has no doctor endpoint. Drift comes from the reports in section 1: the Gat
 | `unverifiable` | no fresh report (75 s), or the report has no entry for the Tool's manager |
 | `drift` | the role steps not in place |
 
-Agent liveness is the presence bucket (`online`, `last_seen`) next to it. Reads: `node:show` has `health` and `drift: {reported_at, observed_at, items}`; `node:list` has `health` only: `offline`, `drifted`, `unverified` or `healthy`, in that order of precedence. The record lives in Gateway memory; after a Gateway restart it is seeded from the node state bucket before the Gateway serves requests or resumes Operations. Converge plans from that held state and never waits for a next report: a node with Reverb's listener or an active database server but no state in the bucket gets the listener and every active database server bound again. It moves into SQLite with the laravel-rust data layer if history is needed.
+Agent liveness is the presence bucket (`online`, `last_seen`) next to it. Reads: `node:show` has `health` and `drift: {reported_at, observed_at, items}`; `node:list` has `health` only: `offline`, `drifted`, `unverified` or `healthy`, in that order of precedence. The record lives in Hub memory; after a Hub restart it is seeded from the node state bucket before the Hub serves requests or resumes Operations. Converge plans from that held state and never waits for a next report: a node with Reverb's listener or an active database server but no state in the bucket gets the listener and every active database server bound again. It moves into SQLite with the laravel-rust data layer if history is needed.
 
 ## 6. Locks
 
@@ -92,7 +92,7 @@ Agent liveness is the presence bucket (`online`, `last_seen`) next to it. Reads:
 
 ## 7. Measured on Beast (2026-12-07)
 
-Old PHP Orbit: `operation:list --kind=node.converge` on the running fleet (100 newest). Rust Orbit: throwaway Ubuntu 26.04 Incus containers on Beast (one with the Gateway and NATS; n1 and n3 with `websocket`, n2 with `websocket` and `database`). "Before" is `main` at `b5184c6` (request/reply actions), which has no converge entry point; its converge is `node:role:add` again for each role (roles marked `failed` first), roles one after another per node, nodes in parallel. "After" is this change on `main` with JetStream orders and receipts. Beast had a load average near 20 from other work, so the times are rough.
+Old PHP Orbit: `operation:list --kind=node.converge` on the running fleet (100 newest). Rust Orbit: throwaway Ubuntu 26.04 Incus containers on Beast (one with the Hub and NATS; n1 and n3 with `websocket`, n2 with `websocket` and `database`). "Before" is `main` at `b5184c6` (request/reply actions), which has no converge entry point; its converge is `node:role:add` again for each role (roles marked `failed` first), roles one after another per node, nodes in parallel. "After" is this change on `main` with JetStream orders and receipts. Beast had a load average near 20 from other work, so the times are rough.
 
 | Case | Old PHP Orbit | Rust Orbit before | Rust Orbit after |
 | --- | --- | --- | --- |
@@ -119,4 +119,4 @@ A full install is bound by downloads (Caddy, static PHP, Composer, the Reverb re
 | `docs/cli/node/converge.mmd`, `role-converge.mmd`, `docs/cli/tool/converge.mmd` | `docs/flows/node/converge.mmd`, `role-converge.mmd`, `docs/flows/tool/converge.mmd` | Admission rules, scope, busy refusal, role status after success and failure (an active role stays active on failure). |
 | `apps/gateway-rust/src/families/node_tool/scope.rs` (`Converge` with captured digests) | `gateway/src/converge.rs` (`plan`) | Compare each item with the record; skip when equal. |
 
-Left out: the old PHP Orbit's phases that Orbit has no counterpart for (agent, software, network, CI seed listener, CLI plan, Swamp run folders); the Gateway-held `converge_digests` column (the agent keeps the record next to what it describes, so a node rebuilt from scratch never inherits a stale record); the end check as a separate phase (the observer runs it continuously); `base` scope (Swamp sets up the base at node add); `agent_footprint.rs` and `recipe*` (agent self-install and the machine recipe: Swamp's job at node add, and s5-3's agent install); old Gateway handlers (receipt plans admitted by PHP, not usable).
+Left out: the old PHP Orbit's phases that Orbit has no counterpart for (agent, software, network, CI seed listener, CLI plan, Swamp run folders); the Hub-held `converge_digests` column (the agent keeps the record next to what it describes, so a node rebuilt from scratch never inherits a stale record); the end check as a separate phase (the observer runs it continuously); `base` scope (Swamp sets up the base at node add); `agent_footprint.rs` and `recipe*` (agent self-install and the machine recipe: Swamp's job at node add, and s5-3's agent install); old Hub handlers (receipt plans admitted by PHP, not usable).

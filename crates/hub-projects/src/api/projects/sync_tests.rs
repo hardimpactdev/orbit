@@ -1,6 +1,6 @@
 //! `project:sync` over HTTP against the Project routes and an in-memory database: what each caller's reach holds, icons
 //! and filings as the snapshot sees them after changes, the row caps, and the slug route left alone. MCP parity runs
-//! through the Gateway's full router in `orbit-hub` (`mcp_tests.rs`).
+//! through the Hub's full router in `orbit-hub` (`mcp_tests.rs`).
 
 use axum::http::StatusCode;
 use chrono::Utc;
@@ -8,7 +8,7 @@ use laravel::Application;
 use serde_json::{Value, json};
 
 use super::sync::{MAX_FILINGS, MAX_PROJECTS};
-use crate::api::tests::{GatewayRequests, instance_on, operation_count, record_serving};
+use crate::api::tests::{HubRequests, instance_on, operation_count, record_serving};
 use crate::db::{
     self, conn as cdb,
     projects::{self as pdb, ProjectIcon, ProjectIconColor},
@@ -129,7 +129,7 @@ async fn fleet() {
 }
 
 /// Each caller's snapshot holds its own reach only: the environments it is or holds a direct grant to the serving
-/// node of, the Projects it reaches plus those filed there, and their filings. Gateway authority reaches every
+/// node of, the Projects it reaches plus those filed there, and their filings. Hub authority reaches every
 /// Project but no other node's threads. The read starts nothing, and `/projects/sync` stays a Project slug.
 #[laravel::test(app = crate::app::testing)]
 async fn sync_snapshot_holds_only_the_callers_reach(app: Application) {
@@ -175,7 +175,7 @@ async fn sync_snapshot_holds_only_the_callers_reach(app: Application) {
                "limits": {"projects": MAX_PROJECTS, "filings": MAX_FILINGS}})
     );
 
-    // The local caller holds Gateway authority: every Project, and no environment it does not serve.
+    // The local caller holds Hub authority: every Project, and no environment it does not serve.
     let local = snapshot(&app, None).await;
     assert_eq!(
         slugs(&local),

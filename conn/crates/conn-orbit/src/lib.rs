@@ -1,8 +1,8 @@
-//! GPUI-free Orbit Gateway client, wire models, realtime follower, and pure Tasks/Profile/Fleet
+//! GPUI-free Orbit Hub client, wire models, realtime follower, and pure Tasks/Profile/Fleet
 //! logic shared by `conn-gpui` (macOS) and the SwiftUI iOS app (via UniFFI).
 //!
 //! Clients reach `https://hub.orbit` over WireGuard with plain HTTPS and no credentials (the
-//! Gateway identifies callers by their WireGuard address). Both HTTPS (`OrbitGateway`) and Orbit
+//! Hub identifies callers by their WireGuard address). Both HTTPS (`OrbitHub`) and Orbit
 //! NATS WebSockets (`realtime`) verify TLS via `rustls-platform-verifier`, which calls Apple's
 //! `Security.framework` (`SecTrustEvaluateWithError`) on both macOS and iOS so the Orbit root CA
 //! installed in the macOS Keychain or iOS device trust store is trusted without duplicating roots.
@@ -32,8 +32,8 @@ pub mod documents;
 pub mod fixtures;
 pub mod fleet;
 pub mod format;
-pub mod gateway;
 pub mod held_session;
+pub mod hub;
 pub mod hub_failure;
 pub mod hub_identity;
 pub mod insights;
@@ -73,11 +73,11 @@ pub use fleet::{
     OrbitInstanceAvailability, OrbitPairingTicket, OrbitServerTarget, OrbitTargetKind,
     OrbitTargetStatus, select_primary_agent_node,
 };
-pub use gateway::{
-    DEFAULT_ORBIT_HUB_URL, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
-    LEGACY_ORBIT_HUB_URL, OrbitGateway,
-};
 pub use held_session::{HeldSessionError, HeldSessionRequest};
+pub use hub::{
+    DEFAULT_ORBIT_HUB_URL, HubError, HubRequest, HubResponse, HubTransport, LEGACY_ORBIT_HUB_URL,
+    OrbitHub,
+};
 pub use hub_failure::HubFailure;
 pub use monogram::{
     FALLBACK_MONOGRAM, PROJECT_COLOR_ORDER, ProjectIconFace, project_icon_face,
@@ -96,7 +96,7 @@ pub use profile::{
     ProfileThemeAppearance, ProfileThemeSlot, ProfileThemeSlots, SectionMeta, SectionPatch,
     ThemeSlotSource, extract_section, merge_appearance, merge_device_section, merge_workspaces,
     parse_profile_appearance, parse_profile_device_section, parse_profile_panels,
-    profile_panels_to_wire, same_workspaces, to_gateway_form, workspace_matches_project,
+    profile_panels_to_wire, same_workspaces, to_hub_form, workspace_matches_project,
 };
 pub use projects::cache::{
     CacheScope, CacheTicket, CachedIconWriteError, CachedOrigin, CachedProjectIdentity,
@@ -123,10 +123,10 @@ pub use realtime::{
 };
 pub use submission::{TaskDraftSubmission, TaskRunner, TaskSubmitError};
 pub use tasks::{
-    HubTaskState, InsightsPeriod, OrbitEnvironment, TaskAction, TaskDetail, TaskInsights,
-    TaskInsightsQuery, TaskInteractive, TaskInteractivePhase, TaskLane, TaskLaneCounts, TaskPower,
-    TaskReadinessIssue, TaskSetup, TaskStartWaiting, TaskStation, TaskSummary, TaskTodoReadiness,
-    TasksListQuery, TasksPage,
+    HubTaskState, InsightsPeriod, OrbitEnvironment, TaskAction, TaskConnServer, TaskDetail,
+    TaskInsights, TaskInsightsQuery, TaskInteractive, TaskInteractivePhase, TaskLane,
+    TaskLaneCounts, TaskPower, TaskReadinessIssue, TaskSetup, TaskStartWaiting, TaskSummary,
+    TaskTodoReadiness, TasksListQuery, TasksPage,
 };
 pub use thread_start::{
     ORBIT_CLONE_WORKSPACE, OrbitBranch, OrbitBranchInstance, OrbitBranchPullRequest,
@@ -152,7 +152,7 @@ mod live {
     }
 
     #[tokio::test]
-    #[ignore = "needs the live Orbit Gateway"]
+    #[ignore = "needs the live Orbit Hub"]
     async fn reads_orbit_profile_and_settings() {
         let client = match OrbitProfileClient::live() {
             Ok(client) => client,
@@ -211,18 +211,18 @@ mod live {
     }
 
     #[tokio::test]
-    #[ignore = "needs the live Orbit Gateway"]
+    #[ignore = "needs the live Orbit Hub"]
     async fn trusts_the_keychain_root_and_reads_me() {
-        let gateway = match OrbitGateway::new() {
-            Ok(gateway) => gateway,
-            Err(error) => panic!("gateway: {error}"),
+        let hub = match OrbitHub::new() {
+            Ok(hub) => hub,
+            Err(error) => panic!("Hub: {error}"),
         };
-        let response = gateway.send(&GatewayRequest::get("/me")).await;
+        let response = hub.send(&HubRequest::get("/me")).await;
         assert_eq!(response.map(|r| r.status), Ok(200));
     }
 
     #[tokio::test]
-    #[ignore = "needs the live Orbit Gateway"]
+    #[ignore = "needs the live Orbit Hub"]
     async fn reads_the_board_detail_insights_and_environments() {
         let client = client();
         let page = client

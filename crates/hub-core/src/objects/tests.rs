@@ -273,7 +273,7 @@ fn another_upload_replaces_a_partial_one_but_never_a_stored_one() {
     );
     write(&store, &ticket("t2", name, false), b"second");
     assert_eq!(
-        refusal(store.receive(NODE, &ticket("t3", name, false), &stored(b"third"))),
+        refusal(store.receive(NODE, &ticket("third", name, false), &stored(b"third"))),
         code::WRITE_ONCE
     );
     assert_eq!(read(&store, name), b"second");

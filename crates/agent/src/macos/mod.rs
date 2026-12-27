@@ -8,6 +8,7 @@ pub(crate) mod app_permissions;
 pub(crate) mod app_scan;
 pub(crate) mod app_sign;
 pub mod config;
+pub(crate) mod devices;
 pub mod host;
 pub(crate) mod host_remote_control;
 pub(crate) mod ios_delivery;
@@ -242,11 +243,7 @@ pub fn default_ipc_socket() -> PathBuf {
 }
 
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    crate::init_service_tracing();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -449,6 +446,7 @@ async fn serve(
         changed: changed.clone(),
         sync: Arc::clone(&sync),
         remote_control: Default::default(),
+        devices: Default::default(),
         activity: Mutex::new(Vec::new()),
         wireguard: wg.clone(),
         enroll_tx,
@@ -484,7 +482,7 @@ async fn serve(
                 async move {
                     // Before the first connection there is nothing to ask; connecting requests a policy sync.
                     if let Some(handle) = handle {
-                        sync.sync_policy_from_gateway(&handle).await?;
+                        sync.sync_policy_from_hub(&handle).await?;
                     }
                     Ok(())
                 }
@@ -593,6 +591,34 @@ async fn serve(
             }
         }
     }));
+    let devices = ipc_state
+        .devices
+        .get_or_init(|| {
+            Arc::new(devices::Supervisor::new(
+                Path::new(&state_dir),
+                &node,
+                Arc::clone(&sync),
+                Arc::clone(&network_changed),
+                // The full state lists the Tools an install changed.
+                devices::LiveHost::new(
+                    primary_user.clone(),
+                    Arc::clone(&sync),
+                    Arc::clone(&changed),
+                    Arc::clone(&nats_connected),
+                    Arc::clone(&nats_handle),
+                ),
+            ))
+        })
+        .clone();
+    // The agent's fixed path comes first: a legacy path installs no Tools, and its swap would cut an install.
+    let _devices =
+        (!agent.awaiting_fixed_path).then(|| AbortOnDrop(tokio::spawn(devices.clone().run())));
+    let _device_relay = (!agent.awaiting_fixed_path).then(|| {
+        let wg = wg.clone();
+        let tunnel = vmpal::tunnel_admit(move || wg.interface(), nats_url.clone());
+        let relay = devices::Relay::new(devices.clone(), remote_control.clone());
+        AbortOnDrop(tokio::spawn(relay.run(move |ip| tunnel.check(ip))))
+    });
     let scaleset_cfg =
         build_scaleset_config(&node, primary_user.clone(), enrolled.ci_scaleset.as_ref());
     let scaleset = Arc::new(scaleset::NativeRunner::new(
@@ -764,6 +790,7 @@ async fn serve(
         links,
         routes: Arc::new(routes),
         remote_control,
+        devices,
         scaleset: Arc::clone(&scaleset),
         wireguard: wg.clone(),
         lan_peers_trigger: wg.tunnel_up_notify(),
@@ -905,7 +932,7 @@ async fn serve(
         }
     });
 
-    // Conn sessions, turns and observations of the task clones, all through this host: the Gateway never connects to a guest.
+    // Conn sessions, turns and observations of the task clones, all through this host: the Hub never connects to a guest.
     let relay = Arc::new(nats::conn_relay(&ctx).context("build the Conn relay")?);
     let _conn_events = AbortOnDrop(tokio::spawn({
         let relay = Arc::clone(&relay);
@@ -1014,7 +1041,7 @@ async fn serve(
 
     // The Mac's own Conn Server (the primary user's launchd job), when installed, is registered with Hub at start and
     // renewed before its session ends. Hub's certificate chains to the Fleet Root CA in the system trust store.
-    let _host_station_registration = AbortOnDrop(tokio::spawn({
+    let _host_conn_server_registration = AbortOnDrop(tokio::spawn({
         use orbit_agent::conn_guest::register;
         let wg = wg.clone();
         register::run(register::Daemon {
@@ -1211,6 +1238,7 @@ mod tests {
             runtime_version: None,
             awaiting_fixed_path: false,
             remote_control: Default::default(),
+            devices: devices::Supervisor::unused(),
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
             links: Arc::new(vmpal::Links::unused()),
             scaleset: Arc::new(scaleset::NativeRunner::new(

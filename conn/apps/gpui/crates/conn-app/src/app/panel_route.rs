@@ -34,7 +34,7 @@ use conn_state::PanelOwner;
 use futures::future::BoxFuture;
 use gpui_kit::Context;
 
-use super::ConnApp;
+use super::ConnMacApp;
 
 /// How long each probe step (the page, then Vite's live reload) may take.
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -275,7 +275,7 @@ struct SwitchStep<'a> {
     context: &'a SwitchContext,
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Records that `owner`'s thread opened task `offer.task_id`'s preview, so its preview bar
     /// offers the task's hosted panels. It switches nothing.
     pub(super) fn offer_task_preview(&mut self, owner: PanelOwner, offer: PreviewOffer) {
@@ -696,8 +696,7 @@ impl ConnApp {
         if conn_ui::in_test() || !crate::orbit_sync::orbit_sync_enabled_by_env() {
             return Err("Orbit profile sync is off, so no hosted panel can switch.".to_owned());
         }
-        OrbitProfileClient::live()
-            .map_err(|error| format!("The Orbit Gateway is unreachable: {error}"))
+        OrbitProfileClient::live().map_err(|error| format!("The Orbit Hub is unreachable: {error}"))
     }
 
     fn preview_probe(&self) -> PreviewHealthProbe {
@@ -919,7 +918,7 @@ impl ConnApp {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// The preview bar over the right panel of a thread that opened an interactive task's
     /// preview: "Preview in <panel>" for the one enabled hosted panel of the task's Project, or a
     /// picker listing each one when several match. `None` when nothing is offered.
@@ -1039,7 +1038,7 @@ impl ConnApp {
 }
 
 #[cfg(test)]
-impl ConnApp {
+impl ConnMacApp {
     /// The synced web panels the app's catalogue was built from.
     pub(crate) fn orbit_profile_panels_for_test(
         &self,
@@ -1061,7 +1060,7 @@ impl ConnApp {
         self.finish_orbit_fetch(Ok(result), false, cx);
     }
 
-    /// Writes panel routes through `client` instead of the live Gateway.
+    /// Writes panel routes through `client` instead of the live Hub.
     pub(crate) fn set_panel_route_client_for_test(&mut self, client: OrbitProfileClient) {
         self.panel_routes.profile_client = Some(client);
     }

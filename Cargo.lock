@@ -3317,6 +3317,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tokio-util",
  "tokio-websockets",
  "toml",
@@ -3417,11 +3418,14 @@ dependencies = [
  "nkeys",
  "orbit-http",
  "orbit-http1-server",
+ "orbit-hub-operations",
+ "orbit-hub-shared-operations",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-tungstenite",
  "toml_edit",
  "tracing",
  "tracing-subscriber",
@@ -3576,17 +3580,12 @@ name = "orbit-core-yaml"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.23.1",
  "chrono",
- "orbit-http",
- "reqwest",
  "semver",
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "sha2 0.10.9",
  "tempfile",
- "tokio",
  "url",
 ]
 
@@ -3911,6 +3910,7 @@ dependencies = [
  "chrono",
  "orbit-github-api",
  "orbit-proto",
+ "orbit-redact",
  "reqwest",
  "serde",
  "serde_json",
@@ -4011,6 +4011,7 @@ dependencies = [
  "orbit-hub-websockets",
  "orbit-incus",
  "orbit-proto",
+ "orbit-provider-releases",
  "orbit-redact",
  "pem",
  "rcgen",
@@ -4293,6 +4294,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "chrono",
+ "laravel-rust",
  "orbit-hub-core",
  "orbit-proto",
  "serde_json",
@@ -4400,6 +4402,21 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "orbit-provider-releases"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "orbit-core-yaml",
+ "orbit-http",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -5925,6 +5942,18 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+]
+
+[[package]]
+name = "tokio-tungstenite"
+version = "0.26.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a9daff607c6d2bf6c16fd681ccb7eecc83e4e2cdc1ca067ffaadfca5de7f084"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite",
 ]
 
 [[package]]

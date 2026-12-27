@@ -535,7 +535,7 @@ impl TerminalPanel {
 
     /// Whether a local shell this panel started still runs, on screen or parked: its jobs would
     /// end with the app. A shell on a server (a remote terminal) keeps running there, so it does
-    /// not count. Commander's idle-gated auto-reload waits while this holds.
+    /// not count. Conn's idle-gated auto-reload waits while this holds.
     #[must_use]
     pub fn has_live_local_pty(&self) -> bool {
         self.sessions

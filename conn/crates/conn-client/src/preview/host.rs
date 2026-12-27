@@ -1,4 +1,4 @@
-//! Hosts one desktop browser tab for agents: a port of T3 Conn's `hostDesktopTab`
+//! Hosts one desktop browser tab for agents: a port of upstream's `hostDesktopTab`
 //! (`apps/web/src/rpc/desktopTabRelay.ts`).
 //!
 //! The host registers the tab with the server (`preview.desktopRegister`), reads the request
@@ -34,10 +34,10 @@ use tokio::task::JoinHandle;
 
 use crate::ClientError;
 
-/// What T3 answers when the tab cannot run a request.
+/// What upstream answers when the tab cannot run a request.
 pub const UNAVAILABLE_MESSAGE: &str = "Desktop tab is unavailable.";
 
-/// How long the host waits before it registers again after a failure (T3's 1 second).
+/// How long the host waits before it registers again after a failure (upstream's 1 second).
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// How long the host waits before it registers again after a `conflict`, at first.
 const CONFLICT_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -101,7 +101,7 @@ impl std::fmt::Debug for Admission {
     }
 }
 
-/// What the host needs from the tab's page (T3's `previewBridge`).
+/// What the host needs from the tab's page (upstream's `previewBridge`).
 pub trait DesktopTabExecutor: Send + Sync + 'static {
     /// Admits one request as it arrives, before it runs. The default admits every request and
     /// counts none.
@@ -124,7 +124,7 @@ pub trait DesktopTabExecutor: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<PreviewAutomationResponse, String>> + Send + 'static>>;
 }
 
-/// The tab's snapshot as the client holds it (T3's `readThreadPreviewState(...).sessions[tabId]`).
+/// The tab's snapshot as the client holds it (upstream's `readThreadPreviewState(...).sessions[tabId]`).
 pub trait HostedTabState: Send + Sync + 'static {
     /// The current snapshot, or `None` while the tab has none.
     fn snapshot(&self) -> Option<PreviewSessionSnapshot>;
@@ -217,7 +217,7 @@ impl DesktopTabHost {
         }
     }
 
-    /// Registers again on the same page, as T3 does when the thread's run stops: scripts that
+    /// Registers again on the same page, as upstream does when the thread's run stops: scripts that
     /// connected directly to the old registration lose access.
     pub fn rehost(&self) {
         self.rehost_tx.send_modify(|count| *count += 1);
@@ -343,7 +343,7 @@ impl Ctx {
         *self.connected.borrow()
     }
 
-    /// T3's `live(version)`.
+    /// Upstream's `live(version)`.
     fn live(&self, version: u64) -> bool {
         !self.is_closed()
             && self.connected_now()

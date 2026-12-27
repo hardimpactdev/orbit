@@ -491,7 +491,7 @@ pub(crate) async fn links(cx: &Cx<'_>) -> ToolResult {
     }))
 }
 
-/// T3's `preferences` of default settings (hand-owned).
+/// Upstream's `preferences` of default settings (hand-owned).
 const PREFERENCE_DEFAULTS: &str = include_str!("preference-defaults.json");
 
 /// `preferences` in `toolkits/environment/handlers.ts`: what an agent may read and change, from

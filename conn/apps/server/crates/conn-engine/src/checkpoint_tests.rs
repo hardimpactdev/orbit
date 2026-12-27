@@ -130,7 +130,7 @@ fn files(checkpoint: &Value) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn each_turn_is_captured_as_the_t3_server_captures_it() {
+async fn each_turn_is_captured_as_the_upstream_server_captures_it() {
     let db = TempDb::new("checkpoints");
     let repo = Repo::new("checkpoints");
     let (engine, _) = open_repo(&db, &repo);
@@ -244,7 +244,7 @@ async fn each_turn_is_captured_as_the_t3_server_captures_it() {
         .unwrap();
     assert!(
         item["ordinal"].as_u64().unwrap() > last_of_run,
-        "the checkpoint item ends the turn (T3: run ordinal * 100 + 99): {item}"
+        "the checkpoint item ends the turn (upstream: run ordinal * 100 + 99): {item}"
     );
     assert_eq!(item["checkpointId"], one["id"], "item names the checkpoint");
     assert_eq!(
@@ -514,7 +514,7 @@ async fn an_unmarked_capture_row_replayed_wakes_the_parent_once() {
 }
 
 /// The #268 gate's probe: a delegated child whose project opted out of continuing ends at the
-/// restart, and its parent hears of it (T3 commits the family completion).
+/// restart, and its parent hears of it (upstream commits the family completion).
 #[tokio::test(flavor = "current_thread")]
 async fn an_opted_out_child_ends_for_its_parent_at_a_restart() {
     let db = TempDb::new("child-opt-out");
@@ -769,7 +769,7 @@ async fn rollback_to_the_thread_start_and_a_conversation_only_rewind() {
 }
 
 /// A message sent right after a rollback starts its turn only after the rollback ended, as
-/// T3's effect outbox runs a thread's effects in order (`thread_rollback_after_restart`).
+/// Upstream's effect outbox runs a thread's effects in order (`thread_rollback_after_restart`).
 #[tokio::test(flavor = "current_thread")]
 async fn a_turn_sent_during_a_rollback_starts_after_it() {
     let db = TempDb::new("rollback-then-send");
@@ -892,7 +892,7 @@ async fn a_failed_provider_rollback_changes_nothing_and_tells_the_client() {
     assert_eq!(
         p["thread"]["rollbackFailure"],
         json!({"requestId": "rb-1", "message": "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs."}),
-        "T3's message"
+        "Upstream's message"
     );
     assert_eq!(p["runs"][1]["status"], "completed", "nothing rolled back");
     assert_eq!(
@@ -903,7 +903,7 @@ async fn a_failed_provider_rollback_changes_nothing_and_tells_the_client() {
     assert_eq!(
         provider.rollbacks.lock().unwrap().len(),
         5,
-        "tried five times, as T3's effect worker"
+        "tried five times, as upstream's effect worker"
     );
 }
 
@@ -1282,7 +1282,7 @@ async fn a_fork_refuses_a_missing_source_or_a_taken_target() {
 }
 
 /// A file restore that keeps failing retries the restore only: the provider is rolled back
-/// once per request, and the store keeps every run (review finding 1; T3 sends it again on
+/// once per request, and the store keeps every run (review finding 1; upstream sends it again on
 /// every retry).
 #[tokio::test(flavor = "current_thread")]
 async fn a_failing_restore_rolls_the_provider_back_once() {
@@ -1350,7 +1350,7 @@ async fn a_failed_restore_leaves_the_live_session_on_its_thread() {
 /// previous process admitted the rollback and stopped with the provider rollback in flight.
 /// `phase` is what the store then says: `admitted` (sent nothing), `provider` (sent it, no
 /// answer), `provider_done` (its answer kept). A restart finishes the first and the last, as
-/// T3 requeues the effect, and records a failure for the middle one.
+/// Upstream requeues the effect, and records a failure for the middle one.
 /// The #268 gate's probe: a child with a checkpoint scope that is interrupted (or cancelled)
 /// ends before its capture, which then finds it terminal. Its parent still hears of it, once.
 #[tokio::test(flavor = "current_thread")]
@@ -1739,7 +1739,7 @@ async fn a_restart_finishes_or_fails_a_rollback_left_pending() {
 }
 
 /// A rollback admitted while a run still waits for its checkpoint runs after that capture, so
-/// it rolls that run back too (review finding 2.2): T3 runs `checkpoint.capture` as an effect
+/// it rolls that run back too (review finding 2.2): upstream runs `checkpoint.capture` as an effect
 /// in the thread's lane. The workspace lock holds the capture back while the rollback comes in.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rollback_admitted_while_a_run_waits_for_its_capture_rolls_it_back() {
@@ -1851,8 +1851,8 @@ async fn a_settled_threads_stopped_session_closes_before_a_message_sent_during_t
     assert_eq!(p["thread"]["settledOverride"], "settled");
 }
 
-/// Admission asks the provider instance for its capabilities, as T3 does, not the stored
-/// session row (review finding 4.3): a provider that cannot roll back is refused with T3's
+/// Admission asks the provider instance for its capabilities, as upstream does, not the stored
+/// session row (review finding 4.3): a provider that cannot roll back is refused with upstream's
 /// reason, and nothing is sent to it.
 #[tokio::test(flavor = "current_thread")]
 async fn rollback_asks_the_provider_instance_whether_it_can_roll_back() {
@@ -1901,7 +1901,7 @@ async fn portable_rollback_starts_a_new_native_conversation_with_only_kept_histo
         let p = projection(&engine, "t1").await;
         dispatch(&engine, rollback("rb", &checkpoint_at(&p, 1), Some(false))).await;
         until(&engine, |p| p["runs"][1]["status"] == "rolled_back").await;
-        // T3 #51292: portable rollback on a live ACP session resets the session in-process
+        // Upstream #51292: portable rollback on a live ACP session resets the session in-process
         // without closing/killing the agent process, while preserving `connRestoreKeptHistory`.
         assert_eq!(
             provider.closed.load(std::sync::atomic::Ordering::SeqCst),
@@ -2025,7 +2025,7 @@ fn side_chat(command: &str, target: &str) -> Value {
     c
 }
 
-/// T3 `Orchestrator.ts` `thread.delete` with `onlyIfUnused`: the clients close a side chat this
+/// Upstream `Orchestrator.ts` `thread.delete` with `onlyIfUnused`: the clients close a side chat this
 /// way, and a side chat that holds a conversation stays. An unused one goes.
 #[tokio::test(flavor = "current_thread")]
 async fn closing_a_side_chat_keeps_it_once_used() {
@@ -2075,7 +2075,7 @@ async fn closing_a_side_chat_keeps_it_once_used() {
     assert_eq!(sent.is_ok(), kept, "an accepted send keeps the chat");
 }
 
-/// T3 `Orchestrator.ts` `thread.archive`/`unarchive`/`delete`: side chats live inside their
+/// Upstream `Orchestrator.ts` `thread.archive`/`unarchive`/`delete`: side chats live inside their
 /// parent. Archive takes the active ones, except one waiting on delegated tasks; unarchive
 /// restores only those it took; delete takes all.
 #[tokio::test(flavor = "current_thread")]
@@ -2171,7 +2171,7 @@ async fn until_event<T: serde::Serialize, E: serde::Serialize>(
     }
 }
 
-/// T3 refuses to archive an archived thread (`Orchestrator.ts` "is already archived") before
+/// Upstream refuses to archive an archived thread (`Orchestrator.ts` "is already archived") before
 /// either thread changes, so a restore still brings the side chat back. Unarchiving a thread
 /// that is not archived is refused the same way.
 #[tokio::test(flavor = "current_thread")]
@@ -2211,7 +2211,7 @@ async fn archiving_an_archived_parent_is_refused_and_restore_brings_its_side_cha
     assert!(refusal(again).contains("Thread t1 is not archived."));
 }
 
-/// T3's archive (`Orchestrator.ts` `thread.archive`): each archived thread, a side chat too,
+/// Upstream's archive (`Orchestrator.ts` `thread.archive`): each archived thread, a side chat too,
 /// cancels its queued work and detaches its live provider session.
 #[tokio::test(flavor = "current_thread")]
 async fn archiving_ends_a_side_chats_queued_work_and_session() {
@@ -2252,7 +2252,7 @@ async fn archiving_ends_a_side_chats_queued_work_and_session() {
     );
 }
 
-/// T3 refuses to archive a thread with running delegated tasks, before any side chat moves.
+/// Upstream refuses to archive a thread with running delegated tasks, before any side chat moves.
 #[tokio::test(flavor = "current_thread")]
 async fn a_parent_with_a_running_delegate_is_not_archived() {
     let db = TempDb::new("side-chat-busy-parent");
@@ -2311,7 +2311,7 @@ async fn a_workspace_lease_holds_off_checkpoint_capture() {
         .expect("the capture lock follows the lease");
 }
 
-/// Audit 1.5, T3's `decideForkExecution`: a fork whose first message goes to another
+/// Audit 1.5, upstream's `decideForkExecution`: a fork whose first message goes to another
 /// provider cannot fork natively, so the history it inherits through its fork point travels
 /// as a full handoff (`portable_context`). Later source turns stay out. On the source's own
 /// provider the fork is native, and a target that cannot take a handoff is refused.
@@ -2463,10 +2463,10 @@ fn diff_files(diff: &Value) -> Vec<String> {
         .collect()
 }
 
-/// T3 rebuilds the root scope from the run that starts in another folder
+/// Upstream rebuilds the root scope from the run that starts in another folder
 /// (`CheckpointService.makeRootRunScope`): the moved run's id, root node and folder.
-/// Its turn diff compares with the previous checkout's ref, as T3's does: a file only the
-/// previous checkout had shows as deleted (a gap T3 shares).
+/// Its turn diff compares with the previous checkout's ref, as upstream's does: a file only the
+/// previous checkout had shows as deleted (a gap upstream shares).
 #[tokio::test(flavor = "current_thread")]
 async fn a_moved_thread_captures_its_new_checkout() {
     let db = TempDb::new("handoff-diff");
@@ -2508,7 +2508,7 @@ async fn a_moved_thread_captures_its_new_checkout() {
     assert_eq!(diff_files(&first), ["first.txt"], "{first}");
 }
 
-/// T3 restores a checkpoint into the scope's current folder whatever checkout captured it, so
+/// Upstream restores a checkpoint into the scope's current folder whatever checkout captured it, so
 /// rewinding files across a move would put checkout A's tree into checkout B. This server
 /// refuses that file restore; a conversation-only rewind still works.
 #[tokio::test(flavor = "current_thread")]
@@ -2543,7 +2543,7 @@ async fn a_file_rewind_across_a_checkout_move_is_refused() {
     assert_eq!(work.read("new-only.txt").as_deref(), Some("two\n"));
 }
 
-/// A scope imported from the T3 server has no `checkpoint-scope.created` in this log. A run
+/// A scope imported from the upstream server has no `checkpoint-scope.created` in this log. A run
 /// that resumes it records its folder before it captures, and a checkpoint captured here whose
 /// folder the log cannot tell is not restored after a move.
 #[tokio::test(flavor = "current_thread")]
@@ -2560,7 +2560,7 @@ async fn an_imported_scope_still_refuses_a_file_rewind_across_a_move() {
         .unwrap();
     next(&mut stream).await;
     turn(&engine, &mut stream, "run-one", "write first.txt one").await;
-    // As if the scope had come from the T3 server: its row is here, its event is not.
+    // As if the scope had come from the upstream server: its row is here, its event is not.
     rusqlite::Connection::open(db.path())
         .unwrap()
         .execute(
@@ -2617,7 +2617,7 @@ impl crate::BranchReferences for Unsaved {
     }
 }
 
-/// Puts T3's names back into a closed store and its repository, as an older server left them.
+/// Puts upstream's names back into a closed store and its repository, as an older server left them.
 fn as_an_older_server_left_it(db: &TempDb, repo: &Repo) {
     for line in repo
         .git(&[
@@ -2662,7 +2662,7 @@ async fn second_turn_diff(engine: &SqliteEngine) -> Result<Value, Value> {
     .await
 }
 
-/// A store and repository an older server wrote under T3's names keep their history: the links
+/// A store and repository an older server wrote under upstream's names keep their history: the links
 /// read as Conn's, and a turn from before still has its checkpoint and diff.
 #[tokio::test(flavor = "current_thread")]
 async fn a_store_from_before_version_7_keeps_its_links_checkpoints_and_diffs() {

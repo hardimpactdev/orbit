@@ -1,7 +1,9 @@
 //! Adoption of an existing standalone systemd service under the role lock.
 //! The Instance runtime shares the archive cache only.
 use super::*;
-use orbit_proto::station::{HostStationObservation, HostStationOutcome as Outcome, StationPin};
+use orbit_proto::conn_server::{
+    ConnServerPin, HostConnServerObservation, HostConnServerOutcome as Outcome,
+};
 
 const HEALTH: &str = "conn.host_station_health_failed";
 const ROLLBACK: &str = "conn.host_station_rollback_failed";
@@ -9,7 +11,7 @@ const UNVERIFIED: &str = "conn.host_station_unverified";
 
 // Legacy installs predate archive digests and the standalone installer.
 fn verified(process: &Process, id: &str) -> bool {
-    !orbit_proto::station::is_valid_sha256(id)
+    !orbit_proto::conn_server::is_valid_sha256(id)
         || process
             .executable
             .parent()
@@ -36,12 +38,12 @@ impl Host<'_> {
         self.listens(process) && reports_health(at)
     }
 
-    fn standalone(&self) -> Result<Option<Station>, &'static str> {
+    fn standalone(&self) -> Result<Option<ConnServer>, &'static str> {
         if Target::native() != Some(Target::LinuxX64) {
             return Ok(None);
         }
         let expected = self.opt.join("conn-server/current/conn-server");
-        Ok(discover(self.host)?.filter(|s| s.station.binary == expected))
+        Ok(discover(self.host)?.filter(|s| s.conn_server.binary == expected))
     }
 
     fn release(&self, process: &Process) -> Option<String> {
@@ -78,7 +80,7 @@ impl Host<'_> {
     // idle. Both the candidate and a rollback will inherit that same change.
     fn restart_expectations(
         &self,
-        service: &Station,
+        service: &ConnServer,
         mut running: Process,
     ) -> Result<Process, &'static str> {
         let (config, dropin, contents) = self.provider_paths(service);
@@ -99,8 +101,8 @@ impl Host<'_> {
         Ok(running)
     }
 
-    pub(crate) fn observe_station(&self) -> Option<HostStationObservation> {
-        let mut report = HostStationObservation {
+    pub(crate) fn observe_conn_server(&self) -> Option<HostConnServerObservation> {
+        let mut report = HostConnServerObservation {
             active: None,
             healthy: false,
             outcome: Outcome::Unknown,
@@ -140,9 +142,9 @@ impl Host<'_> {
         Some(report)
     }
 
-    pub(in crate::executor) fn reconcile_station(
+    pub(in crate::executor) fn reconcile_conn_server(
         &self,
-        pin: &StationPin,
+        pin: &ConnServerPin,
     ) -> Result<(), &'static str> {
         let result = self.adopt(pin);
         let path = self.outcome_path();
@@ -161,7 +163,7 @@ impl Host<'_> {
         }
     }
 
-    fn adopt(&self, pin: &StationPin) -> Result<(), &'static str> {
+    fn adopt(&self, pin: &ConnServerPin) -> Result<(), &'static str> {
         pin.validate()
             .map_err(|_| "conn.host_station_invalid_pin")?;
         let service = self.standalone()?.ok_or("conn.host_station_missing")?;
@@ -239,7 +241,7 @@ impl Host<'_> {
                 if let Some(name) = name.to_str()
                     && name != id
                     && name != old
-                    && orbit_proto::station::is_valid_sha256(name)
+                    && orbit_proto::conn_server::is_valid_sha256(name)
                     && !live
                         .iter()
                         .any(|path| Path::new(path).starts_with(entry.path()))
@@ -255,7 +257,7 @@ impl Host<'_> {
 
     fn restart(
         &self,
-        service: &Station,
+        service: &ConnServer,
         before: &Process,
         at: SocketAddrV4,
         expected: &Path,

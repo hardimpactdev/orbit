@@ -166,7 +166,7 @@ pub(crate) fn judge_start(
 enum Trigger {
     /// `task:start`.
     Requested,
-    /// The task entered `todo`, the Project's default finished refreshing, or the Gateway started, while the start
+    /// The task entered `todo`, the Project's default finished refreshing, or the Hub started, while the start
     /// waited.
     Resumed,
     /// The single Linux FIFO capacity drain worker (`queue::drain_linux`).
@@ -390,7 +390,7 @@ pub(crate) async fn spawn_counted(work: impl Future<Output = ()> + Send + 'stati
     });
 }
 
-/// The Gateway's start: queues every top-level `todo` task whose start is not queued, oldest ready first, so a task
+/// The Hub's start: queues every top-level `todo` task whose start is not queued, oldest ready first, so a task
 /// that entered `todo` just before a restart still starts. The resume that follows starts it. A task no wait can start
 /// (a legacy one whose runner node is gone) is flagged `start_failed` instead, and its unused reservation goes.
 pub(crate) async fn queue_unqueued(host: &dyn Host) -> HostResult<()> {
@@ -547,7 +547,7 @@ pub(crate) async fn finish_interactive(
 pub(crate) enum Claim {
     /// Waits for a start, cancel or complete that holds the task, then reads the task again.
     Wait,
-    /// Skips a task another caller holds: that caller settles it. For Gateway start and switch changes, which must
+    /// Skips a task another caller holds: that caller settles it. For Hub start and switch changes, which must
     /// not wait on a task.
     Try,
 }
@@ -776,22 +776,35 @@ pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostRes
     if dependencies::held(host, id).await? {
         return Ok(());
     }
-    let binding = store::start_record(id).await?;
-    let todo = match store::get(id).await? {
-        Some(task) => tasks::status_of(&task)? == TaskStatus::Todo,
-        None => false,
+    let Some(task) = store::get(id).await? else {
+        return Ok(());
     };
-    let waiting = todo
-        && binding.as_ref().is_some_and(|binding| {
-            binding.requested
-                && binding.instance_id.is_none()
-                && binding.host.is_none()
-                && binding
-                    .waiting
-                    .as_ref()
-                    .is_some_and(|wait| wait.code == INSTANCE_TASK_CAPACITY_REACHED)
-        });
-    if !waiting {
+    let Some(binding) = store::start_record(id).await? else {
+        return Ok(());
+    };
+    if tasks::status_of(&task)? != TaskStatus::Todo
+        || !binding.requested
+        || binding.instance_id.is_some()
+        || binding.host.is_some()
+        || binding
+            .waiting
+            .as_ref()
+            .is_none_or(|wait| wait.code != INSTANCE_TASK_CAPACITY_REACHED)
+    {
+        return Ok(());
+    }
+    // A free slot elsewhere cannot advance this wait. Leave the durable entry in place.
+    // Reserved copies, a changed runner and other refusals need the normal attempt.
+    if !binding.reserved
+        && matches!(target(&**host, &task).await, Ok(Target::Linux { .. }))
+        && let Err(error) = host.check_linux_task_placement(task.project_id).await
+        && error.code == INSTANCE_TASK_CAPACITY_REACHED
+        && check_start(&task, None).await.is_ok()
+        && matches!(
+            dependencies::gate(id, task.project_id).await,
+            Ok(dependencies::Gate::Clear)
+        )
+    {
         return Ok(());
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1959,7 +1972,8 @@ pub(crate) async fn bind_claimed(id: i64, instance: i64) -> HostResult<()> {
 }
 
 /// The message of a task [`flag_stranded`] flags.
-pub(crate) const STRANDED: &str = "The Gateway stopped before it queued the implementer's first turn. Use task:start to queue it.";
+pub(crate) const STRANDED: &str =
+    "The Hub stopped before it queued the implementer's first turn. Use task:start to queue it.";
 
 /// Flags each `running` task that has its Instance but no workflow `turn_failed`, so `task:start` queues its first turn.
 /// Only a start a restart cut off between binding the Instance and saving the first turn, before both shared one
@@ -2350,7 +2364,7 @@ pub(crate) async fn close(
         .filter(|binding| binding.slot_held)
         .and_then(|binding| binding.host.clone());
     if let Some(binding) = binding {
-        // Recover a clone created just before a Gateway restart, even if its ID was never recorded here.
+        // Recover a clone created just before a Hub restart, even if its ID was never recorded here.
         let instance = match binding.instance_id {
             Some(instance) => Some(instance),
             None => {

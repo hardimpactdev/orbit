@@ -1,6 +1,6 @@
 [package]
 name = "conn-panel-proto"
-description = "Minimal GPUI-free line-delimited JSON protocol between ConnApp and out-of-process declarative panel children."
+description = "Minimal GPUI-free line-delimited JSON protocol between ConnMacApp and out-of-process declarative panel children."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

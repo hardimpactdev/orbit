@@ -1,4 +1,4 @@
-//! Ported from T3's `storageCleanup.test.ts`: the eligibility tables first, then whole sweeps
+//! Ported from upstream's `storageCleanup.test.ts`: the eligibility tables first, then whole sweeps
 //! against a real engine and real Git repositories.
 
 use std::{path::Path, process::Command, time::Duration};
@@ -95,7 +95,7 @@ fn retains_a_queued_prompt_before_the_new_run_has_been_projected() {
     assert!(!storage_idle(&queued, NOW, OFF));
 }
 
-/// T3: "treats a usage-limited thread $name as idle: $idle".
+/// Upstream: "treats a usage-limited thread $name as idle: $idle".
 #[test]
 fn usage_limited_threads_follow_the_recovery_rules() {
     struct Case {
@@ -224,7 +224,7 @@ fn uses_run_activity_instead_of_metadata_refreshes_for_retention() {
     assert_eq!(activity_at(&thread), run);
 }
 
-/// T3: "merged pull request cleanup".
+/// Upstream: "merged pull request cleanup".
 #[test]
 fn merged_pull_requests_must_name_the_worktree_head_unless_it_is_integrated() {
     let head = "a".repeat(40);
@@ -280,7 +280,7 @@ fn merged_pull_requests_must_name_the_worktree_head_unless_it_is_integrated() {
     ));
 }
 
-/// T3: "subagent worktree ownership".
+/// Upstream: "subagent worktree ownership".
 #[test]
 fn only_a_complete_subagent_chain_shares_a_worktree() {
     let parent = shell(json!({"id": "parent", "lineage": {"rootThreadId": "parent"}}));
@@ -603,7 +603,7 @@ fn kept(reason: &str) -> Vec<(Outcome, String)> {
     vec![(Outcome::Kept, reason.to_owned())]
 }
 
-/// T3: "automatically removes an eligible archived thread checkout", by inactivity. The
+/// Upstream: "automatically removes an eligible archived thread checkout", by inactivity. The
 /// branch, and so every commit on it, survives.
 #[tokio::test(flavor = "current_thread")]
 async fn removes_an_inactive_worktree_and_keeps_its_branch() {
@@ -751,7 +751,7 @@ async fn a_worktree_outside_the_managed_folders_is_kept() {
     assert!(outside.exists());
 }
 
-/// T3: "deleted thread worktrees": only the delete rule acts on a deleted thread's checkout.
+/// Upstream: "deleted thread worktrees": only the delete rule acts on a deleted thread's checkout.
 #[tokio::test(flavor = "current_thread")]
 async fn a_deleted_thread_takes_its_worktree_only_with_the_delete_rule() {
     let fx = Fixture::new();
@@ -793,7 +793,7 @@ async fn a_settled_worktree_goes_after_its_retention() {
     assert!(!fx.worktree.exists());
 }
 
-/// T3: "keeps an unsettled new thread's unchanged worktree", then removes it once settled with
+/// Upstream: "keeps an unsettled new thread's unchanged worktree", then removes it once settled with
 /// nothing beyond the default branch; a commit of its own keeps it.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unchanged_worktree_goes_once_its_thread_settles() {
@@ -857,7 +857,7 @@ async fn a_locked_worktree_keeps_its_untracked_files() {
     );
 }
 
-/// T3 starts a turn under the checkout's lease, the one cleanup removes it under. A turn sent
+/// Upstream starts a turn under the checkout's lease, the one cleanup removes it under. A turn sent
 /// after cleanup's last read waits until the removal is done; it never runs in a checkout
 /// that is being removed.
 #[tokio::test(flavor = "current_thread")]
@@ -904,7 +904,7 @@ async fn a_nested_repository_made_during_the_wait_keeps_the_worktree() {
     assert!(nested.join("own.txt").exists());
 }
 
-/// T3: a dev home in a git worktree is seeded from real data, so its settings can name the
+/// Upstream: a dev home in a git worktree is seeded from real data, so its settings can name the
 /// developer's real worktree folders. Only its own `worktrees` folder is managed.
 #[tokio::test(flavor = "current_thread")]
 async fn a_dev_home_manages_only_its_own_worktrees_folder() {
@@ -939,7 +939,7 @@ async fn a_dev_home_manages_only_its_own_worktrees_folder() {
     }
 }
 
-/// T3 `resolveWorktreesDirectory`: `~` expands, so a checkout in the documented `~/worktrees`
+/// Upstream `resolveWorktreesDirectory`: `~` expands, so a checkout in the documented `~/worktrees`
 /// style of folder is managed; a relative folder, such as the server's working directory, is not.
 #[tokio::test(flavor = "current_thread")]
 async fn managed_folders_expand_home_and_refuse_relative_paths() {
@@ -999,7 +999,7 @@ async fn commits_only_the_head_log_holds_keep_the_worktree() {
     assert!(fx.worktree.exists());
 }
 
-/// T3 marks the default branch fetched only once the fetch worked: a later worktree in the same
+/// Upstream marks the default branch fetched only once the fetch worked: a later worktree in the same
 /// sweep fetches again instead of trusting a stale remote-tracking ref.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_fetch_is_not_cached_for_the_sweep() {
@@ -1037,7 +1037,7 @@ async fn a_failed_fetch_is_not_cached_for_the_sweep() {
     assert!(fx.worktree.exists() && second.exists());
 }
 
-/// T3 wakes on the provider session's own stop: a session that ends without revoking agent
+/// Upstream wakes on the provider session's own stop: a session that ends without revoking agent
 /// tools (no `/mcp`, or a shared runtime) still frees a deleted thread's worktree.
 #[tokio::test(flavor = "current_thread")]
 async fn a_released_session_wakes_a_waiting_deletion() {
@@ -1155,7 +1155,7 @@ impl Fixture {
     }
 }
 
-/// T3 `ProviderTurnStartService` runs `restoreMissingWorktree` before the session opens: a
+/// Upstream `ProviderTurnStartService` runs `restoreMissingWorktree` before the session opens: a
 /// thread whose managed worktree storage cleanup removed gets it back from its kept branch,
 /// and its turn runs there.
 #[tokio::test(flavor = "current_thread")]
@@ -1173,9 +1173,9 @@ async fn a_turn_restores_a_removed_worktree_from_its_branch() {
     assert!(path.join("thread.txt").exists());
 }
 
-/// T3 "restores into a leftover worktree folder": cleanup removed the checkout but left
+/// Upstream "restores into a leftover worktree folder": cleanup removed the checkout but left
 /// `node_modules`. The folder exists, yet it is no checkout, so the turn restores the branch
-/// there (T3 clears the leftover first: `git worktree add` refuses a non-empty folder).
+/// there (upstream clears the leftover first: `git worktree add` refuses a non-empty folder).
 #[tokio::test(flavor = "current_thread")]
 async fn a_turn_restores_a_worktree_cleanup_left_only_node_modules_in() {
     let fx = Fixture::new();
@@ -1190,7 +1190,7 @@ async fn a_turn_restores_a_worktree_cleanup_left_only_node_modules_in() {
     assert!(path.join("thread.txt").exists());
 }
 
-/// T3's `recreate` starts a lost branch again from the project's current branch, so a managed
+/// Upstream's `recreate` starts a lost branch again from the project's current branch, so a managed
 /// worktree whose branch is gone too comes back on a fresh branch and the turn runs.
 #[tokio::test(flavor = "current_thread")]
 async fn a_turn_recreates_a_removed_worktree_whose_branch_is_gone() {

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// Retryable refusal code of `instance.create` when the macOS host is at its own VM limit.
 ///
-/// The host answers it before any VM exists, so there is nothing to destroy. The Gateway gives the task's slot
+/// The host answers it before any VM exists, so there is nothing to destroy. The Hub gives the task's slot
 /// back and requeues the start at its original place (`task/start`, `task/slot-release`); it never flags the
 /// task as needing attention and runs no retry timer.
 pub const INSTANCE_VM_LIMIT_REACHED: &str = "instance.vm_limit_reached";

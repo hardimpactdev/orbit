@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Host, HostResult};
 
-/// Reads task delivery summaries from the Gateway's recorded task history.
+/// Reads task delivery summaries from the Hub's recorded task history.
 pub trait TaskInsights: Send + Sync + 'static {
     /// Returns Projects with completion, failure, merge, or `needs_attention` activity in the half-open UTC window.
     ///

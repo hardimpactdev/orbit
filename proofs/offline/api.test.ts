@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { admitted, Events, observe, operationFact, automaticTimings, operationTimings, relayUrl, resetTimings, ruleFact, stepCount } from "../lib/api";
 
-test("discovery accepts the Gateway's serialized WSS URL and only its address", () => {
+test("discovery accepts the Hub's serialized WSS URL and only its address", () => {
   for (const suffix of ["", "/"])
     expect(relayUrl("wss://192.0.2.1:8443" + suffix, "192.0.2.1")).toBe("wss://192.0.2.1:8444/");
   expect(() => relayUrl("wss://192.0.2.2:8443/", "192.0.2.1")).toThrow();
@@ -101,7 +101,7 @@ test("every Operation of a proof carries its times and the steps it reports, who
     // Nobody followed this one to its end, and the receipt says so.
     { id: lost, kind: "instance.sleep", node: "dev", status: "running", admission_ms: 10, terminal_ms: null, steps: null },
   ]);
-  // The Gateway started this one by itself. Nobody waited for its admission, and no number says so.
+  // The Hub started this one by itself. Nobody waited for its admission, and no number says so.
   expect(automaticTimings()).toEqual([{ id: automatic, kind: "node.converge", node: "dev", status: "succeeded", terminal_ms: 100, steps: 2 }]);
   resetTimings();
   expect([operationTimings(), automaticTimings()]).toEqual([[], []]);

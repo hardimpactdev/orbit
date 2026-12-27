@@ -1355,7 +1355,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drop_t3_auth_preserves_native_sessions() {
+    async fn drop_upstream_auth_preserves_native_sessions() {
         let dir = TempDir::new("auth-migration");
         let app = AppHandle::boot_with_options(&dir.0, None, None)
             .await

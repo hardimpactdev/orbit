@@ -5,10 +5,10 @@ openapi: "/openapi.json GET /api/v1/extensions"
 description: "List every registered extension in registration order with its description, dependencies, and switch state."
 ---
 
-List every extension registered in the Gateway with its current switch state.
+List every extension registered in the Hub with its current switch state.
 
 ```bash
-curl -s "$GATEWAY/api/v1/extensions"
+curl -s "$HUB/api/v1/extensions"
 ```
 
 ## Behavior
@@ -16,7 +16,7 @@ curl -s "$GATEWAY/api/v1/extensions"
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Order and shape**: Returns `data` as an array in registration order. Each entry carries `name` (the extension slug), `description`, `dependencies` (array of extension slugs), and `enabled` (boolean). No `meta` object is returned.
 - **Defaults**: A new install starts with every extension off (`enabled: false`).
-- **Gateway only**: Reads the Gateway's `extension_switches` table directly. Contacts no nodes and starts no Operation.
+- **Hub only**: Reads the Hub's `extension_switches` table directly. Contacts no nodes and starts no Operation.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as the read-only tool `extension-list` with no arguments.
 
 ## Flow
@@ -25,7 +25,7 @@ curl -s "$GATEWAY/api/v1/extensions"
 
 <Accordion title="Changes from Orbit">
 - Returns `{ data: [{ name, description, dependencies, enabled }] }` directly without a `meta` object or CLI `UNKNOWN` state entries.
-- Runs directly in the Rust Gateway with no PHP proxy layer.
+- Runs directly in the Rust Hub with no PHP proxy layer.
 </Accordion>
 
 ## Error codes

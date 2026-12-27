@@ -96,7 +96,7 @@ pub struct Probe {
     pub domain: String,
     pub address: String,
     pub allowed_sources: Vec<std::net::IpAddr>,
-    /// The HTTP decision the site's direct-client policy must give this Technician. Without it the probe checks TLS
+    /// The HTTP decision the site's direct-client policy must give this Orbit Agent. Without it the probe checks TLS
     /// only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<Access>,
@@ -117,11 +117,11 @@ pub struct Probes {
     pub probes: Vec<Probe>,
 }
 
-/// A Technician's answer to `route.cluster_probe`.
+/// An Orbit Agent's answer to `route.cluster_probe`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeReport {
     pub probed: usize,
-    /// The Technician verifies HTTP [`Access`] decisions and its Caddy enforces [`DirectClients`]. Older Technicians
+    /// The Orbit Agent verifies HTTP [`Access`] decisions and its Caddy enforces [`DirectClients`]. Older Orbit Agents
     /// omit it, so it reads as `false` and Hub refuses direct-HTTPS mode by capability, never by version.
     #[serde(default)]
     pub direct_client_policy: bool,
@@ -170,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn an_older_technician_report_lacks_the_direct_client_capability() {
+    fn an_older_agent_report_lacks_the_direct_client_capability() {
         let old: ProbeReport = serde_json::from_value(serde_json::json!({"probed": 2})).unwrap();
         assert!(!old.direct_client_policy);
     }

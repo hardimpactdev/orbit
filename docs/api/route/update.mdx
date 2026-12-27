@@ -9,7 +9,7 @@ Gives a Route a new domain or switches it between `private` and `public`, then h
 
 ```sh
 curl -X PATCH -H "Content-Type: application/json" \
-  -d '{"domain": "shop.example.com", "publication": "public"}' https://gateway.example/api/v1/routes/4
+  -d '{"domain": "shop.example.com", "publication": "public"}' https://hub.example/api/v1/routes/4
 ```
 
 ## Request
@@ -18,7 +18,7 @@ Send at least one field.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `domain` | string | The new hostname of at least two labels, normalized to lowercase with no wildcards (at most 253 characters). A `private` Route's domain ends in the Gateway's domain suffix. Reserved platform hostnames are refused (`409 route.domain_conflict`). |
+| `domain` | string | The new hostname of at least two labels, normalized to lowercase with no wildcards (at most 253 characters). A `private` Route's domain ends in the Hub's domain suffix. Reserved platform hostnames are refused (`409 route.domain_conflict`). |
 | `publication` | string | `private` or `public`. |
 | `web_root` | null | Only `null` is accepted: a Route serves its Instance's own root or its upstream. |
 

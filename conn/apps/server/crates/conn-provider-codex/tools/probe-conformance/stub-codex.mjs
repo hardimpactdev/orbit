@@ -59,7 +59,7 @@ if (argv.includes("--version")) {
     switch (message.method) {
       case "initialize":
         return behaviour.init ?? {
-          userAgent: "codex_cli_rs/0.166.0 (Mac OS 26.1.0; arm64) T3 Code (T3 Code; 0.0.0)",
+          userAgent: "codex_cli_rs/0.166.0 (Mac OS 26.1.0; arm64) upstream (upstream; 0.0.0)",
           codexHome,
           platformFamily: "unix",
           platformOs: "macos",

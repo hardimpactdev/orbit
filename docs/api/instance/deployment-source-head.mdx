@@ -5,18 +5,18 @@ openapi: "/openapi.json GET /api/v1/instances/{instance}/deployment-source/head"
 description: "Read the remote head commit of a production Instance's deployment branch."
 ---
 
-Reads the current head commit of a production Instance's deployment branch from GitHub's REST API (`ORBIT_GITHUB_API_URL`). The Gateway uses the same read when a production [`instance:deploy`](/api/instance/deploy) omits `commit` and during each automatic deployment tick. Contacts no node and starts no Operation.
+Reads the current head commit of a production Instance's deployment branch from GitHub's REST API (`ORBIT_GITHUB_API_URL`). The Hub uses the same read when a production [`instance:deploy`](/api/instance/deploy) omits `commit` and during each automatic deployment tick. Contacts no node and starts no Operation.
 
 ```sh
-curl  https://gateway.example/api/v1/instances/14/deployment-source/head
+curl  https://hub.example/api/v1/instances/14/deployment-source/head
 ```
 
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
-- **GitHub API access**: Reads `GET /repos/{owner}/{name}/git/ref/heads/{branch}` from `ORBIT_GITHUB_API_URL`. When the stored [GitHub App](/concepts/github-app) is installed on the repository, the Gateway mints a short-lived installation token scoped to `contents: read` for that repository. Otherwise, the Gateway sends an anonymous request (public repositories only, subject to GitHub's 60 requests an hour unauthenticated limit).
-- **Unsupported sources**: Projects with `source_access: "gh_cli"` and non-`github.com` repositories cannot be read by the Gateway and return `502 source.head_unavailable`.
+- **GitHub API access**: Reads `GET /repos/{owner}/{name}/git/ref/heads/{branch}` from `ORBIT_GITHUB_API_URL`. When the stored [GitHub App](/concepts/github-app) is installed on the repository, the Hub mints a short-lived installation token scoped to `contents: read` for that repository. Otherwise, the Hub sends an anonymous request (public repositories only, subject to GitHub's 60 requests an hour unauthenticated limit).
+- **Unsupported sources**: Projects with `source_access: "gh_cli"` and non-`github.com` repositories cannot be read by the Hub and return `502 source.head_unavailable`.
 - **Response**: Returns HTTP `200 OK` with `data.branch` and `data.head` (a full 40- or 64-character lowercase hex commit ID).
 
 ## Flow

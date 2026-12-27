@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     api::tests::{
-        GatewayRequests, SERVING_NODE, TestState, assert_operations_hold_none_of, call, state,
+        HubRequests, SERVING_NODE, TestState, assert_operations_hold_none_of, call, state,
     },
     bus::{Bus, fake::Agent},
     db,
@@ -217,7 +217,7 @@ fn testing() -> Application {
             services.instance_as::<dyn BwAdapter>(Arc::new(fake));
         }),
     )
-    .expect("MCP test Gateway")
+    .expect("MCP test Hub")
 }
 
 async fn encrypted(value: &str) -> Encrypted<String> {
@@ -485,7 +485,7 @@ async fn vault_http_and_mcp_reconcile_and_teardown_with_redacted_activity(app: A
 }
 
 #[laravel::test(app = testing)]
-async fn vault_destroy_force_clears_gateway_state_when_the_collection_is_gone(app: Application) {
+async fn vault_destroy_force_clears_hub_state_when_the_collection_is_gone(app: Application) {
     let state = state(&app).await;
     assert_eq!(
         app.post("/api/v1/extensions/vault/enable").await.status(),

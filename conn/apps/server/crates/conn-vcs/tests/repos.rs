@@ -95,7 +95,7 @@ async fn local_status_counts_tracked_untracked_and_branch_changes() {
     assert!(!gone.is_repo);
 }
 
-/// T3's `reports net file counts from the empty tree`: before the first commit, a staged line
+/// Upstream's `reports net file counts from the empty tree`: before the first commit, a staged line
 /// replaced in the work tree counts once (+1/-0), as the commit sheet sums it; after the
 /// commit, the edit is +1/-1.
 #[tokio::test]
@@ -131,7 +131,7 @@ async fn unborn_head_counts_net_changes_from_the_empty_tree() {
     );
 }
 
-/// T3's `isMissingGitCwdError`: a removed worktree reads as no repository. No git starts in
+/// Upstream's `isMissingGitCwdError`: a removed worktree reads as no repository. No git starts in
 /// it, so nothing fails with "failed to start".
 #[tokio::test]
 async fn a_missing_folder_reads_as_no_repository() {
@@ -185,7 +185,7 @@ async fn remote_status_reads_divergence_after_fetch() {
     assert_eq!((detached.ref_name, detached.is_repo), (None, Some(true)));
 }
 
-/// T3's `statusDetailsRemote`: with no usable remote default (here `origin/HEAD` names a
+/// Upstream's `statusDetailsRemote`: with no usable remote default (here `origin/HEAD` names a
 /// deleted `origin/master`), both `main` and `master` count as the default, even when the
 /// other one exists locally.
 #[tokio::test]
@@ -273,7 +273,7 @@ async fn list_refs_orders_filters_and_pages() {
     assert!(!none.is_repo);
 }
 
-/// T3's split-directory regression: Git lists a `--separate-git-dir` repository's metadata
+/// Upstream's split-directory regression: Git lists a `--separate-git-dir` repository's metadata
 /// folder as the main checkout. It is no worktree to reuse: the current branch gets the real
 /// checkout, a linked checkout sees no reusable path for `main`, and an ordinary linked
 /// worktree keeps its path.
@@ -487,7 +487,7 @@ fn behind_remote(label: &str) -> (Fixture, String) {
     (fx, remote_head)
 }
 
-/// T3 "pulls past an unrelated lock with custom fetch mapping=false/true".
+/// Upstream "pulls past an unrelated lock with custom fetch mapping=false/true".
 #[tokio::test]
 async fn pull_passes_an_unrelated_ref_lock() {
     for custom_mapping in [false, true] {
@@ -536,7 +536,7 @@ async fn pull_passes_an_unrelated_ref_lock() {
     }
 }
 
-/// T3 "reports an upstream lock after the fallback without removing it".
+/// Upstream "reports an upstream lock after the fallback without removing it".
 #[tokio::test]
 async fn pull_reports_a_locked_upstream_and_keeps_the_lock() {
     let (fx, _) = behind_remote("pull-upstream-lock");
@@ -687,7 +687,7 @@ fn assert_removed(fx: &Fixture, path: &std::path::Path, admin: &std::path::Path)
     assert!(!listed.contains("annexed"), "{listed}");
 }
 
-/// T3 "removes a worktree whose .git file git-annex replaced with a symlink". A link inside the
+/// Upstream "removes a worktree whose .git file git-annex replaced with a symlink". A link inside the
 /// checkout is unlinked, never followed.
 #[tokio::test]
 async fn removes_a_clean_git_annex_worktree() {
@@ -1134,7 +1134,7 @@ async fn diff_preview_shows_working_tree_branch_range_and_commit() {
     assert!(empty.sources.is_empty());
 }
 
-/// T3's `keeps the review working beside a nested repository`: `git init` inside the checkout
+/// Upstream's `keeps the review working beside a nested repository`: `git init` inside the checkout
 /// leaves the working-tree review whole. The new repository joins it as a gitlink once it has
 /// its first commit, and the real index stays clean.
 #[tokio::test]
@@ -1188,7 +1188,7 @@ async fn diff_preview_truncates_large_patches() {
     assert_eq!(source.files.as_ref().unwrap()[0].additions.0, 20_000.0);
 }
 
-/// T3's `loads working-tree contents as Git diffs them under the ident attribute`: Git expands
+/// Upstream's `loads working-tree contents as Git diffs them under the ident attribute`: Git expands
 /// `$Id$` in the checkout of a file marked `ident`, and the full-file request returns the
 /// keyword collapsed on both sides, so only the edited line differs and the desktop loader
 /// expands the hidden context. An unmarked file's literal `$Id: literal $` stays.
@@ -1235,7 +1235,7 @@ async fn working_contents_collapse_a_git_ident_keyword_like_the_diff() {
     assert_eq!(plain.new_contents, "$Id: literal $\n");
 }
 
-/// T3 collapses `$Id: … $` in a file marked `ident` only after the `filter.unspecified.*`
+/// Upstream collapses `$Id: … $` in a file marked `ident` only after the `filter.unspecified.*`
 /// lookup exits 1 with nothing found. An inherited `GIT_CONFIG` (malformed here, so a plain
 /// `git config` fails) never reaches our git: the keyword still collapses. The variable is
 /// process-wide, so that case runs in a copy of this test binary.
@@ -1371,7 +1371,7 @@ async fn file_contents_and_branch_commits() {
             .contains("outside")
     );
 
-    // A working file in the server's own state is not served (T3 `isServerInternalPath`).
+    // A working file in the server's own state is not served (upstream `isServerInternalPath`).
     let internal = review::diff_file_contents(
         contents(Kind::WorkingTree, ChangeType::Change, Some("HEAD"), None),
         |path: &std::path::Path| path.ends_with("src/lib.rs"),
@@ -1398,7 +1398,7 @@ async fn file_contents_and_branch_commits() {
     assert!(commits.commits[0].committed_at.contains('T'));
 }
 
-/// T3 "compares a plain recorded base with the remote that base branch tracks".
+/// Upstream "compares a plain recorded base with the remote that base branch tracks".
 #[tokio::test]
 async fn a_plain_recorded_base_compares_with_the_remote_it_tracks() {
     let fx = Fixture::new("tracked-base");
@@ -1573,7 +1573,7 @@ async fn settle_tasks() {
     }
 }
 
-/// T3's launch preparation (`ThreadLaunchService.prepareInBackground`): the setup script
+/// Upstream's launch preparation (`ThreadLaunchService.prepareInBackground`): the setup script
 /// starts in the new checkout; a script with `async: false` holds the launch until it exits
 /// and fails it on a non-zero exit, removing the worktree and its branch.
 #[tokio::test]
@@ -1692,7 +1692,7 @@ async fn provision_creates_a_worktree_and_waits_for_a_blocking_setup_script() {
     assert_eq!(*runner.discarded.lock().unwrap(), ["t2:setup-s1"]);
 }
 
-/// T3's "deletes a claimed worktree's branch when setup is cancelled before checkout
+/// Upstream's "deletes a claimed worktree's branch when setup is cancelled before checkout
 /// returns": a cancel while `git worktree add` runs its `post-checkout` hook stops the hook's
 /// whole process tree and removes the checkout and its branch.
 #[tokio::test]
@@ -1885,7 +1885,7 @@ async fn a_worktree_cleanup_cannot_remove_keeps_its_branch_and_says_so() {
     git(&fx.work, &["worktree", "unlock", &path]);
 }
 
-/// T3 and Git keep the checkout when its `post-checkout` hook fails: only a cancel abandons it.
+/// Upstream and Git keep the checkout when its `post-checkout` hook fails: only a cancel abandons it.
 #[tokio::test]
 async fn a_failed_post_checkout_hook_keeps_the_checkout_and_its_files() {
     use conn_vcs::setup::{self, ProvisionError, ProvisionRequest, WorktreeSetups};
@@ -1933,7 +1933,7 @@ async fn a_failed_post_checkout_hook_keeps_the_checkout_and_its_files() {
     );
 }
 
-/// T3's lock reason: a cancel while Git still populates the checkout (here a slow smudge
+/// Upstream's lock reason: a cancel while Git still populates the checkout (here a slow smudge
 /// filter) removes the partial checkout and its branch, so a retry can reuse the name.
 #[tokio::test]
 async fn a_cancel_while_git_populates_the_checkout_removes_it() {
@@ -2029,7 +2029,7 @@ async fn read_pid(path: &std::path::Path) -> u32 {
     panic!("no pid in {}", path.display())
 }
 
-/// An `async` setup script (T3's default) does not hold the launch; its stage records the exit
+/// An `async` setup script (upstream's default) does not hold the launch; its stage records the exit
 /// when the script ends, and the setup finishes only once both it and the agent are done.
 #[tokio::test]
 async fn an_async_setup_script_runs_on_while_the_agent_starts() {
@@ -2367,10 +2367,10 @@ async fn commit_preparation_truncates_large_diffs_and_does_not_run_textconv() {
     assert!(context.patch.contains("+a line of text"));
 }
 
-/// T3 `GitVcsDriverCore.createWorktree` with `worktreeSparsePatternsPath`: the patterns file
+/// Upstream `GitVcsDriverCore.createWorktree` with `worktreeSparsePatternsPath`: the patterns file
 /// named by `t3.json` at the ref limits the checkout; a missing one fails with nothing left.
 #[tokio::test]
-async fn a_sparse_worktree_leaves_out_what_t3_json_excludes() {
+async fn a_sparse_worktree_leaves_out_what_upstream_json_excludes() {
     let fx = Fixture::new("sparse");
     let dir = fx.root.path().join("worktrees");
     write(&fx.work, "patterns", "/*\n!/excluded/\n");
@@ -2439,7 +2439,7 @@ async fn a_sparse_worktree_leaves_out_what_t3_json_excludes() {
 /// `HEAD` (even when sparse patterns leave it out), else recursive; nothing without
 /// `.gitmodules`. `none` leaves the module empty.
 #[tokio::test]
-async fn submodule_mode_follows_the_setting_then_t3_json() {
+async fn submodule_mode_follows_the_setting_then_upstream_json() {
     let fx = Fixture::new("submodule-mode");
     let mode = |setting: Option<&'static str>| {
         let work = fx.work.clone();
@@ -2523,7 +2523,7 @@ impl hub::RemotePolicySource for FixedPolicy {
     }
 }
 
-/// T3 `VcsStatusBroadcaster.refreshStatus` with `VcsAutomaticFetchInterval` and
+/// Upstream `VcsStatusBroadcaster.refreshStatus` with `VcsAutomaticFetchInterval` and
 /// `maybeAutoPull`: a zero interval fetches nothing; an automatic pull fast-forwards only a
 /// clean default branch that is behind and not ahead.
 #[tokio::test]
@@ -2794,7 +2794,7 @@ async fn a_restore_keeps_other_missing_worktrees_registered() {
     );
 }
 
-/// T3 `ProviderTurnStartService.test.ts` "recovers the local or pushed thread tip, else the
+/// Upstream `ProviderTurnStartService.test.ts` "recovers the local or pushed thread tip, else the
 /// current branch, remote default, or detached HEAD", through `restore_missing_worktree`.
 #[tokio::test]
 async fn a_missing_worktree_is_restored_from_its_surviving_tip() {
@@ -2971,11 +2971,11 @@ async fn a_missing_worktree_is_restored_from_its_surviving_tip() {
     );
 }
 
-/// T3's ThreadLaunchService cases for a recorded base (`worktreeFallbackBase`): a saved
+/// Upstream's ThreadLaunchService cases for a recorded base (`worktreeFallbackBase`): a saved
 /// strategy whose base names no commit starts from the remote's default branch, then the
 /// checked-out branch. A base someone names now still fails.
 #[tokio::test]
-async fn a_saved_base_that_names_no_commit_falls_back_as_t3() {
+async fn a_saved_base_that_names_no_commit_falls_back_as_upstream() {
     use conn_vcs::setup::{self, MissingBase, ProvisionError, ProvisionRequest, WorktreeSetups};
 
     let fx = Fixture::new("missing-base");
@@ -3205,7 +3205,7 @@ fn conflict_between(
     fx
 }
 
-// T3: "keeps other files conflicted through a selected-file commit", run from a nested project
+// Upstream: "keeps other files conflicted through a selected-file commit", run from a nested project
 // folder under each diff setting.
 #[tokio::test]
 async fn keeps_other_files_conflicted_through_a_selected_file_commit() {
@@ -3381,7 +3381,7 @@ async fn assert_commit_all_merges(fx: &Fixture, file: &str, resolution: &str) {
     );
 }
 
-/// Commit All from `sub/` commits `file` with its markers, as T3 does: its `git diff --check`
+/// Commit All from `sub/` commits `file` with its markers, as upstream does: its `git diff --check`
 /// reports no marker in this file.
 async fn assert_commit_all_keeps_markers(fx: &Fixture, file: &str) {
     let content = std::fs::read_to_string(fx.work.join(file)).unwrap();
@@ -3390,7 +3390,7 @@ async fn assert_commit_all_keeps_markers(fx: &Fixture, file: &str) {
 }
 
 #[tokio::test]
-async fn commit_all_commits_markers_that_a_binary_diff_driver_hides_as_t3() {
+async fn commit_all_commits_markers_that_a_binary_diff_driver_hides_as_upstream() {
     let fx = conflict_in("commit-binary-driver", "notes.txt", |work| {
         write(work, ".gitattributes", "*.txt diff=doc\n");
     });
@@ -3401,11 +3401,11 @@ async fn commit_all_commits_markers_that_a_binary_diff_driver_hides_as_t3() {
 }
 
 #[tokio::test]
-async fn commit_all_commits_markers_in_a_file_named_with_a_newline_as_t3() {
+async fn commit_all_commits_markers_in_a_file_named_with_a_newline_as_upstream() {
     let file = "odd\nname.txt";
     let fx = conflict_in("commit-newline-name", file, |_| {});
 
-    // `git diff --check` prints the raw name, so T3's line-by-line read never matches it.
+    // `git diff --check` prints the raw name, so upstream's line-by-line read never matches it.
     assert_commit_all_keeps_markers(&fx, file).await;
 }
 
@@ -3422,7 +3422,7 @@ async fn commit_all_commits_a_resolution_with_a_lone_divider_line() {
 
 #[tokio::test]
 async fn commit_all_keeps_markers_the_file_already_had() {
-    // A file that documents conflict markers, as T3's `--check` reads only added lines.
+    // A file that documents conflict markers, as upstream's `--check` reads only added lines.
     let example = "Example:\n<<<<<<< ours\nmine\n=======\nyours\n>>>>>>> theirs\n";
     let fx = conflict_between(
         "commit-documented-markers",
@@ -3440,7 +3440,7 @@ async fn commit_all_keeps_markers_the_file_already_had() {
 }
 
 #[tokio::test]
-async fn commit_all_commits_markers_in_a_file_our_side_deleted_as_t3() {
+async fn commit_all_commits_markers_in_a_file_our_side_deleted_as_upstream() {
     let fx = Fixture::new("commit-deleted-by-us");
     write(&fx.work, "notes.txt", "base\n");
     write(&fx.work, "sub/chosen.txt", "one\n");
@@ -3522,7 +3522,7 @@ fn merge_feature(work: &std::path::Path) {
 }
 
 #[tokio::test]
-async fn commit_all_commits_a_rename_rename_conflict_as_t3() {
+async fn commit_all_commits_a_rename_rename_conflict_as_upstream() {
     let fx = Fixture::new("commit-rename-rename");
     let lines = (1..=20).map(|n| format!("{n}\n")).collect::<String>();
     write(&fx.work, "f.txt", &lines);
@@ -3546,7 +3546,7 @@ async fn commit_all_commits_a_rename_rename_conflict_as_t3() {
         merged
     );
 
-    // `git diff --check` reads markers at the attribute's width only, as T3 relies on.
+    // `git diff --check` reads markers at the attribute's width only, as upstream relies on.
     commit::create(&fx.work.join("sub"), "Merge", "", None)
         .await
         .unwrap();
@@ -3556,7 +3556,7 @@ async fn commit_all_commits_a_rename_rename_conflict_as_t3() {
 }
 
 #[tokio::test]
-async fn commit_all_commits_default_markers_after_an_incoming_marker_size_as_t3() {
+async fn commit_all_commits_default_markers_after_an_incoming_marker_size_as_upstream() {
     let fx = Fixture::new("commit-incoming-attributes");
     write(&fx.work, "notes.txt", "base\n");
     write(&fx.work, "sub/chosen.txt", "one\n");

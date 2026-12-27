@@ -9,7 +9,7 @@
 //! - `<runtime_root>/conn-server/current -> <id>` (atomic relative symlink)
 //!
 //! `<id>` is the 64-character lowercase hex SHA-256 of the verified Conn Server archive when pinned via
-//! `Settings.station` (so two builds of one version never share a folder). A semver release ID
+//! `Settings.conn_server` (so two builds of one version never share a folder). A semver release ID
 //! (e.g. `0.7.7`) or a 40-character lowercase hex Git commit SHA is a folder an earlier agent left;
 //! an existing Instance keeps running it while it is the active install, but nothing installs one now.
 //! Without a verified pinned release nothing falls back: a new Instance requires it
@@ -81,8 +81,8 @@ pub(crate) fn is_semver_release(name: &str) -> bool {
 /// Whether `name` is a valid Conn Server release ID: a 64-char lowercase hex archive SHA-256 digest,
 /// a 40-char lowercase hex commit SHA (earlier layout) or a semver release ID.
 pub(crate) fn is_conn_server_id(name: &str) -> bool {
-    orbit_proto::station::is_valid_sha256(name)
-        || orbit_proto::station::is_valid_commit(name)
+    orbit_proto::conn_server::is_valid_sha256(name)
+        || orbit_proto::conn_server::is_valid_commit(name)
         || is_semver_release(name)
 }
 
@@ -166,7 +166,7 @@ pub(crate) fn active_conn_server(root: &Path) -> Option<(String, PathBuf)> {
 pub(crate) enum ConnServerUse {
     /// A new Instance's first Conn Server start: only the verified pinned release will do.
     NewInstance,
-    /// An Instance whose Conn Server already ran: keeps any complete active install when the Gateway has no release.
+    /// An Instance whose Conn Server already ran: keeps any complete active install when the Hub has no release.
     ExistingInstance,
 }
 
@@ -180,11 +180,11 @@ pub(crate) enum ConnServerUse {
 /// pinned release is not the installed, active one.
 pub(crate) fn require_verified_conn_server(
     root: &Path,
-    conn_server: Option<&orbit_proto::station::StationIdentity>,
+    conn_server: Option<&orbit_proto::conn_server::ConnServerIdentity>,
 ) -> Result<(String, PathBuf), String> {
     let identity = conn_server.ok_or_else(|| {
         "conn.conn_server_release_missing: the node holds no verified Conn Server release; a new Instance needs the \
-         Gateway's active Conn Server release (check the Gateway's Conn Server storage) installed by an `app-dev` converge"
+         Hub's active Conn Server release (check the Hub's Conn Server storage) installed by an `app-dev` converge"
             .to_owned()
     })?;
     identity
@@ -207,7 +207,7 @@ pub(crate) fn require_verified_conn_server(
 /// A new Instance needs the verified pinned release ([`require_verified_conn_server`]). An existing Instance keeps any
 /// complete active install, including a semver folder an earlier agent installed. Nothing ever falls back to an
 /// embedded version: without an active install the node fails closed until an `app-dev` converge installs the
-/// Gateway's approved Conn Server.
+/// Hub's approved Conn Server.
 ///
 /// # Errors
 ///
@@ -216,7 +216,7 @@ pub(crate) fn require_verified_conn_server(
 /// `conn.conn_server_release_unverified` when a verified release is pinned but not yet active.
 pub(crate) fn resolve_host_conn_server(
     root: &Path,
-    conn_server: Option<&orbit_proto::station::StationIdentity>,
+    conn_server: Option<&orbit_proto::conn_server::ConnServerIdentity>,
     purpose: ConnServerUse,
 ) -> Result<(String, PathBuf), String> {
     match purpose {
@@ -229,7 +229,7 @@ pub(crate) fn resolve_host_conn_server(
 }
 
 /// The host `<runtime_root>/conn-server/current/conn-server` the `conn` phase runs, as
-/// `(active_id, canonical_binary_path)`. Installs nothing: only an `app-dev` converge of the Gateway's approved
+/// `(active_id, canonical_binary_path)`. Installs nothing: only an `app-dev` converge of the Hub's approved
 /// Conn Server release installs one.
 ///
 /// # Errors
@@ -240,7 +240,7 @@ pub(crate) fn ensure_host_conn_server(
     purpose: ConnServerUse,
 ) -> Result<(String, String), String> {
     let root = super::root(s);
-    let (id, binary) = resolve_host_conn_server(Path::new(&root), s.station.as_ref(), purpose)?;
+    let (id, binary) = resolve_host_conn_server(Path::new(&root), s.conn_server.as_ref(), purpose)?;
     Ok((id, binary.to_string_lossy().into_owned()))
 }
 
@@ -552,8 +552,8 @@ mod tests {
             .collect()
     }
 
-    fn identity(sha256: &str) -> orbit_proto::station::StationIdentity {
-        orbit_proto::station::StationIdentity {
+    fn identity(sha256: &str) -> orbit_proto::conn_server::ConnServerIdentity {
+        orbit_proto::conn_server::ConnServerIdentity {
             commit: "c".repeat(40),
             sha256: sha256.to_owned(),
             bytes: 1024,
@@ -614,15 +614,15 @@ mod tests {
 
         // The app-dev plan keys fetch, unpack and `current` by the verified archive digest, never the version.
         let mut s = crate::executor::roles::tests::settings("orbit");
-        s.station = Some(identity(&second_id));
+        s.conn_server = Some(identity(&second_id));
         let steps = crate::executor::roles::install("app-dev", &s);
         assert!(steps.iter().any(|st| matches!(
             st,
-            Step::FetchStation { id, sha256, .. } if id == &second_id && sha256 == &second_id
+            Step::FetchConnServer { id, sha256, .. } if id == &second_id && sha256 == &second_id
         )));
         assert!(steps.iter().any(|st| matches!(
             st,
-            Step::RuntimeStation { id, .. } if id == &second_id
+            Step::RuntimeConnServer { id, .. } if id == &second_id
         )));
         assert!(steps.iter().any(|st| matches!(
             st,
@@ -665,7 +665,7 @@ mod tests {
         )
         .unwrap();
         let no_incus = tmp.path().join("no-incus");
-        let keep = super::super::Layout::of_dev(&s.runtimes(), s.station.as_ref());
+        let keep = super::super::Layout::of_dev(&s.runtimes(), s.conn_server.as_ref());
         assert_eq!(keep.conn_server.as_deref(), Some(second_id.as_str()));
         assert_eq!(
             super::super::prune_with(

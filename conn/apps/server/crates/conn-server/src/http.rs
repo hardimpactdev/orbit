@@ -120,7 +120,7 @@ async fn laravel_parity(
     response
 }
 
-/// Packaged T3 allows any origin: credentials are bearer tokens, never cookies.
+/// Packaged upstream allows any origin: credentials are bearer tokens, never cookies.
 async fn cors(request: Request, next: Next) -> Response {
     let mut response = if request.method() == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
@@ -293,7 +293,7 @@ async fn ws(
         let _ws_guard = ws_guard;
         let Ok(socket) = socket.await else { return };
         let _connected = auth.connect(&session_id);
-        // A revoked session loses its open sockets at once, as with the T3 server. Revocation
+        // A revoked session loses its open sockets at once, as with the upstream server. Revocation
         // closes the session's gate, so the session drops its calls and queued frames and ends
         // with `1008 access revoked`: clients tell withdrawn access from a dropped connection.
         let watch = async {
@@ -524,7 +524,7 @@ mod tests {
         assert_eq!(status, 200);
     }
 
-    /// A stored, historical code for a session the Orbit Gateway holds, with the standard
+    /// A stored, historical code for a session the Orbit Hub holds, with the standard
     /// scopes: the pairing that still grants a session that may enter (plan 227). No route
     /// issues one any more.
     fn held_code(auth: &AuthStore, ttl_ms: u64) -> auth::IssuedPairingCode {
@@ -826,7 +826,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A session the Orbit Gateway holds for another environment (CLI-issued under the held
+    /// A session the Orbit Hub holds for another environment (CLI-issued under the held
     /// subject) enters `/mcp` whatever the retired `linkedEnvironmentsEnabled` setting says; an
     /// ordinary device session is still refused with 401.
     #[tokio::test(flavor = "current_thread")]
@@ -881,7 +881,7 @@ mod tests {
             "an ordinary pairing session enters nowhere: {reply}"
         );
         let (status, reply) = open(admin.clone()).await;
-        assert_eq!(status, 200, "the Gateway's own session is no link: {reply}");
+        assert_eq!(status, 200, "the Hub's own session is no link: {reply}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1018,12 +1018,12 @@ mod tests {
                 .token
         }
 
-        /// The admin session Orbit's Technician issues for the Orbit Gateway.
-        fn gateway(&self) -> String {
+        /// The admin session Orbit's Orbit Agent issues for the Orbit Hub.
+        fn hub(&self) -> String {
             self.cli(None, "Orbit Gateway", Self::standard())
         }
 
-        /// Spends `credential` at `/oauth/token`, as the Gateway and the desktop do: (status, body).
+        /// Spends `credential` at `/oauth/token`, as the Hub and the desktop do: (status, body).
         async fn exchange(&self, credential: &str, label: &str) -> (u16, String) {
             let enc = conn_support::ids::encode_component;
             let form = format!(
@@ -1037,13 +1037,13 @@ mod tests {
             call(self.addr, INCOMING_EXCHANGE, &form).await
         }
 
-        /// The Gateway's host held session, as the Technician issues it with this server's CLI
+        /// The Hub's host held session, as the Orbit Agent issues it with this server's CLI
         /// (`auth session issue`, under the host held subject).
         fn host_held(&self, label: &str, scopes: Vec<String>) -> String {
             self.cli(Some(auth::SUBJECT_ORBIT_HELD), label, scopes)
         }
 
-        /// The Gateway's instance held session, as the Node agent issues it
+        /// The Hub's instance held session, as the Node agent issues it
         /// (`conn.session_issue`): CLI-issued under `orbit-held-<UUID>`.
         fn instance_held(&self) -> String {
             let subject = format!("orbit-held-{}", conn_support::uuid_v4().replace('-', ""));
@@ -1320,7 +1320,7 @@ mod tests {
 
     /// Sessions from an ordinary pairing code are obsolete under plan 227. On every incoming
     /// route they are refused: `/mcp`, `/ws` by bearer, ticket issue, protected HTTP. A client
-    /// label that copies the Gateway's or a held session's changes nothing, and the refusal
+    /// label that copies the Hub's or a held session's changes nothing, and the refusal
     /// creates, extends, revokes or marks nothing. The old client may still log out.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_refuses_ordinary_pairing_sessions() {
@@ -1396,15 +1396,15 @@ mod tests {
         assert_eq!(status, 200, "outside agent: {reply}");
     }
 
-    /// `POST /api/auth/pairing-token` is gone: Station mints no pairing code over HTTP. Hub held
-    /// sessions come from the CLI (`auth session issue`), and Station offers no peer-link
+    /// `POST /api/auth/pairing-token` is gone: Conn Server mints no pairing code over HTTP. Hub held
+    /// sessions come from the CLI (`auth session issue`), and Conn Server offers no peer-link
     /// pairing. An ordinary, an `orbitHeld` and a `purpose: "peer-link"` request all get the
-    /// empty 404 of an unknown route, from any caller, the Gateway's own admin session with
+    /// empty 404 of an unknown route, from any caller, the Hub's own admin session with
     /// every scope included. None issues a code or changes any grant.
     #[tokio::test(flavor = "current_thread")]
     async fn pairing_token_route_absent_for_every_request_and_caller() {
         let server = Incoming::start("pairing-token-absent", true).await;
-        let admin = server.gateway();
+        let admin = server.hub();
         let held = server.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
         let instance = server.instance_held();
         let bodies = [
@@ -1422,7 +1422,7 @@ mod tests {
             r#"{"access":"auto","purpose":"peer-link","orbitHeld":true}"#,
         ];
         let callers = [
-            ("gateway admin", Some(admin.as_str())),
+            ("Hub admin", Some(admin.as_str())),
             ("host held", Some(held.as_str())),
             ("instance held", Some(instance.as_str())),
             ("anonymous", None),
@@ -1441,11 +1441,11 @@ mod tests {
         assert!(server.auth.pairing_links().is_empty(), "a code was issued");
     }
 
-    /// The Gateway's admin bearer (`access:write`, as Orbit's Technician issues it) cannot mint
+    /// The Hub's admin bearer (`access:write`, as Orbit's Orbit Agent issues it) cannot mint
     /// a credential at `/api/auth/pairing-token` in any form: the route is not registered, so
     /// the path is not served at all.
     #[tokio::test]
-    async fn pairing_token_route_absent_with_a_gateway_admin_bearer() {
+    async fn pairing_token_route_absent_with_a_hub_admin_bearer() {
         assert!(!controllers::is_registered_path("/api/auth/pairing-token"));
         let (addr, auth) = serve().await;
         let admin = auth
@@ -1472,8 +1472,8 @@ mod tests {
         assert!(auth.pairing_links().is_empty());
     }
 
-    /// Both kinds of session the Orbit Gateway holds enter every route: a host's
-    /// (`orbit-held-session`, CLI-issued by the Technician) and an
+    /// Both kinds of session the Orbit Hub holds enter every route: a host's
+    /// (`orbit-held-session`, CLI-issued by the Orbit Agent) and an
     /// instance's (`orbit-held-<UUID>`, CLI-issued by the Node agent). Both enter `/mcp` whether
     /// the retired Linked environments setting is on or off. An MCP session stays with the
     /// principal that opened it.
@@ -1522,10 +1522,10 @@ mod tests {
             "the host session used the instance's MCP session"
         );
 
-        // With the retired setting off, both held sessions and the Gateway's own session still
+        // With the retired setting off, both held sessions and the Hub's own session still
         // enter `/mcp`, each isolated to its own MCP session.
         let off = Incoming::start("hub-off", false).await;
-        let admin = off.gateway();
+        let admin = off.hub();
         let host = off.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
         let instance = off.instance_held();
         let mut off_sessions = Vec::new();
@@ -1547,17 +1547,17 @@ mod tests {
             "the instance session used the host's MCP session while links were off"
         );
         let (status, _, reply) = off.mcp(Some(&admin), None, INCOMING_INIT).await;
-        assert_eq!(status, 200, "the Gateway's session: {reply}");
+        assert_eq!(status, 200, "the Hub's session: {reply}");
     }
 
-    /// The supported Gateway lifecycle, and the refusals around it: a held session needs the
+    /// The supported Hub lifecycle, and the refusals around it: a held session needs the
     /// scopes a route asks; an absent or unknown identity
     /// is refused; a revoked held session loses its routes, its tickets and its open socket;
-    /// the Gateway logs out last.
+    /// the Hub logs out last.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_withdraws_revoked_hub_sessions_and_their_tickets() {
         let server = Incoming::start("lifecycle", true).await;
-        let admin = server.gateway();
+        let admin = server.hub();
         assert!(server.auth.has_session_labeled("Orbit Gateway").unwrap());
 
         let held = server.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
@@ -1588,7 +1588,7 @@ mod tests {
         assert_eq!(server.mcp(Some(&unknown), None, INCOMING_INIT).await.0, 401);
 
         // Revocation: two Hub sessions, A (`held`) and B, each hold an open socket that
-        // completes authenticated requests. The Gateway lists A and revokes it.
+        // completes authenticated requests. The Hub lists A and revokes it.
         let held_b = server.host_held("mini via Orbit 9c0d1e2f", Incoming::standard());
         let (_, ticket) = server.ticket(Some(&held)).await;
         let ticket = ticket.unwrap();
@@ -1671,7 +1671,7 @@ mod tests {
         assert_eq!(server.ws(ticket_b.as_deref(), None).await, 101);
         assert_eq!(ws_ask(&mut socket_b, "b-4").await, "b-4");
 
-        // The Gateway logs out last; then its session is gone too.
+        // The Hub logs out last; then its session is gone too.
         let (status, reply) = server.http("POST /api/auth/logout", Some(&admin), "").await;
         assert_eq!(status, 200, "{reply}");
         assert_eq!(
@@ -1782,9 +1782,9 @@ mod tests {
             401
         );
 
-        // Registration: the Gateway's session is what peers look for.
+        // Registration: the Hub's session is what peers look for.
         assert!(!server.auth.has_session_labeled("Orbit Gateway").unwrap());
-        let admin = server.gateway();
+        let admin = server.hub();
         assert!(server.auth.has_session_labeled("Orbit Gateway").unwrap());
         assert_eq!(
             server
@@ -1859,7 +1859,7 @@ mod tests {
     }
 
     /// A refused caller opens no MCP session and cannot use another principal's: not an ordinary
-    /// pairing session (even one that names itself the Gateway), not a stored peer link, with
+    /// pairing session (even one that names itself the Hub), not a stored peer link, with
     /// or without an `mcp-session-id`. The Hub session whose id they name stays usable.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_gives_refused_callers_no_mcp_session_and_no_hold_on_anothers() {
@@ -1928,7 +1928,7 @@ mod tests {
         assert_eq!(server.ws(None, Some(&credential)).await, 401);
         assert_eq!(server.ticket(Some(&credential)).await.0, 401);
         assert_eq!(server.grants(), before);
-        // A client label alone does not grant Gateway access.
+        // A client label alone does not grant Hub access.
         let desktop = server.cli(None, "Orbit Gateway", Incoming::standard());
         assert!(server.signed_in(&desktop).await);
         let after_issue = server.grants();
@@ -2048,7 +2048,7 @@ mod tests {
             ("no-peers", None, false),
         ] {
             let server = Incoming::start_with(&format!("orbit-{mode}"), links_on, with_peers).await;
-            let admin = server.gateway();
+            let admin = server.hub();
             let host = server.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
             let instance = server.instance_held();
 
@@ -2336,53 +2336,25 @@ mod tests {
     const UPGRADE: &str = "connection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==";
 
     #[tokio::test(flavor = "current_thread")]
-    async fn preview_stream_requires_read_scope_and_a_media_ticket() {
+    async fn the_socket_takes_a_bearer_beside_a_blank_ticket_and_no_media_ticket() {
         let (addr, auth) = serve().await;
-        let url = "/api/preview-stream/ws?threadId=thread&tabId=missing";
-        let request = |credential: &str| format!("GET {url} HTTP/1.1\r\n{UPGRADE}\r\n{credential}");
-        assert_eq!(call(addr, &request(""), "").await.0, 401);
-        let session = |scopes: Vec<String>| {
-            auth.issue_session(auth::SessionRequest {
-                scopes,
-                label: None,
-                subject: None,
-                ttl_ms: auth::SESSION_TTL_MS,
-            })
-            .unwrap()
-            .token
-        };
-        let terminal = session(vec!["terminal:operate".into()]);
-        assert_eq!(
-            call(
-                addr,
-                &request(&format!("authorization: Bearer {terminal}")),
-                ""
+        let token = standard_session(&auth);
+        let head = |ticket: &str, extra: &str| {
+            format!(
+                "GET /ws?orchestrationProtocol=2&wsTicket={ticket} HTTP/1.1\r\n{UPGRADE}{extra}"
             )
-            .await
-            .0,
-            403
-        );
-        let read = session(vec!["orchestration:read".into()]);
+        };
+        let bearer = format!("\r\nauthorization: Bearer {token}");
+        for blank in ["", "%20%20"] {
+            assert_eq!(call(addr, &head(blank, &bearer), "").await.0, 101);
+            assert_eq!(call(addr, &head(blank, ""), "").await.0, 401);
+        }
+        let media = auth.issue_ticket(&token, Some("media")).unwrap().unwrap().0;
+        assert_eq!(call(addr, &head(&media, ""), "").await.0, 401);
         assert_eq!(
-            call(addr, &request(&format!("authorization: Bearer {read}")), "")
-                .await
-                .0,
-            404
-        );
-        let blank_ticket = format!(
-            "GET {url}&wsTicket=%20%20 HTTP/1.1\r\n{UPGRADE}\r\nauthorization: Bearer {read}"
-        );
-        assert_eq!(call(addr, &blank_ticket, "").await.0, 404);
-        let ticket = auth.issue_ticket(&read, Some("rpc")).unwrap().unwrap().0;
-        let head = format!("GET {url}&wsTicket={ticket} HTTP/1.1\r\n{UPGRADE}");
-        assert_eq!(call(addr, &head, "").await.0, 401);
-        let ticket = auth.issue_ticket(&read, Some("media")).unwrap().unwrap().0;
-        let head = format!("GET {url}&wsTicket={ticket} HTTP/1.1\r\n{UPGRADE}");
-        assert_eq!(call(addr, &head, "").await.0, 404);
-        assert_eq!(
-            call(addr, &head, "").await.0,
-            404,
-            "media tickets remain usable for reconnects"
+            call(addr, &head(&media, &bearer), "").await.0,
+            401,
+            "a refused ticket does not fall back to the bearer"
         );
     }
 
@@ -2553,7 +2525,7 @@ mod tests {
         // An unknown thread is a plain 404, never the structured not-found error.
         let (status, body) = get("/api/orchestration/threads/nope", &[header, &bearer]).await;
         assert_eq!((status, body.as_str()), (404, ""));
-        // The transcript route answers T3's structured not-found error, and needs the same
+        // The transcript route answers upstream's structured not-found error, and needs the same
         // header and bearer.
         let transcript = "/api/orchestration/threads/nope/transcript";
         assert_eq!(get(transcript, &[&bearer]).await.0, 400);
@@ -4227,7 +4199,7 @@ done
             async move { call(addr, &head, &body).await }
         };
 
-        // Two host held sessions the Technician issued with the CLI: one until revoked, and a
+        // Two host held sessions the Orbit Agent issued with the CLI: one until revoked, and a
         // 30-day one with a narrower grant.
         let held_session = |scopes: &[&str], ttl_ms| {
             auth.issue_session(auth::SessionRequest {
@@ -4439,49 +4411,59 @@ done
     #[tokio::test(flavor = "current_thread")]
     async fn a_revoked_session_loses_its_open_socket() {
         let (addr, auth) = serve().await;
-        let session = auth
-            .exchange(
-                &held_code(&auth, auth::PAIRING_CODE_TTL_MS).code,
-                None,
-                ClientInfo::default(),
-            )
-            .unwrap();
-        let (ticket, _) = auth
-            .issue_ticket(&session.token, Some("rpc"))
-            .unwrap()
-            .unwrap();
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let request = format!(
-            "GET /ws?orchestrationProtocol=2&wsTicket={ticket} HTTP/1.1\r\nhost: {addr}\r\n{UPGRADE}\r\n\r\n"
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut buf = [0u8; 1024];
-        let n = stream.read(&mut buf).await.unwrap();
-        assert!(buf[..n].starts_with(b"HTTP/1.1 101"));
-        // Connected sockets show in the access list.
-        let listed = auth.client_session(&session.principal.session_id, None);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut connected = listed.is_some_and(|s| s.connected);
-        while !connected && tokio::time::Instant::now() < deadline {
-            tokio::task::yield_now().await;
-            connected = auth
-                .client_session(&session.principal.session_id, None)
-                .is_some_and(|s| s.connected);
-        }
-        assert!(connected);
-        auth.revoke_session(None, &session.principal.session_id)
-            .unwrap()
-            .unwrap();
-        let closed = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match stream.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => continue,
-                }
+        for end in ["revoke", "logout"] {
+            let session = auth
+                .exchange(
+                    &held_code(&auth, auth::PAIRING_CODE_TTL_MS).code,
+                    None,
+                    ClientInfo::default(),
+                )
+                .unwrap();
+            let (ticket, _) = auth
+                .issue_ticket(&session.token, Some("rpc"))
+                .unwrap()
+                .unwrap();
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!(
+                "GET /ws?orchestrationProtocol=2&wsTicket={ticket} HTTP/1.1\r\nhost: {addr}\r\n{UPGRADE}\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"HTTP/1.1 101"));
+            // Connected sockets show in the access list.
+            let listed = auth.client_session(&session.principal.session_id, None);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut connected = listed.is_some_and(|s| s.connected);
+            while !connected && tokio::time::Instant::now() < deadline {
+                tokio::task::yield_now().await;
+                connected = auth
+                    .client_session(&session.principal.session_id, None)
+                    .is_some_and(|s| s.connected);
             }
-        })
-        .await;
-        assert!(closed.is_ok(), "the socket stayed open after revocation");
+            assert!(connected);
+            if end == "revoke" {
+                auth.revoke_session(None, &session.principal.session_id)
+                    .unwrap()
+                    .unwrap();
+            } else {
+                let logout = format!(
+                    "POST /api/auth/logout HTTP/1.1\r\nauthorization: Bearer {}",
+                    session.token
+                );
+                assert_eq!(call(addr, &logout, "").await.0, 200);
+            }
+            let closed = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
+            })
+            .await;
+            assert!(closed.is_ok(), "the socket stayed open after {end}");
+        }
     }
 
     /// `/ws` answers a permessage-deflate offer and stays plain without one.
@@ -4663,190 +4645,6 @@ done
         })
         .unwrap()
         .token
-    }
-
-    /// The preview viewer socket ends with its session too, on revoke and on logout.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_revoked_session_loses_its_preview_socket() {
-        let root = std::env::temp_dir().join(format!("conn-http-preview-{}", auth::random_hex(6)));
-        let preview = conn_preview::tabs::Preview::with_fixture(
-            root.clone(),
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../conn-preview/tests/fake-chrome.py"),
-        );
-        let opened = preview
-            .invoke("thread", "agent", "open", json!({}))
-            .await
-            .unwrap();
-        let tab = opened["tabId"].as_str().unwrap().to_owned();
-        let (addr, auth) = serve_with_deps(
-            None,
-            crate::methods::Deps {
-                features: crate::feature_ports::ServerFeatures {
-                    preview: Some(preview.clone()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .await;
-        for end in ["revoke", "logout"] {
-            let session = auth
-                .issue_session(auth::SessionRequest {
-                    scopes: vec!["orchestration:read".into()],
-                    label: None,
-                    subject: None,
-                    ttl_ms: auth::MAX_TTL_MS,
-                })
-                .unwrap();
-            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let request = format!(
-                "GET /api/preview-stream/ws?threadId=thread&tabId={tab} HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {}\r\n{UPGRADE}\r\n\r\n",
-                session.token
-            );
-            stream.write_all(request.as_bytes()).await.unwrap();
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap();
-            assert!(
-                buf[..n].starts_with(b"HTTP/1.1 101"),
-                "{end}: {}",
-                String::from_utf8_lossy(&buf[..n])
-            );
-            match end {
-                "revoke" => {
-                    auth.revoke_session(None, &session.principal.session_id)
-                        .unwrap()
-                        .unwrap();
-                }
-                _ => {
-                    let logout = format!(
-                        "POST /api/auth/logout HTTP/1.1\r\nauthorization: Bearer {}",
-                        session.token
-                    );
-                    assert_eq!(call(addr, &logout, "").await.0, 200);
-                }
-            }
-            let closed = tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    match stream.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => continue,
-                    }
-                }
-            })
-            .await;
-            assert!(closed.is_ok(), "the preview socket stayed open after {end}");
-        }
-        preview.shutdown().await;
-        let _ = tokio::fs::remove_dir_all(root).await;
-    }
-
-    /// Revocation ends the preview socket while a viewer command waits on the browser: the
-    /// fake browser never answers `Input.insertText`, and the socket still closes at once.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_preview_socket_closes_mid_command_on_revoke_and_logout() {
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
-        let root = std::env::temp_dir().join(format!("conn-http-hang-{}", auth::random_hex(6)));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("hang-Input.insertText"), "").unwrap();
-        let pending = root.join("pending-Input.insertText");
-        let preview = conn_preview::tabs::Preview::with_fixture(
-            root.clone(),
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../conn-preview/tests/fake-chrome.py"),
-        );
-        let opened = preview
-            .invoke("thread", "agent", "open", json!({}))
-            .await
-            .unwrap();
-        let tab = opened["tabId"].as_str().unwrap().to_owned();
-        let (addr, auth) = serve_with_deps(
-            None,
-            crate::methods::Deps {
-                features: crate::feature_ports::ServerFeatures {
-                    preview: Some(preview.clone()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .await;
-        for end in ["revoke", "logout"] {
-            let _ = std::fs::remove_file(&pending);
-            let session = auth
-                .issue_session(auth::SessionRequest {
-                    scopes: vec!["orchestration:read".into(), "preview:operate".into()],
-                    label: None,
-                    subject: None,
-                    ttl_ms: auth::MAX_TTL_MS,
-                })
-                .unwrap();
-            let mut request =
-                format!("ws://{addr}/api/preview-stream/ws?threadId=thread&tabId={tab}")
-                    .into_client_request()
-                    .unwrap();
-            request.headers_mut().insert(
-                "authorization",
-                format!("Bearer {}", session.token).parse().unwrap(),
-            );
-            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let (mut socket, _) = tokio_tungstenite::client_async(request, tcp).await.unwrap();
-            // The control message first; take control, then send a command the browser holds.
-            let control = socket.next().await.unwrap().unwrap();
-            assert!(matches!(control, Message::Text(_)), "{end}: {control:?}");
-            socket
-                .send(Message::Text(
-                    json!({"type": "takeControl"}).to_string().into(),
-                ))
-                .await
-                .unwrap();
-            socket
-                .send(Message::Text(
-                    json!({"type": "text", "text": "x"}).to_string().into(),
-                ))
-                .await
-                .unwrap();
-            let arrived = tokio::time::timeout(Duration::from_secs(5), async {
-                while !pending.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await;
-            assert!(
-                arrived.is_ok(),
-                "{end}: the command never reached the browser"
-            );
-            match end {
-                "revoke" => {
-                    auth.revoke_session(None, &session.principal.session_id)
-                        .unwrap()
-                        .unwrap();
-                }
-                _ => {
-                    let logout = format!(
-                        "POST /api/auth/logout HTTP/1.1\r\nauthorization: Bearer {}",
-                        session.token
-                    );
-                    assert_eq!(call(addr, &logout, "").await.0, 200);
-                }
-            }
-            // The browser's reply never comes, so only revocation can close the socket.
-            let closed = tokio::time::timeout(Duration::from_secs(5), async {
-                while let Some(Ok(message)) = socket.next().await {
-                    if matches!(message, Message::Close(_)) {
-                        break;
-                    }
-                }
-            })
-            .await;
-            assert!(
-                closed.is_ok(),
-                "the preview socket stayed open mid-command after {end}"
-            );
-        }
-        preview.shutdown().await;
-        let _ = tokio::fs::remove_dir_all(root).await;
     }
 
     /// `CREDENTIAL_RESPONSE_HEADERS`: no cache may keep a token or a ticket.
@@ -5421,7 +5219,7 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Station offers no peer-link sign-in: registering with the peer-link software id is
+    /// Conn Server offers no peer-link sign-in: registering with the peer-link software id is
     /// refused whether the retired Linked environments setting is unset, off or on, and never
     /// asks Orbit for a session. An ordinary registration still works in each case.
     #[tokio::test]
@@ -5571,7 +5369,7 @@ done
             .unwrap()
             .to_owned();
 
-        // 2. Issue an app approval code (as T3 carries one over) and approve with
+        // 2. Issue an app approval code (as upstream carries one over) and approve with
         // `x-forwarded-proto: https`. An ordinary pairing code signs in no MCP client since
         // plan 227 (`incoming_access_refuses_an_ordinary_pairing_code_at_mcp_sign_in`).
         let pairing = auth
@@ -5641,7 +5439,7 @@ done
     }
 
     /// An ordinary pairing code signs in no MCP OAuth client (plan 227), even one labelled as
-    /// the Gateway: the decision refuses it at every access, mints no authorization code,
+    /// the Hub: the decision refuses it at every access, mints no authorization code,
     /// leaves the code unspent and adds no session.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_refuses_an_ordinary_pairing_code_at_mcp_sign_in() {

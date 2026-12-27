@@ -8,7 +8,7 @@ description: "Attach an Instance to a host Node service target."
 Attach an Instance to a host Node service target. Instances with attached Node services default to `never_sleep`.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/instances/12/node-service-targets" \
+curl -s -X POST "$HUB/api/v1/instances/12/node-service-targets" \
   -H "Content-Type: application/json" \
   -d '{ "target": "metrics" }'
 ```

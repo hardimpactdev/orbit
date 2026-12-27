@@ -1,11 +1,11 @@
-//! `thread list|start|send|show`: the T3 CLI's thread commands (`apps/server/src/cli/thread.ts`),
+//! `thread list|start|send|show`: the upstream CLI's thread commands (`apps/server/src/cli/thread.ts`),
 //! which Orbit's task turns run inside a container.
 //!
-//! Like the T3 CLI, a command finds the running server through `server-runtime.json`, issues
+//! Like the upstream CLI, a command finds the running server through `server-runtime.json`, issues
 //! itself a short MCP client session in the shared auth store, calls the server's own `/mcp`
 //! tools (`conn_project_list`, `conn_thread_launch`, `conn_thread_send`, `conn_thread_wait`,
 //! `conn_thread_read`, `conn_thread_list`) and revokes the session before it exits. Output, error
-//! texts and exit codes follow the T3 CLI: 0 done, 1 failed, 2 the run waits for an answer.
+//! texts and exit codes follow the upstream CLI: 0 done, 1 failed, 2 the run waits for an answer.
 //!
 //! The CLI is its own short process with no async runtime, so it uses blocking I/O.
 
@@ -40,7 +40,7 @@ const TERMINAL_RUN_STATUSES: [&str; 5] = [
 ];
 
 /// `issueMcpClientSession` with `access: "full-access"`: the scopes, subject, runtime ceiling
-/// and label the T3 CLI's own session carries. Revoked when the command ends.
+/// and label the upstream CLI's own session carries. Revoked when the command ends.
 const SESSION_LABEL: &str = "conn thread cli";
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 const CLIENT_NAME: &str = "conn-thread-cli";
@@ -370,7 +370,7 @@ fn with_tools<T>(state_dir: &Path, work: impl FnOnce(&mut Tools) -> Outcome<T>) 
     result
 }
 
-/// The home that holds `userdata`, as the T3 CLI names it in its messages.
+/// The home that holds `userdata`, as the upstream CLI names it in its messages.
 fn base_dir(state_dir: &Path) -> &Path {
     match (state_dir.file_name(), state_dir.parent()) {
         (Some(name), Some(parent)) if name == "userdata" => parent,
@@ -607,7 +607,7 @@ impl McpClient {
         Ok(())
     }
 
-    /// Ends the MCP session; failures are ignored, as the T3 CLI ignores them.
+    /// Ends the MCP session; failures are ignored, as the upstream CLI ignores them.
     fn terminate(&mut self) {
         if self.session.is_some() {
             let _ = self.exchange("DELETE", None);
@@ -1665,7 +1665,7 @@ fn tool_output_schema(tool: &str) -> Option<Node> {
     }
 }
 
-/// `value` as the T3 CLI prints it after decoding it with the contract's schema: object keys
+/// `value` as the upstream CLI prints it after decoding it with the contract's schema: object keys
 /// in the schema's order, keys the schema does not list dropped.
 fn ordered(value: &Value, schema: Option<&Node>) -> String {
     let mut out = String::new();
@@ -1724,7 +1724,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn titles_follow_the_t3_cli() {
+    fn titles_follow_the_upstream_cli() {
         assert_eq!(title_from_message("  Fix it\nmore"), "Fix it");
         let long = "a".repeat(100);
         assert_eq!(title_from_message(&long), format!("{}…", "a".repeat(79)));
@@ -1785,7 +1785,7 @@ mod tests {
     }
 
     #[test]
-    fn failures_read_like_the_t3_cli() {
+    fn failures_read_like_the_upstream_cli() {
         let failure = json!({"_tag": "OrchestratorMcpFailure", "code": "thread_not_found", "message": "Thread x is no longer available."});
         assert_eq!(
             tool_failure_detail(&[json!({"type": "text", "text": failure.to_string()})]),

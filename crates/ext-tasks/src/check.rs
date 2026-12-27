@@ -1,4 +1,4 @@
-//! Project check configuration and the Gateway-owned check Operation.
+//! Project check configuration and the Hub-owned check Operation.
 
 use std::{
     sync::Arc,
@@ -67,10 +67,10 @@ pub(crate) async fn set_command(project: i64, value: &Value) -> HostResult<()> {
     Ok(())
 }
 
-/// The `tasks.check` Operation's code when a Gateway restart cut it off while it ran.
+/// The `tasks.check` Operation's code when a Hub restart cut it off while it ran.
 pub(crate) const INTERRUPTED: &str = "operation.interrupted";
 
-/// Whether `op` is a check a Gateway restart cut off: its node may still be running its order, or have run it.
+/// Whether `op` is a check a Hub restart cut off: its node may still be running its order, or have run it.
 pub(crate) fn interrupted(op: &OperationFacts) -> bool {
     op.kind == "tasks.check"
         && op.status == OperationStatus::Failed
@@ -88,7 +88,7 @@ fn order_operation(op: &OperationFacts) -> Uuid {
 }
 
 /// Called with the task lock. The Operation holds a separate claim while the node runs the check. A pending check whose
-/// Operation a Gateway restart cut off sends that check's order again, never a second one.
+/// Operation a Hub restart cut off sends that check's order again, never a second one.
 pub(crate) fn start(
     host: &Arc<dyn Host>,
     task: i64,

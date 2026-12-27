@@ -1,6 +1,6 @@
 {
-  "schema": "orbit-gateway-inventory-data/1",
-  "about": "Facts about Gateway operations that no other file owns. Never a method or a path of a served route: contracts/hub_inventory.py reads those from docs/openapi.json and the router catalogue, and checks every entry here against them.",
+  "schema": "orbit-hub-inventory-data/1",
+  "about": "Facts about Hub operations that no other file owns. Never a method or a path of a served route: contracts/hub_inventory.py reads those from docs/openapi.json and the router catalogue, and checks every entry here against them.",
   "open_admission": {
     "ci-runner-lease": "GitHub Actions OIDC RS256 JWT; the handler verifies the token against GitHub's JWKS",
     "hub-health": "the health probe answers before any peer is known",
@@ -33,6 +33,13 @@
     "contracts/tool-discovery.json": ["tool-preferences", "tool-preferences-set", "tool-preferences-reset", "tool-search"],
     "contracts/hub-shared-operations/tests/instance-wake.json": ["instance-wake"],
     "contracts/hub-shared-operations/tests/operation-show-node-action.json": ["operation-show"]
+  },
+  "untested_routes": {
+    "project-document-download": "tested only as an MCP tool in crates/hub/src/api/extensions_tests.rs: no Rust test sends GET .../download",
+    "project-document-read": "tested only as an MCP tool in crates/hub/src/api/extensions_tests.rs: no Rust test sends GET .../content",
+    "project-document-restore": "tested only as an MCP tool in crates/hub/src/api/extensions_tests.rs: no Rust test sends POST .../restore",
+    "project-document-restore-version": "tested only as an MCP tool in crates/hub/src/api/extensions_tests.rs: no Rust test sends POST .../restore-version",
+    "project-document-update": "tested only as an MCP tool in crates/hub/src/api/extensions_tests.rs: no Rust test sends PATCH to the entry"
   },
   "retirement": {}
 }

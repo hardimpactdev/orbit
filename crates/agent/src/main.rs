@@ -282,13 +282,20 @@ fn init_host_command_tracing() {
         .init();
 }
 
-#[cfg(target_os = "linux")]
+/// Whether the crate behind a log `target` never writes secrets, whatever `RUST_LOG` asks for. At trace level Bollard
+/// logs full container configuration and response bodies, and tungstenite logs handshakes with their bearer and every
+/// frame.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn logs_no_secrets(target: &str) -> bool {
+    !target.starts_with("bollard") && !target.starts_with("tungstenite")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn init_service_tracing() {
     use tracing_subscriber::prelude::*;
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    // Bollard can log full container configuration and response bodies at trace level.
-    let safe = tracing_subscriber::filter::filter_fn(|meta| !meta.target().starts_with("bollard"));
+    let safe = tracing_subscriber::filter::filter_fn(|meta| logs_no_secrets(meta.target()));
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
@@ -517,7 +524,7 @@ async fn serve() -> anyhow::Result<()> {
         enable,
         registry_ready,
     ));
-    // Ended Schedule runs, as each Instance container reports them, for the Gateway's run records. The socket is made
+    // Ended Schedule runs, as each Instance container reports them, for the Hub's run records. The socket is made
     // anew at every start, which tells each container's reporter to send what it still holds.
     let runs_queued = std::sync::Arc::new(tokio::sync::Notify::new());
     let reports_socket = schedule_reports::bind(&config.roles.prefix)
@@ -544,7 +551,7 @@ async fn serve() -> anyhow::Result<()> {
     // The orders running now; the agent's own restart also waits for the background host changes
     // that hold it.
     let running = executor::bus::Running::default();
-    // Each running Instance's Station reconciliation outcome, which the observer reports.
+    // Each running Instance's Conn Server reconciliation outcome, which the observer reports.
     let deferred_conn_servers =
         std::sync::Arc::new(orbit_agent::conn_guest::DeferredConnServerSet::default());
     let lan_shutdown = tokio_util::sync::CancellationToken::new();
@@ -679,14 +686,14 @@ async fn serve() -> anyhow::Result<()> {
     };
     let site_metrics = tokio::spawn(site_metrics::run(ctx.roles.clone()));
     // The host's own Conn Server, when installed, is registered with Hub at start and renewed before its session ends.
-    let host_station_registration = {
+    let host_conn_server_registration = {
         use orbit_agent::conn_guest::register;
         let roles = ctx.roles.clone();
         tokio::spawn(register::run(register::Daemon {
             state_path: register::state_path(std::path::Path::new(&roles.state)),
             host: {
                 let roles = roles.clone();
-                move |ip| executor::providers::Host::live(&roles).registration_station(ip)
+                move |ip| executor::providers::Host::live(&roles).registration_conn_server(ip)
             },
             fleet_root_ca: Some(register::linux_fleet_root_ca(&roles.prefix)),
             wireguard_ip: Box::new(move || {
@@ -699,7 +706,7 @@ async fn serve() -> anyhow::Result<()> {
         }))
     };
     let (deferred_shutdown_tx, deferred_shutdown_rx) = tokio::sync::watch::channel(false);
-    let deferred_station_sweep =
+    let deferred_conn_server_sweep =
         tokio::spawn(executor::instance::conn::run_deferred_conn_server_sweep(
             std::sync::Arc::clone(&ctx),
             deferred_shutdown_rx,
@@ -744,12 +751,12 @@ async fn serve() -> anyhow::Result<()> {
         _ = &mut shutdown => Ok(()),
     };
     let _ = deferred_shutdown_tx.send(true);
-    deferred_station_sweep.abort();
-    let _ = deferred_station_sweep.await;
+    deferred_conn_server_sweep.abort();
+    let _ = deferred_conn_server_sweep.await;
     lan_shutdown.cancel();
     let _ = lan_peers.await;
-    host_station_registration.abort();
-    let _ = host_station_registration.await;
+    host_conn_server_registration.abort();
+    let _ = host_conn_server_registration.await;
     site_metrics.abort();
     let _ = site_metrics.await;
     site_metrics::withdraw(&shutdown_roles);
@@ -871,6 +878,19 @@ mod tests {
         assert_eq!(attempts, 1);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn devices_wiring_service_logs_never_carry_a_relay_handshake() {
+        for target in [
+            "tungstenite::handshake::client",
+            "tungstenite::protocol",
+            "bollard::docker",
+        ] {
+            assert!(!super::logs_no_secrets(target), "{target}");
+        }
+        assert!(super::logs_no_secrets("orbit_ai_forwarder::devices"));
+    }
+
     #[test]
     fn missing_transport_environment_leaves_ports_unconfigured() {
         assert_eq!(
@@ -937,8 +957,8 @@ mod tests {
                 release_pool_size: None,
                 role_settings: None,
                 runtimes: None,
-                station: None,
-                station_url: executor::roles::EphemeralUrl::none(),
+                conn_server: None,
+                conn_server_url: executor::roles::EphemeralUrl::none(),
                 provider_clis: None,
                 broker: None,
                 pki: None,
@@ -1001,6 +1021,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             Ok(orbit_agent_tools::agent_install::swap::main(&plan))
         }
         cli::MacosAction::RemoteControlUser => macos::host_remote_control::user_main(),
+        cli::MacosAction::DevicesUser => macos::devices::user_main(),
         cli::MacosAction::ProviderGuest(phase) => Ok(macos::provider_guest(phase)),
         cli::MacosAction::Proxy(state) => macos::proxy_job::main(state),
         cli::MacosAction::Common(cli::CommonAction::Serve) => macos::main(),

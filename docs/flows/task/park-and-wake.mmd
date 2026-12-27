@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane I icon=workflow pill=core tone=green
   %% lane T icon=server pill=instance tone=amber
   participant C as Trigger<br/>publication · GitHub event · task:start · task end
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>task records
   participant I as Instance family<br/>instance.sleep · instance.wake · instance.destroy
   participant T as Task instance<br/>Conn Server · agents · checkout
@@ -16,14 +16,14 @@ sequenceDiagram
   %%> Checks:
   %%> - Automatic parking excludes interactive tasks, Conn questions and approval requests.
   opt park: the task reached a point where it only waits
-    C->>G: Check for idle work<br/>published head · idle attention · Gateway startup · node agent back
+    C->>G: Check for idle work<br/>published head · idle attention · Hub startup · node agent back
     %%> What it does:
     %%> - the extension looks at parking after each step that can leave a task waiting: a publication or republication recorded or failed (see `task/publish-and-merge`), an idle human-attention flag (`check_failed`, `publish_failed`, `review_limit`, `turn_failed`, `missing_receipt`), a merge round refused because its base was already tried, and a wake whose step turned out to have nothing left to do
-    %%> - at Gateway start, when a node's agent comes back and every 5 minutes, the watchdog checks the Instance, environment and Conn thread without holding the task lock. It flags a missing thread but never fails a turn on an offline or inconclusive probe
+    %%> - at Hub start, when a node's agent comes back and every 5 minutes, the watchdog checks the Instance, environment and Conn thread without holding the task lock. It flags a missing thread but never fails a turn on an offline or inconclusive probe
     %%> - a live run or unsettled background work stalls after 30 minutes without progress. Conn events, new runs or items, thread updates, usage and Git diff changes reset the timer. When Conn reports `lastWorkProgressAt`, the watchdog also counts new command output, growing output files, changes to durable work and progress in child threads that hold the turn open, even when usage and diff reads fail
     %%> - an accepted turn with no observable progress stalls after 25 minutes. An ended, idle turn missing its final settle stalls 15 minutes after the later of its end and its last progress
     %%> - the first stall keeps the task awake and records one automatic `stalled_turn` retry in `task_retries`. The retry uses `task:start` to resend the prompt and wakes a sleeping Instance first. A second stall flags turn_failed and allows parking if the automated task is idle
-    %%> - an ended turn whose `WorkSettled` the Gateway missed is decided as that settle would have been, when Conn reports no live run and either its work settled or a valid receipt under the step's handoff IDs already exists while a leftover background wait keeps the settle open; without such a receipt unsettled work keeps waiting
+    %%> - an ended turn whose `WorkSettled` the Hub missed is decided as that settle would have been, when Conn reports no live run and either its work settled or a valid receipt under the step's handoff IDs already exists while a leftover background wait keeps the settle open; without such a receipt unsettled work keeps waiting
     %%> - when the node comes online or its agent restarts, Orbit reconciles active turns and checks each open task on that node for parking again
     G->>D: Take the task lock and read the task<br/>status · approval · turns · checks · Operations
     alt automated task with no attention flag
@@ -59,7 +59,7 @@ sequenceDiagram
         I->>T: Freeze the container<br/>instance.sleep_frozen
         %%> What it does:
         %%> - the node reclaims memory into swap. If it does not fit, the node thaws the container and returns `instance.sleep_would_stop`. Freeze-only parking preserves the agents' Conn threads
-        %%> - a Gateway restart resumes the freeze-only sleep under the same order
+        %%> - a Hub restart resumes the freeze-only sleep under the same order
       end
       alt asleep
         I-->>G: Operation succeeded<br/>power asleep
@@ -76,7 +76,7 @@ sequenceDiagram
         %%> What it does:
         %%> - a sleep that does not happen is not a problem for the task: it waits awake; core already wakes a container it could not fully put to sleep (`instance.container_sleep_incomplete`)
         %%> - a node agent from before `instance.sleep_frozen` refuses the unknown action (`action.unknown`) and touches nothing, so a lagging node never runs the ordinary sleep that can stop the container
-        %%> - the next point where the task only waits, or the next Gateway start, tries again; no retry timer runs
+        %%> - the next point where the task only waits, or the next Hub start, tries again; no retry timer runs
       end
     end
   end
@@ -86,7 +86,7 @@ sequenceDiagram
     %%> - every step that talks to the task instance asks one helper first: each agent turn (a fix-up round from trusted feedback, a merge round, a correction from `task:request-changes`, a turn resent by `task:start`), a merge round's fetch of the base, the Project check, and the export that starts a publication or republication
     %%> - nothing waits for a wake while it holds the task lock or the task instance: the step only reads the task instance's facts under the task lock, and a step that needs a wake records that and returns, so its caller lets go of the task lock at once
     %%> - A review_limit hold prevents automatic dispatch and wake.
-    %%> - opening a parked task in Station does not wake it: `task:show` reports the power without waking, and `hub.instance_state` reads `waking` for as long as a wake is requested or running, whoever asked for it; a sleep or a deploy that holds the task instance never reads `waking`
+    %%> - opening a parked task in Conn Server does not wake it: `task:show` reports the power without waking, and `hub.instance_state` reads `waking` for as long as a wake is requested or running, whoever asked for it; a sleep or a deploy that holds the task instance never reads `waking`
     %%> - an explicit `task:wake` (see `task/wake`) uses the same `tasks.wake` Operation and wake key: a step that comes while an explicit wake runs records its wake request and resumes when that wake ends, and an explicit request that comes while this wake runs gets this Operation back. An explicit wake can also retry a failed publication. The automatic wake takes no `instance_id`: it belongs to the step that needs the task, and only the explicit request names a task instance
     G->>D: Read the task instance's facts<br/>awake · asleep · held by an Operation · no lock taken
     alt task instance awake and no Operation holds it
@@ -105,11 +105,11 @@ sequenceDiagram
         G->>D: Defer the wake until capacity changes<br/>keep the step pending · no wake_failed
         %%> What it does:
         %%> - a Mac capacity signal retries pending wakes before queued starts. A full host leaves other Macs free to handle wakes and starts (see `task/slot-release`)
-        %%> - Linux wakes retry when task capacity changes or an opted-in Linux `app-dev` node converges. Gateway startup also checks outstanding requests on both platforms
+        %%> - Linux wakes retry when task capacity changes or an opted-in Linux `app-dev` node converges. Hub startup also checks outstanding requests on both platforms
       end
       G-)G: Once admitted, start one tasks.wake Operation<br/>claim the slot · hold only the task's wake key
       %%> What it does:
-      %%> - the Gateway claims the pinned Mac's slot in the transaction that records the wake. A wake that overlaps a sleep can already own that slot
+      %%> - the Hub claims the pinned Mac's slot in the transaction that records the wake. A wake that overlaps a sleep can already own that slot
       G->>I: Wake the task instance<br/>waits for any Operation that holds it · instance.wake
       %%> What it does:
       %%> - an Operation that holds the task instance (a deploy, another wake, a sleep) ends first: the wake waits for it on the lock map, up to two hours, instead of refusing `instance.lifecycle_busy`; then it wakes the task instance only if it sleeps, so a step that comes while an operator's `instance.sleep` still runs (the power reads awake until the sleep ends) waits for the sleep and then wakes it
@@ -139,7 +139,7 @@ sequenceDiagram
         %%> What it does:
         %%> - if the Mac may have started the VM before the failure, the slot stays held
         %%> - the step does not start, so no turn is sent to a sleeping task instance and the task never ends a round as an unexplained `turn_failed`
-        %%> - the step stays recorded; `task:start` on the flagged task requests the wake again and the wake's end resumes the step; a Gateway restart leaves a flagged task for `task:start`
+        %%> - the step stays recorded; `task:start` on the flagged task requests the wake again and the wake's end resumes the step; a Hub restart leaves a flagged task for `task:start`
       end
     end
   end
@@ -169,4 +169,4 @@ sequenceDiagram
     end
   end
   %%> Result:
-  %%> - at startup the Gateway checks waiting tasks for parking, releases slots for confirmed Mac stops and retries pending wakes within each node's capacity
+  %%> - at startup the Hub checks waiting tasks for parking, releases slots for confirmed Mac stops and retries pending wakes within each node's capacity

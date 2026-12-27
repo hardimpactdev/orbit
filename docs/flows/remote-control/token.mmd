@@ -7,8 +7,8 @@ sequenceDiagram
   %% lane D icon=database pill=target tone=amber
   %% lane V icon=server pill=executes tone=green
   participant C as HTTP<br/>API
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant V as macOS VM guest<br/>Remote Control
   C->>G: Issue a Remote Control connect token<br/>POST /api/v1/instances/{instance}/remote-control/token
   %%> Request:
@@ -17,7 +17,7 @@ sequenceDiagram
   Note over G: Authenticate request<br/>WireGuard peer · grant to the Instance's node
   %%> Guards:
   %%> - requires WireGuard peer identity and an allowed browser origin (`403 peer.identity_unknown`, `403 peer.origin_forbidden`)
-  %%> - requires a grant to the Instance's node, or Gateway authority (`403 node_access.required`); without Gateway authority an unknown Instance is refused here too
+  %%> - requires a grant to the Instance's node, or Hub authority (`403 node_access.required`); without Hub authority an unknown Instance is refused here too
   %%> - a grant to the Instance's node means full control: watch, input and clipboard; there is no watch-only grant
   alt admitted
     G->>D: Read the Instance and its VM template<br/>instances · instance_vm_templates
@@ -57,6 +57,6 @@ sequenceDiagram
     G--xC: Error reply<br/>403 · 404 · 500
     %%> Errors:
     %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)
-    %%> - `404 not_found`: no Instance has this ID (Gateway authority only)
+    %%> - `404 not_found`: no Instance has this ID (Hub authority only)
     %%> - `500 internal`: internal database error, or no randomness for the `jti`
   end

@@ -8,12 +8,12 @@ description: "Finish the cleanup of a task whose pull request merged."
 Use `task:complete` to confirm a missed merge, finish a held merge or retry cleanup. Orbit only accepts the task’s own recorded pull request. Completion never publishes work. See [automatic completion](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges).
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks/1/complete"
+curl -s -X POST "$HUB/api/v1/tasks/1/complete"
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-complete` when `tasks` is enabled.
 - **Recorded merge.** A task in `waiting_for_review`, `running` or `reviewing` can finish once Orbit has recorded its merge. Repeating completion on a completed task succeeds without changes.
@@ -40,7 +40,7 @@ Send no body or `{}` for normal cleanup. The only optional body field is the boo
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another start, cancel, complete, publication or merge step holds the task. |

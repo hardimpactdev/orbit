@@ -423,7 +423,7 @@ class TestPython39AndIsolatedEmbeddability(unittest.TestCase):
                 for forbidden in ("tomllib", "datetime.UTC", "slots=True", "kw_only=True", "strict=True"):
                     self.assertNotIn(forbidden, src)
 
-    def test_standalone_python_I_rejects_caller_overrides_and_commander_flags(self) -> None:
+    def test_standalone_python_I_rejects_caller_overrides_and_conn_mac_flags(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             isolated_dir = Path(td) / "empty-mini-dir"
             isolated_dir.mkdir()
@@ -513,7 +513,7 @@ class TestCompiledInConstantsMatchRepo(unittest.TestCase):
     def test_immutable_constants_match_conn_web_sources_and_cef_only_bounds(self) -> None:
         pin = cr.derive_cef_pin()
         self.assertEqual(ms.validate_team_id(TEST_TEAM_ID), TEST_TEAM_ID)
-        self.assertFalse(ms.COMMANDER_APP_SIGNING_ENABLED)
+        self.assertFalse(ms.CONN_MAC_APP_SIGNING_ENABLED)
         self.assertEqual(ms.CEF_CRATE_VERSION, pin.cef_crate_version)
         self.assertEqual(ms.CEF_VERSION, pin.cef_version)
         self.assertEqual(ms.PACKAGE_ROOT_NAME, pin.package_root_name)

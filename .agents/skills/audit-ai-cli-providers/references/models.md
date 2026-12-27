@@ -19,10 +19,10 @@ Check the model with the CLI version this change approves for that provider: the
 
 Each check runs against the provider's stand-in service, never a vendor:
 
-1. **Listing.** Station's model list, read from the pinned CLI, shows the exact ID with every documented level.
+1. **Listing.** Conn Server's model list, read from the pinned CLI, shows the exact ID with every documented level.
 2. **Launch by exact ID.** A thread launched with `modelSelection.model` set to the exact ID reaches the stand-in with that ID. Another ID is a finding.
 3. **Effort levels.** Each documented level reaches the stand-in in that CLI's own field. Without a chosen level the documented default applies. `none` is a level to choose and check, not an omitted one.
-4. **Full turn.** The turn returns the exact stand-in answer and records one completed run in Station.
+4. **Full turn.** The turn returns the exact stand-in answer and records one completed run in Conn Server.
 
 ### Claude
 
@@ -31,11 +31,11 @@ Take the CLI version, URL and SHA-256 from `packages.claude-code` in `core.yaml`
 ```sh
 tools/upkeep/claude-proof.sh --self-test
 tools/upkeep/claude-proof.sh --model "${MODEL:?}" --efforts low,medium,high,xhigh,max --default-effort medium \
-  "${STATION:?}" "${CLI_VERSION:?}" "sha256:${CLI_SHA256:?}" "${ARCHIVES:?}/claude-code.tgz" \
+  "${CONN_SERVER:?}" "${CLI_VERSION:?}" "sha256:${CLI_SHA256:?}" "${ARCHIVES:?}/claude-code.tgz" \
   "${SDK_VERSION:?}" "${SDK_INTEGRITY:?}" "$ARCHIVES/claude-agent-sdk.tgz"
 ```
 
-Pass the documented levels and default. Use `--efforts none --default-effort none` for a model without levels. The proof runs its full scenario (tools, MCP consent, streaming, interrupt, cold resume) once per two levels, then reads Station's list with the Claude status probe on. `listing:model:model-listed` means Claude Code does not report the ID, because Station keeps no model list of its own and the proof has no Hub catalog. Claude Code reports only the newest release of each family. For a new release, update the CLI: until then the family name stays on the older release, and only the exact ID from the Hub's catalog runs the new one.
+Pass the documented levels and default. Use `--efforts none --default-effort none` for a model without levels. The proof runs its full scenario (tools, MCP consent, streaming, interrupt, cold resume) once per two levels, then reads Conn Server's list with the Claude status probe on. `listing:model:model-listed` means Claude Code does not report the ID, because Conn Server keeps no model list of its own and the proof has no Hub catalog. Claude Code reports only the newest release of each family. For a new release, update the CLI: until then the family name stays on the older release, and only the exact ID from the Hub's catalog runs the new one.
 
 ### Codex
 
@@ -44,7 +44,7 @@ Take the version, URL and SHA-256 from `packages.codex`. From `conn/apps/server/
 ```sh
 tools/upkeep/codex-proof.sh --self-test
 tools/upkeep/codex-proof.sh --model "${MODEL:?}" --efforts low,medium,high --default-effort medium \
-  "${STATION:?}" "${CODEX_VERSION:?}" "${CODEX_SHA256:?}" "${ARCHIVES:?}/codex.tar.gz"
+  "${CONN_SERVER:?}" "${CODEX_VERSION:?}" "${CODEX_SHA256:?}" "${ARCHIVES:?}/codex.tar.gz"
 ```
 
 Codex runs with Orbit's provider shape and reads the ID from the stand-in's `/v1/models?client_version=` catalogue, as it does through the AI Router. A model outside its bundled catalog is listed only this way. The proof runs one turn per level and one without a level. Codex sends `ultra` as `max`, `persistent` as `disabled` and every other level, `none` included, by name. The proof expects that.

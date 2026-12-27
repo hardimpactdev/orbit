@@ -26,7 +26,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::app::{ConnApp, register_keybindings};
+use crate::app::{ConnMacApp, register_keybindings};
 use crate::live::RT;
 use crate::theme::apply_kit_theme;
 
@@ -88,9 +88,9 @@ mod timeline;
 const TEST_WINDOW_WIDTH: f32 = 1440.0;
 const TEST_WINDOW_HEIGHT: f32 = 900.0;
 
-/// Mounts a full `ConnApp` window in `TestAppContext` (`1440×900`, Dark Ocean) with keybindings,
+/// Mounts a full `ConnMacApp` window in `TestAppContext` (`1440×900`, Dark Ocean) with keybindings,
 /// theme tokens, and assets initialized.
-pub(crate) fn mount_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
+pub(crate) fn mount_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     mount_app_with_server(cx, None)
 }
 
@@ -98,7 +98,7 @@ pub(crate) fn mount_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Con
 pub(crate) fn mount_app_with_server(
     cx: &mut TestAppContext,
     server: Option<crate::live::StartupServer>,
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         let Some(theme) = conn_theme::theme_by_id("dark-ocean") else {
@@ -118,7 +118,7 @@ pub(crate) fn mount_app_with_server(
         };
         let Ok(opened) = gpui_kit::open_window(options, cx, move |window, cx| {
             window.activate_window();
-            cx.new(|cx| ConnApp::new(theme.id, tokens, server, window, cx))
+            cx.new(|cx| ConnMacApp::new(theme.id, tokens, server, window, cx))
         }) else {
             panic!("failed to open headless test window");
         };
@@ -133,7 +133,7 @@ pub(crate) fn mount_app_with_device_db(
     cx: &mut TestAppContext,
     server: Option<crate::live::StartupServer>,
     device_db: Option<std::path::PathBuf>,
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         let Some(theme) = conn_theme::theme_by_id("dark-ocean") else {
@@ -154,7 +154,7 @@ pub(crate) fn mount_app_with_device_db(
         let Ok(opened) = gpui_kit::open_window(options, cx, move |window, cx| {
             window.activate_window();
             cx.new(|cx| {
-                ConnApp::new_with_device_db(theme.id, tokens, server, device_db, window, cx)
+                ConnMacApp::new_with_device_db(theme.id, tokens, server, device_db, window, cx)
             })
         }) else {
             panic!("failed to open headless test window");
@@ -680,7 +680,7 @@ fn mount_with_agent_node(
     primary_url: url::Url,
     primary_tags: &std::sync::mpsc::Receiver<String>,
     agent_url: url::Url,
-) -> (AnyWindowHandle, Entity<ConnApp>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     use conn_desktop::orbit::{OrbitFleet, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus};
 
     let node = |id: &str, url: &url::Url, is_primary_agent: bool| OrbitServerTarget {
@@ -791,7 +791,7 @@ fn two_project_shell() -> ShellState {
 fn type_into_composer(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     text: &str,
 ) {
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
@@ -813,14 +813,14 @@ fn press(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &str) {
     });
 }
 
-pub(crate) fn sidebar_rows(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Vec<String> {
+pub(crate) fn sidebar_rows(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Vec<String> {
     cx.read(|cx| app.read(cx).sidebar_row_keys_for_test())
 }
 
 fn focus_sidebar_row(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     key: &str,
 ) {
     let _ = cx.update_window(window, |_, window, cx| {
@@ -832,7 +832,7 @@ fn focus_sidebar_row(
     });
 }
 
-fn mount_kitchen_sink(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
+fn mount_kitchen_sink(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -857,7 +857,7 @@ pub(crate) fn render_twice(cx: &mut TestAppContext, window: AnyWindowHandle) {
 fn search_for(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     query: &str,
 ) {
     let _ = cx.update_window(window, |_, window, cx| {
@@ -866,7 +866,7 @@ fn search_for(
     render_twice(cx, window);
 }
 
-fn open_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<String> {
+fn open_thread(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Option<String> {
     cx.read(|cx| app.read(cx).selected_thread_for_test().map(str::to_owned))
 }
 
@@ -969,7 +969,7 @@ fn hosted_panels_fetch(ids: &[&str]) -> crate::orbit_sync::OrbitFetchResult {
 }
 
 /// Two projects, one thread each that the panel tests switch between.
-fn mount_two_thread_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
+fn mount_two_thread_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     let mut shell = two_project_shell();
     shell.threads.push(make_thread_shell(ThreadSeedSpec {
@@ -998,7 +998,7 @@ fn render_frames(cx: &mut TestAppContext, window: AnyWindowHandle) {
 fn open_thread_browser(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     thread: &str,
 ) -> (
     conn_state::BrowserTabId,
@@ -1042,7 +1042,7 @@ pub(crate) fn headless_shot_context() -> gpui_kit::HeadlessAppContext {
     )
 }
 
-fn mount_with_right_panel(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
+fn mount_with_right_panel(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     if !cx.read(|cx| app.read(cx).layout().right_panel_open) {
         cx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));

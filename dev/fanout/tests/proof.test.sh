@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests of fanout-proof.sh's running-binary attestation (attest_running): a proof runs only when every running Hub and
-# Technician executes its staged binary; a stale running binary refuses (exit 10) and unobservable evidence (MainPID 0, no
+# Orbit Agent executes its staged binary; a stale running binary refuses (exit 10) and unobservable evidence (MainPID 0, no
 # answer, an empty or failed attestation) is an infrastructure failure (exit 12), never a pass.
 #   bash dev/fanout/tests/proof.test.sh
 set -uo pipefail
@@ -43,7 +43,7 @@ check "the clone's fleet is attested" "$CALLS" "fleet_attest orbit-beast-1"
 
 r=$(attempt 10 "$STALE_JSON")
 check "a stale running binary refuses with 10" "${r%%|*}" 10
-check "the refusal says stale" "$(grep -c 'REFUSED: beast:orbit-beast-1: a running Hub or Technician executes a stale binary' <<<"$r")" 1
+check "the refusal says stale" "$(grep -c 'REFUSED: beast:orbit-beast-1: a running Hub or Orbit Agent executes a stale binary' <<<"$r")" 1
 check "a refusal keeps no evidence" "$(cut -d'|' -f2 <<<"$r")" ""
 
 r=$(attempt 12 "$ZERO_JSON")

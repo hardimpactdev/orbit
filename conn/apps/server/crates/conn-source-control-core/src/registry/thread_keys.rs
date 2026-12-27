@@ -1,4 +1,4 @@
-//! A thread pull request link's identity, as T3's `makeThreadPullRequests` binds it to the
+//! A thread pull request link's identity, as upstream's `makeThreadPullRequests` binds it to the
 //! registry (`packages/source-control-core/src/shared/threadPullRequests.ts`):
 //! `normalizeThreadPullRequestKey`, `legacyThreadPullRequestKey` and `threadPullRequestKeyOf`.
 

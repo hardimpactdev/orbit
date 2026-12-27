@@ -118,7 +118,7 @@ async fn create_validates_the_body_and_target(app: Application) {
         (json!({"restart_policy": "sometimes"}), "restart_policy"),
         (json!({"environment": {"1A": "x"}}), "environment"),
         (json!({"working_directory": "rel"}), "working_directory"),
-        // The agent renders only canonical paths, so the Gateway admits no other.
+        // The agent renders only canonical paths, so the Hub admits no other.
         (
             json!({"working_directory": "/srv/workspace/apps/web/"}),
             "working_directory",
@@ -1095,7 +1095,7 @@ async fn metadata_only_process_update_records_without_contacting_agent(app: Appl
     let uri = format!("{P}/{id}");
     let agent = s.bus.agent().unwrap();
 
-    // Gateway-only metadata changes on an active systemd Process contact no node.
+    // Hub-only metadata changes on an active systemd Process contact no node.
     for patch in [
         json!({"restart_on_deploy": false}),
         json!({"health_check": {"command": ["/bin/true"], "timeout_seconds": 10}}),
@@ -1119,7 +1119,7 @@ async fn metadata_only_process_update_records_without_contacting_agent(app: Appl
     assert_eq!(p.runtime_status.as_deref(), Some("active"));
     assert_eq!(db::tools::process_tool(id).await.unwrap(), None);
 
-    // Gateway-only metadata change on an active Docker Process contacts no node either.
+    // Hub-only metadata change on an active Docker Process contacts no node either.
     let docker_id = recorded_named(
         "cache",
         "docker",
@@ -1404,7 +1404,7 @@ fn logs_redact_the_instance_env_and_secret_patterns() {
     assert!(text.contains("postgres://[REDACTED]@db:5432/app"), "{text}");
 }
 
-/// A Gateway whose Process admission waits 300 ms instead of Orbit's 30 s.
+/// A Hub whose Process admission waits 300 ms instead of Orbit's 30 s.
 fn short_hold() -> Application {
     crate::app::testing_with(|s| s.process_admission_wait = std::time::Duration::from_millis(300))
 }

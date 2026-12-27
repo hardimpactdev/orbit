@@ -17,6 +17,7 @@ use serde_json::value::RawValue;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, warn};
+use yawc::close::CloseCode;
 use yawc::{Frame, OpCode, WebSocketError};
 
 use crate::auth::{TokenExchangeError, exchange_pairing_code};
@@ -276,7 +277,8 @@ struct DriverState {
     generic_stream_ids: HashMap<StreamId, RequestId>,
     udp_negative_hint: Option<UdpNegativeHint>,
     /// The session that just ended was closed by the server with `1008 access revoked`
-    /// ([`is_access_revoked_close`]). Taken by the reconnect loop after each session.
+    /// ([`is_access_revoked_close`], [`quic_close_outcome`]). Taken by the reconnect loop after each
+    /// session.
     access_revoked: bool,
     paused: bool,
     closed: bool,
@@ -744,24 +746,12 @@ pub(crate) async fn fetch_environment_discovery(base: &url::Url) -> Option<Envir
 
 fn should_try_quic(
     preference: ProtocolPreference,
-    http_base_url: &url::Url,
     discovery: Option<&EnvironmentDiscovery>,
 ) -> bool {
     if quic_env_override() == Some(false) {
         return false;
     }
-    let Some(quic) = discovery.and_then(|d| d.quic.as_ref()) else {
-        return false;
-    };
-    // A different URL port means the HTTP endpoint is translated (a forward or proxy), so the
-    // advertised in-guest UDP port is not known to exist on this host. Skip QUIC before dialing
-    // instead of risking a misrouted UDP handshake against another server on the same host.
-    if http_base_url.port_or_known_default() != Some(quic.port) {
-        debug!(
-            url_port = ?http_base_url.port_or_known_default(),
-            quic_port = quic.port,
-            "conn-client skipping QUIC: advertised port differs from HTTP URL port"
-        );
+    if discovery.is_none_or(|d| d.quic.is_none()) {
         return false;
     }
     match preference {
@@ -794,14 +784,14 @@ fn is_auth_rejection(err: &WebSocketError) -> bool {
     matches!(err, WebSocketError::InvalidStatusCode(401 | 403))
 }
 
-/// The reason Station gives with close `1008` when it withdraws a live session's access.
+/// The reason Conn Server gives with close `1008` when it withdraws a live session's access.
 const ACCESS_REVOKED_REASON: &str = "access revoked";
 
-/// Whether `frame` is Station's `1008 access revoked` close. Any other `1008` (or another code
+/// Whether `frame` is Conn Server's `1008 access revoked` close. Any other `1008` (or another code
 /// with this reason) stays an ordinary disconnect.
 fn is_access_revoked_close(frame: &Frame) -> bool {
     frame.opcode() == OpCode::Close
-        && frame.close_code() == Some(yawc::close::CloseCode::Policy)
+        && frame.close_code() == Some(CloseCode::Policy)
         && frame
             .close_reason()
             .is_ok_and(|reason| reason == Some(ACCESS_REVOKED_REASON))
@@ -811,6 +801,41 @@ fn is_access_revoked_close(frame: &Frame) -> bool {
 fn access_revoked(state: &mut DriverState) -> SessionOutcome {
     state.access_revoked = true;
     SessionOutcome::Disconnected("server withdrew access (1008 access revoked)".to_owned())
+}
+
+/// The outcome of a QUIC session that failed with `error`, after the close the server sent, if any.
+/// That close can fail a write before the reader reports the end, so every failing path asks here.
+fn quic_session_lost(
+    state: &mut DriverState,
+    quic: &QuicTransport,
+    error: String,
+) -> SessionOutcome {
+    // Closing our side replaces the server's reason, so read it first.
+    let reason = quic.close_reason();
+    quic.close();
+    quic_close_outcome(state, reason.as_ref(), error)
+}
+
+/// `1008 access revoked` withdraws access and `1012` reconnects at once. Every other end of the
+/// connection stays an ordinary disconnect.
+fn quic_close_outcome(
+    state: &mut DriverState,
+    reason: Option<&quinn::ConnectionError>,
+    error: String,
+) -> SessionOutcome {
+    let Some(quinn::ConnectionError::ApplicationClosed(close)) = reason else {
+        return SessionOutcome::Disconnected(error);
+    };
+    let is = |code: CloseCode| close.error_code == u32::from(u16::from(code)).into();
+    if is(CloseCode::Policy) && close.reason == ACCESS_REVOKED_REASON.as_bytes() {
+        return access_revoked(state);
+    }
+    if is(CloseCode::Restart) {
+        debug!("conn-client quic server is restarting; reconnecting");
+        state.udp_negative_hint = None;
+        return SessionOutcome::ReconnectNow;
+    }
+    SessionOutcome::Disconnected(error)
 }
 
 /// Records a sign-in refusal (a 401/403 handshake or a `1008 access revoked` close). With
@@ -1122,11 +1147,8 @@ pub(crate) async fn run(
         let mut quic_session: Option<QuicTransport> = None;
         let mut ws_v3_already_tried = false;
 
-        if should_try_quic(
-            guards.protocol,
-            &state.config.http_base_url,
-            discovery.as_ref(),
-        ) && let Some(quic_info) = discovery.as_ref().and_then(|d| d.quic.as_ref())
+        if should_try_quic(guards.protocol, discovery.as_ref())
+            && let Some(quic_info) = discovery.as_ref().and_then(|d| d.quic.as_ref())
         {
             let skip_quic = state
                 .udp_negative_hint
@@ -1248,6 +1270,12 @@ pub(crate) async fn run(
                 }
                 SessionOutcome::Disconnected(reason) => {
                     debug!("conn-client quic disconnected: {reason}");
+                    // Withdrawn access ends as it does on a WebSocket session.
+                    if std::mem::take(&mut state.access_revoked)
+                        && auth_rejected(&mut state, &guards, &events_tx).await
+                    {
+                        return;
+                    }
                 }
             }
             if state.closed {
@@ -1657,7 +1685,7 @@ async fn run_session(
             } => {
                 debug!("conn-client ws v2 liveness probe timed out after {PROBE_DEADLINE:?}; reconnecting");
                 state.udp_negative_hint = None;
-                let _ = ws_write.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
+                let _ = ws_write.send(Frame::close(CloseCode::Normal, "")).await;
                 return SessionOutcome::ReconnectNow;
             }
             maybe_cmd = cmd_rx.recv() => {
@@ -1668,7 +1696,7 @@ async fn run_session(
                     Some(Command::Close) | None => {
                         state.closed = true;
                         let _ = send_client_frame(&mut ws_write, &FromClient::Eof).await;
-                        let _ = ws_write.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
+                        let _ = ws_write.send(Frame::close(CloseCode::Normal, "")).await;
                         return SessionOutcome::Closed;
                     }
                     Some(Command::Probe { .. }) => {
@@ -1682,7 +1710,7 @@ async fn run_session(
                     }
                     Some(Command::Reconnect) => {
                         state.udp_negative_hint = None;
-                        let _ = ws_write.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
+                        let _ = ws_write.send(Frame::close(CloseCode::Normal, "")).await;
                         return SessionOutcome::ReconnectNow;
                     }
                     Some(cmd) => {
@@ -1754,8 +1782,7 @@ async fn run_session_quic(
     };
 
     if let Err(err) = restore_subscriptions_and_pending(state, &mut writer).await {
-        quic.close();
-        return SessionOutcome::Disconnected(err);
+        return quic_session_lost(state, &quic, err);
     }
 
     let mut ping_interval = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
@@ -1792,25 +1819,25 @@ async fn run_session_quic(
                             &mut missed_pongs,
                             timing,
                         ).await {
+                            if let SessionOutcome::Disconnected(err) = outcome {
+                                return quic_session_lost(state, &quic, err);
+                            }
                             quic.close();
                             return outcome;
                         }
                     }
                     None => {
-                        quic.close();
-                        return SessionOutcome::Disconnected("quic connection closed".to_owned());
+                        return quic_session_lost(state, &quic, "quic connection closed".to_owned());
                     }
                 }
             }
             _ = ping_interval.tick() => {
                 if missed_pongs >= MAX_MISSED_PONGS {
-                    quic.close();
-                    return SessionOutcome::Disconnected("missed 2 keepalive pongs".to_owned());
+                    return quic_session_lost(state, &quic, "missed 2 keepalive pongs".to_owned());
                 }
                 missed_pongs = missed_pongs.saturating_add(1);
                 if let Err(err) = send_client_frame(&mut writer, &FromClient::Ping).await {
-                    quic.close();
-                    return SessionOutcome::Disconnected(err);
+                    return quic_session_lost(state, &quic, err);
                 }
             }
             () = async {
@@ -1859,8 +1886,7 @@ async fn run_session_quic(
                     }
                     Some(cmd) => {
                         if let Err(err) = handle_online_command(state, cmd, &mut writer).await {
-                            quic.close();
-                            return SessionOutcome::Disconnected(err);
+                            return quic_session_lost(state, &quic, err);
                         }
                     }
                 }
@@ -1949,7 +1975,7 @@ async fn run_session_v3(
             } => {
                 debug!("conn-client ws v3 liveness probe timed out after {PROBE_DEADLINE:?}; reconnecting");
                 state.udp_negative_hint = None;
-                let _ = writer.inner.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
+                let _ = writer.inner.send(Frame::close(CloseCode::Normal, "")).await;
                 return SessionOutcome::ReconnectNow;
             }
             maybe_cmd = cmd_rx.recv() => {
@@ -1960,7 +1986,7 @@ async fn run_session_v3(
                     Some(Command::Close) | None => {
                         state.closed = true;
                         let _ = send_client_frame(&mut writer, &FromClient::Eof).await;
-                        let _ = writer.inner.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
+                        let _ = writer.inner.send(Frame::close(CloseCode::Normal, "")).await;
                         return SessionOutcome::Closed;
                     }
                     Some(Command::Probe { .. }) => {
@@ -1974,7 +2000,7 @@ async fn run_session_v3(
                     }
                     Some(Command::Reconnect) => {
                         state.udp_negative_hint = None;
-                        let _ = writer.inner.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
+                        let _ = writer.inner.send(Frame::close(CloseCode::Normal, "")).await;
                         return SessionOutcome::ReconnectNow;
                     }
                     Some(cmd) => {
@@ -2331,7 +2357,7 @@ where
         thread_id: thread_id.to_owned(),
         after_sequence,
         changes_after_sequence,
-        // T3 always asks for `synchronized`: it ends "Loading thread…" for threads whose
+        // Upstream always asks for `synchronized`: it ends "Loading thread…" for threads whose
         // snapshot has no rows, and marks the end of an `afterSequence` replay.
         request_completion_marker: Some(true),
         // Opt in to bounded snapshots (newest ~75 items / 10 turns) with on-demand `/history`
@@ -3910,58 +3936,97 @@ mod tests {
     }
 
     #[test]
-    fn should_try_quic_requires_matching_url_port() {
+    fn should_try_quic_follows_the_advertisement_and_the_preference() {
         if quic_env_override() == Some(false) {
             return;
         }
-        let discovery = EnvironmentDiscovery {
+        let mut discovery = EnvironmentDiscovery {
             environment_id: "env-1".to_owned(),
             binary_protocol_version: Some(3),
-            quic: Some(conn_proto::QuicEndpointInfo {
-                port: 3773,
-                cert_sha256: "a".repeat(64),
-                alpn: "conn-v3".to_owned(),
-            }),
+            quic: Some(quic_info()),
         };
-
-        let same_port = url::Url::parse("http://10.44.0.18:3773").expect("url");
-        let translated_port = url::Url::parse("http://10.44.0.18:3800").expect("url");
-        let https_default_port = url::Url::parse("https://conn.example.test").expect("url");
-
-        for pref in [
-            ProtocolPreference::Auto,
-            ProtocolPreference::QuicThenBinaryWsV3,
+        for (preference, expected) in [
+            (ProtocolPreference::Auto, true),
+            (ProtocolPreference::QuicThenBinaryWsV3, true),
+            (ProtocolPreference::BinaryWsV3, false),
+            (ProtocolPreference::JsonWsV2, false),
         ] {
-            assert!(
-                should_try_quic(pref, &same_port, Some(&discovery)),
-                "matching port must try QUIC for {pref:?}"
-            );
-            assert!(
-                !should_try_quic(pref, &translated_port, Some(&discovery)),
-                "translated port must skip QUIC for {pref:?}"
-            );
-            assert!(
-                !should_try_quic(pref, &https_default_port, Some(&discovery)),
-                "default 443 port != 3773 must skip QUIC for {pref:?}"
+            assert_eq!(
+                should_try_quic(preference, Some(&discovery)),
+                expected,
+                "{preference:?}"
             );
         }
-
-        let https_matching = EnvironmentDiscovery {
-            environment_id: "env-2".to_owned(),
-            binary_protocol_version: Some(3),
-            quic: Some(conn_proto::QuicEndpointInfo {
-                port: 443,
-                cert_sha256: "a".repeat(64),
-                alpn: "conn-v3".to_owned(),
-            }),
-        };
+        discovery.quic = None;
         assert!(
-            should_try_quic(
-                ProtocolPreference::Auto,
-                &https_default_port,
-                Some(&https_matching),
-            ),
-            "known default port 443 matching quic.port must try QUIC"
+            !should_try_quic(ProtocolPreference::Auto, Some(&discovery)),
+            "no advertised QUIC endpoint"
         );
+        assert!(
+            !should_try_quic(ProtocolPreference::Auto, None),
+            "no descriptor"
+        );
+    }
+
+    fn quic_info() -> conn_proto::QuicEndpointInfo {
+        conn_proto::QuicEndpointInfo {
+            port: 3773,
+            cert_sha256: "a".repeat(64),
+            alpn: "conn-v3".to_owned(),
+        }
+    }
+
+    /// Only `1012` reconnects at once (and forgets the negative UDP hint), and only `1008` with the
+    /// exact reason withdraws access.
+    #[test]
+    fn a_quic_close_maps_to_restart_revocation_or_an_ordinary_disconnect() {
+        #[derive(Debug, PartialEq)]
+        enum Want {
+            Restart,
+            Revoked,
+            Ordinary,
+        }
+        let closed = |code: u32, reason: &'static str| {
+            Some(quinn::ConnectionError::ApplicationClosed(
+                quinn::ApplicationClose {
+                    error_code: code.into(),
+                    reason: reason.into(),
+                },
+            ))
+        };
+        for (reason, want) in [
+            (closed(1012, "service restart"), Want::Restart),
+            (closed(1008, "access revoked"), Want::Revoked),
+            (closed(1008, "invalid credential"), Want::Ordinary),
+            (closed(1008, "access revoked."), Want::Ordinary),
+            (closed(1008, ""), Want::Ordinary),
+            (closed(1000, "access revoked"), Want::Ordinary),
+            (closed(1011, "service restart"), Want::Ordinary),
+            (Some(quinn::ConnectionError::TimedOut), Want::Ordinary),
+            (Some(quinn::ConnectionError::Reset), Want::Ordinary),
+            (None, Want::Ordinary),
+        ] {
+            let mut state = state();
+            let base = state.config.http_base_url.clone();
+            state.udp_negative_hint = Some(UdpNegativeHint::new(&base, &quic_info()));
+            let outcome = quic_close_outcome(&mut state, reason.as_ref(), "lost".to_owned());
+            let got = match outcome {
+                SessionOutcome::ReconnectNow => Want::Restart,
+                SessionOutcome::Disconnected(_) if state.access_revoked => Want::Revoked,
+                SessionOutcome::Disconnected(error) => {
+                    assert_eq!(error, "lost", "{reason:?} keeps the original error");
+                    Want::Ordinary
+                }
+                SessionOutcome::Paused(_) | SessionOutcome::Closed => {
+                    panic!("{reason:?} neither pauses nor closes the client")
+                }
+            };
+            assert_eq!(got, want, "{reason:?}");
+            assert_eq!(
+                state.udp_negative_hint.is_none(),
+                want == Want::Restart,
+                "{reason:?}: only a restart clears the negative UDP hint"
+            );
+        }
     }
 }

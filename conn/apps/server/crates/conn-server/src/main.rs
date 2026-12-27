@@ -5,7 +5,7 @@ use conn_provider_claude::{ClaudeConfig, ClaudeProvider, HelperCommand};
 use conn_server::serve::{ServeOptions, serve_with_instances};
 
 fn main() -> ExitCode {
-    // T3's binMain dispatches the bridge before loading the server CLI.
+    // Upstream's binMain dispatches the bridge before loading the server CLI.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("acp-mcp-bridge")) {
         std::process::exit(conn_server::acp_mcp_bridge::main());
     }
@@ -15,6 +15,17 @@ fn main() -> ExitCode {
             .map(|s| s.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         std::process::exit(conn_server::cli::acp_mcp_call(&args));
+    }
+    // The command `device_open` gives an agent.
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(conn_devices::command::SUBCOMMAND))
+    {
+        let args: Vec<String> = std::env::args_os()
+            .skip(2)
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let credential = std::env::var(conn_provider::DEVICE_CREDENTIAL_ENV).ok();
+        std::process::exit(conn_devices::command::main(&args, credential.as_deref()));
     }
     // Antigravity's `PreInvocation` hook: ends a goal turn that waits for delegated work.
     if std::env::args_os().nth(1).as_deref()
@@ -459,14 +470,14 @@ fn run_server() {
     let mut claude = ClaudeConfig {
         // `conn-files` stores attachments here; the CLI may read them.
         attachments_dir: Some(options.state_dir.join("attachments")),
-        // T3 runs its Claude status probe in its state folder.
+        // Upstream runs its Claude status probe in its state folder.
         status_cwd: Some(options.state_dir.clone()),
         // Checks turn the probe off, so they never run this machine's `claude`.
         status_probe: std::env::var_os("CONN_CLAUDE_STATUS_PROBE").is_none_or(|v| v != "off"),
         model_manifest: options.model_manifest.clone(),
         // The engine closes idle sessions (`--session-idle-timeout`), one rule for all.
         idle_timeout: None,
-        // T3's text after the runtime instructions when the session has `conn`.
+        // Upstream's text after the runtime instructions when the session has `conn`.
         mcp_instructions: Some(format!(
             "{}{}",
             conn_mcp::AGENT_INSTRUCTIONS,
@@ -483,7 +494,7 @@ fn run_server() {
         attachments_dir: Some(options.state_dir.join("attachments")),
         // Checks turn the probe off, so they never run this machine's `codex`.
         status_probe: std::env::var_os("CONN_CODEX_STATUS_PROBE").is_none_or(|v| v != "off"),
-        // T3 probes Codex in the server's working folder (`process.cwd()`).
+        // Upstream probes Codex in the server's working folder (`process.cwd()`).
         status_cwd: std::env::current_dir().ok(),
         model_manifest: options.model_manifest.clone(),
         ..Default::default()

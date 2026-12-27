@@ -1,4 +1,4 @@
-// Shared DetailView props for the mobile tests: a PR whose capabilities allow every Station extra,
+// Shared DetailView props for the mobile tests: a PR whose capabilities allow every Conn Server extra,
 // so a hidden control is hidden by the transport, not by the PR.
 import type { DetailView } from "../src/components/DetailView";
 import type { PullRequestDetail } from "../src/types";
@@ -56,7 +56,7 @@ export function detailFixture(): PullRequestDetail {
 
 export function detailProps(
   activeTab: "description" | "checks" | "timeline" | "code",
-  extra: { stationExtras?: boolean; canSendPrompt?: boolean } = {},
+  extra: { connServerExtras?: boolean; canSendPrompt?: boolean } = {},
 ): Parameters<typeof DetailView>[0] {
   const noop = () => {};
   const asyncNoop = async () => {};

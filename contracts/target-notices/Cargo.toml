@@ -1,6 +1,6 @@
 [package]
 name = "orbit-target-notices"
-description = "The Orbit Gateway's Conn managed target notice wire (TARGET_NOTICES over NATS), as served by hardimpactdev/orbit-php at 47c0ccc0."
+description = "The Orbit Hub's Conn managed target notice wire (TARGET_NOTICES over NATS), as served by hardimpactdev/orbit-php at 47c0ccc0."
 version = "0.1.0"
 edition = "2024"
 # The source crate's minimum (orbit-nats 0.1.0); edition 2024 needs 1.85.

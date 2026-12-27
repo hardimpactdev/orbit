@@ -489,7 +489,7 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn a_fresh_gateway_answers_every_auth_route_without_a_write_or_an_operation(
+    async fn a_fresh_hub_answers_every_auth_route_without_a_write_or_an_operation(
         app: Application,
     ) {
         let s = state(&app).await;
@@ -591,3 +591,7 @@ mod tests {
         assert_eq!(operation_count().await, 0);
     }
 }
+
+#[cfg(test)]
+#[path = "github_oauth_tests.rs"]
+mod route_tests;

@@ -26,9 +26,7 @@ use tokio_rustls::{
 };
 
 use crate::{
-    api::tests::{
-        GatewayRequests, SERVING_IP, SERVING_NODE, assert_operations_hold_none_of, state,
-    },
+    api::tests::{HubRequests, SERVING_IP, SERVING_NODE, assert_operations_hold_none_of, state},
     bus::{Bus, fake::Agent},
     db,
     private_https::serve_https_with_certificate_pending,
@@ -434,7 +432,7 @@ fn testing_exporters() -> Application {
                 rpc::kind::DOCKER_PROCESS_STATE
                     if cadvisor && cadvisor_starts.load(Ordering::Relaxed) == 1 =>
                 {
-                    // The initial container stops on the node without a Gateway Process action.
+                    // The initial container stops on the node without a Hub Process action.
                     Ok(json!("exited"))
                 }
                 rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
@@ -946,7 +944,7 @@ async fn stored_password() -> String {
 }
 
 #[laravel::test(app = testing)]
-async fn metrics_grafana_authorization_requires_a_registered_peer_with_gateway_access(
+async fn metrics_grafana_authorization_requires_a_registered_peer_with_hub_access(
     app: Application,
 ) {
     let now = Utc::now();

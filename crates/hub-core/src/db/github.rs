@@ -1,4 +1,4 @@
-//! The Gateway's GitHub App (Orbit's `GitHubAppStore`): one App with its encrypted private key and webhook secret,
+//! The Hub's GitHub App (Orbit's `GitHubAppStore`): one App with its encrypted private key and webhook secret,
 //! the last installation list read from GitHub, and at most one pending registration.
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
@@ -159,7 +159,7 @@ fn app_row(r: &Row) -> Result<App> {
     })
 }
 
-/// The App, when the Gateway has one.
+/// The App, when the Hub has one.
 pub async fn app() -> Result<Option<App>> {
     sql(APP_COLUMNS)?
         .select_one()
@@ -227,7 +227,7 @@ async fn wake_webhook_workers() -> Result<()> {
     .await
 }
 
-/// Stores the App and drops any pending registration. Answers false when the Gateway already has an App.
+/// Stores the App and drops any pending registration. Answers false when the Hub already has an App.
 pub async fn insert_app(
     identity: &Identity,
     private_key: &str,
@@ -396,7 +396,7 @@ pub async fn record_delivery(
     .await
 }
 
-/// Stores an installation list read for App `app_id`. A list read for an App the Gateway no longer has is dropped.
+/// Stores an installation list read for App `app_id`. A list read for an App the Hub no longer has is dropped.
 pub async fn observe(
     app_id: i64,
     installations: &[Installation],
@@ -463,7 +463,7 @@ pub async fn begin_registration(r: &Registration) -> Result<()> {
 }
 
 /// Consumes the registration whose state hashes to `state_hash` and has not expired at `now`, once. Answers it, or
-/// None when no such registration is pending or the Gateway already has an App.
+/// None when no such registration is pending or the Hub already has an App.
 pub async fn take_registration(
     state_hash: &str,
     now: DateTime<Utc>,

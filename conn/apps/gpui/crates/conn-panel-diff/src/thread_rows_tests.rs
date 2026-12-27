@@ -16,7 +16,7 @@ use futures::channel::oneshot;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
 use crate::review_threads::{
-    CurrentRevision, PullRequestThreadsLoader, PullRequestThreadsStation, ReviewThreadError,
+    CurrentRevision, PullRequestThreadsConnServer, PullRequestThreadsLoader, ReviewThreadError,
     ReviewThreadFuture, ThreadsLoad,
 };
 use crate::{DiffPanel, PullRequestContentsLoader, PullRequestDiffError, PullRequestDiffSource};
@@ -114,7 +114,7 @@ fn mixed_threads() -> Vec<PullRequestReviewThread> {
     ]
 }
 
-/// A Station answering from queues. Writes wait for `gate` while one is set.
+/// A Conn Server answering from queues. Writes wait for `gate` while one is set.
 #[derive(Default)]
 struct Fake {
     /// Head SHAs `pullRequests.detail` answers in turn; the last repeats.
@@ -146,9 +146,9 @@ impl Fake {
     }
 }
 
-struct FakeStation(Rc<Fake>);
+struct FakeConnServer(Rc<Fake>);
 
-impl PullRequestThreadsStation for FakeStation {
+impl PullRequestThreadsConnServer for FakeConnServer {
     fn revision(&self, input: PullRequestRef) -> ReviewThreadFuture<CurrentRevision> {
         assert_eq!(input.allow_stale, Some(false));
         self.0.calls.borrow_mut().push("detail");
@@ -225,7 +225,7 @@ fn open(
     let fake = Rc::new(Fake::default());
     fake.activities.borrow_mut().extend(activities);
     let panel = cx.new(|_| DiffPanel::new(tokens(), None));
-    let loader = PullRequestThreadsLoader::new(FakeStation(Rc::clone(&fake)));
+    let loader = PullRequestThreadsLoader::new(FakeConnServer(Rc::clone(&fake)));
     panel.update(cx, |panel, cx| {
         panel.set_active(true, cx);
         panel
@@ -684,7 +684,7 @@ fn thread_cards_render_with_their_reply_field_in_both_views(cx: &mut TestAppCont
         })
         .expect("test window opens")
     });
-    let loader = PullRequestThreadsLoader::new(FakeStation(Rc::clone(&fake)));
+    let loader = PullRequestThreadsLoader::new(FakeConnServer(Rc::clone(&fake)));
     panel.update(cx, |panel, cx| {
         panel.set_active(true, cx);
         panel

@@ -1,6 +1,6 @@
 //! The service's log lines on stderr (`~/Library/Logs/orbit-remote-control.log` under launchd):
 //! `<UTC time to the millisecond> pid=<pid> <message>`, the same prefix the helper's
-//! `orbit-remote-control-helper.log` and Commander's `handover.log` use, so one lag or drop can be
+//! `orbit-remote-control-helper.log` and Conn's `handover.log` use, so one lag or drop can be
 //! lined up across all three.
 //!
 //! Never log tokens, keycodes, typed text or clipboard contents.

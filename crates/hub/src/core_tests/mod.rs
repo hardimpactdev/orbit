@@ -1,4 +1,4 @@
-//! Gateway integration tests that combine core transport and resource routing.
+//! Hub integration tests that combine core transport and resource routing.
 
 mod core_encrypted_columns;
 mod core_nats_config;

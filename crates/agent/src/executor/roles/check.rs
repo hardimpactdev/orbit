@@ -672,7 +672,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
             version,
             archive,
         } => orbit_agent::provider_cli::installed(Path::new(root), *cli, version, &archive.sha256),
-        Step::RuntimeStation { root, id, .. } => {
+        Step::RuntimeConnServer { root, id, .. } => {
             super::runtime::conn_server_installed(Path::new(root), id)
         }
         // The plan digest covers the config and binary; the broker must still run.
@@ -686,7 +686,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         Step::OsRelease { .. }
         | Step::DisableStockUnit { .. }
         | Step::Fetch { .. }
-        | Step::FetchStation { .. }
+        | Step::FetchConnServer { .. }
         | Step::RuntimeRelease { .. }
         | Step::RuntimeTool(_)
         | Step::CaddyBinary { .. }

@@ -1,4 +1,4 @@
-//! Gateway databases resource handlers and jobs.
+//! Hub databases resource handlers and jobs.
 
 #![cfg_attr(
     not(test),

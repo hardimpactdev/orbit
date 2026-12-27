@@ -1,6 +1,6 @@
 //! Every operation of the release 2214 list is generated, defined in Rust
 //! (`contract`) or marked unsupported, generated operations build requests and decode the
-//! Gateway's answers, and the Rust definitions Conn adopted decode the shared session fixture.
+//! Hub's answers, and the Rust definitions Conn adopted decode the shared session fixture.
 
 use conn_hub_api::contract;
 use conn_hub_api::ops::{
@@ -9,7 +9,7 @@ use conn_hub_api::ops::{
     OPERATION_IDS, OperationCancel, ProjectList, RealtimeAuth, RealtimeShow,
     RemoteControlNodeToken, RemoteControlToken, TaskInsights, UNSUPPORTED_OPERATION_IDS,
 };
-use conn_hub_api::{AuthKind, DecodeError, GatewayOperation, Method, types};
+use conn_hub_api::{AuthKind, DecodeError, HubOperation, Method, types};
 use orbit_hub_shared_operations::{
     ErrorCode, OperationStatus, Reply, conn_environment_session as session, conn_me,
     instance_wake as wake, operation_show as show,
@@ -62,7 +62,7 @@ fn bytes(value: &Value) -> Vec<u8> {
 /// Written without naming fields, so it compiles whatever types the generator produced.
 fn round_trip<O>(status: u16, answer: &Value) -> Result<Value, DecodeError>
 where
-    O: GatewayOperation,
+    O: HubOperation,
     O::Success: Serialize,
 {
     let decoded = O::decode_success(status, &bytes(answer))?;
@@ -318,7 +318,7 @@ fn builds_requests() {
 
 #[test]
 fn every_route_authenticates_the_wireguard_peer() {
-    // Orbit's document declares no bearer scheme for these routes. Permissions are the Gateway's.
+    // Orbit's document declares no bearer scheme for these routes. Permissions are the Hub's.
     for auth in [
         contract::auth(&conn_me::OPERATION),
         contract::auth(&wake::OPERATION),

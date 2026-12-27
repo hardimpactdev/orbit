@@ -1,7 +1,7 @@
 //! Cmd-hover and Cmd-click definitions on a revision-bound pull request diff.
 //!
 //! A pull request diff has no checkout of its own: it is read from the provider at an exact
-//! `(baseSha, headSha)` pair. A definition can only come from a thread checkout on Station, so
+//! `(baseSha, headSha)` pair. A definition can only come from a thread checkout on Conn Server, so
 //! a lookup here:
 //!
 //! - maps the pointed row to its own side and line with
@@ -12,10 +12,10 @@
 //! - picks the one authorized candidate thread of the source's environment whose project is
 //!   bound to the source's repository. No candidate, or more than one, refuses: nothing falls
 //!   back to another thread, and nothing provisions a checkout or wakes an instance;
-//! - asks Station through [`Connection::first_source_definition`] with `expectedHeadSha` set
+//! - asks Conn Server through [`Connection::first_source_definition`] with `expectedHeadSha` set
 //!   to the side's commit and `expectedLine` set to the row's text. `conn-client` keeps the
-//!   targets only when Station attests that exact `HEAD` (`verifiedHeadSha`), so an older
-//!   Station, or a checkout at another commit, answers with no target and the lookup refuses.
+//!   targets only when Conn Server attests that exact `HEAD` (`verifiedHeadSha`), so an older
+//!   Conn Server, or a checkout at another commit, answers with no target and the lookup refuses.
 
 use std::fmt;
 use std::future::Future;
@@ -36,7 +36,7 @@ use crate::pull_request::PullRequestDiffSource;
 
 /// A thread the shell may resolve definitions in, with its project's repository identity.
 ///
-/// The caller lists only threads it is authorized to use on the source environment's Station
+/// The caller lists only threads it is authorized to use on the source environment's Conn Server
 /// connection. The panel never adds one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DefinitionCandidate {
@@ -87,7 +87,7 @@ pub enum DefinitionRefusal {
     NoCandidate,
     /// More than one thread could answer; none is chosen.
     Ambiguous,
-    /// Station found nothing, or did not attest the side's exact commit.
+    /// Conn Server found nothing, or did not attest the side's exact commit.
     NoMatch,
 }
 
@@ -165,7 +165,7 @@ pub fn identifier_at(text: &str, index: usize) -> Option<(std::ops::Range<usize>
     Some((start..end, u32::try_from(start_utf16).ok()?))
 }
 
-/// A lookup ready to send: the chosen thread, the symbol and Station's request.
+/// A lookup ready to send: the chosen thread, the symbol and Conn Server's request.
 #[derive(Clone, Debug)]
 pub struct DefinitionProbe {
     pub thread_id: String,
@@ -277,10 +277,10 @@ impl fmt::Debug for PullRequestDefinitionLookup {
 }
 
 impl PullRequestDefinitionLookup {
-    /// Looks up through the authorized environment's Station connection. `conn-client` keeps
-    /// targets only when Station attests the request's `expectedHeadSha`.
+    /// Looks up through the authorized environment's Conn Server connection. `conn-client` keeps
+    /// targets only when Conn Server attests the request's `expectedHeadSha`.
     #[must_use]
-    pub fn station(connection: Connection) -> Self {
+    pub fn conn_server(connection: Connection) -> Self {
         Self::new(move |request, hover| {
             let connection = connection.clone();
             Box::pin(async move {

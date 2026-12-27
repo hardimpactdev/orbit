@@ -193,7 +193,7 @@ async fn recovers_verified_commit_into_normal_check_and_independent_review_witho
         .unwrap();
 
     // Hold call #2 (`tasks.check`) until `interactive_finish` finishes `record_check`, matching the
-    // real Gateway where the task lock prevents `check_finished` from racing `record_check`.
+    // real Hub where the task lock prevents `check_finished` from racing `record_check`.
     let check_gate = Arc::new(Notify::new());
     {
         let mut gates = fake.check_gates.lock().unwrap();
@@ -896,7 +896,7 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
         .insert(pending_request_id.to_string(), delivery_receipt_file(HEAD));
     let input = recovery_input(HEAD, pending_request_id);
 
-    // The node fails immediately. As in the Gateway, check_finished must wait for
+    // The node fails immediately. As in the Hub, check_finished must wait for
     // Finish to record and return the operation ID before it can clear that ID.
     let settlement = Arc::new(tokio::sync::Barrier::new(2));
     fake.task_lock_barriers

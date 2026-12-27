@@ -1,6 +1,6 @@
 //! JSON with object keys in insertion order, for the frames we write to an agent.
 //!
-//! The workspace's `serde_json` sorts object keys (no `preserve_order`), while the T3 server
+//! The workspace's `serde_json` sorts object keys (no `preserve_order`), while the upstream server
 //! writes them in the order its code builds them. The agent sees those bytes, so every frame
 //! we send is built from [`J`], which keeps the order. Values that came from the agent and go
 //! back unchanged stay a plain [`Value`] inside it.
@@ -20,7 +20,7 @@ impl J {
         Self::V(Value::String(text.into()))
     }
 
-    /// Appends a field; the builder style keeps call sites in T3's order.
+    /// Appends a field; the builder style keeps call sites in upstream's order.
     pub(crate) fn with(mut self, key: &str, value: impl Into<J>) -> Self {
         if let Self::Obj(fields) = &mut self {
             fields.push((key.to_owned(), value.into()));

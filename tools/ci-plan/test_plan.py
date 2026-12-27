@@ -164,8 +164,7 @@ class PlannerTests(unittest.TestCase):
         nightly.mkdir(parents=True)
         (nightly / "main.rs").write_text('const RECIPE: &str = include_str!("recipe.json");\n')
         for changed in ({"crates/core-yaml/src/bin/nightly/main.rs"}, {"crates/core-yaml/src/bin/nightly/recipe.json"},
-                        {"crates/core-yaml/src/bin/nightly/new_module.rs"},
-                        {"crates/core-yaml/src/bin/provider-releases/feeds.rs"}):
+                        {"crates/core-yaml/src/bin/nightly/new_module.rs"}):
             with self.subTest(changed=changed):
                 result = plan(workspace, None, changed)
                 self.assertEqual((result.packages, result.releases, result.nightly), ([], [], True))
@@ -269,25 +268,20 @@ class PlannerTests(unittest.TestCase):
         result = plan(self.workspace, None, {"dev/fanout/proof.sh"})
         self.assertTrue(result.proof)
         self.assertEqual(result.packages, [PROOF])
-        result = plan(self.workspace, None, {"swamp/proof/hub/status.cases.yaml"})
-        self.assertTrue(result.swamp)
-        self.assertEqual(result.packages, [])
-        self.assertEqual(result.releases, [])
-        result = plan(self.workspace, None, {"docs/openapi.json"})
-        self.assertTrue(result.swamp)
-        # The fixtures the Swamp steps load from outside swamp/. The Agent's own is a test file: it releases nothing.
+        # A fixture of the live proofs reaches no crate. The Agent's own is a test file: it releases nothing.
         result = plan(self.workspace, None, {"proofs/fixtures/php-bridge/laravel-app/composer.lock"})
-        self.assertEqual((result.swamp, result.packages, result.releases), (True, [], []))
+        self.assertEqual((result.packages, result.releases, result.docs), ([], [], False))
+        # The chart check reads which charts the proofs name.
+        result = plan(self.workspace, None, {"proofs/run.ts"})
+        self.assertEqual((result.packages, result.releases, result.docs), ([], [], True))
         result = plan(self.workspace, None, {"crates/agent/tests/fixtures/rollout_conn_server.py"})
-        self.assertTrue(result.swamp)
         self.assertIn("orbit-agent", result.packages)
         self.assertEqual(result.releases, [])
-        self.assertFalse(plan(self.workspace, None, {"proofs/world.ts"}).swamp)
 
     def test_full_runs_every_orbit_check_without_releasing(self):
         result = plan(self.workspace, None, set(), full=True)
         self.assertEqual(set(result.packages), NAMES.keys() - {PROOF})
-        self.assertTrue(result.docs and result.swamp)
+        self.assertTrue(result.docs)
         self.assertEqual(result.releases, [])
 
     def test_contract_checkers_and_crates_release_nothing(self):
@@ -297,15 +291,14 @@ class PlannerTests(unittest.TestCase):
                 result = plan(self.workspace, None, {path})
                 self.assertEqual(result.packages, [])
                 self.assertEqual(result.releases, [])
-                self.assertTrue(result.swamp)
 
     def test_the_typescript_contract_plans_no_orbit_check(self):
         for path in ("contracts/typescript/src/bridge.ts", "contracts/typescript/README.md"):
             with self.subTest(path):
                 result = plan(self.workspace, None, {path})
-                self.assertEqual((result.packages, result.releases, result.swamp, result.docs), ([], [], False, False))
+                self.assertEqual((result.packages, result.releases, result.docs), ([], [], False))
 
-    def test_contract_prose_plans_swamp_only(self):
+    def test_contract_prose_plans_no_orbit_check(self):
         # orbit-hub-shared-operations is a root member under contracts/; its provenance tests and
         # releases nothing, as the contracts README does not.
         crate = self.root / "head/contracts/hub-shared-operations"
@@ -317,7 +310,6 @@ class PlannerTests(unittest.TestCase):
             with self.subTest(path):
                 result = plan(self.workspace, None, {path})
                 self.assertEqual((result.packages, result.releases, result.docs), ([], [], False))
-                self.assertTrue(result.swamp)
         result = plan(self.workspace, None, {"contracts/hub-shared-operations/src/lib.rs"})
         self.assertIn("orbit-hub", result.releases)
 
@@ -402,7 +394,7 @@ class PlannerTests(unittest.TestCase):
                 self.assertTrue(out["agent_changed"])
                 self.assertTrue(out["macos_agent"])
                 self.assertIn("orbit-agent", out["nats_packages"])
-                self.assertFalse(out["gateway_changed"])
+                self.assertFalse(out["hub_changed"])
                 selected = set(out["selected"].strip("[]").replace('"', "").split(","))
                 self.assertTrue({"rust", "nats", "macos-agent"} <= selected)
 
@@ -420,7 +412,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual((res_other.packages, res_other.releases), ([], []))
 
     def dns_workspace(self, folder):
-        """The real shape: orbit-vpn-zone reaches the Gateway, the agent and orbit-dns, which links nothing else."""
+        """The real shape: orbit-vpn-zone reaches the Hub, the agent and orbit-dns, which links nothing else."""
         from unittest.mock import patch
         with patch.dict(NAMES, {"orbit-dns": "crates/dns", "orbit-vpn-zone": "crates/vpn-zone"}), \
                 patch.dict(EDGES, {
@@ -445,7 +437,7 @@ class PlannerTests(unittest.TestCase):
                 self.assertEqual(result.releases, releases)
                 self.assertEqual(out["dns_changed"], "orbit-dns" in releases)
                 self.assertEqual(out["agent_changed"], "orbit-agent" in releases)
-                self.assertEqual(out["gateway_changed"], "orbit-hub" in releases)
+                self.assertEqual(out["hub_changed"], "orbit-hub" in releases)
                 self.assertNotIn("orbit-dns", out["nats_packages"].split())
                 if path.startswith("crates/dns/"):
                     self.assertEqual(result.packages, ["orbit-dns"])
@@ -481,7 +473,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(changed_paths(repo, "HEAD^"), {"old file", "new file", "gone"})
 
     def test_rust_and_nats_shards_cover_every_package_and_doctest_without_gaps(self):
-        # Full workspace: gateway splits 4-way with only gateway-1 saving cache; agent, ext & crates separate.
+        # Full workspace: the Hub splits 4-way with only hub-1 saving cache; agent, ext & crates separate.
         pkgs = [
             "orbit-agent", "orbit-firewall", "orbit-ext-tasks", "orbit-hub",
             "orbit-hub-core", "orbit-new-crate",
@@ -490,14 +482,14 @@ class PlannerTests(unittest.TestCase):
         shards = rust_shards(pkgs, docs, nightly=True)
         self.assertEqual(
             [s["id"] for s in shards],
-            ["gateway-1", "gateway-2", "gateway-3", "gateway-4", "agent", "ext", "crates"],
+            ["hub-1", "hub-2", "hub-3", "hub-4", "agent", "ext", "crates"],
         )
         by_id = {s["id"]: s for s in shards}
         for idx in range(1, 5):
-            shard = by_id[f"gateway-{idx}"]
+            shard = by_id[f"hub-{idx}"]
             self.assertEqual(shard["partition"], f"hash:{idx}/4")
             self.assertEqual(shard["save_cache"], idx == 1)
-            self.assertEqual(shard["cache_key"], "gateway")
+            self.assertEqual(shard["cache_key"], "hub")
             self.assertEqual(shard["doctests"], "orbit-hub" if idx == 1 else "")
         self.assertEqual(by_id["agent"]["packages"], "orbit-agent orbit-firewall")
         self.assertEqual(by_id["ext"]["packages"], "orbit-ext-tasks")
@@ -548,15 +540,15 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(sharded, declared)
         self.assertEqual(rust_shards([], [], nightly=False), [])
 
-        # NATS splits into core, agent-bin, and gateway-bin, emitting only non-empty shards.
+        # NATS splits into core, agent-bin, and hub-bin, emitting only non-empty shards.
         n_full = nats_shards(["orbit-agent", "orbit-hub", "orbit-hub-core", "orbit-hub-projects", "other"])
         self.assertEqual(n_full, [
             {"id": "core", "packages": "orbit-hub-core orbit-hub-projects"},
             {"id": "agent-bin", "packages": "orbit-agent"},
-            {"id": "gateway-bin", "packages": "orbit-hub"},
+            {"id": "hub-bin", "packages": "orbit-hub"},
         ])
         self.assertEqual(nats_shards(["orbit-agent"]), [{"id": "agent-bin", "packages": "orbit-agent"}])
-        self.assertEqual(nats_shards(["orbit-hub"]), [{"id": "gateway-bin", "packages": "orbit-hub"}])
+        self.assertEqual(nats_shards(["orbit-hub"]), [{"id": "hub-bin", "packages": "orbit-hub"}])
         self.assertEqual(nats_shards(["orbit-hub-core"]), [{"id": "core", "packages": "orbit-hub-core"}])
         self.assertEqual(nats_shards(["orbit-new-crate"]), [])
 

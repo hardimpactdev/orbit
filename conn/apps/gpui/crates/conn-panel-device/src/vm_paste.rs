@@ -14,6 +14,8 @@ use std::collections::VecDeque;
 
 /// The VM's answer to a `set_clipboard` that it could not write.
 pub(super) const CLIPBOARD_WRITE_ERRORS: [&str; 2] = ["clipboard_failed", "clipboard_too_large"];
+/// The server's answer to a `get_clipboard` it turned away because too many still wait.
+pub(super) const CLIPBOARD_READ_REFUSED: &str = "clipboard_busy";
 
 /// How a paste's V goes out once its write is acknowledged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

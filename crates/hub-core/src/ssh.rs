@@ -1,4 +1,4 @@
-//! The Gateway's SSH transport: one pinned, key-only session to a node.
+//! The Hub's SSH transport: one pinned, key-only session to a node.
 //!
 //! Ported from the old Gateway's `families/node_tool/control_ssh.rs` (branch `feat/gateway-rust-migration`): the endpoint
 //! rules, the host key check against a pinned SHA256 fingerprint, `ssh-keyscan`, the identity file rules, the `ssh`
@@ -34,7 +34,7 @@ use tokio::{
 pub enum Payload<'a> {
     /// The bytes of a local file.
     File(&'a Path),
-    /// Bytes the Gateway holds, such as a secret. They never reach a command line or the session's output.
+    /// Bytes the Hub holds, such as a secret. They never reach a command line or the session's output.
     Bytes(&'a [u8]),
 }
 
@@ -182,7 +182,7 @@ pub async fn scan(
     Err(last.unwrap_or_else(|| format!("no ed25519 host key from {}", endpoint.host)))
 }
 
-/// A private key the Gateway holds, named in its config. A request names it; it never carries one.
+/// A private key the Hub holds, named in its config. A request names it; it never carries one.
 #[derive(Debug, Clone)]
 pub struct Identity {
     path: PathBuf,

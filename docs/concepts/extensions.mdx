@@ -1,13 +1,13 @@
 ---
 title: "Extensions"
-description: "Optional Gateway features controlled by one runtime switch, with declared dependencies, enable checks, and Gateway-only gating."
+description: "Optional Hub features controlled by one runtime switch, with declared dependencies, enable checks, and Hub-only gating."
 ---
 
-An **extension** is an optional Gateway feature controlled by a single runtime switch. The Gateway stores every switch and enforces it for every client over both the HTTP API and MCP.
+An **extension** is an optional Hub feature controlled by a single runtime switch. The Hub stores every switch and enforces it for every client over both the HTTP API and MCP.
 
 ## The switch
 
-Each registered extension has one switch in the Gateway. Every new install starts with all extensions off.
+Each registered extension has one switch in the Hub. Every new install starts with all extensions off.
 
 | Endpoint | MCP tool | Purpose |
 | --- | --- | --- |
@@ -28,7 +28,7 @@ An extension may declare other extensions that must be enabled before it:
 
 An extension may declare an **enable check** and a **disable hook**:
 
-- **Enable check:** Runs before the switch flips on, while the switch is still off. If the check refuses, the Gateway returns the check's HTTP status and error code, and the switch stays off. Because repeating `extension:enable` runs the check again, enable checks must be quick and repeatable. Setup that allocates or configures fleet resources belongs in the extension's own setup operation, not in the switch.
+- **Enable check:** Runs before the switch flips on, while the switch is still off. If the check refuses, the Hub returns the check's HTTP status and error code, and the switch stays off. Because repeating `extension:enable` runs the check again, enable checks must be quick and repeatable. Setup that allocates or configures fleet resources belongs in the extension's own setup operation, not in the switch.
 - **Disable hook:** Runs after the switch turns off, inside the same database transaction, and must be safe to repeat.
 
 ## What disabling does and does not do
@@ -48,23 +48,23 @@ The switch only exposes or hides a feature; it never alters schemas or destroys 
 
 ## Key rotation while disabled
 
-An extension declares its encrypted columns through `Extension::encrypted_tables()` (covering both encrypted text and JSON columns) and `rotate_keys()`. When the Gateway rotates `APP_KEY`, it re-encrypts every registered extension's secrets inside the same database transaction—including extensions whose switch is currently off—so disabling an extension never leaves stale ciphertext behind.
+An extension declares its encrypted columns through `Extension::encrypted_tables()` (covering both encrypted text and JSON columns) and `rotate_keys()`. When the Hub rotates `APP_KEY`, it re-encrypts every registered extension's secrets inside the same database transaction—including extensions whose switch is currently off—so disabling an extension never leaves stale ciphertext behind.
 
 ## Extension trait, typed Host, and workloads
 
 Every extension implements the unified `Extension` trait and talks to core through a typed `Host` interface:
 
 - **Trait hooks:** extensions declare schema `migrations()`, `Refusal.details`, enable checks, disable hooks, extension-owned `Project` settings with a `destroying_project` cleanup hook, and `encrypted_tables()` / `rotate_keys()`.
-- **Typed `Host`:** provides typed access to the Gateway database, NATS, nodes, Projects, Instances, Processes, Routes, Operations, Locks, WireGuard `Caller` identity, and post-commit live event publishing (`publish_live` through the realtime outbox).
-- **Workloads as Docker Processes:** extension workloads run as managed Docker [Processes](/concepts/processes), never as core node roles. The Gateway boundary test fails the build if core node roles list extension workload names.
+- **Typed `Host`:** provides typed access to the Hub database, NATS, nodes, Projects, Instances, Processes, Routes, Operations, Locks, WireGuard `Caller` identity, and post-commit live event publishing (`publish_live` through the realtime outbox).
+- **Workloads as Docker Processes:** extension workloads run as managed Docker [Processes](/concepts/processes), never as core node roles. The Hub boundary test fails the build if core node roles list extension workload names.
 
-## The Gateway is the only gate
+## The Hub is the only gate
 
-The Gateway is the sole authority for extension switches. Node agents (`orbit-agent`) never check whether an extension is enabled—they execute whatever orders the Gateway sends them.
+The Hub is the sole authority for extension switches. Node agents (`orbit-agent`) never check whether an extension is enabled—they execute whatever orders the Hub sends them.
 
 ## Code isolation
 
-Each extension lives in its own isolated crate and connects to the Gateway through a single registration line, enforced by a build test so core never depends on an extension. See [Extension boundary](/architecture#extension-boundary) for how the crate layout and test work.
+Each extension lives in its own isolated crate and connects to the Hub through a single registration line, enforced by a build test so core never depends on an extension. See [Extension boundary](/architecture#extension-boundary) for how the crate layout and test work.
 
 ## Next steps
 

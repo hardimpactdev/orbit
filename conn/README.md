@@ -24,4 +24,4 @@ The Conn `t3.json` supplies the project actions that installed Conn clients can 
 
 For provider maintenance, the [AI CLI provider guide](../.agents/skills/audit-ai-cli-providers/SKILL.md) explains how to turn new releases of Codex, Claude Code, the Claude Agent SDK, Grok, Antigravity, the AI Router and new models into one checked change, or to report on them only.
 
-Conn originated in T3 Code. The [MIT license](LICENSE) includes the original copyright notice.
+Conn originated in upstream. The [MIT license](LICENSE) includes the original copyright notice.

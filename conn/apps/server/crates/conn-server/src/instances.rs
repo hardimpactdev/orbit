@@ -1,4 +1,4 @@
-//! Provider instances built from the settings, as T3's `ProviderInstanceRegistry` builds them
+//! Provider instances built from the settings, as upstream's `ProviderInstanceRegistry` builds them
 //! (`ProviderInstanceRegistryHydration.ts`, `ProviderInstanceRegistry.ts`).
 //!
 //! - Every driver here has a default instance whose id is the driver kind (`claudeAgent`,
@@ -7,7 +7,7 @@
 //!   (`supportsMultipleInstances`), such as Orbit's `claudeLow` … `claudeMax`.
 //! - An entry that changes in any field gives a new provider for that id; a removed entry
 //!   drops its instance (a default instance goes back to its defaults). Sessions already open
-//!   keep the provider they opened with until they close, as in T3, where an open session
+//!   keep the provider they opened with until they close, as in upstream, where an open session
 //!   keeps its adapter and the instance is rebuilt for the next session.
 //!
 //! Additional test providers may be passed in as fixed instances.
@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 
 /// Builds one provider: instance id, driver, the `providerInstances[id]` entry (`None`: the
 /// default instance with no entry). `None` when the instance is not offered; Claude and
-/// Codex always offer theirs (a Codex whose binary is missing is listed with T3's error
+/// Codex always offer theirs (a Codex whose binary is missing is listed with upstream's error
 /// entry after its probe). It may read files: the caller runs it on a blocking thread.
 pub type Build = dyn Fn(&str, &str, Option<&Value>) -> Option<Arc<dyn Provider>> + Send + Sync;
 

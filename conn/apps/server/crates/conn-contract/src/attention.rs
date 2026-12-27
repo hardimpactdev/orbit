@@ -1,19 +1,19 @@
-//! The event a Conn Server reports to the Orbit Gateway when a thread needs the user, or no
+//! The event a Conn Server reports to the Orbit Hub when a thread needs the user, or no
 //! longer does (nckrtl/conn#229, section 1). Orbit sends the iOS push; the server only
-//! reports. The Gateway takes it at `POST /api/v1/conn/managed/attention` (container servers)
+//! reports. The Hub takes it at `POST /api/v1/conn/managed/attention` (container servers)
 //! or `POST /api/v1/conn/environments/{environment}/attention` (native servers), answers 200
 //! for a new or a repeated `event_id`, and 429 when the server must retry later.
 //!
 //! The thread title is the only content: no message text, prompt, tool argument or path.
 //!
 //! Conn Server no longer sends this event: attention push was removed in plan 227, phase
-//! 2D-3. [`ConnAttentionKind`] still names what the Station event stream (`orbit_events`)
+//! 2D-3. [`ConnAttentionKind`] still names what the Conn Server event stream (`orbit_events`)
 //! reports. The event types stay for the contract's history.
 
 use serde::{Deserialize, Serialize};
 
 /// The version of [`ConnAttentionEvent`]. A change to the body's shape raises it, and the
-/// Gateway route that takes the new shape changes with it.
+/// Hub route that takes the new shape changes with it.
 pub const CONN_ATTENTION_EVENT_VERSION: u32 = 1;
 
 /// The longest `thread_title`, in characters.
@@ -82,7 +82,7 @@ impl ConnAttentionEventType {
 /// The body of one attention call, version [`CONN_ATTENTION_EVENT_VERSION`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnAttentionEvent {
-    /// A ULID. The Gateway stores it with a unique index, so a repeat is a no-op.
+    /// A ULID. The Hub stores it with a unique index, so a repeat is a no-op.
     pub event_id: String,
     #[serde(rename = "type")]
     pub event_type: ConnAttentionEventType,
@@ -110,7 +110,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_body_has_the_gateway_contract_shape() {
+    fn the_body_has_the_hub_contract_shape() {
         let event = ConnAttentionEvent {
             event_id: "01JDZ0000000000000000000AA".into(),
             event_type: ConnAttentionEventType::Attention,

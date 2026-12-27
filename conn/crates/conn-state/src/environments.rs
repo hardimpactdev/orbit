@@ -1309,7 +1309,7 @@ mod tests {
         );
         linked.merge_into("nick", "nick", &mut primary, &origins);
 
-        // mini's short page read its last one: its count can no longer promise rows (Station
+        // mini's short page read its last one: its count can no longer promise rows (Conn Server
         // counts by Conn project, filed threads included), so only nick's 3 remain.
         assert_eq!(
             primary.unloaded_older_settled(None),

@@ -1,8 +1,8 @@
-# The agent Tool: the contract the Gateway needs
+# The agent Tool: the contract the Hub needs
 
 The agent side is built and proven (`crates/agent/src/executor/agent_install/`). Nick decided on 2026-12-07 that Orbit
 has no fleet family (no `fleet:rollout`, `fleet:reboot`, `fleet:conn-server:rollout` or `fleet:peer-dns`). The agent is
-a core Tool instead: `orbit-agent`, manager `agent`. Its desired version per node lives in the Gateway database. A
+a core Tool instead: `orbit-agent`, manager `agent`. Its desired version per node lives in the Hub database. A
 rollout converges one node, checks it, then converges the rest; the fast converge fans out.
 
 ## Actions
@@ -78,7 +78,7 @@ The heartbeat the agent puts on `$KV.<prefix>_presence.<node>` carries, besides 
 
 Older agents send none of these; the fields default to `null`.
 
-## What the Gateway does
+## What the Hub does
 
 - Record `desired_version` and the pin (`url`, `sha256`, `source`) of the agent Tool per node. Refuse removing or turning
   it off with `tool.core`; the agent refuses `tool.remove` too.
@@ -115,7 +115,7 @@ Older agents send none of these; the fields default to `null`.
 
 ## Proof (2026-12-07)
 
-A throwaway Ubuntu 26.04 VM on Beast ran `nats-server -js`, the Gateway from main and the agent under
+A throwaway Ubuntu 26.04 VM on Beast ran `nats-server -js`, the Hub from main and the agent under
 `orbit-agent.service`, with a runtime folder holding a stand-in PHP build and the tarballs served over HTTPS. The node was
 added through `POST /nodes`, and every action went through `POST /nodes/fleet-vm/actions` (Operation `node.action`, a
 JetStream order and receipt):
@@ -139,7 +139,7 @@ failure after removing the previous binary from the clone. The new link must sti
 
 Publish a signed apt repository, then fail its index refresh during a replacement. Verify that the source, keyring,
 preferences, and root-only login are restored. Converge Tools from that repository and from a working source. Verify the
-Gateway records the repository failure and the working Tool result. Move a Tool to another repository and then to the
+Hub records the repository failure and the working Tool result. Move a Tool to another repository and then to the
 default archive. Confirm that only packages still owned on the previous source retain their preferences.
 
 Compare the shared agent CLI Tool records and the binaries reported by the clone with these tested versions:

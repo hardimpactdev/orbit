@@ -58,7 +58,7 @@ final class TaskAgentPeek {
     @ObservationIgnored private var timeout: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored var makeSession: (SessionListener) throws -> ConnSession = { listener in
-        try ConnSession(gatewayUrl: CoreStore.taskGateway, cacheDirectory: nil, listener: listener)
+        try ConnSession(hubUrl: CoreStore.taskHub, cacheDirectory: nil, listener: listener)
     }
 
     var isPresented: Binding<Bool> {

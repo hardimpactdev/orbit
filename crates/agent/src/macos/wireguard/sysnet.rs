@@ -346,7 +346,7 @@ pub fn run_undo(sys: &dyn SysNet, undo: &[SysCommand]) {
 }
 
 /// Validates a gateway token from `route -n get`: plain IPv4/IPv6, or macOS scoped IPv6 link-local (`fe80::1%en0`).
-fn parse_gateway(raw: &str, ipv4: bool) -> Option<String> {
+fn parse_hub(raw: &str, ipv4: bool) -> Option<String> {
     if ipv4 {
         return raw.parse::<Ipv4Addr>().ok().map(|ip| ip.to_string());
     }
@@ -374,7 +374,7 @@ pub fn default_gateway(sys: &dyn SysNet, ip: IpAddr) -> Option<String> {
         .ok()?;
     out.lines().find_map(|line| {
         let gw = line.trim().strip_prefix("gateway:")?.trim();
-        parse_gateway(gw, ip.is_ipv4())
+        parse_hub(gw, ip.is_ipv4())
     })
 }
 
@@ -444,8 +444,8 @@ pub(crate) mod tests {
         pub log: Mutex<Vec<SysCommand>>,
         pub fail_on: Mutex<Vec<String>>,
         pub fail_once: Mutex<Vec<String>>,
-        pub gateway_v4: Option<String>,
-        pub gateway_v6: Option<String>,
+        pub hub_v4: Option<String>,
+        pub hub_v6: Option<String>,
         pub stale_keys: Vec<String>,
     }
 
@@ -489,9 +489,9 @@ pub(crate) mod tests {
             }
             if cmd.program == ROUTE && cmd.args.iter().any(|a| a == "get") {
                 let gw = if cmd.args.iter().any(|a| a == "-inet") {
-                    self.gateway_v4.as_deref()
+                    self.hub_v4.as_deref()
                 } else if cmd.args.iter().any(|a| a == "-inet6") {
-                    self.gateway_v6.as_deref()
+                    self.hub_v6.as_deref()
                 } else {
                     None
                 };
@@ -726,8 +726,8 @@ pub(crate) mod tests {
     #[test]
     fn reads_ipv4_and_scoped_ipv6_default_gateways_and_rejects_malformed_scopes() {
         let sys = MockSysNet {
-            gateway_v4: Some("192.168.1.1".into()),
-            gateway_v6: Some("fe80::1%en0".into()),
+            hub_v4: Some("192.168.1.1".into()),
+            hub_v6: Some("fe80::1%en0".into()),
             ..MockSysNet::default()
         };
         assert_eq!(
@@ -739,11 +739,11 @@ pub(crate) mod tests {
             Some("fe80::1%en0")
         );
         assert_eq!(
-            parse_gateway("2001:db8::1", false).as_deref(),
+            parse_hub("2001:db8::1", false).as_deref(),
             Some("2001:db8::1")
         );
         assert_eq!(
-            parse_gateway("fe80::a1b2%en0.10-vlan_1", false).as_deref(),
+            parse_hub("fe80::a1b2%en0.10-vlan_1", false).as_deref(),
             Some("fe80::a1b2%en0.10-vlan_1")
         );
 
@@ -759,10 +759,10 @@ pub(crate) mod tests {
             "not-an-ip%en0",
             "192.168.1.1",
         ] {
-            assert_eq!(parse_gateway(bad, false), None, "accepted v6 {bad:?}");
+            assert_eq!(parse_hub(bad, false), None, "accepted v6 {bad:?}");
         }
         for bad_v4 in ["192.168.1.1%en0", "fe80::1%en0", "2001:db8::1"] {
-            assert_eq!(parse_gateway(bad_v4, true), None, "accepted v4 {bad_v4:?}");
+            assert_eq!(parse_hub(bad_v4, true), None, "accepted v4 {bad_v4:?}");
         }
     }
 

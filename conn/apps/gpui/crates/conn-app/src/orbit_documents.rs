@@ -1,11 +1,11 @@
 //! The Files panel's Orbit document reader: [`conn_orbit::OrbitDocumentsClient`] over the live
-//! Orbit Gateway (the same authenticated WireGuard transport every Orbit call uses), run on
+//! Orbit Hub (the same authenticated WireGuard transport every Orbit call uses), run on
 //! [`crate::live::RT`]. A failure comes back as the words the panel shows; nothing is logged, so
 //! neither a token nor a private document's contents can reach a log.
 
 use std::time::Duration;
 
-use conn_desktop::orbit::{OrbitDocumentBody, OrbitDocumentsClient, OrbitGateway};
+use conn_desktop::orbit::{OrbitDocumentBody, OrbitDocumentsClient, OrbitHub};
 use conn_panel_files::{
     LocalFuture, OrbitDocumentContent, OrbitDocumentSource, OrbitDocumentView, document_ref_of_url,
 };
@@ -15,10 +15,10 @@ use conn_state::OrbitDocumentRef;
 const MAX_WEB_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const WEB_IMAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Reads Orbit documents from the live Gateway.
+/// Reads Orbit documents from the live Hub.
 pub(crate) struct LiveOrbitDocuments;
 
-/// The Gateway client. Builds with `automation` may point it at another origin for a scripted
+/// The Hub client. Builds with `automation` may point it at another origin for a scripted
 /// end-to-end check (`CONN_ORBIT_DOCUMENTS_GATEWAY_URL`); release builds always use
 /// `https://hub.orbit`.
 fn client() -> Result<OrbitDocumentsClient, String> {
@@ -26,13 +26,13 @@ fn client() -> Result<OrbitDocumentsClient, String> {
     if let Ok(url) = std::env::var("CONN_ORBIT_DOCUMENTS_GATEWAY_URL")
         && !url.trim().is_empty()
     {
-        return OrbitGateway::with_base_url(&url)
-            .map(|gateway| OrbitDocumentsClient::new(std::sync::Arc::new(gateway)))
-            .map_err(|error| format!("The Orbit Gateway is unreachable: {error}"));
+        return OrbitHub::with_base_url(&url)
+            .map(|hub| OrbitDocumentsClient::new(std::sync::Arc::new(hub)))
+            .map_err(|error| format!("The Orbit Hub is unreachable: {error}"));
     }
-    OrbitGateway::new()
-        .map(|gateway| OrbitDocumentsClient::new(std::sync::Arc::new(gateway)))
-        .map_err(|error| format!("The Orbit Gateway is unreachable: {error}"))
+    OrbitHub::new()
+        .map(|hub| OrbitDocumentsClient::new(std::sync::Arc::new(hub)))
+        .map_err(|error| format!("The Orbit Hub is unreachable: {error}"))
 }
 
 impl OrbitDocumentSource for LiveOrbitDocuments {

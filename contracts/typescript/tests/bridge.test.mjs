@@ -1,12 +1,12 @@
 // `node --test tests/` (Node 24 strips the imported modules' types). No network: the bridge is a
-// fake `fetch`, so these prove what a panel sends and what it accepts, not a live Gateway.
+// fake `fetch`, so these prove what a panel sends and what it accepts, not a live Hub.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { BridgeError, call, document, scope } from "./harness.mjs";
 
 const fixture = JSON.parse(readFileSync(new URL("../../conn-session.json", import.meta.url), "utf8"));
-// What the Gateway answers for `node.action` Operations whose input or result is not an object
+// What the Hub answers for `node.action` Operations whose input or result is not an object
 // (orbit-hub-core `operation_show_answers_the_shared_node_action_fixtures`).
 const nodeActions = JSON.parse(
   readFileSync(new URL("../../hub-shared-operations/tests/operation-show-node-action.json", import.meta.url), "utf8"),
@@ -14,7 +14,7 @@ const nodeActions = JSON.parse(
 const bridge = { url: "http://127.0.0.1:43123", token: "f".repeat(64) };
 const id = "00000000-0000-4000-8000-000000000001";
 
-/** A fake bridge answering one Gateway status and body; records each `/api/send` body. */
+/** A fake bridge answering one Hub status and body; records each `/api/send` body. */
 function fakeBridge(status, body, { bridgeStatus = 200, truncated = false } = {}) {
   const sent = [];
   const fetch = async (url, init) => {
@@ -44,7 +44,7 @@ const rejectsWith = (promise, code, pattern) =>
     return true;
   });
 
-test("operation-show goes through /api/send to the Gateway URL with the bridge bearer", async () => {
+test("operation-show goes through /api/send to the Hub URL with the bridge bearer", async () => {
   const { fetch, sent } = fakeBridge(200, fixture.succeeded.answer);
   const answer = await call(bridge, "operation-show", { id }, { fetch });
   assert.equal(answer.status, 200);

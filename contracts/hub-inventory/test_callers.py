@@ -36,23 +36,23 @@ def line_of(rel: str, needle: str) -> int:
 
 
 CLIENT = "conn/crates/conn-orbit/src/client.rs"
-GATEWAY = "conn/crates/conn-orbit/src/gateway.rs"
+HUB_CLIENT = "conn/crates/conn-orbit/src/hub.rs"
 TOOLBAR = "conn/apps/gpui/crates/conn-web-toolbar/src/orbit.rs"
 MANIFEST = "conn/apps/gpui/panels/nodes-relay/conn-panel.json"
-# 7D-9a: the Technicians register the host Conn Server themselves; 7D-9b removed the registration shell.
-TECHNICIAN_REGISTER = "crates/agent/src/conn_guest/register.rs"
+# 7D-9a: the Orbit Agents register the host Conn Server themselves; 7D-9b removed the registration shell.
+AGENT_REGISTER = "crates/agent/src/conn_guest/register.rs"
 # Removed in 2D-7; tests write it again to prove a returning upload is caught.
 THREAD_PUSH = "conn/apps/server/crates/conn-server/src/thread_push.rs"
 ORBIT_LINK = "conn/apps/server/crates/conn-server/src/orbit_link.rs"
 # conn-orbit's test-only GET /api/v1/conn/panels helper is gone (3L). Mutations that prove `fn`
-# limits, non-call classification and per-site Commander decisions plant a copy of it here.
+# limits, non-call classification and per-site Conn decisions plant a copy of it here.
 PANELS = "conn/crates/conn-orbit/src/panels.rs"
-PANELS_HELPER = """//! A test-only Gateway helper, planted to exercise the inventory's rules.
-use super::gateway::GatewayRequest;
+PANELS_HELPER = """//! A test-only Hub helper, planted to exercise the inventory's rules.
+use super::gateway::HubRequest;
 
 impl OrbitProfileClient {
     pub async fn list_panels(&self) -> ProfileResult<Value> {
-        let request = GatewayRequest::get("/panels");
+        let request = HubRequest::get("/panels");
         self.send(request).await
     }
 }
@@ -67,7 +67,7 @@ mod tests {
 PANELS_SITE = 6
 PANELS_ROW = {
     "consumer": "conn-orbit", "file": PANELS,
-    "site": {"kind": "gateway-request", "method": "GET", "shape": "/api/v1/conn/panels",
+    "site": {"kind": "hub-request", "method": "GET", "shape": "/api/v1/conn/panels",
              "fn": "list_panels"},
     "status": "test-only", "owner": "none: docs/openapi.json does not serve it",
     "retirement": {"owner": "Conn shared core (conn-orbit)", "decision": "a test fixture",
@@ -83,10 +83,10 @@ PANELS_NON_CALLER = {
     "what": "OrbitProfileClient::list_panels", "file": PANELS, "status": "test-only",
     "only_in_tests": "list_panels",
     "holds": "pub async fn list_panels\\(&self\\)[^{]*\\{\\s*let request = "
-             "GatewayRequest::get\\(\"/panels\"\\);",
+             "HubRequest::get\\(\"/panels\"\\);",
     "note": "the planted GET /api/v1/conn/panels helper"}
 # No iPhone call Hub does not serve is left since 2D-4 removed push registration. Tests of Swift
-# joins, deferred gaps and Commander exclusions plant this synthetic caller of two such routes.
+# joins, deferred gaps and Conn exclusions plant this synthetic caller of two such routes.
 BEACON = "conn/apps/ios/Conn/BeaconRegistry.swift"
 BEACON_CALLER = "iPhone BeaconRegistry (planted)"
 BEACON_OWNER = "slice-beacon"
@@ -94,18 +94,18 @@ BEACON_SOURCE = """import Foundation
 
 /// A planted iPhone caller of two routes Hub does not serve, to exercise the inventory's rules.
 final class BeaconRegistry {
-    private static let gatewayBase = URL(string: "https://gateway.orbit/api/v1/conn")!
+    private static let hubBase = URL(string: "https://gateway.orbit/api/v1/conn")!
 
-    // MARK: - Gateway calls
+    // MARK: - Hub calls
 
     func unregister(id: String) async {
-        var request = URLRequest(url: Self.gatewayBase.appending(path: "me/beacon/\\(id)"))
+        var request = URLRequest(url: Self.hubBase.appending(path: "me/beacon/\\(id)"))
         request.httpMethod = "DELETE"
         await send(request)
     }
 
     func register() async {
-        var request = URLRequest(url: Self.gatewayBase.appending(path: "me/beacon"))
+        var request = URLRequest(url: Self.hubBase.appending(path: "me/beacon"))
         request.httpMethod = "PUT"
         await send(request)
     }
@@ -116,14 +116,14 @@ final class BeaconRegistry {
 BEACON_DELETE_SITE = 10
 BEACON_PUT_SITE = 16
 BEACON_EXTRACTOR = {"file": "conn/apps/ios/Conn/BeaconRegistry\\.swift",
-                    "pattern": "\\bgatewayBase\\b(?!\\s*=)", "join": "swift-url",
+                    "pattern": "\\bhubBase\\b(?!\\s*=)", "join": "swift-url",
                     "prefix": "/api/v1/conn"}
 BEACON_GAP = {"owner": "Conn iPhone", "decision": "a planted fixture",
               "reason": "a synthetic caller the tests plant; Hub serves neither route"}
 BEACON_ROWS = [
     {"consumer": BEACON_CALLER, "file": BEACON,
      "site": {"kind": "literal", "method": "?", "shape": "/api/v1/conn", "count": 1},
-     "status": "transport", "owner": "Conn", "note": "gatewayBase"},
+     "status": "transport", "owner": "Conn", "note": "hubBase"},
     {"consumer": BEACON_CALLER, "file": BEACON,
      "site": {"kind": "relative", "method": "PUT", "shape": "/api/v1/conn/me/beacon"},
      "status": "deferred", "owner": "none: docs/openapi.json does not serve it",
@@ -196,7 +196,7 @@ class RealTree(unittest.TestCase):
 
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         """This tree's counts, held to how they partition its call records rather than to live totals, so a new
-        caller or Gateway operation changes no number here. `Counts` pins the bucketing on synthetic records."""
+        caller or Hub operation changes no number here. `Counts` pins the bucketing on synthetic records."""
         counts = callers.counts(self.calls, self.other)
         arms = [c for c in self.calls if c["kind"] == "allowlist"]
         uses = [c for c in self.calls if c["kind"] != "allowlist"]
@@ -225,17 +225,17 @@ class RealTree(unittest.TestCase):
         self.assertLessEqual(counts["served_ids_called"], by["conn"] + by["orbit"])
         # Every allowlist arm names a served id that shipped code also calls: no id counts as called on an arm alone.
         self.assertLessEqual({c["id"] for c in arms}, called)
-        # 7D-9a: the Technicians register the host Conn Server (conn-environment-register) from Orbit.
+        # 7D-9a: the Orbit Agents register the host Conn Server (conn-environment-register) from Orbit.
         # 7D-9b: Conn's registration shell is gone, so only Orbit calls it.
         registrations = sorted((c["source"].split(":")[0], c["method"], c["id"]) for c in self.calls
                                if c["id"] == "conn-environment-register")
-        self.assertEqual(registrations, [(TECHNICIAN_REGISTER, "POST", "conn-environment-register")])
-        # 3H-5a: Station files threads and reads their filings on the Hub, all three served.
+        self.assertEqual(registrations, [(AGENT_REGISTER, "POST", "conn-environment-register")])
+        # 3H-5a: Conn Server files threads and reads their filings on the Hub, all three served.
         filings = sorted((c["method"], c["id"]) for c in self.calls
                          if c["client"] == "conn-server thread_filings")
         self.assertEqual(filings, [("DELETE", "conn-thread-filing-delete"), ("GET", "conn-thread-filing-list"),
                                    ("PUT", "conn-thread-filing-put")])
-        # 8D-1a Pt2c-i: Station's Hub annotation consumer, each route found twice (its literal and its self.call).
+        # 8D-1a Pt2c-i: Conn Server's Hub annotation consumer, each route found twice (its literal and its self.call).
         annotations = sorted({(c["method"], c["id"]) for c in self.calls
                               if c["client"] == "conn-server orbit_link" and c["path"].startswith("/api/v1/annotations")})
         self.assertEqual(annotations, [("DELETE", "annotation-delete"), ("GET", "annotation-list"),
@@ -247,7 +247,7 @@ class RealTree(unittest.TestCase):
         # 8D-1b Pt2: the Mac's Move to… is conn-orbit's one Hub annotation call, through its own arm.
         moves = sorted({(c["client"], c["kind"], c["method"], c["id"]) for c in self.calls
                         if c["client"].startswith("conn-orbit") and c["path"].startswith("/api/v1/annotations")})
-        self.assertEqual(moves, [("conn-orbit", "gateway-request", "POST", "annotation-reassign"),
+        self.assertEqual(moves, [("conn-orbit", "hub-request", "POST", "annotation-reassign"),
                                  ("conn-orbit allowlist", "allowlist", "POST", "annotation-reassign")])
         self.assertEqual(sorted({c["kind"] for c in self.calls if c["client"] == "conn-server orbit_link"
                                  and c["path"].startswith("/api/v1/annotations")}), ["literal", "relative"])
@@ -264,9 +264,9 @@ class RealTree(unittest.TestCase):
         candidates = {k for k, (s, _) in state.items() if s == "retirement-candidate"}
         # A copy of a nested seed may keep an inner runtime from before the Hub's routes moved.
         self.assertEqual(candidates, {("GET", "/api/v1/gateway/status")})
-        # 2D-7 removed Station's thread title upload: nothing posts an environment's threads.
+        # 2D-7 removed Conn Server's thread title upload: nothing posts an environment's threads.
         self.assertNotIn(("POST", "/api/v1/conn/environments/{environment}/threads"), state)
-        # 2B-7 retired Station's pairing calls: no caller makes them any more.
+        # 2B-7 retired Conn Server's pairing calls: no caller makes them any more.
         self.assertNotIn(("POST", "/api/v1/conn/environments/{environment}/pairings"), state)
         self.assertNotIn(("GET", "/api/v1/conn/environments/{environment}/pairings/{pairing}"), state)
         # 2D-3 removed managed mode: nothing posts to /conn/managed any more.
@@ -293,11 +293,11 @@ class Counts(unittest.TestCase):
         r = self.record
         calls = [
             # Conn: a served id called from two sites, and its allowlist arm, which is a permission, not a call.
-            r("conn-orbit", "gateway-request", "GET", "/api/v1/a", "supported", "op-a", "conn/crates/x.rs:1"),
+            r("conn-orbit", "hub-request", "GET", "/api/v1/a", "supported", "op-a", "conn/crates/x.rs:1"),
             r("conn-server", "literal", "GET", "/api/v1/a", "supported", "op-a", "conn/apps/y.rs:2"),
             r("conn-orbit allowlist", "allowlist", "GET", "/api/v1/a", "supported", "op-a", "conn/crates/z.rs:3"),
             r("conn-server", "literal", "POST", "/api/v1/b", "supported", "op-b", "conn/apps/y.rs:4"),
-            # Orbit: a Hub call on an id Conn also calls, and a nested fleet's local Gateway call.
+            # Orbit: a Hub call on an id Conn also calls, and a nested fleet's local Hub call.
             r("orbit-cli", "literal", "POST", "/api/v1/b", "supported", "op-b", "crates/c.rs:5", "hub"),
             r("orbit-cli", "literal", "GET", "/api/v1/c", "supported", "op-c", "crates/c.rs:6", "local"),
             # Gaps: a deferred call with an id, a test-only use, and a call without an id.
@@ -379,28 +379,28 @@ class _MutationTestBase(unittest.TestCase):
         path.write_text(text)
 
     def plant_panels_helper(self) -> None:
-        """A test-only GET /api/v1/conn/panels helper with its row, baseline entry, Commander
+        """A test-only GET /api/v1/conn/panels helper with its row, baseline entry, Conn
         decision and non-call classification, as conn-orbit had before 3L removed it."""
         self.add(PANELS, PANELS_HELPER)
         path = self.tmp / callers.DATA
         data = json.loads(path.read_text())
         data["rows"].append(PANELS_ROW)
         data["unsupported"].append(PANELS_UNSUPPORTED)
-        data["commander"]["decisions"].append(PANELS_DECISION)
+        data["conn_client"]["decisions"].append(PANELS_DECISION)
         data["non_callers"].append(PANELS_NON_CALLER)
         path.write_text(json.dumps(data))
 
     def plant_beacon(self) -> None:
         """The synthetic iPhone caller of two deferred routes, with its extractor, rows, baseline
-        entries, Commander client and exclusions, and its pair made excludable."""
+        entries, Conn client and exclusions, and its pair made excludable."""
         self.add(BEACON, BEACON_SOURCE)
         path = self.tmp / callers.DATA
         data = json.loads(path.read_text())
         data["extractors"].append(BEACON_EXTRACTOR)
         data["rows"].extend(BEACON_ROWS)
         data["unsupported"].extend(BEACON_UNSUPPORTED)
-        data["commander"]["clients"].append(BEACON_CALLER)
-        data["commander"]["excluded"].extend(BEACON_EXCLUDED)
+        data["conn_client"]["clients"].append(BEACON_CALLER)
+        data["conn_client"]["excluded"].extend(BEACON_EXCLUDED)
         path.write_text(json.dumps(data))
         patcher = mock.patch.dict(callers.EXCLUDABLE, BEACON_EXCLUDABLE)
         patcher.start()
@@ -420,36 +420,36 @@ class Mutations(_MutationTestBase):
         self.assertEqual(problems(self.tmp), [])
 
     def test_a_new_call_in_an_existing_file(self):
-        self.edit(CLIENT, "let mut request = GatewayRequest::get(\"/tasks\").at_root();",
-                  "let _ = GatewayRequest::get(\"/nodes/whoami\").at_root();\n"
-                  "        let mut request = GatewayRequest::get(\"/tasks\").at_root();")
+        self.edit(CLIENT, "let mut request = HubRequest::get(\"/tasks\").at_root();",
+                  "let _ = HubRequest::get(\"/nodes/whoami\").at_root();\n"
+                  "        let mut request = HubRequest::get(\"/tasks\").at_root();")
         self.assertEqual(problems(self.tmp), [
-            f"undocumented Gateway call: GET /api/v1/nodes/whoami at {CLIENT}:199"])
+            f"undocumented Hub call: GET /api/v1/nodes/whoami at {CLIENT}:199"])
 
     def test_a_path_join_in_a_new_file(self):
         self.add("conn/apps/server/crates/conn-server/src/sleeper.rs",
                  'pub fn url(base: &str, id: &str) -> String {\n'
                  '    reqwest_post(format!("{base}/api/v1/instances/{id}/sleep"))\n}\n')
         found = problems(self.tmp)
-        self.assertEqual(found, ["undocumented Gateway call: ? /api/v1/instances/{}/sleep at "
+        self.assertEqual(found, ["undocumented Hub call: ? /api/v1/instances/{}/sleep at "
                                  "conn/apps/server/crates/conn-server/src/sleeper.rs:2"])
 
     def test_a_new_allowlist_arm(self):
         anchor = '(Get, Some(["environments", id, "session"])) => is_key(id),'
         # The planted arm lands on the line after the anchor; derive it so edits above the
         # allowlist in gateway.rs do not move a hard-coded line number.
-        site = line_of(GATEWAY, anchor) + 1
-        self.edit(GATEWAY, anchor,
+        site = line_of(HUB_CLIENT, anchor) + 1
+        self.edit(HUB_CLIENT, anchor,
                   anchor + '\n'
                   '        (Delete, Some(["profiles", id])) => is_orbit_id(id),')
         self.assertEqual(problems(self.tmp), [
-            f"undocumented Gateway call: DELETE /api/v1/conn/profiles/{{}} at {GATEWAY}:{site}"])
+            f"undocumented Hub call: DELETE /api/v1/conn/profiles/{{}} at {HUB_CLIENT}:{site}"])
 
     def test_a_changed_method_is_a_new_call(self):
-        self.edit(TOOLBAR, 'GatewayRequest::get("/instances/resolve")',
-                  'GatewayRequest::post("/instances/resolve")')
+        self.edit(TOOLBAR, 'HubRequest::get("/instances/resolve")',
+                  'HubRequest::post("/instances/resolve")')
         found = problems(self.tmp)
-        self.assertIn(f"undocumented Gateway call: POST /api/v1/instances/resolve at {TOOLBAR}:500", found)
+        self.assertIn(f"undocumented Hub call: POST /api/v1/instances/resolve at {TOOLBAR}:500", found)
         self.assertIn("stale caller row: GET /api/v1/instances/resolve (Desktop web toolbar) "
                       f"not found in {TOOLBAR}", found)
 
@@ -457,10 +457,10 @@ class Mutations(_MutationTestBase):
         self.plant_beacon()
         self.edit(BEACON, 'appending(path: "me/beacon"))',
                   'appending(path: "me/beacon"))\n'
-                  '        let x = Self.gatewayBase.appending(path: "me/devices")')
+                  '        let x = Self.hubBase.appending(path: "me/devices")')
         found = problems(self.tmp)
         self.assertEqual(len(found), 1, found)
-        self.assertIn(f"undocumented Gateway call: PUT /api/v1/conn/me/devices at {BEACON}:{BEACON_PUT_SITE + 1}", found)
+        self.assertIn(f"undocumented Hub call: PUT /api/v1/conn/me/devices at {BEACON}:{BEACON_PUT_SITE + 1}", found)
 
     def test_a_new_panel_capability_grant(self):
         self.add("conn/apps/gpui/panels/notes/conn-panel.json",
@@ -468,14 +468,14 @@ class Mutations(_MutationTestBase):
         self.edit(MANIFEST, '"capabilities": ["api.send"]',
                   '"capabilities": ["api.send"], "also": ["api.send"]')
         found = problems(self.tmp)
-        self.assertIn("undocumented Gateway call: * api.send at "
+        self.assertIn("undocumented Hub call: * api.send at "
                       "conn/apps/gpui/panels/notes/conn-panel.json:1", found)
         self.assertTrue(any(f.startswith(f"{MANIFEST} has 2 capability sites") for f in found), found)
 
     def test_comments_and_tests_are_not_calls(self):
-        self.edit(CLIENT, "let mut request = GatewayRequest::get(\"/tasks\").at_root();",
-                  "// GatewayRequest::get(\"/nope\") and \"/api/v1/nope\"\n"
-                  "        let mut request = GatewayRequest::get(\"/tasks\").at_root();")
+        self.edit(CLIENT, "let mut request = HubRequest::get(\"/tasks\").at_root();",
+                  "// HubRequest::get(\"/nope\") and \"/api/v1/nope\"\n"
+                  "        let mut request = HubRequest::get(\"/tasks\").at_root();")
         path = self.tmp / CLIENT
         path.write_text(path.read_text() + '\n#[cfg(test)]\nmod more {\n    fn t() {\n'
                         '        let _ = "/api/v1/instances/9/sleep";\n    }\n}\n')
@@ -523,7 +523,7 @@ class Mutations(_MutationTestBase):
         found = problems(self.tmp)
         self.assertIn("stale caller row: GET /api/v1/instances/{}/logs (Desktop web toolbar) "
                       f"not found in {TOOLBAR}", found)
-        self.assertTrue(any(re.match(r"undocumented Gateway call: GET /api/v1/instances/\{\}/log-tail", f)
+        self.assertTrue(any(re.match(r"undocumented Hub call: GET /api/v1/instances/\{\}/log-tail", f)
                             for f in found), found)
 
 
@@ -553,14 +553,14 @@ class Regressions(_MutationTestBase):
                       f"ProcessAction::word in {TOOLBAR} no longer sends", found)
 
     def test_a_returning_thread_title_upload_is_undocumented(self):
-        """2D-7 removed Station's thread title upload. Code that posts an environment's threads
+        """2D-7 removed Conn Server's thread title upload. Code that posts an environment's threads
         again is an undocumented call: no row and no baseline entry admit it."""
         self.add(THREAD_PUSH, "use crate::services::http_client::Method;\n\n"
                  "pub async fn record(base: &str, id: &str, body: String) {\n"
                  "    let url = format!(\"{base}/api/v1/conn/environments/{id}/threads\");\n"
                  "    let _ = crate::orbit_link::send_json(Method::POST, url, Some(body), TIMEOUT).await;\n}\n")
         self.assertEqual(problems(self.tmp), [
-            f"undocumented Gateway call: POST /api/v1/conn/environments/{{}}/threads at {THREAD_PUSH}:4"])
+            f"undocumented Hub call: POST /api/v1/conn/environments/{{}}/threads at {THREAD_PUSH}:4"])
 
     def test_orbit_link_uses_of_a_listed_path(self):
         text = (self.tmp / ORBIT_LINK).read_text()
@@ -573,7 +573,7 @@ class Regressions(_MutationTestBase):
                   "    pub(crate) async fn environments(&self)")
         found = problems(self.tmp)
         self.assertEqual(len(found), 2, found)
-        self.assertIn(f"undocumented Gateway call: ? /api/v1/instances at {ORBIT_LINK}:{line + 1}", found)
+        self.assertIn(f"undocumented Hub call: ? /api/v1/instances at {ORBIT_LINK}:{line + 1}", found)
         self.assertTrue(found[0].startswith(f"{ORBIT_LINK} has 2 literal sites GET /api/v1/nodes"), found)
 
     def test_a_renamed_panels_helper_called_from_shipped_code(self):
@@ -585,59 +585,59 @@ class Regressions(_MutationTestBase):
         found = problems(self.tmp)
         self.assertIn("stale caller row: GET /api/v1/conn/panels (conn-orbit) not found in "
                       f"{PANELS} fn list_panels", found)
-        self.assertIn(f"undocumented Gateway call: GET /api/v1/conn/panels at {PANELS}:{PANELS_SITE}",
+        self.assertIn(f"undocumented Hub call: GET /api/v1/conn/panels at {PANELS}:{PANELS_SITE}",
                       found)
         self.assertIn("classification broken: OrbitProfileClient::list_panels "
                       f"({PANELS}) no longer holds; add a caller row", found)
 
     def test_a_second_panels_request(self):
         self.plant_panels_helper()
-        self.edit(PANELS, "        let request = GatewayRequest::get(\"/panels\");",
-                  "        let request = GatewayRequest::get(\"/panels\");\n"
-                  "        let _again = GatewayRequest::get(\"/panels\");")
+        self.edit(PANELS, "        let request = HubRequest::get(\"/panels\");",
+                  "        let request = HubRequest::get(\"/panels\");\n"
+                  "        let _again = HubRequest::get(\"/panels\");")
         self.assertEqual(problems(self.tmp), [
-            f"{PANELS} has 2 gateway-request sites GET /api/v1/conn/panels "
+            f"{PANELS} has 2 hub-request sites GET /api/v1/conn/panels "
             f"(lines {PANELS_SITE}, {PANELS_SITE + 1}), its row names 1: document the new one",
-            # The Commander decision names one site too.
-            "Commander call GET /api/v1/conn/panels (conn-orbit) has 2 sites in "
+            # The Conn decision names one site too.
+            "Conn call GET /api/v1/conn/panels (conn-orbit) has 2 sites in "
             f"{PANELS}; its entry names 1: {PANELS}:{PANELS_SITE}"])
 
     def test_a_swift_component_chain_and_a_late_http_method(self):
         self.plant_beacon()
-        self.edit(BEACON, "    // MARK: - Gateway calls",
+        self.edit(BEACON, "    // MARK: - Hub calls",
                   "    func clearBadge() async {\n"
-                  "        var request = URLRequest(url: Self.gatewayBase.appending(component: \"me\")"
+                  "        var request = URLRequest(url: Self.hubBase.appending(component: \"me\")"
                   ".appending(component: \"badge\"))\n"
                   "        request.setValue(\"application/json\", forHTTPHeaderField: \"Accept\")\n"
                   "        request.setValue(\"1\", forHTTPHeaderField: \"X-One\")\n"
                   "        request.setValue(\"2\", forHTTPHeaderField: \"X-Two\")\n"
                   "        request.httpMethod = \"DELETE\"\n"
                   "        await send(request)\n    }\n\n"
-                  "    // MARK: - Gateway calls")
+                  "    // MARK: - Hub calls")
         self.assertEqual(problems(self.tmp), [
-            f"undocumented Gateway call: DELETE /api/v1/conn/me/badge at {BEACON}:8"])
+            f"undocumented Hub call: DELETE /api/v1/conn/me/badge at {BEACON}:8"])
 
     def test_an_allowlist_helper_and_a_retargeted_variable_path(self):
-        self.edit(GATEWAY, "            | (Post, Some([\"profiles\"]))\n    ) || match",
+        self.edit(HUB_CLIENT, "            | (Post, Some([\"profiles\"]))\n    ) || match",
                   "            | (Post, Some([\"profiles\"]))\n    ) || is_push_call(request) || match")
         self.edit(THREAD_START, 'let path = "/instances";', 'let path = "/instances/batch";')
         found = problems(self.tmp)
         self.assertEqual(len(found), 1, found)
         self.assertRegex(found[0], r"^allowlist is_allowed_conn_method calls is_push_call at "
-                                   + re.escape(GATEWAY) + r":\d+, which callers.json does not list")
+                                   + re.escape(HUB_CLIENT) + r":\d+, which callers.json does not list")
 
     def test_an_allowlist_condition_outside_an_arm(self):
-        self.edit(GATEWAY, "    use GatewayMethod::*;\n    matches!(",
-                  "    use GatewayMethod::*;\n    (request.method == Post && request.path == \"/batch\") || matches!(")
+        self.edit(HUB_CLIENT, "    use HubMethod::*;\n    matches!(",
+                  "    use HubMethod::*;\n    (request.method == Post && request.path == \"/batch\") || matches!(")
         found = problems(self.tmp)
         self.assertEqual(len(found), 1, found)
         self.assertRegex(found[0], r"^allowlist is_allowed_conn_method admits Post outside a")
 
     def test_a_raised_gap_count_needs_the_baseline_too(self):
         self.plant_panels_helper()
-        self.edit(PANELS, "        let request = GatewayRequest::get(\"/panels\");",
-                  "        let request = GatewayRequest::get(\"/panels\");\n"
-                  "        let _again = GatewayRequest::get(\"/panels\");")
+        self.edit(PANELS, "        let request = HubRequest::get(\"/panels\");",
+                  "        let request = HubRequest::get(\"/panels\");\n"
+                  "        let _again = HubRequest::get(\"/panels\");")
         self.json_row(PANELS, "/api/v1/conn/panels", count=2)
         found = problems(self.tmp)
         self.assertIn("unsupported Hub call conn-orbit GET /api/v1/conn/panels (test-only) has 2 call sites "
@@ -674,7 +674,7 @@ class Regressions(_MutationTestBase):
         self.add(f"{MODULE}/tests.rs", 'fn t() { let _ = "/api/v1/conn/sleeper/nope"; }\n')
         self.add(f"{MODULE}/lab.rs", 'pub fn u() -> &\'static str { "/api/v1/conn/sleeper/lab" }\n')
         self.assertEqual(problems(self.tmp), [
-            f"undocumented Gateway call: ? /api/v1/conn/sleeper/lab at {MODULE}/lab.rs:1"])
+            f"undocumented Hub call: ? /api/v1/conn/sleeper/lab at {MODULE}/lab.rs:1"])
 
     def test_dev_scope_is_reported_not_scanned(self):
         self.add("conn/tools/design-labs/lab-gpui/mock.ts", 'fetch("/api/v1/instances/1/sleep");\n')
@@ -699,9 +699,9 @@ UNSUPPORTED_NOT_GAP = [
     "instance-complete"]
 # 2D-7 removed the last caller of an unsupported release 2214 id (conn-thread-record).
 GAP_IDS: list[str] = []
-COUNTS = {"unresolved": 0, "replaced": 7, "removal": 10, "excluded": 0, "station": 13,
-          "station_gap": 0, "replaced_with_loss": 5}
-NOT_DECIDED = ("release 2214 id {} ({} {}) is unsupported and has no Commander decision, station "
+COUNTS = {"unresolved": 0, "replaced": 7, "removal": 10, "excluded": 0, "conn_server": 13,
+          "conn_server_gap": 0, "replaced_with_loss": 5}
+NOT_DECIDED = ("release 2214 id {} ({} {}) is unsupported and has no Conn decision, conn_server "
                "entry or GAP retirement")
 
 
@@ -712,13 +712,13 @@ def run(*argv: str) -> tuple[int, str]:
     return code, out.getvalue()
 
 
-class CommanderReal(unittest.TestCase):
-    """The checked-in tree: every Commander request Hub does not serve has a decision."""
+class ConnMacReal(unittest.TestCase):
+    """The checked-in tree: every Conn request Hub does not serve has a decision."""
 
     @classmethod
     def setUpClass(cls):
         cls.doc, (cls.calls, _, _) = checkout()
-        cls.view = callers.commander_view(ROOT, callers.load(ROOT), cls.calls, cls.doc)
+        cls.view = callers.conn_mac_view(ROOT, callers.load(ROOT), cls.calls, cls.doc)
 
     def run_checkout(self, *argv):
         with mock.patch.object(callers, "inventory", return_value=checkout()[1]) as scan:
@@ -733,7 +733,7 @@ class CommanderReal(unittest.TestCase):
         by = {}
         for r in self.view["requests"]:
             by.setdefault(r["status"], []).append(r["request"] or f"{r['method']} {r['path']}")
-        self.assertEqual(sorted(by["station"]), sorted(GAP_IDS + [
+        self.assertEqual(sorted(by["conn_server"]), sorted(GAP_IDS + [
             "conn-environment-cleanup", "conn-environment-renew", "conn-managed-ack",
             "conn-managed-authority", "conn-managed-broadcasting-auth", "conn-managed-introspect",
             "conn-managed-realtime", "conn-managed-token-create", "conn-pairing-create", "conn-pairing-list", "conn-pairing-revoke",
@@ -754,7 +754,7 @@ class CommanderReal(unittest.TestCase):
         self.assertEqual(sorted(unsupported), sorted(ids))
 
     def test_every_replacement_is_served_and_every_removal_waits_for_nick(self):
-        data = callers.load(ROOT)["commander"]
+        data = callers.load(ROOT)["conn_client"]
         for d in data["decisions"]:
             if d["decision"] == "replaced":
                 for op in d["with"]:
@@ -769,21 +769,21 @@ class CommanderReal(unittest.TestCase):
                 self.assertTrue(d["owner"] and d["impact"])
 
     def test_the_subcommand_lists_every_request_and_exits_zero(self):
-        code, out = self.run_checkout("commander")
+        code, out = self.run_checkout("conn_client")
         self.assertEqual(code, 0, out)
-        self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 10, excluded 0, station 13 "
+        self.assertIn("conn_client: unresolved 0, replaced 7 (5 with loss), removal 10, excluded 0, conn_server 13 "
                       "(0 GAP)", out)
-        self.assertEqual(len([l for l in out.splitlines() if not l.startswith("commander:")]), 30)
+        self.assertEqual(len([l for l in out.splitlines() if not l.startswith("conn_client:")]), 30)
         self.assertNotIn("UNRESOLVED", out)
         self.assertNotIn("FAIL", out)
-        code, out = self.run_checkout("commander", "--json", "-")
+        code, out = self.run_checkout("conn_client", "--json", "-")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["counts"], {**COUNTS, "inventory_problems": 0})
 
-    def test_the_check_summary_carries_the_commander_counts(self):
+    def test_the_check_summary_carries_the_conn_mac_counts(self):
         code, out = self.run_checkout("check")
         self.assertEqual(code, 0, out)
-        self.assertEqual(json.loads(out.removeprefix("callers: "))["commander"], COUNTS)
+        self.assertEqual(json.loads(out.removeprefix("callers: "))["conn_client"], COUNTS)
 
 
 # Orbit document 245 (version 897): its historical /api/v1/conn gaps, as the migration lead read
@@ -805,9 +805,9 @@ class Document245(unittest.TestCase):
         baseline = {(e["method"], callers.shape(e["path"])): e for e in data["unsupported"]}
         doc = {(m, callers.shape(p)) for m, p in DOC_245}
         self.assertEqual(len(doc), 8)
-        # The one entry outside it goes to a nested fleet's own, possibly older Gateway, never to the Hub.
+        # The one entry outside it goes to a nested fleet's own, possibly older Hub, never to the Hub.
         self.assertEqual(sorted(set(baseline) - doc), [("GET", "/api/v1/gateway/status")])
-        # 245's two Station pairing gaps left the baseline when 2B-7 removed their only caller, its
+        # 245's two Conn Server pairing gaps left the baseline when 2B-7 removed their only caller, its
         # five managed gaps when 2D-3 removed managed mode, and the threads POST when 2D-7 removed
         # the thread title upload.
         self.assertEqual(sorted(doc - set(baseline)), [
@@ -818,17 +818,17 @@ class Document245(unittest.TestCase):
             ("POST", "/api/v1/conn/managed/authority"), ("POST", "/api/v1/conn/managed/introspect"),
             ("POST", "/api/v1/conn/managed/realtime")])
         self.assertEqual(sorted(set(baseline) & doc), [])
-        self.assertEqual(data["commander"]["excluded"], [])
+        self.assertEqual(data["conn_client"]["excluded"], [])
         self.assertEqual(callers.EXCLUDABLE, {})
 
 
-class Commander(_MutationTestBase):
-    """Each Commander rule fails with its exact line, on a disposable sparse copy."""
+class Conn(_MutationTestBase):
+    """Each Conn rule fails with its exact line, on a disposable sparse copy."""
 
     def block(self, change) -> None:
         path = self.tmp / callers.DATA
         data = json.loads(path.read_text())
-        change(data["commander"])
+        change(data["conn_client"])
         path.write_text(json.dumps(data))
 
     @staticmethod
@@ -837,11 +837,11 @@ class Commander(_MutationTestBase):
 
     def test_the_sparse_copy_passes_with_the_block(self):
         self.assertEqual(problems(self.tmp), [])
-        self.assertTrue(callers.load(self.tmp)["commander"]["decisions"])
+        self.assertTrue(callers.load(self.tmp)["conn_client"]["decisions"])
 
     def test_baseline_without_decisions_the_exact_unresolved_list(self):
         def empty(block):
-            block["decisions"], block["excluded"], block["station"] = [], [], []
+            block["decisions"], block["excluded"], block["conn_server"] = [], [], []
         self.block(empty)
         found = problems(self.tmp)
         old = {h["id"]: h for h in callers.document_from(self.tmp)["historical"]}
@@ -849,9 +849,9 @@ class Commander(_MutationTestBase):
                     for i in UNSUPPORTED_NOT_GAP]
         self.assertEqual(found, expected)
         self.assertEqual(len(found), 30)
-        code, out = run("commander", "--root", str(self.tmp))
+        code, out = run("conn_client", "--root", str(self.tmp))
         self.assertEqual(code, 1)
-        self.assertIn("commander: unresolved 30, replaced 0 (0 with loss), removal 0, excluded 0, station 0 "
+        self.assertIn("conn_client: unresolved 30, replaced 0 (0 with loss), removal 0, excluded 0, conn_server 0 "
                       "(0 GAP)", out)
         self.assertEqual(out.count("UNRESOLVED"), 30)
 
@@ -859,28 +859,28 @@ class Commander(_MutationTestBase):
         self.plant_beacon()
         self.block(lambda b: b.update(excluded=[]))
         self.assertEqual(problems(self.tmp), [
-            f"unclassified Commander call: PUT /api/v1/conn/me/beacon ({BEACON_CALLER}) "
+            f"unclassified Conn call: PUT /api/v1/conn/me/beacon ({BEACON_CALLER}) "
             f"at {BEACON}:{BEACON_PUT_SITE}",
-            f"unclassified Commander call: DELETE /api/v1/conn/me/beacon/{{}} ({BEACON_CALLER}) "
+            f"unclassified Conn call: DELETE /api/v1/conn/me/beacon/{{}} ({BEACON_CALLER}) "
             f"at {BEACON}:{BEACON_DELETE_SITE}"])
 
     def test_without_the_block_nothing_passes_and_nothing_crashes(self):
         self.plant_beacon()
         path = self.tmp / callers.DATA
         data = json.loads(path.read_text())
-        del data["commander"]
+        del data["conn_client"]
         path.write_text(json.dumps(data))
         found = problems(self.tmp)
-        self.assertEqual(found[0], "callers.json has no `commander` block: every Commander request "
+        self.assertEqual(found[0], "callers.json has no `conn_client` block: every Conn request "
                                    "Hub does not serve needs a decision")
         self.assertEqual(sum(f.startswith("release 2214 id ") for f in found), 30)
         self.assertEqual(sum(f.startswith("unclassified client for an unsupported call: ")
                              for f in found), 2)
         self.assertEqual(len(found), 1 + 30 + 2)
-        self.assertEqual(run("commander", "--root", str(self.tmp))[0], 1)
+        self.assertEqual(run("conn_client", "--root", str(self.tmp))[0], 1)
 
-    def test_an_invented_unmapped_commander_call_is_rejected(self):
-        # A row and a baseline entry admit the call to the other checks; only commander catches it.
+    def test_an_invented_unmapped_conn_mac_call_is_rejected(self):
+        # A row and a baseline entry admit the call to the other checks; only conn_client catches it.
         path = self.tmp / TOOLBAR
         text = path.read_text()
         path.write_text(text + '\npub fn widgets() -> (&\'static str, &\'static str) {\n'
@@ -892,21 +892,21 @@ class Commander(_MutationTestBase):
             "site": {"kind": "literal", "method": "GET", "shape": "/api/v1/conn/widgets"},
             "status": "retirement-candidate",
             "retirement": {"owner": "Desktop", "decision": "a reviewer's note",
-                           "reason": "a new call the Gateway does not serve, with an owner"}})
+                           "reason": "a new call the Hub does not serve, with an owner"}})
         data["unsupported"].append({
             "caller": "Desktop web toolbar", "file": TOOLBAR, "method": "GET",
             "path": "/api/v1/conn/widgets", "status": "retirement-candidate", "sites": 1,
             "why": "an invented call for the test"})
         (self.tmp / callers.DATA).write_text(json.dumps(data))
         self.assertEqual(problems(self.tmp), [
-            f"unclassified Commander call: GET /api/v1/conn/widgets (Desktop web toolbar) at "
+            f"unclassified Conn call: GET /api/v1/conn/widgets (Desktop web toolbar) at "
             f"{TOOLBAR}:{line}"])
-        code, out = run("commander", "--root", str(self.tmp))
+        code, out = run("conn_client", "--root", str(self.tmp))
         self.assertEqual(code, 1)
         self.assertIn(f"UNRESOLVED Desktop web toolbar (live call at {TOOLBAR}:{line}): GET "
                       "/api/v1/conn/widgets  no decision", out)
 
-    def test_the_commander_report_fails_on_a_call_no_row_covers(self):
+    def test_the_conn_mac_report_fails_on_a_call_no_row_covers(self):
         # Without a row the call is not a gap yet; the report must still not claim coverage.
         path = self.tmp / TOOLBAR
         text = path.read_text()
@@ -915,12 +915,12 @@ class Commander(_MutationTestBase):
         found = problems(self.tmp)
         self.assertEqual(len(found), 1, found)
         self.assertIn("/api/v1/conn/widgets", found[0])
-        code, out = run("commander", "--root", str(self.tmp))
+        code, out = run("conn_client", "--root", str(self.tmp))
         self.assertEqual(code, 1, out)
-        self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 10, excluded 0, "
-                      "station 13 (0 GAP); coverage incomplete: 1 inventory problems", out)
+        self.assertIn("conn_client: unresolved 0, replaced 7 (5 with loss), removal 10, excluded 0, "
+                      "conn_server 13 (0 GAP); coverage incomplete: 1 inventory problems", out)
         self.assertIn(f"FAIL {found[0]}", out)
-        code, out = run("commander", "--root", str(self.tmp), "--json", "-")
+        code, out = run("conn_client", "--root", str(self.tmp), "--json", "-")
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out)["counts"]["inventory_problems"], 1)
 
@@ -930,13 +930,13 @@ class Commander(_MutationTestBase):
         found = problems(self.tmp)
         self.assertEqual(found[:2], [
             f"unclassified client for an unsupported call: {BEACON_CALLER} PUT "
-            f"/api/v1/conn/me/beacon at {BEACON}:{BEACON_PUT_SITE}; list it in commander.clients or "
-            "commander.station_clients",
+            f"/api/v1/conn/me/beacon at {BEACON}:{BEACON_PUT_SITE}; list it in conn_client.clients or "
+            "conn_client.conn_server_clients",
             f"unclassified client for an unsupported call: {BEACON_CALLER} DELETE "
             f"/api/v1/conn/me/beacon/{{}} at {BEACON}:{BEACON_DELETE_SITE}; list it in "
-            "commander.clients or commander.station_clients"])
+            "conn_client.clients or conn_client.conn_server_clients"])
         self.assertEqual(len(found), 4, found)  # and both exclusions are now stale
-        self.assertTrue(all(f.startswith("stale Commander exclusion") for f in found[2:]), found)
+        self.assertTrue(all(f.startswith("stale Conn exclusion") for f in found[2:]), found)
 
     def test_a_replacement_that_is_not_served_fails(self):
         def change(block):
@@ -944,9 +944,9 @@ class Commander(_MutationTestBase):
                 {"operationId": "task-search", "method": "GET", "path": "/api/v1/tasks/search"}]
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-task-list: replacement task-search GET /api/v1/tasks/search is "
+            "conn_client decision conn-task-list: replacement task-search GET /api/v1/tasks/search is "
             "not served by docs/openapi.json",
-            f"commander decision conn-task-list: fn list_page in {CLIENT} makes no shipped "
+            f"conn_client decision conn-task-list: fn list_page in {CLIENT} makes no shipped "
             "supported call GET /api/v1/tasks/search"])
 
     def test_a_replacement_with_the_wrong_operation_id_fails(self):
@@ -954,7 +954,7 @@ class Commander(_MutationTestBase):
             self.decision(block, "conn-task-list")["with"][0]["operationId"] = "task-index"
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-task-list: replacement GET /api/v1/tasks is served as "
+            "conn_client decision conn-task-list: replacement GET /api/v1/tasks is served as "
             "task-list, not task-index"])
 
     def test_a_replacement_that_the_route_lost_fails(self):
@@ -963,7 +963,7 @@ class Commander(_MutationTestBase):
         del doc["paths"]["/api/v1/realtime"]["get"]
         path.write_text(json.dumps(doc))
         found = problems(self.tmp)
-        self.assertIn("commander decision conn-realtime-show: replacement realtime-show GET "
+        self.assertIn("conn_client decision conn-realtime-show: replacement realtime-show GET "
                       "/api/v1/realtime is not served by docs/openapi.json", found)
 
     def test_a_replacement_whose_call_site_does_not_call_it_fails(self):
@@ -972,7 +972,7 @@ class Commander(_MutationTestBase):
                                                                    "fn": "create_thread_instance"}
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            f"commander decision conn-task-show: fn create_thread_instance in {THREAD_START} makes "
+            f"conn_client decision conn-task-show: fn create_thread_instance in {THREAD_START} makes "
             "no shipped supported call GET /api/v1/tasks/{task}"])
 
     def test_a_call_site_in_the_right_file_but_the_wrong_function_fails(self):
@@ -981,7 +981,7 @@ class Commander(_MutationTestBase):
             self.decision(block, "conn-task-show")["call_site"]["fn"] = "list_page"
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            f"commander decision conn-task-show: fn list_page in {CLIENT} makes no shipped "
+            f"conn_client decision conn-task-show: fn list_page in {CLIENT} makes no shipped "
             "supported call GET /api/v1/tasks/{task}"])
 
     def test_a_call_site_in_test_code_fails(self):
@@ -992,7 +992,7 @@ class Commander(_MutationTestBase):
                 "via": ["get_task"]}
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-task-show: fn "
+            "conn_client decision conn-task-show: fn "
             "reads_omega_board_and_detail_with_attention_deliverables_and_pr not found in shipped "
             f"code of {CLIENT}"])
 
@@ -1004,9 +1004,9 @@ class Commander(_MutationTestBase):
         path.write_text(text.replace(old, "            // self.instances(None),\n"
                                           "            async { Ok(Vec::new()) },\n"))
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-project-list: fn conn_projects_including_unavailable does "
+            "conn_client decision conn-project-list: fn conn_projects_including_unavailable does "
             "not call its via helper instances",
-            "commander decision conn-project-list: fn conn_projects_including_unavailable in "
+            "conn_client decision conn-project-list: fn conn_projects_including_unavailable in "
             f"{THREAD_START} makes no shipped supported call GET /api/v1/instances"])
 
     def test_an_inline_block_commented_via_call_fails(self):
@@ -1017,9 +1017,9 @@ class Commander(_MutationTestBase):
         path.write_text(text.replace(
             old, "            async { Ok(Vec::new()) }, /* self.instances(None), */\n"))
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-project-list: fn conn_projects_including_unavailable does "
+            "conn_client decision conn-project-list: fn conn_projects_including_unavailable does "
             "not call its via helper instances",
-            "commander decision conn-project-list: fn conn_projects_including_unavailable in "
+            "conn_client decision conn-project-list: fn conn_projects_including_unavailable in "
             f"{THREAD_START} makes no shipped supported call GET /api/v1/instances"])
 
     def test_a_comment_marker_inside_a_string_keeps_the_call(self):
@@ -1045,12 +1045,12 @@ class Commander(_MutationTestBase):
             del self.decision(block, "conn-task-show")["call_site"]
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-task-show: call_site needs file and fn"])
-        code, out = run("commander", "--root", str(self.tmp))
+            "conn_client decision conn-task-show: call_site needs file and fn"])
+        code, out = run("conn_client", "--root", str(self.tmp))
         self.assertEqual(code, 1, out)
         self.assertIn("conn-task-show: GET /api/v1/conn/tasks/{task}  with task-show GET "
                       "/api/v1/tasks/{task} (no call_site fn ?)", out)
-        self.assertIn("FAIL commander decision conn-task-show: call_site needs file and fn", out)
+        self.assertIn("FAIL conn_client decision conn-task-show: call_site needs file and fn", out)
 
     def test_a_new_production_caller_of_a_test_only_gap_is_unclassified(self):
         # Its own row and baseline entry admit it elsewhere; the test-only decision must not.
@@ -1061,21 +1061,21 @@ class Commander(_MutationTestBase):
         before = text[:text.index(anchor)]
         line = before.count("\n") + 2
         path.write_text(before + '    pub async fn panels(&self) -> TasksResult<Value> {\n'
-                        '        self.call(GatewayRequest::get("/panels")).await\n    }\n\n'
+                        '        self.call(HubRequest::get("/panels")).await\n    }\n\n'
                         + text[text.index(anchor):])
         data = json.loads((self.tmp / callers.DATA).read_text())
         data["rows"].append({
             "consumer": "conn-orbit", "file": CLIENT, "owner": "none: not served",
-            "site": {"kind": "gateway-request", "method": "GET", "shape": "/api/v1/conn/panels"},
+            "site": {"kind": "hub-request", "method": "GET", "shape": "/api/v1/conn/panels"},
             "status": "retirement-candidate",
             "retirement": {"owner": "Conn shared core", "decision": "a reviewer's note",
-                           "reason": "a production panels read the Gateway does not serve"}})
+                           "reason": "a production panels read the Hub does not serve"}})
         data["unsupported"].append({
             "caller": "conn-orbit", "file": CLIENT, "method": "GET", "path": "/api/v1/conn/panels",
             "status": "retirement-candidate", "sites": 1, "why": "an invented call for the test"})
         (self.tmp / callers.DATA).write_text(json.dumps(data))
         self.assertEqual(problems(self.tmp), [
-            f"unclassified Commander call: GET /api/v1/conn/panels (conn-orbit) at {CLIENT}:{line}"])
+            f"unclassified Conn call: GET /api/v1/conn/panels (conn-orbit) at {CLIENT}:{line}"])
 
     def test_two_real_sites_under_one_row_need_a_decision_for_two(self):
         # One row (count 2) and a baseline entry (sites 2) admit both sites; a decision for one
@@ -1094,7 +1094,7 @@ class Commander(_MutationTestBase):
                      "count": 2},
             "status": "retirement-candidate",
             "retirement": {"owner": "Desktop", "decision": "a reviewer's note",
-                           "reason": "a new call the Gateway does not serve, with an owner"}})
+                           "reason": "a new call the Hub does not serve, with an owner"}})
         data["unsupported"].append({
             "caller": "Desktop web toolbar", "file": TOOLBAR, "method": "GET",
             "path": "/api/v1/conn/widgets", "status": "retirement-candidate", "sites": 2,
@@ -1103,10 +1103,10 @@ class Commander(_MutationTestBase):
                     "decision": "removal", "file": TOOLBAR, "status": "retirement-candidate",
                     "sites": 1, "owner": "Desktop", "adopted": False, "decide": "Nick",
                     "impact": "an invented call for the test"}
-        data["commander"]["decisions"].append(decision)
+        data["conn_client"]["decisions"].append(decision)
         (self.tmp / callers.DATA).write_text(json.dumps(data))
         self.assertEqual(problems(self.tmp), [
-            "Commander call GET /api/v1/conn/widgets (Desktop web toolbar) has 2 sites in "
+            "Conn call GET /api/v1/conn/widgets (Desktop web toolbar) has 2 sites in "
             f"{TOOLBAR}; its entry names 1: {TOOLBAR}:{first}"])
         decision["sites"] = 2
         (self.tmp / callers.DATA).write_text(json.dumps(data))
@@ -1117,16 +1117,16 @@ class Commander(_MutationTestBase):
             del self.decision(block, "conn-project-list")["call_site"]["via"]
         self.block(drop)
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-project-list: fn conn_projects_including_unavailable in "
+            "conn_client decision conn-project-list: fn conn_projects_including_unavailable in "
             f"{THREAD_START} makes no shipped supported call GET /api/v1/instances"])
 
         def stray(block):
             self.decision(block, "conn-project-list")["call_site"]["via"] = ["branches"]
         self.block(stray)
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-project-list: fn conn_projects_including_unavailable does "
+            "conn_client decision conn-project-list: fn conn_projects_including_unavailable does "
             "not call its via helper branches",
-            "commander decision conn-project-list: fn conn_projects_including_unavailable in "
+            "conn_client decision conn-project-list: fn conn_projects_including_unavailable in "
             f"{THREAD_START} makes no shipped supported call GET /api/v1/instances"])
 
     def test_a_call_site_function_that_is_missing_or_calls_nothing_fails(self):
@@ -1135,13 +1135,13 @@ class Commander(_MutationTestBase):
             self.decision(block, "conn-project-list")["call_site"]["fn"] = "is_startable"
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-project-list: fn is_startable does not call its via helper "
+            "conn_client decision conn-project-list: fn is_startable does not call its via helper "
             "instances",
-            f"commander decision conn-project-list: fn is_startable in {THREAD_START} makes no "
+            f"conn_client decision conn-project-list: fn is_startable in {THREAD_START} makes no "
             "shipped supported call GET /api/v1/projects",
-            f"commander decision conn-project-list: fn is_startable in {THREAD_START} makes no "
+            f"conn_client decision conn-project-list: fn is_startable in {THREAD_START} makes no "
             "shipped supported call GET /api/v1/instances",
-            f"commander decision conn-task-show: fn no_such_fn not found in shipped code of "
+            f"conn_client decision conn-task-show: fn no_such_fn not found in shipped code of "
             f"{CLIENT}"])
 
     def test_a_replacement_needs_an_equivalence(self):
@@ -1149,7 +1149,7 @@ class Commander(_MutationTestBase):
             self.decision(block, "conn-task-show")["equivalence"] = " "
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-task-show: a replacement needs a concrete `equivalence`"])
+            "conn_client decision conn-task-show: a replacement needs a concrete `equivalence`"])
 
     def test_a_removal_that_is_adopted_fails(self):
         def change(block):
@@ -1157,8 +1157,8 @@ class Commander(_MutationTestBase):
             self.decision(block, "conn-instance-work")["decide"] = "someone"
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander removal conn-instance-work: decide must be Nick",
-            "commander removal conn-thread-list: adopted must be false until Nick decides"])
+            "conn_client removal conn-instance-work: decide must be Nick",
+            "conn_client removal conn-thread-list: adopted must be false until Nick decides"])
 
     def test_a_replacement_that_loses_fields_waits_for_nick(self):
         def change(block):
@@ -1167,9 +1167,9 @@ class Commander(_MutationTestBase):
             lost["owner"], lost["decide"] = "", "the lead"
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-task-list: `lost` needs an owner",
-            "commander decision conn-task-list: `lost` decide must be Nick",
-            "commander decision conn-task-show: `lost` adopted must be false until Nick decides"])
+            "conn_client decision conn-task-list: `lost` needs an owner",
+            "conn_client decision conn-task-list: `lost` decide must be Nick",
+            "conn_client decision conn-task-show: `lost` adopted must be false until Nick decides"])
 
     def test_a_removal_without_an_owner_or_impact_fails(self):
         def change(block):
@@ -1177,8 +1177,8 @@ class Commander(_MutationTestBase):
             d["owner"], d["impact"] = "", "   "
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander removal conn-thread-list: needs an owner",
-            "commander removal conn-thread-list: needs an impact"])
+            "conn_client removal conn-thread-list: needs an owner",
+            "conn_client removal conn-thread-list: needs an impact"])
 
     def test_a_removal_with_an_unserved_partial_fails(self):
         def change(block):
@@ -1186,7 +1186,7 @@ class Commander(_MutationTestBase):
                 "/api/v1/instances/{instance}/destroy"
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-instance-destroy: partial instance-destroy DELETE "
+            "conn_client decision conn-instance-destroy: partial instance-destroy DELETE "
             "/api/v1/instances/{instance}/destroy is not served by docs/openapi.json"])
 
     def test_a_decision_for_a_served_path_fails(self):
@@ -1195,7 +1195,7 @@ class Commander(_MutationTestBase):
         doc["paths"]["/api/v1/conn/projects"] = {"get": {"operationId": "conn-project-list-v2"}}
         path.write_text(json.dumps(doc))
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-project-list: GET /api/v1/conn/projects is served "
+            "conn_client decision conn-project-list: GET /api/v1/conn/projects is served "
             "(conn-project-list-v2); it is not a gap"])
 
     def test_a_live_call_that_the_document_now_serves_fails_both_ways(self):
@@ -1206,7 +1206,7 @@ class Commander(_MutationTestBase):
         path.write_text(json.dumps(doc))
         self.assertEqual(problems(self.tmp), [
             "now served: GET /api/v1/conn/panels is conn-panel-list; mark it supported",
-            "commander decision conn-orbit GET /api/v1/conn/panels: GET /api/v1/conn/panels is "
+            "conn_client decision conn-orbit GET /api/v1/conn/panels: GET /api/v1/conn/panels is "
             "served (conn-panel-list); it is not a gap"])
 
     def test_a_decision_for_a_call_that_is_gone_is_stale(self):
@@ -1217,15 +1217,15 @@ class Commander(_MutationTestBase):
                 "decide": "Nick", "impact": "a call that no client makes any more"})
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "stale commander decision: conn-orbit GET /api/v1/conn/gone is not an unsupported "
-            "call any Commander client makes"])
+            "stale conn_client decision: conn-orbit GET /api/v1/conn/gone is not an unsupported "
+            "call any Conn client makes"])
 
     def test_an_unknown_release_id_fails_and_leaves_the_real_one_undecided(self):
         def change(block):
             self.decision(block, "conn-thread-list")["request"] = "conn-thread-listing"
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-thread-listing: not an unsupported release 2214 id",
+            "conn_client decision conn-thread-listing: not an unsupported release 2214 id",
             NOT_DECIDED.format("conn-thread-list", "GET", "/api/v1/conn/threads")])
 
     def test_a_missing_release_id_fails(self):
@@ -1238,12 +1238,12 @@ class Commander(_MutationTestBase):
             self.decision(block, "conn-thread-list")["method"] = "POST"
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-thread-list: POST /api/v1/conn/threads differs from release "
+            "conn_client decision conn-thread-list: POST /api/v1/conn/threads differs from release "
             "2214's GET /api/v1/conn/threads"])
 
-    def test_a_request_decided_twice_or_also_in_station_or_gap_fails(self):
+    def test_a_request_decided_twice_or_also_in_conn_server_or_gap_fails(self):
         # No id is a GAP since 2D-7. Make conn-thread-record one again in the copy: a GAP reason in
-        # operations.txt and a retirement owner in inventory.json, and no station entry.
+        # operations.txt and a retirement owner in inventory.json, and no conn_server entry.
         self.edit(OPERATIONS, "unsupported conn-thread-record      # RETIRED: conn-server no longer calls it; "
                   "thread title uploads were removed in 2D-7",
                   "unsupported conn-thread-record      # GAP: a caller for this test")
@@ -1253,35 +1253,35 @@ class Commander(_MutationTestBase):
         path.write_text(json.dumps(inventory))
 
         def change(block):
-            block["station"] = [e for e in block["station"] if e["request"] != "conn-thread-record"]
+            block["conn_server"] = [e for e in block["conn_server"] if e["request"] != "conn-thread-record"]
             block["decisions"].append(dict(self.decision(block, "conn-thread-list")))
             block["decisions"].append({"request": "conn-thread-record", "method": "POST",
                                        "path": "/api/v1/conn/environments/{environment}/threads",
                                        "decision": "removal",
                                        "owner": "x", "impact": "y", "adopted": False,
                                        "decide": "Nick"})
-            block["station"].append({"request": "conn-task-show", "owner": "Conn Server",
-                                     "reason": "a station id that is also decided"})
-            block["station"].append({"request": "conn-thread-record", "owner": "Conn Server",
+            block["conn_server"].append({"request": "conn-task-show", "owner": "Conn Server",
+                                     "reason": "a conn_server id that is also decided"})
+            block["conn_server"].append({"request": "conn-thread-record", "owner": "Conn Server",
                                      "reason": "a GAP id that inventory.json already owns"})
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander decision conn-thread-list: decided more than once",
-            "commander decision conn-thread-record: a GAP id is owned by its inventory.json "
+            "conn_client decision conn-thread-list: decided more than once",
+            "conn_client decision conn-thread-record: a GAP id is owned by its inventory.json "
             "retirement, not by a decision",
-            "commander station entry conn-task-show: listed or decided more than once",
-            "commander station entry conn-thread-record: listed or decided more than once",
-            "commander station entry conn-thread-record: a GAP id is owned by its inventory.json "
+            "conn_client conn_server entry conn-task-show: listed or decided more than once",
+            "conn_client conn_server entry conn-thread-record: listed or decided more than once",
+            "conn_client conn_server entry conn-thread-record: a GAP id is owned by its inventory.json "
             "retirement, not here"])
 
-    def test_a_station_entry_needs_an_owner_a_reason_and_a_real_id(self):
+    def test_a_conn_server_entry_needs_an_owner_a_reason_and_a_real_id(self):
         def change(block):
-            block["station"][0]["owner"] = ""
-            block["station"].append({"request": "conn-me", "owner": "Conn Server", "reason": "x"})
+            block["conn_server"][0]["owner"] = ""
+            block["conn_server"].append({"request": "conn-me", "owner": "Conn Server", "reason": "x"})
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander station entry conn-environment-cleanup: needs an owner",
-            "commander station entry conn-me: not an unsupported release 2214 id"])
+            "conn_client conn_server entry conn-environment-cleanup: needs an owner",
+            "conn_client conn_server entry conn-me: not an unsupported release 2214 id"])
 
     def test_no_call_is_excludable_in_the_real_tree(self):
         # The beacon pair, planted without patching EXCLUDABLE: the empty list admits neither.
@@ -1291,13 +1291,13 @@ class Commander(_MutationTestBase):
         data["extractors"].append(BEACON_EXTRACTOR)
         data["rows"].extend(BEACON_ROWS)
         data["unsupported"].extend(BEACON_UNSUPPORTED)
-        data["commander"]["clients"].append(BEACON_CALLER)
-        data["commander"]["excluded"].extend(BEACON_EXCLUDED)
+        data["conn_client"]["clients"].append(BEACON_CALLER)
+        data["conn_client"]["excluded"].extend(BEACON_EXCLUDED)
         path.write_text(json.dumps(data))
         self.assertEqual(problems(self.tmp), [
-            f"Commander exclusion not allowed: {BEACON_CALLER} PUT /api/v1/conn/me/beacon; only a "
+            f"Conn exclusion not allowed: {BEACON_CALLER} PUT /api/v1/conn/me/beacon; only a "
             "call listed in EXCLUDABLE may be excluded, under its owning slice",
-            f"Commander exclusion not allowed: {BEACON_CALLER} DELETE "
+            f"Conn exclusion not allowed: {BEACON_CALLER} DELETE "
             "/api/v1/conn/me/beacon/{beacon}; only a call listed in EXCLUDABLE may be excluded, "
             "under its owning slice"])
 
@@ -1311,9 +1311,9 @@ class Commander(_MutationTestBase):
                                       "reason": "an exclusion that nobody owns"})
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "Commander exclusion not allowed: conn-orbit GET /api/v1/conn/panels; only a call "
+            "Conn exclusion not allowed: conn-orbit GET /api/v1/conn/panels; only a call "
             "listed in EXCLUDABLE may be excluded, under its owning slice",
-            "Commander call GET /api/v1/conn/panels (conn-orbit) is both decided and excluded"])
+            "Conn call GET /api/v1/conn/panels (conn-orbit) is both decided and excluded"])
 
     def test_excluding_an_excludable_call_under_another_owner_fails(self):
         self.plant_beacon()
@@ -1321,7 +1321,7 @@ class Commander(_MutationTestBase):
             block["excluded"][0]["owner"] = "Conn iPhone"
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            f"Commander exclusion not allowed: {BEACON_CALLER} PUT /api/v1/conn/me/beacon; only a "
+            f"Conn exclusion not allowed: {BEACON_CALLER} PUT /api/v1/conn/me/beacon; only a "
             "call listed in EXCLUDABLE may be excluded, under its owning slice"])
 
     def test_an_exclusion_for_a_call_nobody_makes_is_stale(self):
@@ -1335,7 +1335,7 @@ class Commander(_MutationTestBase):
                                if u["path"] != "/api/v1/conn/me/beacon/{beacon}"]
         path.write_text(json.dumps(data))
         found = problems(self.tmp)
-        self.assertIn(f"stale Commander exclusion: {BEACON_CALLER} DELETE "
+        self.assertIn(f"stale Conn exclusion: {BEACON_CALLER} DELETE "
                       "/api/v1/conn/me/beacon/{beacon} is not called any more; remove the "
                       "entry", found)
 
@@ -1343,7 +1343,7 @@ class Commander(_MutationTestBase):
         self.plant_beacon()
         self.block(lambda b: b["excluded"].append(dict(b["excluded"][0])))
         self.assertEqual(problems(self.tmp), [
-            f"Commander exclusion {BEACON_CALLER} PUT /api/v1/conn/me/beacon: listed "
+            f"Conn exclusion {BEACON_CALLER} PUT /api/v1/conn/me/beacon: listed "
             "more than once"])
 
     def test_a_decision_naming_a_call_without_method_and_path_fails(self):
@@ -1352,7 +1352,7 @@ class Commander(_MutationTestBase):
                                        "method": "GET", "path": "/api/v1/conn/threads"})
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "commander decision needs exactly one of request and call: {'request': "
+            "conn_client decision needs exactly one of request and call: {'request': "
             "'conn-thread-list', 'call': 'conn-orbit', 'method': 'GET', 'path': "
             "'/api/v1/conn/threads'}"])
 

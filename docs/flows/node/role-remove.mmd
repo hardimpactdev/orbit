@@ -10,8 +10,8 @@ sequenceDiagram
   %% lane P icon=server pill=target tone=purple
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no --offline CLI flag; force and purge_data are JSON body fields) — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway and sealed whole-action JetStream role.remove order/receipt replace per-primitive planner steps, never-touched shortcut, and Swamp/Router/CI-runner/PHP-pools/Metrics phases — whole-action JetStream orders (ADR 0271)
-  participant GW as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub and sealed whole-action JetStream role.remove order/receipt replace per-primitive planner steps, never-touched shortcut, and Swamp/Router/CI-runner/PHP-pools/Metrics phases — whole-action JetStream orders (ADR 0271)
+  participant GW as Hub<br/>orbit-hub
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
   participant P as Fleet nodes<br/>Caddy · DNS
@@ -34,7 +34,7 @@ sequenceDiagram
     %%> Errors:
     %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404` (`not_found`), `409` (`node_role.claim_busy`, `operation.target_busy`, `operation.idempotency_conflict`, `instance.host_busy`, `node.has_database_servers`, or `node.has_routes`), or `422` (`validation.failed`, message `The request data is invalid.`, per-field `details` for unknown role, protected `vpn`, invalid body, `purge_data` without `force`, or invalid `Idempotency-Key`); no Operation starts
   else admitted
-    %% deviation: records previous status in input; a refusal before any host change restores it, a later failure or a Gateway restart marks the role failed
+    %% deviation: records previous status in input; a refusal before any host change restores it, a later failure or a Hub restart marks the role failed
     Note over GW: Mark removing<br/>save previous status · node.role_remove
     %%> Result:
     %%> - holds the node lock, saves the previous status (`active` or `failed`), sets the role to `removing` in SQLite, and starts a `node.role_remove` Operation with `input: {"role": "<role>", "purge_data": <bool>, "previous": "<active|failed>"}`
@@ -69,7 +69,7 @@ sequenceDiagram
       %%> - runs under the node's role lock, checks which other roles remain on the node, and keeps shared software (Caddy, runtimes, egress proxy, container hosts) still used by another role
       %%> - stops and removes the role's services and software in idempotent steps, clears the role mark, and journals the result
       %%> - `hub` and `gateway` name one role: the order clears its mark under whichever name the node recorded, so an interrupted rename leaves no mark or broker port behind
-      %%> - for `mail-dev`: removes the fleet's Mailpit with its mail; the Gateway then withdraws the Route `mailpit.<suffix>`; existing Instances keep their last target
+      %%> - for `mail-dev`: removes the fleet's Mailpit with its mail; the Hub then withdraws the Route `mailpit.<suffix>`; existing Instances keep their last target
       %%> - for `app-dev`: removes a Mailpit the node still runs itself, removes the egress proxy (`orbit-proxy.service`, user `orbit-proxy`) when unused, removes `/etc/modprobe.d/orbit-instances-zfs.conf`, deletes the configured `instance_project`, guard ACL, and bridge once unused, and deletes the ZFS or nested btrfs `instance_pool` only when tagged `user.orbit.instance-host=true` (refusing before any change with `instance.host_busy` if still in use); for nested btrfs pools removes `/var/lib/orbit/instance-pool/pool` and non-mount `/var/lib/orbit/instance-pool` even on retries; an operator pool stays
       %%> Retained:
       %%> - database data and credentials stay unless `purge_data`; system packages and the agent user stay on the node

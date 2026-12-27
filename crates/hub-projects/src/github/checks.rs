@@ -1,4 +1,4 @@
-//! The Required check on a commit, read through the Gateway's GitHub App: the call the auto-deploy merge check and
+//! The Required check on a commit, read through the Hub's GitHub App: the call the auto-deploy merge check and
 //! `instance:deployment-source:checks` make.
 //!
 //! Ported from Orbit's `HttpGitHubApi::checkRuns` and `checkRun`, `RequiredCheckState` and `GitHubCheckRun::passedOn`
@@ -88,7 +88,7 @@ impl RequiredCheckState {
     }
 }
 
-/// What the Gateway read about one Required check on one commit.
+/// What the Hub read about one Required check on one commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RequiredCheck {
     pub name: String,
@@ -115,7 +115,7 @@ pub fn valid_check_name(name: &str) -> bool {
 /// [`GitHubError::Invalid`] for a malformed SHA or name, [`GitHubError::Key`] for an unusable stored key,
 /// and [`GitHubError::Unavailable`] for anything GitHub did not answer as expected.
 pub async fn required_check(
-    gateway: &AppState,
+    app_state: &AppState,
     repository: &Repository,
     sha: &str,
     check_name: &str,
@@ -126,7 +126,7 @@ pub async fn required_check(
     if !valid_check_name(check_name) {
         return Err(GitHubError::Invalid("check name"));
     }
-    let api = &gateway.github_api;
+    let api = &app_state.github_api;
     let cache = super::read_cache::resolve().await?;
     let token = cache.token(api, repository, Permission::Checks).await?;
     let runs = match check_runs_inner(api, &token, repository, sha, check_name).await {

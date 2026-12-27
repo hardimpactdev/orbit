@@ -1,4 +1,4 @@
-//! T3's `pathExpansion.ts` (`provider-core/src/server`): `~` in a path, and only in the
+//! Upstream's `pathExpansion.ts` (`provider-core/src/server`): `~` in a path, and only in the
 //! variables that name a home folder. Providers and terminals expand the same way.
 
 /// `HOME_PATH_VARIABLES` (`provider-core/src/server/pathExpansion.ts`): the only instance

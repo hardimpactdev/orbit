@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::live::RT;
 use crate::ui_tests::{labelled, mount_app_with_server, render_twice, sidebar_rows};
 
@@ -220,9 +220,9 @@ fn spawn_fake_server_with(
 /// Pumps the app until `done` holds, or fails after a while.
 fn pump_until(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     what: &str,
-    mut done: impl FnMut(&ConnApp, &[Seen]) -> bool,
+    mut done: impl FnMut(&ConnMacApp, &[Seen]) -> bool,
     seen: &mut Vec<Seen>,
     server: &FakeServer,
 ) {
@@ -249,7 +249,7 @@ fn subscribes<'a>(seen: &'a [Seen], session: u8, thread: &str) -> Vec<&'a Seen> 
         .collect()
 }
 
-fn entries(app: &ConnApp, thread: &str) -> usize {
+fn entries(app: &ConnMacApp, thread: &str) -> usize {
     app.thread(thread).map_or(0, |state| state.entries.len())
 }
 

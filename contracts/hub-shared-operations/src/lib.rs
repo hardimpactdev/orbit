@@ -1,8 +1,8 @@
-//! Orbit Gateway HTTP operations, each defined once.
+//! Orbit Hub HTTP operations, each defined once.
 //!
-//! An [`Operation`] is the whole public contract of one route: its Gateway name and OpenAPI
+//! An [`Operation`] is the whole public contract of one route: its Hub name and OpenAPI
 //! `operationId`, method and path, parameters, who may call it, and every answer by status with
-//! its stable error codes and fixed headers. The Gateway registers and answers the route from it,
+//! its stable error codes and fixed headers. The Hub registers and answers the route from it,
 //! Conn's clients read the answers with the wire types beside it, and `orbit-hub-openapi`
 //! derives the route's OpenAPI 3.1 operation from the same value.
 //!
@@ -15,7 +15,7 @@
 //! and answers (`ConnEnvironmentId`, `InstanceId`, `IdempotencyKey`, `Forbidden`, `NotFound`,
 //! `ValidationFailed`) stay in the document and are named, never copied.
 //!
-//! [`device_relay`] is no Gateway route: it is the wire Conn and Orbit Agent share for a Mac's simulators.
+//! [`device_relay`] is no Hub route: it is the wire Conn and Orbit Agent share for a Mac's simulators.
 //!
 //! No transport, retries or business rules: a definition says what the wire carries, not how to
 //! send it or when to read again.
@@ -34,7 +34,7 @@ pub use wire::{
     OperationStatus, ProgressPhase, Reply, TokenType,
 };
 
-/// The prefix the Gateway mounts every API route under.
+/// The prefix the Hub mounts every API route under.
 pub const API_PREFIX: &str = "/api/v1";
 
 /// Every operation defined here, in the order the exporter places them, ahead of
@@ -85,10 +85,10 @@ impl Method {
     }
 }
 
-/// One Gateway API operation.
+/// One Hub API operation.
 #[derive(Debug)]
 pub struct Operation {
-    /// The Gateway's operation name (`conn:environment:session`): its route, MCP tool and Activity name.
+    /// The Hub's operation name (`conn:environment:session`): its route, MCP tool and Activity name.
     pub name: &'static str,
     /// The OpenAPI `operationId` (`conn-environment-session`).
     pub operation_id: &'static str,
@@ -111,7 +111,7 @@ pub struct Operation {
 }
 
 impl Operation {
-    /// The path template under [`API_PREFIX`], as the Gateway registers it (`/operations/{id}`).
+    /// The path template under [`API_PREFIX`], as the Hub registers it (`/operations/{id}`).
     pub fn route(&self) -> &'static str {
         self.path.strip_prefix(API_PREFIX).unwrap_or(self.path)
     }
@@ -137,13 +137,13 @@ impl Operation {
 /// Who may call an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Auth {
-    /// How the Gateway admits the caller.
+    /// How the Hub admits the caller.
     pub access: Access,
     /// The operation is HTTP only, never an MCP tool: its answer carries a secret no transcript may hold.
     pub http_only: bool,
 }
 
-/// How the Gateway admits a caller.
+/// How the Hub admits a caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
     /// No identity (OpenAPI `security: []`).
@@ -153,13 +153,13 @@ pub enum Access {
     /// A registered WireGuard peer with a direct access grant to the node that serves the resource, or that
     /// node itself (`403 node_access.required` otherwise).
     ServingNodeGrant,
-    /// A registered WireGuard peer with Gateway authority or a direct access grant to any node
-    /// (`403 node_access.required` otherwise): the Gateway's collection scope.
+    /// A registered WireGuard peer with Hub authority or a direct access grant to any node
+    /// (`403 node_access.required` otherwise): the Hub's collection scope.
     AnyNodeGrant,
 }
 
 impl Access {
-    /// The `403` codes the Gateway's admission middleware answers before the handler runs, so every
+    /// The `403` codes the Hub's admission middleware answers before the handler runs, so every
     /// operation behind it documents them. Public routes are not behind it.
     pub const fn refusals(self) -> &'static [ErrorCode] {
         match self {

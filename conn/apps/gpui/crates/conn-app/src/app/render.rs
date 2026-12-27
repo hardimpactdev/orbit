@@ -21,11 +21,11 @@ use crate::theme::hsla;
 use gpui_kit::prelude::FluentBuilder as _;
 
 use super::{
-    ConnApp, NewRightPanelSurface, NewThread, RENDERS, SeamDrag, ToggleRightPanel, ToggleSidebar,
-    ToggleTerminal, clamp_terminal_drawer_height, regions,
+    ConnMacApp, NewRightPanelSurface, NewThread, RENDERS, SeamDrag, ToggleRightPanel,
+    ToggleSidebar, ToggleTerminal, clamp_terminal_drawer_height, regions,
 };
 
-impl ConnApp {
+impl ConnMacApp {
     /// A full-height seam with a `16px` (`w-4`) drag handle over it (Conn's `SidebarRail`):
     /// a `1px` stripe lights on hover, dragging resizes, and double-click resets the width.
     pub(super) fn render_seam(
@@ -554,7 +554,7 @@ impl ConnApp {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// The workspace rail and the thread sidebar: the [`regions::ShellRegion`] that draws them
     /// renders through here. What the sidebar shows that changes the app (a held drop the server
     /// has shown through, the ranked message matches) is settled here, as it is drawn.
@@ -731,7 +731,7 @@ impl ConnApp {
     }
 }
 
-impl Render for ConnApp {
+impl Render for ConnMacApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.sync_details_task_history();
         self.sync_details_schedules(cx);
@@ -762,7 +762,7 @@ impl Render for ConnApp {
         let viewport_h = f32::from(viewport.height);
         let mut root = div()
             .id("conn-shell-root")
-            .a11y_group("shell.root", "Commander workspace")
+            .a11y_group("shell.root", "Conn workspace")
             .track_focus(&self.focus_handle)
             .capture_key_down(
                 cx.listener(|app, event: &gpui_kit::KeyDownEvent, window, cx| {

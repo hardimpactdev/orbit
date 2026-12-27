@@ -468,7 +468,7 @@ fn a_threads_unsent_input_is_saved_and_comes_back_on_the_next_start(cx: &mut Tes
 /// typed in one thread and saved, and another in a second thread. Both must be on disk.
 #[gpui_kit::test]
 fn drafts_typed_beside_a_second_bundle_are_both_kept(cx: &mut TestAppContext) {
-    use crate::commander_transition::{Sibling, Step, step};
+    use crate::app_transition::{Sibling, Step, step};
     use crate::handover::Started;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -485,13 +485,14 @@ fn drafts_typed_beside_a_second_bundle_are_both_kept(cx: &mut TestAppContext) {
         });
         (window, app)
     };
-    let open = |cx: &mut TestAppContext, app: &gpui_kit::Entity<crate::app::ConnApp>, id: &str| {
-        cx.update(|cx| {
-            app.update(cx, |app, cx| {
-                app.set_thread_for_test(id.to_owned(), ThreadState::new(id), cx);
+    let open =
+        |cx: &mut TestAppContext, app: &gpui_kit::Entity<crate::app::ConnMacApp>, id: &str| {
+            cx.update(|cx| {
+                app.update(cx, |app, cx| {
+                    app.set_thread_for_test(id.to_owned(), ThreadState::new(id), cx);
+                });
             });
-        });
-    };
+        };
 
     let daily = start(cx);
     let running = Sibling {

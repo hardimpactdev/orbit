@@ -186,7 +186,7 @@ pub fn acl_read(input: &ReadInput) -> Result<AclRead, Failure> {
 /// Ensures one network ACL.
 ///
 /// Present: creates the ACL, or replaces its description, configuration and rules when any differs. The `PUT` uses the
-/// order's `etag` when the Gateway sends the one its read planned from, and the `ETag` of this call's own read otherwise.
+/// order's `etag` when the Hub sends the one its read planned from, and the `ETag` of this call's own read otherwise.
 /// A live `ETag` that is not the order's fails `incus.acl_changed` and writes nothing. Absent deletes an unused ACL.
 /// `etag` applies to the `PUT` only. A delete is not conditional on Incus 7.0.2, so an order that sets `etag` and
 /// deletes fails `incus.input_invalid` before any request. Answers the number of changes, 0 on a repeat.

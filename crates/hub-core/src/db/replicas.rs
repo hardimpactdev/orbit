@@ -148,7 +148,7 @@ pub async fn invalidate(destination: &str, generation: &str) -> Result<()> {
 }
 
 /// Register both ends in a single statement before the first allocation. No tickets or
-/// credentials are in the plan. A Gateway restart cannot orphan a superseded generation.
+/// credentials are in the plan. A Hub restart cannot orphan a superseded generation.
 pub async fn track(plan: &Plan) -> Result<()> {
     sql(
         "INSERT INTO instance_replica_resources (generation,staging,plan)

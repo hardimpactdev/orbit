@@ -7,7 +7,7 @@
 //! refuses the peer for [`orbit_proto::remote_control::DROP_REFUSAL_SECS`]. The guest takes no part. One drop covers the
 //! host's screen, its device relay and its VMs, so a Mac gets it whichever of Screen and Simulators is on.
 //!
-//! - **Grant removal** (`consumer` → `serving`): to `serving` when it is a Mac host. A grant to the Gateway node reaches
+//! - **Grant removal** (`consumer` → `serving`): to `serving` when it is a Mac host. A grant to the Hub node reaches
 //!   every node, so its removal goes to every Mac host.
 //! - **Identity change** and **node removal**: to every Mac host other than the node itself, with the address the
 //!   node has *before* the change. Both callers run the hooks before they write the new identity or delete the node.
@@ -27,7 +27,7 @@ use crate::state::AppState;
 
 /// Sends one `remote_control.drop_peer` to a host.
 pub trait DropSender: Send + Sync {
-    /// Sends `params` to `host`'s Technician and waits for its answer.
+    /// Sends `params` to `host`'s Orbit Agent and waits for its answer.
     fn drop_peer<'a>(
         &'a self,
         state: &'a AppState,
@@ -104,7 +104,7 @@ struct Drop {
     hosts: Vec<String>,
 }
 
-/// Mac Technicians serve VM routes and the device relay, so every enrolled Mac counts, whatever its switches say.
+/// Mac Orbit Agents serve VM routes and the device relay, so every enrolled Mac counts, whatever its switches say.
 /// `devices` alone adds none: a Mac without an agent gets no converge and no device token, and no order can reach it.
 /// Include every Mac opted into Screen even when it has no VM routes.
 async fn mac_hosts() -> db::Result<Vec<String>> {
@@ -127,7 +127,7 @@ async fn planned(state: &AppState, node: &str, change: Revocation<'_>) -> db::Re
         // A grant to itself counts: it is what lets a Mac open its own screen or devices.
         Revocation::Grant { serving } => {
             let hosts = mac_hosts().await?;
-            if access::gateway_node(state).await?.as_deref() == Some(serving) {
+            if access::hub_node(state).await?.as_deref() == Some(serving) {
                 hosts
             } else {
                 hosts.into_iter().filter(|host| host == serving).collect()
@@ -249,7 +249,7 @@ mod tests {
         }
     }
 
-    /// The Gateway's state with this hook alone, sending through `recorder`.
+    /// The Hub's state with this hook alone, sending through `recorder`.
     async fn hooked(app: &Application, recorder: &Recorder) -> AppState {
         let mut state: AppState = (*crate::testing::state(app).await).clone();
         state.access_hooks = Arc::new(vec![Arc::new(AccessRemoval::with_sender(recorder.clone()))]);
@@ -272,7 +272,7 @@ mod tests {
         .unwrap();
     }
 
-    /// Mac hosts `nick` and `studio`, a Linux host `beast`, the Gateway node, and operator node `phone`.
+    /// Mac hosts `nick` and `studio`, a Linux host `beast`, the Hub node, and operator node `phone`.
     async fn fleet() {
         crate::testing::record_serving().await;
         node("nick", "10.44.0.9", "macos", true).await;
@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[laravel::test(app = crate::testing::testing)]
-    async fn remote_control_revoke_a_grant_to_the_gateway_node_fans_out_to_every_mac_host(
+    async fn remote_control_revoke_a_grant_to_the_hub_node_fans_out_to_every_mac_host(
         app: Application,
     ) {
         fleet().await;

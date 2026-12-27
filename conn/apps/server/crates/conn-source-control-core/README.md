@@ -4,7 +4,7 @@ The source control rules that the engine needs too. It sits below both `conn-eng
 `conn-source-control`, so the engine never depends on a feature crate. Text in, text out: no
 I/O, no async, no state.
 
-| Path | Holds | T3 |
+| Path | Holds | upstream |
 | --- | --- | --- |
 | `src/registry/` | The host definition registry (`mod.rs`), its URL routes (`paths.rs`), thread link keys (`thread_keys.rs`) | `packages/source-control-core/src/shared/definition.ts`, `threadPullRequests.ts` |
 | `src/remote.rs` | Clone URL and remote text, the canonical repository path and key | `packages/shared/src/cloneUrl.ts`, `git.ts` |

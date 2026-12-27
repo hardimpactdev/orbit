@@ -70,7 +70,7 @@ pub(crate) static NAME: LazyLock<Regex> =
 pub struct Failure {
     /// The code the receipt carries.
     pub code: &'static str,
-    /// What the executor logs. Never sent to the Gateway: it can name paths, never content.
+    /// What the executor logs. Never sent to the Hub: it can name paths, never content.
     pub detail: String,
 }
 

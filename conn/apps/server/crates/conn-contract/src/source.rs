@@ -194,7 +194,7 @@ pub struct DesktopPanelSubscription {
     pub files_thread: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub files_only: bool,
-    /// Conn extension to T3's subscription: the desktop hosts agent browser tabs and registers
+    /// Conn extension to upstream's subscription: the desktop hosts agent browser tabs and registers
     /// them (`preview.desktopRegister`), so a Browser panel request leads to a tab. Only the
     /// GPUI host sends it; the Electron desktop does not, and an absent flag means `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -232,14 +232,14 @@ pub struct DefinitionRequest {
     pub thread_id: String,
     #[serde(flatten)]
     pub query: DefinitionQuery,
-    /// The full commit SHA the thread's checkout must have as `HEAD`. When set, Station
+    /// The full commit SHA the thread's checkout must have as `HEAD`. When set, Conn Server
     /// checks `HEAD` before any lookup and answers with [`VerifiedDefinitions`]; when it is
-    /// omitted, Station answers with the bare target list, as before.
+    /// omitted, Conn Server answers with the bare target list, as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_head_sha: Option<String>,
 }
 
-/// Station's answer to a [`DefinitionRequest`] that named `expectedHeadSha`.
+/// Conn Server's answer to a [`DefinitionRequest`] that named `expectedHeadSha`.
 ///
 /// `verified_head_sha` holds the checked `HEAD` only when it matched before and after the
 /// lookup. Otherwise `targets` is empty and `verified_head_sha` is `None`; a mismatch found
@@ -253,7 +253,7 @@ pub struct VerifiedDefinitions {
     pub verified_head_sha: Option<String>,
 }
 
-/// Either answer shape of `POST /api/files/definition`. A Station that predates
+/// Either answer shape of `POST /api/files/definition`. A Conn Server that predates
 /// `expectedHeadSha` ignores it and sends [`DefinitionResponse::Targets`], which carries no
 /// verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,7 +264,7 @@ pub enum DefinitionResponse {
 }
 
 impl DefinitionResponse {
-    /// The targets, kept only when Station attested exactly `expected_head_sha`. With no
+    /// The targets, kept only when Conn Server attested exactly `expected_head_sha`. With no
     /// expectation every target is kept. Hex case is ignored.
     pub fn into_targets(self, expected_head_sha: Option<&str>) -> Vec<DefinitionTarget> {
         let (targets, verified) = match self {

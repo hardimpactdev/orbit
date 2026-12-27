@@ -1,4 +1,4 @@
-//! The review guide's pure parts, as the T3 server has them: the settled review summary
+//! The review guide's pure parts, as the upstream server has them: the settled review summary
 //! (`pullRequestReviewGuideInput.ts`), the changed files and hunks read from git
 //! (`parseReviewGuideChange`, `headerPath`, `unquoteGitPatchPath`), the model's answer
 //! (the `buildReviewGuidePrompt` output schema) and `normalizeReviewGuide`.
@@ -584,11 +584,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Expected values from T3's `reviewPositionInPatch` on the same patch.
+    /// Expected values from upstream's `reviewPositionInPatch` on the same patch.
     #[test]
-    fn review_positions_as_t3_places_them() {
+    fn review_positions_as_upstream_places_them() {
         let patch = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,3 @@\n keep\n-old\n+new\n+++ not a header\n tail\ndiff --git a/gone.rs b/gone.rs\n--- a/gone.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n";
-        let expected: Value = serde_json::from_str(r#"[["a.rs",1,"new",{"kind":"context","oldLine":1,"newLine":1,"side":"right"}],["a.rs",2,"new",{"kind":"added","newLine":2}],["a.rs",2,"old",{"kind":"deleted","oldLine":2}],["a.rs",3,"new",{"kind":"added","newLine":3}],["a.rs",4,"new",{"kind":"context","oldLine":3,"newLine":4,"side":"right"}],["a.rs",3,"old",{"kind":"context","oldLine":3,"newLine":4,"side":"left"}],["a.rs",9,"new",null],["gone.rs",1,"old",{"kind":"deleted","oldLine":1}],["b.rs",1,"new",null]]"#).expect("T3 positions");
+        let expected: Value = serde_json::from_str(r#"[["a.rs",1,"new",{"kind":"context","oldLine":1,"newLine":1,"side":"right"}],["a.rs",2,"new",{"kind":"added","newLine":2}],["a.rs",2,"old",{"kind":"deleted","oldLine":2}],["a.rs",3,"new",{"kind":"added","newLine":3}],["a.rs",4,"new",{"kind":"context","oldLine":3,"newLine":4,"side":"right"}],["a.rs",3,"old",{"kind":"context","oldLine":3,"newLine":4,"side":"left"}],["a.rs",9,"new",null],["gone.rs",1,"old",{"kind":"deleted","oldLine":1}],["b.rs",1,"new",null]]"#).expect("Upstream positions");
         for case in expected.as_array().expect("cases") {
             let path = case[0].as_str().expect("path");
             let line = case[1].as_i64().expect("line");

@@ -1,12 +1,12 @@
-# Gateway contract: the release 2214 list against Orbit's document
+# Hub contract: the release 2214 list against Orbit's document
 
 `operations.txt` had 46 operations at release 2214 (pin sha256 `cfb7b3e7…`, fetched from a live
-Gateway). The crate now generates from Orbit's `docs/openapi.json` in this monorepo, the document
-the Gateway embeds and serves. This file maps each of the 46 ids. `tests/release-2214.txt` keeps
+Hub). The crate now generates from Orbit's `docs/openapi.json` in this monorepo, the document
+the Hub embeds and serves. This file maps each of the 46 ids. `tests/release-2214.txt` keeps
 the 46 ids with their release 2214 method and path as a frozen regression fixture, apart from
-today's coverage, and `tests/pin.rs` fails when an id leaves without a decision. The Gateway's
+today's coverage, and `tests/pin.rs` fails when an id leaves without a decision. The Hub's
 current operations, with their callers, are in the
-[Gateway inventory](../../../../../contracts/hub-inventory/README.md).
+[Hub inventory](../../../../../contracts/hub-inventory/README.md).
 
 Summary: 12 generated, 4 Rust contract, 30 unsupported (46). Of the served 16, 14 keep their
 release 2214 route and 2 moved. The 4 Rust contract operations, `conn-environment-session`,
@@ -17,10 +17,10 @@ permission changed. Every served route authenticates the WireGuard peer, as befo
 
 | operationId | Release 2214 route | Orbit route | Auth | Decision |
 | --- | --- | --- | --- | --- |
-| `conn-environment-cleanup` | `POST /api/v1/conn/environments/{environment}/sessions/cleanup` | none | peer | unsupported: no caller; Gateway-side session cleanup |
+| `conn-environment-cleanup` | `POST /api/v1/conn/environments/{environment}/sessions/cleanup` | none | peer | unsupported: no caller; Hub-side session cleanup |
 | `conn-environment-list` | `GET /api/v1/conn/environments` | none | peer | unsupported: no caller; Conn lists environments with node-list and instance-list |
 | `conn-environment-register` | `POST /api/v1/conn/environments` | same | peer → peer | generated |
-| `conn-environment-renew` | `POST /api/v1/conn/environments/{environment}/renew` | none | peer | unsupported: no caller; Gateway-side session renewal |
+| `conn-environment-renew` | `POST /api/v1/conn/environments/{environment}/renew` | none | peer | unsupported: no caller; Hub-side session renewal |
 | `conn-environment-session` | `GET /api/v1/conn/environments/{environment}/session` | same | peer → peer | Rust contract |
 | `conn-environment-unregister` | `DELETE /api/v1/conn/environments/{environment}` | same | peer → peer | generated |
 | `conn-instance-create` | `POST /api/v1/conn/projects/{project}/instances` | none | peer | unsupported: no caller; conn-orbit creates clones with core POST /api/v1/instances |
@@ -83,7 +83,7 @@ permission changed. Every served route authenticates the WireGuard peer, as befo
   documented, and its 409 names `conn.admin_session_expired` too: a host Node's session is
   issued over HTTP during the request.
   `conn-environment-unregister`: 409 `conn.session_pending` and `node.busy`, and 502
-  `conn.revoke_failed`, are documented. The Gateway already answered all of these.
+  `conn.revoke_failed`, are documented. The Hub already answered all of these.
 - `Operation` has `error_code` (string or null), which every Operation answer already carried.
 - `ADDED_FIELDS` is empty: its entries belonged to `conn-environment-list`.
 
@@ -92,21 +92,21 @@ permission changed. Every served route authenticates the WireGuard peer, as befo
 definitions). `conn-orbit` also sends `instance-wake` (`OrbitFleetClient::wake_instance`) and
 `conn-me` (`OrbitProfileClient::me`) with their definitions (`src/contract.rs`: method and path)
 and reads each answer with the definition first. An answer the definition does not document (an
-older Gateway's node without `profile` or with its legacy `id`, `wireguard_ip` and
+older Hub's node without `profile` or with its legacy `id`, `wireguard_ip` and
 `profile_channel`, another 2xx, an Operation state such as `waiting` or `interrupted`, an
-unlisted code, a body that is not the Gateway's) is read with the earlier hand-written decoder,
+unlisted code, a body that is not the Hub's) is read with the earlier hand-written decoder,
 with the same result as before; nothing is sent again, and no wake starts on its own. Their
-other Gateway calls still use hand-written decoders.
+other Hub calls still use hand-written decoders.
 
 ## The Rust contract operations
 
-The definitions are stricter than the generated decoders were in these ways. The Gateway's
+The definitions are stricter than the generated decoders were in these ways. The Hub's
 answers meet them; `tests/contract.rs` proves the document and the definitions agree otherwise.
 
 - An error answer's code is matched against the codes the definition lists for its status. A
   well-formed code it does not list still ends the read by its status (`Denied`, `NotFound`,
   `Conflict`, `UpstreamFailed`), as before, and is never retried: the session's 403 lists only
-  `node_access.required`, but the Gateway's middleware also answers `peer.identity_unknown` and
+  `node_access.required`, but the Hub's middleware also answers `peer.identity_unknown` and
   `peer.origin_forbidden` there. Only the listed `409 conn.session_pending` is retried.
 - `progress` phases must carry `phase`, `state` (a string) and `seconds` (a number or `null`);
   the document requires all three. `operation-show` publishes any state a node reports, and an
@@ -119,7 +119,7 @@ answers meet them; `tests/contract.rs` proves the document and the definitions a
 
 ## Installed Conn Server releases
 
-Both installed releases predate this migration and call the Gateway with their own hand-written
+Both installed releases predate this migration and call the Hub with their own hand-written
 clients, not this crate:
 
 - `conn-server-v0.7.3` (the release Orbit's tool catalog installs) still lists environments with
@@ -138,7 +138,7 @@ No route was added to Orbit's document for either release.
 | --- | --- | --- |
 | `crates/conn-orbit` (desktop and iPhone; `gateway.rs` allowlist) | `GET /conn/me`, `PUT /conn/me/profile`, `GET`/`POST /conn/profiles`, `GET`/`PATCH /conn/profiles/{id}/settings`, `GET /conn/environments/{id}/session`; below `/api/v1`: `GET /projects`, `/nodes`, `/instances`, `/tasks`, `/tasks/{id}`, `/task-insights`, `/realtime`, `/operations/{uuid}`; `POST /instances`, `/instances/{id}/wake`, `/realtime/auth` | all served (`node-list`, `instance-list`, `instance-create`, `task-list` and `task-show` are not in `operations.txt`; `conn-orbit` decodes them by hand) |
 | `apps/server/crates/conn-server/src/orbit_link.rs` | `GET /api/v1/nodes`, `/api/v1/instances`, `/api/v1/conn/environments/{id}/session`, `/api/v1/operations/{id}` | all served (it called the two pairing routes until 2B-7) |
-| Orbit's Technician, `crates/agent/src/conn_guest/register.rs` at the repository root (Linux and Mac) | `POST /api/v1/conn/environments` (`conn-environment-register`) | served (7D-9a: registers the host Conn Server at start and before its admin session ends, from the Node's WireGuard address; 7D-9b removed the `t3-orbit-register` shell it replaced) |
+| Orbit's Orbit Agent, `crates/agent/src/conn_guest/register.rs` at the repository root (Linux and Mac) | `POST /api/v1/conn/environments` (`conn-environment-register`) | served (7D-9a: registers the host Conn Server at start and before its admin session ends, from the Node's WireGuard address; 7D-9b removed the `t3-orbit-register` shell it replaced) |
 
 Orbit's `GET /conn/me` names the node and its profile only. `conn-orbit` decodes the node `id`,
 `wireguard_ip` and `profile_channel` it does not send as `0`, `""` and `None`. Profile events

@@ -365,14 +365,14 @@ pub(super) async fn delegate(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let key = Cx::request_key(args);
     let command_id = cx.stable_id("command", "delegate-task", &key);
     // TS `isRetryOfAcceptedDelegation`: a retry keeps the checkout and the provider the first
-    // call was accepted with, so it skips the project enablement filter, as T3's receipt replay.
+    // call was accepted with, so it skips the project enablement filter, as upstream's receipt replay.
     let retried = cx
         .engine()
         .created_run_status(&command_id)
         .await
         .map_err(super::internal)?
         .is_some();
-    // T3 `resolveTargetRechecking`, shared with `create_threads`: driver and instance
+    // Upstream `resolveTargetRechecking`, shared with `create_threads`: driver and instance
     // resolution, project enablement, the health check, the model and its options.
     let child = format!("thread:delegated-task:{command_id}");
     let selection = if retried {
@@ -438,7 +438,7 @@ pub(super) async fn delegate(cx: &Cx<'_>, args: &Args) -> ToolResult {
         command["workspaceStrategy"] =
             json!({"type": "worktree", "baseRef": base, "startFromOrigin": false});
     }
-    // A worktree child's setup script runs after the commit, as T3's `prepareRun`: the child's
+    // A worktree child's setup script runs after the commit, as upstream's `prepareRun`: the child's
     // run waits in `preparing` until it ends (`prepare_child`). A fenced parent runs none.
     let preparation = match &isolated {
         Some((project, _)) => {
@@ -673,7 +673,7 @@ async fn prepare_child(
                         )),
                     },
                     () = left_preparing(engine, &child, &run_id) => {
-                        // A cancel stops the script too (T3 closes the setup terminal).
+                        // A cancel stops the script too (upstream closes the setup terminal).
                         if let (Some(terminals), Some(terminal)) =
                             (&terminals, status["terminalId"].as_str())
                             && let Ok(input) = conn_contract::from_json(json!({
@@ -703,7 +703,7 @@ async fn prepare_child(
             eprintln!("delegate_task preparation for {child}: {error:?}");
         }
     };
-    // T3 schedules the preparation: the call returns while the child waits in `preparing`.
+    // Upstream schedules the preparation: the call returns while the child waits in `preparing`.
     tokio::spawn(settle);
 }
 

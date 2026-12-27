@@ -56,7 +56,7 @@ pub const TESTED_CLI_VERSION: &str = "0.174.0";
 const SESSION_INBOX: usize = 256;
 /// Frames of threads no session owns yet, kept for the session whose frame names the thread
 /// later: a subagent's `turn/started` and MCP start-up status can come before the frame that
-/// names the child (T3 sees every frame and holds such turns in `pendingSubagentTurns`).
+/// names the child (upstream sees every frame and holds such turns in `pendingSubagentTurns`).
 const UNROUTED_KEPT: usize = 32;
 
 /// The child threads a frame names (`withCodexReplayChildMetadata` reads the same fields): a
@@ -214,7 +214,7 @@ impl std::fmt::Debug for AppServer {
 }
 
 impl AppServer {
-    /// The T3 server sends a session's app-server nothing beyond `initialize` until a thread
+    /// The upstream server sends a session's app-server nothing beyond `initialize` until a thread
     /// call (no `model/list`: its model catalog comes from a separate status probe).
     pub fn new(spec: LaunchSpec) -> Arc<Self> {
         Self::with_gate(spec, None)
@@ -266,7 +266,7 @@ impl AppServer {
 
     /// Forgets a session; stops the process when it was the last one. True when a running
     /// process keeps serving other sessions. `keep` names native threads whose frames still
-    /// go to the session's inbox: subagents that may outlive it on a shared process, as T3
+    /// go to the session's inbox: subagents that may outlive it on a shared process, as upstream
     /// keeps their turn contexts after a release. They end with their own frames or the exit.
     pub async fn remove_session(&self, session_id: &str, keep: &[String]) -> bool {
         let process = self.detach(session_id, keep);
@@ -456,7 +456,7 @@ impl AppServer {
         }
         let (tx, rx) = mpsc::channel(SESSION_INBOX);
         // One app-server serves every Codex thread: a shared scope that keeps running after a
-        // tool's OOM kill (T3's `makeCodexAppServerSpawnCommand`, `shared: true`).
+        // tool's OOM kill (upstream's `makeCodexAppServerSpawnCommand`, `shared: true`).
         let spec = (self.launch)();
         let program = spec.program.clone();
         let launch = conn_provider_support::agent_scope::current()

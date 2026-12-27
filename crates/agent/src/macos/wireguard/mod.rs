@@ -1052,7 +1052,7 @@ fn log_engine_priority(interface: &str, priority: io::Result<EnginePriority>) {
                 tracing::warn!(
                     interface,
                     base,
-                    "Technician is capped by launchd (missing ProcessType Interactive)"
+                    "Orbit Agent is capped by launchd (missing ProcessType Interactive)"
                 );
             }
         }

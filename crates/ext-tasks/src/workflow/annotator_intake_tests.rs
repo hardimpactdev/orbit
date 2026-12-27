@@ -78,7 +78,7 @@ async fn queued_task_edit_annotator_promotes_once_without_verdict(_app: Applicat
         ("env-denied".to_owned(), ConnEnvironmentAccess::Denied),
     ]);
 
-    // A Conn environment the caller cannot reach, a missing one, and a caller without Gateway access are refused
+    // A Conn environment the caller cannot reach, a missing one, and a caller without Hub access are refused
     // before anything is written.
     for environment in ["env-denied", "env-missing"] {
         let refused = send(&fake, &operator(), thread_batch(environment))

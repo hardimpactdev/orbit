@@ -47,10 +47,10 @@ interface DetailViewProps {
   labelCandidates: PullRequestLabelCandidate[];
   labelsLoading: boolean;
   /**
-   * Whether Station RPC backs reviewer and label pickers and viewed-file state. `false` on iPhone,
+   * Whether Conn Server RPC backs reviewer and label pickers and viewed-file state. `false` on iPhone,
    * where only Hub `api.send` is relayed: those controls are hidden, never left to fail.
    */
-  stationExtras?: boolean;
+  connServerExtras?: boolean;
   /**
    * Opens a changed file in Conn's native Code view. Present only when the host declared the
    * `openPullRequestCode` handoff and the pull request names its exact base and head commits.
@@ -138,7 +138,7 @@ export function DetailView({
   reviewersLoading,
   labelCandidates,
   labelsLoading,
-  stationExtras = true,
+  connServerExtras = true,
   canSendPrompt = true,
   onOpenInCode,
   onDismissNotice,
@@ -209,14 +209,14 @@ export function DetailView({
     detail.capabilities.edit?.changeRequest && detail.viewerPermissions.editChangeRequest !== false,
   );
   const canPickReviewers =
-    stationExtras &&
+    connServerExtras &&
     detail.capabilities.reviewers.request &&
     detail.capabilities.reviewers.listCandidates &&
     detail.viewerPermissions.requestReviewers;
   const canPickLabels = Boolean(
-    stationExtras && detail.capabilities.labels && detail.viewerPermissions.labels,
+    connServerExtras && detail.capabilities.labels && detail.viewerPermissions.labels,
   );
-  const canToggleViewed = Boolean(stationExtras && detail.capabilities.viewedFiles);
+  const canToggleViewed = Boolean(connServerExtras && detail.capabilities.viewedFiles);
   const reactionsEnabled = Boolean(detail.capabilities.reactions);
   const isOpen = detail.state === "open";
   const showMerge =

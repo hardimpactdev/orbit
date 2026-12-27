@@ -6,7 +6,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=oauth tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP<br/>Conn Desktop · iOS (http_only)
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>github_user_tokens
   C->>G: Disconnect personal GitHub OAuth<br/>DELETE /api/v1/github/oauth
   G->>D: Delete encrypted user token for caller's profile

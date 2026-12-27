@@ -1,7 +1,7 @@
 //! `task_refusal`: the optional object a launch's or first queued send's typed model or effort
 //! refusal adds beside `code` and `message` in its `OrchestratorMcpFailure`, so a task can show
-//! why the Station refused its first turn (`docs/api/task/start.mdx`, "When the Conn Server
-//! refuses the model"). Its text is fixed Station wording for the refusal kind: it never holds
+//! why the Conn Server refused its first turn (`docs/api/task/start.mdx`, "When the Conn Server
+//! refuses the model"). Its text is fixed Conn Server wording for the refusal kind: it never holds
 //! the request, the prompt, a model or instance name, or a provider's answer. Older callers read
 //! `code` and `message` as before.
 
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 /// The longest `task_refusal.message`, in UTF-8 bytes.
 pub(crate) const MAX_MESSAGE_BYTES: usize = 512;
 
-/// Which part of a task's selection the Station refused.
+/// Which part of a task's selection the Conn Server refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TaskRefusal {
     /// The provider instance cannot run the selected model.

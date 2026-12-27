@@ -21,7 +21,7 @@ pub(crate) const FAMILY_ALIASES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"
 pub struct Compiled {
     pub api_model_id: String,
     pub effort: Option<String>,
-    /// `ultrathink` when the prompt gets T3's `Ultrathink:` prefix.
+    /// `ultrathink` when the prompt gets upstream's `Ultrathink:` prefix.
     pub prompt_effort: Option<String>,
     pub settings: Map<String, Value>,
 }

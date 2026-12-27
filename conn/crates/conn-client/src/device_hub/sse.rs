@@ -4,12 +4,9 @@
 
 use std::time::Duration;
 
-use conn_contract::DevicePlatform;
 use serde_json::Value;
-use thiserror::Error;
 
-use crate::ClientError;
-use crate::device_hub::{DeviceHubAccess, DeviceHubVendor};
+use crate::device_hub::{DeviceHubAccess, DeviceHubError, DeviceHubVendor, DevicePlatform};
 
 /// Maximum number of retained device event log entries (`DEVICE_EVENT_LOG_LIMIT` in Conn).
 pub const DEVICE_EVENT_LOG_LIMIT: usize = 100;
@@ -33,21 +30,6 @@ pub struct DeviceEventLogEntry {
     pub timestamp: String,
     pub kind: String,
     pub summary: String,
-}
-
-/// Errors returned by device hub HTTP and SSE endpoints.
-#[derive(Debug, Error)]
-pub enum DeviceHubHttpError {
-    #[error("invalid device hub url: {0}")]
-    InvalidUrl(#[from] ClientError),
-    #[error("device hub request unauthorized")]
-    Unauthorized,
-    #[error("device hub request failed with HTTP {0}")]
-    HttpStatus(u16),
-    #[error("the device returned an empty screenshot")]
-    EmptyResponse,
-    #[error("device hub network error: {0}")]
-    Network(String),
 }
 
 /// Parsed W3C Server-Sent Event.
@@ -150,41 +132,33 @@ pub fn append_device_event_log(
 ///
 /// # Errors
 ///
-/// Returns [`DeviceHubHttpError::Unauthorized`] on HTTP 401/403,
-/// [`DeviceHubHttpError::HttpStatus`] on other non-2xx status codes,
-/// [`DeviceHubHttpError::EmptyResponse`] if the body is empty, or
-/// [`DeviceHubHttpError::Network`] on transport failures.
+/// Returns [`DeviceHubError::Unauthorized`] on HTTP 401, [`DeviceHubError::Forbidden`] on 403,
+/// [`DeviceHubError::HttpStatus`] on other non-2xx status codes,
+/// [`DeviceHubError::EmptyResponse`] if the body is empty, or
+/// [`DeviceHubError::Network`] on transport failures.
 pub async fn capture_device_screenshot(
     http: &reqwest::Client,
-    access: &DeviceHubAccess,
+    access: DeviceHubAccess,
     platform: DevicePlatform,
     device_id: &str,
-) -> Result<Vec<u8>, DeviceHubHttpError> {
-    let vendor = DeviceHubVendor::for_device(platform, false);
+) -> Result<Vec<u8>, DeviceHubError> {
+    let vendor = DeviceHubVendor::for_device(platform);
     let url = access.vendor_http_url(vendor, "/api/screenshot", &[("device", device_id)])?;
-    let mut request = http.post(url).timeout(SCREENSHOT_TIMEOUT);
-    for (name, value) in access.http_headers() {
-        request = request.header(name, value);
-    }
-    let response = request
+    let response = http
+        .post(url)
+        .timeout(SCREENSHOT_TIMEOUT)
+        .headers(access.headers())
         .send()
         .await
-        .map_err(|err| DeviceHubHttpError::Network(err.to_string()))?;
+        .map_err(DeviceHubError::network)?;
 
-    let status = response.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(DeviceHubHttpError::Unauthorized);
-    }
-    if !status.is_success() {
-        return Err(DeviceHubHttpError::HttpStatus(status.as_u16()));
+    if let Some(refused) = DeviceHubError::of_status(response.status().as_u16()) {
+        return Err(refused);
     }
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|err| DeviceHubHttpError::Network(err.to_string()))?;
+    let bytes = response.bytes().await.map_err(DeviceHubError::network)?;
     if bytes.is_empty() {
-        return Err(DeviceHubHttpError::EmptyResponse);
+        return Err(DeviceHubError::EmptyResponse);
     }
     Ok(bytes.to_vec())
 }
@@ -196,15 +170,15 @@ pub async fn capture_device_screenshot(
 ///
 /// # Errors
 ///
-/// Returns [`DeviceHubHttpError::Unauthorized`] on HTTP 401/403,
-/// [`DeviceHubHttpError::HttpStatus`] on non-2xx responses, or [`DeviceHubHttpError::Network`] on
+/// Returns [`DeviceHubError::Unauthorized`] on HTTP 401, [`DeviceHubError::Forbidden`] on 403,
+/// [`DeviceHubError::HttpStatus`] on non-2xx responses, or [`DeviceHubError::Network`] on
 /// transport errors.
 pub async fn stream_device_foreground<F>(
     http: &reqwest::Client,
-    access: &DeviceHubAccess,
+    access: DeviceHubAccess,
     device_id: &str,
     mut on_change: F,
-) -> Result<(), DeviceHubHttpError>
+) -> Result<(), DeviceHubError>
 where
     F: FnMut(Option<DeviceForegroundInfo>) -> bool,
 {
@@ -236,15 +210,15 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`DeviceHubHttpError::Unauthorized`] on HTTP 401/403,
-/// [`DeviceHubHttpError::HttpStatus`] on non-2xx responses, or [`DeviceHubHttpError::Network`] on
+/// Returns [`DeviceHubError::Unauthorized`] on HTTP 401, [`DeviceHubError::Forbidden`] on 403,
+/// [`DeviceHubError::HttpStatus`] on non-2xx responses, or [`DeviceHubError::Network`] on
 /// transport errors.
 pub async fn stream_device_event_log<F>(
     http: &reqwest::Client,
-    access: &DeviceHubAccess,
+    access: DeviceHubAccess,
     device_id: &str,
     mut on_events: F,
-) -> Result<(), DeviceHubHttpError>
+) -> Result<(), DeviceHubError>
 where
     F: FnMut(Vec<DeviceEventLogEntry>, bool) -> bool,
 {
@@ -271,38 +245,27 @@ where
 
 async fn stream_sse<F>(
     http: &reqwest::Client,
-    access: &DeviceHubAccess,
+    access: DeviceHubAccess,
     url: url::Url,
     mut on_event: F,
-) -> Result<(), DeviceHubHttpError>
+) -> Result<(), DeviceHubError>
 where
     F: FnMut(SseEvent) -> bool,
 {
-    let mut request = http
+    let mut response = http
         .get(url)
-        .header(reqwest::header::ACCEPT, "text/event-stream");
-    for (name, value) in access.http_headers() {
-        request = request.header(name, value);
-    }
-    let mut response = request
+        .headers(access.headers())
+        .header(reqwest::header::ACCEPT, "text/event-stream")
         .send()
         .await
-        .map_err(|err| DeviceHubHttpError::Network(err.to_string()))?;
+        .map_err(DeviceHubError::network)?;
 
-    let status = response.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(DeviceHubHttpError::Unauthorized);
-    }
-    if !status.is_success() {
-        return Err(DeviceHubHttpError::HttpStatus(status.as_u16()));
+    if let Some(refused) = DeviceHubError::of_status(response.status().as_u16()) {
+        return Err(refused);
     }
 
     let mut parser = SseParser::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| DeviceHubHttpError::Network(err.to_string()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(DeviceHubError::network)? {
         for event in parser.push(&chunk) {
             if !on_event(event) {
                 return Ok(());
@@ -374,9 +337,9 @@ fn parse_event_log_payload(value: &Value) -> Option<(Vec<DeviceEventLogEntry>, b
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use url::Url;
 
     use super::*;
+    use crate::device_hub::test_support::access;
 
     #[test]
     fn parses_sse_events_across_arbitrary_splits() {
@@ -452,18 +415,9 @@ mod tests {
             let _ = socket.shutdown().await;
         });
 
-        let access = DeviceHubAccess::from_ticket(
-            &Url::parse(&format!("http://{addr}"))?,
-            "/api/device-hub",
-            "t-shot".to_owned(),
-            None,
-            Some("local".to_owned()),
-            None,
-        )?;
-
         let got = capture_device_screenshot(
             &reqwest::Client::new(),
-            &access,
+            access(addr, "t-shot"),
             DevicePlatform::Ios,
             "UDID-7",
         )
@@ -472,7 +426,7 @@ mod tests {
         let raw_req = req_rx.await?;
         assert!(
             raw_req.starts_with(
-                "POST /api/device-hub/vendor/serve-sim/api/screenshot?device=UDID-7&wsTicket=t-shot&hostId=local HTTP/1.1\r\n"
+                "POST /api/device-hub/vendor/serve-sim/api/screenshot?device=UDID-7 HTTP/1.1\r\n"
             ),
             "must POST to serve-sim screenshot route, got: {raw_req}"
         );
@@ -516,18 +470,10 @@ mod tests {
             }
         });
 
-        let access = DeviceHubAccess::from_ticket(
-            &Url::parse(&format!("http://{addr}"))?,
-            "/api/device-hub",
-            "t-sse".to_owned(),
-            None,
-            None,
-            None,
-        )?;
         let http = reqwest::Client::new();
 
         let mut fg_updates = Vec::new();
-        stream_device_foreground(&http, &access, "UDID-1", |app| {
+        stream_device_foreground(&http, access(addr, "t-sse"), "UDID-1", |app| {
             fg_updates.push(app);
             true
         })
@@ -547,7 +493,7 @@ mod tests {
         );
 
         let mut log = Vec::new();
-        stream_device_event_log(&http, &access, "UDID-1", |entries, reset| {
+        stream_device_event_log(&http, access(addr, "t-sse"), "UDID-1", |entries, reset| {
             append_device_event_log(&mut log, entries, reset);
             true
         })

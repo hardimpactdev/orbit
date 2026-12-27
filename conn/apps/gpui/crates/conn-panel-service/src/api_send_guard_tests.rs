@@ -125,7 +125,7 @@ fn schema_type_tag(schema: &Value) -> String {
 }
 
 /// The Hub's own rule for an answer that exposes a secret (`exposes_secret` in
-/// `crates/gateway/src/api/realtime.rs`), applied to an OpenAPI response and returning every
+/// `crates/hub/src/api/realtime.rs`), applied to an OpenAPI response and returning every
 /// flagged `(signal, schema_type)` pair so exemptions apply only to exact reviewed signals.
 fn secret_signals(
     openapi: &Value,
@@ -346,7 +346,7 @@ fn every_listed_endpoint_is_http_only_in_the_hub_route_table() {
     }
     // The inventory reads the same document; its data file names the routes outside the API.
     let inventory = read_json("contracts/hub-inventory/inventory.json");
-    assert_eq!(inventory["schema"], "orbit-gateway-inventory-data/1");
+    assert_eq!(inventory["schema"], "orbit-hub-inventory-data/1");
 }
 
 #[test]

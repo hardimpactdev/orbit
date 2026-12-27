@@ -114,7 +114,7 @@ impl EntriesFailure {
 }
 
 /// `normalizeWorkspaceRoot`: the resolved folder, which must exist and be a directory. A
-/// folder inside the server's internal set answers as missing (T3 does not check this; the
+/// folder inside the server's internal set answers as missing (upstream does not check this; the
 /// signing key there mints asset URLs that work without a session).
 pub fn normalize_root(
     cwd: &str,
@@ -161,7 +161,7 @@ pub enum WalkEnd {
 /// Whether a walk yields file links.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileLinks {
-    /// A link to a file inside the root counts as a file, as T3's search index lists it
+    /// A link to a file inside the root counts as a file, as upstream's search index lists it
     /// (`WorkspaceSearchIndex.ts` `scanDirectory`).
     Listed,
     /// Links are left out: content search reads each file once, by its own name.

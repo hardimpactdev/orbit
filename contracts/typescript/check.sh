@@ -39,7 +39,7 @@ fail() { printf 'check: %s\n' "$*" >&2; exit 1; }
 
 say "1. export is current"
 node "$here/export.mjs" --check ||
-  fail "the export is stale. From the repository root run dev/regenerate-hub-api-pins.sh, or here: bun install --frozen-lockfile, then node export.mjs (AGENTS.md#gateway-api-pins)"
+  fail "the export is stale. From the repository root run dev/regenerate-hub-api-pins.sh, or here: bun install --frozen-lockfile, then node export.mjs (AGENTS.md#hub-api-pins)"
 # Exposure: what the export lets a panel name, against what the document marks callable.
 node "$here/tests/exposure.mjs" "$doc" || fail "the export exposes more than operation-show"
 

@@ -17,7 +17,7 @@ export type World = {
   candidates: Record<string, string>;
   topology: Topology;
   commits?: Record<import("../instance/fixtures").Revision, string>;
-  station?: { commit: string; sha256: string };
+  connServer?: { commit: string; sha256: string };
   release?: import("./candidates").Release;
   ips: Record<Guest, string>;
   WORLD_API_URL: string;

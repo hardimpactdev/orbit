@@ -65,7 +65,7 @@ pub fn server_transfer_export(ctx: &Context, params: &Value) -> Result<Value, St
     })
 }
 
-/// `database_server.transfer_import`: the archive comes from the source with the Gateway's `ticket`.
+/// `database_server.transfer_import`: the archive comes from the source with the Hub's `ticket`.
 pub fn server_transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     let lane = super::bulk::lane(ctx)?;
     let text = |name: &str| params[name].as_str().unwrap_or_default().to_owned();
@@ -97,8 +97,8 @@ pub fn server_transfer_import(ctx: &Context, params: &Value) -> Result<Value, St
     imported
 }
 
-/// The node refusals of `database_server.transfer_import` the Gateway and its clients branch on: a slug the node already
-/// holds, which the Gateway's rollback must leave alone, and an archive that is not the one sent.
+/// The node refusals of `database_server.transfer_import` the Hub and its clients branch on: a slug the node already
+/// holds, which the Hub's rollback must leave alone, and an archive that is not the one sent.
 const TRANSFER_IMPORT_CODES: &[&str] = &[
     "database.server_transfer_destination_exists",
     "database.server_transfer_archive_mismatch",

@@ -9,7 +9,7 @@ Send a correction for the approved head of a task’s open pull request. Orbit r
 Read [task:show](/api/task/show) first. When `hub.available_actions` includes `request_changes`, copy `hub.head_sha` into the request. This example uses a synthetic SHA.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks/1/request-changes" \
+curl -s -X POST "$HUB/api/v1/tasks/1/request-changes" \
   -H 'Content-Type: application/json' \
   -d '{
     "head_sha": "0123456789abcdef0123456789abcdef01234567",
@@ -31,11 +31,11 @@ The MCP tool `task-request-changes` takes the same fields with `task`.
 
 ## Who can request changes
 
-The caller needs Gateway access, as for the other task lifecycle commands (see [Authentication](/api/overview#authentication)), checked before any replay or record. An orchestrator with that access can use it. A restricted guest, such as a task's own copy, and an MCP caller without task access are refused with `403` and never see the action on a read. The request does what review feedback through GitHub does, without a GitHub account.
+The caller needs Hub access, as for the other task lifecycle commands (see [Authentication](/api/overview#authentication)), checked before any replay or record. An orchestrator with that access can use it. A restricted guest, such as a task's own copy, and an MCP caller without task access are refused with `403` and never see the action on a read. The request does what review feedback through GitHub does, without a GitHub account.
 
 ## Which tasks qualify
 
-The Gateway checks every condition again under the task lock, so a concurrent command cannot slip in between the read and the request:
+The Hub checks every condition again under the task lock, so a concurrent command cannot slip in between the read and the request:
 
 - The record is a top-level task. An interactive task qualifies only after [`task:finish`](/api/task/finish).
 - The task is `waiting_for_review` with a verified approved candidate commit.
@@ -45,7 +45,7 @@ The Gateway checks every condition again under the task lock, so a concurrent co
 - The task's Instance is its own active restricted copy in the task's Project.
 - `head_sha` is that head.
 
-Then the Gateway reads the pull request from GitHub. It must still be open, ready for review and on `head_sha`. A queued pull request leaves GitHub's merge queue before anything is recorded. When GitHub cannot be read or refuses the dequeue, the reply is `503 tasks.github_unavailable`, nothing is recorded, and the same `request_id` can be sent again.
+Then the Hub reads the pull request from GitHub. It must still be open, ready for review and on `head_sha`. A queued pull request leaves GitHub's merge queue before anything is recorded. When GitHub cannot be read or refuses the dequeue, the reply is `503 tasks.github_unavailable`, nothing is recorded, and the same `request_id` can be sent again.
 
 ## What stays and what changes
 
@@ -57,18 +57,18 @@ The task keeps its Instance, branch, pull request, receipts and earlier rounds. 
 
 The round is the one trusted GitHub feedback starts:
 
-1. The Gateway sends the implementer turn with the exact feedback and the prior candidate commit, waking the sleeping task instance first.
+1. The Hub sends the implementer turn with the exact feedback and the prior candidate commit, waking the sleeping task instance first.
 2. The [delivery check](/concepts/tasks#checks-before-review) requires a changed commit. Orbit runs the configured Project check and ordered objective commands.
-3. The Gateway pushes the checked commit to the same draft.
+3. The Hub pushes the checked commit to the same draft.
 4. A fresh independent reviewer inspects the commit. The task waits for both approval and green hosted CI before Ready.
 
 A pull request that closed, was replaced or moved during the round is never replaced by a new one: the publication fails and flags the task `publish_failed`. The correction history on [`task:show`](/api/task/show) records the round with its new candidate once it is approved.
 
 ## Retries and recovery
 
-`request_id` makes the request safe to repeat. The same `request_id` with the same `head_sha` and `feedback` returns the original Operation and result, after a lost response, a Gateway restart, a later round or a pull request that advanced since, and sends nothing again. The same `request_id` with a different `head_sha` or `feedback` returns `409 tasks.idempotency_conflict`.
+`request_id` makes the request safe to repeat. The same `request_id` with the same `head_sha` and `feedback` returns the original Operation and result, after a lost response, a Hub restart, a later round or a pull request that advanced since, and sends nothing again. The same `request_id` with a different `head_sha` or `feedback` returns `409 tasks.idempotency_conflict`.
 
-If the implementer turn cannot be delivered, the task keeps its round and flags `turn_failed`. [task:start](/api/task/start) resends it. A Gateway restart resumes saved work without granting approval. [Cancellation](/api/task/cancel) remains available before merge.
+If the implementer turn cannot be delivered, the task keeps its round and flags `turn_failed`. [task:start](/api/task/start) resends it. A Hub restart resumes saved work without granting approval. [Cancellation](/api/task/cancel) remains available before merge.
 
 ## Behavior
 
@@ -86,7 +86,7 @@ If the implementer turn cannot be delivered, the task keeps its round and flags 
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another start, cancel, complete, finish, publication, merge step or correction request holds the task. |

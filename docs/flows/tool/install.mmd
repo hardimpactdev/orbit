@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as Target node<br/>apt · /opt/{prefix}/tools
   C->>GW: tool:install<br/>POST /api/v1/tools
@@ -19,7 +19,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`) and a body with known fields only (`422 validation_failed`)
   %%> - the node exists (`404 not_found`). The core agent Tool cannot be disabled (`409 tool.core`).
-  %%> - the manager, package and pin are valid (`422 tool.manager_unsupported`, `tool.package_invalid`, `tool.release_invalid`); on macOS `agent` requires a 40-char commit SHA and the Gateway's verified retained signed `darwin-arm64` pin (`409 hub.agent_asset_not_ready`, `502 hub.agent_asset_unavailable`, `503 hub.agent_assets_disabled`)
+  %%> - the manager, package and pin are valid (`422 tool.manager_unsupported`, `tool.package_invalid`, `tool.release_invalid`); on macOS `agent` requires a 40-char commit SHA and the Hub's verified retained signed `darwin-arm64` pin (`409 hub.agent_asset_not_ready`, `502 hub.agent_asset_unavailable`, `503 hub.agent_assets_disabled`)
   %%> - the package is not reserved on the node: a role installs it (`409 tool.package_role_owned`) or the host needs it (`409 tool.package_protected`)
   %%> - a constraint is a valid apt range (`422 tool.constraint_invalid`), holds `desired_version` (`422 tool.version_constraint_blocked`) and matches the Tool's own (`409 tool.constraint_conflict`)
   %%> - a named repository exists on the node (`422 tool.repository_missing`) and is `ready` (`409 tool.repository_not_ready`)
@@ -43,7 +43,7 @@ sequenceDiagram
       %%> Checks the tarball digest (`tool.release_checksum_mismatch`) and the binary (`tool.release_layout_mismatch`), moves the link in one rename, cycles `unit` when set, and checks dependent Processes; restores the old link on failure.
     else agent Tool
       A->>N: Check the release and stage the agent swap
-      %%> The agent answers `unchanged` when the pin already matches. On macOS, dispatch re-verifies the retained signed archive, mints a node-bound `darwin-arm64` grant, and confirms the reported executable `binary_sha256` against the signed binary digest (`tool.agent_runtime_drift` on mismatch). For a swap, the Gateway waits for the heartbeat that confirms the desired version and binary digest.
+      %%> The agent answers `unchanged` when the pin already matches. On macOS, dispatch re-verifies the retained signed archive, mints a node-bound `darwin-arm64` grant, and confirms the reported executable `binary_sha256` against the signed binary digest (`tool.agent_runtime_drift` on mismatch). For a swap, the Hub waits for the heartbeat that confirms the desired version and binary digest.
     end
     opt macOS package
       A->>N: Run the package manager<br/>brew · brew-cask · mas · user managers

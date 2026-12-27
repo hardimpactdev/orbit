@@ -52,7 +52,7 @@ pub fn track_connection(state: &watch::Sender<(u64, bool)>, event: &Event) {
 const PERMISSION_RECONNECT_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Reconnects after the server rejects a subject. A connection keeps the permissions of the JWT it connected with,
-/// so this picks up a subject that Gateway granted later. The cooldown stops a reconnect storm when a permission
+/// so this picks up a subject that Hub granted later. The cooldown stops a reconnect storm when a permission
 /// is genuinely missing.
 #[derive(Debug, Default)]
 pub struct PermissionRefresh {

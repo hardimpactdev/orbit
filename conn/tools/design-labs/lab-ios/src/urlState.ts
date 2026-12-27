@@ -51,7 +51,7 @@ export const LAUNCH_STATES = {
 export const CONNECTIONS = {
   online: "Orbit available",
   "no-network": "Off Orbit network",
-  "no-gateway": "Gateway unavailable",
+  "no-hub": "Hub unavailable",
 } as const;
 export type Connection = keyof typeof CONNECTIONS;
 export type LaunchFailure = Exclude<Connection, "online">;
@@ -69,7 +69,7 @@ export function isTimedPhase(phase: string): phase is keyof typeof LAUNCH_DELAYS
 function readLaunch(value: string | null): LaunchState {
   if (value === "first-use") return "splash";
   if (value === "initializing") return "downloading";
-  if (value === "no-network" || value === "no-gateway") return value;
+  if (value === "no-network" || value === "no-hub") return value;
   if (value && (isTimedPhase(value) || Object.hasOwn(LAUNCH_STATES, value)))
     return value as LaunchState;
   return "workspace";
@@ -137,7 +137,7 @@ function read(): LabUrlState {
     }
   }
   const screen = route.get("screen");
-  const failure = launch === "no-network" || launch === "no-gateway" ? launch : undefined;
+  const failure = launch === "no-network" || launch === "no-hub" ? launch : undefined;
   const connection = params.get("connection") ?? failure;
   const device = params.get("device");
   const theme = params.get("theme");
@@ -166,7 +166,7 @@ function read(): LabUrlState {
     noGit: resolved === "thread" && route.get("git") === "none",
     screen: resolved,
     launch: readLaunch(launch),
-    connection: connection === "no-network" || connection === "no-gateway" ? connection : "online",
+    connection: connection === "no-network" || connection === "no-hub" ? connection : "online",
     device:
       device === "new" || device === "saved"
         ? device
@@ -232,7 +232,7 @@ export function useLabUrlState() {
       if (
         next.connection !== "online" ||
         next.launch === "no-network" ||
-        next.launch === "no-gateway"
+        next.launch === "no-hub"
       )
         params.set("connection", next.connection);
       if (next.scale) params.set("scale", String(next.scale));

@@ -54,7 +54,7 @@ with `id` and no `method` is a response.
   slice, and sets `MemoryHigh`/`MemoryMax` on `app-conn-agents.slice` and `CPUWeight=10
   IOWeight=10 TasksMax=25%` on `app-conn.slice`. Without systemd it still wraps the command
   in `/bin/sh -c '<oom score>; exec "$@"' conn-agent <codex> ...`. On macOS it does nothing.
-  After the app-server exits, the scope is stopped to reap what it left. One difference: T3
+  After the app-server exits, the scope is stopped to reap what it left. One difference: upstream
   passes the launching thread, so on systemd before 253 a Codex OOM kill fails that thread's
   turn as out of memory; here the shared scope names no thread.
 
@@ -77,7 +77,7 @@ process before a thread call (the TS server lists models in a separate probe pro
 
 ## The status probe's process
 
-A process of its own per probe, as T3's `probeCodexAppServerProvider` (`README.md`, "Status
+A process of its own per probe, as upstream's `probeCodexAppServerProvider` (`README.md`, "Status
 probe"): the same argv, the session's environment plus `MISE_OFFLINE=1`, in the server's
 folder. `initialize` carries `capabilities: {experimentalApi: true}` only (no
 `optOutNotificationMethods`, no `extensions`). Then `initialized`, `account/read` `{}`,
@@ -104,9 +104,9 @@ The process ends with the probe: stdin closed, SIGTERM to the group, SIGKILL aft
   - `model_reasoning_effort`: the selected effort, else the model catalog's default for the
     model, else the model family's own override (`gpt-6-astra` and Bedrock's
     `openai.gpt-6-astra`: `medium`; not variants such as `gpt-6-astra-mini`); left out when none.
-    Without it Codex would use config.toml's effort, which the model may reject (T3 #45953)
+    Without it Codex would use config.toml's effort, which the model may reject (upstream #45953)
   - `shell_environment_policy.set.CONN_THREAD_ID: <app thread id>`
-  - with T3 MCP: `mcp_servers.conn` and `mcp_servers.conn-direct` (URL, bearer header,
+  - with upstream MCP: `mcp_servers.conn` and `mcp_servers.conn-direct` (URL, bearer header,
     65-minute tool timeout)
 
   The result is `{"thread": {"id", "createdAt", "updatedAt", ...}, "model", ...}`. The native
@@ -115,7 +115,7 @@ The process ends with the probe: stdin closed, SIGTERM to the group, SIGKILL aft
 
 - **Resume:** `thread/resume` `{"threadId", "excludeTurns": true, "cwd", "model", "config"}`.
   With a model selection, `config` carries its `model_reasoning_effort` as on start: a loaded
-  thread runs at its load effort and ignores a higher `turn/start` effort (T3 #47811).
+  thread runs at its load effort and ignores a higher `turn/start` effort (upstream #47811).
   `thread/fork` does the same. A reload that keeps the thread's saved model (a removed stdio
   MCP server) sends only the effort; the reloads for MCP apps, sign-in and rollback send
   neither.
@@ -135,7 +135,7 @@ The process ends with the probe: stdin closed, SIGTERM to the group, SIGKILL aft
   - `serviceTier`, when the model selection sets it
   - `collaborationMode: {"mode": <interaction mode>, "settings": {"model",
     "reasoning_effort"?}}`
-  - `additionalContext`: with T3 MCP, T3's entries; MCP app context as `{"kind": "untrusted"}`
+  - `additionalContext`: with upstream MCP, upstream's entries; MCP app context as `{"kind": "untrusted"}`
   - `input: []` for a restart continuation (`restartContinuationOfRunId`): Codex resumes
 
   The result is `{"turn": {"id", "status": "inProgress", "startedAt": null | secs, ...}}`. A
@@ -144,7 +144,7 @@ The process ends with the probe: stdin closed, SIGTERM to the group, SIGKILL aft
 - **Steer:** `turn/steer` `{"expectedTurnId", "input", "threadId"}` → `{"turnId"}`.
 - **Interrupt:** `turn/interrupt` `{"threadId", "turnId"}` → `{}`. Also sent, once, for a turn
   whose start a Stop abandoned after `turn/start` was written, when its answer or a
-  `turn/started` names it (not in T3; README, "A Stop that abandons a start"). Codex then sends
+  `turn/started` names it (not in upstream; README, "A Stop that abandons a start"). Codex then sends
   `turn/completed` with status `interrupted`. TS waits up to 10 s for it; without it the turn
   stays open and Stop fails with `ProviderAdapterInterruptTimeoutError` (Force stop), as here. Running background terminals are stopped with
   `thread/backgroundTerminals/terminate` `{"threadId", "processId"}`.
@@ -206,7 +206,7 @@ order. Assistant text and reasoning are buffered and flushed every 50 ms; plan t
 | `error` (`willRetry: false`)                                  | the failure the terminal reports                                                                                     |
 | `error` (`willRetry: true`)                                   | a `provider_retry` turn item, completed when output resumes                                                          |
 | `mcpServer/startupStatus/updated` `failed`                    | a `system_notice` turn item                                                                                          |
-| `hook/completed` with `warning` entries                       | a `system_notice` turn item titled with the hook (T3 #51195)                                                         |
+| `hook/completed` with `warning` entries                       | a `system_notice` turn item titled with the hook (upstream #51195)                                                         |
 | `hook/completed` `stopped` with `stop` entries                | the reason on the turn's completed or interrupted `turn.terminal`                                                    |
 | `turn/completed`                                              | buffers flushed, open command rows ended, `provider_turn.updated` (status, `turnTokenUsage`, model), `turn.terminal` |
 
@@ -229,7 +229,7 @@ fuzzy-search and fs families.
 
 ## Subagents
 
-Child threads report on their own `threadId`; T3 maps them in `CodexAdapterV2`
+Child threads report on their own `threadId`; upstream maps them in `CodexAdapterV2`
 (`registerSubagentThread`, `emitSubagentProviderTurnStarted`, `updateSubagentStates`).
 
 | Frame | Effect |
@@ -246,7 +246,7 @@ next turn's text is `Subagent <status>: <label>` with its result (README, "Wakes
 background command that ends after its completed turn does the same with `Background command
 completed (exit N): <command>` and its output tail.
 
-Requests T3 sends for subagents: `thread/read` `{threadId, includeTurns: false}`, then
+Requests upstream sends for subagents: `thread/read` `{threadId, includeTurns: false}`, then
 `thread/resume` `{threadId, excludeTurns: true}` when the read names no model (a child with
 no model yet); `turn/interrupt` to each running child turn when the root turn is stopped,
 and to a child turn that starts under a stopped turn.
@@ -263,14 +263,14 @@ the prompt on stdin and writes the last message, a JSON object, to `--output-las
 - A request error is `{"code", "message"}`. TS checks these codes:
   - `-32600 "Already initialized"`: success
   - `-32600` "already has an active writer": thread in use (`ProviderError::ThreadInUse` with
-    T3's `CODEX_THREAD_IN_USE_MESSAGE`, copied by hand)
+    upstream's `CODEX_THREAD_IN_USE_MESSAGE`, copied by hand)
   - `-32601`: unknown method; `thread/inject_items` falls back
   - `-32600 "thread not found:"` on terminate: nothing is left to stop
 - A usage limit: the `error` notification or `turn.error` carries `codexErrorInfo` (HTTP
   429 or `usageLimitExceeded`). The failure class is `usage_limit`, and `resetAt` comes from
   `account/rateLimits/*`.
 
-## Not used by T3 here
+## Not used by upstream here
 
 `review/start`, `command/exec`, the `fs/*`, `plugin/*` and `skills/*` families, and the
 realtime methods. Rollback (`thread/read`, `thread/turns/list`, `thread/revert`) and fork (`thread/fork`)

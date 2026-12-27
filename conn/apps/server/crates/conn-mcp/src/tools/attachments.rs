@@ -13,7 +13,7 @@ use super::{Args, Cx, ToolResult, fail, internal, str_arg};
 use crate::view;
 
 const OWNER_TTL_MS: u64 = 24 * 60 * 60_000 + attachments::UPLOAD_URL_TTL_MS;
-// Unlike T3, ownership is capped at 4,096 entries and released after a successful send.
+// Unlike upstream, ownership is capped at 4,096 entries and released after a successful send.
 const MAX_PENDING_OWNERS: usize = 4096;
 
 #[derive(Default)]

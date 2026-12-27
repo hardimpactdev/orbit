@@ -133,7 +133,7 @@ fn unavailable() -> Refusal {
     Refusal::new(
         502,
         "metrics.grafana_unavailable",
-        "The Gateway could not verify the Grafana login.",
+        "The Hub could not verify the Grafana login.",
     )
 }
 
@@ -145,7 +145,7 @@ pub(super) async fn verified(db: &Connection, client: &Grafana) -> HostResult<Cr
     {
         return Ok(credentials);
     }
-    // A previous reset may have committed in Grafana before the Gateway could promote its password.
+    // A previous reset may have committed in Grafana before the Hub could promote its password.
     if let Some(password) = store::pending_password(db).await?
         && client.accepts(&credentials.username, &password).await?
     {
@@ -160,7 +160,7 @@ pub(super) async fn initialize(
     db: &Connection,
     placement: &Stack,
 ) -> HostResult<()> {
-    // Grafana's first-run login is only reachable on loopback or through this Route by the Gateway.
+    // Grafana's first-run login is only reachable on loopback or through this Route by the Hub.
     // The managed password never enters Docker's environment or files.
     let initial = Credentials {
         username: Secret::new("admin"),

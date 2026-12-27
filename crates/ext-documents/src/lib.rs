@@ -28,7 +28,7 @@ impl Extension for Documents {
     }
 
     fn description(&self) -> &'static str {
-        "Project Documents use private S3 storage configured on the Gateway."
+        "Project Documents use private S3 storage configured on the Hub."
     }
 
     fn offline_command(&self) -> Option<OfflineCommand> {
@@ -101,7 +101,7 @@ impl Extension for Documents {
     }
 }
 
-/// Adds Project Documents to the Gateway's extension registry.
+/// Adds Project Documents to the Hub's extension registry.
 pub fn register(registry: &mut Registry) {
     registry.register(Documents);
 }

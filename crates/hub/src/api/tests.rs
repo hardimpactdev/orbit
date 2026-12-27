@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 
 use crate::{bootstrap::testing::FakeBootstrap, db};
 
-// The real router's catalogue for the Gateway inventory (`contracts/hub_inventory.py`): registered
-// here, inside this test-only module, so it changes no release input of the Gateway.
+// The real router's catalogue for the Hub inventory (`contracts/hub_inventory.py`): registered
+// here, inside this test-only module, so it changes no release input of the Hub.
 mod egress;
 mod route_inventory_tests;
 
@@ -236,7 +236,7 @@ async fn a_refused_transaction_rolls_its_writes_back() {
 }
 
 #[laravel::test(app = zero_timeout)]
-async fn gateway_status_counts_nodes(app: Application) {
+async fn hub_status_counts_nodes(app: Application) {
     let state = state(&app).await;
     for (name, ip) in [("a", "10.44.0.40"), ("b", "10.44.0.41")] {
         let (status, body) = call(
@@ -395,7 +395,7 @@ fn leaking_bootstrap() -> Application {
 }
 
 /// A failed step's output is redacted in operation:show, operation:list and the store, wherever the failure comes
-/// from: here an SSH step the Gateway runs itself.
+/// from: here an SSH step the Hub runs itself.
 #[laravel::test(app = leaking_bootstrap)]
 async fn a_failed_operations_error_holds_no_secret(app: Application) {
     let state = state(&app).await;
@@ -1284,7 +1284,7 @@ async fn a_rolled_back_admission_leaves_no_instance_hold(app: Application) {
     assert!(!state.locks.held(&held));
 }
 
-/// An Instance a running Operation held before a Gateway restart is held again once resume rebuilds the Operation: the
+/// An Instance a running Operation held before a Hub restart is held again once resume rebuilds the Operation: the
 /// lock map starts empty, and resume takes every running Operation's holds from its stored input before any job runs.
 #[laravel::test(app = crate::app::testing)]
 async fn resume_takes_back_the_instances_running_operations_hold(app: Application) {
@@ -1309,7 +1309,7 @@ async fn resume_takes_back_the_instances_running_operations_hold(app: Applicatio
             .held_by(&held, &[crate::operations::instances::DEPLOY])
     );
 
-    // The restarted Gateway's lock map holds nothing until resume.
+    // The restarted Hub's lock map holds nothing until resume.
     let mut restarted = (*state).clone();
     restarted.locks = crate::locks::Locks::default();
     assert!(!restarted.locks.held(&held));
@@ -1323,7 +1323,7 @@ async fn resume_takes_back_the_instances_running_operations_hold(app: Applicatio
             .locks
             .held_by(&held, &crate::operations::instances::busy_kinds())
     );
-    // Freed, it runs; its end releases the hold (here on the Gateway the end reaches).
+    // Freed, it runs; its end releases the hold (here on the Hub the end reaches).
     drop(parked);
     finished(&state, &deploy.id.to_string()).await;
     assert!(!state.locks.held(&held));
@@ -1357,7 +1357,7 @@ async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Applicat
         finished_at: None,
     };
     db::insert_operation(&stale).await.unwrap();
-    // Simulate a Gateway restart with a fresh in-memory lock map.
+    // Simulate a Hub restart with a fresh in-memory lock map.
     let mut restarted = (*state).clone();
     restarted.locks = crate::locks::Locks::default();
     crate::operations::resume(&restarted).await.unwrap();
@@ -1371,7 +1371,7 @@ async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Applicat
     )
     .await;
     assert_eq!(adds["data"][0]["status"], "running");
-    // The resumed node.add reclaimed the per-node lock on the restarted Gateway.
+    // The resumed node.add reclaimed the per-node lock on the restarted Hub.
     assert!(
         restarted
             .locks
@@ -1533,7 +1533,7 @@ async fn node_liveness_comes_from_the_presence_view(app: Application) {
     let (_, body) = call(&state, Method::GET, "/api/v1/hub/status", None).await;
     assert_eq!(body["data"]["nodes"], json!({"total": 3, "online": 0}));
 
-    // A node that checked in before this Gateway started, and has no presence now, is offline.
+    // A node that checked in before this Hub started, and has no presence now, is offline.
     state.presence.forget("n1");
     let (_, body) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
     assert_eq!(
@@ -3049,7 +3049,7 @@ fn node_remove_is_refused_while_node_add_or_role_add_holds_node() {
 /// (including `gateway`) is refused with `409 operation.target_busy` so it cannot slip in and
 /// bypass `node.hub_removal_forbidden`.
 #[test]
-fn role_add_gateway_is_refused_during_node_remove() {
+fn role_add_hub_is_refused_during_node_remove() {
     use laravel::crypt::{Cipher, Encrypter};
     use orbit_proto::action;
     use std::sync::Arc;
@@ -3115,7 +3115,7 @@ fn role_add_gateway_is_refused_during_node_remove() {
 
         remove_op["data"]["id"].as_str().unwrap().to_owned()
     }));
-    // A fresh Gateway does not resume the short node.remove: it ends interrupted, the node stays, and its removal
+    // A fresh Hub does not resume the short node.remove: it ends interrupted, the node stays, and its removal
     // claim is released so node:remove runs again.
     agent.hold(false);
     let restarted = crate::app::testing_on(&path, &key, Arc::clone(&agent));
@@ -3498,7 +3498,7 @@ fn failed_never_checked_in_vpn_node_can_be_reenrolled() {
 /// role, while an in-flight `pending` enrollment and any checked-in holder still block the fleet
 /// and forbid removal.
 #[test]
-fn failed_never_checked_in_vpn_and_gateway_can_be_removed_offline_and_do_not_block_fleet() {
+fn failed_never_checked_in_vpn_and_hub_can_be_removed_offline_and_do_not_block_fleet() {
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("orbit-node-unblock-r3-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -4587,7 +4587,7 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
             (op_id, nats_key, seal_key)
         }));
 
-    // 2. Gateway restarts before resume (durable SQLite running node.add, empty node_locks) and
+    // 2. Hub restarts before resume (durable SQLite running node.add, empty node_locks) and
     //    after resume while node.setup is still held: credentials still refuses with 409
     //    operation.target_busy and keeps seal_key intact.
     let app2 = make_app();
@@ -4723,7 +4723,7 @@ async fn live_nats_node_remove_purges_state_key_and_readd_does_not_reseed_old_se
     let server = crate::nats_auth::tests::Live::boot().await;
     let base = state(&app).await;
     let mut live = (*base).clone();
-    live.nats = server.gateway.clone();
+    live.nats = server.hub.clone();
     live.presence = crate::presence::Presence::default();
     live.node_states = crate::converge::NodeStates::default();
 
@@ -4805,7 +4805,7 @@ async fn live_nats_unjoined_node_add_revoke_purges_state_key(app: Application) {
     let server = crate::nats_auth::tests::Live::boot().await;
     let base = state(&app).await;
     let mut live = (*base).clone();
-    live.nats = server.gateway.clone();
+    live.nats = server.hub.clone();
     live.presence = crate::presence::Presence::default();
     live.node_states = crate::converge::NodeStates::default();
 

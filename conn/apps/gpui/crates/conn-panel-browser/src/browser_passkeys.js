@@ -1,4 +1,4 @@
-// Passkey (WebAuthn) shim for Conn GPUI's browser. WebAuthn transport only: the Vault Mac app is
+// Passkey (WebAuthn) shim for Conn for Mac's browser. WebAuthn transport only: the Vault Mac app is
 // the authenticator and does all cryptography, as it does for its Chrome extension. The wire
 // format mirrors Vault's `ChromeExtension/passkeys-main.js`; the error mapping mirrors Conn's
 // Electron `PasskeyBridge.ts`.

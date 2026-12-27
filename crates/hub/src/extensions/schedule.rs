@@ -1,4 +1,4 @@
-//! Runs the periodic jobs extensions declare for the serving Gateway.
+//! Runs the periodic jobs extensions declare for the serving Hub.
 
 use laravel::context::Context;
 use laravel_core::context::Internals as _;
@@ -6,7 +6,7 @@ use orbit_extension::{HostResult, ScheduledWork};
 use tokio::time::{Instant, MissedTickBehavior};
 
 pub(crate) fn start() -> laravel::Result<()> {
-    let context = Context::expect("extension scheduled work starts at Gateway boot");
+    let context = Context::expect("extension scheduled work starts at Hub boot");
     for (slug, work) in super::registry().iter().flat_map(|extension| {
         extension
             .scheduled_work()

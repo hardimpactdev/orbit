@@ -2,13 +2,13 @@
 title: "github:app:show"
 sidebarTitle: "github:app:show"
 openapi: "/openapi.json GET /api/v1/github/app"
-description: "Show the Gateway's GitHub App identity, settings URL, webhook status, and last observed installations."
+description: "Show the Hub's GitHub App identity, settings URL, webhook status, and last observed installations."
 ---
 
-Show the Gateway's stored GitHub App public state and the installations recorded by the last [`github:app:sync`](/api/github/app-sync) or installation webhook.
+Show the Hub's stored GitHub App public state and the installations recorded by the last [`github:app:sync`](/api/github/app-sync) or installation webhook.
 
 ```bash
-curl -sS "https://gateway.orbit/api/v1/github/app" \
+curl -sS "https://hub.orbit/api/v1/github/app" \
  
 ```
 
@@ -33,14 +33,14 @@ curl -sS "https://gateway.orbit/api/v1/github/app" \
 
 | Webhook field | Meaning |
 | --- | --- |
-| `webhook_configured` | The Gateway stores a signing secret. |
+| `webhook_configured` | The Hub stores a signing secret. |
 | `events` | The last list of event subscriptions GitHub reported, or `null` before an observation. |
 | `webhook_events_ok` | The observed list includes all eleven required events: `push`, `check_suite`, `check_run`, `status`, `release`, `pull_request`, `merge_group`, `pull_request_review`, `pull_request_review_comment`, `pull_request_review_thread`, and `issue_comment`. `pull_request` lets Orbit record that a task's pull request merged. |
 | `missing_events` | Required events absent from the observed list. Before an observation, and for a pending registration, this lists all eleven. |
 
 | Actions observation field | Meaning |
 | --- | --- |
-| `actions_observation` | One entry per repository the Gateway observes for GitHub Actions jobs, keyed by `repository_id` and `installation_id`. It is empty, or its source is `unknown` with `last_reconciled_at: null`, before the first complete reconciliation. |
+| `actions_observation` | One entry per repository the Hub observes for GitHub Actions jobs, keyed by `repository_id` and `installation_id`. It is empty, or its source is `unknown` with `last_reconciled_at: null`, before the first complete reconciliation. |
 | `state` | `current` after a complete read, `rate_limited` while GitHub limits requests, or `unknown` while authorization fails or before the first complete read. |
 | `last_reconciled_at` | When the last complete reconciliation of the source finished, or `null`. |
 | `active_attempts` | Stored run attempts that GitHub has not yet reported as `completed`. |
@@ -52,7 +52,7 @@ curl -sS "https://gateway.orbit/api/v1/github/app" \
 | `quotas` | Tracked primary and secondary rate-limit windows per `(scope, bucket)` (`limit`, `remaining`, `used`, `reset_at`, `secondary_retry_at`, `updated_at`). |
 | `callers` | Rolling 60-minute per-caller accounting sorted by total request volume (`sent`, `cached_304`, `shed`, `rate_limited`, `errors`). |
 
-The Actions observation summary and `github_api` snapshot are additive and leave the webhook fields and readiness unchanged. The Gateway keeps the Actions summary current at startup and on a schedule, as described in [Actions observation](/concepts/github-app#actions-observation) and its `ci/actions-observe` chart.
+The Actions observation summary and `github_api` snapshot are additive and leave the webhook fields and readiness unchanged. The Hub keeps the Actions summary current at startup and on a schedule, as described in [Actions observation](/concepts/github-app#actions-observation) and its `ci/actions-observe` chart.
 
 See the [GitHub App webhook settings](/concepts/github-app#manage-the-webhook) for each worker's subscription requirements.
 
@@ -61,7 +61,7 @@ See the [GitHub App webhook settings](/concepts/github-app#manage-the-webhook) f
 <div className="flow-at" data-chart="github/app-show"></div>
 
 <Accordion title="Changes from Orbit">
-- Handled directly in `orbit-gateway` without a PHP passthrough.
+- Handled directly in `orbit-hub` without a PHP passthrough.
 - Added `webhook_configured` and `settings_url` to the response, returned `{ "data": ... }` without a `meta` wrapper, and removed `github.unavailable` because `github:app:show` reads only SQLite.
 </Accordion>
 
@@ -70,5 +70,5 @@ See the [GitHub App webhook settings](/concepts/github-app#manage-the-webhook) f
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
-| `404` | `github.app_missing` | The Gateway has no GitHub App and no pending registration. Run [`github:app:install`](/api/github/app-install) or [`github:app:adopt`](/api/github/app-adopt). |
+| `404` | `github.app_missing` | The Hub has no GitHub App and no pending registration. Run [`github:app:install`](/api/github/app-install) or [`github:app:adopt`](/api/github/app-adopt). |
 | `500` | `internal` | Internal database error. |

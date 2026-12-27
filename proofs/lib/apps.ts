@@ -7,26 +7,26 @@ export const volumes = (w: Pick<World, "id" | "topology">, node: Node) =>
 export const allVolumes = (w: Pick<World, "id" | "topology">) =>
   appNodes(w).flatMap((node) => volumes(w, node).map((v) => ({ ...v, node })));
 
-export type StationPin = { commit: string; sha256: string };
+export type ConnServerPin = { commit: string; sha256: string };
 
 const COMMIT_RE = /^[0-9a-f]{40}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
-const STATION_ASSET_RE = /^conn-server-([0-9a-f]{40})-linux-x86_64\.tar\.gz$/;
-const MAX_STATION_BYTES = 256 * 1024 * 1024;
+const CONN_SERVER_ASSET_RE = /^conn-server-([0-9a-f]{40})-linux-x86_64\.tar\.gz$/;
+const MAX_CONN_SERVER_BYTES = 256 * 1024 * 1024;
 const MAX_SIDECAR_BYTES = 512;
 
-export function validateStationPin(commit: string, sha256: string): StationPin {
-  if (!COMMIT_RE.test(commit)) throw Error(`invalid Station commit: ${commit}`);
-  if (!SHA256_RE.test(sha256)) throw Error(`invalid Station sha256: ${sha256}`);
+export function validateConnServerPin(commit: string, sha256: string): ConnServerPin {
+  if (!COMMIT_RE.test(commit)) throw Error(`invalid Conn Server commit: ${commit}`);
+  if (!SHA256_RE.test(sha256)) throw Error(`invalid Conn Server sha256: ${sha256}`);
   return { commit, sha256 };
 }
 
-export function parseStationSidecar(text: string, expectedFilename: string): string {
+export function parseConnServerSidecar(text: string, expectedFilename: string): string {
   const lines = text.trim().split(/\r?\n/).filter(Boolean);
-  if (lines.length !== 1) throw Error(`unexpected Station sidecar lines (${lines.length})`);
+  if (lines.length !== 1) throw Error(`unexpected Conn Server sidecar lines (${lines.length})`);
   const match = /^([0-9a-f]{64})  (\S+)$/.exec(lines[0]);
   if (!match || match[2] !== expectedFilename) {
-    throw Error(`Station sidecar does not match ${expectedFilename}`);
+    throw Error(`Conn Server sidecar does not match ${expectedFilename}`);
   }
   return match[1];
 }
@@ -40,7 +40,7 @@ export type ReleaseAsset = {
   browser_download_url?: string;
 };
 
-export function selectLatestStation(assets: ReleaseAsset[]): {
+export function selectLatestConnServer(assets: ReleaseAsset[]): {
   commit: string;
   filename: string;
   sha256Url: string;
@@ -48,10 +48,10 @@ export function selectLatestStation(assets: ReleaseAsset[]): {
   const byName = new Map(assets.filter((a) => a.state === "uploaded").map((a) => [a.name, a]));
   const candidates: { commit: string; filename: string; sha256Url: string; stamp: string }[] = [];
   for (const [name, archive] of byName) {
-    const match = STATION_ASSET_RE.exec(name);
+    const match = CONN_SERVER_ASSET_RE.exec(name);
     if (!match) continue;
     const size = archive.size ?? 0;
-    if (!(size > 0 && size <= MAX_STATION_BYTES)) continue;
+    if (!(size > 0 && size <= MAX_CONN_SERVER_BYTES)) continue;
     const sidecar = byName.get(`${name}.sha256`);
     const sidecarSize = sidecar?.size ?? 0;
     if (!sidecar?.browser_download_url || !(sidecarSize > 0 && sidecarSize <= MAX_SIDECAR_BYTES)) continue;
@@ -68,41 +68,39 @@ export function selectLatestStation(assets: ReleaseAsset[]): {
   return { commit, filename, sha256Url };
 }
 
-let cachedStation: StationPin | undefined;
+let cachedConnServer: ConnServerPin | undefined;
 
-export function resolveStation(env: Record<string, string | undefined> = process.env): StationPin {
-  const envCommit = env.WORLD_STATION_COMMIT?.trim();
-  const envSha = env.WORLD_STATION_SHA256?.trim();
-  if (envCommit || envSha) {
-    if (!envCommit || !envSha) {
-      throw Error("WORLD_STATION_COMMIT and WORLD_STATION_SHA256 must both be set");
-    }
-    return validateStationPin(envCommit, envSha);
+// The Conn Server the environment chooses, else its fallback for a world that must be baked, else the newest one.
+export function resolveConnServer(env: Record<string, string | undefined> = process.env): ConnServerPin {
+  for (const name of ["WORLD_CONN_SERVER", "WORLD_CONN_SERVER_FALLBACK"]) {
+    const commit = env[name + "_COMMIT"]?.trim();
+    const sha256 = env[name + "_SHA256"]?.trim();
+    if (!commit && !sha256) continue;
+    if (!commit || !sha256) throw Error(`${name}_COMMIT and ${name}_SHA256 must both be set`);
+    return validateConnServerPin(commit, sha256);
   }
-  if (cachedStation) return cachedStation;
-  const repo = "hardimpactdev/orbit";
-  const release = JSON.parse(
-    command(["curl", "-fsSL", "-H", "Accept: application/vnd.github+json", `https://api.github.com/repos/${repo}/releases/tags/builds-main`]),
-  ) as { id: number };
+  if (cachedConnServer) return cachedConnServer;
+  const token = env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim();
+  // Every user can read the arguments of a process, so the token goes in as input.
+  const api = (path: string) =>
+    JSON.parse(
+      command(
+        ["curl", "-fsSL", "-H", "Accept: application/vnd.github+json", "-H", "@-", "https://api.github.com/repos/hardimpactdev/orbit/" + path],
+        token ? `Authorization: Bearer ${token}\n` : "",
+      ),
+    );
+  const release = api("releases/tags/builds-main") as { id: number };
   const assets: ReleaseAsset[] = [];
   for (let page = 1; page <= 10; page++) {
-    const batch = JSON.parse(
-      command([
-        "curl",
-        "-fsSL",
-        "-H",
-        "Accept: application/vnd.github+json",
-        `https://api.github.com/repos/${repo}/releases/${release.id}/assets?per_page=100&page=${page}`,
-      ]),
-    ) as ReleaseAsset[];
+    const batch = api(`releases/${release.id}/assets?per_page=100&page=${page}`) as ReleaseAsset[];
     assets.push(...batch);
     if (batch.length < 100) break;
   }
-  const latest = selectLatestStation(assets);
+  const latest = selectLatestConnServer(assets);
   const sidecar = command(["curl", "-fsSL", "--proto", "=https", "--max-time", "30", latest.sha256Url]);
-  const sha256 = parseStationSidecar(sidecar, latest.filename);
-  cachedStation = validateStationPin(latest.commit, sha256);
-  return cachedStation;
+  const sha256 = parseConnServerSidecar(sidecar, latest.filename);
+  cachedConnServer = validateConnServerPin(latest.commit, sha256);
+  return cachedConnServer;
 }
 
 // Match the nested fan-out guests. Only the guest sees this setting. The
@@ -206,9 +204,9 @@ done
 }
 
 // Seed only the content-addressed download cache. The normal app-dev converge
-// checks length and digest, unpacks, smoke-tests and activates Station.
-export function stageStation(w: World, node: Node) {
-  const { commit, sha256 } = w.station ? validateStationPin(w.station.commit, w.station.sha256) : resolveStation();
+// checks length and digest, unpacks, smoke-tests and activates Conn Server.
+export function stageConnServer(w: World, node: Node) {
+  const { commit, sha256 } = w.connServer ? validateConnServerPin(w.connServer.commit, w.connServer.sha256) : resolveConnServer();
   script(
     w,
     node,
@@ -226,7 +224,7 @@ printf '{"commit":"${commit}","sha256":"${sha256}","bytes":%s}' "$(stat -c %s ${
   );
 }
 
-export function installedStation(w: World, node: Node) {
+export function installedConnServer(w: World, node: Node) {
   return script(
     w,
     node,

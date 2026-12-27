@@ -17,7 +17,7 @@ use super::{
     kitchen_sink_shell, linked_mini_shell, mount_app, mount_app_with_server, panel_request,
     render_frames,
 };
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 
 type Requests = std::sync::mpsc::Receiver<(String, Value)>;
 
@@ -120,7 +120,7 @@ fn config(url: url::Url) -> ServerConfig {
 /// The Files tree: its folder, its rows and the line it shows while it has nothing to list.
 fn tree(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
 ) -> (Option<String>, Vec<String>, Option<&'static str>) {
     cx.read(|cx| {
         let files = app
@@ -134,7 +134,7 @@ fn tree(
 }
 
 /// Runs the app until the tree lists `rows`.
-fn wait_for_rows(cx: &mut TestAppContext, app: &Entity<ConnApp>, rows: &[&str]) {
+fn wait_for_rows(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, rows: &[&str]) {
     for _ in 0..300 {
         cx.run_until_parked();
         if tree(cx, app).1 == rows {
@@ -163,7 +163,7 @@ fn wait_until(
 }
 
 /// The right panel's active surface.
-fn active_surface(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<PanelSurface> {
+fn active_surface(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Option<PanelSurface> {
     cx.read(|cx| app.read(cx).right_panel_tabs().active().cloned())
 }
 
@@ -191,7 +191,7 @@ fn listed(requests: &Requests) -> Vec<String> {
 }
 
 /// The id the merged thread list gives the linked thread.
-fn linked_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> String {
+fn linked_thread(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> String {
     cx.read(|cx| {
         app.read(cx)
             .shell()
@@ -204,7 +204,7 @@ fn linked_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> String {
 }
 
 /// Lists `agent`'s No project thread, which runs in `folder` (no Git repository).
-fn list_agents_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>, folder: &str) -> String {
+fn list_agents_thread(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, folder: &str) -> String {
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.add_linked_shell_for_test(
@@ -223,7 +223,7 @@ fn list_agents_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>, folder: &s
 fn show_agents_no_project_thread(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
 ) -> String {
     let thread = list_agents_thread(cx, app, AGENT_HOME);
     cx.update(|cx| app.update(cx, |app, cx| app.select_thread(&thread, cx)));
@@ -234,7 +234,7 @@ fn show_agents_no_project_thread(
 /// Mounts the app on this Mac's server (`nick`), with `agent` linked.
 fn mount_with_agent(
     cx: &mut TestAppContext,
-) -> (AnyWindowHandle, Entity<ConnApp>, Requests, Requests) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>, Requests, Requests) {
     let (primary_url, primary_requests) = spawn_files_server(PRIMARY_FILES);
     let (agent_url, agent_requests) = spawn_files_server(AGENT_FILES);
     let (window, app) = mount_app_with_server(
@@ -529,7 +529,7 @@ const SCRATCH: &str = "/Users/nick/.conn/scratch";
 fn show_bound_local_thread(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     folder: Option<&str>,
 ) {
     cx.update(|cx| {
@@ -550,7 +550,7 @@ fn show_bound_local_thread(
 }
 
 /// Clicks a chat link to `path` (written relative when it does not start with `/`).
-fn click_chat_link(cx: &mut TestAppContext, app: &Entity<ConnApp>, path: &str) {
+fn click_chat_link(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, path: &str) {
     let link = crate::chat::markdown::FileLink {
         location: conn_contract::source::SourceLocation {
             path: path.to_owned(),
@@ -577,7 +577,7 @@ fn wait_for_tag(cx: &mut TestAppContext, requests: &Requests, tag: &str) -> Vec<
     panic!("no {tag} request: {seen:?}");
 }
 
-fn chat_error(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<String> {
+fn chat_error(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Option<String> {
     cx.read(|cx| app.read(cx).chat_for_test().read(cx).error_for_test())
 }
 
@@ -802,7 +802,7 @@ fn an_empty_binding_is_refused_and_never_falls_back_to_scratch(cx: &mut TestAppC
     assert!(heard(&agent_requests).is_empty());
 }
 
-/// A linked Station's bound thread browses and links into its folder on that machine. This
+/// A linked Conn Server's bound thread browses and links into its folder on that machine. This
 /// Mac's server is never asked, and the project's file of the same name never opens.
 #[gpui_kit::test]
 fn a_linked_bound_thread_browses_its_folder_on_its_machine(cx: &mut TestAppContext) {
@@ -853,7 +853,7 @@ fn a_linked_bound_thread_browses_its_folder_on_its_machine(cx: &mut TestAppConte
     settle(cx);
     assert_eq!(tree(cx, &app).0.as_deref(), Some(LINKED_BOUND));
 
-    // An empty binding on the linked Station: no folder there either, never `/home/orbit`.
+    // An empty binding on the linked Conn Server: no folder there either, never `/home/orbit`.
     let _ = heard(&agent_requests);
     bind(cx, Some(""));
     settle(cx);

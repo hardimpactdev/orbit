@@ -8,7 +8,7 @@ use gpui_kit::{
     ParentElement as _, Stateful, Styled as _, div, px,
 };
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::a11y::ConnA11yExt as _;
 use crate::panels::terminal::TerminalPanel;
 use conn_ui::color::to_hsla;
@@ -21,7 +21,7 @@ pub(crate) fn render_terminal_drawer(
     terminal: &Entity<TerminalPanel>,
     height: f32,
     tokens: &Tokens,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> Stateful<Div> {
     let stripe = to_hsla(tokens.sidebar_border);
     let handle = div()

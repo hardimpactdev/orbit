@@ -6,7 +6,7 @@
 #
 # The folder must hold exactly conn-server-<commit>-linux-x86_64.tar.gz and its .sha256.
 # Reading only: the strict sidecar, the digest, the linux layout, a static x86-64 conn-server,
-# chrome.json and an SDK host that ships only the Claude Agent SDK (release.mjs check-station),
+# chrome.json and an SDK host that ships only the Claude Agent SDK (release.mjs check-conn-server),
 # then `sha256sum --check --strict`. Then, in a fresh folder with a throwaway HOME and no
 # credentials: `conn-server --version` names <version>, the SDK host starts and says ready, and
 # the SDK loads. Never run this where a publication credential is set.
@@ -23,7 +23,7 @@ if [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
   exit 1
 fi
 
-node "$here/release.mjs" check-station "$folder" --sha "$commit" --version "$version" ${expected:+--sha256 "$expected"}
+node "$here/release.mjs" check-conn-server "$folder" --sha "$commit" --version "$version" ${expected:+--sha256 "$expected"}
 archive="conn-server-$commit-linux-x86_64.tar.gz"
 (cd "$folder" && sha256sum --check --strict "$archive.sha256")
 

@@ -1,7 +1,7 @@
 # conn-files
 
 Project files, search, signed asset URLs and the attachment store for the Conn Server. The
-reference is the T3 server's `apps/server/src/workspace/*`, `assets/*` and `attachmentStore.ts`.
+reference is the upstream server's `apps/server/src/workspace/*`, `assets/*` and `attachmentStore.ts`.
 `conn-server` registers the methods in `src/methods/files.rs` and the routes in
 `src/routes/assets.rs`.
 
@@ -9,13 +9,13 @@ reference is the T3 server's `apps/server/src/workspace/*`, `assets/*` and `atta
 
 | Method or route                         | Notes                                                                                                                                                       |
 | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `projects.readFile`                     | 1 MiB cap, binary refused, `allowMissing`. A relative path stays in the root (symlinks resolved); an absolute path reads the host file in place, as T3 does |
+| `projects.readFile`                     | 1 MiB cap, binary refused, `allowMissing`. A relative path stays in the root (symlinks resolved); an absolute path reads the host file in place, as upstream does |
 | `projects.writeFile`                    | Only inside a project root or a thread worktree `git worktree list` names; no `.git`; existing ancestors resolved; `O_NOFOLLOW`                             |
 | `projects.listEntries`                  | One folder (links inside the root only, ignored marks from `git check-ignore`), or the whole tree capped at 25,000                                          |
 | `projects.listIgnoredFiles`             | `git ls-files --others --ignored --directory`, first 200                                                                                                    |
 | `projects.searchEntries`                | Fuzzy path search (nucleo), `*`/`?`/`{a,b}` globs, `kind`, `imageOnly`; an exact relative path also in ignored nested worktrees                             |
 | `projects.searchContents`               | ripgrep's searcher; literal or regex, case, whole word; 500 matches, 100 per file, 1.5 s budget                                                             |
-| `filesystem.browse`, `getMetadata`      | As T3                                                                                                                                                       |
+| `filesystem.browse`, `getMetadata`      | As upstream                                                                                                                                                       |
 | `assets.createUrl`                      | workspace and media files, drafts, attachments, project favicons, native app icons (always 404 here)                                                        |
 | `assets.persistChatAttachments`         | `data:` URL images under ids derived from the message; the contract limits (`image/`, 10 MiB, 14,000,000-character data URL) checked before decoding      |
 | `attachments.createUploadUrl`, `delete` | Pending uploads; delete removes pending ones only                                                                                                           |
@@ -33,16 +33,16 @@ tree again, bounded by 25,000 files and its time budget.
 - `<state-dir>/secrets/asset-signing-key`: 32 random bytes (0600) that sign asset and upload
   URLs. Removing it invalidates every issued URL.
 - **Internal files** are never served by a file method, listing, search or asset URL
-  (`paths::InternalPaths`). The base is the T3 server's set (`auth/serverInternalPaths.ts`):
+  (`paths::InternalPaths`). The base is the upstream server's set (`auth/serverInternalPaths.ts`):
   `secrets/`, files directly in the state folder whose name holds `.sqlite`
   (`engine.sqlite`, its journal, `server-owner.sqlite`), and `/dev/fd`. We add `auth.json`
-  (session and pairing-link hashes, which T3 keeps inside its refused SQLite file) and
+  (session and pairing-link hashes, which upstream keeps inside its refused SQLite file) and
   `terminals/` (terminal scrollback). The rest of the state folder reads like any host file,
-  as in T3; that includes thread worktrees under `<state-dir>/worktrees`.
-- Beyond T3, listings and searches (`listEntries`, `listIgnoredFiles`, `searchEntries`,
+  as in upstream; that includes thread worktrees under `<state-dir>/worktrees`.
+- Beyond upstream, listings and searches (`listEntries`, `listIgnoredFiles`, `searchEntries`,
   `searchContents`) refuse a root inside the internal set (`workspace_root_not_found`) and
-  skip internal files during the walk. T3 does not check there; we do because the signing key
-  mints asset URLs that work without a session. The review file read checks the set as T3's
+  skip internal files during the walk. Upstream does not check there; we do because the signing key
+  mints asset URLs that work without a session. The review file read checks the set as upstream's
   does.
 
 ## For providers and the engine
@@ -77,9 +77,9 @@ the state folder). `cargo run --release -p conn-files --example search_memory --
 prints what a listing and both searches find and take. The `ts-files` and `rust-files`
 recorder scenarios drive the real web client against each server (`fixtures/README.md`).
 
-HTML publication omits T3's optional browser-measured heights and recovery of successful
+HTML publication omits upstream's optional browser-measured heights and recovery of successful
 results missing from provider transcripts. HTML pattern whitespace follows Rust's Unicode rules.
 
 MCP App documents are thread attachments with the `-html` suffix, capped at 5 MiB. Captures
-keep the resource's filtered CSP and permissions. Inline assets add T3's cookie and theme
-bootstraps (`src/mcp_app_bootstrap.rs`, hand-owned since upstream T3 Code `05e3674636`).
+keep the resource's filtered CSP and permissions. Inline assets add upstream's cookie and theme
+bootstraps (`src/mcp_app_bootstrap.rs`, hand-owned since upstream `05e3674636`).

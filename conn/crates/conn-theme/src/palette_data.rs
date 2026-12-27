@@ -132,7 +132,7 @@ pub(crate) const CONN_DARK_ROLES: &[(&str, &str)] = &[
     ("terminalScrollbarHover", "#363636"),
 ];
 
-pub(crate) const T3_CHAT_LIGHT_ROLES: &[(&str, &str)] = &[
+pub(crate) const UPSTREAM_CHAT_LIGHT_ROLES: &[(&str, &str)] = &[
     ("canvas", "oklch(0.982446 0.010114 325.653)"),
     ("chrome", "oklch(0.982446 0.010114 325.653)"),
     ("toolbar", "oklch(0.982446 0.010114 325.653)"),
@@ -208,7 +208,7 @@ pub(crate) const T3_CHAT_LIGHT_ROLES: &[(&str, &str)] = &[
     ("terminalScrollbarHover", "oklch(0.802407 0.090963 345.892)"),
 ];
 
-pub(crate) const T3_CHAT_DARK_ROLES: &[(&str, &str)] = &[
+pub(crate) const UPSTREAM_CHAT_DARK_ROLES: &[(&str, &str)] = &[
     ("canvas", "oklch(0.22813 0.020366 307.469)"),
     ("chrome", "oklch(0.22813 0.020366 307.469)"),
     ("toolbar", "oklch(0.22813 0.020366 307.469)"),

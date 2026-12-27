@@ -1,5 +1,5 @@
 //! A replica refresh runs separately from deployment. Each send has an Operation-scoped
-//! journal id. Only sealed, one-use capabilities cross the Gateway, never snapshot bytes.
+//! journal id. Only sealed, one-use capabilities cross the Hub, never snapshot bytes.
 use super::{JobError, db_err, instances::secs, require_online, send_action};
 use crate::{
     AppState,
@@ -45,7 +45,7 @@ pub fn start(state: &AppState, op: db::Operation) {
         super::run(state, op, move |_| async move { Ok(input) });
         return;
     }
-    let gateway = state.clone();
+    let app_state = state.clone();
     super::run_committing(
         state,
         op,
@@ -60,7 +60,7 @@ pub fn start(state: &AppState, op: db::Operation) {
             let (p, v) = refresh(&state, plan, &mut phases).await?;
             Ok((p, v, phases, started))
         },
-        move |(p, v, phases, started)| publish(gateway, p, v, phases, started),
+        move |(p, v, phases, started)| publish(app_state, p, v, phases, started),
     );
 }
 

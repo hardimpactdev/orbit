@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use conn_panel_browser::handover_queue;
 use gpui_kit::{App, Context, Window};
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::handover::prewarm;
 use crate::handover::{self, ObserverReport, Started, cutover};
 use crate::update_check::WarmCheck;
@@ -36,7 +36,7 @@ pub(crate) const AUTO_RELOAD_POLL: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 thread_local! {
-    /// Stands in for [`ConnApp::cef_host_absent`] in a test (tests never start a host).
+    /// Stands in for [`ConnMacApp::cef_host_absent`] in a test (tests never start a host).
     pub(crate) static HOST_ABSENT_FOR_TEST: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
 }
@@ -374,7 +374,7 @@ pub(crate) fn warm_guest_state(
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Saves this device's idle auto-reload opt-in (Settings → General).
     pub(super) fn set_auto_reload_when_idle(&mut self, enabled: bool) {
         self.reload_prefs.auto_reload_when_idle = enabled;
@@ -1339,7 +1339,7 @@ mod app_tests {
     use crate::session_state::SessionState;
     use crate::theme::apply_kit_theme;
 
-    fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
+    fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMacApp>) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             let theme = crate::live::default_theme();
@@ -1353,7 +1353,7 @@ mod app_tests {
             };
             let Ok(opened) = gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
-                    ConnApp::new_with_session_state_for_test(
+                    ConnMacApp::new_with_session_state_for_test(
                         theme.id,
                         tokens,
                         SessionState::default(),
@@ -1403,7 +1403,7 @@ mod app_tests {
     fn signals(
         cx: &mut TestAppContext,
         window: AnyWindowHandle,
-        app: &Entity<ConnApp>,
+        app: &Entity<ConnMacApp>,
         restore: &AutoRestore,
     ) -> AutoReloadSignals {
         cx.update_window(window, |_, window, cx| {
@@ -1590,7 +1590,7 @@ mod app_tests {
         }
     }
 
-    /// Sets what [`ConnApp::cef_host_absent`] reads, until dropped.
+    /// Sets what [`ConnMacApp::cef_host_absent`] reads, until dropped.
     struct HostAbsent;
 
     impl HostAbsent {

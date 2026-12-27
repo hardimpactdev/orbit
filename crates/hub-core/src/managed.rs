@@ -1,4 +1,4 @@
-//! Serves each node its Gateway-managed (adopted) Tools and Processes over Core NATS Request/Reply.
+//! Serves each node its Hub-managed (adopted) Tools and Processes over Core NATS Request/Reply.
 
 use orbit_proto::managed;
 
@@ -29,7 +29,7 @@ pub async fn serve(mut requests: NodeRequests) {
         .await;
 }
 
-/// Builds the node's adopted/managed Tools and Processes from the Gateway database.
+/// Builds the node's adopted/managed Tools and Processes from the Hub database.
 ///
 /// Only owned, non-core, non-removing Tools and node-scoped Processes are returned.
 ///

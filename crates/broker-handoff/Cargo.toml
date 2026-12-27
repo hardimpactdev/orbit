@@ -3,10 +3,10 @@ name = "orbit-broker-handoff"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The broker handoff the Technician and the local agentless Hub share: moving the live NATS broker and its JetStream store to another node"
+description = "The broker handoff the Orbit Agent and the local agentless Hub share: moving the live NATS broker and its JetStream store to another node"
 
 [features]
-# The shared fixtures (`transfer::test_support`) the Technician's and the Gateway's tests use.
+# The shared fixtures (`transfer::test_support`) the Orbit Agent's and the Hub's tests use.
 test-support = []
 
 [dependencies]

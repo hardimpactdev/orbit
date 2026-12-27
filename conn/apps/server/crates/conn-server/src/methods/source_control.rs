@@ -3,9 +3,9 @@
 //! and source control track. The host work lives in `conn-source-control`; `git` and `jj` come
 //! from `conn-vcs`.
 //!
-//! The sign-in methods answer as a T3 server without `T3CODE_GITHUB_APP_CLIENT_ID` does
+//! The sign-in methods answer as an upstream server without `T3CODE_GITHUB_APP_CLIENT_ID` does
 //! (`SourceControlSignIn.ts`, `GitHubAppSignIn.ts`): GitHub's app sign-in is not built here, so
-//! discovery offers none, and a client that asks anyway gets T3's own refusal.
+//! discovery offers none, and a client that asks anyway gets upstream's own refusal.
 
 use std::{
     ffi::OsString,
@@ -285,7 +285,7 @@ pub(super) async fn refresh_login_path() {
 
 /// One login-shell refresh at a time, and none within [`login_env::REFRESH_TTL`] of the last
 /// one's end. A caller that arrives while a refresh runs waits for it and then uses its result,
-/// as `Effect.cachedWithTTL` does in the T3 server's discovery.
+/// as `Effect.cachedWithTTL` does in the upstream server's discovery.
 ///
 /// [`login_env::REFRESH_TTL`]: conn_support::login_env::REFRESH_TTL
 struct LoginRefresh {
@@ -328,7 +328,7 @@ enum SignInStep {
     Cancel,
 }
 
-/// The `SourceControlSignInError` a T3 server without an app client id answers.
+/// The `SourceControlSignInError` an upstream server without an app client id answers.
 fn sign_in_refusal(input: &SourceControlSignInInput, step: SignInStep) -> SourceControlSignInError {
     let provider = provider_of(&input.provider);
     let host = input.host.trim();
@@ -460,7 +460,7 @@ mod tests {
     /// runs (the children's `PATH` is an empty folder) and no variable is read, so nothing on
     /// this machine is asked about its logins.
     #[tokio::test(flavor = "current_thread")]
-    async fn lists_every_host_in_t3_order() {
+    async fn lists_every_host_in_upstream_order() {
         let mut table = MethodTable::new();
         register(&mut table, &Deps::default());
         assert!(
@@ -510,7 +510,7 @@ mod tests {
 
     // SourceControlSignIn.ts and GitHubAppSignIn.ts without T3CODE_GITHUB_APP_CLIENT_ID.
     #[test]
-    fn sign_in_answers_as_t3_without_an_app() {
+    fn sign_in_answers_as_upstream_without_an_app() {
         let github = sign_in_refusal(&sign_in("github", " GitHub.com "), SignInStep::Start);
         assert_eq!(
             github.reason,

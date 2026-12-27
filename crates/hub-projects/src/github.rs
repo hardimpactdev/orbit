@@ -1,9 +1,9 @@
-//! The Gateway's GitHub App: the App JWT it signs with the stored key, the calls that register, identify and list
+//! The Hub's GitHub App: the App JWT it signs with the stored key, the calls that register, identify and list
 //! the App's installations, repository-scoped read tokens, the Required check on a commit, and webhook signatures.
 //!
 //! Ported from Orbit's `HttpGitHubAppManagement`, `HttpGitHubApi` (installation, scoped tokens, check runs),
-//! `RequiredCheckState` and the Rust Gateway's `github_app.rs` (the RS256 JWT and the read-token check). The key, the
-//! JWT and every installation token stay in the Gateway's memory: no log line, error or answer carries them.
+//! `RequiredCheckState` and the Rust Hub's `github_app.rs` (the RS256 JWT and the read-token check). The key, the
+//! JWT and every installation token stay in the Hub's memory: no log line, error or answer carries them.
 
 pub mod actions;
 pub mod checks;
@@ -48,7 +48,7 @@ use crate::db::github::{self as gdb, Identity, Installation, OwnerType, Reposito
 /// GitHub's REST API, unless `ORBIT_GITHUB_API_URL` names another (a GitHub Enterprise host, or a recorded fixture).
 pub use orbit_hub_core::state::DEFAULT_GITHUB_API as DEFAULT_API;
 
-/// The most a GitHub answer may be before the Gateway reads it as a failure.
+/// The most a GitHub answer may be before the Hub reads it as a failure.
 pub(crate) const BODY_LIMIT: usize = 2 * 1024 * 1024;
 pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub(crate) const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -56,13 +56,13 @@ pub(crate) const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// Installations and check runs per page, GitHub's largest page.
 const PAGE_SIZE: usize = 100;
 
-/// Pages of installations or check runs read before the Gateway gives up.
+/// Pages of installations or check runs read before the Hub gives up.
 const PAGES: usize = 10;
 
 /// Why a GitHub App call failed. None of them carries a key, a token or GitHub's own text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitHubError {
-    /// The Gateway has no GitHub App.
+    /// The Hub has no GitHub App.
     Missing,
     /// The stored App key does not read as an RSA key, so no JWT can be signed.
     Key,
@@ -70,14 +70,14 @@ pub enum GitHubError {
     NotInstalled,
     /// An argument is malformed (a SHA, a check name or a repository).
     Invalid(&'static str),
-    /// GitHub could not be reached, refused, or answered with something the Gateway does not accept.
+    /// GitHub could not be reached, refused, or answered with something the Hub does not accept.
     Unavailable,
 }
 
 impl std::fmt::Display for GitHubError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Missing => f.write_str("the Gateway has no GitHub App"),
+            Self::Missing => f.write_str("the Hub has no GitHub App"),
             Self::Key => f.write_str("the stored GitHub App key is not a usable RSA key"),
             Self::NotInstalled => f.write_str("the GitHub App is not installed on the repository"),
             Self::Invalid(what) => write!(f, "invalid {what}"),
@@ -108,7 +108,7 @@ where
     first
 }
 
-/// The App ID and key the Gateway signs with, read from the store. The key never leaves this value.
+/// The App ID and key the Hub signs with, read from the store. The key never leaves this value.
 pub struct Credentials {
     pub app_id: i64,
     private_key: String,

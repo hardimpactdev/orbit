@@ -10,8 +10,8 @@ sequenceDiagram
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no CLI flags, existing-node convergence, Orbit CLI publication, or macOS SSH branch) — Orbit has no CLI
   %% deviation: every node is registered with its WireGuard address (`wireguard_ip`); an operator device (`agent: false`) is recorded with `201 Created` and no Operation
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway and NATS JetStream orders/receipts replace Laravel API, Swamp runs, Ansible phases, and vault run folders — whole-action JetStream orders (ADR 0271)
-  participant GW as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub and NATS JetStream orders/receipts replace Laravel API, Swamp runs, Ansible phases, and vault run folders — whole-action JetStream orders (ADR 0271)
+  participant GW as Hub<br/>orbit-hub
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
   C->>GW: node:add<br/>POST /api/v1/nodes
@@ -26,9 +26,9 @@ sequenceDiagram
   %%> Requirements:
   %%> - requires a valid WireGuard peer identity (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - every node: `name` (1–63 ASCII letters/digits/`-`/`_`) and `wireguard_ip` (a host address inside `ORBIT_WIREGUARD_CIDR` that no other node, staged VPN peer, or hub holds, else `409 node.wireguard_ip_taken`); optional `lan_ip` (a private IPv4 host address)
-  %%> - a managed Linux node: `platform` is `linux` when sent; required `host` (DNS name or IP) and `ssh_host_fingerprint` (`SHA256:<base64>`); optional: `ssh_port` (22), `ssh_user` (`root`), `ssh_key` (`gateway`; `gateway` and `hub` both name the Gateway's own key), `login_user` (`orbit`, not `root`), `http_port` (80), `https_port` (443), `harden_ssh` (`true`, or `false` by default for the serving host), `instance_proxy` (`http://<host>:<port>`), `settings` (`caddy_http_port`, `caddy_https_port`, `instance_project`, `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`), `roles`; unknown fields refused (`422 validation.failed` with message `The request data is invalid.` and per-field `details`)
+  %%> - a managed Linux node: `platform` is `linux` when sent; required `host` (DNS name or IP) and `ssh_host_fingerprint` (`SHA256:<base64>`); optional: `ssh_port` (22), `ssh_user` (`root`), `ssh_key` (`gateway`; `gateway` and `hub` both name the Hub's own key), `login_user` (`orbit`, not `root`), `http_port` (80), `https_port` (443), `harden_ssh` (`true`, or `false` by default for the serving host), `instance_proxy` (`http://<host>:<port>`), `settings` (`caddy_http_port`, `caddy_https_port`, `instance_project`, `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`), `roles`; unknown fields refused (`422 validation.failed` with message `The request data is invalid.` and per-field `details`)
   %%> - incompatible requested roles (counting the `vpn` or `dns` added next to the other, and any existing roles on the serving host) or a singleton role (`hub`, `vpn`, `dns`, `websocket`, `nats`) already held by another node (not counting a `failed` role on a node that never checked in) return `422` (`node.role_conflict`); `vpn`, `dns` and `nats` can be assigned here (all three are protected from generic mutation after enrollment; `nats` records broker ownership only, and broker installation, adoption and relocation are later work); a node that never checked in is enrolled again in place under the same `name`, and the serving host's existing agentless Linux record is adopted in place keeping its name, address, WireGuard key/IP, and existing roles; `409 node.exists` once a node of that name has checked in or already runs an agent; database errors return `500` (`internal`)
-  %%> - the serving host keeps the address the Gateway is configured with (`409 node.serving_host`); a node that is being removed is refused (`409 node.removing`)
+  %%> - the serving host keeps the address the Hub is configured with (`409 node.serving_host`); a node that is being removed is refused (`409 node.removing`)
   alt refused
     %% path: refused
     GW--xC: Error reply<br/>403 · 409 · 422 · 502
@@ -55,15 +55,15 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds` (starts at `2` s, backs off to `15` s while `running`, `null` once finished)
-    %% deviation: phase-based resume across Gateway downtime records bootstrap and setup steps and uses <operation>.<kind>.<step> order IDs — resumable Operations without repeat SSH or key rotation
-    alt bootstrap phase already recorded (resumed after Gateway downtime)
+    %% deviation: phase-based resume across Hub downtime records bootstrap and setup steps and uses <operation>.<kind>.<step> order IDs — resumable Operations without repeat SSH or key rotation
+    alt bootstrap phase already recorded (resumed after Hub downtime)
       Note over GW: Skip SSH bootstrap<br/>keep stored NATS key
       %%> What it does:
       %%> - skips SSH login (root SSH may already be closed when `harden_ssh` is `true`) and keeps the NATS key the agent already runs with
     else first run (or bootstrap not yet recorded)
       GW->>N: Bootstrap over SSH<br/>pinned host key · nats.nkey · agent unit
       %%> What it does:
-      %%> - resolves and caches a checked agent release, or uses the Gateway's local binary when a release is unavailable
+      %%> - resolves and caches a checked agent release, or uses the Hub's local binary when a release is unavailable
       %%> - checks `/etc/os-release` and runs a read-only host clock skew check (max 15 seconds, no clock step or time-service mutation; refuses with `node.bootstrap_clock_skew`) before creating users or writing files
       %%> - checks the SSH host key, creates or reuses the login user, and copies the binary if it differs or is missing
       %%> - sends the NATS seed over stdin and configures WireGuard and split DNS if the VPN hub is converged (skipped for the serving host, whose WireGuard is externally managed)
@@ -93,8 +93,8 @@ sequenceDiagram
     else setup not recorded yet
       GW->>B: Publish node.setup order<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a sealed JetStream `Order` (`node.setup`, order ID `<operation>.node.setup.0`, 30-minute timeout) with `login_user`, Gateway `public_key`, `harden_ssh`, and the Fleet Root CA PEM when one is stored
-      %%> - if the Gateway stopped while `node.setup` was still running (up to 30 minutes), resuming resends `<operation>.node.setup.0` and re-attaches to the running order or its journaled receipt instead of failing
+      %%> - publishes a sealed JetStream `Order` (`node.setup`, order ID `<operation>.node.setup.0`, 30-minute timeout) with `login_user`, Hub `public_key`, `harden_ssh`, and the Fleet Root CA PEM when one is stored
+      %%> - if the Hub stopped while `node.setup` was still running (up to 30 minutes), resuming resends `<operation>.node.setup.0` and re-attaches to the running order or its journaled receipt instead of failing
       B->>N: Pull node.setup order
       Note over N: Run node.setup<br/>OS check · base packages · host trust · harden SSH
       %%> What it does:

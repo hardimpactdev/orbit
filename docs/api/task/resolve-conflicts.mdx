@@ -9,14 +9,14 @@ Resolve a conflict on the task’s published pull request. The implementer merge
 Publication, relevant signed GitHub events and [ten-minute reconciliation](/concepts/tasks#while-the-pull-request-is-open) can start the round even with `auto_merge` off. Use this command to check sooner, resume an undelivered conflict turn or retry publication of an approved conflict fix.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks/42/resolve-conflicts"
+curl -s -X POST "$HUB/api/v1/tasks/42/resolve-conflicts"
 ```
 
 The request has no body. The MCP tool `task-resolve-conflicts` takes `{ "task": 42 }`. An optional `Idempotency-Key` header replays the HTTP response as for other Operations (see [Operations](/concepts/operations)).
 
 ## Who can call it
 
-The caller needs Gateway access, as for the other task lifecycle commands (see [Authentication](/api/overview#authentication)). A restricted guest, such as a task's own copy, and an MCP caller without task access are refused with `403`. A prompt to the task's agents is not a substitute: conflict work on a task pull request always goes through this command or the automatic trigger, so the Gateway's checks and review apply.
+The caller needs Hub access, as for the other task lifecycle commands (see [Authentication](/api/overview#authentication)). A restricted guest, such as a task's own copy, and an MCP caller without task access are refused with `403`. A prompt to the task's agents is not a substitute: conflict work on a task pull request always goes through this command or the automatic trigger, so the Hub's checks and review apply.
 
 ## What GitHub must confirm
 
@@ -32,19 +32,19 @@ A clean answer computed for an older base counts as unknown. An explicit conflic
 
 ## Which tasks qualify
 
-These conditions admit a new round. The Gateway checks them under the task lock, after it has looked for a saved round, so a request and an event racing for the same conflict act once. A saved round that is still active on the current publication is replayed, and one that needs recovery follows its own checks (see [Repeats, recovery and publication retry](#repeats-recovery-and-publication-retry)):
+These conditions admit a new round. The Hub checks them under the task lock, after it has looked for a saved round, so a request and an event racing for the same conflict act once. A saved round that is still active on the current publication is replayed, and one that needs recovery follows its own checks (see [Repeats, recovery and publication retry](#repeats-recovery-and-publication-retry)):
 
 - The record is a top-level task that is `waiting_for_review`, with an approved commit that is also its recorded publication.
 - The pull request is the one this task published: open, not a draft, opened by the Orbit GitHub App on the task's branch.
 - Its live head is that approved publication, and its base is the expected target branch, the Project's default branch. A head that moved, for example after someone else pushed to the branch, or a pull request retargeted to another branch, is refused.
 - No operator hold: the task has no `needs_attention` flag, no trusted feedback waits, and no feedback or correction round runs.
-- The task's own Instance is active in the task's Project, and its Node is online. A task Instance that sleeps, or that another Operation holds, is accepted: the Gateway records the round, wakes the task Instance first, then fetches the pinned base and sends the turn. A wake that fails flags the task `wake_failed` and keeps the round; `task:start` or Resolve conflicts requests the wake again.
+- The task's own Instance is active in the task's Project, and its Node is online. A task Instance that sleeps, or that another Operation holds, is accepted: the Hub records the round, wakes the task Instance first, then fetches the pinned base and sends the turn. A wake that fails flags the task `wake_failed` and keeps the round; `task:start` or Resolve conflicts requests the wake again.
 
 ## The conflict round
 
-A round belongs to one task, pull request, head commit and base commit. The Gateway pins both commits when it records the round, and the round keeps them through retries and restarts.
+A round belongs to one task, pull request, head commit and base commit. The Hub pins both commits when it records the round, and the round keeps them through retries and restarts.
 
-1. The Gateway records the round and moves the task to `running`. From this moment the old head no longer counts as an approved head for merging, and the merge queue refuses the pull request while the round is pending.
+1. The Hub records the round and moves the task to `running`. From this moment the old head no longer counts as an approved head for merging, and the merge queue refuses the pull request while the round is pending.
 2. The Node fetches the pinned base commit into the task's original Instance. The task's existing implementer, in the same Conn conversation, merges it into the pinned head on the task's branch, resolves the conflicts and delivers a new commit.
 3. The [delivery check](/concepts/tasks#checks-before-review) verifies both pinned commits are ancestors of the new commit and rejects an unchanged head. The configured Project check and all objective commands must pass.
 4. Orbit updates the same draft only over the pinned head.
@@ -54,16 +54,16 @@ No new task, Instance, branch or pull request is created. The round never merges
 
 ## Repeats, recovery and publication retry
 
-A repeat is safe. The Gateway looks for a saved round first, keyed by task, pull request, pinned head and pinned base, using the task's recorded publication as the head without reading GitHub. When the current pull request has a round that is pending, running or reviewing and whose pinned head is still the recorded publication, `task:resolve-conflicts` returns the round's Operation as it was first returned, whichever path started it. It sends nothing, reads nothing from GitHub and records nothing. A signed event that loses a race with a request changes nothing. A request that arrives while the event still holds the task gets `409 extension.busy`, and a repeat then returns the round's Operation.
+A repeat is safe. The Hub looks for a saved round first, keyed by task, pull request, pinned head and pinned base, using the task's recorded publication as the head without reading GitHub. When the current pull request has a round that is pending, running or reviewing and whose pinned head is still the recorded publication, `task:resolve-conflicts` returns the round's Operation as it was first returned, whichever path started it. It sends nothing, reads nothing from GitHub and records nothing. A signed event that loses a race with a request changes nothing. A request that arrives while the event still holds the task gets `409 extension.busy`, and a repeat then returns the round's Operation.
 
 A completed round is never replayed this way. Its approved commit is now the publication, so a request after it goes through the new-round checks. When the default branch has moved again and GitHub reports a new conflict on the new head, that request starts a new round; otherwise it gets GitHub's answer, such as `409 tasks.no_conflict`. A repeat with the same `Idempotency-Key` still replays its original Operation.
 
 When the saved round needs recovery, only an explicit `task:resolve-conflicts` resumes it; an event changes nothing. The round's own `turn_failed` or `publish_failed` flag does not count as a hold here, because recovery is what clears it:
 
-- **Undelivered implementer turn** (`turn_failed`): the Gateway checks the task again before it sends anything: its own Instance is still active (`tasks.instance_unavailable`) on an online Node (`tasks.capacity_unavailable`), woken first if it sleeps, no trusted feedback arrived (`tasks.repair_held`), the pull request is still the task's own, open and not a draft (`tasks.not_published`), and its live head is still the pinned head on the expected target branch (`tasks.publication_moved`). A failed check sends nothing and keeps the round and its flag. Then it sends the saved turn again with the same prompt and the same client request ID, after fetching the pinned base if that fetch had failed. When that fetch never succeeded and the target branch has moved since, the turn never reached Conn: the round is re-pinned to the live tip first, keeping its Operation, and its turn names the new base under a fresh client request ID. The flag stays until Conn accepts the turn. Conn answers a client request ID it already accepted with that run, so this never starts a second turn. When Conn does not answer, the reply is `409 tasks.dispatch_unacknowledged`, the task stays flagged, and the message names the client request ID to reconcile in Conn first.
+- **Undelivered implementer turn** (`turn_failed`): the Hub checks the task again before it sends anything: its own Instance is still active (`tasks.instance_unavailable`) on an online Node (`tasks.capacity_unavailable`), woken first if it sleeps, no trusted feedback arrived (`tasks.repair_held`), the pull request is still the task's own, open and not a draft (`tasks.not_published`), and its live head is still the pinned head on the expected target branch (`tasks.publication_moved`). A failed check sends nothing and keeps the round and its flag. Then it sends the saved turn again with the same prompt and the same client request ID, after fetching the pinned base if that fetch had failed. When that fetch never succeeded and the target branch has moved since, the turn never reached Conn: the round is re-pinned to the live tip first, keeping its Operation, and its turn names the new base under a fresh client request ID. The flag stays until Conn accepts the turn. Conn answers a client request ID it already accepted with that run, so this never starts a second turn. When Conn does not answer, the reply is `409 tasks.dispatch_unacknowledged`, the task stays flagged, and the message names the client request ID to reconcile in Conn first.
 - **Checked fix not published** (`publish_failed`). Orbit verifies the branch and retries the publication only over the pinned head. If the checked commit already landed, Orbit records it and continues review.
 
-A Gateway restart resumes saved work and reconciles the branch before a push. [Cancellation](/api/task/cancel) requires an unmerged task. Orbit rechecks a close live and can [hold a merge](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges) while a round runs.
+A Hub restart resumes saved work and reconciles the branch before a push. [Cancellation](/api/task/cancel) requires an unmerged task. Orbit rechecks a close live and can [hold a merge](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges) while a round runs.
 
 ## Behavior
 
@@ -82,7 +82,7 @@ A Gateway restart resumes saved work and reconciles the branch before a push. [C
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another command or round step holds the task. |

@@ -8,7 +8,7 @@
 //! 5. Run objective commands in order until the first failure. Verify the checkout after each command.
 //!
 //! A checkout that differs is the task agent's to fix: a failed check (`exit_code: 1`) that says what differs. A step that
-//! cannot run or read (no repository, Git or the host failing, a missing application folder) is an error, so the Gateway
+//! cannot run or read (no repository, Git or the host failing, a missing application folder) is an error, so the Hub
 //! does not ask the task agent to repair the host.
 
 use std::time::{Duration, Instant};

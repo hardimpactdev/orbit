@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
-use crate::api::tests::GatewayRequests;
+use crate::api::tests::HubRequests;
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
@@ -158,7 +158,7 @@ async fn head_reaches_a_get_route_and_an_unregistered_method_does_not(app: Appli
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn an_operator_node_needs_a_grant_to_the_gateway_node(app: Application) {
+async fn an_operator_node_needs_a_grant_to_the_hub_node(app: Application) {
     let mac = operator(&app, "nick", "10.44.0.6", "macos").await;
     assert_eq!(mac["agent"], json!({"state": "agentless", "since": null}));
     assert_eq!(mac["wireguard_ip"], "10.44.0.6");
@@ -175,7 +175,7 @@ async fn an_operator_node_needs_a_grant_to_the_gateway_node(app: Application) {
     assert_eq!(added["already_exists"], false);
     let (status, _) = from(&app, MAC, Method::GET, "/api/v1/hub/status").await;
     assert_eq!(status, StatusCode::OK);
-    // A grant to the Gateway node reaches every node.
+    // A grant to the Hub node reaches every node.
     db::insert_node("sabre", "10.44.0.10", &[], Utc::now())
         .await
         .unwrap();
@@ -293,7 +293,7 @@ async fn a_grant_to_one_node_cannot_replace_its_wireguard_key_or_remove_it(app: 
         assert_eq!(body["error"]["code"], "node_access.required", "{uri}");
         assert_eq!(
             body["error"]["details"]["serving_node"]["name"], SERVING_NODE,
-            "{uri} names the Gateway node"
+            "{uri} names the Hub node"
         );
     }
     let ipad = db::get_node("ipad").await.unwrap().unwrap();
@@ -310,7 +310,7 @@ async fn a_grant_to_one_node_cannot_replace_its_wireguard_key_or_remove_it(app: 
         "a refused caller starts no Operation"
     );
 
-    // Gateway authority does both.
+    // Hub authority does both.
     let (status, body) = call(
         &s,
         Method::PATCH,
@@ -551,7 +551,7 @@ async fn invalid_legacy_addresses_cannot_identify_callers(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn a_node_with_an_active_gateway_role_has_no_control_plane_authority(app: Application) {
+async fn a_node_with_an_active_hub_role_has_no_control_plane_authority(app: Application) {
     db::insert_node("gw", "10.44.0.2", &["gateway".into()], Utc::now())
         .await
         .unwrap();
@@ -564,7 +564,7 @@ async fn a_node_with_an_active_gateway_role_has_no_control_plane_authority(app: 
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "a pending gateway role is no authority"
+        "a pending Hub role is no authority"
     );
     db::set_role("gw", "gateway", "active", Utc::now())
         .await
@@ -573,13 +573,13 @@ async fn a_node_with_an_active_gateway_role_has_no_control_plane_authority(app: 
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "an active gateway role is no authority"
+        "an active Hub role is no authority"
     );
     // Grants still name the serving host, never the `gateway` role holder.
     let s = state(&app).await;
     assert!(!access::has_control_plane_authority(&s, "gw").await.unwrap());
     assert_eq!(
-        access::gateway_node(&s).await.unwrap().as_deref(),
+        access::hub_node(&s).await.unwrap().as_deref(),
         Some(SERVING_NODE)
     );
     grant(&app, "gw", "polar").await;
@@ -611,14 +611,8 @@ fn scopes_follow_the_matched_route_and_its_parameters() {
         scope(&Method::GET, "/api/v1/instances", &[]),
         Scope::Collection
     );
-    assert_eq!(
-        scope(&Method::POST, "/api/v1/instances", &[]),
-        Scope::Gateway
-    );
-    assert_eq!(
-        scope(&Method::GET, "/api/v1/hub/status", &[]),
-        Scope::Gateway
-    );
+    assert_eq!(scope(&Method::POST, "/api/v1/instances", &[]), Scope::Hub);
+    assert_eq!(scope(&Method::GET, "/api/v1/hub/status", &[]), Scope::Hub);
     assert_eq!(
         scope(&Method::GET, "/api/v1/nodes/{node}", &node),
         Scope::Node("sabre".into())
@@ -637,7 +631,7 @@ fn scopes_follow_the_matched_route_and_its_parameters() {
         (Method::POST, "/api/v1/nodes/{node}/roles"),
         (Method::POST, "/api/v1/nodes/{node}/roles/{role}/relocate"),
     ] {
-        assert_eq!(scope(&method, route, &node), Scope::Gateway, "{route}");
+        assert_eq!(scope(&method, route, &node), Scope::Hub, "{route}");
     }
     assert_eq!(
         scope(&Method::GET, "/api/v1/instances/{instance}", &instance),
@@ -649,15 +643,15 @@ fn scopes_follow_the_matched_route_and_its_parameters() {
             "/api/v1/instances/{instance}/transfer",
             &instance
         ),
-        Scope::Gateway
+        Scope::Hub
     );
     assert_eq!(
         scope(&Method::GET, "/api/v1/instances/{instance}", &[]),
-        Scope::Gateway
+        Scope::Hub
     );
     // Listing and creating Conn profiles is fleet administration; a device reaches its own through the extension.
     for method in [Method::GET, Method::POST] {
-        assert_eq!(scope(&method, "/api/v1/conn/profiles", &[]), Scope::Gateway);
+        assert_eq!(scope(&method, "/api/v1/conn/profiles", &[]), Scope::Hub);
     }
     for (method, route) in [
         (Method::GET, "/api/v1/conn/me"),
@@ -691,7 +685,7 @@ fn scopes_follow_the_matched_route_and_its_parameters() {
             Scope::Conn("env-1".into()),
             "{route}"
         );
-        assert_eq!(scope(&method, route, &[]), Scope::Gateway, "{route}");
+        assert_eq!(scope(&method, route, &[]), Scope::Hub, "{route}");
     }
 }
 
@@ -749,7 +743,7 @@ async fn grants_add_and_remove_idempotently(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn removing_your_own_grant_to_the_gateway_node_reports_self_lockout(app: Application) {
+async fn removing_your_own_grant_to_the_hub_node_reports_self_lockout(app: Application) {
     operator(&app, "nick", "10.44.0.6", "macos").await;
     grant(&app, SERVING_NODE, "nick").await;
     let uri = format!("/api/v1/nodes/{SERVING_NODE}/access/nick");
@@ -1375,11 +1369,11 @@ async fn agent_enrollment_uses_the_explicit_wireguard_address(app: Application) 
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn only_gateway_authority_renames_a_node_or_changes_its_platform(app: Application) {
+async fn only_hub_authority_renames_a_node_or_changes_its_platform(app: Application) {
     let s = state(&app).await;
     operator(&app, "nick", "10.44.0.6", "macos").await;
     operator(&app, "pad", "10.44.0.17", "linux").await;
-    // nick reaches pad, and itself, but not the Gateway.
+    // nick reaches pad, and itself, but not the Hub.
     grant(&app, "pad", "nick").await;
     for (uri, body) in [
         ("/api/v1/nodes/pad", json!({"platform": "macos"})),
@@ -1405,7 +1399,7 @@ async fn only_gateway_authority_renames_a_node_or_changes_its_platform(app: Appl
         .json(json!({"platform": "linux", "name": "pad"}))
         .await;
     assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
-    // Gateway authority still changes both.
+    // Hub authority still changes both.
     let (status, body) = call(
         &s,
         Method::PATCH,

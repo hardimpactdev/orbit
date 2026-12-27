@@ -1,7 +1,7 @@
-//! A nested-fleet Project's setting, shared by the Gateway (which stores and validates it) and the agent (which makes,
+//! A nested-fleet Project's setting, shared by the Hub (which stores and validates it) and the agent (which makes,
 //! converges and checks its Instances from it).
 //!
-//! A nested-fleet Instance runs its own Incus with an inner Orbit fleet: an inner Gateway guest and the app nodes it
+//! A nested-fleet Instance runs its own Incus with an inner Orbit fleet: an inner Hub guest and the app nodes it
 //! manages (Orbit's own `gateway`, `app-dev` and `app-prod`). Each Instance keeps that fleet on its own custom volume
 //! `inner-<id>`, mounted at [`MOUNT`]. A default's seed is a pair: `seed-<commit>` of the container and of its inner
 //! volume, taken only after the fleet runs the Instance's commit ([`NestedFleet`]). A copy starts from both halves.
@@ -37,15 +37,15 @@ pub const DEFAULT_SWAP: &str = "12GiB";
 pub const IDMAP_SIZE: &str = "2000000";
 
 /// The fleet phase's bounded steps, in seconds; the agent gives each step at most its own and the phase at most
-/// [`PHASE_SECONDS`], and the Gateway waits for a nested order [`ORDER_EXTRA_SECONDS`] longer than for a plain one.
+/// [`PHASE_SECONDS`], and the Hub waits for a nested order [`ORDER_EXTRA_SECONDS`] longer than for a plain one.
 pub mod budget {
-    /// The commit's locked release build of the Gateway and the agent.
+    /// The commit's locked release build of the Hub and the agent.
     pub const BUILD: u64 = 2700;
-    /// Publishing the build (`orbit-runtime-refresh`) and the inner Gateway answering again.
+    /// Publishing the build (`orbit-runtime-refresh`) and the inner Hub answering again.
     pub const REFRESH: u64 = 600;
     /// The inner nodes joined (`fanout-fleet join`).
     pub const JOIN: u64 = 600;
-    /// The Gateway's agent on every node (`fanout-fleet agents`).
+    /// The Hub's agent on every node (`fanout-fleet agents`).
     pub const AGENTS: u64 = 600;
     /// One full converge of every node (`fanout-fleet converge`).
     pub const CONVERGE: u64 = 1800;
@@ -61,8 +61,8 @@ pub const PHASE_SECONDS: u64 = budget::BUILD
     + budget::CONVERGE
     + budget::PROOF;
 
-/// What a nested `instance.create` or `instance.deploy` order adds to the Gateway's wait: the fleet phase, the inner
-/// guests' stop and start around the paired seed, and a margin, so the Gateway never gives up (and frees the default's
+/// What a nested `instance.create` or `instance.deploy` order adds to the Hub's wait: the fleet phase, the inner
+/// guests' stop and start around the paired seed, and a margin, so the Hub never gives up (and frees the default's
 /// seed for a deploy) while the agent is still inside its bounds.
 pub const ORDER_EXTRA_SECONDS: u64 = PHASE_SECONDS + 900;
 
@@ -76,22 +76,22 @@ fn default_hub() -> String {
     DEFAULT_HUB.to_owned()
 }
 
-/// A Project's inner Orbit fleet: where its Gateway answers, which guest runs it, the app nodes it manages, and how
+/// A Project's inner Orbit fleet: where its Hub answers, which guest runs it, the app nodes it manages, and how
 /// the Instance is sized. The agent's `fleet` phase brings that fleet onto the Instance's commit and proves it before
-/// any seed: the Gateway runtime built from the commit, every node on the Gateway's agent, one full converge after any
+/// any seed: the Hub runtime built from the commit, every node on the Hub's agent, one full converge after any
 /// change, and every node online, its roles active and its health `healthy` (its reported runtimes match).
 ///
-/// Unknown members are ignored when an order carries it, as every additive order field is; the Gateway refuses them in
+/// Unknown members are ignored when an order carries it, as every additive order field is; the Hub refuses them in
 /// a request ([`MEMBERS`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NestedFleet {
-    /// The inner Gateway's base URL, `http://<private IPv4>:<port>`, as its own guest reaches it.
+    /// The inner Hub's base URL, `http://<private IPv4>:<port>`, as its own guest reaches it.
     pub api: String,
     /// The inner Hub's guest, which also runs the API requests. Written as `hub` only; stored fleets and an earlier Hub's
     /// orders have it as `gateway`.
     #[serde(default = "default_hub", alias = "gateway")]
     pub hub: String,
-    /// The inner app nodes, each a guest of that name the inner Gateway manages as a node of that name.
+    /// The inner app nodes, each a guest of that name the inner Hub manages as a node of that name.
     pub nodes: Vec<String>,
     /// The inner volume's size; [`DEFAULT_INNER_SIZE`] when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,7 +156,7 @@ impl NestedFleet {
         Ok(())
     }
 
-    /// Every inner guest, the Gateway's first.
+    /// Every inner guest, the Hub's first.
     pub fn guests(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.hub.as_str()).chain(self.nodes.iter().map(String::as_str))
     }
@@ -195,7 +195,7 @@ fn guest_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// `http://<private IPv4>:<port>` with nothing after it. The agent runs `curl` on it inside the inner Gateway guest.
+/// `http://<private IPv4>:<port>` with nothing after it. The agent runs `curl` on it inside the inner Hub guest.
 fn api_url(url: &str) -> bool {
     let Some((host, port)) = url
         .strip_prefix("http://")

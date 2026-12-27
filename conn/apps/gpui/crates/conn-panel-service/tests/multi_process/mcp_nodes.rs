@@ -852,16 +852,16 @@ fn now_ms() -> u64 {
 pub(super) fn the_nodes_relay_pairs_keeps_its_lease_across_a_killed_shell_and_is_revoked() {
     let dir = scratch();
     let rows = json!({"data": [{"name": "n1", "status": "online"}, {"name": "n2", "agent": {"state": "busy"}}]});
-    let gateway = target(
+    let hub = target(
         Duration::ZERO,
         "200 OK",
         "Content-Type: application/json\r\n",
         rows.to_string().into_bytes(),
     );
-    let gateway_args = format!("--test-nodes-url http://127.0.0.1:{gateway}/api/v1/nodes");
+    let hub_args = format!("--test-nodes-url http://127.0.0.1:{hub}/api/v1/nodes");
     let (broker, origin) = Broker::bind();
     let config = nodes_config(&origin);
-    let (mut shell, service_pid, session) = spawn_shell(dir.path(), &config, &gateway_args);
+    let (mut shell, service_pid, session) = spawn_shell(dir.path(), &config, &hub_args);
     let id = session.session_id;
 
     // The mounted origin, explicitly.

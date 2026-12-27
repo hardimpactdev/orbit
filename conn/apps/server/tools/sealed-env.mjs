@@ -117,7 +117,7 @@ export function sealedEnv(dir) {
     HOME: freshHome(dir),
     SHELL: standInShell(dir),
     CONN_CLAUDE_STATUS_PROBE: "off",
-    // Nor the Codex status probe: an entry stays T3's pending one. Checks that probe Codex on
+    // Nor the Codex status probe: an entry stays upstream's pending one. Checks that probe Codex on
     // a stub turn it on.
     CONN_CODEX_STATUS_PROBE: "off",
   };
@@ -232,8 +232,6 @@ export const RUN_DROPPED = [
   "CONN_PROXY_ENV_CHILD", "CONN_PROXY_TEST_TARGET",
   "CONN_SERVER_BROWSER_PATH", "CONN_SERVER_BROWSER_SANDBOX", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_BIN", "CAFE_TOKEN", "CONN_ACP_MCP_ENDPOINT",
   "CONN_ACP_MCP_AUTHORIZATION", "CONN_ACP_MCP_UDS", "PROGRAMDATA", "HOSTNAME", "GIT_CONFIG_COUNT",
-  // The Android SDK and emulator options of this machine (conn-devices, the local host).
-  "ANDROID_HOME", "ANDROID_SDK_ROOT", "LOCALAPPDATA", "EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS",
   // The machine's switch for the local server scan (`CONN_PORT_DISCOVERY=0`).
   "CONN_PORT_DISCOVERY",
   // A rehearsal copy's switch (`serve.rs`): a test server must run its providers.

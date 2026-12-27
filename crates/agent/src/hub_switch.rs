@@ -1,4 +1,4 @@
-//! The Technician's offline staged switch of its hub endpoints (NATS broker and WireGuard hub).
+//! The Orbit Agent's offline staged switch of its hub endpoints (NATS broker and WireGuard hub).
 //!
 //! Moving the broker or the VPN hub cuts the live NATS order channel, so nothing here needs it. The Hub-dispatched
 //! [`HubSwitchPrepare`] is persisted with the prior known-good endpoints to its own root-owned state file
@@ -87,7 +87,7 @@ impl Store {
         Ok(Some(state))
     }
 
-    /// The destination serves handshakes before the Gateway verifies them and installs `vpn`.
+    /// The destination serves handshakes before the Hub verifies them and installs `vpn`.
     /// Execution and rollback persist their phases before syncing the interface and firewall.
     pub(crate) fn authorizes_hub_listener(&self, interface: &str, port: u16) -> bool {
         let state = match self.load() {

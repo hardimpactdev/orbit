@@ -10,7 +10,7 @@
 //! - `packages/effect/src/rpc/RpcClient.ts`: numeric request ids from a counter, `Ack` after
 //!   each `Chunk`, `Ping` every 5 s with a 5 s timeout.
 //!
-//! T3 adds two layers on top, both server-side choices the client depends on:
+//! Upstream adds two layers on top, both server-side choices the client depends on:
 //! - frame parts (`packages/shared/src/socketFrameParts.ts`), see [`frame_parts`];
 //! - an ack window (`apps/server/src/terminal/OutputProtocol.ts`), see [`ack_window`].
 //!
@@ -29,7 +29,7 @@ pub enum RequestId {
 }
 
 /// `RequestEncoded`. Clients send it to call a method; servers may send it for
-/// server-originated requests (unused by T3 today).
+/// server-originated requests (unused by upstream today).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Request {
@@ -171,7 +171,7 @@ pub fn encode_server_frame(frame: &FromServer) -> String {
     serde_json::to_string(frame).expect("wire frames always serialize")
 }
 
-/// T3 frame parts. When the `/ws` URL has the `frameParts` query param, the server splits
+/// Upstream frame parts. When the `/ws` URL has the `frameParts` query param, the server splits
 /// text messages larger than [`PART_BYTES`]: every part but the last starts with
 /// [`PART_PREFIX`]; the client joins them. Splits never fall inside a UTF-8 sequence.
 pub mod frame_parts {
@@ -248,7 +248,7 @@ pub mod frame_parts {
     }
 }
 
-/// T3 ack window. Effect's server waits for an `Ack` after every `Chunk`. T3 instead lets
+/// Upstream ack window. Effect's server waits for an `Ack` after every `Chunk`. Upstream instead lets
 /// some streams run ahead by up to [`MAX_PENDING_CHUNKS`] unacked chunks (terminal streams
 /// also cap pending bytes). The client still sends one `Ack` per `Chunk`.
 pub mod ack_window {
@@ -260,10 +260,10 @@ pub mod ack_window {
         "orchestration.subscribeThread",
     ];
     pub const BYTE_WINDOWED: &[&str] = &["terminal.attach", "terminal.observe"];
-    /// T3 charges each value this much on top of its size, so tiny values still count.
+    /// Upstream charges each value this much on top of its size, so tiny values still count.
     pub const VALUE_OVERHEAD_BYTES: usize = 128;
 
-    /// What T3 charges for one terminal event (`queuedSize` in `OutputProtocol.ts`): the
+    /// What upstream charges for one terminal event (`queuedSize` in `OutputProtocol.ts`): the
     /// overhead plus the UTF-8 bytes of every variable-size field the event can carry.
     pub fn queued_size(value: &serde_json::Value) -> usize {
         let bytes = |v: &serde_json::Value, key: &str| {
@@ -291,7 +291,7 @@ pub mod ack_window {
         VALUE_OVERHEAD_BYTES + ids + fields
     }
 
-    /// What T3 charges a byte-windowed chunk (`chunkSize` in `OutputProtocol.ts`).
+    /// What upstream charges a byte-windowed chunk (`chunkSize` in `OutputProtocol.ts`).
     pub fn chunk_size(values: &[serde_json::Value]) -> usize {
         values.iter().map(queued_size).sum::<usize>() + VALUE_OVERHEAD_BYTES
     }

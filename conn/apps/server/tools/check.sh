@@ -149,12 +149,12 @@ run fast-lint 60 "toolchain pin" toolchain_pin
 run fast-lint 120 "cargo fmt --check" cargo fmt --check
 rust_checks
 run lint 300 "decode check" decode_check
-gateway_api_check() {
+hub_api_check() {
   CARGO_TARGET_DIR="$target_dir" cargo run --locked -q --manifest-path crates/conn-hub-api/Cargo.toml --features gen -- --check
 }
 
-# The Gateway client types and ops match the pinned openapi.json (crates/conn-hub-api).
-run lint 300 "gateway-api --check" gateway_api_check
+# The Hub client types and ops match the pinned openapi.json (crates/conn-hub-api).
+run lint 300 "hub-api --check" hub_api_check
 # Advisories, licences, bans and sources (deny.toml). Advisories need network access for the
 # RustSec database; DENY_OFFLINE=1 (`cargo deny --offline`) uses the cached copy.
 if [ "$group" = all ] || [ "$group" = rust ] || [ "$group" = lint ]; then

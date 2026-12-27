@@ -1,7 +1,7 @@
 //! One agent connection: our request ids, the replies to them, and everything else the agent
 //! sends, in order, on one bounded channel.
 //!
-//! Request ids count from 2^30 per connection, as T3's Effect RPC client writes them.
+//! Request ids count from 2^30 per connection, as upstream's Effect RPC client writes them.
 //! The pending map holds one entry per request in flight and is emptied when the agent exits.
 
 use std::collections::HashMap;
@@ -133,7 +133,7 @@ const FIRST_REQUEST_ID: i64 = 1 << 30;
 const LOGGED_SKIPS: u32 = 5;
 
 /// How long `call()` waits after a failed stdin write for the reader loop to observe
-/// `ProcEvent::Exited` or a stdout signal (T3 #40426 `preferProcessExit`).
+/// `ProcEvent::Exited` or a stdout signal (upstream #40426 `preferProcessExit`).
 const WRITE_ERROR_EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl Connection {
@@ -333,7 +333,7 @@ impl Connection {
     }
 
     /// Resolves once the reader of the incoming channel has handled everything forwarded so
-    /// far (T3's `drainEvents` barrier), or right away when the connection is gone.
+    /// far (upstream's `drainEvents` barrier), or right away when the connection is gone.
     pub(crate) async fn barrier(&self) {
         let (done_tx, done) = oneshot::channel();
         if self.incoming.send(Incoming::Barrier(done_tx)).await.is_ok() {
@@ -414,7 +414,7 @@ mod waiting_tests {
         assert!(crate::lock(&connection.pending).waiting.is_empty());
     }
 
-    /// T3's `drainEvents`: the barrier resolves only after the reader of the incoming channel
+    /// Upstream's `drainEvents`: the barrier resolves only after the reader of the incoming channel
     /// handled what the agent sent before it.
     #[tokio::test(flavor = "current_thread")]
     async fn a_barrier_waits_for_the_updates_before_it() {
@@ -484,7 +484,7 @@ mod waiting_tests {
         );
     }
 
-    /// T3 #40426: when stdin closes before `ProcEvent::Exited` arrives, `call()` waits briefly
+    /// Upstream #40426: when stdin closes before `ProcEvent::Exited` arrives, `call()` waits briefly
     /// for the reader loop to record the exit info instead of hiding it behind a generic close.
     #[tokio::test(start_paused = true)]
     async fn failed_write_waits_for_process_exit_info() {

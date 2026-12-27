@@ -1,5 +1,5 @@
 use super::*;
-use crate::official::tests::{MockVerifier, host_plist, release_pins, write_nested_commander};
+use crate::official::tests::{MockVerifier, host_plist, release_pins, write_nested_conn_mac};
 use crate::spawn::{InheritFd, drop_lock, spawn_detached};
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader};
@@ -381,9 +381,9 @@ fn staging_directories_must_be_private_with_safe_ancestors() {
 #[test]
 fn a_release_bundle_stages_only_a_verified_pinned_copy() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let commander = write_nested_commander(tmp.path(), &host_plist()).expect("commander");
+    let conn_mac = write_nested_conn_mac(tmp.path(), &host_plist()).expect("commander");
     let verifier = MockVerifier::accepting();
-    let pins = release_pins(&commander, &verifier).expect("pins");
+    let pins = release_pins(&conn_mac, &verifier).expect("pins");
     let source = tmp
         .path()
         .join("Conn.app/Contents/Helpers")

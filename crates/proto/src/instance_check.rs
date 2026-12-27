@@ -83,7 +83,7 @@ pub struct ObjectiveCommand {
     pub directory: Option<String>,
 }
 
-/// A Gateway-selected command and verified-delivery target.
+/// A Hub-selected command and verified-delivery target.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Check {
@@ -95,7 +95,7 @@ pub struct Check {
     pub objectives: Vec<ObjectiveCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_round: Option<MergeRound>,
-    /// The task branch the checkout must have checked out, when the Gateway names it. Older Gateways omit it and
+    /// The task branch the checkout must have checked out, when the Hub names it. Older Hubs omit it and
     /// older agents ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,

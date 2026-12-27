@@ -1,10 +1,10 @@
-# Upgrades: the contract the Gateway needs
+# Upgrades: the contract the Hub needs
 
 The agent side is built and proven. Nick decided on 2026-12-07 that a Process is upgraded where its version lives:
 
 - **docker Process:** the image is the version. `process.update` with a new image pulls it, replaces the container,
   checks it, and switches back to the previous container on failure.
-- **systemd Process running a Tool's program:** the Process names the Tool (optional `tool` field on the Gateway's
+- **systemd Process running a Tool's program:** the Process names the Tool (optional `tool` field on the Hub's
   record). `tool.update` and `tool.converge` install the new version, restart and check every Process on the node that
   uses the Tool, and roll the Tool back on failure.
 - **systemd Process running the app's code:** follows the Instance's code. Nothing here.
@@ -46,7 +46,7 @@ node whose systemd unit runs the Tool's program.
 - Each Process is its unit `<prefix>-process-<id>-<name>.service`, on the node or (with `instance_id`) in that
   Instance's container. The unit must carry the Process's marker, as for `process.restart`.
 - The step runs only when the write changed the Tool (`outcome: applied`). `unchanged` restarts nothing.
-- The Gateway computes the list: every Process on the node whose `tool` names this Tool, is `active` and meant to run,
+- The Hub computes the list: every Process on the node whose `tool` names this Tool, is `active` and meant to run,
   on the node or on an `active`, awake Instance (a production one with a live release). It sends `[]` or leaves it out
   when none does.
 - The agent resolves every listed Process before it changes anything. A container that is gone or stopped refuses the
@@ -71,7 +71,7 @@ New error codes:
 | `tool.rollback_failed` | The switch back failed, or a Process failed its check on the previous version too. The node needs a person. |
 | `tool.invalid` | A `processes` entry is not a valid Process unit name or health check, or its Instance has no container. |
 
-The Gateway records `desired_version` only after an `ok` answer. On `tool.upgrade_rolled_back` it keeps the previous
+The Hub records `desired_version` only after an `ok` answer. On `tool.upgrade_rolled_back` it keeps the previous
 version as installed. On the other two it marks the Tool as failed and alerts.
 
 ## `process.update` (docker)
@@ -94,7 +94,7 @@ node only (no `instance_id`).
 }
 ```
 
-- `image` is pinned: `repository@sha256:<digest>`. The Gateway resolves a tag to a digest before it sends it.
+- `image` is pinned: `repository@sha256:<digest>`. The Hub resolves a tag to a digest before it sends it.
 - The container is `<prefix>-process-<id>-<name>`, with labels `orbit.managed=true`, `orbit.container.kind=process` and
   `orbit.process.id=<id>`. A container of that name without them is refused (`process.name_collision`).
 - `environment` goes to the root-only file `/etc/<prefix>/processes/<id>.env` and reaches Docker only as the create
@@ -163,7 +163,7 @@ The agent sends the newest `lines` lines, then follows. When the container stops
 and resumes after the last line sent. Lines are cut and redacted by the stream rule, as for a unit. A container of that
 name that loses the Process's labels ends the stream (`source_unavailable`).
 
-## What the Gateway does
+## What the Hub does
 
 - Add an optional `tool` (Tool id) to a systemd Process record. Send the Processes that name a Tool in its
   `tool.update` and `tool.converge` params.
@@ -183,7 +183,7 @@ name that loses the Process's labels ends the stream (`source_unavailable`).
 ## Proof (2026-12-07)
 
 A throwaway Ubuntu 26.04 Incus container on Beast (`mvrbr0`) ran `nats-server -js`, Docker 29.1 and the agent under
-`orbit-agent.service`. A small driver made the orders and receipts streams and the node consumer as the Gateway does,
+`orbit-agent.service`. A small driver made the orders and receipts streams and the node consumer as the Hub does,
 and sent each order over JetStream. Release tarballs came from a local HTTPS server with a throwaway CA.
 
 1. `tool.install` of release Tool `upg-tool` 1.0.0 and `process.create` of systemd Process 5 running

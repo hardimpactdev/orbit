@@ -1,4 +1,4 @@
-//! Which turn items a thread shows: `createOrchestrationV2TurnItemVisibility` in T3's
+//! Which turn items a thread shows: `createOrchestrationV2TurnItemVisibility` in upstream's
 //! `packages/shared/src/orchestrationV2Timeline.ts`. `visibleTurnItems` holds these.
 //!
 //! - Items of a `rolled_back` run are hidden.
@@ -44,7 +44,7 @@ pub(crate) struct Visibility {
 
 impl Visibility {
     pub(crate) fn new(runs: &[Value], attempts: &[Value]) -> Self {
-        // The last row for a run id wins, as T3 builds its map.
+        // The last row for a run id wins, as upstream builds its map.
         let mut statuses = HashMap::new();
         for run in runs {
             let (Some(id), Some(status)) = (run["id"].as_str(), run["status"].as_str()) else {
@@ -125,7 +125,7 @@ mod tests {
 
     use serde_json::Value;
 
-    // The cases of T3's `orchestrationV2Timeline.test.ts`.
+    // The cases of upstream's `orchestrationV2Timeline.test.ts`.
     #[test]
     fn hides_unpaired_interruption_results_from_superseded_attempts() {
         let items = json!([{"type": "run_interrupt_result", "runId": RUN, "nodeId": NODE}]);

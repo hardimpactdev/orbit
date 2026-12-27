@@ -132,7 +132,7 @@ pub enum PanelSurface {
     File(String),
     Browser(BrowserTabId),
     /// An Orbit Project document, read-only in the Files viewer. It needs no thread: the
-    /// document comes from the Orbit Gateway. It is not saved with the thread's tabs.
+    /// document comes from the Orbit Hub. It is not saved with the thread's tabs.
     OrbitDocument(crate::OrbitDocumentRef),
 }
 

@@ -5,10 +5,10 @@ openapi: "/openapi.json GET /api/v1/tool-inventory"
 description: "List every package each Tool Manager has installed on a node, without registering anything."
 ---
 
-Use `tool:scan` to see what is installed on a node before you install or [adopt](/api/tool/adopt) a Tool. The Gateway asks the node's agent directly and answers with what it reports. A scan registers nothing and starts no Operation, so its packages do not become Tools.
+Use `tool:scan` to see what is installed on a node before you install or [adopt](/api/tool/adopt) a Tool. The Hub asks the node's agent directly and answers with what it reports. A scan registers nothing and starts no Operation, so its packages do not become Tools.
 
 ```sh
-curl "https://gateway.example/api/v1/tool-inventory?node=web-1"
+curl "https://hub.example/api/v1/tool-inventory?node=web-1"
 ```
 
 ## Query parameters
@@ -39,7 +39,7 @@ The agent reads each manager's own state files: dpkg's status database, Composer
 
 <Accordion title="Changes from Orbit">
 - Orbit took `node_id`; this endpoint takes the node name in `node`.
-- The Gateway asks the agent directly on each call, so the answer is current and the node must be online.
+- The Hub asks the agent directly on each call, so the answer is current and the node must be online.
 </Accordion>
 
 ## Error codes

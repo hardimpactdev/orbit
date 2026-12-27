@@ -145,7 +145,7 @@ fn hosting_app(
     server: &std::sync::Arc<crate::preview_host::tests::FakeServer>,
 ) -> (
     AnyWindowHandle,
-    gpui_kit::Entity<crate::app::ConnApp>,
+    gpui_kit::Entity<crate::app::ConnMacApp>,
     impl Fn(bool) -> crate::preview_host::EnvConnection + use<>,
     conn_state::BrowserTabId,
 ) {
@@ -305,7 +305,7 @@ fn a_new_copy_hosts_each_handed_over_tab_under_its_exact_record(cx: &mut TestApp
 }
 
 /// Lets every host go before the test ends, so none ends on the client's runtime after it.
-fn quit_detached(cx: &mut TestAppContext, app: &gpui_kit::Entity<crate::app::ConnApp>) {
+fn quit_detached(cx: &mut TestAppContext, app: &gpui_kit::Entity<crate::app::ConnMacApp>) {
     cx.update(|cx| {
         app.update(cx, |app, _| {
             app.leave_preview_tabs_on_quit(crate::runtime_warmup::HostQuitMode::Detach)

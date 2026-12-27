@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 
 use conn_client::{ConnectionStatus, ServerConfig};
 use conn_desktop::orbit::{
-    GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitFleet, OrbitFleetClient,
-    gateway::BoxFuture,
+    HubError, HubRequest, HubResponse, HubTransport, OrbitFleet, OrbitFleetClient, hub::BoxFuture,
 };
 use conn_state::RightPanelTab;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
@@ -74,11 +73,8 @@ impl Drop for Server {
 
 struct Hub;
 
-impl GatewayTransport for Hub {
-    fn send(
-        &self,
-        request: GatewayRequest,
-    ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+impl HubTransport for Hub {
+    fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         let data = match request.path.as_str() {
             "/nodes" => json!([
                 {"name":"studio","platform":"macos","host":"studio","online":true,
@@ -96,7 +92,7 @@ impl GatewayTransport for Hub {
                 "conn":{"environment_id":"factory","url":"http://127.0.0.1:9"}}]),
             "/instances/42/remote-control/token" | "/nodes/mini/remote-control/token" => {
                 return Box::pin(async {
-                    Ok(GatewayResponse {
+                    Ok(HubResponse {
                         status: 403,
                         body: String::new(),
                     })
@@ -105,7 +101,7 @@ impl GatewayTransport for Hub {
             _ => panic!("unexpected Hub request"),
         };
         Box::pin(async move {
-            Ok(GatewayResponse {
+            Ok(HubResponse {
                 status: 200,
                 body: json!({"data":data}).to_string(),
             })
@@ -329,5 +325,75 @@ fn device_never_probes_the_primary_server_even_when_it_is_a_node(cx: &mut TestAp
         });
         cx.run_until_parked();
         assert_eq!(mini_rows(cx, window), 0);
+    }
+}
+
+/// A Hub with one Mac that comes and goes, and Simulators on without an SDK, so its relay lists nothing. Its Instance
+/// registry is down throughout, which says nothing about the Mac.
+struct OneMac(std::sync::atomic::AtomicBool);
+
+impl HubTransport for OneMac {
+    fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+        let online = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        let status = |missing: &str| {
+            if online {
+                missing.to_owned()
+            } else {
+                "offline".to_owned()
+            }
+        };
+        let data = match request.path.as_str() {
+            "/nodes" => json!([
+                {"name": "mini", "platform": "macos", "host": "mini.local", "online": online,
+                    "settings": {"remote_control": true, "devices": true}, "remote_control": "ready",
+                    "devices": {"ios": status("xcode_missing"), "android": status("android_sdk_missing")}},
+                {"name": "studio", "platform": "macos", "host": "studio", "online": true,
+                    "settings": {"remote_control": false, "devices": false}}
+            ]),
+            _ => json!([]),
+        };
+        let status = if request.path == "/instances" {
+            503
+        } else {
+            200
+        };
+        Box::pin(async move {
+            Ok(HubResponse {
+                status,
+                body: json!({"data": data}).to_string(),
+            })
+        })
+    }
+}
+
+/// The panel needs the node registry only, and every `node.updated` moves it: a Mac that goes away takes its rows along,
+/// and they return with it.
+#[gpui_kit::test]
+fn devices_native_rows_follow_node_updates_without_a_server_or_vm(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, app) = mount_app(cx);
+    let mac = Arc::new(OneMac(true.into()));
+    let hub = OrbitFleetClient::new(mac.clone());
+    let (events, rx) = tokio::sync::broadcast::channel(4);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.follow_fleet_for_test(hub, rx, cx);
+            app.select_right_panel_tab(RightPanelTab::Device, cx);
+        })
+    });
+    let screen = "Open mini screen";
+    let xcode = "Install Xcode to use iOS simulators";
+    wait_until(cx, |cx| labelled(cx, window, screen));
+    assert!(labelled(cx, window, xcode) && labelled(cx, window, "Enable studio"));
+    for online in [false, true] {
+        mac.0.store(online, std::sync::atomic::Ordering::SeqCst);
+        events
+            .send(conn_desktop::orbit::OrbitRealtimeEvent::FleetChanged)
+            .unwrap();
+        wait_until(cx, |cx| labelled(cx, window, screen) == online);
+        assert_eq!(labelled(cx, window, xcode), online);
+        assert_eq!(labelled(cx, window, "Last seen recently"), !online);
     }
 }

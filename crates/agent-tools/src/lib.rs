@@ -1,7 +1,7 @@
-//! `tool.*`: optional host packages the Gateway manages on this node, and the signed apt repositories they come from.
+//! `tool.*`: optional host packages the Hub manages on this node, and the signed apt repositories they come from.
 //!
-//! The Gateway owns intent: which Tools exist, who owns each package, which packages are protected and which versions are
-//! pinned. Each action here carries out one whole step on the node and reports what it found and did, so the Gateway can
+//! The Hub owns intent: which Tools exist, who owns each package, which packages are protected and which versions are
+//! pinned. Each action here carries out one whole step on the node and reports what it found and did, so the Hub can
 //! record it. Only the `apt` manager writes packages in this slice; `tool.scan` and `tool.manager_list` read every
 //! manager.
 //!
@@ -81,7 +81,7 @@ pub fn write_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
 /// One Tool as an action names it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ToolInput {
-    /// The Gateway's Tool id; echoed in `tool.converge` results.
+    /// The Hub's Tool id; echoed in `tool.converge` results.
     #[serde(default)]
     pub id: Option<u64>,
     pub manager: String,

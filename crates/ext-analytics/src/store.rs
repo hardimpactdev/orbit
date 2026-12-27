@@ -265,6 +265,6 @@ pub(super) fn storage_error() -> Refusal {
     Refusal::new(
         500,
         "analytics.storage_failed",
-        "The Gateway could not read or write Analytics state.",
+        "The Hub could not read or write Analytics state.",
     )
 }

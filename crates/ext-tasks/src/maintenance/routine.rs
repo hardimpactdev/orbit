@@ -163,6 +163,7 @@ fn draft(ecosystem: &str, commit: &str, findings: &str) -> ReadyTaskGroup {
         title: format!("Maintain {ecosystem} dependencies"),
         brief,
         review: "Confirm the lockfile changes address the listed findings and the Project checks pass.",
+        items: Vec::new(),
     }
 }
 
@@ -200,7 +201,7 @@ pub(super) async fn finish(host: &dyn Host, project: i64) -> HostResult<()> {
     })).await
 }
 
-// The task status can commit just before a Gateway shutdown or while Tasks is off.
+// The task status can commit just before a Hub shutdown or while Tasks is off.
 pub(super) async fn reconcile() -> HostResult<()> {
     let host = laravel::resolve::<dyn Host>()
         .await

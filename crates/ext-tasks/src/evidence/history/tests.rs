@@ -1,5 +1,5 @@
 //! `task:history` pages a task's attempts with their stored exports and one availability state each, keeps to the
-//! requested task, and needs Gateway access.
+//! requested task, and needs Hub access.
 
 use laravel::Application;
 use orbit_extension::Caller;
@@ -264,9 +264,9 @@ async fn task_history_read_refuses_unknown_tasks_and_invalid_arguments(_app: App
     }
 }
 
-/// Only a caller with Gateway access reads conversation content.
+/// Only a caller with Hub access reads conversation content.
 #[laravel::test(app = app)]
-async fn task_history_authorization_needs_gateway_access(_app: Application) {
+async fn task_history_authorization_needs_hub_access(_app: Application) {
     fixture().await;
     let host = Fake::default();
     for caller in [Caller::Unidentified, Caller::Node("outsider".into())] {

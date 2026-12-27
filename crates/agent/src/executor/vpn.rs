@@ -18,7 +18,7 @@ fn has_vpn_role(ctx: &Context) -> bool {
     Path::new(&format!("{}/vpn", ctx.roles.role_marks())).exists()
 }
 
-/// `vpn.converge`: the hub from the Gateway's whole peer list, and the private DNS zone when an older Hub (or a Hub
+/// `vpn.converge`: the hub from the Hub's whole peer list, and the private DNS zone when an older Hub (or a Hub
 /// that has not seen this agent report `dns.converge`) still sends it here.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input = HubInput::parse(params)?;

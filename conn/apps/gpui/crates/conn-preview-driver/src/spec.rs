@@ -1,4 +1,4 @@
-//! The browser behaviour T3 generates (`spec.json`) and Playwright's injected DOM engine
+//! The browser behaviour upstream generates (`spec.json`) and Playwright's injected DOM engine
 //! (`injected.js`). Both are the files `conn-preview` ships with `conn-server`: one copy in the
 //! monorepo, so agents see the same snapshots, refs and key maps from every kind of tab.
 

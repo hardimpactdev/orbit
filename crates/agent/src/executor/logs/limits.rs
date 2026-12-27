@@ -21,7 +21,7 @@ pub const AGENT_BURST: f64 = 256.0 * 1024.0;
 pub const QUEUE_BYTES: usize = 256 * 1024;
 pub const BATCH_INTERVAL: Duration = Duration::from_millis(250);
 pub const SOURCE_UNAVAILABLE: &str = "source_unavailable";
-/// The agent stopped the stream because it had no stream list for 60 seconds. The Gateway ends the
+/// The agent stopped the stream because it had no stream list for 60 seconds. The Hub ends the
 /// stream with `agent_left`, and the viewer opens a new one that catches up on the lines it missed.
 pub const LIST_UNAVAILABLE: &str = "list_unavailable";
 

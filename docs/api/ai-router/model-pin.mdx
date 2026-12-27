@@ -5,16 +5,16 @@ openapi: "/openapi.json PATCH /api/v1/ai-router/models"
 description: "Hold a model family at a specific release, or return it to its released version."
 ---
 
-Use `PATCH /api/v1/ai-router/models` to change one family's selection. Run these commands from an [authenticated WireGuard peer with Gateway access](/api/overview#authentication). A peer with access only to a worker Node receives `403 node_access.required`.
+Use `PATCH /api/v1/ai-router/models` to change one family's selection. Run these commands from an [authenticated WireGuard peer with Hub access](/api/overview#authentication). A peer with access only to a worker Node receives `403 node_access.required`.
 
-## Use the Gateway command
+## Use the Hub command
 
-Run `orbit-hub ai-router-models` with the Gateway origin to inspect the catalog. The command calls GET or PATCH using the same WireGuard peer access as curl. Both interfaces apply changes immediately and return the updated catalog.
+Run `orbit-hub ai-router-models` with the Hub origin to inspect the catalog. The command calls GET or PATCH using the same WireGuard peer access as curl. Both interfaces apply changes immediately and return the updated catalog.
 
 ```bash
-orbit-hub ai-router-models "$GATEWAY"
-orbit-hub ai-router-models "$GATEWAY" pin codex astra gpt-6.3-astra
-orbit-hub ai-router-models "$GATEWAY" clear codex astra
+orbit-hub ai-router-models "$HUB"
+orbit-hub ai-router-models "$HUB" pin codex astra gpt-6.3-astra
+orbit-hub ai-router-models "$HUB" clear codex astra
 ```
 
 ## Pin a release
@@ -22,7 +22,7 @@ orbit-hub ai-router-models "$GATEWAY" clear codex astra
 First [list the models](/api/ai-router/model-list). Find a row in `catalog.models` with the desired `provider` and `family`. An earlier release such as Astra 6.3 is eligible while the provider still offers it.
 
 ```bash
-curl -sS -X PATCH "$GATEWAY/api/v1/ai-router/models" \
+curl -sS -X PATCH "$HUB/api/v1/ai-router/models" \
   --json '{"provider":"codex","family":"astra","model":"gpt-6.3-astra"}'
 ```
 
@@ -55,7 +55,7 @@ Wait for the pinned ID to return, pin another available member, or clear the pin
 Send an explicit `null` even if the pinned ID has disappeared.
 
 ```bash
-curl -sS -X PATCH "$GATEWAY/api/v1/ai-router/models" \
+curl -sS -X PATCH "$HUB/api/v1/ai-router/models" \
   --json '{"provider":"codex","family":"astra","model":null}'
 ```
 
@@ -67,7 +67,7 @@ The family returns to its [released version](/concepts/ai-router#model-families-
 
 ## Error codes
 
-Refusals preserve the last good catalog, pins and released versions. For example, if the Gateway cannot identify the caller's WireGuard peer, it returns `403`.
+Refusals preserve the last good catalog, pins and released versions. For example, if the Hub cannot identify the caller's WireGuard peer, it returns `403`.
 
 ```json
 {"error":{"code":"peer.identity_unknown","message":"Active WireGuard peer identity required."}}
@@ -81,7 +81,7 @@ Trying to pin `gpt-image-1` to `codex/astra` returns `422` because that model ha
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden browser origin or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden browser origin or missing Hub access. |
 | `409` | `extension.disabled`, `ai_router.disabled` | The extension is off or AI Router has no setup. |
 | `409` | `extension.busy` | Another writer holds the lock. |
 | `422` | `validation.failed` | Invalid fields, unknown provider or family, or a model unavailable in that family. |

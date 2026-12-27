@@ -3,12 +3,12 @@
 //! - `POST /conn/environments` (`conn:environment:register`): a host Node registers its own Conn Server
 //!   (`environment_id`, `label`, `url`, and an `"Orbit Hub"` admin session).
 //! - `DELETE /conn/environments/{environment}` (`conn:environment:unregister`): unregisters a host Node's Conn Server,
-//!   revoking its held sessions and logging out the Gateway's admin session. When the server does not confirm a
+//!   revoking its held sessions and logging out the Hub's admin session. When the server does not confirm a
 //!   revocation, the record and the unrevoked sessions stay (`502 conn.revoke_failed`) and a repeat finishes it.
 //! - `GET /conn/environments/{environment}/session` (`conn:environment:session`): reads or mints the calling node's
 //!   held bearer session for either an Instance's Conn Server or a host Node's Conn Server. The caller needs a direct
 //!   access grant to the serving node (or is the serving node itself). A host Node's session is issued during the
-//!   request by that node's Technician (`conn.host_session_issue`), never over the server's pairing API.
+//!   request by that node's Orbit Agent (`conn.host_session_issue`), never over the server's pairing API.
 //! - `/conn/environments/{environment}/thread-filings`: the environment's General-thread filings
 //!   ([`super::conn_thread_filings`]). Unregistering a host Node's Conn Server drops its filings.
 
@@ -146,7 +146,7 @@ async fn register(
     if body.is_primary_agent == Some(true)
         && !current.as_ref().is_some_and(|env| env.is_primary_agent)
     {
-        require_gateway_authority(
+        require_hub_authority(
             &state,
             &caller.node,
             "Making a Conn Server the primary agent",
@@ -205,7 +205,7 @@ async fn register(
                 StatusCode::BAD_GATEWAY,
                 "conn.revoke_failed",
                 "Revoking the sessions held on the replaced Conn Server failed. Repeat the request, or unregister \
-                 the old environment with force (Gateway authority) when that server is gone.",
+                 the old environment with force (Hub authority) when that server is gone.",
             )
         })?;
     }
@@ -246,10 +246,10 @@ async fn register(
     if let Some(old) = &replaced {
         ops::logout_host_admin_session(&old.url, &old.admin_session).await;
     }
-    ops::revoke_prior_gateway_sessions(
+    ops::revoke_prior_hub_sessions(
         &saved.url,
         &saved.admin_session,
-        &verified.prior_gateway_session_ids,
+        &verified.prior_hub_session_ids,
     )
     .await;
 
@@ -263,7 +263,7 @@ async fn register(
     })))
 }
 
-/// What an unregistration asks for: `force` (Gateway authority only) drops the record and its held sessions without
+/// What an unregistration asks for: `force` (Hub authority only) drops the record and its held sessions without
 /// contacting the server, for a Conn Server that is gone.
 fn unregister_force(body: &[u8]) -> Result<bool, ApiError> {
     if body.iter().all(u8::is_ascii_whitespace) {
@@ -291,14 +291,14 @@ fn access_required(consumer: &str, serving: &str) -> ApiError {
     }))
 }
 
-async fn require_gateway_authority(state: &AppState, caller: &str, what: &str) -> ApiResult<()> {
-    if access::has_gateway_authority(state, caller).await? {
+async fn require_hub_authority(state: &AppState, caller: &str, what: &str) -> ApiResult<()> {
+    if access::has_hub_authority(state, caller).await? {
         return Ok(());
     }
     Err(ApiError::new(
         StatusCode::FORBIDDEN,
         "node_access.required",
-        format!("{what} requires Gateway authority."),
+        format!("{what} requires Hub authority."),
     )
     .with_details(json!({"consumer_node": {"name": caller}})))
 }
@@ -347,12 +347,12 @@ async fn unregister(
     let Some(env) = cdb::node_env_by_environment(&environment).await? else {
         return Ok(data(json!({ "removed": false })));
     };
-    let admin = access::has_gateway_authority(&state, &caller.node).await?;
+    let admin = access::has_hub_authority(&state, &caller.node).await?;
     if !(caller.node == env.node || admin) {
         return Err(access_required(&caller.node, &env.node));
     }
     if force && !admin {
-        require_gateway_authority(&state, &caller.node, "Forcing an unregistration").await?;
+        require_hub_authority(&state, &caller.node, "Forcing an unregistration").await?;
     }
     // A registration replacing this server, grant changes and identity revocation of the node wait for this one.
     let _access_claim = state.locks.claim_revoking([env.node.as_str()]).await?;
@@ -382,7 +382,7 @@ async fn unregister(
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "conn.revoke_failed",
-            "Revoking the held Conn sessions failed. Repeat the request to finish revocation, or force it (Gateway \
+            "Revoking the held Conn sessions failed. Repeat the request to finish revocation, or force it (Hub \
              authority) when the server is gone.",
         ));
     }
@@ -498,11 +498,11 @@ async fn node_session(
                     token: token.clone(),
                 });
             }
-            // Only the serving node's Technician issues; an offline one refuses before anything is recorded or sent.
+            // Only the serving node's Orbit Agent issues; an offline one refuses before anything is recorded or sent.
             if !state.presence.is_online(&env.node) {
                 return Err(ApiError::refusal(
                     &ENVIRONMENT_UNAVAILABLE,
-                    format!("the Technician on {} is offline", env.node),
+                    format!("the Orbit Agent on {} is offline", env.node),
                 ));
             }
             if let Some(held) = open {

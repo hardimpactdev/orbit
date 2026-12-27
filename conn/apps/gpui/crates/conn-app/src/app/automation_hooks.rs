@@ -3,9 +3,9 @@
 use conn_state::PanelSurface;
 use gpui_kit::{App, Context, Window};
 
-use super::ConnApp;
+use super::ConnMacApp;
 
-impl ConnApp {
+impl ConnMacApp {
     pub(crate) fn active_draft_id(&self) -> Option<&str> {
         self.draft.as_ref().map(|d| d.draft_id.as_str())
     }
@@ -177,7 +177,7 @@ impl ConnApp {
         let topics = [
             "Audit virtualized timeline scrolling in GPUI",
             "Inspect Antigravity compact snapshot hydration",
-            "Refactor Orbit Gateway async pairing flow",
+            "Refactor Orbit Hub async pairing flow",
             "Verify Dark Ocean vibrancy shell tokens",
             "Optimize markdown code block syntax highlighting",
             "Check WebSocket 512 MiB frame limit",

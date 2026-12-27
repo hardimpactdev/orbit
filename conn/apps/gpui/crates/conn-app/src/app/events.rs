@@ -4,7 +4,7 @@ use conn_client::{ClientEvent, ConnectionStatus};
 use conn_state::thread_details::{ThreadFolder, thread_root};
 use gpui_kit::{Context, Window};
 
-use super::{ConnApp, PanelOrigin, PanelReply, thread_stream_item_kind};
+use super::{ConnMacApp, PanelOrigin, PanelReply, thread_stream_item_kind};
 
 /// The shortest gap between two batches of primary connection events on the main thread. An event
 /// that arrives after a quiet spell applies at once; a streaming flood waits out the rest of the
@@ -16,7 +16,7 @@ const PRIMARY_BATCH_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 #[cfg(test)]
 const PRIMARY_BATCH_INTERVAL: std::time::Duration = std::time::Duration::ZERO;
 
-impl ConnApp {
+impl ConnMacApp {
     /// The child thread of each subagent card of `thread` (open as `selected`), from the shell,
     /// with the catalog of the environment it runs on. A local child lives on the parent's
     /// environment; a remote child on its own.
@@ -107,7 +107,7 @@ impl ConnApp {
         self.prepare_history(cx);
         if self.sync_panel_owner() {
             self.save_thread_panels(cx);
-            self.sync_screen_candidates(cx);
+            self.sync_device_fleet(cx);
         }
         self.schedule_session_state_save(cx);
         self.sync_preview_host(cx);
@@ -272,7 +272,6 @@ impl ConnApp {
                 panel_root,
                 files_connection,
                 thread_id,
-                shell_thread,
                 cx,
             );
             panel.show_surface(&surface, surface_visibility, cx);
@@ -424,7 +423,7 @@ impl ConnApp {
         .detach();
     }
 
-    /// Snapshot of the selected thread's fields that [`ConnApp`] itself renders in window chrome
+    /// Snapshot of the selected thread's fields that [`ConnMacApp`] itself renders in window chrome
     /// (sidebar badges, header status). When these are unchanged by a batch of selected-thread
     /// streaming events, only the `ChatView` entity needs to redraw — not the whole shell.
     fn selected_chrome_fingerprint(&self) -> Option<(bool, bool, bool, usize, usize)> {
@@ -852,14 +851,11 @@ impl ConnApp {
 
     /// Gives the chat and an open Settings window the current server config.
     pub(super) fn push_server_config(&mut self, cx: &mut Context<'_, Self>) {
-        // The composer and the right panel offer the catalog of the open thread's environment;
+        // The composer offers the catalog of the open thread's environment;
         // Settings stays on the connected one.
         let config = self.active_server_config();
         self.chat.update(cx, |chat, cx| {
             chat.set_server_config(std::sync::Arc::clone(&config), cx)
-        });
-        self.right_panel.update(cx, |panel, cx| {
-            panel.set_server_config(std::sync::Arc::clone(&config), cx)
         });
         // A plain folder's history key needs the server's environment id, which arrives here.
         let (history_key, history_hostname) =

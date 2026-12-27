@@ -9,7 +9,7 @@ use serde_json::json;
 
 /// The status of a task.
 ///
-/// `backlog` is preparation and `todo` is ready to start; only these two are set through `task:update`. The Gateway
+/// `backlog` is preparation and `todo` is ready to start; only these two are set through `task:update`. The Hub
 /// moves a started task through `running` (the implementer agent works), `reviewing` (the reviewer agent works) and
 /// `waiting_for_review` (the work is done and waits for its pull request) to an end: `completed`, `failed` or
 /// `cancelled`.
@@ -127,7 +127,7 @@ impl TaskStatus {
     }
 }
 
-/// Why a task needs attention. The Gateway sets it from the agents' events and receipts and clears it when the event
+/// Why a task needs attention. The Hub sets it from the agents' events and receipts and clears it when the event
 /// clears or the next valid receipt arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

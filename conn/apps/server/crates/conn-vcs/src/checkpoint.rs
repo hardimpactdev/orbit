@@ -1,4 +1,4 @@
-//! Turn checkpoints in git, as the T3 server stores them (`GitVcsDriver.ts` `checkpoints`,
+//! Turn checkpoints in git, as the upstream server stores them (`GitVcsDriver.ts` `checkpoints`,
 //! `CheckpointService.ts`, `checkpointing/Diffs.ts`).
 //!
 //! A checkpoint is a commit of the whole working tree (tracked and untracked files, not ignored
@@ -9,7 +9,7 @@
 //! user's index and working tree are never touched. Git stores the objects; an unchanged tree
 //! reuses every blob and tree, and costs one commit object.
 //!
-//! Not ported (each is a T3 refinement for a rare repository shape): the second parent for a
+//! Not ported (each is an upstream refinement for a rare repository shape): the second parent for a
 //! turn that switched branches (`T3-Head-Moved-At`), re-adding hand-flagged index entries
 //! (we rebuild the scratch index from `HEAD` instead, which reads every file once), sparse
 //! checkouts (a capture there reports [`Captured::Unsupported`]), a workspace folder that its
@@ -94,7 +94,7 @@ pub fn checkpoint_ref(scope_id: &str, ordinal: u64) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Captured {
     Ready,
-    /// The repository shape is one this server does not snapshot (T3's
+    /// The repository shape is one this server does not snapshot (upstream's
     /// `VcsUnsupportedOperationError`); the checkpoint is `missing`.
     Unsupported,
 }
@@ -168,7 +168,7 @@ fn has_error_line(stderr: &str) -> bool {
 }
 
 /// True when `cwd` is inside a git work tree. A failed probe is an error, not "no"; a missing
-/// folder is "no", as T3's work-tree probe reads it.
+/// folder is "no", as upstream's work-tree probe reads it.
 pub async fn is_repository(cwd: &Path) -> VcsResult<bool> {
     if !crate::repo::is_dir(cwd).await {
         return Ok(false);
@@ -966,7 +966,7 @@ mod tests {
     }
 
     #[test]
-    fn ref_moves_match_the_t3_pattern() {
+    fn ref_moves_match_the_upstream_pattern() {
         for subject in [
             "",
             "checkout: moving from a to b",

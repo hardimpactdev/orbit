@@ -280,11 +280,11 @@ fn reference() -> Value {
 }
 
 #[test]
-fn panel_capabilities_follow_t3_except_the_explicitly_unserved_features() {
+fn panel_capabilities_follow_upstream_except_the_explicitly_unserved_features() {
     let mut expected: Value = serde_json::from_str(include_str!(
         "../../conn-source-control/src/pull_requests/capabilities.json"
     ))
-    .expect("T3 capabilities");
+    .expect("Upstream capabilities");
     let fields = expected.as_object_mut().expect("capabilities");
     // Not built: deleting the source branch, approving fork workflows, stack actions.
     let actions: Vec<Value> = fields["actions"]
@@ -301,12 +301,12 @@ fn panel_capabilities_follow_t3_except_the_explicitly_unserved_features() {
     assert_eq!(
         capabilities(),
         expected,
-        "each capability follows T3 or has an explicit unsupported decision"
+        "each capability follows upstream or has an explicit unsupported decision"
     );
 }
 
 #[tokio::test]
-async fn github_actions_register_and_fail_unsigned_as_t3_does() {
+async fn github_actions_register_and_fail_unsigned_as_upstream_does() {
     let dir = TestDir::new();
     let panel = panel(shell(&dir.0), &dir, "http://127.0.0.1:1");
     conn_support::test_util::executable(&dir.0.join("gh"), "#!/bin/sh\nexit 1\n")
@@ -828,10 +828,10 @@ async fn cancelling_a_write_discards_reads_started_while_it_was_in_flight() {
 }
 
 #[tokio::test]
-async fn review_guide_ignores_t3_and_reads_conn_fallback_across_restarts() {
+async fn review_guide_ignores_upstream_and_reads_conn_fallback_across_restarts() {
     let dir = TestDir::new();
     let fixture: Value =
-        serde_json::from_str(include_str!("guide-fixture.json")).expect("T3 guide recording");
+        serde_json::from_str(include_str!("guide-fixture.json")).expect("Upstream guide recording");
     assert_eq!(
         guides::load(dir.0.clone(), "github.com".into(), "a/b".into(), 7)
             .await
@@ -841,7 +841,7 @@ async fn review_guide_ignores_t3_and_reads_conn_fallback_across_restarts() {
     );
     assert!(
         !dir.0.join("statev2.sqlite").exists(),
-        "reading does not create T3's database"
+        "reading does not create upstream's database"
     );
     let seed = |name: &str, number: u32| {
         let db = rusqlite::Connection::open(dir.0.join(name)).unwrap();
@@ -873,7 +873,7 @@ async fn review_guide_ignores_t3_and_reads_conn_fallback_across_restarts() {
             .expect("stored guide");
         assert_eq!(
             result["guide"], fixture["guide"],
-            "T3's actual stored JSON decodes with every section intact"
+            "Upstream's actual stored JSON decodes with every section intact"
         );
         assert_eq!(result["run"], Value::Null, "no guide generation is running");
         let raw: Value = serde_json::from_str(include_str!(
@@ -891,7 +891,7 @@ async fn review_guide_ignores_t3_and_reads_conn_fallback_across_restarts() {
                 .await
                 .expect("missing guide")["guide"],
             Value::Null,
-            "a guide present only in T3 storage is absent"
+            "a guide present only in upstream storage is absent"
         );
         let mut wrong = reference();
         wrong["projectId"] = json!("missing");
@@ -1453,7 +1453,7 @@ async fn an_unpinned_diff_follows_the_newest_observed_revision() {
     task.abort();
 }
 
-/// Expanding a hunk reads the head the PR shows now: T3 never caches `diffFileContents`
+/// Expanding a hunk reads the head the PR shows now: upstream never caches `diffFileContents`
 /// (`readDiffFileContents`), so a push cannot pair B's patch with A's contents.
 #[tokio::test]
 async fn unpinned_diff_file_contents_follow_a_push() {
@@ -1621,7 +1621,7 @@ async fn a_review_on_a_moved_pull_request_writes_nothing() {
     task.abort();
 }
 
-/// Pass 11.1: the guide's detail read records the head it saw, as T3 routes it through the
+/// Pass 11.1: the guide's detail read records the head it saw, as upstream routes it through the
 /// PR detail service, so the next diff never serves an older head than the guide showed.
 #[tokio::test]
 async fn the_guides_detail_read_moves_the_diff_on() {
@@ -1656,7 +1656,7 @@ async fn the_guides_detail_read_moves_the_diff_on() {
     api_task.abort();
 }
 
-/// Pass 11.2: T3 bumps the viewed-files epoch when a write ends, on failure too, so a
+/// Pass 11.2: upstream bumps the viewed-files epoch when a write ends, on failure too, so a
 /// partly applied batch shows what the host accepted. Other reads stay cached.
 #[tokio::test]
 async fn a_partly_applied_viewed_batch_shows_the_marks_the_host_accepted() {
@@ -1769,7 +1769,7 @@ async fn observe_prs(panel: &Arc<Panel>, numbers: std::ops::RangeInclusive<u32>)
     }
 }
 
-/// T3's pinned diffs carry no revision, so no newly seen PR evicts them (`readDiff`).
+/// Upstream's pinned diffs carry no revision, so no newly seen PR evicts them (`readDiff`).
 #[tokio::test]
 async fn a_pinned_diff_stays_cached_while_new_prs_are_observed() {
     let host = Arc::new(ReviewHost::default());
@@ -1792,7 +1792,7 @@ async fn a_pinned_diff_stays_cached_while_new_prs_are_observed() {
     task.abort();
 }
 
-/// T3's `lastGoodSummary` makes a recorded reading the most recent entry, so a PR read
+/// Upstream's `lastGoodSummary` makes a recorded reading the most recent entry, so a PR read
 /// again after many others stays held, and a late, older detail read cannot replace it.
 #[tokio::test]
 async fn a_late_older_read_cannot_replace_a_recently_recorded_reading() {
@@ -1845,7 +1845,7 @@ async fn a_late_older_read_cannot_replace_a_recently_recorded_reading() {
     task.abort();
 }
 
-/// T3's diff cache keeps the newest patches that fit its 32 MiB UTF-16 budget.
+/// Upstream's diff cache keeps the newest patches that fit its 32 MiB UTF-16 budget.
 #[tokio::test]
 async fn the_diff_cache_keeps_the_newest_patches_within_t3s_budget() {
     let dir = TestDir::new();
@@ -1938,7 +1938,7 @@ async fn list_and_stats_share_reads_until_refresh() {
         assert_eq!(
             count.load(Ordering::Relaxed),
             before + 2,
-            "{method} expires at T3's TTL"
+            "{method} expires at upstream's TTL"
         );
         conn_support::test_util::executable(
             &dir.0.join("gh"),
@@ -2201,7 +2201,7 @@ async fn watched_api_held(
 
 /// The watch loop reads a watched pull request through `gh`'s login and the panel's client,
 /// and sends the engine the watch's next state; a change in the checks or a new comment sends
-/// T3's wake text (`PullRequestWatchReactor`), and a quiet read sends nothing.
+/// Upstream's wake text (`PullRequestWatchReactor`), and a quiet read sends nothing.
 #[tokio::test]
 async fn a_watched_pull_request_wakes_its_thread_when_its_checks_or_comments_change() {
     let dir = TestDir::new();
@@ -2244,7 +2244,7 @@ async fn a_watched_pull_request_wakes_its_thread_when_its_checks_or_comments_cha
     assert!(next.get("awaitingBaseline").is_none(), "{next}");
     shell.snapshot.lock().expect("snapshot")["threads"] = json!([thread(&next)]);
 
-    // CI fails and a reviewer comments: one wake with both, in T3's words.
+    // CI fails and a reviewer comments: one wake with both, in upstream's words.
     {
         let mut now = state.lock().expect("state");
         now["contexts"][0]["state"] = json!("FAILURE");
@@ -2414,7 +2414,7 @@ async fn a_watched_pull_request_wakes_its_thread_when_its_checks_or_comments_cha
     task.abort();
 }
 
-/// The engine's command feed reaches the watch loop as T3's reactor reads it: a merge command
+/// The engine's command feed reaches the watch loop as upstream's reactor reads it: a merge command
 /// owns its pull request while it runs, asks for one read when it ends (a failure reported as
 /// completed counts as failed and drops it), a run's end drops what still runs, and other
 /// commands are skipped.
@@ -2487,7 +2487,7 @@ async fn ended_merges_never_block_the_feed() {
     assert_eq!(ends.take_reads()[0].1.len(), 200);
 }
 
-/// Pass-4 gate finding 4: the feed remembers every ended command for its whole life, as T3's
+/// Pass-4 gate finding 4: the feed remembers every ended command for its whole life, as upstream's
 /// `finished`, so a late update of the first of 1,025 merges is not taken for a new merge.
 #[tokio::test]
 async fn an_ended_merge_is_never_claimed_again() {
@@ -2796,7 +2796,7 @@ async fn the_link_sweep_writes_link_snapshots_and_the_branch_pull_request() {
     task.abort();
 }
 
-/// Branches of several threads share one GitHub document (T3 batches its background head
+/// Branches of several threads share one GitHub document (upstream batches its background head
 /// lookups), and a checkout of a fork's pull request is looked up by the head it pushes to:
 /// local `conn/pr-7/feature`, upstream `fork`'s `feature`, in `forker/b`.
 #[tokio::test]
@@ -2846,7 +2846,7 @@ async fn a_fork_checkout_is_looked_up_by_its_published_head_in_one_batch() {
 }
 
 /// A thread keeps its saved pull request when the lookup finds none and the saved one cannot
-/// be read; T3 then leaves the thread as it is and tries again later.
+/// be read; upstream then leaves the thread as it is and tries again later.
 #[tokio::test]
 async fn a_failed_read_of_the_saved_pull_request_clears_nothing() {
     let dir = TestDir::new();
@@ -2944,10 +2944,10 @@ async fn a_new_watch_is_read_while_a_branch_lookup_is_held_open() {
     assert_eq!(sync["startedAt"], started, "{sync}");
 }
 
-/// The shell listener asks the link sweep for what T3's reactors react to: a new link without a
+/// The shell listener asks the link sweep for what upstream's reactors react to: a new link without a
 /// snapshot, a new thread on a branch, a run's end, a changed branch, and a settle.
 #[test]
-fn thread_updates_ask_the_link_sweep_for_what_t3_reacts_to() {
+fn thread_updates_ask_the_link_sweep_for_what_upstream_reacts_to() {
     use links::Request;
     use watches::{Observed, link_requests};
     let link = json!({"host": "github.com", "repository": "a/b", "number": 7,
@@ -3026,7 +3026,7 @@ fn a_settle_refresh_survives_a_full_request_channel() {
 }
 
 /// A scratch repository with GitHub-looking remotes that push to local bare repositories
-/// (`url.<bare>.insteadOf`), as T3's `configureVisibleRemoteUrlWithLocalRewrite`.
+/// (`url.<bare>.insteadOf`), as upstream's `configureVisibleRemoteUrlWithLocalRewrite`.
 struct HeadRepo {
     dir: TestDir,
 }
@@ -3087,7 +3087,7 @@ impl HeadRepo {
     }
 }
 
-/// Codex finding 1 (T3 GitManager.test.ts "status finds a PR pushed under the branch's own
+/// Codex finding 1 (upstream GitManager.test.ts "status finds a PR pushed under the branch's own
 /// name despite a default upstream"): `feature` made from `origin/main` and pushed without
 /// `-u` still tracks `origin/main`; its head is `feature`, not the base `main`.
 #[tokio::test]
@@ -3114,7 +3114,7 @@ async fn a_branch_tracking_its_base_is_looked_up_by_its_own_name() {
 }
 
 /// Codex round 2: the fork head is still found after the local branch is deleted, through the
-/// one remote that tracks it (T3's `branchPullRequest.remoteTrackingRefs`).
+/// one remote that tracks it (upstream's `branchPullRequest.remoteTrackingRefs`).
 #[tokio::test]
 async fn a_deleted_local_branch_is_looked_up_in_the_remote_that_tracks_it() {
     let repo = HeadRepo::new(&[("origin", "o/r"), ("fork", "contributor/r")]);
@@ -3133,7 +3133,7 @@ async fn a_deleted_local_branch_is_looked_up_in_the_remote_that_tracks_it() {
     assert!(query.head.cross_repository);
 }
 
-/// Codex finding 2 (T3 GitManager.test.ts "finds a fork PR for a branch pushed without an
+/// Codex finding 2 (upstream GitManager.test.ts "finds a fork PR for a branch pushed without an
 /// upstream"): `git push fork feature` without `-u` publishes the head in the fork.
 #[tokio::test]
 async fn a_branch_pushed_to_a_fork_without_upstream_is_looked_up_in_the_fork() {
@@ -3575,7 +3575,7 @@ async fn guides_are_off_until_turned_on_and_a_text_generator_falls_back_to_codex
         requests: Mutex::default(),
         saw_checkout: Mutex::default(),
     });
-    // A fresh server has no `reviewGuidesEnabled`: T3's default is off.
+    // A fresh server has no `reviewGuidesEnabled`: upstream's default is off.
     let fresh = Arc::new(conn_settings::SettingsStore::open(
         dir.0.join("settings.json"),
     ));

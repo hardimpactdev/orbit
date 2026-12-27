@@ -40,7 +40,7 @@ sequenceDiagram
   %% kind: instance.create (app-prod)
   autonumber
   participant C as Caller<br/>HTTP API · MCP
-  participant G as Gateway
+  participant G as Hub
   participant B as NATS
   participant A as app-prod agent
   C->>G: instance:clone CANDIDATE NODE NAME
@@ -71,7 +71,7 @@ sequenceDiagram
   %% kind: instance.deploy (app-prod)
   autonumber
   participant C as Caller<br/>HTTP API · MCP
-  participant G as Gateway
+  participant G as Hub
   participant B as NATS
   participant A as app-prod agent
   participant K as Release containers
@@ -82,8 +82,8 @@ sequenceDiagram
   %%> deviation: no "first host migration" note: Omega has no host-checkout production Instances
   G->>B: Verify target and source<br/>check room for the release
   B->>A: release.capacity.read (new) · git.fetch
-  %%> the Gateway checks RAM, swap and pool against Orbit's formulas; refuses deployment.node_capacity
-  %%> deviation: the agent only reads the figures; the Gateway does the arithmetic (Orbit's phase script did both on the Node)
+  %%> the Hub checks RAM, swap and pool against Orbit's formulas; refuses deployment.node_capacity
+  %%> deviation: the agent only reads the figures; the Hub does the arithmetic (Orbit's phase script did both on the Node)
   G->>B: Build in preparation<br/>apply deploy steps and seal
   B->>A: journal (file.ensure) · incus.instance.ensure prepare (from image or wake) · incus.device.ensure /srv/shared + runtime
   B->>A: git.bundle.ensure · git.fetch(at) · git.checkout(at) · dotenv.ensure(at) · file.ensure(at) links, FrankenPHP config, units disabled
@@ -134,7 +134,7 @@ sequenceDiagram
   %% kind: instance.rollback
   autonumber
   participant C as Caller<br/>HTTP API · MCP
-  participant G as Gateway
+  participant G as Hub
   participant B as NATS
   participant A as app-prod agent
   C->>G: instance:rollback INSTANCE
@@ -166,7 +166,7 @@ Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollbac
 | Phase | Orders | Check | Reports | Repeat |
 | --- | --- | --- | --- | --- |
 | Volume (create) | `incus.volume.ensure` **(new: empty fs volume)**; `file.ensure` folders; Instance folder | Volume and folders exist | Volume and folder | Yes |
-| Capacity | `release.capacity.read` **(new)**: MemAvailable, swap, pool free, cgroup memory of preparation and live | Figures readable | Figures; the Gateway decides | Yes (read) |
+| Capacity | `release.capacity.read` **(new)**: MemAvailable, swap, pool free, cgroup memory of preparation and live | Figures readable | Figures; the Hub decides | Yes (read) |
 | Journal | `file.ensure` `.release/operation.json` with the operation, commit and plan digest | Another operation's journal refuses `deployment.selection_invalid` | — | Yes |
 | Prepare | `incus.instance.ensure` (create from image **(new source)** or wake: `wake`); `incus.device.ensure` volume and runtime; git bundle and checkout (at); `dotenv.ensure` (at); `file.ensure` (at) links, FrankenPHP config, units | `HEAD` equals the commit; units present, disabled | Units | Yes |
 | Before steps | `instance.run_step` **(new)** as `orbit` | Exit 0 when required | Exit code | Yes per step |
@@ -181,7 +181,7 @@ Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollbac
 | Release unused | `incus.instance.ensure` absent candidate; `incus.snapshot.ensure` absent; park | — | Cleaned | Yes |
 | Readback | `file.read` inventory, link, upstream; `incus.instance.read` | Consistent selection | `live`, `old`, address, artifact | Yes (read) |
 
-## What the Gateway records between orders
+## What the Hub records between orders
 
 - The plan digest at admission, every order's receipt in the step rows.
 - After the seal: artifact and build size (used by the next capacity check).
@@ -205,7 +205,7 @@ Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollbac
 - HTTP/MCP caller; no node-access check by WireGuard identity.
 - Orders over NATS instead of Swamp ssh calls to `orbit-production-release-phase`; each phase became primitives, as
   gateway-rust's rollback plan does.
-- The capacity arithmetic moves to the Gateway; the agent only reads figures.
+- The capacity arithmetic moves to the Hub; the agent only reads figures.
 - No host-checkout migration (`migrate-production.mmd`) and no first-host-migration branch: Omega has no host checkouts.
 - Release pool: btrfs on the nested app-prod in slice 2 (Orbit's nested proof nodes also use btrfs); Omega's own names.
 
@@ -214,8 +214,8 @@ Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollbac
 1. `deploy-production.mmd` and `rollback-production.mmd` draw one arrow per phase and say nothing about failure. The real
    rules (previous live keeps serving before the switch; switch back after a failed public check; new live keeps serving
    after) live only in the reference page and the phase script. The charts should draw those branches.
-2. The Swamp workflow's `Switch back` is guarded by `kind == "hub.release"`, so it is skipped for Gateway releases and runs
-   for Instances; the chart never says that Instances switch back and the Gateway does not.
+2. The Swamp workflow's `Switch back` is guarded by `kind == "hub.release"`, so it is skipped for Hub releases and runs
+   for Instances; the chart never says that Instances switch back and the Hub does not.
 3. `Run after activation steps` is guarded by `kind != "instance.deploy"`, so it runs only for `instance.deploy`: a rollback
    correctly runs none, but the chart's "Hand over" arrow hides that after steps exist at all.
 4. From gateway-rust's `rollback-review.md`: Orbit's `ProductionContainerRelease::apply` accepts an unchanged previous live on
@@ -235,9 +235,9 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
    `instance:clone`, built the Orbit way in the production flow's slice. The `instance:create` deviation in the chart is
    withdrawn.
 2. **Upstream file against Omega's whole-site render.** Decided: as Orbit. The per-Instance `upstream.caddy` stays the
-   switch's own file; the Route render only adds its `import` line. The Gateway never renders the upstream address into the
+   switch's own file; the Route render only adds its `import` line. The Hub never renders the upstream address into the
    site. Superseded 2026-12-08 by the Caddy admin socket: the switch replaces `<id>/upstream`, which the routes dial as
-   `{file.<path>}`, and the Gateway still never sends the release's address.
+   `{file.<path>}`, and the Hub still never sends the release's address.
 3. **TLS for the production site.** Decided: as Orbit's Route family does it.
 
 ## Built code compared
@@ -246,15 +246,15 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
 `crates/hub/src/api/instances/{production.rs,deploy_steps.rs,deployments.rs,deployment_source.rs,environment.rs}`):
 
 - **Matches:** `instance:clone` from a candidate (source check, volume, Route answering 503 until the first release); `instance:deploy`
-  with capacity check (the agent reads figures, the Gateway runs Orbit's arithmetic), branch-head resolution in the
-  Gateway when `commit` is omitted on later deploys (`crate::source::head`), build with `before_activation` deploy steps,
+  with capacity check (the agent reads figures, the Hub runs Orbit's arithmetic), branch-head resolution in the
+  Hub when `commit` is omitted on later deploys (`crate::source::head`), build with `before_activation` deploy steps,
   seal, clone with digest check, attachment access (`access` hosts lines, ACLs, and trust store), readiness (3× exact 200
   with each Route's `Host`), switch through the `upstream` file Caddy reads per request (no reload), handover of Processes, public check, switch back, `after_activation` deploy steps in live
   (tracked in `started_steps` so an interrupted step never runs twice), drain (600 s bound) and retire, `release_unused`
   after every Operation, and readback after every deploy and rollback; `instance:rollback` over the same switch,
   `config:cache` refresh, checks, and retire (pausing automatic deployment and blocking the rolled-away commit);
   production `env:sync` (`env.sync`); automatic every-minute deployment (`operations/auto_deploy.rs`); resumable
-  `operation.json` journal with abandoned-Operation recovery, and Gateway startup resume for `instance.clone`,
+  `operation.json` journal with abandoned-Operation recovery, and Hub startup resume for `instance.clone`,
   `instance.deploy`, `instance.rollback`, and `env.sync`.
 - **Differs:**
   - The phases run inside one whole action (`instance.deploy` / `instance.rollback` with `"flavor": "production"`), not
@@ -272,7 +272,7 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
   - The handover follows Orbit's `stop_work`: timers close first and a Schedule run that started finishes on its own
     (the earlier 120 s wait for it is gone). A Schedule's service is not captured for a switch back, so a switch back
     never repeats a finished run (Orbit captured it; review note 6).
-  - Capacity reservations as Orbit's `reserve`, kept by the Gateway (it does the arithmetic): under one lock a deploy
+  - Capacity reservations as Orbit's `reserve`, kept by the Hub (it does the arithmetic): under one lock a deploy
     counts the other running deploys' reservations on its node, reserves its RAM need less the 1 GiB headroom and its
     pool need, and frees them when its release ends. Orbit re-measured preparation mid-build; Omega reserves once.
   - An interrupted `before_activation` build step runs again (off traffic), as the development deploy does; Orbit refused

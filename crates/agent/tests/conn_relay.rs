@@ -93,16 +93,16 @@ async fn an_existing_role_thread_accepts_a_prompt_without_waiting_for_a_turn() {
     mock.abort();
 }
 
-// A fake Station for the first turn of a task: it has no project rows, launches the thread on
+// A fake Conn Server for the first turn of a task: it has no project rows, launches the thread on
 // the task checkout under the project id the launch names and accepts the first prompt, or refuses either as the Conn Server does
 // (`conn-mcp` `transport.rs`: an `OrchestratorMcpFailure` in one JSON text item, with an
 // optional `task_refusal`).
 
-/// Fixed Station text for a model refusal (`conn-mcp` `task_refusal.rs`).
+/// Fixed Conn Server text for a model refusal (`conn-mcp` `task_refusal.rs`).
 const MODEL_TEXT: &str = "The Conn Server cannot run the task's model on its provider instance. Choose a model the instance lists as available.";
-/// Fixed Station text for an effort refusal.
+/// Fixed Conn Server text for an effort refusal.
 const EFFORT_TEXT: &str = "The Conn Server does not accept the task's reasoning effort for its model. Choose an effort the model lists as available.";
-/// A synthetic private marker in the prompt, the model and the Station's legacy message. It
+/// A synthetic private marker in the prompt, the model and the Conn Server's legacy message. It
 /// never reaches the task's error.
 const PRIVATE: &str = "orbit-private-5c1e9";
 
@@ -118,7 +118,7 @@ enum Reply {
     Oversized(usize),
 }
 
-struct Station {
+struct ConnServer {
     sse: bool,
     launch: std::sync::Mutex<std::collections::VecDeque<Reply>>,
     send: std::sync::Mutex<std::collections::VecDeque<Reply>>,
@@ -138,7 +138,7 @@ struct Station {
     launched: std::sync::Mutex<Vec<String>>,
 }
 
-impl Station {
+impl ConnServer {
     fn new(sse: bool, launch: Vec<Reply>, send: Vec<Reply>) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             sse,
@@ -189,8 +189,8 @@ fn next(queue: &std::sync::Mutex<std::collections::VecDeque<Reply>>) -> Reply {
     }
 }
 
-async fn station(
-    axum::extract::State(station): axum::extract::State<std::sync::Arc<Station>>,
+async fn conn_server(
+    axum::extract::State(conn_server): axum::extract::State<std::sync::Arc<ConnServer>>,
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Response {
@@ -207,7 +207,7 @@ async fn station(
     }
     let name = request["params"]["name"].as_str().unwrap().to_owned();
     let arguments = request["params"]["arguments"].clone();
-    station
+    conn_server
         .calls
         .lock()
         .unwrap()
@@ -216,13 +216,13 @@ async fn station(
         "conn_thread_configure" if arguments.get("modelSelection").is_none() => {
             Reply::Result(success(json!({
                 "threadId": arguments["threadId"],
-                "modelSelection": station.saved.lock().unwrap().clone()
+                "modelSelection": conn_server.saved.lock().unwrap().clone()
             })))
         }
-        "conn_thread_configure" => match station.configure.lock().unwrap().clone() {
+        "conn_thread_configure" => match conn_server.configure.lock().unwrap().clone() {
             Some(refusal) => refusal,
             None => {
-                station.save(&arguments["modelSelection"]);
+                conn_server.save(&arguments["modelSelection"]);
                 Reply::Result(success(json!({"sequence": 1})))
             }
         },
@@ -235,18 +235,18 @@ async fn station(
                 json!({"type": "existing_folder", "folderPath": "/srv/workspace"})
             );
             let id = arguments["clientRequestId"].as_str().unwrap().to_owned();
-            if station.launched.lock().unwrap().contains(&id) {
+            if conn_server.launched.lock().unwrap().contains(&id) {
                 let Reply::Result(mut result) = launched() else {
                     unreachable!()
                 };
                 result["structuredContent"]["modelSelection"] =
-                    station.saved.lock().unwrap().clone();
+                    conn_server.saved.lock().unwrap().clone();
                 Reply::Result(result)
             } else {
-                match next(&station.launch) {
+                match next(&conn_server.launch) {
                     Reply::Result(mut result) if result["isError"] == false => {
-                        let saved = station.save(&arguments["modelSelection"]);
-                        station.launched.lock().unwrap().push(id);
+                        let saved = conn_server.save(&arguments["modelSelection"]);
+                        conn_server.launched.lock().unwrap().push(id);
                         result["structuredContent"]["modelSelection"] = saved;
                         Reply::Result(result)
                     }
@@ -255,7 +255,7 @@ async fn station(
             }
         }
         "conn_thread_send" => {
-            let reply = next(&station.send);
+            let reply = next(&conn_server.send);
             let accepted = match &reply {
                 Reply::Result(result) => result["isError"] == false,
                 // A lost acknowledgement: Conn accepted the prompt, its answer never arrived.
@@ -263,7 +263,7 @@ async fn station(
                 _ => false,
             };
             let id = arguments["clientRequestId"].as_str().unwrap().to_owned();
-            let mut delivered = station.delivered.lock().unwrap();
+            let mut delivered = conn_server.delivered.lock().unwrap();
             if delivered.contains(&id) {
                 Reply::Result(sent())
             } else {
@@ -289,7 +289,7 @@ async fn station(
         Reply::Result(result) => json!({"jsonrpc": "2.0", "id": 1, "result": result}),
         Reply::Rpc(reply) => reply,
     };
-    if station.sse {
+    if conn_server.sse {
         let changed = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
         Response::builder()
             .header("content-type", "text/event-stream")
@@ -374,9 +374,9 @@ fn new_turn(request_id: uuid::Uuid) -> TaskTurn {
     )
 }
 
-/// Runs `turns` against `station` with one relay.
+/// Runs `turns` against `conn_server` with one relay.
 async fn turns(
-    station: &std::sync::Arc<Station>,
+    conn_server: &std::sync::Arc<ConnServer>,
     turns: Vec<TaskTurn>,
 ) -> Vec<Result<orbit_proto::rpc::TaskTurnReply, String>> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -386,8 +386,8 @@ async fn turns(
     )
     .unwrap();
     let app = Router::new()
-        .route("/mcp", post(self::station))
-        .with_state(station.clone());
+        .route("/mcp", post(self::conn_server))
+        .with_state(conn_server.clone());
     let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut results = Vec::new();
     for turn in turns {
@@ -403,12 +403,12 @@ async fn turns(
 
 /// The first turn's error with a launch answered by `launch` and a send by `send`.
 async fn first_turn(sse: bool, launch: Reply, send: Reply) -> (String, Vec<String>) {
-    let station = Station::new(sse, vec![launch], vec![send]);
-    let [result] = turns(&station, vec![new_turn(uuid::Uuid::new_v4())])
+    let conn_server = ConnServer::new(sse, vec![launch], vec![send]);
+    let [result] = turns(&conn_server, vec![new_turn(uuid::Uuid::new_v4())])
         .await
         .try_into()
         .unwrap();
-    (result.unwrap_err(), station.names())
+    (result.unwrap_err(), conn_server.names())
 }
 
 const GENERIC_LAUNCH: &str = "conn.prompt_refused: Conn refused conn_thread_launch";
@@ -417,7 +417,7 @@ const LAUNCHED: [&str; 1] = ["conn_thread_launch"];
 const SENT: [&str; 2] = ["conn_thread_launch", "conn_thread_send"];
 
 #[tokio::test]
-async fn task_refusal_a_refused_launch_relays_the_station_model_refusal_and_sends_no_prompt() {
+async fn task_refusal_a_refused_launch_relays_the_conn_server_model_refusal_and_sends_no_prompt() {
     let (error, calls) = first_turn(
         false,
         refused("model_refused", MODEL_TEXT),
@@ -429,7 +429,7 @@ async fn task_refusal_a_refused_launch_relays_the_station_model_refusal_and_send
 }
 
 #[tokio::test]
-async fn task_refusal_a_refused_launch_over_sse_relays_the_station_effort_refusal() {
+async fn task_refusal_a_refused_launch_over_sse_relays_the_conn_server_effort_refusal() {
     let (error, calls) = first_turn(
         true,
         refused("effort_refused", EFFORT_TEXT),
@@ -441,7 +441,8 @@ async fn task_refusal_a_refused_launch_over_sse_relays_the_station_effort_refusa
 }
 
 #[tokio::test]
-async fn task_refusal_an_idle_launch_then_a_refused_first_send_relays_the_station_effort_refusal() {
+async fn task_refusal_an_idle_launch_then_a_refused_first_send_relays_the_conn_server_effort_refusal()
+ {
     let (error, calls) =
         first_turn(false, launched(), refused("effort_refused", EFFORT_TEXT)).await;
     assert_eq!(error, format!("tasks.effort_refused: {EFFORT_TEXT}"));
@@ -457,13 +458,13 @@ async fn task_refusal_an_idle_launch_then_a_refused_first_send_over_sse_relays_t
 
 #[tokio::test]
 async fn task_refusal_a_refused_follow_up_send_keeps_its_prompt_private() {
-    let station = Station::new(
+    let conn_server = ConnServer::new(
         true,
         vec![launched()],
         vec![refused("model_refused", MODEL_TEXT)],
     );
     let [result] = turns(
-        &station,
+        &conn_server,
         vec![TaskTurn {
             instance_id: 7,
             request_id: uuid::Uuid::new_v4(),
@@ -480,7 +481,7 @@ async fn task_refusal_a_refused_follow_up_send_keeps_its_prompt_private() {
         result.unwrap_err(),
         format!("tasks.model_refused: {MODEL_TEXT}")
     );
-    assert_eq!(station.names(), ["conn_thread_send"]);
+    assert_eq!(conn_server.names(), ["conn_thread_send"]);
 }
 
 #[tokio::test]
@@ -550,15 +551,15 @@ async fn task_refusal_blank_and_control_text_take_the_generic_failure() {
     }
 }
 
-/// Old Stations, the generic `invalid_request` code, unknown codes, malformed markers and
-/// other failure shapes all take the generic failure, never the Station's legacy text.
+/// Old Conn Servers, the generic `invalid_request` code, unknown codes, malformed markers and
+/// other failure shapes all take the generic failure, never the Conn Server's legacy text.
 #[tokio::test]
 async fn task_refusal_unmarked_unknown_and_malformed_refusals_take_the_generic_failure() {
     let text = |value: Value| json!({"content": [{"type": "text", "text": value.to_string()}], "isError": true});
     let raw = |text: &str| json!({"content": [{"type": "text", "text": text}], "isError": true});
     let marker = json!({"code": "model_refused", "message": MODEL_TEXT});
     let replies = [
-        // An old Station: legacy `code` and `message` only, even with the generic code.
+        // An old Conn Server: legacy `code` and `message` only, even with the generic code.
         failure(None),
         // Unknown or inexact codes.
         failure(Some(
@@ -655,12 +656,12 @@ async fn task_refusal_transport_and_protocol_failures_keep_their_codes() {
 }
 
 /// A first prompt whose acknowledgement was lost is retried with the same request IDs, and the
-/// Station answers with its accepted run without delivering the prompt again. A retried
+/// Conn Server answers with its accepted run without delivering the prompt again. A retried
 /// refused launch gets the same refusal and sends no prompt.
 #[tokio::test]
 async fn task_refusal_retries_are_idempotent_after_a_lost_acknowledgement() {
     let request = uuid::Uuid::new_v4();
-    let station = Station::new(
+    let conn_server = ConnServer::new(
         false,
         vec![launched()],
         vec![
@@ -668,7 +669,7 @@ async fn task_refusal_retries_are_idempotent_after_a_lost_acknowledgement() {
             Reply::Result(sent()),
         ],
     );
-    let results = turns(&station, vec![new_turn(request), new_turn(request)]).await;
+    let results = turns(&conn_server, vec![new_turn(request), new_turn(request)]).await;
     assert_eq!(
         results[0].as_ref().unwrap_err(),
         "conn.request_failed: Conn returned HTTP 502 Bad Gateway"
@@ -678,8 +679,11 @@ async fn task_refusal_retries_are_idempotent_after_a_lost_acknowledgement() {
         (accepted.thread_id.as_str(), accepted.run_id.as_str()),
         ("task-thread", "run:task-thread:1")
     );
-    assert_eq!(*station.delivered.lock().unwrap(), [request.to_string()]);
-    let calls = station.calls.lock().unwrap().clone();
+    assert_eq!(
+        *conn_server.delivered.lock().unwrap(),
+        [request.to_string()]
+    );
+    let calls = conn_server.calls.lock().unwrap().clone();
     for (name, arguments) in calls
         .iter()
         .filter(|(name, _)| matches!(name.as_str(), "conn_thread_launch" | "conn_thread_send"))
@@ -687,12 +691,12 @@ async fn task_refusal_retries_are_idempotent_after_a_lost_acknowledgement() {
         assert_eq!(arguments["clientRequestId"], request.to_string(), "{name}");
     }
 
-    let station = Station::new(
+    let conn_server = ConnServer::new(
         true,
         vec![refused("effort_refused", EFFORT_TEXT)],
         vec![Reply::Result(sent())],
     );
-    let results = turns(&station, vec![new_turn(request), new_turn(request)]).await;
+    let results = turns(&conn_server, vec![new_turn(request), new_turn(request)]).await;
     for result in results {
         assert_eq!(
             result.unwrap_err(),
@@ -700,7 +704,7 @@ async fn task_refusal_retries_are_idempotent_after_a_lost_acknowledgement() {
         );
     }
     assert!(
-        !station
+        !conn_server
             .names()
             .iter()
             .any(|name| name == "conn_thread_send")
@@ -724,7 +728,7 @@ async fn task_refusal_a_corrected_retry_configures_the_replayed_idle_launch_befo
             },
         )
     };
-    let station = Station::new(
+    let conn_server = ConnServer::new(
         false,
         vec![launched()],
         vec![
@@ -733,7 +737,7 @@ async fn task_refusal_a_corrected_retry_configures_the_replayed_idle_launch_befo
             Reply::Result(sent()),
         ],
     );
-    let results = turns(&station, vec![on(&x), on(&y), on(&x)]).await;
+    let results = turns(&conn_server, vec![on(&x), on(&y), on(&x)]).await;
     for refused in &results[..2] {
         assert_eq!(
             refused.as_ref().unwrap_err(),
@@ -746,7 +750,7 @@ async fn task_refusal_a_corrected_retry_configures_the_replayed_idle_launch_befo
         ("task-thread", "run:task-thread:1")
     );
     assert_eq!(
-        station.names(),
+        conn_server.names(),
         [
             "conn_thread_launch",
             "conn_thread_send",
@@ -762,7 +766,7 @@ async fn task_refusal_a_corrected_retry_configures_the_replayed_idle_launch_befo
             "conn_thread_send",
         ]
     );
-    let calls = station.calls.lock().unwrap().clone();
+    let calls = conn_server.calls.lock().unwrap().clone();
     let configured: Vec<Value> = calls
         .iter()
         .filter(|(name, arguments)| {
@@ -782,7 +786,7 @@ async fn task_refusal_a_corrected_retry_configures_the_replayed_idle_launch_befo
         ]
     );
     assert_eq!(
-        *station.saved.lock().unwrap(),
+        *conn_server.saved.lock().unwrap(),
         json!({"instanceId": "claudeAgent", "model": "claude-opus-5-5",
                "options": [{"id": "driverEffort", "value": "medium"}]})
     );
@@ -792,19 +796,22 @@ async fn task_refusal_a_corrected_retry_configures_the_replayed_idle_launch_befo
     {
         assert_eq!(arguments["clientRequestId"], request.to_string(), "{name}");
     }
-    assert_eq!(*station.delivered.lock().unwrap(), [request.to_string()]);
+    assert_eq!(
+        *conn_server.delivered.lock().unwrap(),
+        [request.to_string()]
+    );
 
     // An unchanged retry of the refused launch needs no configure.
-    let station = Station::new(
+    let conn_server = ConnServer::new(
         true,
         vec![launched()],
         vec![refused("model_refused", MODEL_TEXT), Reply::Result(sent())],
     );
-    let results = turns(&station, vec![on(&x), on(&x)]).await;
+    let results = turns(&conn_server, vec![on(&x), on(&x)]).await;
     assert!(results[0].is_err());
     results[1].as_ref().unwrap();
     assert!(
-        !station
+        !conn_server
             .names()
             .iter()
             .any(|name| name == "conn_thread_configure")
@@ -814,28 +821,28 @@ async fn task_refusal_a_corrected_retry_configures_the_replayed_idle_launch_befo
 #[tokio::test]
 async fn task_refusal_an_accepted_first_turn_is_dispatched() {
     for sse in [false, true] {
-        let station = Station::new(sse, vec![launched()], vec![Reply::Result(sent())]);
-        let [result] = turns(&station, vec![new_turn(uuid::Uuid::new_v4())])
+        let conn_server = ConnServer::new(sse, vec![launched()], vec![Reply::Result(sent())]);
+        let [result] = turns(&conn_server, vec![new_turn(uuid::Uuid::new_v4())])
             .await
             .try_into()
             .unwrap();
         let accepted = result.unwrap();
         assert_eq!(accepted.run_id, "run:task-thread:1");
-        assert_eq!(station.names(), SENT);
+        assert_eq!(conn_server.names(), SENT);
     }
 }
 
-/// Runs one turn against a Station that accepts the launch and the prompt. Returns the result
-/// and the tool calls the Station saw.
+/// Runs one turn against a Conn Server that accepts the launch and the prompt. Returns the result
+/// and the tool calls the Conn Server saw.
 async fn one_turn_on(
-    station: std::sync::Arc<Station>,
+    conn_server: std::sync::Arc<ConnServer>,
     turn: TaskTurn,
 ) -> (
     Result<orbit_proto::rpc::TaskTurnReply, String>,
     Vec<(String, Value)>,
 ) {
-    let [result] = turns(&station, vec![turn]).await.try_into().unwrap();
-    let calls = station.calls.lock().unwrap().clone();
+    let [result] = turns(&conn_server, vec![turn]).await.try_into().unwrap();
+    let calls = conn_server.calls.lock().unwrap().clone();
     (result, calls)
 }
 
@@ -846,7 +853,7 @@ async fn one_turn(
     Vec<(String, Value)>,
 ) {
     one_turn_on(
-        Station::new(false, vec![launched()], vec![Reply::Result(sent())]),
+        ConnServer::new(false, vec![launched()], vec![Reply::Result(sent())]),
         turn,
     )
     .await
@@ -865,7 +872,7 @@ fn arguments(calls: &[(String, Value)], name: &str) -> Value {
 #[tokio::test]
 async fn model_selection_sends_the_effort_neutral_for_any_instance_and_model() {
     for (instance, name, effort) in [
-        // A custom instance ID: the Conn Server maps the effort by its driver, not the Technician.
+        // A custom instance ID: the Conn Server maps the effort by its driver, not the Orbit Agent.
         ("codex-work", "gpt-5.5", "high"),
         ("claudeAgent", "claude-opus-5-5", "low"),
         // Tiered IDs and efforts go verbatim.
@@ -892,14 +899,16 @@ async fn model_selection_an_omitted_effort_sends_no_effort_but_asks_for_the_mode
 }
 
 /// An older Conn Server takes the unknown `effort` and `exact` keys and runs any model on its
-/// default effort. The Technician sees the saved selection still holds them and refuses the turn:
+/// default effort. The Orbit Agent sees the saved selection still holds them and refuses the turn:
 /// the effort as an effort refusal, a selection without effort as a model refusal.
 #[tokio::test]
-async fn model_selection_an_older_station_that_ignores_the_selection_is_refused() {
-    let station = Station::new(false, vec![launched()], vec![Reply::Result(sent())]);
-    station.old.store(true, std::sync::atomic::Ordering::SeqCst);
+async fn model_selection_an_older_conn_server_that_ignores_the_selection_is_refused() {
+    let conn_server = ConnServer::new(false, vec![launched()], vec![Reply::Result(sent())]);
+    conn_server
+        .old
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let (result, calls) = one_turn_on(
-        station,
+        conn_server,
         new_turn_on(model("codex-work", "gpt-5.5", Some("high"))),
     )
     .await;
@@ -910,10 +919,15 @@ async fn model_selection_an_older_station_that_ignores_the_selection_is_refused(
     assert!(calls.iter().all(|(name, _)| name != "conn_thread_send"));
 
     // Without an effort the model is still unchecked: refused as a model refusal.
-    let station = Station::new(false, vec![launched()], vec![Reply::Result(sent())]);
-    station.old.store(true, std::sync::atomic::Ordering::SeqCst);
-    let (result, calls) =
-        one_turn_on(station, new_turn_on(model("codex-work", "gpt-5.5", None))).await;
+    let conn_server = ConnServer::new(false, vec![launched()], vec![Reply::Result(sent())]);
+    conn_server
+        .old
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (result, calls) = one_turn_on(
+        conn_server,
+        new_turn_on(model("codex-work", "gpt-5.5", None)),
+    )
+    .await;
     assert_eq!(
         result.unwrap_err(),
         "tasks.model_refused: The Conn Server did not check the task's model. Update the Conn Server."
@@ -923,12 +937,14 @@ async fn model_selection_an_older_station_that_ignores_the_selection_is_refused(
 
 /// The same for `Configure`: an older Conn Server leaves `exact` in the saved selection.
 #[tokio::test]
-async fn model_selection_an_older_station_that_ignores_a_configure_is_refused() {
+async fn model_selection_an_older_conn_server_that_ignores_a_configure_is_refused() {
     for effort in [None, Some("low")] {
-        let station = Station::new(false, vec![launched()], vec![Reply::Result(sent())]);
-        station.old.store(true, std::sync::atomic::Ordering::SeqCst);
+        let conn_server = ConnServer::new(false, vec![launched()], vec![Reply::Result(sent())]);
+        conn_server
+            .old
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let (result, calls) = one_turn_on(
-            station,
+            conn_server,
             turn_to(
                 uuid::Uuid::new_v4(),
                 TaskTurnTarget::Configure {
@@ -1017,16 +1033,16 @@ async fn model_selection_configure_without_effort_sends_none_and_reads_back_the_
 }
 
 #[tokio::test]
-async fn model_selection_a_refused_configure_relays_the_station_refusal_and_sends_nothing() {
-    // A Station that refuses `conn_thread_configure` with a marked effort refusal.
-    let station = Station::new(false, vec![launched()], vec![Reply::Result(sent())]);
-    station
+async fn model_selection_a_refused_configure_relays_the_conn_server_refusal_and_sends_nothing() {
+    // A Conn Server that refuses `conn_thread_configure` with a marked effort refusal.
+    let conn_server = ConnServer::new(false, vec![launched()], vec![Reply::Result(sent())]);
+    conn_server
         .configure
         .lock()
         .unwrap()
         .replace(refused("effort_refused", EFFORT_TEXT));
     let (result, _) = one_turn_on(
-        station.clone(),
+        conn_server.clone(),
         turn_to(
             uuid::Uuid::new_v4(),
             TaskTurnTarget::Configure {
@@ -1040,7 +1056,7 @@ async fn model_selection_a_refused_configure_relays_the_station_refusal_and_send
         result.unwrap_err(),
         format!("tasks.effort_refused: {EFFORT_TEXT}")
     );
-    assert_eq!(station.names(), ["conn_thread_configure"]);
+    assert_eq!(conn_server.names(), ["conn_thread_configure"]);
 }
 
 fn observed(thread: &str, event: Event) -> Observation {
@@ -1171,7 +1187,7 @@ mod task_history {
     use zeroize::Zeroizing;
 
     /// Conn's `MAX_PAGE_BYTES`.
-    const STATION_PAGE_BYTES: usize = 1024 * 1024;
+    const CONN_SERVER_PAGE_BYTES: usize = 1024 * 1024;
 
     struct Observer(String);
 
@@ -1255,7 +1271,7 @@ mod task_history {
     /// Conn's paging: `limit` entries after the cursor, at most 1 MiB of encoded entries with
     /// the first always taken; one omitted tool item follows each entry. Cursors are `e<n>` and
     /// `c<n>`, the index of the next row.
-    fn station(
+    fn conn_server(
         entries: Vec<Value>,
         children: Vec<Value>,
     ) -> impl Fn(&str, Option<&str>, usize) -> (StatusCode, Value) + Send + Sync + 'static {
@@ -1276,7 +1292,9 @@ mod task_history {
             let mut bytes = 0;
             for entry in &entries[start..] {
                 let cost = serde_json::to_vec(entry).unwrap().len() + 1;
-                if page.len() == limit || (!page.is_empty() && bytes + cost > STATION_PAGE_BYTES) {
+                if page.len() == limit
+                    || (!page.is_empty() && bytes + cost > CONN_SERVER_PAGE_BYTES)
+                {
                     break;
                 }
                 bytes += cost;
@@ -1322,7 +1340,7 @@ mod task_history {
     #[tokio::test]
     async fn a_caller_pages_the_export_and_the_children_with_their_cursors() {
         let entries: Vec<_> = (0..7).map(|n| entry(n, "text")).collect();
-        let (relay, seen) = relay(station(entries, (0..4).map(child).collect())).await;
+        let (relay, seen) = relay(conn_server(entries, (0..4).map(child).collect())).await;
         let mut next = call(Some(3));
         let (mut items, mut children) = (Vec::new(), Vec::new());
         loop {
@@ -1364,7 +1382,7 @@ mod task_history {
         // Each control character is six bytes once JSON-escaped: about 120 KiB per entry.
         let text = "\u{1}".repeat(20 * 1024);
         let entries: Vec<_> = (0..8).map(|n| entry(n, &text)).collect();
-        let (relay, seen) = relay(station(entries, Vec::new())).await;
+        let (relay, seen) = relay(conn_server(entries, Vec::new())).await;
         let reply = relay.task_history(call(None)).await.unwrap();
         assert_eq!(reply.status, TaskHistoryStatus::Complete);
         assert_eq!(reply.items.len(), 4);
@@ -1390,7 +1408,7 @@ mod task_history {
             entry(1, "after"),
             entry(2, "later"),
         ];
-        let (relay, seen) = relay(station(entries, Vec::new())).await;
+        let (relay, seen) = relay(conn_server(entries, Vec::new())).await;
         let mut first = call(None);
         first.include_children = false;
         let reply = relay.task_history(first.clone()).await.unwrap();
@@ -1425,7 +1443,7 @@ mod task_history {
             entry(0, &"x".repeat(TASK_HISTORY_MAX_REPLY_BYTES - 4 * 1024)),
             entry(1, "after"),
         ];
-        let (relay, _) = relay(station(entries, (0..50).map(child).collect())).await;
+        let (relay, _) = relay(conn_server(entries, (0..50).map(child).collect())).await;
         let reply = relay.task_history(call(None)).await.unwrap();
         assert_eq!(reply.status, TaskHistoryStatus::Complete);
         assert!(reply.oversized_items.is_empty());
@@ -1453,7 +1471,7 @@ mod task_history {
     fn export_page(
         change: impl Fn(&mut Value) + Send + Sync + 'static,
     ) -> impl Fn(&str, Option<&str>, usize) -> (StatusCode, Value) + Send + Sync + 'static {
-        let page = station(vec![entry(0, "a"), entry(1, "b")], vec![child(0)]);
+        let page = conn_server(vec![entry(0, "a"), entry(1, "b")], vec![child(0)]);
         move |route, cursor, limit| {
             let (status, mut body) = page(route, cursor, limit);
             if route == "export" {
@@ -1546,7 +1564,7 @@ mod task_history {
             }),
         ];
         for (expected, children) in cases {
-            let (relay, _) = relay(station(Vec::new(), children)).await;
+            let (relay, _) = relay(conn_server(Vec::new(), children)).await;
             let error = relay.task_history(call(None)).await.unwrap_err();
             assert!(error.contains(expected), "{expected}: {error}");
         }
@@ -1605,7 +1623,7 @@ mod task_history {
     /// A malformed call is refused before Conn is asked.
     #[tokio::test]
     async fn a_malformed_call_is_refused_before_conn_is_asked() {
-        let (relay, seen) = relay(station(Vec::new(), Vec::new())).await;
+        let (relay, seen) = relay(conn_server(Vec::new(), Vec::new())).await;
         let mut bad_thread = call(None);
         bad_thread.thread_id = "../t1".into();
         let mut nothing = call(None);

@@ -9,7 +9,8 @@
 //!    Hub's public key (`~/.orbit/remote-control/hub.pub`) and the Instance's id (`~/.orbit/remote-control/instance.json`).
 //! 3. `model`: `~/.config/orbit/model.env`, `~/.codex/config.toml` and, when the order names the Instance's
 //!    Project, the Instance facts `~/.config/orbit/instance` land in the guest; `model.env` then names that file's
-//!    absolute path in `ORBIT_INSTANCE_FILE`.
+//!    absolute path in `ORBIT_INSTANCE_FILE`. `model.env` also opens Conn Server's QUIC listener to the host bridge
+//!    (`CONN_QUIC_HOST`, `CONN_QUIC_ALLOW_PEER`).
 //! 4. `conn_bundle`: match the clone's user bundle to the host's released Conn Server, copying only on a hash
 //!    mismatch. Then restart Conn Server on an empty state folder with the model environment and its own id.
 //! 5. `checkout`: join the host bundle preparation started after `network`, then check out the base branch in
@@ -131,7 +132,7 @@ fi
 /// [`select_conn_label`] chooses from and `$3` is the state folder.
 ///
 /// Every clone of a template starts with the template's state, so two clones would share one environment id and the
-/// Gateway's unique constraint would refuse the second. Unload the model.env watcher first so its
+/// Hub's unique constraint would refuse the second. Unload the model.env watcher first so its
 /// pending kickstart cannot kill the new server. Re-registering the server clears launchd's throttle.
 ///
 /// `$4` = `scrub` seals a template instead: the server stays unloaded, and its state, the Instance files and the
@@ -301,7 +302,7 @@ struct CreateParams {
     /// A missing field and `null` both mean none.
     #[serde(default, deserialize_with = "null_to_default")]
     agent_home_files: Vec<AgentHomeFile>,
-    /// The Instance's Conn Server, as the Gateway sends it for every node: its node port is the host port that
+    /// The Instance's Conn Server, as the Hub sends it for every node: its node port is the host port that
     /// forwards to the guest's Conn Server. Its title is checked but not registered with Conn Server.
     conn: ConnParams,
     /// The guest's Remote Control: the host port that forwards to it and the Hub's public key. Absent for an Instance
@@ -310,7 +311,7 @@ struct CreateParams {
     remote_control: Option<orbit_proto::remote_control::CreateParam>,
 }
 
-/// Reads `null` as the type's default, as the Gateway sends it for an empty list.
+/// Reads `null` as the type's default, as the Hub sends it for an empty list.
 fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -320,7 +321,7 @@ where
 }
 
 /// The `conn` fields macOS reads. The Instance facts are those Linux renders into `/etc/orbit/instance`; an older
-/// Gateway's order leaves them out.
+/// Hub's order leaves them out.
 #[derive(Debug, Deserialize)]
 struct ConnParams {
     port: u16,
@@ -534,7 +535,7 @@ pub(crate) fn create(
     checked(host, &clone).map_err(|e| rollback(failed("clone", e)))?;
     phases["clone"] = done(started.elapsed());
     let started = Instant::now();
-    // A task VM's display matches the Commander screen view's default size, so the streamed desktop needs no scaling.
+    // A task VM's display matches the Conn screen view's default size, so the streamed desktop needs no scaling.
     let configure = VmpalCommand::Configure {
         name: name.clone(),
         host_port,
@@ -750,6 +751,16 @@ fn proxy_environment() -> String {
     )
 }
 
+/// The guest's Conn Server takes QUIC on its shared-network address, and from the host bridge alone: the private
+/// route's UDP relay ([`super::route`]) sends from there.
+fn conn_quic_environment() -> String {
+    format!(
+        "CONN_QUIC_HOST={}\nCONN_QUIC_ALLOW_PEER={}\n",
+        std::net::Ipv4Addr::UNSPECIFIED,
+        super::BRIDGE
+    )
+}
+
 /// Only host-validated paths, modes and byte counts enter argv. Read the concatenated bytes from
 /// the unlinked file, replacing each destination without writing through a symlink or hard link.
 /// Exit 70 identifies a home file failure, 71 a model file failure.
@@ -844,6 +855,7 @@ fn install_guest_files(
         ""
     };
     let proxy = proxy_environment();
+    let model_env = Zeroizing::new(format!("{}{}", *model.env, conn_quic_environment()));
     let mut command = Vec::from(
         [
             "/bin/sh",
@@ -867,7 +879,7 @@ fn install_guest_files(
     let mut payload = Zeroizing::new(Vec::with_capacity(
         bytes
             + proxy.len()
-            + model.env.len()
+            + model_env.len()
             + model.codex_config.len()
             + instance_file.as_ref().map_or(0, String::len),
     ));
@@ -889,7 +901,7 @@ fn install_guest_files(
             append(GUEST_INSTANCE_FILE, "0644", content);
         }
         append(".zshenv", "0600", &proxy);
-        append(GUEST_MODEL_ENV, "0600", &model.env);
+        append(GUEST_MODEL_ENV, "0600", &model_env);
         append(".codex/config.toml", "0644", &model.codex_config);
     } else if !has_home {
         return Ok(());
@@ -1085,7 +1097,7 @@ pub(super) fn wake(
         Ok(address)
     });
     let address = ready.map_err(|error| {
-        // Gateway still accounts this instance as asleep. Release the slot even on partial publication.
+        // Hub still accounts this instance as asleep. Release the slot even on partial publication.
         routes.close(instance);
         if let Err(stop_error) = stop_vm(host, &name) {
             tracing::warn!(instance, %stop_error, "could not stop VM after failed wake");
@@ -1212,7 +1224,7 @@ impl TaskSweep<'_> {
     }
 }
 
-/// Keep discovery, the fresh Gateway read and all removals under the same lifecycle guard.
+/// Keep discovery, the fresh Hub read and all removals under the same lifecycle guard.
 /// Rechecks can disqualify an original candidate, never introduce one.
 pub(super) fn reconcile_orphans(
     sweep: &TaskSweep<'_>,
@@ -2348,7 +2360,10 @@ mod tests {
             (".orbit/notes", content, 0o600),
             (
                 ".config/orbit/model.env",
-                &format!("ROUTER_TOKEN=placeholder-7\n{}", proxy_environment()),
+                &format!(
+                    "ROUTER_TOKEN=placeholder-7\n{QUIC_LINES}{}",
+                    proxy_environment()
+                ),
                 0o600,
             ),
             (".codex/config.toml", "model_provider = \"orbit\"\n", 0o644),
@@ -2443,7 +2458,7 @@ mod tests {
         assert!(host.runs.borrow().is_empty());
     }
 
-    /// An order whose `conn` names the Instance's facts, as the Gateway sends them to every node.
+    /// An order whose `conn` names the Instance's facts, as the Hub sends them to every node.
     fn facts_order(conn: Value) -> Value {
         let mut params = order(json!({}));
         let facts = json!({
@@ -2457,6 +2472,9 @@ mod tests {
     }
 
     const SERVICES_LINE: &str = "ORBIT_SERVICES_URL=http://192.168.64.1:8319\n";
+
+    /// Conn Server's QUIC listener, open to the host bridge alone.
+    const QUIC_LINES: &str = "CONN_QUIC_HOST=0.0.0.0\nCONN_QUIC_ALLOW_PEER=192.168.64.1\n";
 
     /// The production model environment's tail: the placeholder and the Orbit-services door.
     fn model_with_services(id: u64, _: Option<&str>) -> Result<ModelFiles, String> {
@@ -2545,6 +2563,26 @@ mod tests {
     }
 
     #[test]
+    fn guest_model_env_opens_conn_quic_to_the_bridge_and_keeps_the_other_entries() {
+        let (home, _, out) = run_in_home(&facts_order(json!({})));
+        out.unwrap();
+        let env = read(&home, GUEST_MODEL_ENV);
+        let count = |entry: &str| env.lines().filter(|line| *line == entry).count();
+        for entry in [
+            "CONN_QUIC_HOST=0.0.0.0",
+            "CONN_QUIC_ALLOW_PEER=192.168.64.1",
+            "ROUTER_TOKEN=placeholder-7",
+            SERVICES_LINE.trim_end(),
+            "HTTP_PROXY=http://192.168.64.1:3128",
+        ] {
+            assert_eq!(count(entry), 1, "{entry}");
+        }
+        assert!(env.contains("\nORBIT_INSTANCE_FILE=/"));
+        // Conn Server alone reads them.
+        assert!(!read(&home, ".zshenv").contains("CONN_QUIC"));
+    }
+
+    #[test]
     fn mac_internet_door_no_proxy_lists_bridge_and_private_tlds() {
         let env = proxy_environment();
         let bypass = "localhost,127.0.0.1,::1,192.168.64.1,.orbit,.test,.prod";
@@ -2588,7 +2626,7 @@ mod tests {
         assert_eq!(
             read(&home, ".config/orbit/model.env"),
             format!(
-                "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}{}ORBIT_INSTANCE_FILE={}/.config/orbit/instance\n",
+                "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}{QUIC_LINES}{}ORBIT_INSTANCE_FILE={}/.config/orbit/instance\n",
                 proxy_environment(),
                 canonical.display()
             )
@@ -2638,7 +2676,7 @@ mod tests {
         ] {
             let mut params = facts_order(conn.clone());
             if conn.as_object().unwrap().len() > 1 {
-                // An older Gateway sends no identity field at all.
+                // An older Hub sends no identity field at all.
                 params = order(json!({}));
             }
             let (home, host, out) = run_in_home(&params);
@@ -2651,7 +2689,7 @@ mod tests {
             assert_eq!(
                 env,
                 format!(
-                    "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}{}",
+                    "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}{QUIC_LINES}{}",
                     proxy_environment()
                 ),
                 "{conn}"

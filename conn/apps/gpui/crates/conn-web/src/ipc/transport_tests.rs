@@ -289,7 +289,7 @@ fn the_running_cdhash_comes_from_the_kernel_and_matches_the_signed_binary() {
 
     // The peer closes its end and runs on: the socket gives no token now, the kept one does.
     assert!(!client.peer_closed(), "still open");
-    drop(accepted);
+    crate::spawn::drop_lock(accepted);
     assert!(client.peer_closed(), "closed");
     assert!(super::auth::peer_audit_token(client.stream.as_fd()).is_err());
     assert_eq!(client.peer_running_code(), on_disk, "after the close");

@@ -5,12 +5,12 @@ openapi: "/openapi.json POST /api/v1/instances/{instance}/replicas"
 description: "Enable, retry or disable a development replica on one app-dev node."
 ---
 
-With Gateway access, select the development default by ID. Send one request per destination. The default stays on its current node.
+With Hub access, select the development default by ID. Send one request per destination. The default stays on its current node.
 
 ```sh
 curl -X POST -H 'Content-Type: application/json' \
   -d '{"destination":"dev-2","enabled":true}' \
-  https://gateway.example/api/v1/instances/12/replicas
+  https://hub.example/api/v1/instances/12/replicas
 ```
 
 Both nodes need an active managed Linux `app-dev` role in the same Cluster. The source needs a recorded private LAN address. Both nodes must have a direct Ethernet route to each other. The destination uses its local address for the route to the source. If the destination records a LAN address, it must match. This check leaves Cluster settings unchanged. Nested copies also require the destination to have applied its nested fleet settings.
@@ -28,9 +28,9 @@ To run light-duty copies of a 32 GiB Project on a smaller node, set a per-copy c
 ```sh
 curl -X PATCH -H 'Content-Type: application/json' \
   -d '{"nested_memory_cap_gib":10}' \
-  https://gateway.example/api/v1/nodes/dev-2/settings
+  https://hub.example/api/v1/nodes/dev-2/settings
 curl -X POST -H 'Content-Type: application/json' \
-  -d '{}' https://gateway.example/api/v1/nodes/dev-2/converge
+  -d '{}' https://hub.example/api/v1/nodes/dev-2/converge
 ```
 
 Wait for [convergence](/api/node/converge) and a state report showing the applied settings while the node is online. Until then, nested admission can return `409 instance.nested_fleet_unavailable`. Send `null` and converge again to clear the cap.
@@ -48,7 +48,7 @@ The cap covers RAM per copy. Two 10 GiB copies can use 20 GiB of RAM plus up to 
 ```sh
 curl -X POST -H 'Content-Type: application/json' \
   -d '{"project":"shop","node":"dev-2","name":"feature"}' \
-  https://gateway.example/api/v1/instances
+  https://hub.example/api/v1/instances
 ```
 
 ## Refresh and recovery
@@ -67,13 +67,13 @@ A missing or changing source, a partial transfer or a failed verification preven
 
 A failed refresh runs again by itself, for the default's current seed only, and never while another refresh of that destination runs:
 
-- At every Gateway start, whatever the failure, including a refresh the restart interrupted (`operation.interrupted`).
+- At every Hub start, whatever the failure, including a refresh the restart interrupted (`operation.interrupted`).
 - When the source or destination comes online, or the destination's report shows its settings applied when its previous report did not, after a failure because a node was not ready (`node.offline`, `operation.timed_out`, `operation.interrupted` or `instance.nested_fleet_unavailable`) or a missed deployment. A transfer one of these retries started that times out again waits for the next start or deployment.
 - At the next successful default deployment.
 
 Orbit skips a retry while either node is offline, the destination is ineligible or the seed is in flight, and waits for the next signal. Nothing retries on a timer. A disabled or ready replica is left alone. To retry at once, correct the cause and send another enable with a new request key.
 
-Send `"enabled":false` for the same destination to stop new copies and automatic refreshes immediately, even during a transfer. Existing writable Instances stay in place and follow normal reboot behavior. While enabled, Orbit keeps the latest verified generation and its predecessor. It retires older generations, or both generations after disable or source removal, once active copies release the seed. After disable or source removal, Orbit also removes both private volumes once the transfer ends, even if the first transfer failed. The Gateway records cleanup before allocating storage and retries unfinished cleanup after restart or a failed removal.
+Send `"enabled":false` for the same destination to stop new copies and automatic refreshes immediately, even during a transfer. Existing writable Instances stay in place and follow normal reboot behavior. While enabled, Orbit keeps the latest verified generation and its predecessor. It retires older generations, or both generations after disable or source removal, once active copies release the seed. After disable or source removal, Orbit also removes both private volumes once the transfer ends, even if the first transfer failed. The Hub records cleanup before allocating storage and retries unfinished cleanup after restart or a failed removal.
 
 ## Flow
 

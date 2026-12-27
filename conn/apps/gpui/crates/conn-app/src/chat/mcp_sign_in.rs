@@ -1,5 +1,5 @@
 //! The inline card for an MCP server that needs sign-in (`TimelineEntry::McpSignIn`), ported from
-//! T3 Code's `McpSignInAction`: **Sign in** starts `provider.mcpSignIn.start`; the user approves in
+//! Upstream's `McpSignInAction`: **Sign in** starts `provider.mcpSignIn.start`; the user approves in
 //! the browser and pastes the address it landed on, which `provider.mcpSignIn.complete` relays
 //! to the provider. The notice is not blocking, so it stays in the timeline and not in the
 //! request stack.
@@ -575,7 +575,7 @@ mod tests {
 
     use super::super::ChatView;
     use super::McpSignInPhase;
-    use crate::app::ConnApp;
+    use crate::app::ConnMacApp;
 
     #[test]
     fn sign_in_button_opens_only_web_urls() {
@@ -620,7 +620,7 @@ mod tests {
         thread
     }
 
-    fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>, Entity<ChatView>) {
+    fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMacApp>, Entity<ChatView>) {
         let (window, app) = crate::ui_tests::mount_app(cx);
         cx.update(|cx| {
             app.update(cx, |app, cx| {

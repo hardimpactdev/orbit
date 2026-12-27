@@ -27,7 +27,7 @@ the server and both clients.
   copy of the contract in another language is needed.
 - **Native, not Electron.** GPUI draws with Metal. The app starts fast, uses less memory, and
   scrolls long threads, diffs and terminals smoothly.
-- **We build on Threadbear, as Conn builds on T3 Code.** [Threadbear](https://github.com/mikecann/threadbear)
+- **We build on Threadbear, as Conn builds on upstream.** [Threadbear](https://github.com/mikecann/threadbear)
   is an agent app rewritten in GPUI. It has already solved the hard desktop parts: an embedded
   Chromium browser (CEF through `cef-rs`, loaded on demand), a terminal (`alacritty_terminal`),
   docking, and macOS fixes in vendored GPUI crates. We follow two upstreams instead of solving
@@ -60,11 +60,11 @@ the server and both clients.
 
 ### Why
 
-- **Memory per container.** Every Orbit container runs its own server. The T3 server (Node,
+- **Memory per container.** Every Orbit container runs its own server. The upstream server (Node,
   Effect) holds about 300 MiB of private memory in each container. The Conn Server holds about
   4 MiB after 20 replayed turns ([`apps/server/README.md`](../../server/README.md),
   "Status").
-- **The same client contract.** The Conn Server serves the T3 server's contract, so Conn
+- **The same client contract.** The Conn Server serves the upstream server's contract, so Conn
   clients work with either server, and an Orbit Project can choose its server.
 - **We copy behaviour, not code.** The server reproduces behaviour at three boundaries: the
   client contract, `/mcp`, and the provider protocols. The upstream Effect code changes too

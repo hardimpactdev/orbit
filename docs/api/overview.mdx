@@ -8,13 +8,13 @@ Orbit exposes a versioned HTTP API under `/api/v1` and an MCP server backed by t
 
 ## Authentication
 
-The HTTP API (`/api/v1`) and MCP server (`POST /mcp`) identify callers by their WireGuard peer address. A caller is the active node whose WireGuard address the socket connection comes from. A development Instance container reaches the Gateway through its host's address and acts as its host node. On the Gateway host, send requests to the Gateway's registered WireGuard address so the socket peer matches the node record. Forwarded client headers are ignored.
+The HTTP API (`/api/v1`) and MCP server (`POST /mcp`) identify callers by their WireGuard peer address. A caller is the active node whose WireGuard address the socket connection comes from. A development Instance container reaches the Hub through its host's address and acts as its host node. On the Hub host, send requests to the Hub's registered WireGuard address so the socket peer matches the node record. Forwarded client headers are ignored.
 
 Access is controlled by node grants (`node:access:add` / `node:access:remove`):
 
-- **Control-plane and Gateway authority**: A node with an active `hub` role, the Gateway's serving host, or a node with a grant to the Gateway node reaches every node and every route.
-- **Scoped grants**: A node without Gateway authority can read top-level collections (`GET /api/v1/nodes`, `instances`, `projects`, `operations`, `processes`, `routes`, `schedules`, `tools`, `firewall-rules`, `database-servers`, `database-connections`) if it holds at least one grant, and can act on a node (`/api/v1/nodes/{node}...`) or an Instance (`/api/v1/instances/{instance}...`) when it holds a grant to that serving node. Changing grants, issuing NATS credentials, assigning or relocating roles, fleet-wide converge, transferring Instances, `POST /mcp`, and all other `/api/v1` routes require Gateway authority.
-- **Browser origin check**: Cross-origin browser requests (`Sec-Fetch-Site` other than `same-origin` or `none`, or an `Origin` header that does not match the Gateway's scheme and host) are refused.
+- **Control-plane and Hub authority**: A node with an active `hub` role, the Hub's serving host, or a node with a grant to the Hub node reaches every node and every route.
+- **Scoped grants**: A node without Hub authority can read top-level collections (`GET /api/v1/nodes`, `instances`, `projects`, `operations`, `processes`, `routes`, `schedules`, `tools`, `firewall-rules`, `database-servers`, `database-connections`) if it holds at least one grant, and can act on a node (`/api/v1/nodes/{node}...`) or an Instance (`/api/v1/instances/{instance}...`) when it holds a grant to that serving node. Changing grants, issuing NATS credentials, assigning or relocating roles, fleet-wide converge, transferring Instances, `POST /mcp`, and all other `/api/v1` routes require Hub authority.
+- **Browser origin check**: Cross-origin browser requests (`Sec-Fetch-Site` other than `same-origin` or `none`, or an `Origin` header that does not match the Hub's scheme and host) are refused.
 
 Refusals return HTTP `403`:
 
@@ -99,14 +99,14 @@ Endpoints that change fleet state ([`node:add`](/api/node/add), [`node:remove`](
 }
 ```
 
-Operations start only through the HTTP API, MCP, or the Gateway itself; node agents never start Operations. Agent actions run as NATS JetStream orders and receipts so completed orders are answered from the agent's results journal without running twice.
+Operations start only through the HTTP API, MCP, or the Hub itself; node agents never start Operations. Agent actions run as NATS JetStream orders and receipts so completed orders are answered from the agent's results journal without running twice.
 
 Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `status` is `succeeded` or `failed`. While `running`, `poll_after_seconds` starts at `2` seconds for the first 10 seconds, then grows by `1` second every `10` seconds up to `15` seconds; once finished, `poll_after_seconds` is `null`.
 
 Both `202 Accepted` and [`operation:show`](/api/operation/show) return public `input` with internal execution fields removed and secret text redacted; [`operation:show`](/api/operation/show) trims `input` to a compact view (scalars and strings up to 512 bytes) and includes `progress`, the phases a whole action reported in the order they started. [`operation:list`](/api/operation/list) returns compact summary rows (`id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, `poll_after_seconds`), omitting `input`, `result`, and `progress`.
 
 <Note>
-  **Safe retries:** Every Operation-starting HTTP endpoint accepts an optional `Idempotency-Key` header (`1`–`128` characters of `A-Z a-z 0-9 . _ : -`, scoped per calling node identity and Operation kind, and durable across Gateway downtime). Repeating the same key and request replays the original `202 Accepted` Operation; reusing the key with a different target or input returns `409` (`operation.idempotency_conflict`, or `websocket.idempotency_conflict` across WebSocket registry kinds); a malformed header returns `422` `validation.failed` with `details["Idempotency-Key"]`. Endpoints that start no Operation (reads, MCP, the GitHub webhook) ignore it. See [Safe retries](/concepts/operations#safe-retries).
+  **Safe retries:** Every Operation-starting HTTP endpoint accepts an optional `Idempotency-Key` header (`1`–`128` characters of `A-Z a-z 0-9 . _ : -`, scoped per calling node identity and Operation kind, and durable across Hub downtime). Repeating the same key and request replays the original `202 Accepted` Operation; reusing the key with a different target or input returns `409` (`operation.idempotency_conflict`, or `websocket.idempotency_conflict` across WebSocket registry kinds); a malformed header returns `422` `validation.failed` with `details["Idempotency-Key"]`. Endpoints that start no Operation (reads, MCP, the GitHub webhook) ignore it. See [Safe retries](/concepts/operations#safe-retries).
 </Note>
 
 ## Errors
@@ -145,17 +145,17 @@ Common HTTP statuses and error codes:
 | `405` | `method_not_allowed` | HTTP method is not allowed on this path. |
 | `409` | `<resource>.<reason>` | Conflict with current resource state. |
 | `422` | `validation.failed` | Request body or query parameter is invalid (`details` lists per-field messages). |
-| `500` | `internal` | Internal Gateway error. |
+| `500` | `internal` | Internal Hub error. |
 
 HTTP commands and MCP tool calls share the same Activity input rules. Each command keeps approved metadata fields. SQL, shell commands, and environment values are omitted. See [activity:show](/api/activity/show) for the recorded fields and [Live events](/concepts/live-events) for event payloads.
 
 ## Endpoints
 
-### Gateway
+### Hub
 
 | Endpoint | Method & Path | Summary |
 | --- | --- | --- |
-| [`hub:status`](/api/hub/status) | `GET /api/v1/hub/status` | Show Gateway health, uptime, NATS state, database health, and node counts. |
+| [`hub:status`](/api/hub/status) | `GET /api/v1/hub/status` | Show Hub health, uptime, NATS state, database health, and node counts. |
 | [`realtime:show`](/api/realtime/show) | `GET /api/v1/realtime` | Return the live-events WebSocket URL, NATS subject, and event types. |
 | [`realtime:auth`](/api/realtime/auth) | `POST /api/v1/realtime/auth` | Mint a 15-minute peer-bound scoped NATS WebSocket grant for live events. |
 
@@ -265,7 +265,7 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | Endpoint | Method & Path | Summary |
 | --- | --- | --- |
 | [`annotation:resolve-target`](/api/annotations/resolve-target) | `POST /api/v1/annotations/resolve-target` | Resolve a captured HTTPS origin to the Project and Instance the caller may annotate. HTTP only. |
-| [`annotation:create`](/api/annotations/create) | `POST /api/v1/annotations` | Accept a capture as a numbered Hub annotation for one thread, with its destination resolved by the Gateway. HTTP only. |
+| [`annotation:create`](/api/annotations/create) | `POST /api/v1/annotations` | Accept a capture as a numbered Hub annotation for one thread, with its destination resolved by the Hub. HTTP only. |
 | [`annotation:list`](/api/annotations/list) | `GET /api/v1/annotations` | List one thread's Hub annotations. HTTP only. |
 | [`annotation:claim`](/api/annotations/claim) | `POST /api/v1/annotations/{annotation}/claim` | Claim a todo Hub annotation for a thread. HTTP only. |
 | [`annotation:complete`](/api/annotations/complete) | `POST /api/v1/annotations/{annotation}/complete` | Complete a claimed Hub annotation with an optional summary. HTTP only. |
@@ -298,7 +298,7 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | [`websocket:app:create`](/api/websocket/app-create) | `POST /api/v1/websocket-apps` | Create a WebSocket app and publish it to websocket nodes. |
 | [`websocket:app:list`](/api/websocket/app-list) | `GET /api/v1/websocket-apps` | List WebSocket apps with their public metadata and attached Instances. |
 | [`websocket:app:show`](/api/websocket/app-show) | `GET /api/v1/websocket-apps/{websocket_app}` | Show one WebSocket app and the Instances that attach it. |
-| [`websocket:app:destroy`](/api/websocket/app-destroy) | `DELETE /api/v1/websocket-apps/{websocket_app}` | Remove an unused WebSocket app from the Gateway and websocket nodes. |
+| [`websocket:app:destroy`](/api/websocket/app-destroy) | `DELETE /api/v1/websocket-apps/{websocket_app}` | Remove an unused WebSocket app from the Hub and websocket nodes. |
 
 ### Operations
 
@@ -326,7 +326,7 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 
 | Endpoint | Method & Path | Summary |
 | --- | --- | --- |
-| [`mcp:tools`](/api/mcp/tools) | `POST /mcp` | List and invoke the Gateway's HTTP API operations as MCP tools over streamable HTTP. |
+| [`mcp:tools`](/api/mcp/tools) | `POST /mcp` | List and invoke the Hub's HTTP API operations as MCP tools over streamable HTTP. |
 
 ### Conn
 
@@ -348,9 +348,9 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | [`github:app:install`](/api/github/app-install) | `POST /api/v1/github/app/install` | Start a GitHub App registration or return the App's GitHub installation page URL. |
 | [`github:app:register`](/api/github/app-register) | `GET /api/v1/github/app/register` | Serve the HTML manifest page that posts the App definition from the browser to GitHub. |
 | [`github:app:callback`](/api/github/app-callback) | `GET /api/v1/github/app/callback` | Consume the registration state, exchange GitHub's one-time code, and store the App encrypted. |
-| [`github:app:show`](/api/github/app-show) | `GET /api/v1/github/app` | Show the Gateway's GitHub App identity, webhook status, and last observed installations. |
+| [`github:app:show`](/api/github/app-show) | `GET /api/v1/github/app` | Show the Hub's GitHub App identity, webhook status, and last observed installations. |
 | [`github:app:sync`](/api/github/app-sync) | `POST /api/v1/github/app/sync` | Read the App's installations from GitHub now and store the updated observation. |
 | [`github:app:adopt`](/api/github/app-adopt) | `POST /api/v1/github/app/adopt` | Adopt an existing GitHub App with its current RSA private key after GitHub confirms it (HTTP only). |
-| [`github:app:destroy`](/api/github/app-destroy) | `DELETE /api/v1/github/app` | Delete the Gateway's stored GitHub App credentials and installation list. |
+| [`github:app:destroy`](/api/github/app-destroy) | `DELETE /api/v1/github/app` | Delete the Hub's stored GitHub App credentials and installation list. |
 | [`github:webhook`](/api/github/webhook) | `POST /api/v1/github/webhook` | Receive signed GitHub App webhook deliveries to answer pings and re-sync installations. |
 | [`github:token`](/api/github/token) | `GET /api/v1/github/token` | Mint a short-lived GitHub App installation token for a Project's repository. |

@@ -66,7 +66,7 @@ pub struct Instance {
     /// A default's seed snapshot, `seed-<commit>`, and its commit.
     pub seed_snapshot: Option<String>,
     pub seed_commit: Option<String>,
-    /// The `.env` values the Gateway rendered. Secrets: never shown or logged.
+    /// The `.env` values the Hub rendered. Secrets: never shown or logged.
     #[serde(skip)]
     pub environment: Map<String, Value>,
     pub created_at: DateTime<Utc>,
@@ -1075,7 +1075,7 @@ pub async fn set_power(id: i64, next_power: &str, now: DateTime<Utc>) -> Result<
     .await
 }
 
-/// What the Gateway holds of an active Instance that a node's VM observation may change.
+/// What the Hub holds of an active Instance that a node's VM observation may change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmState {
     pub id: i64,

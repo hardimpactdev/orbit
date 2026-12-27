@@ -83,11 +83,11 @@ test("the Metrics images and the vault's CLI are pinned the same way", () => {
   expect(() => metricsPins(['"prom/prometheus:latest"'])).toThrow("four metrics images");
   expect(spec(app).metrics).toEqual(["dev"]);
   for (const input of ["crates/ext-metrics/src/{workload,exporters}.rs", "proofs/fixtures/vault.py"]) expect(inputs).toContain(input);
-  // The Gateway checks the digest of what it runs there, so the path is nobody else's.
+  // The Hub checks the digest of what it runs there, so the path is nobody else's.
   expect(bw).toStartWith("/var/lib/proof-vault/");
 });
 
-test("no proof Gateway can ask the real GitHub", () => {
+test("no proof Hub can ask the real GitHub", () => {
   const source = readFileSync("proofs/lib/world.ts", "utf8");
   // One address for every world, on its own loopback, whatever else the world adds.
   expect(source.match(/ORBIT_GITHUB_API_URL=\S+?(?=["`\n])/g)).toEqual(["ORBIT_GITHUB_API_URL=http://127.0.0.1:8099"]);

@@ -6,13 +6,13 @@ import { statSync, readFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSy
 import { tmpdir } from "node:os";
 import { parse } from "../world";
 import { members, readWorld, command, volumePool, type World } from "../lib/incus";
-import { verifyProcess, disks, down, enroll, losetup, manage, runnerForwarding } from "../lib/world";
+import { verifyProcess, disks, down, enroll, losetup, manage, runnerForwarding, warm } from "../lib/world";
 
 import { diagnostic, serialize } from "../lib/diagnostics";
 import { natsServer, pinnedNats, runtimeNats } from "../lib/nats";
 import { apps, spec, subnet, topologies, worlds, type Topology } from "../lib/topology";
 import { allVolumes, createPool, nestedSetting, volumeConfig } from "../lib/apps";
-import { checkHost, complete, digestFiles, inputs, publish, recipe, stale, stations, superseded, templateName, type Inventory } from "../lib/golden";
+import { checkHost, complete, digestFiles, inputs, publish, recipe, stale, connServers, superseded, templateName, type Inventory } from "../lib/golden";
 import { catalog, everyProof, leaks, parse as parseRun, runLane, shard, SLOTS, spread, type Lane, type Selection } from "../run";
 import { buildEnv } from "../build";
 const w = { id: "op0123456789ab", topology: "control" } as World;
@@ -158,6 +158,8 @@ test("partial cleanup requires ownership, attempts remaining resources and repor
   const calls: string[][] = [];
   const [volume] = allVolumes(w).map((v) => v.volume);
   async function run(...args: string[]) {
+    // What the client prints on an idle host.
+    if (args[1]?.startsWith("/1.0/operations")) return "";
     if (args[0] === "query")
       return JSON.stringify([
         owned,
@@ -171,12 +173,38 @@ test("partial cleanup requires ownership, attempts remaining resources and repor
     return "";
   }
   await expect(down(w, run, () => "")).rejects.toThrow("incomplete");
-  expect(calls[0]).toEqual(["delete", w.id + "-gateway", "--force"]);
-  expect(calls.slice(1).toSorted()).toEqual([
-    ["network", "delete", w.id],
-    ["storage", "delete", w.id],
-    ["storage", "volume", "delete", w.id, volume],
-  ]);
+  // Both attempts go past the guest that stays.
+  expect(calls).toHaveLength(8);
+  for (const attempt of [calls.slice(0, 4), calls.slice(4)]) {
+    expect(attempt[0]).toEqual(["delete", w.id + "-gateway", "--force"]);
+    expect(attempt.slice(1).toSorted()).toEqual([
+      ["network", "delete", w.id],
+      ["storage", "delete", w.id],
+      ["storage", "volume", "delete", w.id, volume],
+    ]);
+  }
+});
+
+test("teardown waits for what an interrupted client left running in Incus", async () => {
+  const guest = w.id + "-gateway";
+  const task = (id: string) => ({ class: "task", resources: { instances: ["/1.0/instances/" + id] } });
+  // The clone still runs, then its start, and other work never matters.
+  const others = [task(guest.replace(w.id, "opffffffffffff")), { ...task(guest), class: "websocket" }];
+  const answers = [{ running: [task(guest), ...others] }, { pending: [task(guest)] }, { running: others, success: [task(guest)] }];
+  const calls: string[] = [];
+  await down(
+    w,
+    async (...args) => {
+      if (args[1]?.startsWith("/1.0/operations")) return JSON.stringify(answers.shift());
+      if (args[0] === "query")
+        return JSON.stringify(args[1].startsWith("/1.0/instances") ? [{ name: guest, config: { "user.proof": w.id } }] : []);
+      expect(answers).toEqual([]);
+      calls.push(args.join(" "));
+      return "";
+    },
+    () => "",
+  );
+  expect(calls).toEqual([`delete ${guest} --force`]);
 });
 
 test("runner forwarding is scoped to the new bridge and unwinds a partial up", async () => {
@@ -242,18 +270,18 @@ test("a stale world cannot reset a replacement peer", async () => {
 
 function stageCandidates(dir: string) {
   const build_sha = command(["git", "rev-parse", "HEAD"]);
-  const gateway = "#!/bin/sh\necho orbit-hub " + build_sha + "\n";
-  writeFileSync(dir + "/orbit-hub", gateway, { mode: 0o755 });
+  const hub = "#!/bin/sh\necho orbit-hub " + build_sha + "\n";
+  writeFileSync(dir + "/orbit-hub", hub, { mode: 0o755 });
   writeFileSync(dir + "/orbit-agent", "candidate agent", { mode: 0o755 });
   writeFileSync(dir + "/orbit-dns", "candidate resolver", { mode: 0o755 });
   const output = (name: string) =>
     JSON.stringify({ reason: "compiler-artifact", executable: dir + "/" + name });
   const commit = testStamp(build_sha);
-  writeFileSync(dir + "/orbit-hub-b", gateway.replace(build_sha, commit), { mode: 0o755 });
+  writeFileSync(dir + "/orbit-hub-b", hub.replace(build_sha, commit), { mode: 0o755 });
   const release = { commit, sha256: hash(dir + "/orbit-hub-b") };
   const candidates = builtCandidates(dir, ["orbit-hub", "orbit-agent", "orbit-dns"].map(output).join("\n"));
   writeFileSync(dir + "/proof-build.json", JSON.stringify({ build_sha, candidates, release }));
-  return { build_sha, candidates, release, gatewayOnly: output("orbit-hub") };
+  return { build_sha, candidates, release, hubOnly: output("orbit-hub") };
 }
 
 function up(dir: string, incus: string, settings: Record<string, string> = {}, topology = "control") {
@@ -277,11 +305,11 @@ function up(dir: string, incus: string, settings: Record<string, string> = {}, t
   );
 }
 
-test("up rejects an Agent replaced before provisioning even when Gateway reports HEAD", () => {
+test("up rejects an Agent replaced before provisioning even when Hub reports HEAD", () => {
   const dir = mkdtempSync(tmpdir() + "/proof-");
   try {
-    const { build_sha, candidates, release, gatewayOnly } = stageCandidates(dir);
-    expect(() => builtCandidates(dir, gatewayOnly)).toThrow("missing build output for orbit-agent");
+    const { build_sha, candidates, release, hubOnly } = stageCandidates(dir);
+    expect(() => builtCandidates(dir, hubOnly)).toThrow("missing build output for orbit-agent");
     const manifest = dir + "/proof-build.json";
     writeFileSync(manifest, JSON.stringify({ build_sha: "0".repeat(40), candidates }));
     expect(() => verifiedBuild(dir)).toThrow("not for HEAD");
@@ -490,7 +518,7 @@ test("the recipe is deterministic and changes with every baked input", () => {
   const base = {
     topology: "app" as Topology,
     image_fingerprint: "e".repeat(64),
-    station: { commit: "c".repeat(40), sha256: "d".repeat(64) },
+    connServer: { commit: "c".repeat(40), sha256: "d".repeat(64) },
     cidr: subnet("app"),
   };
   const key = recipe(base, spec(base), "source");
@@ -500,7 +528,7 @@ test("the recipe is deterministic and changes with every baked input", () => {
     recipe({ ...base, topology: "transfer-dev" }, spec(base), "source"),
     recipe(base, { ...spec(base), poolGiB: 99 }, "source"),
     recipe({ ...base, image_fingerprint: "f".repeat(64) }, spec(base), "source"),
-    recipe({ ...base, station: { ...base.station, sha256: "a".repeat(64) } }, spec(base), "source"),
+    recipe({ ...base, connServer: { ...base.connServer, sha256: "a".repeat(64) } }, spec(base), "source"),
     recipe({ ...base, cidr: subnet("app", 1) }, spec(base), "source"),
     recipe(base, spec(base), "changed"),
   ];
@@ -555,16 +583,44 @@ test("only a complete, current and recent golden world is cloned", () => {
     }
 });
 
-test("a template keeps its own Station pin and only its own slot offers one", () => {
+test("a template keeps its own Conn Server pin and only its own slot offers one", () => {
   const pin = (c: string) => ({ commit: c.repeat(40), sha256: c.repeat(64) });
   const found: Inventory = { instances: [], volumes: [] };
   for (const [key, slot, day, c] of [["1", 0, "08", "a"], ["2", 0, "09", "b"], ["3", 1, "09", "c"]] as const) {
     const set = template({ ...goldenWorld, golden: key.repeat(64), slot } as World, `2026-01-${day}T00:00:00Z`);
-    set.instances[0].config["user.proof-golden-station"] = pin(c).commit + ":" + pin(c).sha256;
+    set.instances[0].config["user.proof-golden-conn-server"] = pin(c).commit + ":" + pin(c).sha256;
     found.instances.push(...set.instances);
   }
-  expect(stations(goldenWorld, found)).toEqual([pin("b"), pin("a")]);
-  expect(stations({ ...goldenWorld, topology: "transfer-dev" }, found)).toEqual([]);
+  expect(connServers(goldenWorld, found)).toEqual([pin("b"), pin("a")]);
+  expect(connServers({ ...goldenWorld, topology: "transfer-dev" }, found)).toEqual([]);
+});
+
+test("a fallback Conn Server is for a world that must be baked and never replaces a template's own", () => {
+  const pin = (c: string) => ({ commit: c.repeat(40), sha256: c.repeat(64) });
+  const world = { ...goldenWorld, golden: undefined, image_fingerprint: "e".repeat(64), cidr: subnet("app") } as World;
+  const own = { ...world, connServer: pin("a") };
+  const found = template({ ...own, golden: recipe(own, spec(own)) } as World, new Date().toISOString());
+  found.instances[0].config["user.proof-golden-conn-server"] = pin("a").commit + ":" + pin("a").sha256;
+  const empty = { instances: [], volumes: [] };
+  const env = (name: string, c: string) => ({ [name + "_COMMIT"]: pin(c).commit, [name + "_SHA256"]: pin(c).sha256 });
+  const fallback = env("WORLD_CONN_SERVER_FALLBACK", "b");
+  for (const [inventory, given, isWarm, connServer] of [
+    [found, fallback, true, "a"],
+    [empty, fallback, false, "b"],
+    // A template of another recipe is no use, so its pin is not either.
+    [{ ...found, volumes: [] }, fallback, false, "b"],
+    [found, { ...fallback, ...env("WORLD_CONN_SERVER", "c") }, false, "c"],
+    [found, env("WORLD_CONN_SERVER", "a"), true, "a"],
+  ] as const) {
+    const w = { ...world };
+    expect(warm(w, inventory as Inventory, given)).toBe(isWarm);
+    expect(w.connServer).toEqual(pin(connServer));
+    expect(w.golden).toBe(recipe(w, spec(w)));
+  }
+  // A world without the Conn Server asks for none.
+  const plain = { ...w, topology: "control", image_fingerprint: "e".repeat(64), cidr: subnet("control") } as World;
+  expect(warm(plain, empty, {})).toBe(false);
+  expect(plain.connServer).toBeUndefined();
 });
 
 test("prune removes superseded, expired, abandoned and retired templates but never a current or running bake", () => {
@@ -636,7 +692,7 @@ test("the orchestrator covers every live proof and reports only its own leaks", 
     for (const { test: file, chart, covers = [], seconds } of proofs) {
       expect(readFileSync(`proofs/${file}.test.ts`, "utf8")).toContain(`record("${topology}", "${chart}"`);
       for (const name of [chart, ...covers])
-        expect([name, existsSync(`docs/flows/${name}.mmd`) || uncharted.includes(name + ".cases.yaml")]).toEqual([name, true]);
+        expect([name, existsSync(`docs/flows/${name}.mmd`) || uncharted.includes(name)]).toEqual([name, true]);
       expect(seconds).toBeGreaterThan(0);
     }
   const inventory = () => JSON.stringify([{ name: w.id + "-gateway" }, { name: "opffffffffffff" }]);
@@ -665,6 +721,7 @@ test("a run selects proofs by topology, world and name", () => {
     selected: { app: catalog.app },
     base: 2,
     slots: undefined,
+    rustLive: false,
     out: "/x",
   });
   for (const name of ["a", "control"]) expect(picked("--world", name)).toEqual(control);

@@ -172,7 +172,7 @@ fn check_all(
     Ok(())
 }
 
-/// A Process the Gateway names as a user of a Tool: its systemd unit on the node, in a
+/// A Process the Hub names as a user of a Tool: its systemd unit on the node, in a
 /// development Instance container, or in a production Instance's live release (`flavor: "production"`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Dependent {

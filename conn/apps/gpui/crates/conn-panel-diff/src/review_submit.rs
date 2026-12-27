@@ -7,9 +7,9 @@
 //! file switches, revision reloads and failed submissions; only a submission Hub accepted
 //! removes the drafts it sent.
 //!
-//! Before anything is written, [`PullRequestReviewClient::submit`] checks through Station that
+//! Before anything is written, [`PullRequestReviewClient::submit`] checks through Conn Server that
 //! the pull request still compares the pinned pair, resolves the Hub project slug of the pull
-//! request (a Station project ID is never used as one) and sends the pinned head as `commitId`.
+//! request (a Conn Server project ID is never used as one) and sends the pinned head as `commitId`.
 //! One submission per pull request may be in flight; an outcome for any other submission is
 //! dropped.
 
@@ -305,7 +305,7 @@ impl PullRequestReviewClient {
     /// Checks the pinned revision, resolves the Hub project, sends the review and reloads the
     /// shown file's threads.
     ///
-    /// Nothing is sent unless `submission` is pinned to `source`'s revision and Station says the
+    /// Nothing is sent unless `submission` is pinned to `source`'s revision and Conn Server says the
     /// pull request still compares that pair.
     pub async fn submit(
         &self,

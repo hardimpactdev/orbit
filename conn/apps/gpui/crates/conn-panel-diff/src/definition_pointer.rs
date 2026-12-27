@@ -20,7 +20,7 @@ use crate::definitions::{
 };
 use crate::{DiffLoadState, DiffPanel, DiffPanelEvent, linked_diff_line, styled_diff_line};
 
-/// Hover waits this long on one symbol before it asks Station, as `conn-files` does.
+/// Hover waits this long on one symbol before it asks Conn Server, as `conn-files` does.
 const HOVER_DEBOUNCE: Duration = Duration::from_millis(90);
 
 /// One drawn code cell: a line of a hunk, on the side of the diff it is drawn on.
@@ -63,7 +63,7 @@ pub(crate) struct DefinitionHover {
     thread_id: String,
     /// Tells this lookup apart from a later one on the same symbol.
     ticket: u64,
-    /// `None` while Station is asked.
+    /// `None` while Conn Server is asked.
     result: Option<Result<SourceLocation, DefinitionRefusal>>,
 }
 
@@ -276,7 +276,7 @@ impl DiffPanel {
     }
 
     /// Resolves the symbol and asks the shell to show its definition. A resolved hover on the
-    /// same symbol answers at once; otherwise Station is asked with `mode=first`. Any refusal
+    /// same symbol answers at once; otherwise Conn Server is asked with `mode=first`. Any refusal
     /// is silent.
     fn click_definition(&mut self, probe: DefinitionProbe, cx: &mut Context<'_, Self>) {
         if let Some(hover) = self.definition_hover.as_ref()

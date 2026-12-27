@@ -15,7 +15,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, Entity, Role, TestAppContext};
 use serde_json::json;
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::panels::BrowserPanelHandle;
 use crate::panels::addons::{API_CLIENT_ADDON_ID, set_test_panels_dir};
 use crate::panels::web_panel::{
@@ -57,7 +57,7 @@ fn loopback_api_registration() -> crate::orbit_sync::OrbitFetchResult {
 /// bridge credentials, on the selected thread.
 fn mount_api_panel(
     cx: &mut TestAppContext,
-) -> (AnyWindowHandle, Entity<ConnApp>, Entity<WebPanelHost>) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>, Entity<WebPanelHost>) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -497,7 +497,7 @@ fn render_panel_load_error_screenshots() {
                 &mut ctx,
                 &tokens.clone(),
                 (1100.0, 520.0),
-                move |window, cx| ConnApp::new(theme.id, tokens, None, window, cx),
+                move |window, cx| ConnMacApp::new(theme.id, tokens, None, window, cx),
             );
             ctx.update(|cx| {
                 app.update(cx, |app, cx| {

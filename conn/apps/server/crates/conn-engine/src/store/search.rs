@@ -18,7 +18,7 @@ impl Store {
     }
 }
 
-/// `readableSearchText` in T3's `messageSearchIndex.ts`: a message as it reads, a citation as
+/// `readableSearchText` in upstream's `messageSearchIndex.ts`: a message as it reads, a citation as
 /// its text and comment, and a link label without its markdown escapes (a file mention stores
 /// `__init__.py` as `[\_\_init\_\_.py](...)`). `None` when that is the stored text.
 pub(crate) fn readable_search_text(text: &str) -> Option<String> {
@@ -27,7 +27,7 @@ pub(crate) fn readable_search_text(text: &str) -> Option<String> {
     (readable != text).then_some(readable)
 }
 
-/// T3's `LINK_LABEL` (`(!?\[)([^\]\n]*)(\]\([^)\s]*\))`), with `\*` and `\_` in each label
+/// Upstream's `LINK_LABEL` (`(!?\[)([^\]\n]*)(\]\([^)\s]*\))`), with `\*` and `\_` in each label
 /// unescaped.
 fn unescape_link_labels(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -98,7 +98,7 @@ fn write_search_entry(conn: &Connection, id: i64, text: &str) -> StoreResult<()>
 
 /// The fold the search index holds, in the `meta` row `message_search_folded`: 1 was the first
 /// fold, which also took marks off other scripts' letters; 2 lowercased as Rust does; 3 folds
-/// with SQLite's own table, as T3's index (`fold.rs`); 4 folds the message as it reads
+/// with SQLite's own table, as upstream's index (`fold.rs`); 4 folds the message as it reads
 /// ([`readable_search_text`]). A `meta` mark, not a schema version, so
 /// this step composes with versioned steps in any order.
 const MESSAGE_SEARCH_FOLD: i64 = 4;
@@ -109,7 +109,7 @@ const REFOLD_REPORT_EVERY: u64 = 10_000;
 pub(super) const REFOLD_BATCH_BYTES: usize = 4 << 20;
 const REFOLD_BATCH_ROWS: usize = 500;
 
-/// What a refold of the search index reports. Its lines carry T3's migration messages, which the
+/// What a refold of the search index reports. Its lines carry upstream's migration messages, which the
 /// desktop reads in the server's output: while a refold runs, it waits past its readiness limit
 /// instead of reporting a failed start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

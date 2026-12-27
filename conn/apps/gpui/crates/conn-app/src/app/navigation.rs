@@ -5,9 +5,9 @@ use std::collections::HashSet;
 
 use gpui_kit::Context;
 
-use super::{ConnApp, ForwardNavigation, rail_workspaces};
+use super::{ConnMacApp, ForwardNavigation, rail_workspaces};
 
-impl ConnApp {
+impl ConnMacApp {
     /// Selects a thread by id, updating [`LayoutState`] and triggering a repaint.
     pub(crate) fn select_thread(
         &mut self,

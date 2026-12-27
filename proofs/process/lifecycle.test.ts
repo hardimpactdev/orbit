@@ -83,7 +83,7 @@ test(
         const created = await run("POST", "/processes", wanted, { kind: "process.create", node, seconds: 60 });
         const id: number = created.input.process;
         const at = () => unit(node, id, name);
-        // Nothing the Gateway shows or stores in the open holds the secret.
+        // Nothing the Hub shows or stores in the open holds the secret.
         const hidden = () => {
           const seen = [`/operations/${created.id}`, "/operations?node=" + node, `/processes/${id}`, "/processes", `/processes/${id}/logs`, `/activity?limit=50`].map(text);
           for (const value of [first, second]) for (const answer of seen) expect(answer).not.toContain(value);

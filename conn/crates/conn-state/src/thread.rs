@@ -931,7 +931,7 @@ pub struct ThreadState {
     pub working: bool,
     pub sequence: Option<i64>,
     pub synchronized: bool,
-    /// True once the stream reported `thread.deleted` (T3 `threads.ts` keeps such a thread as
+    /// True once the stream reported `thread.deleted` (upstream `threads.ts` keeps such a thread as
     /// `deleted` with no data), until a stream snapshot shows it again. Nothing of the thread is
     /// cached meanwhile; holders evict it.
     pub deleted: bool,
@@ -1524,7 +1524,7 @@ impl ThreadState {
             .and_then(|pt| pt.goal.as_ref().map(Option::as_ref))
     }
 
-    /// The active provider thread's current Station goal, when set.
+    /// The active provider thread's current Conn Server goal, when set.
     #[must_use]
     pub fn goal(&self) -> Option<&ProviderGoal> {
         self.goal_field().flatten()
@@ -1534,7 +1534,7 @@ impl ThreadState {
     /// thread record has no authoritative `activeProviderThreadId`, `Some(None)` when explicitly
     /// cleared to `null`, and `Some(Some(goal))` when present.
     ///
-    /// Matches Station's `activeProviderGoalForShell` (`shell.rs`): reads only
+    /// Matches Conn Server's `activeProviderGoalForShell` (`shell.rs`): reads only
     /// `thread.active_provider_thread_id`, never falling back to the inferred context-window
     /// pointer.
     #[must_use]
@@ -5610,7 +5610,7 @@ mod timing_tests {
         );
         assert_eq!(state.goal().map(|g| g.objective.as_str()), Some("Gamma"));
 
-        // Station emits `provider-thread.updated` before `thread.metadata-updated`
+        // Conn Server emits `provider-thread.updated` before `thread.metadata-updated`
         // (`runner.rs:1636-1667`): `provider-thread.updated` alone must not clear or promote the
         // goal before the authoritative `thread.activeProviderThreadId` changes.
         let next_pt = "provider-thread:codex:next";

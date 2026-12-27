@@ -49,7 +49,7 @@ def decide(root: Path, base: str):
     selection = surfaces.select(changed, root, graph.graphs)
     full = bool(selection.full)
     orbit = plan.with_base(root, base, selection.orbit_paths, full)
-    server = release_selection.station_linux(root, sorted(changed), base=base, graph=graph.conn,
+    server = release_selection.conn_server_linux(root, sorted(changed), base=base, graph=graph.conn,
                                              selection=selection)
     return orbit, selection, server
 

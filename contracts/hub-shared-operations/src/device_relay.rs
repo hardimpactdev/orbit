@@ -1,9 +1,14 @@
 //! The device relay a Mac serves on its WireGuard address, for simulators and emulators.
 //!
-//! The Hub issues one short-lived token per connection (`devices:node-token`). The client opens a WebSocket at
-//! `http://<node wireguard_ip>:3790/v1/devices` with the token as its bearer. Each text frame from the client is one
-//! [`Request`] and gets one [`Reply`], in order. The relay runs these operations only and forwards nothing else to the
-//! engine behind it. A connection's [`DeviceScope`] decides which requests it may send ([`Request::allowed_for`]).
+//! The Hub issues one short-lived token per connection (`devices:node-token`), sent as its bearer. The Mac serves two
+//! kinds of connection at `http://<node wireguard_ip>:3790`:
+//!
+//! - A WebSocket at [`PATH`]. Each text frame from the client is one [`Request`] and gets one [`Reply`], in order. A
+//!   connection's [`DeviceScope`] decides which requests it may send ([`Request::allowed_for`]).
+//! - One request or stream below [`VENDOR_PATH`], for people only: the engine's own video, events and input of one named
+//!   device. Input WebSockets and stream tuning need [`DeviceScope::Operate`].
+//!
+//! The relay forwards nothing else to the tools behind it.
 
 use serde::{Deserialize, Serialize};
 
@@ -11,8 +16,11 @@ use serde::{Deserialize, Serialize};
 /// range (3800-3999); the Hub never reserves it for an Instance, whatever range it is configured with.
 pub const PORT: u16 = 3790;
 
-/// The relay's only path.
+/// The path of the typed connection.
 pub const PATH: &str = "/v1/devices";
+
+/// Where the engine's streams start: `serve-sim` for iOS and `serve-emu` for Android. An `agent` token never opens one.
+pub const VENDOR_PATH: &str = "/api/device-hub/vendor";
 
 /// What a device token lets its holder do. Remote Control's `control` is no device scope and no device scope is
 /// Remote Control's, so neither token works for the other.
@@ -23,7 +31,7 @@ pub enum DeviceScope {
     Read,
     /// [`Self::Read`], and start and control devices.
     Operate,
-    /// [`Self::Operate`] for an agent in a vouched Instance. The Mac ends these connections alone when its
+    /// [`Self::Operate`] for an agent in a vouched Instance, except [`Request::Shutdown`]. The Mac ends these connections alone when its
     /// `devices_allow_agents` setting goes off.
     Agent,
 }
@@ -90,6 +98,14 @@ pub enum Request {
         /// The session to end.
         session_id: String,
     },
+    /// Power a running device off, for everyone who uses it. Answers [`Reply::Done`] once it stopped. People only.
+    Shutdown {
+        /// The [`Device::id`].
+        device_id: String,
+        /// The [`Device::name`] the caller means. An Android serial is only a port, which another virtual device can
+        /// have by now: that one is [`RelayError::DeviceNotFound`].
+        name: String,
+    },
 }
 
 impl Request {
@@ -97,10 +113,11 @@ impl Request {
     #[must_use]
     pub const fn allowed_for(&self, scope: DeviceScope) -> bool {
         match scope {
-            DeviceScope::Operate | DeviceScope::Agent => true,
+            DeviceScope::Operate => true,
+            DeviceScope::Agent => !matches!(self, Self::Shutdown { .. }),
             DeviceScope::Read => !matches!(
                 self,
-                Self::Action { .. } | Self::Session { start: true, .. }
+                Self::Action { .. } | Self::Session { start: true, .. } | Self::Shutdown { .. }
             ),
         }
     }
@@ -254,6 +271,16 @@ mod tests {
             assert!(refused.allowed_for(DeviceScope::Operate));
             assert!(refused.allowed_for(DeviceScope::Agent));
         }
+    }
+
+    #[test]
+    fn devices_only_people_who_operate_power_a_device_off() {
+        let off = request(json!({"op": "shutdown", "device_id": "a", "name": "A"}));
+        assert!(off.allowed_for(DeviceScope::Operate));
+        assert!(!off.allowed_for(DeviceScope::Read));
+        assert!(!off.allowed_for(DeviceScope::Agent));
+        let unnamed = json!({"op": "shutdown", "device_id": "a"});
+        assert!(serde_json::from_value::<Request>(unnamed).is_err());
     }
 
     #[test]

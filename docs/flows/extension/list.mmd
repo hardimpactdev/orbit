@@ -7,9 +7,9 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  %% deviation: plain orbit-hub label instead of Rust handler / PHP passthrough — plain Orbit naming
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: extension:list<br/>GET /api/v1/extensions
   %%> Request:
   %%> - `GET /api/v1/extensions`
@@ -22,7 +22,7 @@ sequenceDiagram
   else authenticated
     G->>D: Read enabled slugs<br/>extension_switches
     %%> What it does:
-    %%> - reads enabled slugs from `extension_switches` and pairs them with the Gateway's extension registry in registration order
+    %%> - reads enabled slugs from `extension_switches` and pairs them with the Hub's extension registry in registration order
     %%> Not included:
     %%> - no node contact, no Operation, no NATS order
     D-->>G: Enabled slugs

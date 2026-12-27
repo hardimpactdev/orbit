@@ -58,7 +58,7 @@ pub enum ReadStatus {
     RateLimited,
     /// The stored installation is suspended; GitHub was not asked.
     Suspended,
-    /// GitHub could not be reached, failed, or answered something the Gateway does not accept.
+    /// GitHub could not be reached, failed, or answered something the Hub does not accept.
     Unavailable,
 }
 

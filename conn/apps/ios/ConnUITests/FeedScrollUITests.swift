@@ -25,7 +25,7 @@ final class FeedScrollUITests: XCTestCase {
         evidence = env["CONN_FEED_EVIDENCE"].map { URL(fileURLWithPath: $0) }
         _ = try get("reset")
         app.launchEnvironment["CONN_TEST_APPEARANCE"] = env["CONN_PROOF_APPEARANCE"] ?? "dark"
-        app.launchEnvironment["CONN_TEST_TASK_GATEWAY"] = server
+        app.launchEnvironment["CONN_TEST_TASK_HUB"] = server
         app.launchEnvironment["CONN_FEED_PROBE"] = "1"
         app.launchEnvironment["CONN_SCROLL_TRACE"] = "1"
         if let traceFile = env["CONN_SCROLL_TRACE_FILE"] {

@@ -1,4 +1,4 @@
-//! The private, authenticated Unix socket between Commander and the CEF host.
+//! The private, authenticated Unix socket between Conn and the CEF host.
 //!
 //! - The socket lives in a directory of its own that must be a real directory (never a symlink)
 //!   owned by this user with exactly mode `0700` (no special bits). A directory that is not is

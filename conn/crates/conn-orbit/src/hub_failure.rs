@@ -2,7 +2,7 @@
 //! show, and whether a session the device saved may stand in for the Hub's confirmation.
 //!
 //! [`OrbitFleetClient::resolve_environment_connect_for`](crate::OrbitFleetClient::resolve_environment_connect_for)
-//! returns a [`ProfileError`]. Clients used to fold every such error into "the Gateway is
+//! returns a [`ProfileError`]. Clients used to fold every such error into "the Hub is
 //! unreachable", so a Hub that answered a TLS error, a `5xx`, a hold that ran out of time or an
 //! explicit refusal all read the same. [`HubFailure::of`] keeps them apart:
 //!
@@ -21,17 +21,17 @@ use crate::profile::ProfileError;
 pub enum HubFailure {
     /// No answer: no route, a refused connection, a name that did not resolve, or a timeout.
     Unreachable,
-    /// The TLS handshake with the Gateway failed, or the platform did not trust its certificate.
+    /// The TLS handshake with the Hub failed, or the platform did not trust its certificate.
     Certificate,
     /// The Hub is still holding or preparing the session: a hold that ran out of time, a pending
     /// or unavailable session, a failed or cancelled hold Operation.
     Held,
-    /// The Gateway answered with a server error (`5xx`).
+    /// The Hub answered with a server error (`5xx`).
     Server {
         /// The HTTP status.
         status: u16,
     },
-    /// The Gateway answered something this contract does not describe, or a held session that
+    /// The Hub answered something this contract does not describe, or a held session that
     /// is not usable (bad URL, expiry, shape).
     InvalidResponse,
     /// `403 peer.identity_unknown`: this device is not an active Orbit Node.
@@ -40,7 +40,7 @@ pub enum HubFailure {
     AccessDenied,
     /// `404`: the Hub does not know the environment.
     NotFound,
-    /// Another refusal: a `4xx`, a disabled extension, an unsupported Gateway, or a session the
+    /// Another refusal: a `4xx`, a disabled extension, an unsupported Hub, or a session the
     /// Hub confirmed for another environment.
     Refused {
         /// The HTTP status, `0` when there was none.
@@ -64,7 +64,7 @@ impl HubFailure {
             ProfileError::VersionConflict
             | ProfileError::PreviewOnlyRoute
             | ProfileError::Unsupported => Self::Refused { status: 0 },
-            ProfileError::Gateway { code, status, .. } => classify_gateway(*status, code),
+            ProfileError::Hub { code, status, .. } => classify_hub(*status, code),
         }
     }
 
@@ -89,7 +89,7 @@ impl HubFailure {
     }
 }
 
-fn classify_gateway(status: u16, code: &str) -> HubFailure {
+fn classify_hub(status: u16, code: &str) -> HubFailure {
     match (status, code) {
         (403, "peer.identity_unknown") => HubFailure::NotANode,
         (401 | 403, _) => HubFailure::AccessDenied,
@@ -140,8 +140,8 @@ fn is_certificate_error(message: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn gateway(status: u16, code: &str) -> ProfileError {
-        ProfileError::Gateway {
+    fn hub(status: u16, code: &str) -> ProfileError {
+        ProfileError::Hub {
             code: code.to_owned(),
             message: "message".to_owned(),
             status,
@@ -161,24 +161,21 @@ mod tests {
                 ),
                 HubFailure::Certificate,
             ),
-            (gateway(504, "conn.session_timeout"), HubFailure::Held),
-            (gateway(409, "conn.session_pending"), HubFailure::Held),
+            (hub(504, "conn.session_timeout"), HubFailure::Held),
+            (hub(409, "conn.session_pending"), HubFailure::Held),
+            (hub(409, "conn.environment_unavailable"), HubFailure::Held),
+            (hub(0, "conn.session_hold_failed"), HubFailure::Held),
             (
-                gateway(409, "conn.environment_unavailable"),
-                HubFailure::Held,
-            ),
-            (gateway(0, "conn.session_hold_failed"), HubFailure::Held),
-            (
-                gateway(502, "conn.session_failed"),
+                hub(502, "conn.session_failed"),
                 HubFailure::Server { status: 502 },
             ),
-            (gateway(503, "http.503"), HubFailure::Server { status: 503 }),
+            (hub(503, "http.503"), HubFailure::Server { status: 503 }),
             (
-                gateway(200, "conn.session_malformed"),
+                hub(200, "conn.session_malformed"),
                 HubFailure::InvalidResponse,
             ),
             (
-                gateway(200, "conn.session_expired"),
+                hub(200, "conn.session_expired"),
                 HubFailure::InvalidResponse,
             ),
             (
@@ -198,38 +195,23 @@ mod tests {
     #[test]
     fn refusals_never_let_a_saved_session_stand_in() {
         for (error, expected) in [
-            (gateway(403, "peer.identity_unknown"), HubFailure::NotANode),
+            (hub(403, "peer.identity_unknown"), HubFailure::NotANode),
+            (hub(403, "node_access.required"), HubFailure::AccessDenied),
+            (hub(401, "auth.required"), HubFailure::AccessDenied),
+            // A denial whose body never arrived keeps its status (`hub::read_answer`).
+            (hub(403, "gateway.request_failed"), HubFailure::AccessDenied),
+            (hub(404, "gateway.request_failed"), HubFailure::NotFound),
+            (hub(403, "conn.session_malformed"), HubFailure::AccessDenied),
+            (hub(404, "conn.environment_not_found"), HubFailure::NotFound),
             (
-                gateway(403, "node_access.required"),
-                HubFailure::AccessDenied,
-            ),
-            (gateway(401, "auth.required"), HubFailure::AccessDenied),
-            // A denial whose body never arrived keeps its status (`gateway::read_answer`).
-            (
-                gateway(403, "gateway.request_failed"),
-                HubFailure::AccessDenied,
-            ),
-            (gateway(404, "gateway.request_failed"), HubFailure::NotFound),
-            (
-                gateway(403, "conn.session_malformed"),
-                HubFailure::AccessDenied,
-            ),
-            (
-                gateway(404, "conn.environment_not_found"),
-                HubFailure::NotFound,
-            ),
-            (
-                gateway(409, "extension.disabled"),
+                hub(409, "extension.disabled"),
                 HubFailure::Refused { status: 409 },
             ),
             (
-                gateway(200, "conn.session_mismatch"),
+                hub(200, "conn.session_mismatch"),
                 HubFailure::Refused { status: 200 },
             ),
-            (
-                gateway(422, "http.422"),
-                HubFailure::Refused { status: 422 },
-            ),
+            (hub(422, "http.422"), HubFailure::Refused { status: 422 }),
             (ProfileError::Unsupported, HubFailure::Refused { status: 0 }),
         ] {
             let failure = HubFailure::of(&error);

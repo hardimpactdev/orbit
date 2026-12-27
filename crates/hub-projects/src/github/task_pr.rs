@@ -1,4 +1,4 @@
-//! Task pull requests on branches published through the Gateway's GitHub App.
+//! Task pull requests on branches published through the Hub's GitHub App.
 
 use orbit_extension::{
     HostResult, PublishedPullRequest, Refusal, ReviewedPullRequest, TaskPullRequest,

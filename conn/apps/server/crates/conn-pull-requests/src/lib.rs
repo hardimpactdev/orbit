@@ -144,12 +144,12 @@ struct ReadKey {
     revision: Option<String>,
 }
 
-/// T3's `DIFF_CACHE_CAPACITY`.
+/// Upstream's `DIFF_CACHE_CAPACITY`.
 const DIFF_CACHE_CAPACITY: usize = 128;
-/// T3's `DIFF_CACHE_PATCH_BUDGET_BYTES`, counted as UTF-16 bytes there.
+/// Upstream's `DIFF_CACHE_PATCH_BUDGET_BYTES`, counted as UTF-16 bytes there.
 const DIFF_PATCH_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
-/// T3's diff cache weighs an entry by its patch's UTF-16 bytes. Twice the UTF-8 length is
+/// Upstream's diff cache weighs an entry by its patch's UTF-16 bytes. Twice the UTF-8 length is
 /// the same for ASCII patches and never less otherwise.
 fn patch_weight(result: &Result<Value, Failure>) -> usize {
     result
@@ -173,7 +173,7 @@ pub struct Panel {
     state_dir: Option<PathBuf>,
     laravel_app: Option<conn_app_db::AppHandle>,
     cache: TtlCache<ReadKey, Result<Value, Failure>>,
-    /// T3's `diffCache`: its own capacity and patch budget, apart from the other reads.
+    /// Upstream's `diffCache`: its own capacity and patch budget, apart from the other reads.
     diffs: TtlCache<ReadKey, Result<Value, Failure>>,
     identities: TtlCache<u64, Result<Value, Error>>,
     endpoints: Endpoints,
@@ -239,7 +239,7 @@ impl create::Drafts for PanelDrafts<'_> {
             .map_err(|f| failure_message(&f))
     }
 }
-/// A panel failure's `message`, as T3's error classes word it.
+/// A panel failure's `message`, as upstream's error classes word it.
 fn failure_message(failure: &Failure) -> String {
     let (Failure::Fail(error) | Failure::Die(error)) = failure;
     match error.get("_tag").and_then(Value::as_str) {
@@ -345,7 +345,7 @@ impl Panel {
     }
 
     /// The merge rule of worktree cleanup reads a branch's pull request fresh from GitHub, as
-    /// T3's cleanup calls `branchPullRequest` with `refresh`.
+    /// Upstream's cleanup calls `branchPullRequest` with `refresh`.
     pub async fn branch_pull_request(
         &self,
         project_id: &str,
@@ -785,7 +785,7 @@ impl Panel {
         }
         result
     }
-    /// `runAction` (`PullRequestService.runAction`): T3's refusals, the viewer's permission,
+    /// `runAction` (`PullRequestService.runAction`): upstream's refusals, the viewer's permission,
     /// the head pin, then the host action.
     async fn run_action(
         &self,
@@ -931,7 +931,7 @@ impl Panel {
     }
     /// `createPullRequest`: opens a PR from the checkout's pushed branch, or finds the open
     /// one; a draft goes through this panel's own `summary` and `runAction`. Failures are
-    /// `PullRequestForgeError`s worded as T3's `GitManager` words them.
+    /// `PullRequestForgeError`s worded as upstream's `GitManager` words them.
     async fn create_pull_request(self: &Arc<Self>, input: &Value) -> Result<Value, Failure> {
         let cwd = PathBuf::from(text(input, "cwd"));
         let settings = self.settings();
@@ -1258,7 +1258,7 @@ impl Panel {
             ..ReadKey::default()
         }
     }
-    /// An uncached host detail read, as T3 routes the guide's reads through PR detail.
+    /// An uncached host detail read, as upstream routes the guide's reads through PR detail.
     async fn fresh_detail(&self, client: &Client, lookup: &Lookup) -> Result<Value, Failure> {
         client
             .detail(lookup)
@@ -1275,7 +1275,7 @@ impl Panel {
         if method == "diff" {
             return self.read_diff(input, pull_request, &client, &lookup).await;
         }
-        // T3 reads unpinned contents uncached, so expansion matches the head the diff shows.
+        // Upstream reads unpinned contents uncached, so expansion matches the head the diff shows.
         if method == "diffFileContents" && input.get("commit").is_none_or(Value::is_null) {
             return self
                 .load_read(method, input, &project, &client, &lookup)

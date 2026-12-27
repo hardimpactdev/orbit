@@ -8,12 +8,12 @@ description: "List configured model token prices."
 List configured per-model input, output, and cache token prices used to calculate task agent costs.
 
 ```bash
-curl -s "$GATEWAY/api/v1/model-prices"
+curl -s "$HUB/api/v1/model-prices"
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `model-price-list` when `tasks` is enabled.
 
@@ -21,5 +21,5 @@ curl -s "$GATEWAY/api/v1/model-prices"
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |

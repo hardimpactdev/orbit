@@ -3,7 +3,7 @@
 //! - [`FfiBriefProposal`] is a typed copy of the validated [`OrbitTaskBriefProposal`] the thread holds, with Hub's
 //!   rendered Markdown brief. It reaches Swift as [`crate::FfiFeedDetail::BriefProposal`], never as a task: it has
 //!   no task id, no task link and no Hub status.
-//! - [`brief_proposal_revalidate`] checks an edit with the same contract Station uses
+//! - [`brief_proposal_revalidate`] checks an edit with the same contract Conn Server uses
 //!   ([`OrbitTaskBriefProposal::parse`] through [`conn_state::brief_proposal_edit::revalidate`]), recomputes
 //!   `readiness` and renders the preview. Swift holds no contract rule of its own.
 //! - The confirmed identity, `base_ref`, full `base_commit`, deliverables and subtasks always come from the

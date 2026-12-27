@@ -937,7 +937,7 @@ void uniffi_conn_ffi_fn_free_orbitcore(uint64_t handle, RustCallStatus *_Nonnull
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_CONSTRUCTOR_ORBITCORE_NEW
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_CONSTRUCTOR_ORBITCORE_NEW
-uint64_t uniffi_conn_ffi_fn_constructor_orbitcore_new(RustBuffer gateway_url, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_conn_ffi_fn_constructor_orbitcore_new(RustBuffer hub_url, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_RESOLVE_AGENT_LINK
@@ -1242,7 +1242,7 @@ void uniffi_conn_ffi_fn_free_connsession(uint64_t handle, RustCallStatus *_Nonnu
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_CONSTRUCTOR_CONNSESSION_NEW
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_CONSTRUCTOR_CONNSESSION_NEW
-uint64_t uniffi_conn_ffi_fn_constructor_connsession_new(RustBuffer gateway_url, RustBuffer cache_directory, uint64_t listener, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_conn_ffi_fn_constructor_connsession_new(RustBuffer hub_url, RustBuffer cache_directory, uint64_t listener, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_ACTIVE_REMOTE_CHILD_ENVIRONMENTS

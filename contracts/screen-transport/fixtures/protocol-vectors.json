@@ -186,6 +186,10 @@
       "json": {"type": "hello", "protocol_version": 1, "tcc": {"screen_capture": true, "accessibility": true, "post_events": true}, "screen_locked": false, "secure_input": false, "control_granted": true, "display": {"display_id": 1, "logical_width": 1440, "logical_height": 900, "pixel_width": 2880, "pixel_height": 1800, "scale": 2.0}, "raw_input": true, "pause": true}
     },
     {
+      "name": "hello_again_after_a_lock",
+      "json": {"type": "hello", "protocol_version": 1, "tcc": {"screen_capture": true, "accessibility": true, "post_events": true}, "screen_locked": true, "secure_input": false, "control_granted": true, "display": {"display_id": 1, "logical_width": 1440, "logical_height": 900, "pixel_width": 2880, "pixel_height": 1800, "scale": 2.0}, "raw_input": true, "pause": true}
+    },
+    {
       "name": "hello_locked_without_display",
       "json": {"type": "hello", "protocol_version": 1, "tcc": {"screen_capture": false, "accessibility": true, "post_events": false}, "screen_locked": true, "secure_input": true, "control_granted": false, "display": null, "raw_input": true, "pause": true}
     },

@@ -332,7 +332,7 @@ impl DatabasePanel {
 
     /// Whether this panel has work an app restart would lose or cut off: a query still running,
     /// SQL in the editor the store has not taken, a store whose last write failed, or an
-    /// accepted query still waiting for its thread. Commander's idle-gated auto-reload waits
+    /// accepted query still waiting for its thread. Conn's idle-gated auto-reload waits
     /// while this holds.
     #[must_use]
     pub fn has_active_or_unsaved_query(&self) -> bool {

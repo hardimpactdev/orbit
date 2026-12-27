@@ -179,7 +179,7 @@ export const document = {
             "description": "The refusal. Branch on its `code`."
           }
         },
-        "description": "The Gateway's error body, `{\"error\": {...}}`."
+        "description": "The Hub's error body, `{\"error\": {...}}`."
       },
       "Operation": {
         "type": "object",
@@ -284,7 +284,7 @@ export const document = {
             }
           }
         },
-        "description": "An Operation as the Gateway shows it, with its redacted public input."
+        "description": "An Operation as the Hub shows it, with its redacted public input."
       },
       "OperationEnvelope": {
         "type": "object",

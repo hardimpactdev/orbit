@@ -64,7 +64,7 @@ fn empty_list(is_repo: bool) -> VcsListRefsResult {
     }
 }
 
-/// The metadata folder from `rev-parse --git-common-dir`, as T3's `readGitCommonDir`: `None`
+/// The metadata folder from `rev-parse --git-common-dir`, as upstream's `readGitCommonDir`: `None`
 /// outside a repository, and any other failed probe fails the listing.
 fn common_dir(cwd: &Path, probe: Result<String, ProcessError>) -> VcsResult<Option<PathBuf>> {
     match probe {
@@ -584,7 +584,7 @@ pub async fn init(input: VcsInitInput) -> VcsResult<()> {
 mod tests {
     use super::*;
 
-    /// T3 "does not retry a failed fetch if another operation moved branch/HEAD", plus a
+    /// Upstream "does not retry a failed fetch if another operation moved branch/HEAD", plus a
     /// retargeted upstream.
     #[tokio::test]
     async fn retry_needs_the_same_branch_head_and_upstream() {
@@ -635,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn ref_lock_failures_match_t3() {
+    fn ref_lock_failures_match_upstream() {
         for stderr in [
             "error: cannot lock ref 'refs/remotes/origin/other': Unable to create '/r/.git/refs/remotes/origin/other.lock': File exists.",
             "fatal: Unable to create '/r/.git/refs/remotes/origin/main.lock': File exists.",
@@ -654,7 +654,7 @@ mod tests {
         }
     }
 
-    /// T3's `readGitCommonDir`: only "not a repository" means no metadata folder; any other
+    /// Upstream's `readGitCommonDir`: only "not a repository" means no metadata folder; any other
     /// failed probe fails the listing instead of turning the metadata-folder check off.
     #[test]
     fn a_failed_common_dir_probe_fails_the_listing() {

@@ -1,6 +1,6 @@
 //! The frozen cross-version preamble: `HELLO` and `SHUTDOWN`.
 //!
-//! Never change these types or their encoding. Every Commander and every host, of any protocol
+//! Never change these types or their encoding. Every Conn and every host, of any protocol
 //! version, must decode them, so that a mismatch ends in a clear `SHUTDOWN` rather than a decode
 //! error. `tests/schema_fingerprint.rs` pins their source separately from the versioned schema.
 

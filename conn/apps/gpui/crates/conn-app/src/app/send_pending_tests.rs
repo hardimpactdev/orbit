@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use super::reconnect_tests::{OPEN, shell_snapshot, thread_snapshot};
 use super::send_pending::SLOW_SEND_AFTER;
 use crate::chat::SendDispatch;
@@ -216,9 +216,9 @@ fn spawn_fake_server() -> FakeServer {
 /// Pumps the app until `done` holds, or fails after a while.
 fn pump_until(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     what: &str,
-    mut done: impl FnMut(&ConnApp, &FakeServer, &gpui_kit::App) -> bool,
+    mut done: impl FnMut(&ConnMacApp, &FakeServer, &gpui_kit::App) -> bool,
     server: &FakeServer,
 ) {
     for _ in 0..1000 {
@@ -243,7 +243,7 @@ fn settle(cx: &mut TestAppContext) {
 }
 
 /// The app, connected to `server` with [`OPEN`] selected.
-fn open_app(cx: &mut TestAppContext, server: &FakeServer) -> (AnyWindowHandle, Entity<ConnApp>) {
+fn open_app(cx: &mut TestAppContext, server: &FakeServer) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     cx.executor().allow_parking();
     let (window, app) = mount_app_with_server(
         cx,
@@ -281,7 +281,7 @@ fn open_app(cx: &mut TestAppContext, server: &FakeServer) -> (AnyWindowHandle, E
 fn send(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     text: &str,
     attachments: Vec<ChatAttachment>,
 ) {
@@ -300,15 +300,15 @@ fn send(
     .expect("the window");
 }
 
-fn pending_rows(app: &ConnApp, cx: &gpui_kit::App) -> Vec<crate::chat::PendingSendRow> {
+fn pending_rows(app: &ConnMacApp, cx: &gpui_kit::App) -> Vec<crate::chat::PendingSendRow> {
     app.chat.read(cx).pending_sends_for_test()
 }
 
-fn error(app: &ConnApp, cx: &gpui_kit::App) -> Option<String> {
+fn error(app: &ConnMacApp, cx: &gpui_kit::App) -> Option<String> {
     app.chat.read(cx).error_for_test()
 }
 
-fn draft_text(app: &ConnApp, cx: &gpui_kit::App) -> String {
+fn draft_text(app: &ConnMacApp, cx: &gpui_kit::App) -> String {
     app.chat
         .read(cx)
         .composer_for_test()
@@ -317,14 +317,14 @@ fn draft_text(app: &ConnApp, cx: &gpui_kit::App) -> String {
 }
 
 /// Keeps the app's outbox in `dir`, as the app keeps it in its support folder.
-fn use_outbox(cx: &mut TestAppContext, app: &Entity<ConnApp>, dir: &tempfile::TempDir) {
+fn use_outbox(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, dir: &tempfile::TempDir) {
     let path = dir.path().join("threads.sqlite3");
     cx.update(|cx| app.update(cx, |app, _| app.sends.set_path(Some(path))));
 }
 
 /// The app process ends and starts again on the same device: the outbox is read afresh from the
 /// file, and what the old process was sending goes again with its ids.
-fn restart_outbox(cx: &mut TestAppContext, app: &Entity<ConnApp>, dir: &tempfile::TempDir) {
+fn restart_outbox(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, dir: &tempfile::TempDir) {
     let path = dir.path().join("threads.sqlite3");
     let old = cx.update(|cx| {
         app.update(cx, |app, _| {
@@ -342,7 +342,7 @@ fn restart_outbox(cx: &mut TestAppContext, app: &Entity<ConnApp>, dir: &tempfile
 fn send_with(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     text: &str,
     dispatch: SendDispatch,
 ) {
@@ -355,16 +355,16 @@ fn send_with(
     .expect("the window");
 }
 
-fn entries(app: &ConnApp) -> Vec<conn_cache::OutboxEntry> {
+fn entries(app: &ConnMacApp) -> Vec<conn_cache::OutboxEntry> {
     app.sends.entries_for_test()
 }
 
-fn entry_texts(app: &ConnApp) -> Vec<String> {
+fn entry_texts(app: &ConnMacApp) -> Vec<String> {
     entries(app).into_iter().map(|e| e.text).collect()
 }
 
 /// The thread's own row for `message_id` arrives, as the subscription would deliver it.
-fn show_in_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>, message_id: &str) {
+fn show_in_thread(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, message_id: &str) {
     let id = format!("turn-item:{message_id}");
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -386,7 +386,7 @@ fn show_in_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>, message_id: &s
     });
 }
 
-fn go_offline(cx: &mut TestAppContext, app: &Entity<ConnApp>, server: &FakeServer) {
+fn go_offline(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, server: &FakeServer) {
     server.go_down();
     pump_until(
         cx,

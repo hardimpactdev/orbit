@@ -2,10 +2,10 @@
 //! chart, with Swamp replaced by NATS; ported from `gw:families/instance/transfer.rs`'s step order).
 //!
 //! 1. `instance.transfer_export` on the source: the container stops and its export is staged there, immutable. The
-//!    Gateway signs a ticket for exactly that export and has the source offer it (`bulk.offer`, [`crate::bulk`]).
+//!    Hub signs a ticket for exactly that export and has the source offer it (`bulk.offer`, [`crate::bulk`]).
 //!    `bulk.fetch` has the destination read it from the source, resuming at its last
 //!    checkpoint; then `bulk.release` drops the source's copy, before the import needs room for the container. The
-//!    bytes never pass through the Gateway.
+//!    bytes never pass through the Hub.
 //! 2. `instance.transfer_import` on the destination: the export it holds becomes a started container.
 //! 3. `instance.connection_environment` on the destination: re-renders `.env` and network access (ACL and `/etc/hosts`)
 //!    for the destination node (`php:NativeInstanceTransferIntent.php:33-52`).
@@ -15,7 +15,7 @@
 //! 6. After cutover: `route.caddy_converge` on the destination, then on the source, the cluster routing, the Conn
 //!    revocations and publication on the destination, then `instance.destroy` on the source.
 //!
-//! A failure before cutover moves nothing: the Gateway deletes the destination's container when the import made one and
+//! A failure before cutover moves nothing: the Hub deletes the destination's container when the import made one and
 //! runs `instance.transfer_restore` on the source, which wakes or starts the container again through the node's power
 //! path; then it waits until it serves, renders stale Process units again, and records the Instance `awake`.
 //!
@@ -61,7 +61,7 @@
 //! The Conn ports stay held (`conn_port_reservations`) until the transfer settles: the destination's from admission
 //! until cutover, the source's from cutover until its old container is gone or the rollback finished. Every forward
 //! step, the rollback start, and every rollback step are recorded in `operation_steps` with distinct step keys
-//! (`forward.*`, `rollback.*`), so a Gateway restart mid-rollback always finishes the rollback and a restart after
+//! (`forward.*`, `rollback.*`), so a Hub restart mid-rollback always finishes the rollback and a restart after
 //! cutover always goes forward.
 //!
 //! Every step key and order step goes through the job's step scope ([`super::in_step_scope`]): an `app-dev` role
@@ -160,7 +160,7 @@ pub struct Production {
     pub commit: String,
     pub artifact: String,
     /// The `worker_node` a split production Instance keeps: only its web release moves. None for a single-node one,
-    /// and for an Operation an earlier Gateway release recorded.
+    /// and for an Operation an earlier Hub release recorded.
     pub worker_node: Option<String>,
 }
 
@@ -313,7 +313,7 @@ fn attempt_step(step: &str, attempt: u32) -> String {
 }
 
 /// Whether the records moved to the destination: the point of no return. `STEP_MOVE_INSTANCE` alone marks a transfer an
-/// earlier Gateway release ran, which recorded no `STEP_CUTOVER`.
+/// earlier Hub release ran, which recorded no `STEP_CUTOVER`.
 async fn cut_over() -> Result<bool, String> {
     Ok(load_step(STEP_CUTOVER).await?.is_some() || load_step(STEP_MOVE_INSTANCE).await?.is_some())
 }

@@ -21,7 +21,7 @@ use conn_app_db::{AppHandle, models::SecretRequest};
 
 use crate::clock::Clock;
 
-/// T3 expires saved answers and shell files after 24 hours.
+/// Upstream expires saved answers and shell files after 24 hours.
 pub const TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// Bounds simultaneous waits and retained entries without keeping answers in memory.
 const MAX_REQUESTS: usize = 64;

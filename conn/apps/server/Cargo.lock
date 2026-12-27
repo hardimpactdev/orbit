@@ -672,16 +672,13 @@ dependencies = [
 name = "conn-devices"
 version = "0.7.7"
 dependencies = [
+ "conn-hub-api",
  "conn-support",
  "http-body-util",
  "hyper",
  "hyper-util",
- "nix 0.32.0",
- "regex-automata",
- "rustix",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
 ]
 

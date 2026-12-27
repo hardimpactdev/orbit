@@ -242,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn os_upgrade_protects_core_deb_pins_without_gateway_tools() {
+    fn os_upgrade_protects_core_deb_pins_without_hub_tools() {
         let dir = tempfile::tempdir().unwrap();
         let preferences = dir.path().join("preferences");
         let input = AptUpgrade {

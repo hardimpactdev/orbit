@@ -14,13 +14,13 @@ use conn_mcp::{AnnotationsPort, PanelsPort, ScheduledTasksPort, SecretsPort, Tes
 pub struct ServerFeatures {
     /// The browser: preview tabs and the HTML preview.
     pub preview: Option<conn_preview::tabs::Preview>,
-    /// Device hosts; without them the device methods and tools answer that device access is off.
+    /// The devices of the Macs agents may use; without it, no thread gets the device tools.
     pub devices: Option<conn_devices::Devices>,
     /// Scheduled tasks; without it the scheduled task methods and tools are not served.
     pub scheduled_tasks: Option<crate::services::scheduled::ScheduledTasks>,
     /// Annotations; without it the annotation methods and tools are not served.
     pub annotations: Option<crate::services::annotations::Annotations>,
-    /// Owner deliveries also reach Stations without an Instance or managed checkout.
+    /// Owner deliveries also reach Conn Servers without an Instance or managed checkout.
     pub annotation_delivery: Option<crate::orbit_link::HubAnnotationClient>,
     /// Shared by `secrets.answerRequest` and the agent secret tools.
     pub secrets: Option<crate::services::secrets::SecretRequests>,

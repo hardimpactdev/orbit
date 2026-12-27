@@ -20,7 +20,7 @@ use crate::{
 // CodexBar rejects snapshots after three minutes. Leave room for collection.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(120);
 
-/// One worker per Gateway application.
+/// One worker per Hub application.
 #[derive(Default)]
 pub(crate) struct Collector {
     worker: Mutex<Option<Worker>>,

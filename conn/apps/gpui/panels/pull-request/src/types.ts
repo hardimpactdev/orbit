@@ -2,7 +2,7 @@ export interface ConnPanelBridgeConfig {
   url: string;
   token: string;
   /**
-   * How the panel reaches its host. `loopback` (default) is the Mac Station bridge at `url` with
+   * How the panel reaches its host. `loopback` (default) is the Mac Conn Server bridge at `url` with
    * `token`: `/conn/rpc`, `/api/send`, `/conn/host-action` and `/conn/events`. `webkit` is the
    * iPhone `window.webkit.messageHandlers.connPanel` handler, which relays only Hub `api.send`
    * requests; it has no URL and no token, and nothing is injected into the page.
@@ -48,7 +48,7 @@ export interface ConnPanelContext {
   /** An opaque key for the owner's panels. Never parse it: it is not an environment id. */
   ownerKey: string;
   /**
-   * The Station environment that owns the panel (Mac `WebPanelContext.environmentId`). A host
+   * The Conn Server environment that owns the panel (Mac `WebPanelContext.environmentId`). A host
    * that sends it declares the native Code handoff; `null` or absent means it must not be sent.
    */
   environmentId?: string | null;

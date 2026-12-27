@@ -1,4 +1,4 @@
-//! Which macOS Tool managers install an exact pinned version. The Gateway refuses a pin for any other macOS manager at
+//! Which macOS Tool managers install an exact pinned version. The Hub refuses a pin for any other macOS manager at
 //! admission, and the macOS agent installs `<package>@<version>` for these.
 
 /// A Tool a Mac with Simulators on needs.

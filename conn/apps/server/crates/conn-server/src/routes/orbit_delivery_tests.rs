@@ -422,7 +422,7 @@ async fn deliver_route_hub_down_is_hub_unavailable() {
 }
 
 #[tokio::test]
-async fn deliver_route_host_station_without_instance_facts_posts() {
+async fn deliver_route_host_conn_server_without_instance_facts_posts() {
     let rig = Rig::new().await;
     assert!(rig.state.descriptor.borrow()["orbitInstance"].is_null());
     rig.row.lock().unwrap()["capture"] = json!({"app_bundle_id":"org.example.App"});

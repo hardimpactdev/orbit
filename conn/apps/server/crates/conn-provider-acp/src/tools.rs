@@ -1,4 +1,4 @@
-//! Tool calls: the state T3 keeps per call (`makeToolCallState`, `mergeToolCallState` in
+//! Tool calls: the state upstream keeps per call (`makeToolCallState`, `mergeToolCallState` in
 //! `runtimeModel.ts`), when an update is worth an event (`decideToolCallUpdateEmission`), and
 //! the turn item a call becomes (`emitTool` in `adapter.ts`), with the titles of
 //! `deriveToolActivityPresentation` (`packages/shared/src/toolActivity.ts`).
@@ -873,7 +873,7 @@ fn search_label(data: &Value) -> Option<String> {
             .rfind(|p| !p.is_empty() && *p != ".")
             .map(str::to_owned)
     });
-    // Same order as T3's `formatSearchToolLabel`: query+target, glob+target, glob, query, target.
+    // Same order as upstream's `formatSearchToolLabel`: query+target, glob+target, glob, query, target.
     match (query, glob, target) {
         (Some(q), _, Some(t)) => Some(format!("Searched {q} in {t}")),
         (None, Some(g), Some(t)) => Some(format!("Searched files {g} in {t}")),
@@ -1182,7 +1182,7 @@ pub(crate) fn project_turn_item(tool: &ToolState, status: &str, mut base: Value)
             f
         }
         _ => {
-            // A Conn MCP call goes by `<server>.<tool>`, as T3's MCP projection names it, so
+            // A Conn MCP call goes by `<server>.<tool>`, as upstream's MCP projection names it, so
             // its `sentMessage`, page and recording id are read; its title stays.
             let (tool_name, input) = match conn_mcp_call(tool) {
                 Some((name, input)) => (Some(format!("conn.{name}")), input),
@@ -1305,9 +1305,9 @@ mod search_label_tests {
     use super::search_label;
     use serde_json::json;
 
-    /// T3's `formatSearchToolLabel` order: query+target, glob+target, glob, query, target.
+    /// Upstream's `formatSearchToolLabel` order: query+target, glob+target, glob, query, target.
     #[test]
-    fn matches_t3_order() {
+    fn matches_upstream_order() {
         let label = |input| search_label(&json!({ "rawInput": input }));
         assert_eq!(
             label(json!({"pattern": "TODO", "glob": "*.rs"})).as_deref(),

@@ -155,7 +155,7 @@ pub(super) fn swap_running(node: &Node) -> bool {
 /// path while keeping `current -> live` stable for the LaunchDaemon plist.
 pub(super) const ACTIVATION_MODE: runtime::ActivationMode = runtime::ActivationMode::FixedLive;
 
-/// Requires a valid Apple Developer ID Application signature matching the Darwin Technician
+/// Requires a valid Apple Developer ID Application signature matching the Darwin Agent
 /// signing policy on the unpacked binary before it is built into the runtime folder.
 pub(super) fn verify_binary(binary: &Path) -> Result<(), ToolError> {
     super::macos_signature::verify_binary(binary)
@@ -1423,7 +1423,7 @@ impl Host for LaunchdHost {
             } else {
                 tracing::info!(
                     unit,
-                    "updated Technician LaunchDaemon plist, reloading via bootout and bootstrap"
+                    "updated Orbit Agent LaunchDaemon plist, reloading via bootout and bootstrap"
                 );
             }
         }

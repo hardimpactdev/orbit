@@ -2,7 +2,7 @@
 //!
 //! `instance.create` pins the forward on the VM (`--forward <host_port>:3773`), and the VM cannot be asked for it
 //! again, so the agent records the reservation beside its state: one small file per Instance. The relay reads it to
-//! reach the guest at `127.0.0.1:<host_port>`. The file also names the private address the Gateway advertised for the
+//! reach the guest at `127.0.0.1:<host_port>`. The file also names the private address the Hub advertised for the
 //! Instance's Conn Server and the environment id the guest answered, so a restarted agent publishes the route again
 //! only to the server it checked (see [`super::route`]). A clone created with Remote Control also records the host port
 //! that forwards to the guest's Remote Control (`--forward <port>:3780`) on a fourth line; a clone created before that

@@ -8,7 +8,7 @@
 use conn_desktop::orbit::projects::{OrbitProjectIcon, ProjectIconWriteError, ProjectIconWritten};
 use gpui_kit::Context;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::sidebar::project_icon_editor::{IconEditorStatus, ProjectIconEditor};
 
 /// The answer to one icon write, with what it was started under.
@@ -18,7 +18,7 @@ pub(crate) struct ProjectIconSaved {
     result: Result<ProjectIconWritten, ProjectIconWriteError>,
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Opens the icon editor on Hub Project `project_id`, closing the filter menu. An editor
     /// opened on cached identity reads the Hub first; it saves only against a live revision.
     pub(crate) fn open_project_icon_editor(&mut self, project_id: i64, cx: &mut Context<'_, Self>) {
@@ -91,7 +91,7 @@ impl ConnApp {
                 .await
         };
         if cfg!(test) {
-            // The scripted Gateway answers at once; tests see the whole round trip in one call.
+            // The scripted Hub answers at once; tests see the whole round trip in one call.
             let result = futures::executor::block_on(write);
             self.finish_project_icon_save(
                 ProjectIconSaved {
@@ -106,7 +106,7 @@ impl ConnApp {
         cx.spawn(async move |this, cx| {
             let result = match crate::live::RT.spawn(write).await {
                 Ok(result) => result,
-                Err(err) => Err(ProjectIconWriteError::Gateway(
+                Err(err) => Err(ProjectIconWriteError::Hub(
                     conn_desktop::orbit::ProfileError::Unreachable(err.to_string()),
                 )),
             };
@@ -179,7 +179,7 @@ impl ConnApp {
     }
 
     /// Reads the Hub's snapshot for the editor. Tests read it through the installed scripted
-    /// Gateway at once.
+    /// Hub at once.
     fn read_project_sync_for_icon(&mut self, cx: &mut Context<'_, Self>) {
         if cfg!(test) {
             if let Some(reader) = self.orbit.project_sync.reader() {

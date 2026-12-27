@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools · reviewer
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>brief versions · verdicts
   opt read the brief first
     C->>G: task:show<br/>GET /api/v1/tasks/{task}
@@ -22,7 +22,7 @@ sequenceDiagram
   %%> - MCP: `tools/call` `task-brief-review` with `{ "task": <id>, "version": n, ... }`
   Note over G: Authenticate and check the verdict<br/>switch · body · top-level task
   %%> Checks:
-  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
+  %%> - WireGuard peer identity and Hub access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
   %%> - Supply version from 1, verdict approved or changes_requested and a reviewer name of 1 to 200 characters. System names are reserved. Findings are required for changes_requested and limited to 8000 characters. Unknown fields fail with 422 validation_failed.
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.not_a_task`): its subtasks are part of its brief
   alt refused

@@ -1,5 +1,5 @@
 //! The shell's half of a bridged panel's `/conn/*` surface. The persistent panel service serves
-//! the endpoints and checks their requests; Commander performs what only it can and streams what
+//! the endpoints and checks their requests; Conn performs what only it can and streams what
 //! only it sees:
 //!
 //! - **Forwarded requests.** A page's allowed Conn call or pull-request diff runs on the owning
@@ -140,7 +140,7 @@ pub enum HostPanelAction {
     },
     /// Shows one changed file of a pull request in the native Diff panel at the exact
     /// `(baseSha, headSha)` comparison the caller shows, and remembers where the caller was so
-    /// Back returns there. Reads from Station only: the host never provisions an instance,
+    /// Back returns there. Reads from Conn Server only: the host never provisions an instance,
     /// checkout or worktree for it.
     OpenPullRequestCode(PullRequestCodeTarget),
 }
@@ -149,7 +149,7 @@ pub enum HostPanelAction {
 ///
 /// Every field is explicit, so the hosted PR panel, the iPhone handoff and any later emitter
 /// send the same shape. The host never fills a missing field from the selected thread or its
-/// project; the request names the Station environment it was read from, and the host refuses it
+/// project; the request names the Conn Server environment it was read from, and the host refuses it
 /// unless that is the sending panel's own environment.
 ///
 /// ```json
@@ -171,13 +171,13 @@ pub enum HostPanelAction {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PullRequestCodeTarget {
-    /// The Station environment the caller read the pull request from.
+    /// The Conn Server environment the caller read the pull request from.
     pub environment_id: String,
-    /// The Station project that owns the repository.
+    /// The Conn Server project that owns the repository.
     pub project_id: String,
     /// Provider host, such as `github.com`.
     pub host: String,
-    /// The provider account the caller saw; Station refuses the read for any other.
+    /// The provider account the caller saw; Conn Server refuses the read for any other.
     #[serde(default)]
     pub expected_account_id: Option<String>,
     /// `owner/name`.

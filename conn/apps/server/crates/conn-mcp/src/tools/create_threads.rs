@@ -120,7 +120,7 @@ pub(super) async fn create(cx: &Cx<'_>, args: &Args) -> ToolResult {
                 &projection["thread"]["modelSelection"],
             )?;
             // A retry may start a thread its user raised since it was made idle: the prompt
-            // may not run above the caller's current modes (T3 `DispatchModeLimit`).
+            // may not run above the caller's current modes (upstream `DispatchModeLimit`).
             let limits = cx.writing_caller().await?;
             cx.within_limits(&limits, &projection["thread"])?;
             let command: conn_contract::Command = from_json(json!({
@@ -224,7 +224,7 @@ fn title(parent: &Value, request: &Value, index: usize) -> String {
 }
 
 /// The parent's or the requested runtime mode, fitted to the modes the target provider offers
-/// (T3 `resolveRuntimeMode`): an inherited mode steps down, a requested one it lacks fails.
+/// (upstream `resolveRuntimeMode`): an inherited mode steps down, a requested one it lacks fails.
 pub(super) fn runtime_mode_for(
     cx: &Cx<'_>,
     parent: &Value,

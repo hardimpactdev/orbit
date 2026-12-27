@@ -61,7 +61,7 @@ The router's Claude upstream uses the Claude Code CLI fingerprint (`fingerprint-
 ## What it does not prove
 
 - Real vendor accounts, OAuth refresh, quotas, rate limits, cooldown and failover between accounts. These are exercised after the merge, during rollout.
-- The node forwarder (`:8319`) and the Management API (`/v8/management`) that the Hub reads and keeps the nodes' keys in. The Swamp cases in `swamp/proof/ai-router/` cover them against a stub router.
+- The node forwarder (`:8319`) and the Management API (`/v8/management`) that the Hub reads and keeps the nodes' keys in. The live proof `proofs/ai-router/provider-rollout.test.ts` covers them against a stub router.
 - Real CLI binaries. The check replays each CLI's request shape. The CLI proofs cover the CLIs themselves.
 
 ## Approve it

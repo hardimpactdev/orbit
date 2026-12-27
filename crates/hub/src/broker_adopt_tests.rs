@@ -116,7 +116,7 @@ fn broker_adopt_parses_its_arguments() {
 }
 
 #[test]
-fn broker_adopt_reads_a_managed_node_through_its_technician_and_the_serving_hub_locally() {
+fn broker_adopt_reads_a_managed_node_through_its_agent_and_the_serving_hub_locally() {
     let managed = host_read(&identity("broker-1", true, Some("seal")), &serving()).unwrap();
     assert!(!managed.local);
     assert_eq!(managed.seal_key.as_deref(), Some("seal"));
@@ -255,7 +255,7 @@ fn broker_unadopt_without_an_adoption_writes_nothing() {
     assert_eq!(written(&path), (0, 0));
 }
 
-/// The commands must stay off every path that changes a broker or starts the Gateway's workers.
+/// The commands must stay off every path that changes a broker or starts the Hub's workers.
 #[test]
 fn broker_adopt_never_reaches_the_broker_changing_paths() {
     let source = include_str!("broker_adopt.rs");

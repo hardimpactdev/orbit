@@ -4,8 +4,8 @@
 //! Two entries send batches:
 //!
 //! - **Entry 1, `entry: "thread"`**: the owning Conn thread. It names its `source_environment_id` and
-//!   `source_thread_id`; the caller must reach that environment and hold Gateway access, and the task records
-//!   `conn://thread/{environment}/{thread}` as its private source link, which only a caller with Gateway access reads.
+//!   `source_thread_id`; the caller must reach that environment and hold Hub access, and the task records
+//!   `conn://thread/{environment}/{thread}` as its private source link, which only a caller with Hub access reads.
 //! - **Entry 2, `entry: "annotator"`**: an external Annotator. It names no thread: an external capture never attaches
 //!   to whatever thread a person has focused.
 //!
@@ -224,11 +224,11 @@ async fn authorize(
             "source_environment_id: the caller cannot reach this Conn environment.",
         ));
     }
-    if !host.gateway_access(caller).await? {
+    if !host.hub_access(caller).await? {
         return Err(Refusal::new(
             403,
             "node_access.required",
-            "A thread's annotation batch records a private source link, which needs Gateway access; a task instance cannot send one.",
+            "A thread's annotation batch records a private source link, which needs Hub access; a task instance cannot send one.",
         ));
     }
     Ok(Some(crate::conversations::thread_link(environment, thread)))

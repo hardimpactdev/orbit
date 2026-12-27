@@ -10,7 +10,7 @@ use conn_state::{ShellState, ShellStreamItem};
 use gpui_kit::{Entity, TestAppContext};
 use serde_json::{Value, json};
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::ui_tests::mount_app;
 
 const PRIMARY: &str = "http://primary.test";
@@ -280,7 +280,7 @@ fn small_fleet() -> (EnvShape, Vec<(&'static str, EnvShape)>) {
 fn mount_fleet(
     cx: &mut TestAppContext,
     (primary, linked): (EnvShape, Vec<(&'static str, EnvShape)>),
-) -> Entity<ConnApp> {
+) -> Entity<ConnMacApp> {
     let (_, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -297,11 +297,11 @@ fn mount_fleet(
     app
 }
 
-fn counts(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> super::linked::MergeCounts {
+fn counts(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> super::linked::MergeCounts {
     cx.read(|cx| app.read(cx).merge_counts_for_test())
 }
 
-fn title(cx: &mut TestAppContext, app: &Entity<ConnApp>, id: &str) -> Option<String> {
+fn title(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, id: &str) -> Option<String> {
     cx.read(|cx| app.read(cx).shell.find_thread(id).map(|t| t.title.clone()))
 }
 
@@ -435,19 +435,19 @@ fn a_linked_shell_change_updates_the_merged_list_in_place(cx: &mut TestAppContex
     );
 }
 
-fn batches(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> super::linked::LinkedBatchCounts {
+fn batches(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> super::linked::LinkedBatchCounts {
     cx.read(|cx| app.read(cx).linked_batch_counts_for_test())
 }
 
 /// The wire JSON of the merged shell's copy of `id`: an update with it changes nothing.
-fn held_copy(cx: &mut TestAppContext, app: &Entity<ConnApp>, id: &str) -> Value {
+fn held_copy(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, id: &str) -> Value {
     cx.read(|cx| {
         let thread = app.read(cx).shell.find_thread(id).cloned();
         conn_contract::to_json(&thread.expect("the thread is listed"))
     })
 }
 
-fn select(cx: &mut TestAppContext, app: &Entity<ConnApp>, id: &str) {
+fn select(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, id: &str) {
     cx.update(|cx| {
         app.update(cx, |app, _| {
             app.layout.selected_thread_id = Some(id.to_owned());
@@ -457,7 +457,7 @@ fn select(cx: &mut TestAppContext, app: &Entity<ConnApp>, id: &str) {
 
 fn linked_batch(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     environment: &str,
     items: Vec<ShellStreamItem>,
 ) {
@@ -904,7 +904,7 @@ fn a_config_that_names_a_waiting_tasks_parent_syncs_the_open_parent(cx: &mut Tes
 }
 
 /// The title the chat's thread link chips show for `id`.
-fn chip_title(cx: &mut TestAppContext, app: &Entity<ConnApp>, id: &str) -> Option<String> {
+fn chip_title(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, id: &str) -> Option<String> {
     cx.read(|cx| {
         let directory = app
             .read(cx)

@@ -157,7 +157,7 @@ const SLUG: &str = "tasks";
 laravel::db::migrations!(fn tasks_migrations = "database/migrations");
 
 /// Undoes `2026_12_26_950000_fold_factory_tables`. The three tables it dropped stay gone: no release still installed
-/// reads them. A Project with both policies off reads the same with no Factory row.
+/// reads them. A Project with both policies off reads the same with no Tasks row.
 const UNFOLD_FACTORY_TABLES: [&str; 13] = [
     "UPDATE tasks SET deploy_release_id = 'gateway_release:' || substr(deploy_release_id, 13)
      WHERE deploy_release_id GLOB 'hub_release:*'",
@@ -548,7 +548,7 @@ impl Extension for Tasks {
         services.instance_as::<dyn orbit_extension::task_pull_requests::TaskPullRequests>(
             std::sync::Arc::new(merged::PullRequests),
         );
-        // The only `TaskMergeQueue`: the Gateway's webhook dispatch, publication, conflict rounds and wakes all reach it.
+        // The only `TaskMergeQueue`: the Hub's webhook dispatch, publication, conflict rounds and wakes all reach it.
         services.instance_as::<dyn orbit_extension::task_merge::TaskMergeQueue>(
             std::sync::Arc::new(PullRequestReactions),
         );
@@ -672,7 +672,7 @@ impl Extension for Tasks {
     }
 }
 
-/// Recovers what a Gateway restart, or a switch that was off, held up in the task workflow.
+/// Recovers what a Hub restart, or a switch that was off, held up in the task workflow.
 async fn reconcile_tasks() -> HostResult<()> {
     let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
         .await
@@ -687,9 +687,9 @@ async fn reconcile_tasks() -> HostResult<()> {
         lifecycle::flag_stranded(&*host).await?;
         // A merge recorded before the restart ends its task now, also one whose end the restart cut off.
         merged::reconcile().await?;
-        // A shared repair whose task ended while the Gateway was down ends now.
+        // A shared repair whose task ended while the Hub was down ends now.
         PullRequestReactions.reconcile_repairs().await?;
-        // A release that settled while no Gateway listened (`hub.release` swaps this very process) verifies
+        // A release that settled while no Hub listened (`hub.release` swaps this very process) verifies
         // or flags the merged tasks it concerns now, in the background: it asks GitHub.
         let deployments = std::sync::Arc::clone(&host);
         laravel::task::spawn(async move {
@@ -701,12 +701,12 @@ async fn reconcile_tasks() -> HostResult<()> {
             }
         });
         tasks::recover_requested().await?;
-        // A blocker that ended while no Gateway listened, or whose release a restart cut off, releases or
+        // A blocker that ended while no Hub listened, or whose release a restart cut off, releases or
         // flags the tasks that wait for it now; a blocked task holds its start.
         dependencies::recover(&host).await?;
         // A task that entered `todo` just before a restart, before its start was queued, queues now.
         lifecycle::queue_unqueued(&*host).await?;
-        // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
+        // Requested starts that waited across, or were cut off by, a Hub restart try again once; admission decides
         // whether they wait on.
         lifecycle::resume_waiting(&host, None, lifecycle::Claim::Try).await?;
         // The shared Mac FIFO drains once, so a wake a restart lost still runs.
@@ -726,7 +726,7 @@ async fn wake_after_converge(host: &std::sync::Arc<dyn Host>) -> HostResult<()> 
     Ok(())
 }
 
-/// Adds the tasks extension to the Gateway's registry.
+/// Adds the tasks extension to the Hub's registry.
 pub fn register(registry: &mut Registry) {
     registry.register(Tasks);
 }
@@ -813,7 +813,7 @@ async fn list_route(
 }
 
 /// `task:create` knows its caller: a Backlog draft's submission ID is scoped to it, and a draft with a source link needs
-/// its Gateway access.
+/// its Hub access.
 async fn create_route(
     RequestExtension(caller): RequestExtension<Caller>,
     host: Inject<dyn Host>,
@@ -831,7 +831,7 @@ async fn create_route(
         .into_response())
 }
 
-/// `task:annotator-batch:create` knows its caller: a thread's batch needs its environment access and Gateway access.
+/// `task:annotator-batch:create` knows its caller: a thread's batch needs its environment access and Hub access.
 async fn annotator_batch_route(
     RequestExtension(caller): RequestExtension<Caller>,
     host: Inject<dyn Host>,
@@ -871,7 +871,7 @@ async fn agents_route(Path(task): Path<String>) -> HostResult<Json<Value>> {
     Ok(data(workflow::list(tasks::task_id(&json!(task))?).await?))
 }
 
-/// `task:history` reads stored records only, after the caller's Gateway access is checked.
+/// `task:history` reads stored records only, after the caller's Hub access is checked.
 async fn history_route(
     RequestExtension(caller): RequestExtension<Caller>,
     host: Inject<dyn Host>,
@@ -1007,7 +1007,7 @@ async fn complete_route(
     .await
 }
 
-/// `task:request-changes` checks its caller's Gateway access before it reads a replay or records anything.
+/// `task:request-changes` checks its caller's Hub access before it reads a replay or records anything.
 async fn request_changes_route(
     RequestExtension(caller): RequestExtension<Caller>,
     host: Inject<dyn Host>,
@@ -1550,7 +1550,7 @@ mod tests {
 
         let t1 = Utc::now();
         let t2 = t1 + chrono::Duration::seconds(5);
-        let t3 = t1 + chrono::Duration::seconds(10);
+        let third = t1 + chrono::Duration::seconds(10);
 
         store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "full", t1)
             .await
@@ -1581,7 +1581,7 @@ mod tests {
                 .scalar()
                 .await
                 .unwrap();
-        store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "still full", t3)
+        store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "still full", third)
             .await
             .unwrap();
         let after_a: Option<String> =
@@ -1806,7 +1806,7 @@ mod tests {
     }
 
     #[laravel::test(app = app)]
-    async fn the_gateway_start_sweeps_unqueued_todo_tasks_oldest_ready_first(_app: Application) {
+    async fn the_hub_start_sweeps_unqueued_todo_tasks_oldest_ready_first(_app: Application) {
         laravel::db::default_connection()
             .unwrap()
             .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")

@@ -5,10 +5,10 @@ openapi: "/openapi.json GET /api/v1/project-sync"
 description: "Read one consistent snapshot of the Projects, Project icons and General-thread filings the caller reaches."
 ---
 
-Read everything a Commander client needs to reconcile its Project sidebar in one request: the Projects you reach with their shared icons, and the General-thread filings in the Conn environments you reach. The Gateway reads the whole snapshot in one database transaction, so every filing names a Project in the same snapshot.
+Read everything a Conn client needs to reconcile its Project sidebar in one request: the Projects you reach with their shared icons, and the General-thread filings in the Conn environments you reach. The Hub reads the whole snapshot in one database transaction, so every filing names a Project in the same snapshot.
 
 ```bash
-curl -s "$GATEWAY/api/v1/project-sync"
+curl -s "$HUB/api/v1/project-sync"
 ```
 
 ```json
@@ -19,12 +19,12 @@ Over MCP, call the read-only tool `project-sync` without arguments.
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity and the browser origin check (see [Authentication](/api/overview#authentication)). The Gateway then filters every row by the caller's own node and node access grants. MCP callers get the same filter. No profile or environment identity in the request counts as access.
-- **Environments**: `environments` lists each Conn environment, of an Orbit Instance or a host Node, whose serving node is the caller or a node the caller holds a direct grant to. Gateway authority alone does not reach another node's environment.
-- **Projects**: The Projects the caller reaches (Gateway authority, or being or holding a grant to the Project's own node or a node hosting one of its Instances), plus every Project filed in a listed environment, ordered by `id`.
+- **Authentication**: Authenticated by WireGuard peer identity and the browser origin check (see [Authentication](/api/overview#authentication)). The Hub then filters every row by the caller's own node and node access grants. MCP callers get the same filter. No profile or environment identity in the request counts as access.
+- **Environments**: `environments` lists each Conn environment, of an Orbit Instance or a host Node, whose serving node is the caller or a node the caller holds a direct grant to. Hub authority alone does not reach another node's environment.
+- **Projects**: The Projects the caller reaches (Hub authority, or being or holding a grant to the Project's own node or a node hosting one of its Instances), plus every Project filed in a listed environment, ordered by `id`.
 - **Filings**: Every filing in a listed environment, ordered by environment, then thread ID.
 - **Reconciling**: A thread in a listed environment with no filing is unfiled. A filing whose `project_id` changed was moved. An `icon` of `null` means the Project has no icon or it was cleared. An environment that is not listed says nothing about its threads.
-- **Row caps**: A snapshot over 5,000 Projects or 50,000 filings returns `422 project_sync.too_large`. The Gateway never returns part of a snapshot.
+- **Row caps**: A snapshot over 5,000 Projects or 50,000 filings returns `422 project_sync.too_large`. The Hub never returns part of a snapshot.
 - **No side effects**: The read changes nothing, makes no node contact and starts no Operation.
 
 ## Response fields

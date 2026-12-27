@@ -8,7 +8,7 @@ description: "Show a Project schedule with its command."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Reads the Gateway database and returns `200 OK` with no node contact and no Operation. Decrypts and returns `spec`, including `spec.command`.
+- **Execution**: Reads the Hub database and returns `200 OK` with no node contact and no Operation. Decrypts and returns `spec`, including `spec.command`.
 - **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, and `spec` with `command`, `calendar`, and `timeout_seconds`.
 
 ## Flow

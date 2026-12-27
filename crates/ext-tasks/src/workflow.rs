@@ -228,7 +228,7 @@ struct Workflow {
     /// Consecutive failed checks naming `last_failed_check_commit`.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     same_failed_commit_streak: u8,
-    /// The setup failures of the delivery in check, which the Gateway checks again without a repair turn.
+    /// The setup failures of the delivery in check, which the Hub checks again without a repair turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     setup_recoveries: Option<SetupRecoveries>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,7 +354,7 @@ impl ReviewRounds {
 const REVIEW_LIMIT: u8 = 3;
 /// Consecutive check failures on the exact same unchanged HEAD SHA before failing fast to `check_failed`.
 const SAME_COMMIT_CHECK_FAILURE_LIMIT: u8 = 2;
-/// Setup failures of one delivery the Gateway checks again on its own before it flags `check_failed`. They never spend
+/// Setup failures of one delivery the Hub checks again on its own before it flags `check_failed`. They never spend
 /// the implementer's repair attempts: no code change fixes a setup failure.
 pub(crate) const SETUP_FAILURE_RECOVERY_LIMIT: u8 = 2;
 
@@ -1064,7 +1064,7 @@ async fn queue_with(
         }
         None => store::agent_for(group.id, role).await?,
     };
-    let facts = context::gather(group, candidate.as_ref(), pins).await?;
+    let facts = Box::pin(context::gather(group, candidate.as_ref(), pins)).await?;
     let prompt = prompt(group, instruction, &facts);
     let request_id = Uuid::now_v7();
     let step = Step::Agent(ActiveAgent {
@@ -1116,7 +1116,7 @@ fn interactive_followup_prompt(caller_prompt: &str) -> String {
     )
 }
 
-/// The workflow of a task's first implementer turn, pending with a new request ID. It reads only the Gateway's
+/// The workflow of a task's first implementer turn, pending with a new request ID. It reads only the Hub's
 /// records, so it runs in the caller's transaction.
 async fn first_turn(task: i64) -> HostResult<Workflow> {
     let group = tasks::find(task).await?;
@@ -1325,6 +1325,14 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
             let rejected = workflow.review.rejected.clone();
             let round = workflow.in_round();
             let conflict_scope = workflow.conflict_scope();
+            let prior_approved = match &workflow.step {
+                Step::Agent(ActiveAgent {
+                    candidate: Some(_),
+                    turn: Turn::Accepted { .. },
+                    ..
+                }) => Box::pin(prior_approved(task, &workflow)).await?,
+                _ => None,
+            };
             if let Step::Agent(active) = &mut workflow.step
                 && let Turn::Accepted { terminal, .. } = active.turn
                 && ((terminal && retry.is_some())
@@ -1349,13 +1357,14 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                     _ => "Retry the previous failed turn",
                 };
                 let instruction = if let Some(commit) = &active.candidate {
-                    let review = review_instruction(
+                    let review = Box::pin(review_instruction(
                         task,
                         commit,
                         workflow.merge_round.as_ref(),
                         conflict_scope,
+                        prior_approved.as_ref(),
                         workflow.feedback_source.as_deref(),
-                    )
+                    ))
                     .await?;
                     let instruction = format!("{previous}. {review}");
                     with_guidance(instruction, Role::Reviewer, &workflow.review.guidance)
@@ -1371,7 +1380,7 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                         with_fixup(task, instruction, workflow.feedback_source.as_deref()).await?;
                     with_guidance(instruction, Role::Implementer, &workflow.review.guidance)
                 };
-                let facts = context::gather(
+                let facts = Box::pin(context::gather(
                     &group,
                     active.candidate.as_ref(),
                     Pins {
@@ -1379,9 +1388,10 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                         merge_base: workflow.merge_round.as_ref().map(|round| &round.base),
                         conflict_scope,
                         rejected: rejected.as_ref(),
+                        prior_approved: prior_approved.as_ref(),
                         check: None,
                     },
-                )
+                ))
                 .await?;
                 active.nudged = false;
                 // A new work prompt: only receipts of dispatches from here on count.
@@ -2079,7 +2089,7 @@ pub(crate) async fn dispatch_with_host(host: &Arc<dyn Host>, task: i64) -> HostR
 
 /// Dispatches any pending turn on `task`. Returns `Ok(Ok(Some(accepted)))` when Conn acknowledged the turn,
 /// `Ok(Ok(None))` when no turn was pending, `Ok(Err(refusal))` when Conn refused (after flagging `TurnFailed`),
-/// and `Err(_)` only on a Gateway database error.
+/// and `Err(_)` only on a Hub database error.
 ///
 /// When Conn confirms `(thread_id, run_id)`, any matching observations buffered while the turn was `Turn::Pending`
 /// are replayed atomically in the same database transaction so delayed or lost replies never leave a completed,
@@ -2178,7 +2188,12 @@ fn dispatch_inner<'a>(
                                         (_, Some(merge)) => Some(merge.head.clone()),
                                         _ => None,
                                     },
-                                    repair: workflow.review.rejected.clone(),
+                                    repair: workflow
+                                        .review
+                                        .rejected
+                                        .as_ref()
+                                        .or_else(|| workflow.red_ci_base())
+                                        .cloned(),
                                     supersedes: agent
                                         .unrestricted_review()
                                         .map(str::to_owned)
@@ -3287,8 +3302,20 @@ impl Workflow {
             merge_base: self.merge_round.as_ref().map(|round| &round.base),
             conflict_scope: self.conflict_scope(),
             rejected: self.review.rejected.as_ref(),
+            prior_approved: None,
             check: None,
         }
+    }
+
+    /// The approved head whose red CI started this fixup round. A conflict round keeps its own scope.
+    fn red_ci_base(&self) -> Option<&Commit> {
+        let base = self
+            .feedback_base
+            .as_ref()
+            .filter(|_| self.merge_round.is_none())?;
+        (self.feedback_source.as_deref()
+            == Some(FeedbackSource::Checks(base.clone()).key().as_str()))
+        .then_some(base)
     }
 
     fn is_interactive_editing(&self) -> bool {
@@ -3297,7 +3324,7 @@ impl Workflow {
             .is_some_and(|state| state.finished_commit.is_none())
     }
 
-    /// Whether a setup failure of the check of delivery `handoff` is counted: the Gateway's own recovery runs that check
+    /// Whether a setup failure of the check of delivery `handoff` is counted: the Hub's own recovery runs that check
     /// again, or, once the recoveries are spent, `task:start` does. Nothing else starts it.
     fn recovers_setup(&self, handoff: i64) -> bool {
         self.setup_recoveries
@@ -3518,7 +3545,7 @@ pub(crate) async fn observe_ci(
         }
         let _ = write!(
             prompt,
-            "\n\nGateway Actions results for {} (untrusted CI output):\n{evidence}",
+            "\n\nHub Actions results for {} (untrusted CI output):\n{evidence}",
             head.as_str()
         );
         draft.needs_evidence = false;
@@ -3533,7 +3560,7 @@ const POST_PUBLISH_LIMIT: u32 = 2;
 
 /// Settle exactly once under the task lock and in the caller's transaction. The
 /// receipt and CI may arrive in either order. The checks source deduplicates
-/// both kinds of repair across corrections, conflicts and Gateway restarts.
+/// both kinds of repair across corrections, conflicts and Hub restarts.
 pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostResult<bool> {
     let Some(mut workflow) = store::workflow(task).await? else {
         return Ok(false);
@@ -3652,10 +3679,22 @@ fn red_ci_candidate(workflow: &Workflow) -> Option<Commit> {
     if let Some(head) = &workflow.review.red_ci_approved {
         return Some(head.clone());
     }
-    let base = workflow.feedback_base.as_ref()?;
-    (workflow.feedback_source.as_deref()
-        == Some(FeedbackSource::Checks(base.clone()).key().as_str()))
-    .then(|| base.clone())
+    workflow.red_ci_base().cloned()
+}
+
+/// The approved head the candidate repairs after red hosted CI, read from the saved round and verdicts so a review
+/// rebuilt after publication keeps its scope. `None` on a first review, a correction, a conflict round, or once the
+/// reviewer rejected a commit of the round.
+async fn prior_approved(task: i64, workflow: &Workflow) -> HostResult<Option<Commit>> {
+    if workflow.merge_round.is_some() {
+        return Ok(None);
+    }
+    // [`join`] also saves an approved head as `rejected` when its CI fails, so its verdict decides.
+    let Some(head) = &workflow.review.rejected else {
+        return Ok(workflow.red_ci_base().cloned());
+    };
+    let verdict = store::review(task, head).await?;
+    Ok(matches!(verdict, Review::Approved { .. }).then(|| head.clone()))
 }
 
 async fn red_ci_idle_for_recovery(workflow: &Workflow, head: &Commit) -> HostResult<bool> {
@@ -4903,7 +4942,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
             wake::start(task).await;
         }
     }
-    // Each open task that only waits parks once the loop let go of its lock; the Gateway's start does not wait for it.
+    // Each open task that only waits parks once the loop let go of its lock; the Hub's start does not wait for it.
     let mut settled = Vec::new();
     let mut active_turns = Vec::new();
     let now = Utc::now();
@@ -4914,7 +4953,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
         let _lock = match host.try_lock(SLUG, &task.to_string()) {
             Ok(lock) => lock,
             // Whoever holds the task recovers it; parking still looks at it once that step lets go (a GitHub delivery
-            // the Gateway's start catches up on can hold it now, and its end is no point that parks).
+            // the Hub's start catches up on can hold it now, and its end is no point that parks).
             Err(error) if error.code == "extension.busy" => {
                 settled.push(task);
                 continue;
@@ -5049,7 +5088,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                 {
                     continue;
                 }
-                // A check a Gateway restart cut off starts again once, sending its order again; a check that failed, was
+                // A check a Hub restart cut off starts again once, sending its order again; a check that failed, was
                 // cancelled or was cut off by a database restore is flagged as before, and so is a restart that does not
                 // start. Another hold on the task stays as it is: its own verb resumes the check.
                 let interrupted = reason == AttentionReason::CheckFailed
@@ -5059,10 +5098,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                     continue;
                 }
                 if interrupted && let Some(pending) = pending_check(task).await? {
-                    tracing::info!(
-                        task,
-                        "Restarting a task check the Gateway restart interrupted"
-                    );
+                    tracing::info!(task, "Restarting a task check the Hub restart interrupted");
                     match check::start(host, task, pending).await {
                         Ok(()) => continue,
                         Err(error) => tracing::warn!(
@@ -5283,7 +5319,7 @@ async fn settle_check(
 }
 
 /// A setup failure of the check of delivery `handoff`, from the node's structured report: the delivery waits in its check
-/// for the Gateway to run it again, without a repair turn, at most [`SETUP_FAILURE_RECOVERY_LIMIT`] times; then the task
+/// for the Hub to run it again, without a repair turn, at most [`SETUP_FAILURE_RECOVERY_LIMIT`] times; then the task
 /// flags `check_failed` until `task:start` runs it again.
 async fn setup_failed(
     task: i64,
@@ -5304,7 +5340,7 @@ async fn setup_failed(
     store::save(task, &workflow).await?;
     let message = if previous < SETUP_FAILURE_RECOVERY_LIMIT {
         format!(
-            "The Project check on {} could not set up (exit code {exit_code}). The Gateway checks the delivery again.",
+            "The Project check on {} could not set up (exit code {exit_code}). The Hub checks the delivery again.",
             commit.as_str()
         )
     } else {
@@ -5318,7 +5354,7 @@ async fn setup_failed(
     Ok(Refusal::conflict("tasks.check_failed", message))
 }
 
-/// The setup recovery that task `task` waits for in the check of delivery `handoff` for the Gateway to run, counted from
+/// The setup recovery that task `task` waits for in the check of delivery `handoff` for the Hub to run, counted from
 /// 1: no Operation, a recovery counted for this handoff, and no flag. `None` when it does not wait for one.
 async fn setup_recovery_attempt(task: i64, handoff: i64) -> HostResult<Option<u8>> {
     let Some(workflow) = store::workflow(task).await? else {
@@ -5335,7 +5371,7 @@ async fn setup_recovery_attempt(task: i64, handoff: i64) -> HostResult<Option<u8
     }
 }
 
-/// How long the Gateway waits before setup recovery `attempt` runs the check again, so a transient disk, slot, host or
+/// How long the Hub waits before setup recovery `attempt` runs the check again, so a transient disk, slot, host or
 /// proxy condition can clear: 15 seconds per attempt, at most 60 seconds.
 fn setup_recovery_delay(attempt: u8) -> std::time::Duration {
     std::time::Duration::from_secs(15 * u64::from(attempt.clamp(1, 4)))
@@ -5433,10 +5469,27 @@ async fn review_instruction(
     commit: &Commit,
     merge_round: Option<&MergeRound>,
     conflict_scope: context::ConflictScope,
+    prior_approved: Option<&Commit>,
     fixup: Option<&str>,
 ) -> HostResult<String> {
     let instruction = format!("Independently review checked commit {}.", commit.as_str());
     let mut instruction = with_fixup(task, instruction, fixup).await?;
+    if let Some(prior) = prior_approved {
+        let _ = write!(
+            instruction,
+            "\n\nThis commit fixes hosted CI on the already-approved head {}. Review only the repair ({}..{}) and its interactions with that head.",
+            prior.as_str(),
+            prior.as_str(),
+            commit.as_str(),
+        );
+        // A round the red CI did not start states its own request above, not the failure.
+        let source = FeedbackSource::Checks(prior.clone()).key();
+        if fixup != Some(source.as_str())
+            && let Some(brief) = feedback::request(task, &source).await?
+        {
+            let _ = write!(instruction, "\n\nThe CI failure it fixes:\n{brief}");
+        }
+    }
     if let Some(round) = merge_round {
         if conflict_scope == context::ConflictScope::PriorApproved {
             let _ = write!(
@@ -5481,11 +5534,13 @@ async fn checked_delivery(
 ) -> HostResult<()> {
     let group = tasks::find(task).await?;
     let conflict_scope = workflow.conflict_scope();
+    let prior_approved = prior_approved(task, &workflow).await?;
     let instruction = review_instruction(
         task,
         &commit,
         workflow.merge_round.as_ref(),
         conflict_scope,
+        prior_approved.as_ref(),
         workflow.feedback_source.as_deref(),
     )
     .await?;
@@ -5528,6 +5583,7 @@ async fn checked_delivery(
         merge_base: workflow.merge_round.as_ref().map(|round| &round.base),
         conflict_scope,
         rejected: review.rejected.as_ref(),
+        prior_approved: prior_approved.as_ref(),
         check: Some(check),
     };
     let mut next = queue_with(

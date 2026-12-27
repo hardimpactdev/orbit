@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 /// The code for a failure that has no more specific classification.
 pub const ACTION_FAILED: &str = "operation.failed";
 
-/// A failure that can travel from an action or a Gateway job to an Operation record.
+/// A failure that can travel from an action or a Hub job to an Operation record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionError {
     #[serde(default = "default_code")]

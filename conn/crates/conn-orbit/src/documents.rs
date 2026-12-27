@@ -1,26 +1,26 @@
 //! Read-only Orbit Project documents (`/api/v1/projects/{project}/documents/{entry}`).
 //!
 //! Conn Desktop opens a `orbit://document/<project>/<entry>` link in its Files viewer. The
-//! document is read over the same authenticated [`GatewayTransport`] every other Orbit call uses
-//! (the live [`OrbitGateway`] over WireGuard); there is no other transport and no fallback. Three
+//! document is read over the same authenticated [`HubTransport`] every other Orbit call uses
+//! (the live [`OrbitHub`] over WireGuard); there is no other transport and no fallback. Three
 //! calls are allowed, all `GET`:
 //!
 //! - the entry (`…/documents/{entry}`): its name, path, revision and current version's media type
 //!   and size, which decide how the document is shown;
 //! - the text (`…/documents/{entry}/content`) for text, code and Markdown documents;
 //! - the bytes (`…/documents/{entry}/download`, as the JSON envelope with base64 content the
-//!   Gateway sends for `Accept: application/json`) for images.
+//!   Hub sends for `Accept: application/json`) for images.
 //!
-//! Nothing here logs: neither the Gateway's answers nor a document's contents leave the caller.
+//! Nothing here logs: neither the Hub's answers nor a document's contents leave the caller.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 
-use super::gateway::{
-    DEFAULT_ORBIT_HUB_URL, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
-    LEGACY_ORBIT_HUB_URL, OrbitGateway,
+use super::hub::{
+    DEFAULT_ORBIT_HUB_URL, HubError, HubRequest, HubResponse, HubTransport, LEGACY_ORBIT_HUB_URL,
+    OrbitHub,
 };
 
 /// Where the path of a Hub document URL starts. Read from links, never requested.
@@ -233,17 +233,17 @@ pub enum OrbitDocumentError {
     Empty,
     #[error("Orbit refused access to this document (403).")]
     Forbidden,
-    #[error("The Orbit Gateway is unreachable: {0}")]
+    #[error("The Orbit Hub is unreachable: {0}")]
     Unreachable(String),
-    #[error("The Orbit Gateway did not answer in time.")]
+    #[error("The Orbit Hub did not answer in time.")]
     Timeout,
     #[error("This Orbit document cannot be shown here ({media_type}).")]
     Unsupported { media_type: String },
     #[error("This Orbit document is too large to show here ({}).", format_size(*size_bytes))]
     TooLarge { size_bytes: u64 },
-    #[error("The Orbit Gateway answered {status}: {message}")]
-    Gateway { status: u16, message: String },
-    #[error("The Orbit Gateway sent an answer Conn could not read: {0}")]
+    #[error("The Orbit Hub answered {status}: {message}")]
+    Hub { status: u16, message: String },
+    #[error("The Orbit Hub sent an answer Conn could not read: {0}")]
     InvalidResponse(String),
     #[error("That is not an Orbit document link.")]
     InvalidReference,
@@ -339,10 +339,10 @@ fn text_of(bytes: Vec<u8>) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Reads Orbit Project documents over [`GatewayTransport`].
+/// Reads Orbit Project documents over [`HubTransport`].
 #[derive(Clone)]
 pub struct OrbitDocumentsClient {
-    transport: Arc<dyn GatewayTransport>,
+    transport: Arc<dyn HubTransport>,
 }
 
 impl std::fmt::Debug for OrbitDocumentsClient {
@@ -372,17 +372,17 @@ struct DownloadData {
 }
 
 impl OrbitDocumentsClient {
-    /// A client over the live [`OrbitGateway`].
+    /// A client over the live [`OrbitHub`].
     ///
     /// # Errors
-    /// Returns [`GatewayError`] if the HTTP client cannot be built.
-    pub fn live() -> Result<Self, GatewayError> {
-        Ok(Self::new(Arc::new(OrbitGateway::new()?)))
+    /// Returns [`HubError`] if the HTTP client cannot be built.
+    pub fn live() -> Result<Self, HubError> {
+        Ok(Self::new(Arc::new(OrbitHub::new()?)))
     }
 
-    /// A client over any [`GatewayTransport`].
+    /// A client over any [`HubTransport`].
     #[must_use]
-    pub fn new(transport: Arc<dyn GatewayTransport>) -> Self {
+    pub fn new(transport: Arc<dyn HubTransport>) -> Self {
         Self { transport }
     }
 
@@ -395,9 +395,8 @@ impl OrbitDocumentsClient {
         project: &str,
         entry: u64,
     ) -> Result<OrbitDocumentEntry, OrbitDocumentError> {
-        let request = checked(
-            GatewayRequest::get(format!("/projects/{project}/documents/{entry}")).at_root(),
-        )?;
+        let request =
+            checked(HubRequest::get(format!("/projects/{project}/documents/{entry}")).at_root())?;
         let response = self.send(request).await?;
         decode::<OrbitDocumentEntry>(&response)
     }
@@ -412,14 +411,14 @@ impl OrbitDocumentsClient {
         entry: u64,
     ) -> Result<OrbitDocumentText, OrbitDocumentError> {
         let request = checked(
-            GatewayRequest::get(format!("/projects/{project}/documents/{entry}/content")).at_root(),
+            HubRequest::get(format!("/projects/{project}/documents/{entry}/content")).at_root(),
         )?;
         let response = self.send(request).await?;
         decode::<OrbitDocumentText>(&response)
     }
 
     /// The bytes (`GET /api/v1/projects/{project}/documents/{entry}/download`, which the
-    /// Gateway answers with base64 content because the client asks for `application/json`).
+    /// Hub answers with base64 content because the client asks for `application/json`).
     ///
     /// # Errors
     /// See [`OrbitDocumentError`].
@@ -429,8 +428,7 @@ impl OrbitDocumentsClient {
         entry: u64,
     ) -> Result<OrbitDocumentBytes, OrbitDocumentError> {
         let request = checked(
-            GatewayRequest::get(format!("/projects/{project}/documents/{entry}/download"))
-                .at_root(),
+            HubRequest::get(format!("/projects/{project}/documents/{entry}/download")).at_root(),
         )?
         .with_timeout(DOWNLOAD_TIMEOUT);
         let response = self.send(request).await?;
@@ -450,7 +448,7 @@ impl OrbitDocumentsClient {
     ///
     /// # Errors
     /// See [`OrbitDocumentError`]: a missing, archived or folder entry, an unsupported or
-    /// oversized type, a refusal, or an unreachable Gateway.
+    /// oversized type, a refusal, or an unreachable Hub.
     pub async fn load(
         &self,
         project: &str,
@@ -495,7 +493,7 @@ impl OrbitDocumentsClient {
                     .content(project, entry)
                     .await
                     .map_err(|error| match error {
-                        OrbitDocumentError::Gateway { status: 422, .. } => {
+                        OrbitDocumentError::Hub { status: 422, .. } => {
                             OrbitDocumentError::Unsupported {
                                 media_type: unsupported_label(&version.media_type),
                             }
@@ -548,17 +546,17 @@ impl OrbitDocumentsClient {
         }
     }
 
-    async fn send(&self, request: GatewayRequest) -> Result<GatewayResponse, OrbitDocumentError> {
+    async fn send(&self, request: HubRequest) -> Result<HubResponse, OrbitDocumentError> {
         let response = self
             .transport
             .send(request)
             .await
             .map_err(|error| match error {
-                GatewayError::Timeout => OrbitDocumentError::Timeout,
-                GatewayError::PathNotAllowed | GatewayError::QueryNotAllowed => {
+                HubError::Timeout => OrbitDocumentError::Timeout,
+                HubError::PathNotAllowed | HubError::QueryNotAllowed => {
                     OrbitDocumentError::InvalidReference
                 }
-                GatewayError::InvalidRequest(message) | GatewayError::Network(message) => {
+                HubError::InvalidRequest(message) | HubError::Network(message) => {
                     OrbitDocumentError::Unreachable(message)
                 }
             })?;
@@ -569,7 +567,7 @@ impl OrbitDocumentsClient {
             413 => Err(OrbitDocumentError::TooLarge {
                 size_bytes: MAX_IMAGE_BYTES + 1,
             }),
-            status => Err(OrbitDocumentError::Gateway {
+            status => Err(OrbitDocumentError::Hub {
                 status,
                 message: error_message(&response.body),
             }),
@@ -578,14 +576,12 @@ impl OrbitDocumentsClient {
 }
 
 /// The document call, when the allowlist admits it (a valid project key and entry id).
-fn checked(request: GatewayRequest) -> Result<GatewayRequest, OrbitDocumentError> {
-    super::gateway::checked_url(&request).map_err(|_| OrbitDocumentError::InvalidReference)?;
+fn checked(request: HubRequest) -> Result<HubRequest, OrbitDocumentError> {
+    super::hub::checked_url(&request).map_err(|_| OrbitDocumentError::InvalidReference)?;
     Ok(request)
 }
 
-fn decode<T: serde::de::DeserializeOwned>(
-    response: &GatewayResponse,
-) -> Result<T, OrbitDocumentError> {
+fn decode<T: serde::de::DeserializeOwned>(response: &HubResponse) -> Result<T, OrbitDocumentError> {
     let mut deserializer = serde_json::Deserializer::from_str(&response.body);
     serde_path_to_error::deserialize::<_, Envelope<T>>(&mut deserializer)
         .map(|envelope| envelope.data)
@@ -595,7 +591,7 @@ fn decode<T: serde::de::DeserializeOwned>(
         })
 }
 
-/// The Gateway error body's `error.message`, or a plain word when it has none. The message is
+/// The Hub error body's `error.message`, or a plain word when it has none. The message is
 /// capped so a large answer cannot fill the panel.
 fn error_message(body: &str) -> String {
     let message = serde_json::from_str::<serde_json::Value>(body)
@@ -655,11 +651,11 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gateway::{BoxFuture, GatewayMethod, checked_url};
+    use crate::hub::{BoxFuture, HubMethod, checked_url};
     use serde_json::json;
     use std::sync::Mutex;
 
-    type Handler = Box<dyn FnMut(GatewayRequest) -> Result<GatewayResponse, GatewayError> + Send>;
+    type Handler = Box<dyn FnMut(HubRequest) -> Result<HubResponse, HubError> + Send>;
 
     struct Scripted {
         handler: Mutex<Handler>,
@@ -668,9 +664,7 @@ mod tests {
 
     impl Scripted {
         fn new(
-            handler: impl FnMut(GatewayRequest) -> Result<GatewayResponse, GatewayError>
-            + Send
-            + 'static,
+            handler: impl FnMut(HubRequest) -> Result<HubResponse, HubError> + Send + 'static,
         ) -> Arc<Self> {
             Arc::new(Self {
                 handler: Mutex::new(Box::new(handler)),
@@ -683,13 +677,10 @@ mod tests {
         }
     }
 
-    impl GatewayTransport for Scripted {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
-            // Every call the reader makes must pass the allowlist, as the live Gateway checks.
-            assert_eq!(request.method, GatewayMethod::Get);
+    impl HubTransport for Scripted {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+            // Every call the reader makes must pass the allowlist, as the live Hub checks.
+            assert_eq!(request.method, HubMethod::Get);
             assert!(checked_url(&request).is_ok(), "{request:?}");
             self.seen.lock().expect("seen").push(request.path.clone());
             let answer = (self.handler.lock().expect("handler"))(request);
@@ -697,15 +688,15 @@ mod tests {
         }
     }
 
-    fn ok(body: serde_json::Value) -> Result<GatewayResponse, GatewayError> {
-        Ok(GatewayResponse {
+    fn ok(body: serde_json::Value) -> Result<HubResponse, HubError> {
+        Ok(HubResponse {
             status: 200,
             body: body.to_string(),
         })
     }
 
-    fn status(status: u16, body: &str) -> Result<GatewayResponse, GatewayError> {
-        Ok(GatewayResponse {
+    fn status(status: u16, body: &str) -> Result<HubResponse, HubError> {
+        Ok(HubResponse {
             status,
             body: body.to_owned(),
         })
@@ -765,39 +756,39 @@ mod tests {
             "/projects/42/documents/1/content",
             "/projects/my_project-2/documents/9/download",
         ] {
-            let url = checked_url(&GatewayRequest::get(path).at_root()).expect(path);
+            let url = checked_url(&HubRequest::get(path).at_root()).expect(path);
             assert_eq!(url.path(), format!("/api/v1{path}"));
         }
         for request in [
-            GatewayRequest::get("/projects/orbit/documents/341"),
-            GatewayRequest::put("/projects/orbit/documents/341/content").at_root(),
-            GatewayRequest::patch("/projects/orbit/documents/341").at_root(),
-            GatewayRequest::delete("/projects/orbit/documents/341").at_root(),
-            GatewayRequest::post("/projects/orbit/documents/341/archive").at_root(),
-            GatewayRequest::get("/projects/orbit/documents").at_root(),
-            GatewayRequest::get("/projects/orbit/documents/search").at_root(),
-            GatewayRequest::get("/projects/orbit/documents/341/versions").at_root(),
-            GatewayRequest::get("/projects/orbit/documents/0/content").at_root(),
-            GatewayRequest::get("/projects/orbit/documents/01").at_root(),
-            GatewayRequest::get("/projects/orbit/documents/-1").at_root(),
-            GatewayRequest::get("/projects/%2e%2e/documents/1").at_root(),
-            GatewayRequest::get("/projects/../documents/1").at_root(),
-            GatewayRequest::get("/projects/a.b/documents/1").at_root(),
-            GatewayRequest::get("/projects//documents/1").at_root(),
+            HubRequest::get("/projects/orbit/documents/341"),
+            HubRequest::put("/projects/orbit/documents/341/content").at_root(),
+            HubRequest::patch("/projects/orbit/documents/341").at_root(),
+            HubRequest::delete("/projects/orbit/documents/341").at_root(),
+            HubRequest::post("/projects/orbit/documents/341/archive").at_root(),
+            HubRequest::get("/projects/orbit/documents").at_root(),
+            HubRequest::get("/projects/orbit/documents/search").at_root(),
+            HubRequest::get("/projects/orbit/documents/341/versions").at_root(),
+            HubRequest::get("/projects/orbit/documents/0/content").at_root(),
+            HubRequest::get("/projects/orbit/documents/01").at_root(),
+            HubRequest::get("/projects/orbit/documents/-1").at_root(),
+            HubRequest::get("/projects/%2e%2e/documents/1").at_root(),
+            HubRequest::get("/projects/../documents/1").at_root(),
+            HubRequest::get("/projects/a.b/documents/1").at_root(),
+            HubRequest::get("/projects//documents/1").at_root(),
         ] {
             assert_eq!(
                 checked_url(&request),
-                Err(GatewayError::PathNotAllowed),
+                Err(HubError::PathNotAllowed),
                 "{request:?}"
             );
         }
         assert_eq!(
             checked_url(
-                &GatewayRequest::get("/projects/orbit/documents/341/content")
+                &HubRequest::get("/projects/orbit/documents/341/content")
                     .at_root()
                     .with_query("version", "2")
             ),
-            Err(GatewayError::QueryNotAllowed)
+            Err(HubError::QueryNotAllowed)
         );
     }
 
@@ -866,10 +857,10 @@ mod tests {
 
     #[tokio::test]
     async fn loads_a_markdown_document_through_entry_then_content() {
-        let gateway = Scripted::new(|request| match request.path.as_str() {
+        let hub = Scripted::new(|request| match request.path.as_str() {
             "/projects/orbit/documents/341" => ok(entry(
                 "Migration orchestrator guide.md",
-                "Orbit - Hub and Commander implementation plan/Migration orchestrator guide.md",
+                "Orbit - Hub and Conn implementation plan/Migration orchestrator guide.md",
                 "text/markdown",
                 12,
             )),
@@ -879,20 +870,20 @@ mod tests {
             }})),
             other => panic!("unexpected {other}"),
         });
-        let client = OrbitDocumentsClient::new(gateway.clone());
+        let client = OrbitDocumentsClient::new(hub.clone());
         let document = client.load("orbit", 341).await.expect("loaded");
         assert_eq!(document.entry_id, 341);
         assert_eq!(document.revision, 1);
         assert_eq!(
             document.path,
-            "Orbit - Hub and Commander implementation plan/Migration orchestrator guide.md"
+            "Orbit - Hub and Conn implementation plan/Migration orchestrator guide.md"
         );
         assert_eq!(
             document.body,
             OrbitDocumentBody::Text("# Guide\n\nHello".into())
         );
         assert_eq!(
-            gateway.seen(),
+            hub.seen(),
             [
                 "/projects/orbit/documents/341",
                 "/projects/orbit/documents/341/content"
@@ -906,7 +897,7 @@ mod tests {
     async fn downloads_text_hub_does_not_serve_inline() {
         // Hub stores an uploaded `main.rs` as application/octet-stream and answers its
         // `…/content` with 422, so the reader downloads it and reads the bytes as UTF-8.
-        let gateway = Scripted::new(|request| match request.path.as_str() {
+        let hub = Scripted::new(|request| match request.path.as_str() {
             "/projects/orbit/documents/12" => ok(entry(
                 "main.rs",
                 "src/main.rs",
@@ -925,7 +916,7 @@ mod tests {
             ),
             other => panic!("unexpected {other}"),
         });
-        let client = OrbitDocumentsClient::new(gateway.clone());
+        let client = OrbitDocumentsClient::new(hub.clone());
         let document = client.load("orbit", 12).await.expect("loaded");
         assert_eq!(document.revision, 2);
         assert_eq!(
@@ -933,7 +924,7 @@ mod tests {
             OrbitDocumentBody::Text("fn main() {}".into())
         );
         assert_eq!(
-            gateway.seen(),
+            hub.seen(),
             [
                 "/projects/orbit/documents/12",
                 "/projects/orbit/documents/12/download"
@@ -996,7 +987,7 @@ mod tests {
 
     #[tokio::test]
     async fn loads_an_image_document_through_download() {
-        let gateway = Scripted::new(|request| match request.path.as_str() {
+        let hub = Scripted::new(|request| match request.path.as_str() {
             "/projects/orbit/documents/9" => {
                 ok(entry("shot.png", "Shots/shot.png", "image/png", 4))
             }
@@ -1009,7 +1000,7 @@ mod tests {
             }
             other => panic!("unexpected {other}"),
         });
-        let client = OrbitDocumentsClient::new(gateway.clone());
+        let client = OrbitDocumentsClient::new(hub.clone());
         let document = client.load("orbit", 9).await.expect("loaded");
         assert_eq!(document.revision, 3);
         assert_eq!(
@@ -1044,12 +1035,12 @@ mod tests {
             OrbitDocumentsClient::new(forbidden).load("orbit", 1).await,
             Err(OrbitDocumentError::Forbidden)
         );
-        let down = Scripted::new(|_| Err(GatewayError::Network("connection refused".into())));
+        let down = Scripted::new(|_| Err(HubError::Network("connection refused".into())));
         assert_eq!(
             OrbitDocumentsClient::new(down).load("orbit", 1).await,
             Err(OrbitDocumentError::Unreachable("connection refused".into()))
         );
-        let slow = Scripted::new(|_| Err(GatewayError::Timeout));
+        let slow = Scripted::new(|_| Err(HubError::Timeout));
         assert_eq!(
             OrbitDocumentsClient::new(slow).load("orbit", 1).await,
             Err(OrbitDocumentError::Timeout)
@@ -1062,7 +1053,7 @@ mod tests {
         });
         assert_eq!(
             OrbitDocumentsClient::new(disabled).load("orbit", 1).await,
-            Err(OrbitDocumentError::Gateway {
+            Err(OrbitDocumentError::Hub {
                 status: 409,
                 message: "Documents is disabled".into()
             })

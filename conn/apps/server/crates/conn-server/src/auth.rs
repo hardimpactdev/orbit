@@ -90,9 +90,9 @@ pub const SESSION_TTL_MS: u64 = 30 * 24 * 60 * MINUTE_MS;
 pub const TICKET_TTL_MS: u64 = 5 * MINUTE_MS;
 /// The longest life a session or pairing link can get: ten years.
 pub const MAX_TTL_MS: u64 = 10 * 366 * 24 * 60 * MINUTE_MS;
-/// The label of the admin session Orbit's Technician issues for the Orbit Gateway when it registers this server.
-pub const ORBIT_GATEWAY_REGISTRATION_LABEL: &str = "Orbit Gateway";
-/// The label a newer Technician gives that session instead.
+/// The label of the admin session Orbit's Orbit Agent issues for the Orbit Hub when it registers this server.
+pub const FORMER_HUB_REGISTRATION_LABEL: &str = "Orbit Gateway";
+/// The label a newer Orbit Agent gives that session instead.
 pub const ORBIT_HUB_REGISTRATION_LABEL: &str = "Orbit Hub";
 /// The settings that name a deployment's own registration label. The first one set wins.
 pub const REGISTRATION_LABEL_VARS: [&str; 2] = [
@@ -109,7 +109,7 @@ fn registration_labels(read: impl Fn(&str) -> Option<String>) -> Vec<String> {
         .into_iter()
         .chain([
             ORBIT_HUB_REGISTRATION_LABEL.to_owned(),
-            ORBIT_GATEWAY_REGISTRATION_LABEL.to_owned(),
+            FORMER_HUB_REGISTRATION_LABEL.to_owned(),
         ])
         .collect()
 }
@@ -121,13 +121,13 @@ pub const UNTIL_REVOKED: &str = "until-revoked";
 /// Subjects as `EnvironmentAuth.ts` names them.
 pub const SUBJECT_ONE_TIME_TOKEN: &str = "one-time-token";
 pub const SUBJECT_CLI_SESSION: &str = "cli-issued-session";
-/// Sessions the Orbit Gateway holds for another environment's Node on a host. The Technician
+/// Sessions the Orbit Hub holds for another environment's Node on a host. The Orbit Agent
 /// issues them with this server's CLI (`auth session issue`); an older server also issued them
 /// from an `orbitHeld` pairing code, and a stored one still spends. Such a session acts for that
 /// environment's agents: it may name its sender thread, and on `/mcp` it does not require Linked
 /// environments to be on.
 pub const SUBJECT_ORBIT_HELD: &str = "orbit-held-session";
-/// The subject prefix of a session the Orbit Gateway holds on an Orbit instance's server:
+/// The subject prefix of a session the Orbit Hub holds on an Orbit instance's server:
 /// `orbit-held-<UUID, simple form>`, issued by the Node agent with this server's CLI
 /// (`conn.session_issue`), never through pairing.
 pub const ORBIT_HELD_INSTANCE_PREFIX: &str = "orbit-held-";
@@ -158,7 +158,7 @@ impl Principal {
         self.scopes.iter().any(|s| s == scope)
     }
 
-    /// Whether the Orbit Gateway holds this session for another environment's Node, on a host
+    /// Whether the Orbit Hub holds this session for another environment's Node, on a host
     /// or an instance ([`is_hub_held_subject`]). Decided by how the session was issued, never
     /// by its label.
     pub fn hub_held(&self) -> bool {
@@ -166,7 +166,7 @@ impl Principal {
     }
 }
 
-/// Whether a session's subject says the Orbit Gateway issued it for another environment's
+/// Whether a session's subject says the Orbit Hub issued it for another environment's
 /// Node. Only trusted issuance sets these subjects: a host's [`SUBJECT_ORBIT_HELD`] and an
 /// instance's `orbit-held-<32 hex>` both come through this server's CLI (or, for a host, from
 /// a held code an older server stored). An ordinary pairing code a client spends never carries
@@ -406,7 +406,7 @@ pub enum McpCodeError {
 }
 
 impl McpCodeError {
-    /// The T3 server's words for each reason.
+    /// The upstream server's words for each reason.
     pub fn message(&self) -> &'static str {
         match self {
             McpCodeError::InsufficientScope => {
@@ -1119,7 +1119,7 @@ impl AuthStore {
             if grant.subject.starts_with(PEER_LINK_PAIRING_SUBJECT_PREFIX) {
                 return (Err(McpCodeError::UnknownOrUsed), Vec::new());
             }
-            // T3 names a missing scope before a purpose that does not match.
+            // Upstream names a missing scope before a purpose that does not match.
             if !required.iter().all(|s| grant.scopes.contains(s)) {
                 return (Err(McpCodeError::InsufficientScope), Vec::new());
             }
@@ -1340,7 +1340,7 @@ impl AuthStore {
     }
 
     /// Whether Orbit has registered this server: a live session carries one of the registration
-    /// labels, the configured one ([`REGISTRATION_LABEL_VARS`]), "Orbit Hub" or "Orbit Gateway".
+    /// labels, the configured one ([`REGISTRATION_LABEL_VARS`]), "Orbit Hub" or "Orbit Hub".
     /// Fails closed with [`AuthError`] when the backing store cannot be refreshed.
     pub fn orbit_registered(&self) -> Result<bool, AuthError> {
         self.registered_as(&registration_labels(|name| std::env::var(name).ok()))
@@ -1739,7 +1739,7 @@ fn narrow(grant: Vec<String>, requested: Option<&[String]>) -> Vec<String> {
     granted
 }
 
-/// The wall clock, which every expiry here reads, as the T3 server's `DateTime.now`. A test
+/// The wall clock, which every expiry here reads, as the upstream server's `DateTime.now`. A test
 /// moves it forward with [`tests::jump_wall`] to act out a container that was frozen.
 fn now_ms() -> u64 {
     let now = conn_support::time::now_ms();
@@ -1767,7 +1767,7 @@ fn native_audience(session: &StoredSession) -> bool {
 /// - a stored peer link's MCP session. Calls between environments go through Orbit's held
 ///   sessions instead.
 ///
-/// Hub held sessions, CLI-issued sessions (Gateway registration and agent relay)
+/// Hub held sessions, CLI-issued sessions (Hub registration and agent relay)
 /// and MCP clients without a peer link keep their access.
 /// `/api/auth/logout` still takes any session, so an old client can end its own.
 fn may_enter(session: &StoredSession) -> bool {
@@ -1811,8 +1811,8 @@ fn pairing_to_contract(link: &StoredPairing) -> AuthPairingLink {
         label: link.label.clone(),
         created_at: iso_from_ms(link.created_at_ms),
         expires_at: iso_from_ms(link.expires_at_ms),
-        // Only a T3 Connect device's request makes a link with one; this server refuses
-        // DPoP, so it serves no T3 Connect device.
+        // Only an upstream Connect device's request makes a link with one; this server refuses
+        // DPoP, so it serves no upstream Connect device.
         connect_device_request: None,
     }
 }
@@ -2479,7 +2479,7 @@ mod tests {
     }
 
     /// Orbit freezes a container and its wall clock jumps on wake. Every expiry here reads
-    /// the wall clock, as T3's `PairingGrantStore.ts` and `SessionStore.ts` read
+    /// the wall clock, as upstream's `PairingGrantStore.ts` and `SessionStore.ts` read
     /// `DateTime.now`: a 5-minute pairing code and WebSocket ticket are gone after 10
     /// minutes, a 30-day session lives through 3 days and ends after 30.
     #[test]
@@ -2560,7 +2560,7 @@ mod tests {
         );
     }
 
-    /// A stored, historical code for a session the Orbit Gateway holds ([`SUBJECT_ORBIT_HELD`]),
+    /// A stored, historical code for a session the Orbit Hub holds ([`SUBJECT_ORBIT_HELD`]),
     /// with the standard scopes: the pairing that still grants a session that may enter
     /// (plan 227).
     fn held_code(store: &AuthStore, ttl_ms: u64) -> IssuedPairingCode {
@@ -3168,7 +3168,7 @@ mod tests {
     #[test]
     fn a_configured_registration_label_counts_beside_the_built_in_ones() {
         const HUB: (&str, &str) = ("ORBIT_HUB_REGISTRATION_LABEL", "Fleet Hub");
-        const GATEWAY: (&str, &str) = ("ORBIT_GATEWAY_REGISTRATION_LABEL", "Fleet Gateway");
+        const FORMER: (&str, &str) = ("ORBIT_GATEWAY_REGISTRATION_LABEL", "Fleet Gateway");
         let labels = |set: &[(&str, &str)]| {
             registration_labels(|name| {
                 set.iter()
@@ -3196,10 +3196,7 @@ mod tests {
                     ttl_ms: SESSION_TTL_MS,
                 })
                 .unwrap();
-            for (set, counts) in [&[][..], &[GATEWAY], &[GATEWAY, HUB]]
-                .into_iter()
-                .zip(counts)
-            {
+            for (set, counts) in [&[][..], &[FORMER], &[FORMER, HUB]].into_iter().zip(counts) {
                 assert_eq!(
                     store.registered_as(&labels(set)).unwrap(),
                     counts,

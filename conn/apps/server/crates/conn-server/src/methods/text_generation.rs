@@ -4,7 +4,7 @@
 //!
 //! An unsaved config that carries the redaction marker as its key gets the saved key only for
 //! the saved `baseUrl` (`TextGenerators.ts`, upstream #38037). A deliberate difference from the
-//! T3 server: it also needs `providers:manage`, the scope that changes text generators.
+//! Upstream server: it also needs `providers:manage`, the scope that changes text generators.
 
 use conn_contract::{ListTextGeneratorModelsInput, SettingsSecretValue, TextGeneratorError, lit};
 

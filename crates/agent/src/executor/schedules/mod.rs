@@ -7,7 +7,7 @@
 //! - `schedule.destroy` disables the timer and deletes the Schedule's files.
 //! - `schedule.logs` reads the service's newest journal entries.
 //! - Each run's end is written in the container by the service's `ExecStopPost`; the container's [`reporter`] sends it
-//!   to the agent's socket as it lands, and [`runs`] queues it for the Gateway's run record (Orbit's
+//!   to the agent's socket as it lands, and [`runs`] queues it for the Hub's run record (Orbit's
 //!   `schedule:complete`).
 //! - `schedule.install_instance_definitions` installs a new Instance's Schedules (the Project's
 //!   definitions) and removes any other Schedule its container holds, such as a seed's.

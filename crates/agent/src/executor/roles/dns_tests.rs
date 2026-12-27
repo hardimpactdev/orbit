@@ -1,5 +1,5 @@
 //! The install, publication and retirement with fakes for each failure, and with a stand-in `orbit-dns` on loopback
-//! that answers the zone file over UDP and TCP. The Technician itself never binds the port.
+//! that answers the zone file over UDP and TCP. The Orbit Agent itself never binds the port.
 
 use std::{cell::RefCell, net::IpAddr, rc::Rc};
 
@@ -27,11 +27,11 @@ fn published(listen: &str) -> Published {
     .unwrap()
 }
 
-fn dual(listen: &str, lan: &str, gateway: &str) -> Published {
+fn dual(listen: &str, lan: &str, hub: &str) -> Published {
     serde_json::from_value(json!({
         "listen": listen,
         "lan": lan,
-        "zone": {"records": {"gateway.orbit": gateway}, "suffixes": {"test": "10.6.0.7"}}
+        "zone": {"records": {"gateway.orbit": hub}, "suffixes": {"test": "10.6.0.7"}}
     }))
     .unwrap()
 }
@@ -153,7 +153,7 @@ fn a_failed_verification_reverts_the_service_and_never_serves_in_process() {
         "{err}"
     );
     assert!(
-        err.ends_with("the Technician never serves port 53"),
+        err.ends_with("the Orbit Agent never serves port 53"),
         "{err}"
     );
     assert_eq!(*log.borrow(), ["stage", "start", "verify", "revert"]);
@@ -260,7 +260,7 @@ fn a_serving_service_on_the_same_build_is_only_checked() {
 }
 
 #[test]
-fn the_outcomes_the_gateway_reads() {
+fn the_outcomes_the_hub_reads() {
     assert!(Outcome::NoPin.problem().is_some());
     assert!(Outcome::NoZone.problem().is_some());
     assert!(Outcome::Serving.problem().is_none());
@@ -453,9 +453,9 @@ impl Service for Loopback {
     }
 }
 
-/// Whether this process (the Technician in a test) holds any TCP or UDP socket bound to `port`, read from
+/// Whether this process (the Orbit Agent in a test) holds any TCP or UDP socket bound to `port`, read from
 /// `/proc/self/net` and its own `fd` folder.
-fn technician_holds(port: u16) -> bool {
+fn agent_holds(port: u16) -> bool {
     let sockets = socket_inodes(Path::new("/proc/self/fd"));
     ["tcp", "tcp6", "udp", "udp6"].iter().any(|name| {
         fs::read_to_string(format!("/proc/self/net/{name}"))
@@ -481,7 +481,7 @@ fn port_is_free(port: u16) -> bool {
 #[test]
 fn cold_dns_install_starts_standalone_service_on_first_zone() {
     // A node that holds `dns` and not `vpn`, with no zone yet: the pinned install stages the build and is deferred
-    // (never verified), and the first `dns.converge` starts orbit-dns.service on it; the Technician never serves.
+    // (never verified), and the first `dns.converge` starts orbit-dns.service on it; the Orbit Agent never serves.
     let (_dir, file) = state();
     let mut service = Loopback::new(&file);
     assert_eq!(
@@ -539,9 +539,9 @@ fn cold_dns_install_starts_standalone_service_on_first_zone() {
 }
 
 #[test]
-fn failed_dns_service_never_binds_port_53_in_technician() {
+fn failed_dns_service_never_binds_port_53_in_agent() {
     // orbit-dns.service fails to start, at the install and at a cold publication: the errors say so, the previous
-    // zone stays saved, and neither the Technician nor anything else holds the port afterwards.
+    // zone stays saved, and neither the Orbit Agent nor anything else holds the port afterwards.
     let (_dir, file) = state();
     let before = published("127.0.0.1");
     let port = {
@@ -560,17 +560,17 @@ fn failed_dns_service_never_binds_port_53_in_technician() {
         "{err}"
     );
     assert!(
-        err.ends_with("the Technician never serves port 53"),
+        err.ends_with("the Orbit Agent never serves port 53"),
         "{err}"
     );
     assert!(!service.serving());
     assert!(
-        !technician_holds(port),
-        "the Technician holds no socket on the port"
+        !agent_holds(port),
+        "the Orbit Agent holds no socket on the port"
     );
     assert!(
         port_is_free(port),
-        "nothing serves the port in the Technician's place"
+        "nothing serves the port in the Orbit Agent's place"
     );
 
     let mut next = before.clone();
@@ -584,11 +584,11 @@ fn failed_dns_service_never_binds_port_53_in_technician() {
     );
     assert!(err.contains("the previous zone is saved again"), "{err}");
     assert!(
-        err.ends_with("the Technician never serves port 53"),
+        err.ends_with("the Orbit Agent never serves port 53"),
         "{err}"
     );
     assert_eq!(file.saved().unwrap(), Some(before.clone()));
-    assert!(!technician_holds(port));
+    assert!(!agent_holds(port));
     assert!(port_is_free(port));
     assert!(
         probe(
@@ -605,8 +605,13 @@ fn a_stale_service_answer_fails_publication_and_restores_the_previous_zone() {
     let (_dir, file) = state();
     let before = published("127.0.0.1");
     file.apply(before.clone()).unwrap();
+    // The restart below serves on the same sockets: a concurrent fork can retain a copy until exec, so closing and
+    // rebinding would race.
+    let (udp, tcp) = stand_in::bind(SocketAddr::new(before.listen, 0)).unwrap();
+    let restart = (udp.try_clone().unwrap(), tcp.try_clone().unwrap());
     // A service that serves the zone it started with and never reloads its zone file.
     let mut service = Loopback {
+        reserved: Some((udp, tcp)),
         stale: Some(before.zone.clone()),
         ..Loopback::new(&file)
     };
@@ -629,6 +634,7 @@ fn a_stale_service_answer_fails_publication_and_restores_the_previous_zone() {
 
     // The same zone verifies once the service serves what was saved.
     service.stale = None;
+    service.reserved = Some(restart);
     service.start().unwrap();
     let out = publish(&mut service, &file, next.clone()).unwrap();
     assert_eq!(out["served_by"], "orbit-dns");
@@ -687,7 +693,7 @@ fn the_unit_runs_on_its_own_with_only_the_bind_capability() {
     assert!(unit.contains("\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n"));
     assert!(unit.contains("\nRestart=always\n"));
     assert!(unit.contains("\nWantedBy=multi-user.target\n"));
-    // No socket sharing, and nothing ties it to the agent, NATS or the Gateway.
+    // No socket sharing, and nothing ties it to the agent, NATS or the Hub.
     let directives: Vec<&str> = unit.lines().filter(|l| !l.starts_with('#')).collect();
     for line in &directives {
         assert!(!line.starts_with("ReusePort"), "{line}");

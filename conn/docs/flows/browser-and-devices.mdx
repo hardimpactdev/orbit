@@ -1,9 +1,9 @@
 ---
 title: "Collaborative Browser & Device Panel"
-description: "Interactive sequence diagram of driving Desktop's on-demand CEF browser over CDP, zero-leak credential fills, and multi-host iOS/Android Device panels."
+description: "Interactive sequence diagram of driving Desktop's on-demand CEF browser over CDP, zero-leak credential fills, and iOS/Android devices on permitted Macs."
 ---
 
-Conn routes browser and mobile device automation into the visible panels of the user's connected Conn Desktop app so humans and coding agents inspect, click, sign in, and annotate the exact same live surface.
+Conn routes browser automation into the visible panel of the user's connected Conn Desktop app, so humans and coding agents inspect, click, sign in, and annotate the same live page. Device automation goes to the Macs whose devices the user lets agents use in Orbit.
 
 <div className="flow-at" data-chart="browser-and-devices"></div>
 
@@ -11,7 +11,8 @@ Conn routes browser and mobile device automation into the visible panels of the 
 
 - **Desktop first, headless only as fallback:** When Conn Desktop is connected, `preview_open` targets an on-demand CEF tab (`conn-web`, loaded via `dlopen`) driven by `conn-preview-driver` over CDP. Server-side headless Chrome (`conn-preview`) only starts when no Desktop app is connected or when rendering inline `html_preview` PNGs.
 - **Short-lived refs & zero-leak credentials:** `preview_snapshot` returns `aria-ref=<ref>` locators valid until navigation, re-snapshot, or handoff. `fill_credential` injects saved test logins straight into the page via CDP without ever exposing passwords or OTPs to the agent; any Personal Vault fill automatically tears down temporary `preview_cdp_endpoint` sockets first.
-- **Device host separation:** `conn-devices` discovers iOS Simulators and Android Emulators locally or across SSH Mac hosts, streams them into Desktop's Device panel via `device_open`, and binds an `agent-device` CLI invocation for launches, deep links, taps, and text entry (keeping UI interactions off raw `simctl`/`adb` wrappers).
+- **Permission on every device operation:** `conn-devices` sends each agent operation through the Instance's host, which asks the Hub again. `device_open` returns a command bound to the thread, agent session, Mac and device. It takes typed actions only and holds no secret: the calling agent session's credential comes from its environment. Conn Server has no device hosts, settings or streams of its own.
+- **People connect directly:** Desktop's Devices panel uses no Conn Server for this. It reads the Macs from the Orbit Hub and connects to each Mac's device relay over WireGuard, with a short-lived Hub token per connection.
 
 ## Related documentation
 

@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 
 use crate::a11y::ConnA11yExt as _;
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::icons;
 use crate::panels::chrome::ConnTooltipExt as _;
 use crate::sidebar::tree::{RowFocus, SidebarTree, focus_ring};
@@ -72,7 +72,7 @@ pub(crate) fn render_draft_block(
     rows: &[DraftRowView<'_>],
     tree: &mut SidebarTree,
     tokens: &Tokens,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> Vec<gpui_kit::AnyElement> {
     if rows.is_empty() {
         return Vec::new();
@@ -99,7 +99,7 @@ fn render_draft_row(
     view: &DraftRowView<'_>,
     focus: &RowFocus,
     tokens: &Tokens,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::Div {
     let row = view.row;
     let muted = hsla(tokens.sidebar_muted_foreground);
@@ -271,7 +271,7 @@ pub(crate) fn render_draft_undo_notice(
     notice: UndoNotice,
     focus: &FocusHandle,
     tokens: &Tokens,
-    cx: &mut Context<'_, ConnApp>,
+    cx: &mut Context<'_, ConnMacApp>,
 ) -> gpui_kit::AnyElement {
     let muted = hsla(tokens.sidebar_muted_foreground);
     let fg = hsla(tokens.foreground);

@@ -1,4 +1,4 @@
-//! Git for the Conn Server, through the `git` CLI as the T3 server does.
+//! Git for the Conn Server, through the `git` CLI as the upstream server does.
 //!
 //! Why the CLI and not `gix` or `git2` (both maintained: gix 0.90.0, 2026-10-22; git2 0.21.0,
 //! 2026-10-06), measured on 2026-11-13 with this workspace's release profile, listing 6,452
@@ -12,7 +12,7 @@
 //!
 //! The server's whole anonymous memory is 0.5 to 2.6 MiB, so a library's object and pack
 //! caches would dominate it. Neither library would remove the CLI: `worktree add`, `pull`,
-//! fetch with the user's credentials, hooks and textconv still need it. And the T3 server's
+//! fetch with the user's credentials, hooks and textconv still need it. And the upstream server's
 //! behaviour is defined by git's own output (porcelain v2, numstat), which the CLI matches.
 //!
 //! - [`status`], [`refs`], [`worktree`], [`review`]: one function per operation, contract types

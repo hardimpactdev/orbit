@@ -1,5 +1,5 @@
 //! Cases from `apps/server/src/scheduledTasks/ScheduledTaskService.webhook.test.ts`. Each test
-//! names the T3 case it ports. Cases about the relay, coalescing windows and managed policy
+//! names the upstream case it ports. Cases about the relay, coalescing windows and managed policy
 //! are not here: this server has none of them (see `crates/conn-features/README.md`).
 
 use std::sync::{Arc, Mutex as StdMutex};
@@ -814,7 +814,7 @@ async fn checks_filters_and_runs_only_matching_requests() {
     );
 }
 
-/// What this server refuses that the T3 server stores: coalescing windows.
+/// What this server refuses that the upstream server stores: coalescing windows.
 #[tokio::test(start_paused = true)]
 async fn coalescing_is_refused_on_save() {
     let env = Env::new("hook-coalesce", NOW);
@@ -862,7 +862,7 @@ async fn a_prompt_over_the_provider_limit_is_logged_and_not_run() {
     );
 }
 
-/// The one-minute windows read the service's wall clock, as T3's `takeRateSlot`
+/// The one-minute windows read the service's wall clock, as upstream's `takeRateSlot`
 /// (`nowMs - entry.at < 60_000`, `ScheduledTaskService.ts`). A full window is free again
 /// after any jump of a minute or more; a jump never fills one.
 #[test]

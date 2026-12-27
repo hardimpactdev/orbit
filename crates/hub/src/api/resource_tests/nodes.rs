@@ -1,4 +1,4 @@
-//! `node:show` across a Gateway restart.
+//! `node:show` across a Hub restart.
 use crate::{
     api::tests::{call, state},
     bootstrap::testing::FakeBootstrap,
@@ -19,12 +19,12 @@ async fn shown(app: &laravel::Application) -> Value {
 }
 
 #[test]
-fn an_offline_nodes_since_survives_a_gateway_restart_and_clears_when_it_returns() {
+fn an_offline_nodes_since_survives_a_hub_restart_and_clears_when_it_returns() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("gateway.db");
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    // Each Gateway starts with no presence in memory, so only the database carries `since` over.
-    let gateway = || {
+    // Each Hub starts with no presence in memory, so only the database carries `since` over.
+    let hub = || {
         crate::app::testing_on_changed(
             &path,
             &key,
@@ -36,7 +36,7 @@ fn an_offline_nodes_since_survives_a_gateway_restart_and_clears_when_it_returns(
     let since = Utc::now() - TimeDelta::minutes(5);
     let offline = json!({"state": "offline", "since": since});
 
-    let first = gateway();
+    let first = hub();
     laravel::testing::__run(first.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&first).await;
@@ -52,7 +52,7 @@ fn an_offline_nodes_since_survives_a_gateway_restart_and_clears_when_it_returns(
     }));
     drop(first);
 
-    let second = gateway();
+    let second = hub();
     laravel::testing::__run(second.scope(async || {
         let node = shown(&second).await;
         assert_eq!(node["online"], false);

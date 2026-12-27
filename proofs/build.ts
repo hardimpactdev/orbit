@@ -2,7 +2,7 @@
 import { renameSync, rmSync, writeFileSync } from "node:fs";
 import {
   builtCandidates,
-  builtGateway,
+  builtHub,
   checkRelease,
   manifest,
   sha,
@@ -20,7 +20,7 @@ const RELEASE_PACKAGES = {
 };
 type Binary = keyof typeof RELEASE_PACKAGES;
 
-// The second build only restamps the Gateway. Incremental compilation makes that
+// The second build only restamps the Hub. Incremental compilation makes that
 // cheap on a machine that keeps its target directory. sccache refuses to run
 // beside it unless told to, and then still serves every dependency.
 export function buildEnv(commit: string, env: Record<string, string | undefined> = process.env) {
@@ -75,7 +75,7 @@ if (import.meta.main) {
   const path = dir + "/" + manifest;
   if (!args.length) {
     try {
-      // Rehashes every binary and runs both Gateways' --version.
+      // Rehashes every binary and runs both Hubs' --version.
       verifiedBuild(dir, true);
       console.error("Candidates already match " + build_sha);
       process.exit(0);
@@ -86,16 +86,16 @@ if (import.meta.main) {
   const candidates = builtCandidates(dir, build(build_sha, ["orbit-hub", "orbit-agent", "orbit-dns"]));
   // Cargo uses the same output name for both builds. Keep A and Agent at the
   // paths used by the firewall proof. Only B has a synthetic version stamp.
-  const gateway = dir + "/orbit-hub";
+  const hub = dir + "/orbit-hub";
   const commit = testStamp(build_sha);
-  renameSync(gateway, gateway + "-a");
+  renameSync(hub, hub + "-a");
   let release;
   try {
-    const sha256 = builtGateway(dir, build(commit, ["orbit-hub"]));
-    renameSync(gateway, gateway + "-b");
+    const sha256 = builtHub(dir, build(commit, ["orbit-hub"]));
+    renameSync(hub, hub + "-b");
     release = { commit, sha256 };
   } finally {
-    renameSync(gateway + "-a", gateway);
+    renameSync(hub + "-a", hub);
   }
   checkRelease(dir, { build_sha, candidates, release });
   if (sha() !== build_sha) throw Error("checkout changed during build");

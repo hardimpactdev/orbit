@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds dist/conn-sdk-host: the helper as a Node single executable, with the Node that
-# runs this script (use the version the T3 server ships, Node 26.12.1). See README.md.
+# runs this script (use the version the upstream server ships, Node 26.12.1). See README.md.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 # Both installs come from their lockfiles only, and run no install scripts: esbuild's script

@@ -6,10 +6,10 @@ sequenceDiagram
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
-  %% deviation: Orbit had no HTTP test-pool lease endpoint (tests picked <db>_test_<token> directly) — built in orbit-gateway so parallel runs claim clean slots atomically in SQLite
+  %% deviation: Orbit had no HTTP test-pool lease endpoint (tests picked <db>_test_<token> directly) — built in orbit-hub so parallel runs claim clean slots atomically in SQLite
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: database:test-pool:lease<br/>POST /api/v1/database-connections/{database}/test-pool/lease
   %%> Request:
   %%> - `POST /api/v1/database-connections/{database}/test-pool/lease`

@@ -7,9 +7,9 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: removed PHP-to-Rust family socket forwarding lane and branch — every route runs directly inside orbit-gateway
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  %% deviation: removed PHP-to-Rust family socket forwarding lane and branch — every route runs directly inside orbit-hub
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: database:user:list<br/>GET /api/v1/database-connections/{database}/users
   %%> Request:
   %%> - `GET /api/v1/database-connections/{database}/users`

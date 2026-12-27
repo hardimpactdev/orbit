@@ -1,4 +1,4 @@
-//! The complete private DNS zone built from Gateway records.
+//! The complete private DNS zone built from Hub records.
 //!
 //! Explicit Routes take precedence over a parent Cluster suffix. Platform names take precedence over other records.
 //! `hub.orbit`, and `gateway.orbit` until every fleet has moved to it, are reserved for the Hub's serving host
@@ -84,7 +84,7 @@ pub struct Imported {
     pub requester: String,
 }
 
-/// The Gateway's serving host (`ORBIT_SERVING_NODE`), the only answer for [`HUB_NAMES`].
+/// The Hub's serving host (`ORBIT_SERVING_NODE`), the only answer for [`HUB_NAMES`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Serving {
     pub node: String,
@@ -125,7 +125,7 @@ pub const HUB_NAMES: [&str; 2] = [HUB_NAME, LEGACY_HUB_NAME];
 
 /// The address the zone answers [`HUB_NAMES`] with, for every requester alike: the serving host's configured
 /// address, else its own VPN address from `address_of`. `None` without a serving host or an address.
-pub fn gateway_answer(
+pub fn hub_answer(
     serving: Option<&Serving>,
     address_of: impl FnOnce(&str) -> Option<Ipv4Addr>,
 ) -> Option<Ipv4Addr> {
@@ -133,7 +133,7 @@ pub fn gateway_answer(
     serving.address.or_else(|| address_of(&serving.node))
 }
 
-/// The serving identity from the Gateway's `ORBIT_SERVING_NODE` and its private listener (`ORBIT_SERVING_ADDRESS`):
+/// The serving identity from the Hub's `ORBIT_SERVING_NODE` and its private listener (`ORBIT_SERVING_ADDRESS`):
 /// an IPv6 listener answers no A record, so it gives no address.
 pub fn serving(node: Option<&str>, listener: Option<std::net::SocketAddr>) -> Option<Serving> {
     Some(Serving {
@@ -323,7 +323,7 @@ pub fn build(facts: &Facts) -> Zone {
         }
     }
     // Only the serving host answers the Hub's names, even without a role or an agent.
-    let hub = gateway_answer(facts.serving.as_ref(), address_of);
+    let hub = hub_answer(facts.serving.as_ref(), address_of);
     for name in HUB_NAMES {
         zone.records.remove(name);
         for answers in zone.overrides.values_mut() {
@@ -530,7 +530,7 @@ mod tests {
 
     #[test]
     fn a_record_stays_when_a_requester_would_get_another_answer() {
-        // The branch Gateway's keeps_exact_records_when_a_requester_or_dnsmasq_would_answer_differently.
+        // The branch Hub's keeps_exact_records_when_a_requester_or_dnsmasq_would_answer_differently.
         let f = Facts {
             domain: "orbit".into(),
             nodes: vec![node("seven", "10.0.0.2", &[])],
@@ -635,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn the_serving_host_answers_gateway_orbit_without_a_role_from_its_configured_address() {
+    fn the_serving_host_answers_hub_orbit_without_a_role_from_its_configured_address() {
         let serving = |address: Option<&str>| {
             build(&Facts {
                 domain: "orbit".into(),
@@ -730,7 +730,7 @@ mod tests {
 
     #[test]
     fn names_are_checked_as_the_agent_checks_them() {
-        // The Gateway's checks are the agent's own (`orbit_vpn_zone`), so a built zone always passes its validation.
+        // The Hub's checks are the agent's own (`orbit_vpn_zone`), so a built zone always passes its validation.
         for name in [
             "shop.alt",
             "_acme.example",
@@ -781,7 +781,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_host_named_gateway_cannot_be_mistaken_for_a_role_derived_answer() {
+    fn ordinary_host_named_hub_cannot_be_mistaken_for_a_role_derived_answer() {
         // An ordinary role-less host literally named `gateway` under domain `orbit` cannot claim `gateway.orbit`:
         // without a serving host the name is absent.
         let masked = build(&Facts {
@@ -917,11 +917,11 @@ mod tests {
     }
 
     #[test]
-    fn the_gateway_answer_is_the_serving_address_else_its_vpn_address() {
+    fn the_hub_answer_is_the_serving_address_else_its_vpn_address() {
         let listener = |ip: &str| Some(std::net::SocketAddr::new(ip.parse().unwrap(), 8080));
         let configured = serving(Some("hub"), listener("10.44.0.12"));
         assert_eq!(
-            gateway_answer(configured.as_ref(), |_| unreachable!(
+            hub_answer(configured.as_ref(), |_| unreachable!(
                 "a configured address wins"
             )),
             Some(ip("10.44.0.12"))
@@ -929,12 +929,12 @@ mod tests {
         let unaddressed = serving(Some("hub"), listener("fd00::2"));
         assert_eq!(unaddressed.as_ref().unwrap().address, None);
         assert_eq!(
-            gateway_answer(unaddressed.as_ref(), |node| (node == "hub")
+            hub_answer(unaddressed.as_ref(), |node| (node == "hub")
                 .then(|| ip("10.44.0.2"))),
             Some(ip("10.44.0.2"))
         );
         assert_eq!(serving(None, listener("10.44.0.12")), None);
-        assert_eq!(gateway_answer(None, |_| Some(ip("10.44.0.2"))), None);
+        assert_eq!(hub_answer(None, |_| Some(ip("10.44.0.2"))), None);
         // The zone answers it with the same address.
         let mut f = facts();
         f.serving = configured;

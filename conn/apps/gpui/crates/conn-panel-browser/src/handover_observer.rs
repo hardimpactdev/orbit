@@ -1,4 +1,4 @@
-//! The new copy's live view of the outgoing Commander's pages during an update handover.
+//! The new copy's live view of the outgoing Conn's pages during an update handover.
 //!
 //! Before it says READY, the new copy connects read-only to the CEF host the outgoing app
 //! drives ([`HostRuntime::try_connect_existing_read_only`]), checks it is the host the outgoing
@@ -115,7 +115,7 @@ impl ObserverHost for RuntimeHost {
             return Ok(runtime.incarnation());
         }
         let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-        let connector = conn_web::host_runtime::commander_read_only_connector(exe);
+        let connector = conn_web::host_runtime::conn_mac_read_only_connector(exe);
         match runtime.try_connect_existing_read_only(connector) {
             Ok(Some(_generation)) => Ok(runtime.incarnation()),
             Ok(None) => Ok(None),

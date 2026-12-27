@@ -6,10 +6,10 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Hub<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>Hub records
   C->>G: Reset Tool Manager preferences<br/>DELETE /api/v1/tool-preferences?platform=macos
-  Note over G: Check Gateway authority and validate input
+  Note over G: Check Hub authority and validate input
   %%> Supply exactly one query parameter, platform (macos or linux) or node.
   alt refused
     G--xC: 403 access denied · 404 not_found · 409 tool.node_unmanaged · 422 validation.failed

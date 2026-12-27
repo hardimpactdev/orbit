@@ -2,12 +2,12 @@
 //!
 //! - Stateless JSON-RPC 2.0 over HTTP: no session header, no `GET` event stream, no search endpoint. A notification
 //!   (no `id`) answers `202` with no body.
-//! - `initialize` echoes a protocol version the Gateway speaks, else answers its newest, with the instructions below.
+//! - `initialize` echoes a protocol version the Hub speaks, else answers its newest, with the instructions below.
 //! - `tools/list` lists the named routes in [`api::catalogue`] using inputs from OpenAPI or the extension. Each tool is named
 //!   `<family>-<verb>` (`node:list` is `node-list`). HTTP-only routes have no tool. A disabled extension's tools
 //!   leave the list, and a call to one is refused with 409 `extension.disabled`.
 //! - `tools/call` sends arguments as path parameters, query parameters, and a JSON body using the route's input schema.
-//!   The Gateway's router applies authorization, validation and redaction using the authenticated WireGuard caller.
+//!   The Hub's router applies authorization, validation and redaction using the authenticated WireGuard caller.
 //!   MCP returns a single bounded result, so use HTTP to follow logs.
 //! - A status of 400 or more is an error result whose text is `{"status", "error": {...}}`. A `202` started an
 //!   Operation: the text is `{"operation": {...}, "poll": {"tool": "operation-show", "after_seconds": 2}}`.
@@ -33,7 +33,7 @@ use crate::access::Caller;
 use crate::api::{self, ApiError, Operation, audit};
 use crate::db;
 
-/// The protocol versions the Gateway speaks, newest first.
+/// The protocol versions the Hub speaks, newest first.
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
 /// The largest JSON-RPC request the endpoint reads.
@@ -65,7 +65,7 @@ fn route_input(operation: &Operation) -> Result<&ToolInput, ApiError> {
 }
 
 /// What the server tells a client about its tools when it connects.
-pub const INSTRUCTIONS: &str = "Operate an Orbit fleet through the Gateway. Every tool is one Gateway API operation and returns the API's JSON, usually `{\"data\": ...}` or `{\"data\": [...], \"meta\": {\"next_cursor\": ...}}`.
+pub const INSTRUCTIONS: &str = "Operate an Orbit fleet through the Hub. Every tool is one Hub API operation and returns the API's JSON, usually `{\"data\": ...}` or `{\"data\": [...], \"meta\": {\"next_cursor\": ...}}`.
 
 - You act as the node at your connection’s WireGuard address. An HTTP 403 `peer.identity_unknown` means the address belongs to no active node. A 403 `node_access.required` means the caller lacks access to the serving node.
 - Tool names follow `<family>-<verb>`, for example `node-list`, `instance-show`, `process-restart`. Path parameters such as `node` or `instance` are arguments of the same name. List or show a record before changing it.
@@ -73,7 +73,7 @@ pub const INSTRUCTIONS: &str = "Operate an Orbit fleet through the Gateway. Ever
 - Each tool that starts an operation returns at once with `{\"operation\": {...}, \"poll\": {\"tool\": \"operation-show\", \"after_seconds\": 2}}`. Follow it with `operation-show` and the Operation's `id`. Wait `poll.after_seconds`, then the `poll_after_seconds` of each reply (null once the Operation has ended), between reads until `status` is `succeeded`, `failed`, or `cancelled`, then read `result` and `error`. After a lost context, use `operation-list` with `status` `running` or `queued` to find unfinished operations.
 - Destructive tools are annotated as such. Confirm with the user before removing Nodes, Instances, databases, or Routes.";
 
-/// The Gateway's own router, which runs each tool call as an inner request. It is the application's router, so it is
+/// The Hub's own router, which runs each tool call as an inner request. It is the application's router, so it is
 /// set once the application is built ([`Dispatch::install`]).
 #[derive(Clone, Debug, Default)]
 pub struct Dispatch(Arc<OnceLock<Router>>);
@@ -148,7 +148,7 @@ struct ToolParams {
     arguments: Value,
 }
 
-/// Handles MCP after the Gateway authenticates and admits the WireGuard caller.
+/// Handles MCP after the Hub authenticates and admits the WireGuard caller.
 pub(crate) async fn handle(request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let request_id = audit::request_id(

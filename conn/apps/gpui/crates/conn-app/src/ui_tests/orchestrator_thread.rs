@@ -7,7 +7,7 @@ use conn_client::{Credential, ServerConfig};
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, MouseButton, TestAppContext};
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::chat::UnstartedPrompt;
 
 use super::queue_tray::{click, working_thread_with_queue};
@@ -23,9 +23,9 @@ const UNSENT: &str = "an unsent note";
 /// Runs the app until `done` holds, or fails after about two seconds.
 fn wait_until(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     what: &str,
-    done: impl Fn(&ConnApp, &gpui_kit::App) -> bool,
+    done: impl Fn(&ConnMacApp, &gpui_kit::App) -> bool,
 ) {
     for _ in 0..200 {
         cx.run_until_parked();
@@ -37,20 +37,20 @@ fn wait_until(
     panic!("timed out waiting for {what}");
 }
 
-fn composer_text(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> String {
+fn composer_text(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> String {
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
     let composer = cx.read(|cx| chat.read(cx).composer_for_test());
     cx.read(|cx| composer.read(cx).draft_text_for_test(cx))
 }
 
 /// The banners of requests that did not start, oldest first.
-fn unstarted_all(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Vec<UnstartedPrompt> {
+fn unstarted_all(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Vec<UnstartedPrompt> {
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
     cx.read(|cx| chat.read(cx).unstarted_prompts_for_test())
 }
 
 /// The latest banner of a request that did not start: its error and the prompt it keeps.
-fn unstarted(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<(String, String)> {
+fn unstarted(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Option<(String, String)> {
     unstarted_all(cx, app)
         .pop()
         .map(|kept| (kept.error, kept.prompt))
@@ -74,7 +74,7 @@ fn render(cx: &mut TestAppContext, window: AnyWindowHandle) {
         .expect("test window");
 }
 
-fn type_in_composer(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>) {
+fn type_in_composer(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnMacApp>) {
     render(cx, window);
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
     cx.update_window(window, |_, window, cx| {
@@ -86,14 +86,14 @@ fn type_in_composer(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Enti
     render(cx, window);
 }
 
-fn start(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>) {
+fn start(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnMacApp>) {
     start_with(cx, window, app, PROMPT);
 }
 
 fn start_with(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     prompt: &str,
 ) {
     cx.update_window(window, |_, window, cx| {
@@ -108,7 +108,7 @@ fn start_with(
 async fn open_general(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
 ) -> String {
     let start = cx
         .update_window(window, |_, window, cx| {
@@ -128,7 +128,7 @@ type Requests = (
 /// Mounts the app on `nick`, which is also the fleet's primary agent Node, with an empty shell.
 fn mount_primary_orchestrator(
     cx: &mut TestAppContext,
-) -> (AnyWindowHandle, Entity<ConnApp>, Requests) {
+) -> (AnyWindowHandle, Entity<ConnMacApp>, Requests) {
     use conn_desktop::orbit::{OrbitFleet, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus};
 
     let (primary_url, primary_tags, primary_launch) = spawn_scratch_server("nick-scratch");

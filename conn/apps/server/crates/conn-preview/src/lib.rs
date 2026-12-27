@@ -1,4 +1,4 @@
-//! Bounded Chrome DevTools pipe transport. See README.md for the T3 boundary.
+//! Bounded Chrome DevTools pipe transport. See README.md for the upstream boundary.
 use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 pub mod html;
@@ -30,7 +30,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 #[error("{0}")]
 pub struct Error(pub String);
 
-/// Launch parameters. The owner supplies T3's pinned executable and flags.
+/// Launch parameters. The owner supplies upstream's pinned executable and flags.
 #[derive(Debug)]
 pub struct Launch {
     pub executable: PathBuf,
@@ -58,7 +58,7 @@ pub struct Browser {
 }
 
 impl Browser {
-    /// Starts the executable with CDP on fd 3 and 4, as T3 launches Chrome.
+    /// Starts the executable with CDP on fd 3 and 4, as upstream launches Chrome.
     pub async fn launch(input: Launch) -> Result<Self, Error> {
         Self::launch_with_timeout(input, COMMAND_TIMEOUT).await
     }
@@ -196,7 +196,7 @@ impl Browser {
     }
 
     pub(crate) async fn deny_downloads(&self, context: Option<&str>) -> Result<(), Error> {
-        // T3 saves tab downloads; until that path is served, deny them to prevent unbounded files.
+        // Upstream saves tab downloads; until that path is served, deny them to prevent unbounded files.
         let mut params = json!({"behavior":"deny"});
         if let Some(context) = context {
             params["browserContextId"] = json!(context);

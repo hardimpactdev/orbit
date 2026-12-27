@@ -1,4 +1,4 @@
-//! T3 HtmlRender publication: preparation, files, limits and signed HTML delivery.
+//! Upstream HtmlRender publication: preparation, files, limits and signed HTML delivery.
 use conn_files::{Files, html};
 use std::{fs, path::PathBuf};
 

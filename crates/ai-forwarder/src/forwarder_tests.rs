@@ -395,6 +395,9 @@ async fn a_node_without_a_router_or_without_state_says_so() {
 #[path = "annotation_door_tests.rs"]
 mod annotation_door;
 
+#[path = "devices_door_tests.rs"]
+mod devices_door;
+
 #[tokio::test]
 async fn proxy_identity_refusal_logs_peer_claim_and_reason_without_credential() {
     use tracing_subscriber::fmt::writer::{MakeWriter as _, MakeWriterExt as _};

@@ -97,7 +97,7 @@ pub(super) async fn resolve(
         if instance.status != idb::status::ACTIVE {
             return Ok(None);
         }
-        // The Instance's own scope, before the path is looked at: grants to its node and worker node, or Gateway
+        // The Instance's own scope, before the path is looked at: grants to its node and worker node, or Hub
         // authority.
         if access::admit(&state, &caller, &Scope::Instance(instance.id))
             .await?

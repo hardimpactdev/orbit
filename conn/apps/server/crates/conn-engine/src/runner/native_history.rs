@@ -35,7 +35,7 @@ pub(super) fn abandoned_native_session(
     Ok(true)
 }
 
-/// `nativeThreadHasTurns` (T3 `ProviderTurnStartService`): the native thread holds a turn
+/// `nativeThreadHasTurns` (upstream `ProviderTurnStartService`): the native thread holds a turn
 /// the provider accepted. A provider turn marked `promptDropped` (Claude's CLI exited before
 /// `init`) never reached the native thread, so it does not count. `stored` is the provider
 /// thread row before this turn; `loaded` is the row the session loaded for it.
@@ -206,7 +206,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn native_thread_has_turns_counts_accepted_turns_as_t3() {
+    fn native_thread_has_turns_counts_accepted_turns_as_upstream() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE entities(thread_id TEXT, kind TEXT, id TEXT, body TEXT, PRIMARY KEY(thread_id,kind,id));").unwrap();
         let put = |kind: &str, id: &str, v: Value| {

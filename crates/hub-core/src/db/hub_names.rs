@@ -1,5 +1,5 @@
 //! The Hub's own names in its database. Until `2026_12_26_120000_hub_release_names` its release records, the kind and
-//! idempotency keys of its release Operations and its audit commands were named after the Gateway.
+//! idempotency keys of its release Operations and its audit commands were named after the Hub.
 //!
 //! Every database runs the same migrations up to that one, so a fresh and an upgraded one end with the same schema.
 

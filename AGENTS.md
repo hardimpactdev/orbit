@@ -6,7 +6,7 @@ One repository, two products that build, release and deploy separately. **Orbit*
 
 ## Names
 
-The code still carries older names for the same things.
+The code still carries older names for the same things. Do not add new uses: CI's [naming audit](contracts/README.md#retired-names) refuses them.
 
 | Name | Also called | Code |
 | --- | --- | --- |
@@ -34,11 +34,10 @@ The code still carries older names for the same things.
 
 - The flow chart is the operation's contract: steps, refusals and error codes. When behavior changes, correct the chart first, then the code. [docs/design/architecture-charter.md](docs/design/architecture-charter.md) holds the invariants every change keeps.
 - Fix the cause in the component that owns it. Add no fallback, compatibility path or legacy branch.
-- Every operation has an end-to-end proof in `swamp/proof/<family>/<command>.cases.yaml`. Update it with the operation and never delete one. `proofs/` is a newer Bun suite on trial for a few operations ([proofs/README.md](proofs/README.md)): when an operation has a test there, update both.
+- Rust tests prove what an operation decides: validation, access, state, retries and refusals. The live proofs in `proofs/` ([proofs/README.md](proofs/README.md)) prove what it does to a real machine. Update both with the operation, and never weaken or delete a proof to get a change through.
 - Callers use the HTTP API or MCP. There is no CLI.
 - Cover a behavior change with one focused regression test. A test that needs a real daemon or wall-clock time is opt-in (`ORBIT_TEST_*` or `#[ignore]`).
-- On Linux use `dev/cargo.sh` in place of `cargo` for anything that compiles. Keep both products independently buildable in their owning workspace, toolchain and lockfile.
-- Before committing Rust changes on Linux in an automated task turn, format your changes, run the exact clippy command from `python3 monorepo/check.py plan --task-check` once, and run only the tests you added or changed by name filter in their owning workspace (`CARGO_INCREMENTAL=0 dev/cargo.sh test --locked -p <crate> <filter>`, never a full workspace suite and without assuming `--lib` on binary-only crates).
+- On Linux use `CARGO_INCREMENTAL=0 dev/cargo.sh` in place of `cargo` for anything that compiles. Keep both products independently buildable in their owning workspace, toolchain and lockfile.
 - Never touch the running Orbit's files, units or instances on a live host.
 - This repository is public. Keep secrets, private hosts and personal apps out of files, logs, errors and command arguments.
 
@@ -50,10 +49,11 @@ Change the source, regenerate, commit both.
 | --- | --- | --- |
 | `docs/flows-data/` | `docs/flows/**/*.mmd` | `python3 docs/flows/build.py` |
 | Rust-defined parts of `docs/openapi.json` | `contracts/*-operations/` | in `contracts/`: `cargo run --locked -p orbit-hub-openapi -- --write` |
-| <a id="gateway-api-pins"></a>`conn-hub-api/src/{types,ops}.rs`, `contracts/typescript/hub-bridge.export.ts` | `docs/openapi.json` | `dev/regenerate-hub-api-pins.sh`, also after merging `main` |
+| <a id="hub-api-pins"></a>`conn-hub-api/src/{types,ops}.rs`, `contracts/typescript/hub-bridge.export.ts` | `docs/openapi.json` | `dev/regenerate-hub-api-pins.sh`, also after merging `main` |
 | `conn/apps/ios/ConnCore/Generated/` | `conn/crates/conn-ffi/` | `conn/apps/ios/scripts/ios-bindings.sh` |
 
 `contracts/hub-inventory/*.json` is hand-kept: update it when a route or a caller changes.
+Every HTTP route has a Rust test that calls its method and path, or a reasoned entry in the shrinking `untested_routes` allowlist there.
 
 ## Consumers the compiler will not show you
 

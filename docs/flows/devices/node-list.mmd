@@ -1,0 +1,51 @@
+sequenceDiagram
+  %% command: devices:node-list
+  %% kind: devices.node_list
+  autonumber
+  %% lane I icon=terminal pill=caller tone=gray
+  %% lane H icon=server pill=forwards tone=green
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=amber
+  participant I as Linux Instance<br/>Conn Server
+  participant H as Its host<br/>Orbit-services door
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
+  I->>H: Ask which Macs its agents may use<br/>GET http://<bridge>:8319/api/v1/devices/nodes
+  %%> Request:
+  %%> - `ORBIT_SERVICES_URL` is the door and `ORBIT_MODEL_KEY` the bearer, both already in Conn Server's environment
+  %%> - no query and no body
+  Note over H: Match the credential to the container that sent it<br/>whether model forwarding is on or off
+  alt wrong, revoked or borrowed credential, or unknown sender
+    H--xI: 401 invalid_model_key · model_key_revoked<br/>403 model_key_mismatch · model_peer_unknown
+  else owner state, credentials or Hub address unavailable
+    H--xI: 503 model_peer_unavailable · model_credentials_unavailable · model_relay_unavailable
+  else authenticated Instance
+    H->>G: Ask as the host node<br/>GET /api/v1/devices/nodes · node proof · X-Orbit-Instance
+    %%> What it does:
+    %%> - the door sets both headers itself and forwards none of the guest's
+    alt unknown peer or forbidden origin
+      G--xH: 403 peer.identity_unknown · peer.origin_forbidden
+    else no Instance named
+      G--xH: 403 devices.agent_refused
+    else bad proof, macOS host, or an Instance that is not active and awake on this host
+      G--xH: 403 instance_caller.refused
+      %%> - the refusal never says which check failed
+    else vouched Instance
+      G->>D: Read the Macs the host has a direct grant to
+      D-->>G: Node records
+      %%> What it does:
+      %%> - keeps a Mac with a WireGuard address, `devices` on and `devices_allow_agents` on
+      %%> - Hub authority on the host adds no Mac
+      %%> - `platforms` is the Mac's last report, or `offline` for each platform while the Mac is not online
+      %%> - starts no Operation and contacts no node
+      G-->>H: 200 Macs by name<br/>data.nodes[].name · platforms
+    end
+    alt the Hub refused
+      H--xI: The Hub's status and code, without details
+    else no answer, or one the operation does not document
+      H--xI: 502 devices.hub_unavailable
+    else the Macs
+      H-->>I: 200 data.nodes[].name · platforms
+      %%> - no address, token or other node
+    end
+  end

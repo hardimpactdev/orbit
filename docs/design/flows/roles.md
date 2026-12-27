@@ -28,7 +28,7 @@ sequenceDiagram
   %% kind: node.role_add · node.role_converge
   autonumber
   participant C as Caller<br/>HTTP API · MCP
-  participant G as Gateway
+  participant G as Hub
   participant B as NATS
   participant A as Target agent<br/>gets the role
   participant M as Fleet agents<br/>role participants
@@ -51,7 +51,7 @@ sequenceDiagram
   %%> app-dev / app-prod: Incus at its pin, pool, bridge, project, profile, common ACL, stock image, runtime folder, egress proxy, ZFS ARC cap
   %%> deviation: on Beast, Omega's own Incus project omega-instances and its own pool on a new dataset of the fast pool; it never touches the old Orbit's pools, projects or Caddy
   opt role needs certificates
-    Note over G: Sign role certificates<br/>Gateway step
+    Note over G: Sign role certificates<br/>Hub step
     %%> deviation: not in slice 2 (no Omega CA yet); Caddy serves *.omega behind the old Orbit's Caddy
   end
   G->>B: Publish role sites
@@ -83,7 +83,7 @@ sequenceDiagram
 | `app-prod` | As app-dev with the release pool and project `orbit-releases`, the production runtime folder without dev tools, the power helper for preparation sleep; on a non-nested node without other swap, `zram-swap.service`, which runs the agent's own `zram-swap` command | Same; `zram swap` drifts while swap is off |
 | `database` | `package.ensure` Docker; `systemd.unit.ensure` docker | Docker answers |
 | `websocket` | Run the pinned Reverb container with a read-only registry directory. Configure its private listener through Caddy. | The agent checks the local listener, then watches the registry and replaces `apps.json` atomically. |
-| `nats` | None for adoption. `orbit-hub broker-adopt --node <name>` (`3D-5`) adopts an installed broker in place: it runs the read-only `broker-probe` checks (a managed node through its Technician's `nats.inspect`, the agentless serving Hub through a local read), then records the node's `active` `nats` row and the verified broker settings in one `BEGIN IMMEDIATE` transaction. It never restarts the broker or writes its config, certificates or `JetStream` store. `broker-unadopt` undoes only that record, and refuses when anything changed since. SQLite keeps one `nats` row at most (`node_roles_single_nats`). Relocation (`3J-4`) comes later. | Doctor compares `nats` like every other role. |
+| `nats` | None for adoption. `orbit-hub broker-adopt --node <name>` (`3D-5`) adopts an installed broker in place: it runs the read-only `broker-probe` checks (a managed node through its Orbit Agent's `nats.inspect`, the agentless serving Hub through a local read), then records the node's `active` `nats` row and the verified broker settings in one `BEGIN IMMEDIATE` transaction. It never restarts the broker or writes its config, certificates or `JetStream` store. `broker-unadopt` undoes only that record, and refuses when anything changed since. SQLite keeps one `nats` row at most (`node_roles_single_nats`). Relocation (`3J-4`) comes later. | Doctor compares `nats` like every other role. |
 
 Every order is desired state: it reads, changes only what differs, and answers a change count. A converge sends the same
 orders; unchanged phases may be skipped by digest, but the check always runs.
@@ -101,7 +101,7 @@ sequenceDiagram
   %% kind: node.role_remove
   autonumber
   participant C as Caller<br/>HTTP API · MCP
-  participant G as Gateway
+  participant G as Hub
   participant B as NATS
   participant A as Target agent
   participant M as Fleet agents
@@ -168,7 +168,7 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
    [README](/design/flows#decided)). The action reports its phases (prerequisites, role, sites, firewall, check) as progress and
    in the receipt, so a failure names the phase. Converges skip unchanged items by digest; that is the fast-converge work in
    slice 5.
-2. **Pool on Beast.** Decided: the Gateway names the parent dataset (`fast/omega-instances`) in the order; the agent creates
+2. **Pool on Beast.** Decided: the Hub names the parent dataset (`fast/omega-instances`) in the order; the agent creates
    the dataset and the Incus pool when absent and refuses any other existing pool of that name.
 3. **Caddy port on Beast.** Decided (slice 2): a role setting `caddy_http_port` for app-dev; the old Orbit's Caddy forwards
    `*.omega` to it.
@@ -189,14 +189,14 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
   `instance.host_busy` while containers exist. Each role's SHA-256 plan digest is stored in
   `/var/lib/<prefix>/agent/roles/<role>` and checked continuously by the observer (`roles::check`: packages, unit states,
   watched paths); `node.converge` (including a `roles`-scoped converge) skips roles whose plan digest matches and have no
-  drift unless `full` is set. After a Gateway restart, `node.converge` rebuilds its plan from the stored Operation input
+  drift unless `full` is set. After a Hub restart, `node.converge` rebuilds its plan from the stored Operation input
   and current records. Standalone role Operations interrupted by a restart fail and can be retried.
 - **Differs:**
   - One `role.add` action per role (and one `node.converge` action per node for a role batch) without separate
     prerequisites/sites/firewall/end-check phase orders (`WaitHttp` and service checks run inside the role's steps).
   - No separate `node.role_converge` Operation kind; `node.converge` with a `roles` scope converges specific roles (and a
     repeat `role.add` converges a failed role).
-  - A non-nested ZFS node must already have its Incus pool; the Gateway does not yet pass a parent dataset for the agent to
+  - A non-nested ZFS node must already have its Incus pool; the Hub does not yet pass a parent dataset for the agent to
     create (open question 2).
   - While `ORBIT_INSTANCE_PROXY` can wire containers to an existing proxy, the role does not install an egress proxy
     service, ZFS ARC cap, or OS release check.

@@ -64,7 +64,7 @@ fn refused(e: GitHubError) -> ApiError {
         GitHubError::Missing => ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "github_token.unconfigured",
-            "no GitHub App is recorded on the Gateway",
+            "no GitHub App is recorded on the Hub",
         ),
         GitHubError::NotInstalled => ApiError::new(
             StatusCode::FORBIDDEN,

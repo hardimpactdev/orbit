@@ -217,7 +217,7 @@ pub(crate) async fn snapshot(
 }
 
 /// Masked field values in the top document and in every frame this session can read. A frame's
-/// own content never reaches a snapshot, but the page around it may mirror a value (T3 reads
+/// own content never reaches a snapshot, but the page around it may mirror a value (upstream reads
 /// each frame's values too). A frame that cannot be read (another process) is skipped.
 async fn dotted_values(
     browser: &Browser,

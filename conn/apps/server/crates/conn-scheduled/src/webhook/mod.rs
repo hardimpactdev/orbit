@@ -1,5 +1,5 @@
 //! Webhook tasks: a request to `/api/hooks/<task id>/<token>` runs the task with a prompt
-//! filled in from the request. Behaviour follows `apps/server/src/scheduledTasks/` in the T3
+//! filled in from the request. Behaviour follows `apps/server/src/scheduledTasks/` in the upstream
 //! server (`webhookRoute.ts`, `ScheduledTaskService.ts`, `webhookTemplate.ts`,
 //! `webhookFilter.ts`, `webhookVerification.ts`, `webhookDedupe.ts`).
 //!
@@ -428,7 +428,7 @@ pub(super) fn decode(
     let mut input: ScheduledTaskUpsertScheduleWebhook = from_json(request.schedule.clone())
         .map_err(|e| super::Failure::Invalid(format!("Invalid schedule: {e}")))?;
     check_schedule(&input)?;
-    // T3's `SecretRef` decodes trimmed and non-blank.
+    // Upstream's `SecretRef` decodes trimmed and non-blank.
     if let Some(Some(signature)) = &mut input.signature
         && let Some(reference) = &mut signature.secret_ref
     {
@@ -854,7 +854,7 @@ impl ScheduledTasks {
         }
     }
 
-    /// `triggerWebhook`: checks a request in T3's order and starts the run. A wrong token
+    /// `triggerWebhook`: checks a request in upstream's order and starts the run. A wrong token
     /// and an unknown hook look the same, and neither is logged.
     pub async fn trigger_webhook(&self, delivery: Delivery) -> Result<TriggerResult, TaskError> {
         let admission = self.hooks().admission_gate.read().await;

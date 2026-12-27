@@ -1,11 +1,11 @@
 //! The text in-thread Find searches: the segments a message or plan shows once its Markdown
-//! is rendered, as T3's `threadFindText.ts`. Emphasis and a link's label join the text around
+//! is rendered, as upstream's `threadFindText.ts`. Emphasis and a link's label join the text around
 //! them; a link's destination is not shown, so it is not searched. A block (paragraph,
 //! heading, list item, table cell, code block, line break) ends a segment, so a phrase never
 //! spans two. An assistant's HTML shows its text, as `rehype-raw` and `rehype-sanitize` show
 //! it; a footnote shows its number, and the definitions follow under `Footnotes`.
 //!
-//! Not built: T3's file-link labels, citation cards, composer context chips, skill labels,
+//! Not built: upstream's file-link labels, citation cards, composer context chips, skill labels,
 //! Codex directives, artifact templates and `★ Insight` blocks. Find skips their text.
 
 use std::borrow::Cow;
@@ -25,7 +25,7 @@ pub(crate) fn segments(item: &Value) -> Vec<String> {
     }
 }
 
-/// Which of T3's two Markdown pipelines renders the text.
+/// Which of upstream's two Markdown pipelines renders the text.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     /// `remark-breaks` (each line break shows), single tildes kept, HTML shown as typed.
@@ -471,7 +471,7 @@ fn trails(at: &impl Fn(usize) -> Option<char>, len: usize) -> Vec<bool> {
     trails
 }
 
-/// The tags that end a segment, T3's `THREAD_FIND_BLOCK_TAGS`.
+/// The tags that end a segment, upstream's `THREAD_FIND_BLOCK_TAGS`.
 const BLOCK_TAGS: &[&str] = &[
     "address",
     "article",

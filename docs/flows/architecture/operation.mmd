@@ -3,41 +3,41 @@ sequenceDiagram
   %% kind: architecture.operation
   autonumber
   %% lane Caller icon=terminal pill=caller tone=gray
-  %% lane Gateway icon=gateway pill=control tone=blue
+  %% lane Hub icon=gateway pill=control tone=blue
   %% lane DB icon=database pill=store tone=purple
   %% lane NATS icon=workflow pill=bus tone=green
   %% lane Agent icon=server pill=executes tone=amber
   %% deviation: HTTP / MCP caller, SQLite fleet store, and whole-action NATS JetStream orders/receipts replace CLI, PostgreSQL/Swamp, and ADR 0271 one-primitive-per-resource rule — recorded architecture decisions
   participant Caller as Caller<br/>HTTP API · MCP
-  participant Gateway as Gateway<br/>orbit-gateway
+  participant Hub as Hub<br/>orbit-hub
   participant DB as SQLite<br/>fleet state
   participant NATS as NATS JetStream<br/>orders · receipts
   participant Agent as Node agent<br/>orbit-agent
-  Caller->>Gateway: Request a state change<br/>HTTP /api/v1 · MCP
+  Caller->>Hub: Request a state change<br/>HTTP /api/v1 · MCP
   %%> Request:
   %%> - panels, scripts, and coding agents call the HTTP API under `/api/v1` or the MCP server
-  %%> - Operations start only through the HTTP API, MCP, or the Gateway itself; agents never start Operations
+  %%> - Operations start only through the HTTP API, MCP, or the Hub itself; agents never start Operations
   %%> Before admission:
-  %%> - the Gateway checks WireGuard peer identity and node access, validates inputs, and checks guards before recording anything, returning `403`, `404`, `409`, or `422` (`validation.failed` with per-field `details`) on refusal
-  Gateway->>DB: Record Operation<br/>status: running or queued
+  %%> - the Hub checks WireGuard peer identity and node access, validates inputs, and checks guards before recording anything, returning `403`, `404`, `409`, or `422` (`validation.failed` with per-field `details`) on refusal
+  Hub->>DB: Record Operation<br/>status: running or queued
   %%> What it does:
   %%> - writes a durable Operation row with a UUID, target node, kind, recorded inputs, and registers its per-resource holds and Hub FIFO node ownership in the same transaction
   %%> - records `status: running` when every required node lock is granted immediately, or `status: queued` when waiting in stable acceptance (`rowid`) order behind earlier node work
   %%> Why before dispatch:
-  %%> - recording the Operation and its FIFO position atomically guarantees a stable ID and preserves wait order across Gateway restarts before any order is sent or pin is mutated
-  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll hint
+  %%> - recording the Operation and its FIFO position atomically guarantees a stable ID and preserves wait order across Hub restarts before any order is sent or pin is mutated
+  Hub-->>Caller: 202 Accepted<br/>Operation ID · poll hint
   %%> Returns:
   %%> - HTTP `202 Accepted` with the Operation record (`running` or `queued`), its UUID, and `poll_after_seconds: 2`
   %%> Async contract:
   %%> - closing the HTTP connection never cancels the Operation; a queued Operation waits in Hub FIFO order until every target node lock is granted, transitions to `running`, and only then applies deferred mutations and sends orders
-  Gateway->>NATS: Publish Order<br/>orbit.agent.{node}.orders
+  Hub->>NATS: Publish Order<br/>orbit.agent.{node}.orders
   %%> What it does:
   %%> - publishes one whole-action `Order` (`id: <operation>.<kind>.<step>`, `kind`, sealed `params`, `expires_at`) to the `ORBIT_ORDERS` work-queue stream with `Nats-Msg-Id` set to `<operation>.<kind>.<step>` plus a per-send nonce
-  %%> - retries publishing until the action deadline if NATS is briefly unreachable; waits if the node is down until the agent returns or the order expires; after Gateway downtime, a resumed job resends the same order ID and the agent answers from its journal
+  %%> - retries publishing until the action deadline if NATS is briefly unreachable; waits if the node is down until the agent returns or the order expires; after Hub downtime, a resumed job resends the same order ID and the agent answers from its journal
   NATS->>Agent: Pull Order<br/>durable consumer node-{node}
   %%> What it does:
   %%> - `orbit-agent` pulls one order per free worker slot from its durable consumer, which it names itself: it asks the broker for no consumer or stream information
-  %%> - a pull while the Gateway has not made the consumer yet is tried again, at most 2 s later
+  %%> - a pull while the Hub has not made the consumer yet is tried again, at most 2 s later
   %%> - refuses expired orders and checks its results journal first (matching both order ID and action kind; a kind mismatch is refused) so a resent order answers without running twice
   Note over Agent: Run whole action<br/>progress acks · journal result
   %%> What it does:
@@ -48,25 +48,25 @@ sequenceDiagram
   %%> - publishes a `Receipt` (`order`, `result`) to the `ORBIT_RECEIPTS` work-queue stream
   %%> - sends no `Nats-Msg-Id`: JetStream compares it across all nodes, so another node could suppress the receipt by using its ID first
   %%> - acknowledges the order only after JetStream stores the receipt; a receipt whose store was not confirmed may be stored twice
-  NATS->>Gateway: Deliver Receipt<br/>consumer hub-receipts
+  NATS->>Hub: Deliver Receipt<br/>consumer hub-receipts
   %%> What it does:
-  %%> - the Gateway's receipt router reads receipts from `hub-receipts`, verifies the node matches the order, and hands the receipt to the waiting Operation job
+  %%> - the Hub's receipt router reads receipts from `hub-receipts`, verifies the node matches the order, and hands the receipt to the waiting Operation job
   %%> - a second receipt of the same order finds no waiting job, changes nothing, and is dropped once its Operation ended
   %%> - the consumer was called `gateway-receipts`. A Hub that finds it keeps reading it until no release can switch back, then settles the receipt at hand, deletes it and reads the rest from `hub-receipts`: a work queue takes one of the two at a time, and an unsettled receipt stays in the stream
   alt action succeeds
-    Gateway->>DB: Save state and finish<br/>status: succeeded
+    Hub->>DB: Save state and finish<br/>status: succeeded
     %%> Result:
     %%> - updates fleet state and marks the Operation `succeeded` with its `result` and `finished_at`
   else action fails or expires
-    Gateway->>DB: Record failure<br/>status: failed
+    Hub->>DB: Record failure<br/>status: failed
     %%> Result:
     %%> - marks the Operation `failed` with its `error` message and `finished_at`
   end
   loop poll until finished
-    Caller->>Gateway: Poll Operation status<br/>GET /api/v1/operations/{id}
+    Caller->>Hub: Poll Operation status<br/>GET /api/v1/operations/{id}
     %%> What it does:
     %%> - polls `operation:show` after `poll_after_seconds` (starts at `2` seconds and backs off up to `15` seconds while `running`)
-    Gateway-->>Caller: 200 OK<br/>queued · running · succeeded · failed
+    Hub-->>Caller: 200 OK<br/>queued · running · succeeded · failed
     %%> Returns:
     %%> - while `queued` or `running`, keep polling; once `succeeded`, `failed`, or `cancelled`, `poll_after_seconds` is `null` and `result` or `error` holds the outcome
   end

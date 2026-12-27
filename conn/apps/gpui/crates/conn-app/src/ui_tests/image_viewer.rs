@@ -14,7 +14,7 @@ use super::{
     center_by_label, kitchen_sink_shell, kitchen_sink_thread, linked_mini_shell, mount_app,
     mount_app_with_server, press,
 };
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::chat::image_viewer::{TestLoad, ViewerItem, png_for_test};
 
 /// A thread whose first message carries `count` images.
@@ -46,7 +46,7 @@ fn click(window: &mut Window, cx: &mut gpui_kit::App, at: Point<Pixels>) {
     window.render_frame(cx);
 }
 
-fn viewer_open(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> bool {
+fn viewer_open(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> bool {
     cx.read(|cx| app.read(cx).image_viewer_for_test().is_some())
 }
 
@@ -59,7 +59,7 @@ fn size_of(window: &Window, label: &str) -> (f32, f32) {
 fn open(
     cx: &mut TestAppContext,
     window: gpui_kit::AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     items: Vec<ViewerItem>,
 ) {
     let _ = cx.update_window(window, |_, window, cx| {
@@ -74,7 +74,7 @@ fn open(
 fn resolve(
     cx: &mut TestAppContext,
     window: gpui_kit::AnyWindowHandle,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     index: usize,
     load: TestLoad,
 ) {

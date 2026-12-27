@@ -1,6 +1,6 @@
 //! The checkouts `GET /api/orbit/work` reads ([`Engine::work_checkouts`]): every live or
 //! archived thread with a stored worktree or a well-formed folder binding, deleted ones not.
-//! A Station that runs its task threads rowless names them by `folderPath` alone.
+//! A Conn Server that runs its task threads rowless names them by `folderPath` alone.
 
 use super::*;
 

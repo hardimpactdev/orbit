@@ -2,12 +2,12 @@
 //! owner, through sqlx. Ported from the old Orbit agent's `sql_load.rs` on `feat/gateway-rust-migration`.
 //!
 //! One long order: the action checks the input, logs in as the owner, proves the database is the one Orbit recorded and
-//! empty, opens the dump the Gateway keeps for this node, loads it and answers the result as the order's receipt. It
+//! empty, opens the dump the Hub keeps for this node, loads it and answers the result as the order's receipt. It
 //! runs on its own order task, which keeps the order alive with progress acknowledgements, so a load of up to an hour
 //! never holds up another order on the node. A refusal before the load answers with `database_state: unchanged`.
 //!
 //! The dump streams over the bulk lane through the statement splitter into the session: no copy is held in memory or
-//! written to disk. A connection that breaks resumes at the last block the load took. Its size and SHA-256 must match what the Gateway admitted; a mismatch at the end fails the load
+//! written to disk. A connection that breaks resumes at the last block the load took. Its size and SHA-256 must match what the Hub admitted; a mismatch at the end fails the load
 //! before the commit. The load is one transaction with a hard limit of [`LOAD_LIMIT`], its rollback and recount
 //! included, so it always ends with a result. The result carries counts and an error code and line, never names, text
 //! or data.
@@ -33,7 +33,7 @@ use crate::server::Driver;
 use super::dump::{Dialect, Escapes, Item, Refusal, Source, Splitter};
 use super::{privilege, session, valid_name_max};
 
-/// The largest dump the Gateway may store for one import, compressed or not.
+/// The largest dump the Hub may store for one import, compressed or not.
 pub const DUMP_MAX: u64 = orbit_bulk::ticket::Kind::DatabaseDump.max_bytes();
 /// The load's hard limit from its start, rollback and recount included.
 const LOAD_LIMIT: Duration = orbit_proto::database_limits::IMPORT_LOAD;
@@ -51,7 +51,7 @@ const CHUNKS: usize = 1;
 /// thread, where the load's deadline cannot interrupt a wait.
 const STALL: Duration = Duration::from_secs(150);
 
-/// The dump the Gateway keeps for this node: its name, its size and its SHA-256 (hex).
+/// The dump the Hub keeps for this node: its name, its size and its SHA-256 (hex).
 #[derive(Deserialize)]
 struct DumpObject {
     name: String,
@@ -127,7 +127,7 @@ fn login_failed() -> Answer {
     Answer::refused("login_failed")
 }
 
-/// An import key: the 32 lowercase hex digits the Gateway gave the import.
+/// An import key: the 32 lowercase hex digits the Hub gave the import.
 fn valid_key(key: &str) -> bool {
     key.len() == 32 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -206,7 +206,7 @@ pub type Download = Arc<dyn Fn(&str, &Stored, DumpSink) -> Result<(), String> + 
 
 /// Node settings for a database import.
 pub struct ImportNode {
-    /// Downloads a dump the Gateway keeps for this node; none without a connection to the Gateway.
+    /// Downloads a dump the Hub keeps for this node; none without a connection to the Hub.
     pub download: Option<Download>,
     pub postgres_port: u16,
 }
@@ -221,7 +221,7 @@ pub fn import(node: &ImportNode, params: &Value) -> Result<Value, String> {
     let download = node
         .download
         .as_ref()
-        .ok_or("the agent has no connection to the Gateway for the dump")?;
+        .ok_or("the agent has no connection to the Hub for the dump")?;
     let address = session::address(&json!({"address": input.address}))?;
     let port = input.port.unwrap_or(match driver {
         Driver::Pgsql => node.postgres_port,
@@ -1133,11 +1133,11 @@ mod tests {
     }
 
     #[test]
-    fn an_import_needs_the_gateway() {
+    fn an_import_needs_the_hub() {
         let ctx = ctx();
         assert_eq!(
             import(&ctx, &params()),
-            Err("the agent has no connection to the Gateway for the dump".into())
+            Err("the agent has no connection to the Hub for the dump".into())
         );
     }
 }

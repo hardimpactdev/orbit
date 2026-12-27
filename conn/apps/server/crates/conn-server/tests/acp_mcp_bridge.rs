@@ -345,7 +345,7 @@ fn one_shot_refuses_missing_or_malformed_credentials_before_connecting() {
     refuse(&mut command);
     command.env("CONN_ACP_MCP_AUTHORIZATION", format!("Bearer {secret}\n"));
     refuse(&mut command);
-    // T3's name is not read, alone or beside a malformed credential.
+    // Upstream's name is not read, alone or beside a malformed credential.
     command
         .env_remove("CONN_ACP_MCP_AUTHORIZATION")
         .env("T3_ACP_MCP_AUTHORIZATION", format!("Bearer {foreign}"));

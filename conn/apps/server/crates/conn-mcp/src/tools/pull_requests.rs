@@ -2,7 +2,7 @@
 //! `unlink_pull_request`, `unlink_pull_requests` and `list_thread_pull_requests`
 //! (`apps/server/src/mcp/toolkits/pullRequests/handlers.ts`, `pullRequestTarget.ts`).
 //! Keys, URLs and chains come from the host definition registry
-//! (`conn_source_control::registry`), as T3's come from `sourceControlDefinitions`.
+//! (`conn_source_control::registry`), as upstream's come from `sourceControlDefinitions`.
 //!
 //! `watch_pull_request` and `unwatch_pull_request` follow `PullRequestWatchService.setWatching`;
 //! `read_pull_request_guide` follows the toolkit's `locateAll`. `write_pull_request_guides` is
@@ -426,7 +426,7 @@ fn list(thread: &Value, cursor: Option<&str>, states: Option<&[Value]>) -> Value
 // ---- Handlers ----------------------------------------------------------------------------
 
 impl Cx<'_> {
-    /// `requireThread`: the named thread, else the caller's own; T3's `threadNotFound` text.
+    /// `requireThread`: the named thread, else the caller's own; upstream's `threadNotFound` text.
     pub(super) async fn pull_request_thread(&self, args: &Args) -> Result<Value, ToolError> {
         let requested = args.get("threadId").and_then(Value::as_str);
         let Some(thread_id) = requested.or(self.caller_thread_id()).map(str::to_owned) else {
@@ -712,7 +712,7 @@ pub(super) fn project_not_found(repository: &str) -> String {
     )
 }
 
-/// The `message` of a pull request contract failure, as T3's error classes render it.
+/// The `message` of a pull request contract failure, as upstream's error classes render it.
 pub(super) fn contract_message(error: &Value) -> String {
     match error["_tag"].as_str() {
         Some("PullRequestUnavailableError") => match error["reason"].as_str() {
@@ -1053,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_page_and_chain_as_t3_does() {
+    fn lists_page_and_chain_as_upstream_does() {
         let link = |n: u64, head: &str, base: &str, at: &str| {
             json!({"host": "github.com", "repository": "o/r", "number": n,
                 "url": format!("https://github.com/o/r/pull/{n}"), "source": "agent", "linkedAt": at,

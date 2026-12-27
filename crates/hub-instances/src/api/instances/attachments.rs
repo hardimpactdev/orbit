@@ -732,7 +732,7 @@ mod tests {
 
     use super::*;
     use crate::api::instances::tests::instance_on;
-    use crate::api::tests::{call, state};
+    use crate::api::tests::{call, finished, online_node, state};
     use crate::db::{self, databases::NewDatabase};
     use laravel::Application;
 
@@ -1119,12 +1119,16 @@ mod tests {
 
     /// Records `shop-dev` under `DB` as a finished add leaves it.
     async fn attached(id: i64) {
+        attached_as(id, "DB").await;
+    }
+
+    async fn attached_as(id: i64, prefix: &str) {
         let d = ddb::get_database("shop-dev").await.unwrap().unwrap();
         let server = ddb::get_server_by_id(d.server_id).await.unwrap().unwrap();
-        ddb::set_target(id, "DB", d.id, Utc::now()).await.unwrap();
+        ddb::set_target(id, prefix, d.id, Utc::now()).await.unwrap();
         let mut env = idb::get(id).await.unwrap().unwrap().environment;
         env.extend(attach::database_values(
-            "DB",
+            prefix,
             &d,
             &server,
             "10.253.0.1".parse().unwrap(),
@@ -1261,6 +1265,95 @@ mod tests {
         assert_eq!(ddb::instance_attachments(1).await.unwrap(), 1);
     }
 
+    fn detaching_agent() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = crate::bus::fake::Agent::new(|_, params| {
+                let removed = params["environment"]["remove"].as_array().unwrap();
+                if removed.iter().any(|edit| edit["key"] == "BROKEN_HOST") {
+                    return Err(orbit_proto::ActionError::coded(
+                        "env.write_failed",
+                        "the container refused the change",
+                    ));
+                }
+                Ok(json!({"environment": {"status": "changed"}, "access": {"changed": false}}))
+            });
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    /// A removal by `prefix` takes only that attachment's keys, and the server stays reachable while another attachment
+    /// uses it. A change the node refuses leaves the attachment.
+    #[laravel::test(app = detaching_agent)]
+    async fn database_remove_detaches_the_prefix_the_node_confirms(app: Application) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap().clone();
+        online_node(&agent, "dev", &["app-dev"]).await;
+        let id = fleet().await;
+        for prefix in ["DB", "REPORTING", "BROKEN"] {
+            attached_as(id, prefix).await;
+        }
+        let remove = async |body: Option<Value>| {
+            let path = uri(id, "database-connections/shop-dev");
+            let (status, res) = call(&s, Method::DELETE, &path, body).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            finished(&s, res["data"]["id"].as_str().unwrap()).await
+        };
+        let prefixes = async || -> Vec<String> {
+            let targets = ddb::targets(id).await.unwrap();
+            targets.into_iter().map(|target| target.prefix).collect()
+        };
+        let keys = async |prefix: &str| {
+            let environment = idb::get(id).await.unwrap().unwrap().environment;
+            attach::database_keys(prefix)
+                .iter()
+                .filter(|key| environment.contains_key(*key))
+                .count()
+        };
+
+        let done = remove(Some(json!({"prefix": "REPORTING"}))).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["input"]["prefix"], "REPORTING");
+        assert_eq!(done["result"]["operation"], "detach");
+        assert_eq!(done["result"]["prefix"], "REPORTING");
+        assert_eq!(done["result"]["changed"], true);
+        assert_eq!(done["result"]["key_count"], 13);
+        let run = agent.runs().pop().unwrap();
+        assert_eq!(
+            (run.node.as_str(), run.kind.as_str()),
+            ("dev", orbit_proto::action::INSTANCE_CONNECTION_ENVIRONMENT)
+        );
+        assert_eq!(run.params["environment"]["set"], json!([]));
+        let removed: Vec<_> = run.params["environment"]["remove"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edit| edit["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(removed, attach::database_keys("REPORTING"));
+        assert_eq!(
+            run.params["access"]["endpoints"],
+            json!([{"address": "10.253.0.1", "port": 5433}])
+        );
+        assert_eq!(prefixes().await, ["BROKEN", "DB"]);
+        assert_eq!((keys("REPORTING").await, keys("DB").await), (0, 6));
+
+        let failed = remove(Some(json!({"prefix": "BROKEN"}))).await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(failed["error_code"], "env.write_failed", "{failed}");
+        assert_eq!(prefixes().await, ["BROKEN", "DB"]);
+        assert_eq!(keys("BROKEN").await, 6);
+
+        // Without a prefix the removal takes `DB`.
+        let done = remove(None).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["prefix"], "DB");
+        assert_eq!(prefixes().await, ["BROKEN"]);
+        assert_eq!(keys("DB").await, 0);
+        crate::api::tests::assert_operations_hold_none_of(&["pw-secret"]).await;
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn websocket_add_and_remove_follow_orbit(app: Application) {
         let s = state(&app).await;
@@ -1322,6 +1415,36 @@ mod tests {
         let (status, res) = call(&s, Method::DELETE, &uri(id, "websocket-apps/shop"), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         assert_eq!(res["data"]["kind"], "instance.websocket_remove");
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn websocket_changes_refuse_unknown_instances_without_changes(app: Application) {
+        let s = state(&app).await;
+        let id = fleet().await;
+        wdb::create("shop", "sid", "skey", "ssec", Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        let app = wdb::get("shop").await.unwrap().unwrap();
+        wdb::set_target(id, app.id, Utc::now()).await.unwrap();
+        let instances = idb::list(&idb::Filter::default(), 50).await.unwrap();
+        let apps = wdb::list(None, 50).await.unwrap();
+        let version = wdb::version().await.unwrap();
+        let operations = crate::api::tests::operation_count().await;
+        for method in [Method::PUT, Method::DELETE] {
+            let (status, body) = call(&s, method, &uri(999999, "websocket-apps/shop"), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(code(&body), "not_found");
+            assert_eq!(crate::api::tests::operation_count().await, operations);
+            assert_eq!(wdb::list(None, 50).await.unwrap(), apps);
+            assert_eq!(wdb::version().await.unwrap(), version);
+            assert_eq!(wdb::attached_instance_ids(app.id).await.unwrap(), [id]);
+            assert_eq!(wdb::target(999999).await.unwrap(), None);
+            assert_eq!(
+                idb::list(&idb::Filter::default(), 50).await.unwrap(),
+                instances
+            );
+        }
     }
 
     #[laravel::test(app = crate::app::testing)]

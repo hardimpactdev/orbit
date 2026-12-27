@@ -1,4 +1,4 @@
-//! A test-only extension that exercises the Gateway's extension switch and hooks.
+//! A test-only extension that exercises the Hub's extension switch and hooks.
 
 use axum::{Extension as RequestExtension, Json};
 use futures::future::BoxFuture;
@@ -34,7 +34,7 @@ impl Extension for Probe {
     }
 
     fn description(&self) -> &'static str {
-        "A test extension that exercises the switch and Gateway hooks."
+        "A test extension that exercises the switch and Hub hooks."
     }
 
     fn routes(&self, route: &mut Api<'_>) {
@@ -208,7 +208,7 @@ fn refusal(code: &'static str, message: &'static str, project_id: i64) -> Refusa
     Refusal::conflict(code, message).with_details(json!({"project_id": project_id}))
 }
 
-/// Adds the probe to the Gateway's registry.
+/// Adds the probe to the Hub's registry.
 pub fn register(registry: &mut Registry) {
     registry.register(Probe);
 }

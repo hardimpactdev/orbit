@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use serde_json::json;
 
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::chat::markdown::diagram_key;
 
 use super::super::{kitchen_sink_shell, mount_app, settle_timeline};
@@ -58,7 +58,7 @@ pub(super) fn assistant(id: &str, markdown: String, streaming: bool) -> Timeline
 
 pub(super) fn show(
     cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
+    app: &Entity<ConnMacApp>,
     thread_id: &str,
     entries: Vec<TimelineEntry>,
 ) {

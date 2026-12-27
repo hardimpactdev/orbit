@@ -328,6 +328,69 @@ async fn replicas_gate_remote_creates_and_preserve_local_placement(app: Applicat
     assert_eq!(code(&refused), "instance.replica_ineligible");
 }
 
+#[laravel::test(app = replica_app)]
+async fn replica_list_refuses_unknown_instances_and_creates_no_destinations(app: Application) {
+    let s = state(&app).await;
+    let (id, _) = fixture(&s).await;
+    let before = idb::list(&idb::Filter::default(), 50).await.unwrap();
+    let operations = operation_count().await;
+    assert_eq!(list(&s, id).await, json!([]));
+    assert_eq!(operation_count().await, operations);
+    let (status, body) = call(&s, Method::GET, &format!("{I}/999999/replicas"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(code(&body), "not_found");
+    assert_eq!(operation_count().await, operations);
+    assert!(db::replicas::list(id, None).await.unwrap().is_empty());
+    assert_eq!(
+        idb::list(&idb::Filter::default(), 50).await.unwrap(),
+        before
+    );
+    assert!(s.bus.agent().unwrap().runs().is_empty());
+}
+
+#[laravel::test(app = replica_app)]
+async fn replica_set_refuses_local_production_and_unknown_destinations(app: Application) {
+    let s = state(&app).await;
+    let (id, cluster) = fixture(&s).await;
+    db::insert_node("prod", "10.44.0.9", &["app-prod".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("prod", "app-prod", "active", Utc::now())
+        .await
+        .unwrap();
+    clusters::add_member(cluster, "prod", Utc::now())
+        .await
+        .unwrap();
+    let before = idb::list(&idb::Filter::default(), 50).await.unwrap();
+    let operations = operation_count().await;
+    for (destination, status, expected) in [
+        ("dev", StatusCode::CONFLICT, "instance.replica_ineligible"),
+        ("prod", StatusCode::CONFLICT, "instance.replica_ineligible"),
+        (
+            "unknown",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        ),
+    ] {
+        let (got, body) = call(
+            &s,
+            Method::POST,
+            &format!("{I}/{id}/replicas"),
+            Some(json!({"destination":destination,"enabled":true})),
+        )
+        .await;
+        assert_eq!(got, status, "{destination}: {body}");
+        assert_eq!(code(&body), expected, "{destination}");
+        assert!(db::replicas::list(id, None).await.unwrap().is_empty());
+        assert_eq!(
+            idb::list(&idb::Filter::default(), 50).await.unwrap(),
+            before
+        );
+        assert_eq!(operation_count().await, operations);
+        assert!(s.bus.agent().unwrap().runs().is_empty());
+    }
+}
+
 /// Release one receipt and keep the next step (possibly the next generation) held.
 async fn advance(s: &TestState) {
     let agent = s.bus.agent().unwrap();
@@ -968,7 +1031,7 @@ async fn replica_recovery_after_interruption_and_source_removal_is_generation_sc
         .plan;
     assert!(!cleanup(&s).await.unwrap());
     // Simulate process loss after staging but before receipt. Recovery sees an open
-    // operation until Gateway startup marks it interrupted.
+    // operation until Hub startup marks it interrupted.
     let mut interrupted = crate::operations::record(
         "remote",
         action::INSTANCE_REPLICA,
@@ -1026,7 +1089,7 @@ async fn refreshed(s: &TestState, id: i64, node: &str, before: &Value) -> Value 
     panic!("no new refresh of the replica on {node}");
 }
 
-/// Records a refresh of the replica on `node` the way an older Gateway did, ended with `code` as a restart leaves it.
+/// Records a refresh of the replica on `node` the way an older Hub did, ended with `code` as a restart leaves it.
 async fn ended_refresh(id: i64, node: &str, cluster: i64, code: &str) -> Value {
     let i = idb::get(id).await.unwrap().unwrap();
     let mut op = crate::operations::record(
@@ -1049,7 +1112,7 @@ async fn ended_refresh(id: i64, node: &str, cluster: i64, code: &str) -> Value {
 }
 
 #[laravel::test(app=replica_app)]
-async fn replica_refresh_interrupted_by_a_restart_runs_again_at_gateway_start(app: Application) {
+async fn replica_refresh_interrupted_by_a_restart_runs_again_at_hub_start(app: Application) {
     use crate::api::instances::replicas::retry;
     let s = state(&app).await;
     let (id, cluster) = fixture(&s).await;
@@ -1059,7 +1122,7 @@ async fn replica_refresh_interrupted_by_a_restart_runs_again_at_gateway_start(ap
     );
     done(&s, &set(&s, id, "broken", true).await).await;
     let disabled = set(&s, id, "broken", false).await;
-    // The default deployed, its refresh started and the Gateway restarted under it.
+    // The default deployed, its refresh started and the Hub restarted under it.
     idb::set_seed(id, "seed-def5678", "def5678", Utc::now())
         .await
         .unwrap();
@@ -1102,7 +1165,7 @@ async fn replica_refresh_failed_on_an_unready_node_runs_again_when_it_is_ready(a
         .record(applied_report("remote", &settings, true), Utc::now());
     let first = set(&s, id, "remote", true).await;
     assert_eq!(done(&s, &first).await["status"], "succeeded");
-    // The Gateway asks before the node reported its settings applied again.
+    // The Hub asks before the node reported its settings applied again.
     s.node_states
         .record(applied_report("remote", &settings, false), Utc::now());
     idb::set_seed(id, "seed-def5678", "def5678", Utc::now())
@@ -1113,7 +1176,7 @@ async fn replica_refresh_failed_on_an_unready_node_runs_again_when_it_is_ready(a
     assert_eq!(failed["readiness"], "failed", "{failed}");
     assert_eq!(failed["error_code"], "instance.nested_fleet_unavailable");
     assert_eq!(failed["verified_version"], "abc1234");
-    // Gateway start and a report that still shows nothing applied leave it waiting.
+    // Hub start and a report that still shows nothing applied leave it waiting.
     crate::api::instances::replicas::retry(&s, None)
         .await
         .unwrap();
@@ -1161,7 +1224,7 @@ async fn replica_refresh_retries_only_the_current_seed_and_other_failures_at_sta
     use crate::api::instances::replicas::retry;
     let s = state(&app).await;
     let (id, cluster) = fixture(&s).await;
-    // A row an older Gateway left: its refresh of abc1234 waited on the node, then the default deployed again.
+    // A row an older Hub left: its refresh of abc1234 waited on the node, then the default deployed again.
     let old = ended_refresh(id, "remote", cluster, "instance.nested_fleet_unavailable").await;
     idb::set_seed(id, "seed-def5678", "def5678", Utc::now())
         .await
@@ -1195,7 +1258,7 @@ async fn replica_refresh_retries_only_the_current_seed_and_other_failures_at_sta
         "{snapshots:?}"
     );
 
-    // A refresh that failed for another reason waits for a deployment or the next Gateway start.
+    // A refresh that failed for another reason waits for a deployment or the next Hub start.
     let failed = set(&s, id, "broken", true).await;
     assert_eq!(done(&s, &failed).await["status"], "failed");
     retry(&s, Some("broken")).await.unwrap();
@@ -1279,7 +1342,7 @@ async fn replica_refresh_retries_once_when_a_converge_receipt_shows_the_settings
         ready["operation_id"]
     );
 
-    // A restarted Gateway has no report yet: the first one, applied, retries.
+    // A restarted Hub has no report yet: the first one, applied, retries.
     let failed = unready_refresh(&s, id, &settings, "0a0a0a0", &ready["operation_id"]).await;
     s.node_states.forget("remote");
     crate::presence::test_report(&s, applied_report("remote", &settings, true), Utc::now())
@@ -1703,7 +1766,7 @@ async fn a_task_copy_preview_is_its_own_private_route_wherever_core_places_it(ap
 }
 
 #[laravel::test(app=replica_app)]
-async fn replica_refresh_and_retry_defer_during_gateway_release_and_node_converge_then_wake(
+async fn replica_refresh_and_retry_defer_during_hub_release_and_node_converge_then_wake(
     app: Application,
 ) {
     use crate::api::instances::replicas::retry;
@@ -1713,7 +1776,7 @@ async fn replica_refresh_and_retry_defer_during_gateway_release_and_node_converg
     assert_eq!(done(&s, &first).await["status"], "succeeded");
 
     // 1. While a `hub.release` is running, automatic refresh and retry defer instead of
-    //    starting a transfer that the Gateway restart would kill with `operation.interrupted`.
+    //    starting a transfer that the Hub restart would kill with `operation.interrupted`.
     let mut gw_release = crate::operations::record(
         "dev",
         crate::operations::kinds::HUB_RELEASE,
@@ -1772,7 +1835,7 @@ async fn replica_refresh_and_retry_defer_during_gateway_release_and_node_converg
 }
 
 #[laravel::test(app=replica_app)]
-async fn deferred_wakeup_and_gateway_release_settlement_respect_non_readiness_and_timeout_guards(
+async fn deferred_wakeup_and_hub_release_settlement_respect_non_readiness_and_timeout_guards(
     app: Application,
 ) {
     use crate::api::instances::replicas::{retry, retry_deferred};
@@ -1809,7 +1872,7 @@ async fn deferred_wakeup_and_gateway_release_settlement_respect_non_readiness_an
     }
 
     // 2. A repeated node-retried timeout (`retry: "node"` + `operation.timed_out`) must ALSO not
-    //    be retried by `retry_deferred` or `hub.release` settlement, while Gateway boot
+    //    be retried by `retry_deferred` or `hub.release` settlement, while Hub boot
     //    (`retry(&s, None)`) still retries it.
     let timed_out_again = ended_refresh(id, "remote", cluster, "operation.timed_out").await;
     db::sql("UPDATE operations SET params = json_set(params, '$.retry', 'node') WHERE id = ?1")
@@ -1825,7 +1888,7 @@ async fn deferred_wakeup_and_gateway_release_settlement_respect_non_readiness_an
         "retry_deferred must respect the timed_out_again guard"
     );
 
-    // Gateway boot (`startup = true`) still retries all non-verified failures.
+    // Hub boot (`startup = true`) still retries all non-verified failures.
     retry(&s, None).await.unwrap();
     let ready = refreshed(&s, id, "remote", &timed_out_again).await;
     assert_eq!(ready["readiness"], "ready", "{ready}");

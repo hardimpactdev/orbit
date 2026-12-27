@@ -1,4 +1,4 @@
-//! Common Gateway application and SQLite setup.
+//! Common Hub application and SQLite setup.
 use crate::api;
 use laravel::Application;
 use laravel::config::{
@@ -12,7 +12,7 @@ use laravel::http::middleware::{
 };
 use std::time::Duration;
 
-laravel::db::migrations!(fn gateway_migrations = "database/migrations");
+laravel::db::migrations!(fn hub_migrations = "database/migrations");
 
 #[expect(
     clippy::duplicate_mod,
@@ -40,7 +40,7 @@ pub const CREATE_FLEET_ROLLOUT: &str = "CREATE TABLE IF NOT EXISTS gateway_fleet
     latest TEXT
 );";
 
-/// The name of the Gateway's SQLite connection, the default one.
+/// The name of the Hub's SQLite connection, the default one.
 const CONNECTION: &str = "gateway";
 
 /// Splits `ORBIT_LISTEN` (`host:port`) into the server's host and port.
@@ -56,7 +56,7 @@ pub fn listen_address(listen: &str) -> anyhow::Result<(String, u16)> {
     Ok((host.to_owned(), port))
 }
 
-/// `ORBIT_DB` in WAL mode. One connection: the Gateway's writes stay serial, as they were behind
+/// `ORBIT_DB` in WAL mode. One connection: the Hub's writes stay serial, as they were behind
 /// one rusqlite connection, and a transaction never waits on another writer.
 pub fn sqlite(path: &str) -> ConnectionConfig {
     ConnectionConfig::sqlite(
@@ -71,7 +71,7 @@ pub fn sqlite(path: &str) -> ConnectionConfig {
 }
 
 pub fn migrations() -> laravel::db::Migrations {
-    let mut migrations = gateway_migrations();
+    let mut migrations = hub_migrations();
     migrations.add(crate::extensions::registry().migrations());
     migrations
 }
@@ -132,7 +132,7 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
         })
         .with_errors(|errors, _| {
             // Errors the framework raises itself (no route, wrong method, a panic) answer with the
-            // Gateway's envelope too, never an HTML page.
+            // Hub's envelope too, never an HTML page.
             errors.respond(|response, _error, _request| {
                 laravel::http::IntoResponse::into_response(api::ApiError::from_status(
                     response.status(),
@@ -141,7 +141,7 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
         })
 }
 
-/// The Gateway needs `APP_KEY` to read and write every stored secret, so it does not start without
+/// The Hub needs `APP_KEY` to read and write every stored secret, so it does not start without
 /// a valid one.
 pub fn check_key() -> laravel::Result<()> {
     laravel::crypt::encrypt_string("")
@@ -149,7 +149,7 @@ pub fn check_key() -> laravel::Result<()> {
         .map_err(|err| laravel::Error::msg(format!("APP_KEY: {err}")))
 }
 
-/// Applies the Gateway schema before the serving application starts.
+/// Applies the Hub schema before the serving application starts.
 pub async fn migrate() -> laravel::Result<()> {
     let migrations = migrations();
     let migrator = laravel_database::db::migrations::Migrator {

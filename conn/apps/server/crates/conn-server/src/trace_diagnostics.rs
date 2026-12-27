@@ -1,9 +1,9 @@
-//! `server.getTraceDiagnostics`: T3's `TraceDiagnostics.read` and
+//! `server.getTraceDiagnostics`: upstream's `TraceDiagnostics.read` and
 //! `makeTraceDiagnosticsAggregator` (`apps/server/src/diagnostics/TraceDiagnostics.ts`).
 //!
-//! This server writes no trace, but its state folder can be the one a T3 server used
-//! (`<T3 home>/userdata`), with that server's `logs/server.trace.ndjson` and rotations. They
-//! are read as T3 reads them: the oldest backup first, line by line (never a whole file in
+//! This server writes no trace, but its state folder can be the one an upstream server used
+//! (`<upstream home>/userdata`), with that server's `logs/server.trace.ndjson` and rotations. They
+//! are read as upstream reads them: the oldest backup first, line by line (never a whole file in
 //! memory), with bounded top lists. Blocking: call it on a blocking thread.
 
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
-/// T3's `DEFAULT_SLOW_SPAN_THRESHOLD_MS`, `TOP_LIMIT`, `RECENT_LIMIT` and `traceMaxFiles`.
+/// Upstream's `DEFAULT_SLOW_SPAN_THRESHOLD_MS`, `TOP_LIMIT`, `RECENT_LIMIT` and `traceMaxFiles`.
 const SLOW_SPAN_THRESHOLD_MS: f64 = 1_000.0;
 const TOP_LIMIT: usize = 10;
 const RECENT_LIMIT: usize = 20;
@@ -25,7 +25,7 @@ const MAX_MS: i64 = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
 
 /// The answer for the trace file `<state>/logs/server.trace.ndjson`, read at `read_at` (ISO).
 /// Names, ids, causes, levels and messages are kept as read and trimmed only in the answer:
-/// the contract's `TrimmedNonEmptyString` trims them when T3 encodes it.
+/// the contract's `TrimmedNonEmptyString` trims them when upstream encodes it.
 pub fn read(state_dir: &Path, read_at: &str) -> Value {
     let trace = state_dir.join("logs").join("server.trace.ndjson");
     let trace = trace.to_string_lossy().into_owned();
@@ -62,7 +62,7 @@ pub fn read(state_dir: &Path, read_at: &str) -> Value {
 }
 
 /// `streamTraceFileLines`: `Ok(false)` when the file is absent, `Err` on any other failure.
-/// Lines read before a failure still count, as in T3's stream. Effect's `splitLines` ends a
+/// Lines read before a failure still count, as in upstream's stream. Effect's `splitLines` ends a
 /// line at `\n`, `\r\n` or a lone `\r`; only the unfinished line is held between reads.
 fn stream_lines(path: &str, on_line: &mut dyn FnMut(&str)) -> Result<bool, ()> {
     let file = match File::open(path) {
@@ -226,7 +226,7 @@ struct Aggregator {
     slow_span_count: u64,
     first_span_at: Option<i64>,
     last_span_at: Option<i64>,
-    /// In first-seen order, as T3's `Map`.
+    /// In first-seen order, as upstream's `Map`.
     spans: Vec<(String, SpanSummary)>,
     span_index: HashMap<String, usize>,
     failures: Vec<FailureSummary>,
@@ -262,7 +262,7 @@ impl Aggregator {
         };
 
         // A span name's total must stay a finite number: an infinite total encodes as `null`,
-        // which the client's schema refuses for the whole answer. T3 would send that; here
+        // which the client's schema refuses for the whole answer. Upstream would send that; here
         // the record counts as unparsable instead (a known difference).
         let prior_total = self
             .span_index
@@ -601,7 +601,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Review findings: JavaScript's trim (a name of only U+FEFF is empty, as in T3), and a
+    /// Review findings: JavaScript's trim (a name of only U+FEFF is empty, as in upstream), and a
     /// total that would overflow to infinity (encoded `null`, refused by the client).
     #[test]
     fn js_whitespace_and_overflowing_totals_count_as_unparsable() {

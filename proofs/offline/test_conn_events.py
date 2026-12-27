@@ -59,10 +59,10 @@ class ReaderTest(unittest.TestCase):
         key = reader.user_nkey(bytes(32))
         self.assertTrue(key.startswith('U') and len(key) == 56)
         self.assertEqual(reader.crc16(b'123456789'), 0x31C3)
-        self.assertEqual(len(reader.gateway_key('base64:' + 'A' * 43 + '=')), 32)
+        self.assertEqual(len(reader.hub_key('base64:' + 'A' * 43 + '=')), 32)
         for bad in ('plain', 'base64:AAAA'):
             with self.assertRaises(SystemExit):
-                reader.gateway_key(bad)
+                reader.hub_key(bad)
         self.assertEqual(reader.stream_name('orbit-alt'), 'ORBIT_ALT_CONN_OBSERVATIONS')
 
     def test_a_bucket_lists_its_live_keys_and_a_drift_names_both_changes(self):

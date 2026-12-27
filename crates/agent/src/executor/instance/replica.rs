@@ -347,7 +347,7 @@ impl Store {
             if stage.source(expected.inner.as_deref().ok_or_else(invalid)?, base)? {
                 return Ok((stage.name, Some(InnerTransfer::ZfsRefresh)));
             }
-            // An earlier source or Gateway may already have staged the snapshot.
+            // An earlier source or Hub may already have staged the snapshot.
             if !self.has_volume(&name)? {
                 self.stage_inner(p, self.hold_source(p, expected)?, Part::Inner)?;
                 return Ok((name, None));
@@ -881,10 +881,10 @@ fn scrub(fs: &mut impl Stopped, prefix: &str) -> Result<(), ActionError> {
         super::conn::STATE_PARENT,
         super::conn::UNIT_PATH,
         super::conn::SOCKET_UNIT_PATH,
-        super::conn::T3_STATE,
+        super::conn::UPSTREAM_STATE,
         "/home/agent/.config/conn",
         "/home/agent/.local/share/conn",
-        super::conn::T3_CONFIG,
+        super::conn::UPSTREAM_CONFIG,
         "/var/lib/systemd/credential.secret",
         "/var/log/journal",
         "/etc/credstore",
@@ -895,9 +895,9 @@ fn scrub(fs: &mut impl Stopped, prefix: &str) -> Result<(), ActionError> {
         "/etc/hostname",
         "/etc/systemd/system/multi-user.target.wants/conn-server.service",
         super::conn::SOCKET_WANTS_PATH,
-        super::conn::T3_WANTS_PATH,
+        super::conn::UPSTREAM_WANTS_PATH,
         "/etc/systemd/system/timers.target.wants/orbit-github-token.timer",
-        super::conn::T3_UNIT_PATH,
+        super::conn::UPSTREAM_UNIT_PATH,
         "/etc/systemd/system/orbit-github-token.timer",
         "/etc/systemd/system/orbit-github-token.service",
         orbit_ai_forwarder::MODEL_ENV,

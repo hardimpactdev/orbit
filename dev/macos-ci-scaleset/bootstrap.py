@@ -829,7 +829,7 @@ def verify_non_symlink_dir(
 
 
 def _process_group_reader() -> Callable[[], List[int]]:
-    """Bind the same process credential query as Technician before forking."""
+    """Bind the same process credential query as Orbit Agent before forking."""
     if sys.platform != "darwin":
         return os.getgroups
 

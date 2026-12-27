@@ -99,6 +99,36 @@ class LiveNatsPlanTests(unittest.TestCase):
         self.assertEqual(live.needs, "nats-server (ORBIT_TEST_NATS_SERVER)")
 
 
+class DirectTestReportTests(unittest.TestCase):
+    """What a strict Linux task check runs and reports for changed crates, with a stub for every program."""
+
+    def report(self, *paths):
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(check, "IS_LINUX", True), patch.object(check, "IS_MAC", False), \
+                patch.object(check, "missing_tool", return_value=""), \
+                patch.object(check, "run_program", return_value=(0, [])) as run:
+            report = Path(folder) / "report.json"
+            with patch.object(sys, "argv", ["check.py", "run", "--strict", "--task-check", "--report", str(report),
+                                            "--paths", *paths]):
+                self.assertEqual(check.main(), 0)
+            steps = {s["step"]: s for s in json.loads(report.read_text())["steps"] if s["group"] == "orbit"}
+        return steps, [call.args[1] for call in run.call_args_list]
+
+    def test_direct_tests_pass_and_the_workspace_suite_is_skipped(self):
+        steps, ran = self.report("crates/redact/src/lib.rs")
+        self.assertEqual(steps[check.DIRECT_TEST_LABEL]["result"], "passed")
+        self.assertEqual((steps["test"]["result"], steps["test"]["reason"]), ("skipped", check.DEFERRED_REASON))
+        self.assertEqual([argv for argv in ran if "test" in argv or "nextest" in argv],
+                         [["dev/cargo.sh", "test", "--locked", "-p", "orbit-redact", "--lib", "--bins"]])
+
+    def test_a_change_over_the_limit_reports_why_no_test_ran(self):
+        steps, ran = self.report(*(f"crates/{name}/src/lib.rs" for name in ("redact", "git", "host", "power", "http")))
+        self.assertNotIn(check.DIRECT_TEST_LABEL, steps)
+        self.assertEqual((steps["test"]["result"], steps["test"]["reason"]),
+                         ("skipped", f"{check.DEFERRED_REASON}: 5 directly changed crates, over the limit of 4"))
+        self.assertFalse([argv for argv in ran if argv[0] == "dev/cargo.sh" and argv[1] != "clippy"])
+
+
 def conn_server_steps(packages):
     orbit = check.ci_plan.Plan([], [], [], False, False)
     sel = check.surfaces.Selection(server=True, server_packages=packages)
@@ -288,7 +318,7 @@ class StaticLaneTests(unittest.TestCase):
     def test_static_validators_overlap_before_serial_builds_in_plan_order(self):
         import threading
         first = check.Step("orbit", "fmt", ".", ["cargo", "fmt", "--check"])
-        second = check.Step("gateway-inventory", "callers", ".", ["true"])
+        second = check.Step("hub-inventory", "callers", ".", ["true"])
         builds = [check.Step("orbit", label, ".", ["true"]) for label in ("clippy", "test")]
         finished = []
         ready = threading.Event()
@@ -309,8 +339,8 @@ class StaticLaneTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([s["step"] for s in report["steps"]], ["fmt", "callers", "clippy", "test"])
         for group, label in (("api-contract", "operations against docs/openapi.json"), ("orbit-docs", "flows check"),
-                             ("orbit-swamp", "proof coverage"), ("gateway-inventory", "inventory (no catalogue)"),
-                             ("gateway-inventory", "gate test names"), ("tooling", "actionlint")):
+                             ("hub-inventory", "inventory (no catalogue)"),
+                             ("hub-inventory", "gate test names"), ("tooling", "actionlint")):
             self.assertTrue(check.static_step(check.Step(group, label, ".", ["true"])))
         self.assertFalse(check.static_step(check.Step("orbit-docs", "flows build", ".", ["true"])))
 
@@ -339,7 +369,7 @@ class StaticLaneTests(unittest.TestCase):
             barrier.wait()
             return (124 if step.label == "callers" else 1), []
 
-        steps = [check.Step("gateway-inventory", label, ".", ["true"]) for label in ("callers", "gate test names")]
+        steps = [check.Step("hub-inventory", label, ".", ["true"]) for label in ("callers", "gate test names")]
         status, report = self.execute(steps, run)
         self.assertEqual((status, report["failures"]), (1, {"setup": 1, "check": 1}))
         self.assertEqual([s["failure"] for s in report["steps"]], ["setup", "check"])

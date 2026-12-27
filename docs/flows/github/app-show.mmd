@@ -7,9 +7,9 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  %% deviation: plain orbit-hub label instead of Rust handler / PHP passthrough — plain Orbit naming
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: Show the GitHub App<br/>GET /api/v1/github/app
   %%> Request:
   %%> - `GET /api/v1/github/app`

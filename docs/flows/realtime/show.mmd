@@ -8,17 +8,17 @@ sequenceDiagram
   %% deviation: HTTP API caller only (no MCP realtime-show tool wired) — HTTP discovery endpoint
   %% not built yet: MCP tool realtime-show
   participant C as HTTP<br/>API client
-  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
-  participant G as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub label instead of Rust handler / PHP passthrough — plain Orbit naming
+  participant G as Hub<br/>orbit-hub
   C->>G: realtime:show<br/>GET /api/v1/realtime
   %%> Request:
   %%> - `GET /api/v1/realtime`
   Note over G: Check WireGuard peer and access<br/>403 on refusal
   %%> Why:
-  %%> - the caller is authenticated by WireGuard peer identity and Gateway access
+  %%> - the caller is authenticated by WireGuard peer identity and Hub access
   %%> - an unknown peer, cross-origin browser request, or missing grant is refused with `403`
   alt allowed
-    %% deviation: reads ORBIT_REALTIME_URL, prefix and event types from Gateway config instead of Database Reverb/broadcast records — live events run over NATS instead of Reverb
+    %% deviation: reads ORBIT_REALTIME_URL, prefix and event types from Hub config instead of Database Reverb/broadcast records — live events run over NATS instead of Reverb
     Note over G: Read realtime settings<br/>ORBIT_REALTIME_URL · prefix · event types
     %%> What it does:
     %%> - builds `url` from `ORBIT_REALTIME_URL` (`null` if unset), `subject` as `<prefix>.events.>` (default `orbit.events.>`), and the list of 24 event types (including `tool.created`, `tool.updated`, and `tool.deleted`)

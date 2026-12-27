@@ -1,4 +1,4 @@
-//! `settings.json` as T3's `loadSettingsFromDisk` reads it (`apps/server/src/serverSettings.ts`):
+//! `settings.json` as upstream's `loadSettingsFromDisk` reads it (`apps/server/src/serverSettings.ts`):
 //! lenient JSON, the persisted-only values, the legacy fields decoded apart, and the legacy
 //! provider map moved to provider instances.
 
@@ -15,18 +15,20 @@ use super::generated::{DEFAULT_DISABLED_DRIVERS, NULL_RULES};
 pub(super) struct Decoded {
     /// The document to keep: the file's own keys, all source control hosts included, with the
     /// persisted-only values decoded and the legacy provider map moved. For an untrusted file,
-    /// T3's conservative defaults (with the provider choices that could still be read) instead.
+    /// Upstream's conservative defaults (with the provider choices that could still be read) instead.
     pub doc: Map<String, Value>,
-    /// The legacy provider map was moved: write `doc` back.
+    /// The legacy provider map was moved or retired settings were dropped: write `doc` back.
     pub migrated: bool,
+    /// The store names of secrets only a dropped setting named: remove them after the write.
+    pub retired_secrets: Vec<String>,
     /// Why the file cannot be trusted. Then nothing may write it until the user repairs it.
     pub failure: Option<String>,
     /// A read failure may pass by itself, so the next
-    /// load tries again: T3 keeps a failed load for no time.
+    /// load tries again: upstream keeps a failed load for no time.
     pub retryable: bool,
 }
 
-/// Whole numbers T3 holds exactly (`Number.MAX_SAFE_INTEGER`).
+/// Whole numbers upstream holds exactly (`Number.MAX_SAFE_INTEGER`).
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 /// Reads and decodes `path`. Only reads: the caller decides what to write. Blocking.
@@ -37,6 +39,7 @@ pub(super) fn decode(path: &Path) -> Decoded {
             return Decoded {
                 doc: Map::new(),
                 migrated: false,
+                retired_secrets: Vec::new(),
                 failure: None,
                 retryable: false,
             };
@@ -51,6 +54,8 @@ pub(super) fn decode(path: &Path) -> Decoded {
     // `LegacyProviderSettingsJson`: decoded apart, so a readable opt-out holds even when an
     // unrelated field does not decode.
     let legacy = legacy_providers(&doc);
+    // Before the check: a retired setting is dropped whatever it holds.
+    let retired = super::secrets::drop_device_settings(&mut doc);
     normalize_persisted(&mut doc);
     let checked = check(&doc);
     if checked.is_ok() {
@@ -59,7 +64,8 @@ pub(super) fn decode(path: &Path) -> Decoded {
     match (checked, legacy) {
         (Ok(()), Ok(None)) => Decoded {
             doc,
-            migrated: false,
+            migrated: retired.is_some(),
+            retired_secrets: retired.unwrap_or_default(),
             failure: None,
             retryable: false,
         },
@@ -69,6 +75,7 @@ pub(super) fn decode(path: &Path) -> Decoded {
             Decoded {
                 doc,
                 migrated: true,
+                retired_secrets: retired.unwrap_or_default(),
                 failure: None,
                 retryable: false,
             }
@@ -96,6 +103,7 @@ fn untrusted(failure: String, legacy: Option<Map<String, Value>>) -> Decoded {
     Decoded {
         doc,
         migrated: false,
+        retired_secrets: Vec::new(),
         failure: Some(failure),
         retryable: false,
     }
@@ -208,7 +216,7 @@ fn legacy_providers(doc: &Map<String, Value>) -> Result<Option<Map<String, Value
 /// `foldLegacyProjectSettings` for the settings file's legacy per-project maps: each value
 /// moves into its project's `projectSettingsOverrides` entry unless the entry sets that key,
 /// so a save that regenerates the maps keeps it. A `null` script override is a reset and
-/// moves nothing. `projectSettingsFolded` stays for T3, which also folds its project rows.
+/// moves nothing. `projectSettingsFolded` stays for upstream, which also folds its project rows.
 fn fold_legacy_project_maps(doc: &mut Map<String, Value>) {
     if doc.get("projectSettingsFolded") == Some(&json!(true)) {
         return;
@@ -242,8 +250,8 @@ fn fold_legacy_project_maps(doc: &mut Map<String, Value>) {
     }
 }
 
-/// JSON has one number type: `30.0` is the whole number 30 to T3, but not to the generated
-/// `i64` decoder. Whole numbers T3 holds exactly (`Number.isSafeInteger`) become integers.
+/// JSON has one number type: `30.0` is the whole number 30 to upstream, but not to the generated
+/// `i64` decoder. Whole numbers upstream holds exactly (`Number.isSafeInteger`) become integers.
 pub(super) fn normalize_numbers(value: &mut Value) {
     match value {
         Value::Number(number) if number.is_f64() => {
@@ -306,9 +314,9 @@ fn null_rules() -> &'static Value {
     RULES.get_or_init(|| serde_json::from_str(NULL_RULES).unwrap_or(Value::Null))
 }
 
-/// Refuses an explicit `null` where T3's persisted schema takes none, at any depth
+/// Refuses an explicit `null` where upstream's persisted schema takes none, at any depth
 /// ([`NULL_RULES`]); serde would read it as absent. A key the schema does not know is
-/// ignored, as T3 ignores excess keys, and so is a field of another branch of a tagged union.
+/// ignored, as upstream ignores excess keys, and so is a field of another branch of a tagged union.
 fn check_nulls(value: &Value, rule: &Value, path: &str) -> Result<(), String> {
     let visit = |value: &Value, rule: &Value, at: String| -> Result<(), String> {
         if value.is_null() {
@@ -458,18 +466,18 @@ mod tests {
         assert!(parse_lenient("{\"a\": 1 /* open").is_err());
     }
 
-    /// The cases T3's own `ServerSettings` decoder decoded (recorded once): the load
-    /// takes exactly those T3 takes.
+    /// The cases upstream's own `ServerSettings` decoder decoded (recorded once): the load
+    /// takes exactly those upstream takes.
     #[test]
-    fn the_load_agrees_with_t3_on_persisted_nulls() {
-        for (text, t3_accepts) in super::super::generated::NULL_RULE_CASES {
+    fn the_load_agrees_with_upstream_on_persisted_nulls() {
+        for (text, upstream_accepts) in super::super::generated::NULL_RULE_CASES {
             let Value::Object(mut doc) = serde_json::from_str(text).unwrap() else {
                 panic!("{text}")
             };
             normalize_persisted(&mut doc);
             assert_eq!(
                 check(&doc).is_ok(),
-                *t3_accepts,
+                *upstream_accepts,
                 "{text}: {:?}",
                 check(&doc)
             );
@@ -484,7 +492,7 @@ mod tests {
     }
 
     /// `SidebarAutoSettleAfterDays`: 1 to 90, or `null` for off, at the top level and in a
-    /// project's overrides; T3's `ServerConfig` decoder refuses anything else.
+    /// project's overrides; upstream's `ServerConfig` decoder refuses anything else.
     #[test]
     fn sidebar_auto_settle_days_stay_within_t3s_range() {
         let check = |value: Value| {

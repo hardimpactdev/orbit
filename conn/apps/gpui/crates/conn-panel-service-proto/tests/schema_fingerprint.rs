@@ -79,7 +79,7 @@ fn the_preamble_is_frozen() {
     assert_eq!(
         fingerprint(FROZEN_SOURCES),
         FROZEN_PREAMBLE,
-        "the preamble must never change: every Commander and service must read it"
+        "the preamble must never change: every Conn and service must read it"
     );
 }
 

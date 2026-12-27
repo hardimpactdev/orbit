@@ -36,7 +36,7 @@ export function settingsPages(offline: boolean) {
         title: "Orbit network",
         rows: [
           info(
-            "Gateway",
+            "Hub",
             "Your iPhone uses its WireGuard identity to reach Orbit.",
             "gateway.orbit",
           ),

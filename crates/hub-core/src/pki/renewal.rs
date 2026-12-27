@@ -1,13 +1,13 @@
-//! The Gateway renews each node's intermediate CA on its own, so a node that no one converges keeps private TLS.
+//! The Hub renews each node's intermediate CA on its own, so a node that no one converges keeps private TLS.
 //!
 //! One task keeps one deadline in memory: the earliest [`super::renew_at`] (the end of an intermediate less
 //! [`super::RENEW_DAYS`] days) across `node_pki`. It sleeps until that deadline and plans again when it passes, when a
-//! node's intermediate is written ([`db::pki::writes`]), when a renewal ends, and at the Gateway's start, so a deadline
-//! that passed while the Gateway was down renews at once. Nothing polls.
+//! node's intermediate is written ([`db::pki::writes`]), when a renewal ends, and at the Hub's start, so a deadline
+//! that passed while the Hub was down renews at once. Nothing polls.
 //!
-//! A due node is renewed under its node lock ([`renew`]): the Gateway issues a new intermediate under the same root
+//! A due node is renewed under its node lock ([`renew`]): the Hub issues a new intermediate under the same root
 //! and sends it in one sealed `pki.renew` order. The agent writes it into Caddy's storage and has Caddy read it again;
-//! nothing else on the node runs. The Gateway stores the new intermediate only once the node took it, so a node that
+//! nothing else on the node runs. The Hub stores the new intermediate only once the node took it, so a node that
 //! did not stays due. A due node that is offline waits for its next presence put ([`crate::presence::Presence::changes`]);
 //! a renewal that failed on an online node is tried again after [`RETRY`].
 
@@ -25,13 +25,13 @@ use crate::AppState;
 use crate::db;
 use crate::locks::{Key, ResourceKind};
 
-/// How long the Gateway waits before it tries again a renewal that failed on an online node, or one it cannot make.
+/// How long the Hub waits before it tries again a renewal that failed on an online node, or one it cannot make.
 pub const RETRY: Duration = Duration::from_secs(60 * 60);
 
 /// What one renewal of a node did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// The node took a new intermediate, and the Gateway stored it.
+    /// The node took a new intermediate, and the Hub stored it.
     Renewed,
     /// Nothing to renew: the node holds none, has more time left, or serves no sites now.
     NotDue,
@@ -167,7 +167,7 @@ impl Timer {
     }
 }
 
-/// Renews every node's intermediate when it is due, until the Gateway stops.
+/// Renews every node's intermediate when it is due, until the Hub stops.
 pub async fn run(state: AppState) {
     let mut writes = db::pki::writes();
     let mut presence = state.presence.changes();

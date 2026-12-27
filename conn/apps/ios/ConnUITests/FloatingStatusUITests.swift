@@ -19,7 +19,7 @@ final class FloatingStatusUITests: XCTestCase {
         evidence = env["CONN_FEED_EVIDENCE"].map { URL(fileURLWithPath: $0) }
         _ = try get("reset")
         app.launchEnvironment["CONN_TEST_APPEARANCE"] = env["CONN_PROOF_APPEARANCE"] ?? "dark"
-        app.launchEnvironment["CONN_TEST_TASK_GATEWAY"] = server
+        app.launchEnvironment["CONN_TEST_TASK_HUB"] = server
         app.launchEnvironment["CONN_FEED_PROBE"] = "1"
         app.launchEnvironment["CONN_TEST_SAVED_SESSION"] =
             #"{"serverURL":"\#(server)","bearerToken":"fixture","environmentId":"primary"}"#

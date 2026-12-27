@@ -1,13 +1,13 @@
 [package]
 name = "conn-panel-service"
-description = "The persistent web-panel service: per-panel loopback HTTP bridges that outlive Commander."
+description = "The persistent web-panel service: per-panel loopback HTTP bridges that outlive Conn."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 
-# No GPUI, no CEF, no Commander crates: the service is the panel bridges' daemon and nothing else.
+# No GPUI, no CEF, no Conn crates: the service is the panel bridges' daemon and nothing else.
 [dependencies]
 # `/api/send` and `/api/requests`: the request runner and the saved-requests store.
 conn-api-client.workspace = true
@@ -27,7 +27,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "fs"] }
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 uuid = { version = "=1.18.1", features = ["v4", "serde"] }
-# The Nodes relay checks its broker origin and test gateway with the WHATWG parser.
+# The Nodes relay checks its broker origin and test Hub with the WHATWG parser.
 url.workspace = true
 
 [dev-dependencies]

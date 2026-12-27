@@ -18,7 +18,10 @@ fn link(environment: &str, thread: &str) -> ThreadLink {
 
 fn mount_with_threads(
     cx: &mut TestAppContext,
-) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<super::ConnApp>) {
+) -> (
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<super::ConnMacApp>,
+) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -30,7 +33,7 @@ fn mount_with_threads(
     (window, app)
 }
 
-fn selected(cx: &mut TestAppContext, app: &gpui_kit::Entity<super::ConnApp>) -> Option<String> {
+fn selected(cx: &mut TestAppContext, app: &gpui_kit::Entity<super::ConnMacApp>) -> Option<String> {
     cx.update(|cx| app.read(cx).selected_thread_for_test().map(str::to_owned))
 }
 
@@ -130,7 +133,7 @@ fn a_clicked_thread_chip_opens_its_thread(cx: &mut TestAppContext) {
 fn copied_link(
     cx: &mut TestAppContext,
     window: gpui_kit::AnyWindowHandle,
-    app: &gpui_kit::Entity<super::ConnApp>,
+    app: &gpui_kit::Entity<super::ConnMacApp>,
     thread_id: &str,
 ) -> Option<String> {
     cx.update_window(window, |_, window, cx| {
@@ -198,7 +201,10 @@ fn copy_thread_link_on_a_linked_thread_names_its_servers_own_id(cx: &mut TestApp
 /// Mounts the app with a linked `mini` environment whose server reports the id `desc-mini`.
 fn mount_with_linked_mini(
     cx: &mut TestAppContext,
-) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<super::ConnApp>) {
+) -> (
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<super::ConnMacApp>,
+) {
     let (window, app) = mount_with_threads(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -216,7 +222,7 @@ fn mount_with_linked_mini(
 
 fn open_link(
     cx: &mut TestAppContext,
-    app: &gpui_kit::Entity<super::ConnApp>,
+    app: &gpui_kit::Entity<super::ConnMacApp>,
     environment: &str,
     thread: &str,
 ) -> bool {
@@ -386,7 +392,7 @@ fn instance_target(
 fn mount_with_saved_mini(
     cx: &mut TestAppContext,
     fleet: conn_desktop::orbit::OrbitFleet,
-) -> gpui_kit::Entity<super::ConnApp> {
+) -> gpui_kit::Entity<super::ConnMacApp> {
     let (_, app) = mount_with_threads(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -402,12 +408,15 @@ fn mount_with_saved_mini(
     app
 }
 
-fn chat_error(cx: &mut TestAppContext, app: &gpui_kit::Entity<super::ConnApp>) -> Option<String> {
+fn chat_error(
+    cx: &mut TestAppContext,
+    app: &gpui_kit::Entity<super::ConnMacApp>,
+) -> Option<String> {
     cx.read(|cx| app.read(cx).chat_for_test().read(cx).error_for_test())
 }
 
 /// Nothing was woken, held, paired or connected for `mini`, and the selection did not move.
-fn assert_not_reached(cx: &mut TestAppContext, app: &gpui_kit::Entity<super::ConnApp>) {
+fn assert_not_reached(cx: &mut TestAppContext, app: &gpui_kit::Entity<super::ConnMacApp>) {
     cx.read(|cx| {
         let app = app.read(cx);
         assert_eq!(app.orbit.waking_instance_id, None, "no Instance is woken");
@@ -506,7 +515,7 @@ fn thread_link_to_an_awake_instance_opens_as_before(cx: &mut TestAppContext) {
 
 fn open_source(
     cx: &mut TestAppContext,
-    app: &gpui_kit::Entity<super::ConnApp>,
+    app: &gpui_kit::Entity<super::ConnMacApp>,
     source: &str,
     scope: &super::brief_submit::SubmissionScope,
 ) -> Result<(), String> {
@@ -515,7 +524,7 @@ fn open_source(
 
 fn scope_now(
     cx: &mut TestAppContext,
-    app: &gpui_kit::Entity<super::ConnApp>,
+    app: &gpui_kit::Entity<super::ConnMacApp>,
 ) -> super::brief_submit::SubmissionScope {
     cx.read(|cx| app.read(cx).submission_scope())
 }

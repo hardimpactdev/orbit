@@ -1,5 +1,5 @@
 //! The Claude provider: runs Claude through the official Claude Agent SDK in a small Node
-//! SDK host (`helpers/sdk-host`), as the T3 server does, and implements
+//! SDK host (`helpers/sdk-host`), as the upstream server does, and implements
 //! [`conn_provider::Provider`].
 //!
 //! - [`helper`]: the shared helper process and its JSON-lines protocol.
@@ -103,7 +103,7 @@ impl ClaudeProvider {
 
     /// The provider for one `providerInstances` entry (`None`: the default instance with no
     /// entry), over the server's base configuration. Until the first status probe its entry
-    /// is T3's pending snapshot for these settings (`makePendingClaudeProvider` with
+    /// is upstream's pending snapshot for these settings (`makePendingClaudeProvider` with
     /// `withInstanceIdentity`), disabled when the instance is.
     ///
     /// `helper` is the server's one SDK host; this instance's messages carry its id.
@@ -533,7 +533,7 @@ pub fn pending_entry(instance_id: &str, checked_at: &str) -> Value {
 }
 
 /// [`pending_entry`] for an instance's settings: its config folder as the continuation
-/// group, `displayName` and `accentColor` when set, and T3's disabled snapshot when off.
+/// group, `displayName` and `accentColor` when set, and upstream's disabled snapshot when off.
 pub fn pending_entry_for(
     instance_id: &str,
     settings: &status::StatusSettings,

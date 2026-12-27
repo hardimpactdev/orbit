@@ -48,7 +48,7 @@ async fn with_instance() {
     .unwrap();
 }
 
-/// A Gateway whose Process admission waits 300 ms instead of Orbit's 30 s.
+/// A Hub whose Process admission waits 300 ms instead of Orbit's 30 s.
 fn short_hold() -> Application {
     crate::app::testing_with(|s| s.process_admission_wait = std::time::Duration::from_millis(300))
 }

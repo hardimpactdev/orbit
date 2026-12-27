@@ -1,4 +1,4 @@
-//! Short-lived HTML captures using T3's page interception and theme fragment.
+//! Short-lived HTML captures using upstream's page interception and theme fragment.
 use crate::{Browser, Error, Launch, install::Installer, proxy::Proxy, spec::spec};
 use serde_json::{Value, json};
 use std::{
@@ -8,7 +8,7 @@ use std::{
 };
 use tokio::sync::{Semaphore, watch};
 
-/// Capture concurrency follows T3. No browser stays alive after a capture.
+/// Capture concurrency follows upstream. No browser stays alive after a capture.
 #[derive(Clone, Debug)]
 pub struct HtmlPreview {
     installer: Arc<Installer>,

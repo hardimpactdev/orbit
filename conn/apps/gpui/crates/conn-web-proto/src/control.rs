@@ -56,7 +56,7 @@ pub enum ProfileSelector {
     Ephemeral,
 }
 
-/// A message from Commander (or another client) to the host.
+/// A message from Conn (or another client) to the host.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientToHost {
@@ -77,7 +77,7 @@ pub enum ClientToHost {
         /// Device scale factor times 1000.
         scale_milli: u32,
     },
-    /// Attaches to an existing page, which survives Commander restarts.
+    /// Attaches to an existing page, which survives Conn restarts.
     Attach {
         /// Correlates the reply.
         request: RequestId,

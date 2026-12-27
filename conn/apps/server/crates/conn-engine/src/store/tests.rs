@@ -47,7 +47,7 @@ fn a_transaction_that_reads_first_waits_for_another_writer() {
     }
 }
 
-/// T3's `sortMessagesByTurnItemOrder`: item ordinal first, so a queued message stamped
+/// Upstream's `sortMessagesByTurnItemOrder`: item ordinal first, so a queued message stamped
 /// before the first answer still follows it; no item sorts last; then time, then id.
 #[test]
 fn messages_follow_their_turn_items() {
@@ -72,7 +72,7 @@ fn messages_follow_their_turn_items() {
     assert_eq!(order, ["u1", "a1", "u2", "a2", "wake"]);
 }
 
-/// T3's `getAgentReplayStats`: the first 129 events after the cursor, in sequence order,
+/// Upstream's `getAgentReplayStats`: the first 129 events after the cursor, in sequence order,
 /// and their payload JSON bytes; later events are never read.
 /// The rowless-event list names exactly the event types that write a row.
 #[test]
@@ -309,7 +309,7 @@ fn a_broken_stored_row_is_an_error() {
 }
 
 /// A receipt is reserved, never replaced: a commit whose id another command already holds
-/// fails and leaves that receipt as it was (T3's `insertIfAbsent`).
+/// fails and leaves that receipt as it was (upstream's `insertIfAbsent`).
 #[test]
 fn a_receipt_is_never_replaced() {
     let dir = std::env::temp_dir().join(format!("conn-engine-{}-receipt-kept", std::process::id()));
@@ -354,10 +354,10 @@ fn the_receipt_high_water_reads_an_index() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// T3's `ProjectionStore.ts`: a thread event's payload sets the thread's `updatedAt`; every
+/// Upstream's `ProjectionStore.ts`: a thread event's payload sets the thread's `updatedAt`; every
 /// other event sets it to the event's `occurredAt`, in the row and in the stored thread.
 #[test]
-fn each_event_type_sets_the_thread_updated_at_as_t3() {
+fn each_event_type_sets_the_thread_updated_at_as_upstream() {
     let dir = std::env::temp_dir().join(format!("conn-engine-{}-updated-at", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -769,7 +769,7 @@ fn a_store_from_before_version_6_keeps_the_context_sizes_its_threads_showed() {
 }
 
 /// A held item keeps the place it took when its text was first held: an item that began
-/// after it, and was written first, still comes after it (T3's `TurnItemPositionStore`).
+/// after it, and was written first, still comes after it (upstream's `TurnItemPositionStore`).
 #[test]
 fn a_held_turn_item_keeps_its_reserved_position() {
     let dir = std::env::temp_dir().join(format!(
@@ -1038,7 +1038,7 @@ fn migration_backfills_subagent_count_on_stored_shells() {
 }
 
 /// A refold of a large index runs inside the engine's open, before the server listens, so
-/// it tells the desktop with T3's migration lines (`databaseMigrationLog.ts`): started, a
+/// it tells the desktop with upstream's migration lines (`databaseMigrationLog.ts`): started, a
 /// progress line every 10,000 messages, finished. It folds from the message text and runs
 /// once.
 #[test]

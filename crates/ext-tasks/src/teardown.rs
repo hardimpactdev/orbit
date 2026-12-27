@@ -1,14 +1,14 @@
 //! A merged, parked task can finish without a safety wake or work read unless its Mac VM needs Project teardown steps.
-//! Otherwise, before completing or cancelling a task, Hub reads Station's unsaved-work
-//! snapshot (`GET /api/orbit/work`, the Technician's `task.work`) and removes it only when every checkout Hub expects is
+//! Otherwise, before completing or cancelling a task, Hub reads Conn Server's unsaved-work
+//! snapshot (`GET /api/orbit/work`, the Orbit Agent's `task.work`) and removes it only when every checkout Hub expects is
 //! there and explicitly clean, and no other checkout holds work.
 //!
-//! Station's own `state` is not taken as proof: a checkout that is not a repository (`work: null`) and an empty list
-//! both read `clean` there. Anything else holds the end: dirty, untracked, unpushed or stashed work, a row Station could
+//! Conn Server's own `state` is not taken as proof: a checkout that is not a repository (`work: null`) and an empty list
+//! both read `clean` there. Anything else holds the end: dirty, untracked, unpushed or stashed work, a row Conn Server could
 //! not read, an unknown state, a truncated list, a missing task checkout, or a read that failed. A held end keeps the
 //! task instance and flags `unsaved_work` with what was found. Nothing is committed, pushed, uploaded or discarded.
 //!
-//! Orbit pushes a task branch from Gateway, so the guest has no remote-tracking ref for it and Station counts its
+//! Orbit pushes a task branch from Hub, so the guest has no remote-tracking ref for it and Conn Server counts its
 //! published commits as unpushed. In a task checkout they count as saved only when HEAD, on its checked-out branch, is
 //! the commit Orbit recorded as published and every unpushed commit on any local branch is one of HEAD's.
 //!
@@ -126,8 +126,8 @@ pub(crate) fn expected(binding: &TaskInstance) -> Vec<Vec<&'static str>> {
 }
 
 /// Whether the unpushed commits of a task checkout are all in `saved`, the commit Orbit published: HEAD is `saved` on
-/// a checked-out branch that is the only one Station lists with unpushed commits, and no other local branch holds one
-/// HEAD does not. A truncated answer is forgiven only when HEAD's own commits passed Station's list.
+/// a checked-out branch that is the only one Conn Server lists with unpushed commits, and no other local branch holds one
+/// HEAD does not. A truncated answer is forgiven only when HEAD's own commits passed Conn Server's list.
 fn unpushed_saved(checkout: &CheckoutWork, saved: Option<&Commit>) -> bool {
     let (Some(saved), Some(head), Some(branch)) = (
         saved,
@@ -152,7 +152,7 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commi
     let mut out = Vec::new();
     if work.truncated {
         out.push(
-            "Station left some checkouts unread (truncated), and an unread checkout may hold work"
+            "Conn Server left some checkouts unread (truncated), and an unread checkout may hold work"
                 .to_owned(),
         );
     }
@@ -163,13 +163,13 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commi
             .any(|row| paths.contains(&row.path.as_str()))
         {
             out.push(format!(
-                "Station did not report the task checkout {}",
+                "Conn Server did not report the task checkout {}",
                 paths[0]
             ));
         }
     }
     let mut rows_dirty = false;
-    // Station reads a checkout with unpushed commits as dirty, also when they are all saved.
+    // Conn Server reads a checkout with unpushed commits as dirty, also when they are all saved.
     let mut explained_dirty = false;
     for row in &work.checkouts {
         let path = &row.path;
@@ -198,7 +198,7 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commi
             found.push(format!("{} stash(es)", checkout.stashes));
         }
         if checkout.uncommitted.truncated || (checkout.unpushed.truncated && !saved_here) {
-            found.push("more work than Station lists (truncated)".to_owned());
+            found.push("more work than Conn Server lists (truncated)".to_owned());
         }
         match checkout.state {
             CheckoutState::Clean if found.is_empty() => continue,
@@ -216,9 +216,9 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commi
         out.push(format!("{path} holds {}", found.join(", ")));
     }
     match work.state {
-        WorkSummary::Unknown => out.push("Station reported the work as unknown".to_owned()),
+        WorkSummary::Unknown => out.push("Conn Server reported the work as unknown".to_owned()),
         WorkSummary::Dirty if !rows_dirty && !explained_dirty => {
-            out.push("Station reported unsaved work".to_owned());
+            out.push("Conn Server reported unsaved work".to_owned());
         }
         WorkSummary::Clean | WorkSummary::Dirty => {}
     }
@@ -322,7 +322,43 @@ async fn parked_completion(task: &Row, facts: &InstanceFacts) -> HostResult<bool
     Ok(facts.vm_template.is_none() || !store::has_teardown_steps(task.project_id).await?)
 }
 
-/// A queued end can outlive a Gateway restart. Check before either admitting its wake or deferring its merge.
+async fn request_wake(task: i64, end: End) -> HostResult<bool> {
+    let requested = tasks::transaction(async {
+        Ok(store::request_safety_wake(task, end.word(), Utc::now()).await?)
+    })
+    .await?;
+    if requested {
+        wake::start(task).await;
+    }
+    Ok(requested)
+}
+
+/// Under the task lock, let the safety wake own automatic completion until it can read work.
+/// Keep the wake conditions in sync with [`guard`], which rechecks before removal.
+pub(crate) async fn defer_completion(host: &dyn Host, task: &Row) -> HostResult<bool> {
+    let Some(instance) = store::task_instance(task.id)
+        .await?
+        .and_then(|b| b.instance_id)
+    else {
+        return Ok(false);
+    };
+    let Some(facts) = host.instance(instance).await? else {
+        return Ok(false);
+    };
+    if facts.status != "active"
+        || (facts.power == "awake" && !facts.busy)
+        || (parked_completion(task, &facts).await? && wake::running(host, task.id).await?.is_none())
+    {
+        return Ok(false);
+    }
+    // Fence the start and stop its check before a wake can resume teardown. Both steps are
+    // idempotent if request_wake returns false and close repeats them.
+    tasks::transaction(async { Ok(store::invalidate_attempt(task.id).await?) }).await?;
+    crate::check::cancel(host, task.id).await?;
+    request_wake(task.id, End::Complete).await
+}
+
+/// A queued end can outlive a Hub restart. Check before either admitting its wake or deferring its merge.
 pub(crate) async fn queued_parked_completion(host: &dyn Host, task: i64) -> HostResult<bool> {
     if store::teardown(task).await?.as_deref() != Some("complete")
         || wake::running(host, task).await?.is_some()
@@ -381,6 +417,7 @@ async fn read_work(
 /// Whether task instance `instance` of `task` may be removed by `end`. Called with the task lock. `Ok` when its work is
 /// known to be safe; otherwise the end is held (`tasks.unsaved_work`, flagged) or waits for its one safety wake
 /// (`tasks.instance_waking`), which this starts without the task lock.
+/// Keep the wake conditions in sync with [`defer_completion`].
 pub(crate) async fn guard(
     host: &Arc<dyn Host>,
     task: &Row,
@@ -429,12 +466,7 @@ pub(crate) async fn guard(
     if store::teardown(task.id).await?.is_some() {
         return Err(waking());
     }
-    let requested = tasks::transaction(async {
-        Ok(store::request_safety_wake(task.id, end.word(), Utc::now()).await?)
-    })
-    .await?;
-    if requested {
-        wake::start(task.id).await;
+    if request_wake(task.id, end).await? {
         return Err(waking());
     }
     // The one safety wake for this end ran already: a retry or a later merge never wakes the task instance again.

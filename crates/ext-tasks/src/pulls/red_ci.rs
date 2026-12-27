@@ -12,12 +12,12 @@ use orbit_extension::{
 use orbit_proto::instance_check::Commit;
 
 use super::{
-    QueueState, Repository, TASKS, connected_repository, enabled, github_error, queue_state,
+    Repository, TASKS, connected_repository, enabled,
     repairs::{self, Shared},
-    resolve_services, state,
+    resolve_services, state, withdraw,
 };
 use crate::{
-    github::{CheckRun, CommitStatus, PullRequest},
+    github::{CheckRun, CommitStatus},
     model::HoldReason,
     problem::{self, Decision},
 };
@@ -25,7 +25,7 @@ use crate::{
 /// The internal Operation that sends a recorded fix-up round's turn, waking the task instance first when it sleeps.
 pub(super) const DISPATCH: &str = "tasks.feedback_dispatch";
 
-/// Gateway-owned repository allowlist for GitHub feedback, keyed by stable account ID.
+/// Hub-owned repository allowlist for GitHub feedback, keyed by stable account ID.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TrustedReviewers(BTreeMap<String, Option<BTreeSet<u64>>>);
 
@@ -714,18 +714,6 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
     Ok(admission == FeedbackAdmission::Recorded)
 }
 
-/// Takes the pull request out of GitHub's merge queue, if it is queued on `head`.
-async fn withdraw(repository: &Repository, pull: &PullRequest, head: &Commit) -> HostResult<()> {
-    if queue_state(repository, pull, head).await? == QueueState::Queued {
-        repository
-            .github
-            .dequeue(&pull.node_id)
-            .await
-            .map_err(github_error)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -994,7 +982,7 @@ mod tests {
     fn a_cancelled_or_timed_out_concrete_job_under_red_aggregates_is_ci_infrastructure() {
         for conclusion in INFRA_CONCLUSIONS {
             let runs = [
-                actions("Gateway API contract and decode-check", conclusion),
+                actions("Hub API contract and decode-check", conclusion),
                 actions("lint", "success"),
                 actions("Conn checks", "failure"),
                 actions("Checks verdict", "failure"),

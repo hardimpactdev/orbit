@@ -11,7 +11,7 @@ use super::*;
 
 const NEWER: &str = "89abcdef0123456789abcdef0123456789abcdef";
 
-/// The Gateway's publication hook as the test sees it: every hint, in order. While `failing`, the work each hint
+/// The Hub's publication hook as the test sees it: every hint, in order. While `failing`, the work each hint
 /// starts in the background fails or never ends, as a broken or stalled observer would.
 #[derive(Default)]
 struct Hints {

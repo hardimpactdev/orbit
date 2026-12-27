@@ -7,9 +7,9 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=server pill=target tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway label replaces Rust handler and phase-2 notes
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  %% deviation: plain orbit-hub label replaces Rust handler and phase-2 notes
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: route:list<br/>GET /api/v1/routes
   %%> Request:
   %%> - `GET /api/v1/routes` with optional `node`, `instance` (Instance ID), `limit` (1 to 200, default 50), and `cursor`

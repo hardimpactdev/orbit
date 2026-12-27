@@ -1,4 +1,4 @@
-//! Hosts the Browser panel's tabs for agents, as T3 Conn's desktop does (`hostDesktopTab`).
+//! Hosts the Browser panel's tabs for agents, as upstream's desktop does (`hostDesktopTab`).
 //!
 //! Every browser tab of every thread this app holds is a desktop tab on its thread's server:
 //! the host opens its record (`preview.open`), registers it (`preview.desktopRegister`), runs the
@@ -636,7 +636,7 @@ impl EnvLink {
     }
 }
 
-/// The tab's snapshot as this app holds it (T3's `readThreadPreviewState(...).sessions[tabId]`).
+/// The tab's snapshot as this app holds it (upstream's `readThreadPreviewState(...).sessions[tabId]`).
 struct TabState {
     snapshot: Mutex<Option<PreviewSessionSnapshot>>,
     device: String,
@@ -1087,7 +1087,7 @@ impl Drop for PreviewHost {
     }
 }
 
-/// T3's `buildReportInput` navigation status; `None` for a blank tab, which is not reported.
+/// Upstream's `buildReportInput` navigation status; `None` for a blank tab, which is not reported.
 fn nav_status(facts: &PageFacts) -> Option<(&'static str, PreviewNavStatus)> {
     let blank = facts.url.is_empty() || facts.url == "about:blank";
     if let Some((code, description)) = &facts.load_error
@@ -1209,7 +1209,7 @@ async fn find_record(
             continue;
         }
         // A record a previous run of this app left, with no host, becomes this tab's: it is
-        // how T3 adopts orphaned tabs, and it keeps the server from filling with dead records.
+        // how upstream adopts orphaned tabs, and it keeps the server from filling with dead records.
         if let Ok(listed) = api.list(target.thread_id.clone()).await {
             let orphan = {
                 let mut held = locked(claimed);
@@ -1258,7 +1258,7 @@ async fn find_record(
             })
             .await;
         match opened {
-            // A blank tab starts Idle, as T3's empty tab does.
+            // A blank tab starts Idle, as upstream's empty tab does.
             Ok(snapshot) => {
                 locked(claimed).insert(snapshot.tab_id.clone());
                 *locked(&state.snapshot) = Some(snapshot);
@@ -1307,7 +1307,7 @@ impl HostExecutor {
         }
     }
 
-    /// `status` for a tab that has no page: T3's shape, from what the tab holds.
+    /// `status` for a tab that has no page: upstream's shape, from what the tab holds.
     fn resting_status(&self, handle: &BrowserHandle) -> Value {
         let facts = handle.facts();
         let tab_id = locked(&self.state.snapshot)
@@ -1619,7 +1619,7 @@ impl HostExecutor {
 }
 
 impl HostExecutor {
-    /// T3's `open` with `reuseExistingTab: false`: a new Browser tab in this tab's thread. It
+    /// Upstream's `open` with `reuseExistingTab: false`: a new Browser tab in this tab's thread. It
     /// answers with the new tab's record once it has one; the server waits for it to register,
     /// then loads the agent's address there.
     async fn open_new_tab(

@@ -6,7 +6,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=policy tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP<br/>Orbit Operator
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>nodes · github_node_grants
   C->>G: Toggle per-device GitHub write grant<br/>PUT /api/v1/github/node-grants/{node}
   G->>D: Verify node exists & upsert can_write_github flag

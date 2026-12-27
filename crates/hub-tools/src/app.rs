@@ -14,7 +14,7 @@ pub fn testing_builder(
     )
 }
 
-/// [`testing`] with `https://gateway.orbit` as the Gateway's agent-asset origin.
+/// [`testing`] with `https://gateway.orbit` as the Hub's agent-asset origin.
 pub fn testing_with_origin() -> Application {
     testing_builder(|_| {})
         .with_config(|config, _| {

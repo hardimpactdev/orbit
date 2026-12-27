@@ -1,7 +1,7 @@
 //! `scheduledTasks.*`: the service in `crate::services::scheduled`. Owner: the Conn-only areas
 //! track. Webhook deliveries arrive on `/api/hooks/...` (`routes/hooks.rs`).
 //!
-//! Scopes: `scopes.rs`. As the T3 server (`withVisibleWebhookUrls`), the list stream shows a
+//! Scopes: `scopes.rs`. As the upstream server (`withVisibleWebhookUrls`), the list stream shows a
 //! webhook task's URL only to sessions with `orchestration:operate`: the URL starts agents.
 
 use conn_contract::{

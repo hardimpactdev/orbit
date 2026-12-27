@@ -337,7 +337,7 @@ async fn disconnect_stops_every_stream() {
 }
 
 /// A peer that vanished without a close: the socket stays readable-silent, and the first
-/// write that fails ends the session, as a failed write ends T3's.
+/// write that fails ends the session, as a failed write ends upstream's.
 #[tokio::test(start_paused = true)]
 async fn a_dead_peer_is_cleaned_up_on_a_failed_write() {
     let mut table = MethodTable::new();
@@ -525,7 +525,7 @@ async fn joins_client_parts_and_closes_on_oversized_messages() {
     assert_eq!(client.drain().await, vec![Sent::Close(CLOSE_TOO_LARGE)]);
 }
 
-/// A laptop that sleeps sends nothing; on wake its queued ping arrives. The T3 server never
+/// A laptop that sleeps sends nothing; on wake its queued ping arrives. The upstream server never
 /// closes a socket for silence (`RpcServer` only answers `Ping`), so neither may we.
 #[tokio::test(start_paused = true)]
 async fn a_suspended_client_stays_connected() {
@@ -546,7 +546,7 @@ async fn a_suspended_client_stays_connected() {
 #[tokio::test(start_paused = true)]
 async fn a_byte_windowed_chunk_holds_at_most_the_window_of_events() {
     // Five output events of 20 KiB wait in the stream before the session reads it. JSON
-    // escapes make each line longer on the wire, but T3 charges the event's own bytes.
+    // escapes make each line longer on the wire, but upstream charges the event's own bytes.
     let event = json!({
         "type": "output", "threadId": "t", "terminalId": "x", "sequence": 1,
         "data": "0123456789abcdef\r\n".repeat(20 * 1024 / 18),

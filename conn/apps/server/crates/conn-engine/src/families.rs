@@ -138,7 +138,7 @@ pub(crate) fn delegated_task_request(tx: &mut Tx<'_>, c: Value) -> Outcome {
         child["worktreePath"] = json!(path);
         child["branch"] = c["branch"].clone();
     }
-    // T3 names the child's model instance on every event of the request.
+    // Upstream names the child's model instance on every event of the request.
     let instance = c["modelSelection"]["instanceId"]
         .as_str()
         .map(str::to_owned);
@@ -194,7 +194,7 @@ pub(crate) fn delegated_task_request(tx: &mut Tx<'_>, c: Value) -> Outcome {
     ))?;
 
     // Isolation `worktree`: the child's run waits in `preparing` until its setup is done, as
-    // T3's `defer_start` with a workspace (`OrchestratorMcpService.delegate`).
+    // Upstream's `defer_start` with a workspace (`OrchestratorMcpService.delegate`).
     let dispatch_mode = if c["workspaceStrategy"]["type"] == "worktree" {
         json!({"type": "defer_start", "workspaceStrategy": c["workspaceStrategy"]})
     } else {
@@ -977,7 +977,7 @@ fn deliver(tx: &mut Tx<'_>, thread_id: &str, settled: bool) -> StoreResult<Vec<E
     let mut effects: Vec<Effect> = commands::start_next_queued(tx, thread_id, None)?
         .into_iter()
         .collect();
-    // One wake per spawning run, as T3 keeps one cohort per run (`Orchestrator.ts:14386`).
+    // One wake per spawning run, as upstream keeps one cohort per run (`Orchestrator.ts:14386`).
     let mut groups: Vec<(Option<String>, Vec<Value>)> = vec![];
     for row in due {
         let owner = row["runId"].as_str().map(str::to_owned);
@@ -993,7 +993,7 @@ fn deliver(tx: &mut Tx<'_>, thread_id: &str, settled: bool) -> StoreResult<Vec<E
 }
 
 /// The next generation of `parent_run`'s delegated completions, from its durable cohort
-/// (an imported T3 run keeps its `nextGeneration`), and records the one after it.
+/// (an imported upstream run keeps its `nextGeneration`), and records the one after it.
 fn reserve_generation(
     tx: &mut Tx<'_>,
     thread_id: &str,
@@ -1699,7 +1699,7 @@ fn cancelled_run(tx: &Tx<'_>, child_id: &str, task_id: &str) -> StoreResult<Opti
         }))
 }
 
-/// `delegated_task.cancel`, internal (T3 `cancelDelegatedTask`, `Orchestrator.ts:16320`): Stop
+/// `delegated_task.cancel`, internal (upstream `cancelDelegatedTask`, `Orchestrator.ts:16320`): Stop
 /// for a task's child, with the task's `cancelledRunId` in the same write, so its settled turn
 /// publishes as interrupted. The child and every thread under it are checked against
 /// `modeLimit` first, in this write: their user may have raised one since the caller checked.
@@ -1925,7 +1925,7 @@ pub(crate) fn attach_remote_parent(tx: &mut Tx<'_>, c: Value) -> Outcome {
     Ok(vec![])
 }
 
-/// `delegated_task.remote.request` (T3 `dispatchRemoteDelegatedTaskRequest`): a task whose
+/// `delegated_task.remote.request` (upstream `dispatchRemoteDelegatedTaskRequest`): a task whose
 /// child is a thread in a linked environment. The parent gets the task node, its `subagents`
 /// row and turn item, as for a local task, but no child thread here. A follow-up to a finished
 /// task there binds to the run a follow-up here would (`followUpOwnerRun`).
@@ -2060,7 +2060,7 @@ fn finish_remote(
     let node_id = row["id"].as_str().unwrap_or_default().to_owned();
     let parent_run = row["runId"].as_str().map(str::to_owned);
     let mut effects = cancel_remote_request_wakes(tx, parent, &node_id)?;
-    // T3's `dispatchRemoteDelegatedTaskComplete` names no instance.
+    // Upstream's `dispatchRemoteDelegatedTaskComplete` names no instance.
     let draft = |event_type, payload| {
         Draft::new(parent, event_type, payload)
             .run(parent_run.as_deref())
@@ -2087,7 +2087,7 @@ fn finish_remote(
     Ok(effects)
 }
 
-/// `delegated_task.remote.complete` (T3 `dispatchRemoteDelegatedTaskComplete`): the result its
+/// `delegated_task.remote.complete` (upstream `dispatchRemoteDelegatedTaskComplete`): the result its
 /// thread there ended with. The first result stands. `stoppedThere` records that nothing is
 /// left to stop there; a report that changes nothing is refused.
 pub(crate) fn remote_complete(tx: &mut Tx<'_>, c: Value) -> Outcome {
@@ -2218,7 +2218,7 @@ pub(crate) fn end_orphaned_native_subagents(
 /// `cascadeTerminalizeRunOwnedSubagents`: a run that ends interrupted, failed or cancelled
 /// ends the open work it owns. It owns its provider-native subagents, the threads they run in,
 /// and the native subagents nested there (on a child thread, with no run), recursively, as
-/// T3's `ownedThreadIds` grows with each subagent thread. Each open record, node, item and
+/// Upstream's `ownedThreadIds` grows with each subagent thread. Each open record, node, item and
 /// provider turn settles on its own, once. A record that already settled keeps its result.
 pub(crate) fn end_run_native_subagents(
     tx: &mut Tx<'_>,
@@ -2235,7 +2235,7 @@ pub(crate) fn end_run_native_subagents(
         .map(|row| (thread_id.to_owned(), row))
         .collect();
     while let Some((owner, mut row)) = pending.pop() {
-        // Every event of the cascade belongs to the run that owns it, as in T3; each row keeps
+        // Every event of the cascade belongs to the run that owns it, as in upstream; each row keeps
         // its own `runId`.
         let run = row["runId"].as_str().unwrap_or(run_id).to_owned();
         if work_active(&row) {
@@ -2349,7 +2349,7 @@ fn settle_subagent_rows(
 }
 
 /// The open work of a subagent thread the ending run (`run_id`) owns, each row on its own:
-/// nodes and items with no run or with that run, as T3's cascade picks them, and provider
+/// nodes and items with no run or with that run, as upstream's cascade picks them, and provider
 /// turns of no run attempt. Their events carry the row's run, or else the owning run
 /// (`runId: row.runId ?? run.id`). A settled item that streams stops streaming.
 fn settle_owned_work(

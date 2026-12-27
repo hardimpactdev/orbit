@@ -1,7 +1,7 @@
-//! The Orbit Gateway's Conn managed target notice wire: `TARGET_NOTICES` over NATS.
+//! The Orbit Hub's Conn managed target notice wire: `TARGET_NOTICES` over NATS.
 //!
 //! A managed Conn target connects to Orbit NATS over a WebSocket as
-//! `conn-target:{environment}:{generation}` with its service credential. The Gateway's auth
+//! `conn-target:{environment}:{generation}` with its service credential. The Hub's auth
 //! callout names the connection `conn-t-{server_id}-{client_id}` and lets it publish only to
 //! [`open_subject`] and [`pull_subject`] for that name and [`target_revoked`] scope, and
 //! subscribe only under `_INBOX.{name}.>`. The target opens its consumer, pulls one notice at a
@@ -19,19 +19,19 @@ use serde::{Deserialize, Serialize};
 pub const TARGET_NOTICES: &str = "TARGET_NOTICES";
 /// The subjects of [`TARGET_NOTICES`].
 pub const TARGET_NOTICES_FILTER: &str = "orbit.conn.target.>";
-/// The role letter the Gateway puts in a target connection's consumer name.
+/// The role letter the Hub puts in a target connection's consumer name.
 pub const CONSUMER_ROLE: &str = "t";
 /// The payload of an open request.
 pub const OPEN_PAYLOAD: &str = "";
-/// The payload of a pull: one message, with the longest wait the Gateway allows (2 s, in ns).
+/// The payload of a pull: one message, with the longest wait the Hub allows (2 s, in ns).
 pub const PULL_PAYLOAD: &str = r#"{"batch":1,"expires":2000000000}"#;
 /// How long the target waits for the answer to an open or a pull.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The longest environment ID, in characters (the Gateway's Laravel `max:255`).
+/// The longest environment ID, in characters (the Hub's Laravel `max:255`).
 const MAX_ENVIRONMENT_CHARS: usize = 255;
 
-/// A Conn environment ID as the Gateway registers it: 1 to 255 characters, no ASCII whitespace.
+/// A Conn environment ID as the Hub registers it: 1 to 255 characters, no ASCII whitespace.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct EnvironmentId(String);
@@ -110,7 +110,7 @@ pub struct AuthorityRevokedNotice {
     pub edge_ids: Vec<u64>,
 }
 
-/// The NATS user of a target: the Gateway binds it to the serving peer, the credential and
+/// The NATS user of a target: the Hub binds it to the serving peer, the credential and
 /// the generation.
 #[must_use]
 pub fn target_user(environment: &EnvironmentId, generation: u64) -> String {
@@ -125,7 +125,7 @@ pub fn target_revoked(environment: &EnvironmentId, generation: u64) -> String {
     format!("orbit.conn.target.{digest:x}.{generation}.revoked")
 }
 
-/// The consumer name the Gateway assigns to a target connection, from the NATS server's
+/// The consumer name the Hub assigns to a target connection, from the NATS server's
 /// `server_id` and the connection's `client_id`. It changes when the connection is replaced.
 #[must_use]
 pub fn consumer_name(server_id: &str, client_id: u64) -> String {
@@ -177,7 +177,7 @@ impl std::error::Error for OpenError {
     }
 }
 
-/// Checks the answer to an open: the Gateway confirms with `{"name": "<name>"}`.
+/// Checks the answer to an open: the Hub confirms with `{"name": "<name>"}`.
 ///
 /// # Errors
 ///
@@ -273,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn environment_ids_follow_the_gateway_registration_limits() {
+    fn environment_ids_follow_the_hub_registration_limits() {
         assert!("é".repeat(255).parse::<EnvironmentId>().is_ok());
         assert!("é".repeat(256).parse::<EnvironmentId>().is_err());
         for value in ["", "a b", "a\tb", "a\u{b}b", "a\rb"] {

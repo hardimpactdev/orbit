@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Gateway's one operation inventory: every Hub operation, joined from the sources that already own it.
+"""The Hub's one operation inventory: every Hub operation, joined from the sources that already own it.
 
     python3 contracts/hub_inventory.py check [--catalogue FILE] [--require-callers] [--root DIR] [--document FILE]
     python3 contracts/hub_inventory.py report [--catalogue FILE] [--json OUT|-] [...]
@@ -16,13 +16,14 @@ No route is authored here. Each fact comes from its owner:
 - the contract owner: `contracts/hub-shared-operations` (defined in Rust, shared with Conn), `contracts/hub-operations`
   (defined in Rust, the Hub's own), Conn's
   `conn-hub-api/operations.txt` (generated) and the TypeScript bridge's allowlist;
-- Swamp evidence: `swamp/proof/*/*.cases.yaml`, read with the proof runner's own loader;
 - callers: `contracts/hub-inventory/callers.py` (`validate(root, document)`), owned by the callers' inventory;
+- the Rust test that calls each route over HTTP: `contracts/hub-inventory/route_tests.py`, a scan of the test code;
 - the historical release 2214 list: `conn-hub-api/tests/release-2214.txt`, kept apart from active coverage.
 
 `contracts/hub-inventory/inventory.json` holds only what has no other owner: the routes admitted without a
 peer, the non-API routes, the test probe switches, the parameter-name aliases, which fixture covers which
-operation and who retires each historical gap. Every entry there is checked against the sources above.
+operation, the routes no Rust test calls yet and who retires each historical gap. Every entry there is checked
+against the sources above.
 
 Exit codes: 0 ok, 1 inventory problems (each printed as one `FAIL ...` line), 2 unreadable input or usage.
 """
@@ -41,14 +42,15 @@ ROOT = Path(__file__).resolve().parents[1]
 API_CRATE = "conn/apps/server/crates/conn-hub-api"
 DATA = "contracts/hub-inventory/inventory.json"
 CALLERS = "contracts/hub-inventory/callers.py"
+ROUTE_TESTS = "contracts/hub-inventory/route_tests.py"
 SHARED_OPERATIONS = "contracts/hub-shared-operations/src"
 HUB_OPERATIONS = "contracts/hub-operations/src"
 # Where each operation defined in Rust lives, and the owner the inventory names for it.
-RUST_OPERATIONS = ((SHARED_OPERATIONS, "orbit:gateway-operations"), (HUB_OPERATIONS, "orbit:hub-operations"))
+RUST_OPERATIONS = ((SHARED_OPERATIONS, "orbit:hub-shared-operations"), (HUB_OPERATIONS, "orbit:hub-operations"))
 TYPESCRIPT_EXPORT = "contracts/typescript/export.mjs"
 HISTORICAL = f"{API_CRATE}/tests/release-2214.txt"
-CATALOGUE_SCHEMA = "orbit-gateway-routes/1"
-INVENTORY_SCHEMA = "orbit-gateway-inventory/1"
+CATALOGUE_SCHEMA = "orbit-hub-routes/1"
+INVENTORY_SCHEMA = "orbit-hub-inventory/1"
 API_PREFIX = "/api/v1/"
 METHODS = ("get", "post", "put", "patch", "delete")
 HISTORICAL_COUNT = 46
@@ -154,7 +156,6 @@ def registrations(root: Path, problems: list[str]) -> dict[str, dict]:
         inline_test = TEST_MODULE.search(text)
         body = text[:inline_test.start()] if inline_test else text
         consts = dict(CONST.findall(body))
-        aliases = {alias: name for name, alias in ALIAS.findall(body) + SELF_ALIAS.findall(body)}
         crate = path.relative_to(root / "crates").parts[0]
         hits = []
         for m in REGISTER.finditer(body):
@@ -162,7 +163,9 @@ def registrations(root: Path, problems: list[str]) -> dict[str, dict]:
             name = token.strip('"') if token.startswith('"') else consts.get(token)
             if name and NAME.match(name) and not name.startswith("/"):
                 hits.append((m.start(), name.replace(":", "-")))
-        for m in DEFINED.finditer(body):
+        uses = list(DEFINED.finditer(body))
+        aliases = {alias: name for name, alias in ALIAS.findall(body) + SELF_ALIAS.findall(body)} if uses else {}
+        for m in uses:
             module = aliases.get(m.group(1), m.group(1))
             if module in defined:
                 hits.append((m.start(), defined[module]))
@@ -230,56 +233,6 @@ def typescript_eligible(root: Path) -> set[str]:
     return set(re.findall(r'"([^"]+)"', m.group(1))) if m else set()
 
 
-# --- Swamp evidence ----------------------------------------------------------------------------------------------
-
-
-def swamp_evidence(root: Path, ops: list[dict], problems: list[str]) -> dict:
-    """Which proof file declares each operation and which files exercise it in act or expect, read with the Swamp
-    runner's own loader and matched as `runner.py validate` matches (its summary must agree)."""
-    sys.path.insert(0, str(root / "swamp/proof/runner"))
-    try:
-        import runner  # noqa: PLC0415 - the runner's directory is only importable here
-    except ImportError as error:
-        raise InputError(f"cannot load the Swamp runner (needs PyYAML): {error}") from error
-    finally:
-        sys.path.pop(0)
-    spec = runner.spec_module
-    proof_root, batches = root / "swamp/proof", root / "swamp/proof/batches.yaml"
-    declared, exercised = {}, collections.defaultdict(set)
-    endpoints = [(op, re.compile("^" + re.sub(r"\{[^}]+\}", "[^/]+", op["path"]) + "$")) for op in ops]
-    by_id = {op["id"]: op for op in ops}
-    suites = list(runner.load_suite(proof_root, batches))
-    for path, loaded, _ in suites:
-        name = rel(root, path)
-        for command in loaded.all_commands:
-            declared[command.replace(":", "-")] = name
-        for case in loaded.cases:
-            for section, items in [("act", s.act) for s in case.stages] + [("expect", s.expect) for s in case.stages]:
-                for step in items:
-                    if step.name == "api":
-                        method = str(step.args.get("method", "GET")).upper()
-                        raw = str(step.args.get("path", ""))
-                        norm = raw if raw.startswith("/") else API_PREFIX + raw
-                        norm = re.sub(r"\$\{[^}]+\}", "PLACEHOLDER", norm.split("?")[0])
-                        for op, rx in endpoints:
-                            if op["method"] == method and rx.match(norm):
-                                exercised[op["id"]].add(name)
-                    elif step.name == "mcp" and step.args.get("tool") in by_id:
-                        exercised[step.args["tool"]].add(name)
-                    elif step.name in ("mcp", "mcp_list") and "mcp-tools" in by_id:
-                        exercised["mcp-tools"].add(name)
-    mine = {"operations": len(ops), "declared": sum(o["id"] in declared for o in ops),
-            "exercised": sum(bool(exercised[o["id"]]) for o in ops)}
-    try:
-        summary = runner.validate_loaded_suite(proof_root, batches, root / "docs/openapi.json", suites)["openapi"]
-    except spec.SpecError as error:
-        problems.append(f"swamp: runner.py validate fails: {str(error).splitlines()[0]}")
-    else:
-        if summary != mine:
-            problems.append(f"swamp: runner.py validate counts {summary}, the inventory counts {mine}")
-    return {"declared": declared, "exercised": {k: sorted(v) for k, v in exercised.items()}}
-
-
 # --- the join ----------------------------------------------------------------------------------------------------
 
 
@@ -303,24 +256,44 @@ def load_catalogue(path: Path, problems: list[str]) -> list[dict]:
     return doc["routes"]
 
 
-def load_callers(root: Path):
-    path = root / CALLERS
-    if not path.is_file():
-        return None
-    spec = importlib.util.spec_from_file_location("hub_inventory_callers", path)
+def load_module(root: Path, source: str):
+    spec = importlib.util.spec_from_file_location(Path(source).stem, root / source)
     module = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(module)
     except Exception as error:  # noqa: BLE001 - any import failure is an unreadable input
-        raise InputError(f"cannot load {CALLERS}: {error}") from error
+        raise InputError(f"cannot load {source}: {error}") from error
+    return module
+
+
+def load_callers(root: Path):
+    if not (root / CALLERS).is_file():
+        return None
+    module = load_module(root, CALLERS)
     if not callable(getattr(module, "validate", None)):
         raise InputError(f"{CALLERS} has no validate(root, document)")
     return module
 
 
-def build(root: Path, document: Path, catalogue: Path | None, require_callers: bool,
-          swamp=swamp_evidence) -> tuple[dict, list[str]]:
-    """The joined inventory and its problems. `swamp` reads the proof evidence (tests pass a stand-in)."""
+def check_route_tests(ops: list[dict], tested: dict[str, str], untested: dict[str, str], problems: list[str]) -> None:
+    """Every operation has a Rust test that calls its route, or a reason in `untested_routes`, and never both."""
+    for op in ops:
+        op_id, route = op["id"], f"{op['method']} {op['path']}"
+        if op_id not in tested and op_id not in untested:
+            problems.append(f"no Rust test calls {route} ({op_id}): add a test that sends this method and path, such as "
+                            f"call(&state, Method::{op['method']}, \"{op['path']}\", ..). If the route cannot have one yet, "
+                            f"add {op_id} with a reason to untested_routes in {DATA}")
+        elif op_id in tested and op_id in untested:
+            problems.append(f"untested_routes lists {op_id}, but {tested[op_id]} calls {route}: remove the entry from {DATA}")
+    for op_id in sorted(set(untested) - {op["id"] for op in ops}):
+        problems.append(f"untested_routes lists {op_id}, which is not documented: remove the entry from {DATA}")
+    for op_id, reason in sorted(untested.items()):
+        if not isinstance(reason, str) or not reason.strip():
+            problems.append(f"untested_routes lists {op_id} without a reason")
+
+
+def build(root: Path, document: Path, catalogue: Path | None, require_callers: bool) -> tuple[dict, list[str]]:
+    """The joined inventory and its problems."""
     problems: list[str] = []
     data = read_json(root / DATA)
     doc_ops = documented(read_json(document), problems)
@@ -442,15 +415,11 @@ def build(root: Path, document: Path, catalogue: Path | None, require_callers: b
                 problems.append(f"fixture {fixture} names {op_id}, which is not documented")
             fixtures[op_id].append(fixture)
 
-    swamp = swamp(root, doc_ops, problems)
+    tested = load_module(ROOT, ROUTE_TESTS).tested(root, {"hub"} | {s["crate"] for s in sources.values()}, doc_ops)
+    check_route_tests(doc_ops, tested, data.get("untested_routes", {}), problems)
+
     for entry in ops:
-        if entry["id"] not in swamp["declared"]:
-            problems.append(f"swamp: no proof file declares {entry['id']}")
-        elif not swamp["exercised"].get(entry["id"]):
-            problems.append(f"swamp: no case exercises {entry['id']} in act or expect")
-        entry["evidence"] = {"swamp_declared": swamp["declared"].get(entry["id"]),
-                             "swamp_exercised": swamp["exercised"].get(entry["id"], []),
-                             "fixtures": fixtures.get(entry["id"], [])}
+        entry["evidence"] = {"fixtures": fixtures.get(entry["id"], []), "route_test": tested.get(entry["id"])}
 
     # The historical list stays its own regression fixture: it is joined, never counted as coverage.
     retire = data.get("retirement", {})
@@ -596,8 +565,7 @@ def operation_use(entry: dict, open_admission: dict, bridge: bool) -> dict:
     """What this tree shows of one served operation's use, and nothing it does not. `in_tree`: `shipped` (a call
     site in shipped Conn or Orbit code), `declared` (an allowlist arm or a Conn contract consumer, no call site),
     `test-only`, or `none`. `outside_tree` names how a client this tree does not hold reaches it (an operator's
-    HTTP client, an MCP client, a panel): that use is unknown, never absent. `exercised_by` is Swamp proof
-    evidence, not use."""
+    HTTP client, an MCP client, a panel): that use is unknown, never absent."""
     callers = entry.get("callers", [])
     uses = {c["use"] for c in callers}
     consumers = entry["contract"]["consumers"]
@@ -625,7 +593,6 @@ def operation_use(entry: dict, open_admission: dict, bridge: bool) -> dict:
         "clients": sorted({c["client"] for c in shipped}),
         "declared_by": sorted({c["client"] for c in callers if c["use"] == "declared"} | set(consumers)),
         "tested_only_by": sorted({c["client"] for c in callers if c["use"] == "test-only"}),
-        "exercised_by": entry["evidence"]["swamp_exercised"],
         "outside_tree": outside,
         "runtime": RUNTIME,
     }
@@ -652,7 +619,6 @@ def caller_counts(inventory: dict) -> dict | None:
         "no_in_tree_client_ids": sum(o["use"]["in_tree"] == "none" for o in ops),
         "no_in_tree_client_mcp": (sum(o["use"]["in_tree"] == "none" and o.get("tool") is True for o in ops)
                                   if any(o.get("registered") is not None for o in ops) else None),
-        "no_in_tree_client_swamp": sum(o["use"]["in_tree"] == "none" and bool(o["use"]["exercised_by"]) for o in ops),
         "allowlist_arms": sum(c["use"] == "declared" for o in ops for c in o["callers"]),
         "unserved": {s: by_status.get(s, 0) for s in GAPS},
         "unserved_historical_gap": sum(c["id"] is not None and c["status"] == "retirement-candidate" for c in unserved),
@@ -682,8 +648,8 @@ def counts(inventory: dict) -> dict:
         "aliased": sum("registered_path" in o for o in ops),
         "defined_in_rust": sum(o["contract"]["owner"] in {owner for _, owner in RUST_OPERATIONS} for o in ops),
         "conn_consumed": sum(bool(o["contract"]["consumers"]) for o in ops),
-        "swamp_exercised": sum(bool(o["evidence"]["swamp_exercised"]) for o in ops),
         "fixture_covered": sum(bool(o["evidence"]["fixtures"]) for o in ops),
+        "route_tested": sum(bool(o["evidence"]["route_test"]) for o in ops),
         "test_probes": len(inventory["test_probes"]),
         "callers": caller_counts(inventory),
         "historical": len(inventory["historical"]),
@@ -703,7 +669,7 @@ def summary_lines(inventory: dict) -> list[str]:
         f"idempotent {show(c['idempotent'])}; admitted without a peer {show(c['open_admission'])}; "
         f"peer routes {show(c['peer_routes'])}; unaudited {show(c['unaudited'])}; aliased paths {c['aliased']}; "
         f"test probes {c['test_probes']}",
-        f"   evidence: Swamp exercised {c['swamp_exercised']}/{c['documented']}; shared fixtures {c['fixture_covered']}; "
+        f"   evidence: Rust route tests {c['route_tested']}; shared fixtures {c['fixture_covered']}; "
         f"Conn contracts {c['conn_consumed']}",
         f"   historical (release 2214, not coverage): {c['historical']} ids, {c['historical_unsupported']} unsupported, "
         f"{c['historical_gap']} GAP",
@@ -720,11 +686,11 @@ def caller_lines(inventory: dict) -> list[str]:
     unserved = k["unserved"]
     lines = [
         f"   callers ({RUNTIME}): {k['shipped_ids']} served ids called from shipped code: Conn {k['conn_ids']}, "
-        f"Orbit's own clients {k['orbit_ids']} ({k['orbit_local_ids']} on a nested fleet's local Gateway); "
+        f"Orbit's own clients {k['orbit_ids']} ({k['orbit_local_ids']} on a nested fleet's local Hub); "
         f"declared only (a generated client or an allowlist arm, no call site) {k['declared_only_ids']}; test-only {k['test_only_ids']}; conn-orbit allowlist arms "
         f"{k['allowlist_arms']}",
         f"   no in-tree client: {k['no_in_tree_client_ids']} served ids ({show_none(k['no_in_tree_client_mcp'])} of them "
-        f"MCP tools, {k['no_in_tree_client_swamp']} exercised by Swamp proofs); operators' HTTP and MCP clients and "
+        f"MCP tools); operators' HTTP and MCP clients and "
         f"api.send panels reach them outside this tree: use unknown, not disuse",
         f"   calls to no served operation: retirement candidates {unserved['retirement-candidate']} "
         f"({k['unserved_historical_gap']} release 2214 GAP ids), deferred {unserved['deferred']}, repair "

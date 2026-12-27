@@ -1,7 +1,7 @@
 //! A saved Orbit remote session connects only after the Hub confirms the matching held session.
 //!
-//! Mac and iPhone restore a saved Commander session through
-//! `OrbitFleetClient::resolve_environment_connect_for`. A fake Gateway answers from
+//! Mac and iPhone restore a saved Conn session through
+//! `OrbitFleetClient::resolve_environment_connect_for`. A fake Hub answers from
 //! `contracts/conn-session.json` or in the same shape. A connection opens only with the plan the
 //! client returns. A saved bearer never opens one: no Hub answer other than the matching held
 //! session yields a plan, and the client sends nothing but the held-session read.
@@ -17,9 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use conn_orbit::gateway::{
-    BoxFuture, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
-};
+use conn_orbit::hub::{BoxFuture, HubError, HubRequest, HubResponse, HubTransport};
 use conn_orbit::{EnvironmentConnectPlan, HeldSessionRequest, OrbitFleetClient, ProfileError};
 use serde_json::{Value, json};
 
@@ -70,7 +68,7 @@ fn refusal(status: u16, code: &str) -> Reply {
     )
 }
 
-/// A hold Operation in the Gateway's shape with `status`.
+/// A hold Operation in the Hub's shape with `status`.
 fn operation(status: &str) -> Value {
     json!({"data": {
         "id": OP, "node": "dev", "kind": "conn.session_hold",
@@ -83,23 +81,23 @@ fn operation(status: &str) -> Value {
 
 enum Reply {
     Answer(u16, String),
-    Fail(GatewayError),
+    Fail(HubError),
     /// Never answers.
     Hang,
 }
 
 /// Answers each path with its next scripted reply and records every request.
 #[derive(Default)]
-struct FakeGateway {
+struct FakeHub {
     replies: Mutex<Vec<(String, VecDeque<Reply>)>>,
     seen: Mutex<Vec<String>>,
 }
 
-impl FakeGateway {
+impl FakeHub {
     fn new(script: impl IntoIterator<Item = (String, Reply)>) -> Arc<Self> {
-        let gateway = Self::default();
+        let hub = Self::default();
         {
-            let mut replies = gateway.replies.lock().unwrap();
+            let mut replies = hub.replies.lock().unwrap();
             for (path, reply) in script {
                 match replies.iter_mut().find(|(known, _)| *known == path) {
                     Some((_, queue)) => queue.push_back(reply),
@@ -107,7 +105,7 @@ impl FakeGateway {
                 }
             }
         }
-        Arc::new(gateway)
+        Arc::new(hub)
     }
 
     fn seen(&self) -> Vec<String> {
@@ -115,11 +113,8 @@ impl FakeGateway {
     }
 }
 
-impl GatewayTransport for FakeGateway {
-    fn send(
-        &self,
-        request: GatewayRequest,
-    ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+impl HubTransport for FakeHub {
+    fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         self.seen.lock().unwrap().push(request.path.clone());
         let reply = self
             .replies
@@ -130,10 +125,10 @@ impl GatewayTransport for FakeGateway {
             .and_then(|(_, queue)| queue.pop_front());
         Box::pin(async move {
             match reply {
-                Some(Reply::Answer(status, body)) => Ok(GatewayResponse { status, body }),
+                Some(Reply::Answer(status, body)) => Ok(HubResponse { status, body }),
                 Some(Reply::Fail(error)) => Err(error),
                 Some(Reply::Hang) => std::future::pending().await,
-                None => Err(GatewayError::Network("unscripted request".to_owned())),
+                None => Err(HubError::Network("unscripted request".to_owned())),
             }
         })
     }
@@ -159,17 +154,17 @@ impl Connector {
 
 /// Restores a saved session for `request`: resolves, then connects only with the plan.
 async fn restore(
-    gateway: &Arc<FakeGateway>,
+    hub: &Arc<FakeHub>,
     request: HeldSessionRequest,
     connector: &Connector,
 ) -> Result<(), ProfileError> {
-    let client = OrbitFleetClient::new(Arc::clone(gateway) as Arc<dyn GatewayTransport>);
+    let client = OrbitFleetClient::new(Arc::clone(hub) as Arc<dyn HubTransport>);
     let plan = client.resolve_environment_connect_for(request).await?;
     connector.open(plan);
     Ok(())
 }
 
-/// The Gateway lists the saved environment, as a device that saved `SAVED_BEARER` remembers.
+/// The Hub lists the saved environment, as a device that saved `SAVED_BEARER` remembers.
 fn fleet_listing(environment: &str) -> Vec<(String, Reply)> {
     let rows = |data: Value| Reply::Answer(200, json!({ "data": data }).to_string());
     vec![
@@ -186,10 +181,10 @@ fn fleet_listing(environment: &str) -> Vec<(String, Reply)> {
 }
 
 /// Every request went to the held-session read or its Operation: no fleet read, no probe.
-fn assert_only_hub_reads(gateway: &FakeGateway, environment: &str) {
+fn assert_only_hub_reads(hub: &FakeHub, environment: &str) {
     let session = session_path(environment);
     let operation = format!("/operations/{OP}");
-    for path in gateway.seen() {
+    for path in hub.seen() {
         assert!(
             path == session || path == operation,
             "only the held session is read, saw {path}"
@@ -270,12 +265,12 @@ async fn a_saved_session_without_hub_confirmation_opens_nothing() {
     for (name, mut script) in cases {
         // The device still remembers the environment and its bearer; neither may stand in.
         script.extend(fleet_listing(ENV));
-        let gateway = FakeGateway::new(script);
+        let hub = FakeHub::new(script);
         let connector = Connector::default();
-        let result = restore(&gateway, HeldSessionRequest::new(ENV), &connector).await;
+        let result = restore(&hub, HeldSessionRequest::new(ENV), &connector).await;
         assert!(result.is_err(), "{name}: refused, got a plan");
         assert_eq!(connector.opened(), 0, "{name}: no connection");
-        assert_only_hub_reads(&gateway, ENV);
+        assert_only_hub_reads(&hub, ENV);
         assert!(
             !format!("{result:?}").contains(SAVED_BEARER),
             "{name}: the saved bearer never appears"
@@ -286,27 +281,27 @@ async fn a_saved_session_without_hub_confirmation_opens_nothing() {
 #[tokio::test(start_paused = true)]
 async fn an_unreachable_hub_never_falls_back_to_a_cached_bearer() {
     for reply in [
-        Reply::Fail(GatewayError::Network("connection refused".to_owned())),
-        Reply::Fail(GatewayError::Timeout),
+        Reply::Fail(HubError::Network("connection refused".to_owned())),
+        Reply::Fail(HubError::Timeout),
         Reply::Hang,
     ] {
         let mut script = vec![(session_path(ENV), reply)];
         script.extend(fleet_listing(ENV));
-        let gateway = FakeGateway::new(script);
+        let hub = FakeHub::new(script);
         let connector = Connector::default();
         let request = HeldSessionRequest::new(ENV).with_limit(Duration::from_secs(5));
-        let error = restore(&gateway, request, &connector)
+        let error = restore(&hub, request, &connector)
             .await
             .expect_err("no confirmation, no connection");
         assert!(
             matches!(
                 &error,
-                ProfileError::Unreachable(_) | ProfileError::Gateway { status: 504, .. }
+                ProfileError::Unreachable(_) | ProfileError::Hub { status: 504, .. }
             ),
             "{error:?}"
         );
         assert_eq!(connector.opened(), 0);
-        assert_only_hub_reads(&gateway, ENV);
+        assert_only_hub_reads(&hub, ENV);
     }
 }
 
@@ -327,10 +322,10 @@ async fn the_confirmed_matching_session_opens_exactly_one_connection() {
         ],
     ];
     for script in scripts {
-        let gateway = FakeGateway::new(script);
+        let hub = FakeHub::new(script);
         let connector = Connector::default();
         restore(
-            &gateway,
+            &hub,
             HeldSessionRequest::new(ENV).with_instance_id(Some(1)),
             &connector,
         )
@@ -346,17 +341,17 @@ async fn the_confirmed_matching_session_opens_exactly_one_connection() {
             "the Hub's bearer, never a saved one"
         );
         assert!(!format!("{plan:?}").contains("fixture-token"), "redacted");
-        assert_only_hub_reads(&gateway, ENV);
+        assert_only_hub_reads(&hub, ENV);
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_read_opens_nothing_and_the_next_confirmation_opens_one() {
-    let gateway = FakeGateway::new([
+    let hub = FakeHub::new([
         (session_path(ENV), Reply::Hang),
         (session_path(ENV), case("held")),
     ]);
-    let client = OrbitFleetClient::new(Arc::clone(&gateway) as Arc<dyn GatewayTransport>);
+    let client = OrbitFleetClient::new(Arc::clone(&hub) as Arc<dyn HubTransport>);
     let connector = Connector::default();
     let cancelled = client
         .resolve_environment_connect_until(
@@ -365,7 +360,7 @@ async fn a_cancelled_read_opens_nothing_and_the_next_confirmation_opens_one() {
         )
         .await;
     assert!(
-        matches!(&cancelled, Err(ProfileError::Gateway { code, .. }) if code == "conn.session_cancelled"),
+        matches!(&cancelled, Err(ProfileError::Hub { code, .. }) if code == "conn.session_cancelled"),
         "{cancelled:?}"
     );
     assert_eq!(connector.opened(), 0, "a cancelled read opens nothing");
@@ -376,24 +371,24 @@ async fn a_cancelled_read_opens_nothing_and_the_next_confirmation_opens_one() {
         .expect("confirmed");
     connector.open(plan);
     assert_eq!(connector.opened(), 1);
-    assert_only_hub_reads(&gateway, ENV);
+    assert_only_hub_reads(&hub, ENV);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_changed_target_connects_only_to_the_environment_the_hub_confirms() {
     // The device asks for its saved environment, the Hub answers for another one: nothing.
-    let gateway = FakeGateway::new([
+    let hub = FakeHub::new([
         (session_path(ENV), held(OTHER, "theirs")),
         (session_path(OTHER), held(OTHER, "theirs")),
     ]);
     let connector = Connector::default();
-    restore(&gateway, HeldSessionRequest::new(ENV), &connector)
+    restore(&hub, HeldSessionRequest::new(ENV), &connector)
         .await
         .expect_err("another environment's session");
     assert_eq!(connector.opened(), 0);
 
     // The user switches to the other environment: one connection, with its own session.
-    restore(&gateway, HeldSessionRequest::new(OTHER), &connector)
+    restore(&hub, HeldSessionRequest::new(OTHER), &connector)
         .await
         .expect("confirmed");
     assert_eq!(connector.opened(), 1);
@@ -401,9 +396,9 @@ async fn a_changed_target_connects_only_to_the_environment_the_hub_confirms() {
     assert_eq!((plan.environment_id(), plan.bearer()), (OTHER, "theirs"));
 
     // A hold for another Instance than the one the caller expects opens nothing either.
-    let gateway = FakeGateway::new([(session_path(ENV), case("pending"))]);
+    let hub = FakeHub::new([(session_path(ENV), case("pending"))]);
     restore(
-        &gateway,
+        &hub,
         HeldSessionRequest::new(ENV).with_instance_id(Some(7)),
         &connector,
     )

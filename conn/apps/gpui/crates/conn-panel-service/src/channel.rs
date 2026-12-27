@@ -1,7 +1,7 @@
 //! The build channel and the socket directory it implies.
 //!
 //! The service and its shell must be the same channel: a release service never serves a
-//! development Commander and the other way round. Each refuses the other channel at startup
+//! development Conn and the other way round. Each refuses the other channel at startup
 //! ([`check_channel`]), and the two channels use different socket directories:
 //!
 //! - release: `/tmp/cps-<uid>`;

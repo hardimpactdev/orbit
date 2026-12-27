@@ -1,7 +1,7 @@
 //! The staged switch of a node's hub endpoints: the NATS broker it reaches and the WireGuard hub it reaches it over.
 //!
 //! Moving either cuts the node off from the live NATS order channel, so a switch is authorized up front. The Hub
-//! dispatches one [`HubSwitchPrepare`] bound to an Operation, a stable step and an explicit deadline; the Technician
+//! dispatches one [`HubSwitchPrepare`] bound to an Operation, a stable step and an explicit deadline; the Orbit Agent
 //! persists it with the endpoints it had before ([`HubSwitchState`]) before it touches anything, then switches,
 //! and either receives the confirmation or rolls back to the prior endpoints on its own, with no broker at all.
 //!
@@ -10,7 +10,7 @@
 //!
 //! A switch that moves the WireGuard hub also carries the node's tunnel. A peer re-points its one hub peer at
 //! [`HubEndpoints::vpn_hub_endpoint`]; the destination hub stages [`WireGuardHubPlan`] passively with its prepare and
-//! becomes the hub only on execute. The Technician renders both interface files at prepare, while the old control
+//! becomes the hub only on execute. The Orbit Agent renders both interface files at prepare, while the old control
 //! channel still answers, and persists them as [`WireGuardPlan`]: switch and rollback then run from that file alone.
 //! The former hub is fenced ([`action::VPN_HUB_FENCE`](crate::action::VPN_HUB_FENCE)) and retired
 //! ([`action::VPN_HUB_RETIRE`](crate::action::VPN_HUB_RETIRE)) with its private DNS left as it is; a fenced hub is
@@ -199,7 +199,7 @@ pub struct WireGuardHubPeer {
 }
 
 impl WireGuardHubPlan {
-    /// Checks the shape; the Technician checks the subnet and duplicates when it renders the hub file.
+    /// Checks the shape; the Orbit Agent checks the subnet and duplicates when it renders the hub file.
     ///
     /// # Errors
     ///
@@ -632,7 +632,7 @@ impl Permission {
     }
 }
 
-/// The Technician's persisted staged switch: the authorization, the prior known-good endpoints and the phase.
+/// The Orbit Agent's persisted staged switch: the authorization, the prior known-good endpoints and the phase.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HubSwitchState {
@@ -642,7 +642,7 @@ pub struct HubSwitchState {
     pub prior: HubEndpoints,
     pub phase: HubSwitchPhase,
     pub prepared_at: DateTime<Utc>,
-    /// The latest wall-clock time the Technician observed while the switch was persisted.
+    /// The latest wall-clock time the Orbit Agent observed while the switch was persisted.
     pub observed_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_reason: Option<RollbackReason>,

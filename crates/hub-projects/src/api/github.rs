@@ -121,7 +121,7 @@ fn github_error(err: GitHubError) -> ApiError {
         GitHubError::Unavailable => ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "github.unavailable",
-            "the Gateway could not read the App from GitHub",
+            "the Hub could not read the App from GitHub",
         ),
     }
 }
@@ -130,7 +130,7 @@ fn app_missing() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         "github.app_missing",
-        "the Gateway has no GitHub App; run github:app:install",
+        "the Hub has no GitHub App; run github:app:install",
     )
 }
 
@@ -290,7 +290,7 @@ fn base_url(url: &str, https_only: bool) -> Option<String> {
     ok.then(|| url.trim_end_matches('/').to_owned())
 }
 
-/// The address the caller reached the Gateway at, which the operator's browser reaches it at too.
+/// The address the caller reached the Hub at, which the operator's browser reaches it at too.
 fn request_url(headers: &HeaderMap) -> Option<String> {
     let host = headers.get(header::HOST)?.to_str().ok()?;
     let scheme = match headers
@@ -307,7 +307,7 @@ fn state_hash(state: &str) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(state.as_bytes()))
 }
 
-/// `github:app:install`: without an App, starts a registration and answers the Gateway page that sends the manifest to
+/// `github:app:install`: without an App, starts a registration and answers the Hub page that sends the manifest to
 /// GitHub; with one, answers the App's install page and the accounts that had installed it when the step was issued.
 async fn install(headers: HeaderMap, body: Bytes) -> ApiResult {
     let body: InstallBody = if body.is_empty() {
@@ -318,7 +318,7 @@ async fn install(headers: HeaderMap, body: Bytes) -> ApiResult {
     Ok(data(install_data(body, request_url(&headers)).await?))
 }
 
-/// `github:app:install`'s answer. `reached_at` is the address the caller reached the Gateway at, the registration's
+/// `github:app:install`'s answer. `reached_at` is the address the caller reached the Hub at, the registration's
 /// default `hub_url`.
 pub async fn install_data(body: InstallBody, reached_at: Option<String>) -> ApiResult<Value> {
     let now = Utc::now();
@@ -424,7 +424,7 @@ fn manifest(r: &Registration) -> Value {
     let mut manifest = json!({
         "name": r.name,
         "url": app_homepage(r),
-        "description": "Lets this Orbit Gateway read repositories for clones and deployments.",
+        "description": "Lets this Orbit Hub read repositories for clones and deployments.",
         "redirect_url": format!("{}/api/v1/github/app/callback", r.hub_url),
         "callback_urls": callback_urls(r),
         "public": true,
@@ -521,9 +521,9 @@ async fn register(query: Result<Query<StateQuery>, QueryRejection>) -> ApiResult
         .into_response())
 }
 
-/// `github:app:callback`: GitHub's redirect after the operator confirmed the App. The Gateway consumes the
+/// `github:app:callback`: GitHub's redirect after the operator confirmed the App. The Hub consumes the
 /// registration once, exchanges the one-time code itself and stores the key and webhook secret encrypted; neither
-/// leaves the Gateway.
+/// leaves the Hub.
 async fn callback(
     state: Inject<AppState>,
     query: Result<Query<StateQuery>, QueryRejection>,
@@ -559,7 +559,7 @@ async fn callback(
     )
     .await?;
     if !stored {
-        return Err(registration_invalid("the Gateway already has a GitHub App"));
+        return Err(registration_invalid("the Hub already has a GitHub App"));
     }
     if let (Some(client_id), Some(client_secret)) = (
         registered.client_id.as_deref(),
@@ -588,7 +588,7 @@ fn valid_webhook_secret(s: &str) -> bool {
     (16..=256).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// `github:app:adopt`: takes over an App that already exists with its current key, without rotating it. The Gateway
+/// `github:app:adopt`: takes over an App that already exists with its current key, without rotating it. The Hub
 /// signs a JWT with the key and reads the App from GitHub (`GET /app`), so only a key GitHub accepts for that App ID is
 /// stored. The answer is `show`'s; run `github:app:sync` for the installations.
 async fn adopt(
@@ -618,7 +618,7 @@ async fn adopt(
     if stored_app().await?.is_some() {
         return Err(ApiError::conflict(
             "github.app_exists",
-            "the Gateway already has a GitHub App; run github:app:destroy first",
+            "the Hub already has a GitHub App; run github:app:destroy first",
         ));
     }
     let credentials = Credentials::new(body.app_id, body.private_key);
@@ -637,7 +637,7 @@ async fn adopt(
     {
         return Err(ApiError::conflict(
             "github.app_exists",
-            "the Gateway already has a GitHub App; run github:app:destroy first",
+            "the Hub already has a GitHub App; run github:app:destroy first",
         ));
     }
     Ok(data(
@@ -686,7 +686,7 @@ pub async fn sync_data(state: &AppState) -> ApiResult<Value> {
     app_view(stored_app().await?.as_ref(), Utc::now()).await
 }
 
-/// `github:app:destroy`: deletes the App's identity, key, webhook secret and installation list from the Gateway.
+/// `github:app:destroy`: deletes the App's identity, key, webhook secret and installation list from the Hub.
 /// GitHub offers no API that deletes an App registration, so the answer carries the page where the owner deletes it.
 async fn destroy(state: Inject<AppState>) -> ApiResult {
     Ok(data(destroy_data(&state).await?))
@@ -733,7 +733,7 @@ async fn webhook(state: Inject<AppState>, headers: HeaderMap, body: Bytes) -> Ap
             ApiError::new(
                 StatusCode::NOT_FOUND,
                 "github.webhook_unconfigured",
-                "the Gateway has no GitHub App webhook secret",
+                "the Hub has no GitHub App webhook secret",
             )
         })?;
     let signature = headers

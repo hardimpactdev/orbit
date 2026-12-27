@@ -1,4 +1,4 @@
-//! Runs agent preview requests on one desktop tab: T3's `DesktopTabRunner`
+//! Runs agent preview requests on one desktop tab: upstream's `DesktopTabRunner`
 //! (`apps/desktop/src/preview/DesktopTabRunner.ts`) over CDP.
 //!
 //! Operations that act on the page run one at a time in the order they arrive. `status`,
@@ -307,7 +307,7 @@ fn next_param<'k>(text: &str, from: usize, keys: &'k [String]) -> Option<(usize,
         })
 }
 
-/// A failed operation: T3's `ServerBrowserOperationError`.
+/// A failed operation: upstream's `ServerBrowserOperationError`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OperationError {
     pub tag: String,
@@ -338,7 +338,7 @@ impl OperationError {
         )
     }
 
-    /// T3's `toOperationError` for what the page operations raise.
+    /// Upstream's `toOperationError` for what the page operations raise.
     fn from_page(error: PageError) -> Self {
         let message = error.0;
         let first = message.lines().next().unwrap_or(&message).to_owned();
@@ -403,7 +403,7 @@ type OpResult = Result<Value, OperationError>;
 const MAX_REASON_CHARS: usize = 1_000;
 
 /// The error's detail; an execution error carries its message as `reason`, which the server
-/// words its error from (T3's desktop sends none, so its server can only say "failed on
+/// words its error from (upstream's desktop sends none, so its server can only say "failed on
 /// client"). Timeouts set their own `reason` where they know more than the time.
 fn with_reason(error: &OperationError) -> Option<Value> {
     if error.tag != "PreviewAutomationExecutionError" {
@@ -479,7 +479,7 @@ struct State {
     closed: bool,
 }
 
-/// One hosted tab's runner. One per registration, as in T3.
+/// One hosted tab's runner. One per registration, as in upstream.
 pub struct DesktopTabRunner {
     target: Arc<dyn PageTarget>,
     binding: DesktopTabBinding,
@@ -487,7 +487,7 @@ pub struct DesktopTabRunner {
     state: Mutex<State>,
     acting: AtomicBool,
     resolving_dialogs: AtomicUsize,
-    /// Serializes the operations that act on the page (T3's `SessionControl` queue).
+    /// Serializes the operations that act on the page (upstream's `SessionControl` queue).
     queue: tokio::sync::Mutex<()>,
     dialog_changed: Notify,
     snapshots: AtomicUsize,
@@ -574,7 +574,7 @@ impl DesktopTabRunner {
         self.lock().closed
     }
 
-    /// T3's `ownsDialogs`.
+    /// Upstream's `ownsDialogs`.
     fn owns_dialogs(&self) -> bool {
         !self.is_closed()
             && (self.acting.load(Ordering::Acquire)
@@ -604,7 +604,7 @@ impl DesktopTabRunner {
             .ok_or_else(|| OperationError::interrupted("closed", "This browser tab is closed."))
     }
 
-    /// Answers `request` (T3's `respond`).
+    /// Answers `request` (upstream's `respond`).
     pub async fn respond(&self, request: PreviewAutomationRequest) -> PreviewAutomationResponse {
         let identity = |ok| PreviewAutomationResponse {
             client_id: "desktop".to_owned(),
@@ -1343,7 +1343,7 @@ fn origin_of(url: &str) -> Option<String> {
     matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
 }
 
-/// T3's `resolvePreviewViewport` for a `resize` input.
+/// Upstream's `resolvePreviewViewport` for a `resize` input.
 pub(crate) fn resolve_viewport(input: &Value) -> Result<Value, OperationError> {
     let mode = input
         .get("mode")
@@ -1383,7 +1383,7 @@ pub(crate) fn resolve_viewport(input: &Value) -> Result<Value, OperationError> {
     Ok(setting)
 }
 
-/// T3's `normalizePreviewUrl` (`packages/shared/src/preview.ts`).
+/// Upstream's `normalizePreviewUrl` (`packages/shared/src/preview.ts`).
 pub(crate) fn normalize_preview_url(raw: &str) -> Result<String, String> {
     let invalid = |reason: &str, protocol: Option<String>| {
         format!(

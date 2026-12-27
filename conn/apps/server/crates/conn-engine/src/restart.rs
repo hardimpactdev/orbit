@@ -5,13 +5,13 @@
 //!   Where `continueThreadsAfterServerUpdate` allows it for the project ([`RestartPolicy`]), a
 //!   continuation message asks the agent to go on in the same provider thread, so it keeps its
 //!   context. At most 3 continuations chain within 5 minutes; a fourth restart only cancels.
-//! - A run whose prompt the provider never accepted (T3's `rewindUnacceptedRuns`) is not sent
+//! - A run whose prompt the provider never accepted (upstream's `rewindUnacceptedRuns`) is not sent
 //!   again on its own, since the provider may have received it before the process died. A
 //!   user's prompt waits at the head of the held queue for the user to send it again. Unattended
 //!   work (a scheduled task or an MCP agent's prompt) is sent again, at most 3 times, unless the
 //!   thread is archived, deleted, settled or snoozed. Anything else is cancelled.
 //! - The evidence of acceptance is the run's `provider-turn.start` row: it settles only after
-//!   `Session::start_turn` returned. T3 reads a provider turn of the run's attempt instead, but
+//!   `Session::start_turn` returned. Upstream reads a provider turn of the run's attempt instead, but
 //!   our Claude adapter reports its turn before a cold host has the prompt; a store without
 //!   start rows (before the outbox) still falls back to provider turns.
 //! - A `checkpoint.capture` row the previous process left runs again (replay-safe).
@@ -21,11 +21,11 @@
 //!   prompt died with the process and only the user can answer it again.
 //! - A run left `waiting` (its provider turn ended, its checkpoint was not taken) is captured
 //!   and completed (`checkpoint.capture` again).
-//! - Queued runs are held (T3's held queue): the user sends them, after the continuation if one
+//! - Queued runs are held (upstream's held queue): the user sends them, after the continuation if one
 //!   runs. A continuation an earlier restart admitted, whose start was cut off in turn, is sent
 //!   again under the same policy and chain limit; a stored Stop or a waiting request cancels.
 //! - Background tasks on a provider thread's roster (`pendingBackgroundTasks`) died with the
-//!   process and will never report back. Every roster is cleared at each start, as T3's
+//!   process and will never report back. Every roster is cleared at each start, as upstream's
 //!   `reconcile` does. When the thread's latest run completed under the process that just
 //!   stopped and the agent waited on one of the tasks of that run's provider thread (an
 //!   awaited command, a subagent or a background task: `isAwaitedWork`), a continuation tells
@@ -34,10 +34,10 @@
 //!   counts: its session was still live, and the roster and the run changed after that
 //!   process started (the `server_started_at_ms` mark). Older rosters are cleared silently.
 //!   Claude's scheduled wakeup (a `/loop` timer, listed as a background task) counts as awaited
-//!   work, as in T3: its timer died with the process, so the thread wakes and the note names
+//!   work, as in upstream: its timer died with the process, so the thread wakes and the note names
 //!   it. One start wakes at most [`MAX_SETTLED_WAKES`] threads this way, the latest first.
-//! - Unlike T3: a clean shutdown keeps the rosters (the engine does not release sessions while
-//!   it shuts down), so a clean restart wakes too; T3 has no start-wide cap; a run left `waiting` (only its checkpoint missing) gets
+//! - Unlike upstream: a clean shutdown keeps the rosters (the engine does not release sessions while
+//!   it shuts down), so a clean restart wakes too; upstream has no start-wide cap; a run left `waiting` (only its checkpoint missing) gets
 //!   no such continuation; and work nobody waits on (a dev server) is not mentioned in the next
 //!   user turn (`pendingRestartCancelledBackgroundWork`).
 
@@ -47,11 +47,11 @@ use crate::commands::{self, CommandError, Effect, finish_run};
 use crate::store::{Draft, StoreResult, Tx};
 use crate::time::millis_from_iso;
 
-/// `continueThreadsAfterServerUpdate`, resolved per project as T3's `resolveProjectSettings`
+/// `continueThreadsAfterServerUpdate`, resolved per project as upstream's `resolveProjectSettings`
 /// does: whether a restart continues a cut turn and sends unattended work again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestartPolicy {
-    /// The machine-wide value (T3's default is on).
+    /// The machine-wide value (upstream's default is on).
     pub continue_by_default: bool,
     /// Project overrides, by project id; each wins over the default either way.
     pub projects: std::collections::HashMap<String, bool>,
@@ -168,7 +168,7 @@ pub(crate) struct LostRoster {
     provider_thread_id: String,
     /// The tasks, as the agent's note names them; only the thread's own provider threads'.
     work: Vec<Value>,
-    /// Left by the process that just stopped: its session was still live (T3 wakes a settled
+    /// Left by the process that just stopped: its session was still live (upstream wakes a settled
     /// run only then, `restartContinuationRun`) and it changed after that process started.
     /// An older roster (a CLI that exited idle, a server from before rosters were cleared at
     /// start) is cleared without a wake.
@@ -190,7 +190,7 @@ fn millis(value: &Value) -> Option<i64> {
 }
 
 /// The background work a stopped process left on the thread's provider threads: each roster
-/// is cleared (no process is left to report its tasks' ends), as T3's `reconcile` in
+/// is cleared (no process is left to report its tasks' ends), as upstream's `reconcile` in
 /// `ProviderRuntimeRecoveryService.ts` does at every start. A subagent thread's roster is the
 /// subagent's: it is cleared and names nothing. `previous_start` is when the stopped process
 /// started (none before the first start that recorded it).
@@ -564,7 +564,7 @@ fn unaccepted(
         .thread(thread_id)?
         .and_then(|t| t["projectId"].as_str().map(str::to_owned));
     // A continuation sent again keeps its run id, so its claimed resends count as links of
-    // the chain (T3 counts the process losses of the continuation).
+    // the chain (upstream counts the process losses of the continuation).
     let capped = if continuation {
         chain_length(tx, thread_id, run)? + tx.resends(&resend_command(run_id))? >= MAX_CHAIN
     } else {
@@ -630,7 +630,7 @@ fn hold(tx: &mut Tx<'_>, thread_id: &str, run: &Value) -> StoreResult<()> {
 }
 
 /// A run kept for another start (held or sent again): its running attempt and root node go
-/// back to pending, as T3 resets them for every kept run.
+/// back to pending, as upstream resets them for every kept run.
 fn reset_start(tx: &mut Tx<'_>, thread_id: &str, run: &Value) -> StoreResult<()> {
     let run_id = run["id"].as_str().unwrap_or_default().to_owned();
     if let Some(attempt_id) = run["activeAttemptId"].as_str()

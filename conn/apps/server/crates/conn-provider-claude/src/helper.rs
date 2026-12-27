@@ -4,7 +4,7 @@ pub use conn_provider_support::sdk_host::{
     DeltaKind, Helper, HelperCommand, HostDriver, QueryEnd, QueryEvent, QueryHandle,
 };
 
-/// The SDK host driver this crate uses. Its commands keep T3's key order: the SDK passes
+/// The SDK host driver this crate uses. Its commands keep upstream's key order: the SDK passes
 /// prompts, permission answers and MCP configs to the CLI verbatim.
 pub const DRIVER: HostDriver = HostDriver {
     name: "claude",

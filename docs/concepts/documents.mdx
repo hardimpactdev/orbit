@@ -1,6 +1,6 @@
 ---
 title: "Project Documents"
-description: "Gateway extension providing versioned Project folders and files backed by private S3 storage, FTS5 search, optimistic concurrency, and archive lifecycle."
+description: "Hub extension providing versioned Project folders and files backed by private S3 storage, FTS5 search, optimistic concurrency, and archive lifecycle."
 ---
 
 **Project Documents** (`documents`) is an Orbit [extension](/concepts/extensions) that gives each Project a hierarchy of folders and versioned files stored in private S3. Documents are purely for Project notes, designs, reports, and files—Project agent instructions live on a dedicated core Project field, not in Documents.
@@ -8,7 +8,7 @@ description: "Gateway extension providing versioned Project folders and files ba
 ## Switch and private S3 storage
 
 - **Extension switch:** Enable `documents` with [`extension:enable`](/api/extension/enable). While off, every `project:document-storage:*` and `project:document:*` HTTP route returns `409 extension.disabled` and its MCP tools are omitted from `tools/list`.
-- **Pure-Rust SigV4 S3 client:** The Gateway talks directly to private S3 over a pure-Rust SigV4 HTTP client (`reqwest`). No `aws` CLI or node agent is involved.
+- **Pure-Rust SigV4 S3 client:** The Hub talks directly to private S3 over a pure-Rust SigV4 HTTP client (`reqwest`). No `aws` CLI or node agent is involved.
 - **Encrypted credentials and `APP_KEY` rotation:** Configure the S3 bucket, endpoint, region, and keys with [`project:document-storage:update`](/api/project-document/storage-update). S3 credentials are stored encrypted in SQLite, never returned in responses or Activity records, and remain covered by `APP_KEY` rotation even while the extension is disabled (`Extension::encrypted_tables()`).
 
 ## Folders, files, and immutable versioning
@@ -26,7 +26,7 @@ description: "Gateway extension providing versioned Project folders and files ba
 
 ## Importing existing documents
 
-Use the built-in `orbit-hub import-documents` subcommand (with `--dry-run` to preview) to copy document and version metadata rows into the Gateway's SQLite database pointing at an existing private S3 bucket—with zero S3 byte copying. It verifies row counts and SHA-256 content hashes against the bucket and builds the FTS5 search index atomically.
+Use the built-in `orbit-hub import-documents` subcommand (with `--dry-run` to preview) to copy document and version metadata rows into the Hub's SQLite database pointing at an existing private S3 bucket—with zero S3 byte copying. It verifies row counts and SHA-256 content hashes against the bucket and builds the FTS5 search index atomically.
 
 ## Endpoints
 

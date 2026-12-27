@@ -134,7 +134,7 @@ impl Workspaces {
 }
 
 /// Whether `real` (canonical) lies in a project or in a thread's worktree that `git worktree
-/// list` names for its project, as the T3 server's `KnownWorkspaces.contains` decides.
+/// list` names for its project, as the upstream server's `KnownWorkspaces.contains` decides.
 async fn known_workspace(snapshot: OrchestrationV2ShellSnapshot, real: PathBuf) -> bool {
     let projects: Vec<String> = snapshot
         .projects

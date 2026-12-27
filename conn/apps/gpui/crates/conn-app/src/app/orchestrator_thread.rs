@@ -10,10 +10,10 @@
 use conn_client::{Connection, ConnectionStatus};
 use gpui_kit::{Context, Window};
 
-use super::ConnApp;
+use super::ConnMacApp;
 use super::linked::AgentNode;
 
-impl ConnApp {
+impl ConnMacApp {
     /// Starts a new General thread on the orchestrator Node with `prompt` as its first message
     /// and shows it.
     pub(crate) fn start_orchestrator_thread(
@@ -82,9 +82,9 @@ impl ConnApp {
                     return;
                 }
             };
-            let launch = move |app: &mut ConnApp,
+            let launch = move |app: &mut ConnMacApp,
                                window: Option<&mut Window>,
-                               cx: &mut Context<'_, ConnApp>| {
+                               cx: &mut Context<'_, ConnMacApp>| {
                 match environment {
                     Some(environment) => {
                         app.record_linked_scratch(project.project_id.clone(), environment);

@@ -1,4 +1,4 @@
-//! Create, retry, repair and destroy of Instance-owned databases against a scripted agent: what the Gateway records
+//! Create, retry, repair and destroy of Instance-owned databases against a scripted agent: what the Hub records
 //! and which ownership it lets the node assume.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -259,13 +259,13 @@ async fn the_identical_request_retries_a_failed_create(app: Application) {
 }
 
 #[laravel::test(app = scripted_app)]
-async fn charter_destroy_can_retry_after_the_gateway_delete_fails(app: Application) {
+async fn charter_destroy_can_retry_after_the_hub_delete_fails(app: Application) {
     let s = state(&app).await;
     pg_with_instance(&s).await;
     let done = create(&s, json!({"slug": "retry-drop", "server": "pg"})).await;
     assert_eq!(done["status"], "succeeded", "{done}");
 
-    // Simulate a Gateway write failure after the node successfully dropped the database.
+    // Simulate a Hub write failure after the node successfully dropped the database.
     let exec = |sql| async move {
         crate::db::sql(sql).unwrap().statement().await.unwrap();
     };
@@ -291,7 +291,7 @@ async fn charter_destroy_can_retry_after_the_gateway_delete_fails(app: Applicati
 }
 
 #[laravel::test(app = scripted_app)]
-async fn server_destroy_can_retry_after_the_gateway_delete_fails(app: Application) {
+async fn server_destroy_can_retry_after_the_hub_delete_fails(app: Application) {
     let s = state(&app).await;
     super::tests::active_agent_pg_server(s.bus.agent().unwrap()).await;
     let destroy_server = || async {

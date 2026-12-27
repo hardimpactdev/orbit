@@ -18,7 +18,7 @@ sequenceDiagram
   %% lane D icon=server pill=destination tone=purple
   %% lane W icon=server pill=worker tone=green
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant S as Source node<br/>orbit-agent
   participant D as Destination node<br/>orbit-agent
   participant W as Worker node<br/>orbit-agent
@@ -40,7 +40,7 @@ sequenceDiagram
   %%> - each node, and a split Instance's `worker_node`, with an active `app-prod` role (`409 instance.host_unavailable`) and online (`409 instance.node_inactive`); neither the destination nor the `worker_node` being removed (`409 node.removing`); and no production Instance of the same Project on the destination (`409 instance.production_exists`)
   %%> - `active` with a `live` release (`409 instance.lifecycle_conflict`), and no deploy (running or queued), rollback, environment change, other lifecycle Operation, or Process or Schedule Operation on it (`409 instance.lifecycle_busy`)
   alt refused
-    %% outcome: unknown-peer | GW | 403 | peer.identity_unknown | The Gateway cannot identify the peer.
+    %% outcome: unknown-peer | GW | 403 | peer.identity_unknown | The Hub cannot identify the peer.
     %% outcome: forbidden-origin | GW | 403 | peer.origin_forbidden | The browser origin is forbidden.
     %% outcome: missing-access | GW | 403 | node_access.required | The peer lacks Node access.
     %% outcome: missing-instance | GW | 404 | not_found | The Instance does not exist.
@@ -97,7 +97,7 @@ sequenceDiagram
       D-->>GW: Receipt
       GW->>S: bulk.release order<br/><op>.bulk.release.fetch
       S-->>GW: Receipt · staged export removed
-      %%> A Gateway that restarts goes on with the recorded ticket. The bytes never pass through it.
+      %%> A Hub that restarts goes on with the recorded ticket. The bytes never pass through it.
       GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
       %%> What it does:
       %%> - checks the export it holds again (`instance.transfer_archive_mismatch`), ensures the Instance's ACL, and imports the container

@@ -23,16 +23,6 @@ pub(super) const SCOPES: &[(&str, &str)] = &[
     ("cloud.installRelayClient", "relay:write"),
     ("credentials.fillForSite", "preview:operate"),
     ("credentials.listForSite", "preview:operate"),
-    ("device.action", "orchestration:operate"),
-    ("device.close", "orchestration:operate"),
-    ("device.configure", "settings:write"),
-    ("device.detail", "orchestration:read"),
-    ("device.easAccount", "settings:write"),
-    ("device.list", "orchestration:read"),
-    ("device.open", "orchestration:operate"),
-    ("device.shutdown", "orchestration:operate"),
-    ("device.simlockIdentity", "settings:write"),
-    ("device.testHost", "settings:write"),
     ("filesystem.browse", "filesystem:read"),
     ("filesystem.getMetadata", "filesystem:read"),
     ("git.preparePullRequestThread", "source-control:write"),
@@ -244,7 +234,6 @@ pub(super) const SCOPES: &[(&str, &str)] = &[
     ("sourceControl.star", "source-control:write"),
     ("sourceControl.starred", "orchestration:read"),
     ("subscribeAuthAccess", "access:read"),
-    ("subscribeDeviceState", "orchestration:read"),
     ("subscribeDiscoveredLocalServers", "orchestration:read"),
     ("subscribePreviewEvents", "orchestration:read"),
     ("subscribeProjectClones", "orchestration:read"),
@@ -279,12 +268,10 @@ pub(super) const SCOPES: &[(&str, &str)] = &[
     ("worktreeSetup.cancel", "orchestration:operate"),
 ];
 
-/// The methods whose scope the T3 server computes from the payload. `scopes.rs` keeps
+/// The methods whose scope the upstream server computes from the payload. `scopes.rs` keeps
 /// these rules by hand; its test fails when they differ from this list.
 pub(super) const PAYLOAD_RULES: &[&str] = &[
     "assets.createUrl",
-    "device.easAccount",
-    "device.simlockIdentity",
     "git.preparePullRequestThread",
     "git.runStackedAction",
     "projects.mutate",
@@ -303,8 +290,3 @@ pub(super) const PROVIDER_SETTINGS: &[&str] = &[
 
 /// Settings patch keys that need `access:write` (requiredScopesForServerSettingsPatch).
 pub(super) const ACCESS_SETTINGS: &[&str] = &["requireConnectDeviceApproval"];
-
-/// Scope rules the T3 server applies inside a handler, outside the method table. A served
-/// method that has one must apply it by hand; `scopes.rs` tests that none is served.
-#[cfg(test)]
-pub(super) const IN_HANDLER_RULES: &[&str] = &["requiredScopeForDeviceList"];

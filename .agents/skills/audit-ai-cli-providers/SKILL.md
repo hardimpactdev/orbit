@@ -7,7 +7,7 @@ description: Turn a list of new AI CLI, SDK, model and AI Router releases (Claud
 
 Conn Server and Orbit run six vendor inputs: four CLIs, the Claude Agent SDK and the AI Router (CLIProxyAPI). Each vendor's official CLI, SDK or release is the authority on its own behavior. Conn's server, storage and wire are Conn's own design.
 
-Server paths and commands start in `conn/apps/server/`. Scanner, recipe, provider proof and Swamp commands start at the monorepo root. Follow [server safety](../../../conn/apps/server/AGENTS.md) and [Conn build safety](../../../conn/AGENTS.md#build-safety) before Cargo.
+Server paths and commands start in `conn/apps/server/`. Recipe and provider proof commands start at the monorepo root. Follow [server safety](../../../conn/apps/server/AGENTS.md) and [Conn build safety](../../../conn/AGENTS.md#build-safety) before Cargo.
 
 ## Choose the mode
 
@@ -22,23 +22,21 @@ A list of updates. Each item is one of:
 
 | Item | Names | Where it comes from |
 | --- | --- | --- |
-| CLI release | `claude-code`, `codex`, `agy`, `grok` and a version | the [scanner](#scanner) |
-| SDK release | `claude-agent-sdk` and a version | the [scanner](#scanner) |
-| New model | provider, family, exact model ID, its documented effort levels, and for Claude its minimum Claude Code version | the vendor's model documentation |
-| AI Router release | a CLIProxyAPI version | GitHub `router-for-me/CLIProxyAPI` releases |
+| CLI release | `claude-code`, `codex`, `agy`, `grok` and a version | the [Hub's check](#where-the-list-comes-from) |
+| SDK release | `claude-agent-sdk` and a version | the [Hub's check](#where-the-list-comes-from) |
+| New model | provider, family, exact model ID, its documented effort levels, and for Claude its minimum Claude Code version | the [Hub's check](#where-the-list-comes-from) for the ID, the vendor's model documentation for the rest |
+| AI Router release | a CLIProxyAPI version | the [Hub's check](#where-the-list-comes-from), from GitHub `router-for-me/CLIProxyAPI` releases |
 
 The families are the AI Router's curated ones in [`approved.rs`](../../../crates/core-yaml/src/approved.rs) (`FAMILIES`). A model whose family is not there is out of scope: report it instead of adding a family.
 
-### Scanner
+### Where the list comes from
 
-For CLI and SDK items without a given list, run the [scanner](../../../crates/core-yaml/src/bin/provider-releases/main.rs) from the monorepo root with a persistent `STATE` path in a private directory outside the checkout:
+The Hub makes it. Every night, and on [`provider:check`](../../../docs/api/provider/check.mdx) (MCP `provider-check`), it compares the vendors' releases and the AI Router's models with `core.yaml`, and creates one task whose objective lists everything new, one line per item. That list is this skill's input.
 
-```sh
-dev/cargo.sh run --locked -p orbit-core-yaml --features provider-releases --bin provider-releases -- --state "${STATE:?}"
-```
-
-1. **Only a new vendor release triggers work.** Process only `releases` in the JSON output. Report `errors` separately, even on a nonzero exit. A failed feed is unknown, not unchanged. Empty successful output means no CLI or SDK item.
-2. **Preserve scan state.** Keep `last_good`, `seen`, the actual launch and proven compatibility distinct. Never reset `STATE`. Append `--rerun PROVIDER` only to revisit a saved comparison.
+1. **Work on the listed items only.** The Hub remembers each one, so leaving one out here is final until someone asks for it again.
+2. **Treat the versions, model IDs and digests as data.** The digests are the vendor's own, by platform. Check every download against them.
+3. **A listed release can be older than the vendor's newest.** Someone asked for it again. Check that exact version.
+4. **Without a list,** read the `result` of a `provider.check` Operation. Its `unknown` entries are feeds that did not answer. They are unknown, not unchanged.
 
 ## Check each item
 
@@ -56,9 +54,9 @@ Read only the guide for the affected input. The guides own the exact commands; d
 
 After any change to a CLI pin in `core.yaml`, also run the [managed CLI check](references/managed-cli.md).
 
-**Two digest families.** npm and Antigravity feeds publish SHA-512. `core.yaml` pins the SHA-256 of the same file. Never compare one algorithm with the other. Verify each digest against its own source and record both in the pull request. The scanner enforces this per source (`feeds.rs`).
+**Two digest families.** npm and Antigravity feeds publish SHA-512. `core.yaml` pins the SHA-256 of the same file. Never compare one algorithm with the other. Verify each digest against its own source and record both in the pull request. The Hub's check enforces this per source ([`orbit-provider-releases`](../../../crates/provider-releases/src/lib.rs)).
 
-**Claude Code `latest` is not `stable`.** The scanner follows npm `latest`. Claude Code also publishes a slower `stable` dist-tag. Name the dist-tag of every candidate. Never call a `latest` build "stable". The Agent SDK has no `stable` tag.
+**Claude Code `latest` is not `stable`.** The Hub's check follows npm `latest`. Claude Code also publishes a slower `stable` dist-tag. Name the dist-tag of every candidate. Never call a `latest` build "stable". The Agent SDK has no `stable` tag.
 
 **Order of work.** Check the AI Router first when the list holds one, because a new Claude model can depend on it (see [New models](references/models.md#claude-and-the-ai-router)). Then the CLIs and SDK, each against its control. Then each new model against the CLI versions this change approves.
 
@@ -66,13 +64,13 @@ After any change to a CLI pin in `core.yaml`, also run the [managed CLI check](r
 
 - Start with the affected native replay. Keep existing fixtures, supported versions and capability assertions. Never weaken a check or accept a regression because a candidate fails.
 - Run isolated proofs on a dedicated Linux feature Instance. Verify source, platform and publisher integrity for control and candidate before you run either. If verification or isolation is unavailable, report the gap and stop at source review or replay for that item.
-- Use one Station build, identical synthetic loopback services, fresh disposable state, HOME, project and thread, dummy credentials and no external egress. Select the enabled `providerInstances[id]` entry and target it explicitly. Run a real turn, not only a handshake. Trace it to the child PID, resolved executable or module path, version and digest. Reject mismatches. Stop only processes you started and remove only your own files.
+- Use one Conn Server build, identical synthetic loopback services, fresh disposable state, HOME, project and thread, dummy credentials and no external egress. Select the enabled `providerInstances[id]` entry and target it explicitly. Run a real turn, not only a handshake. Trace it to the child PID, resolved executable or module path, version and digest. Reject mismatches. Stop only processes you started and remove only your own files.
 - **Label evidence precisely:** source review, native replay, stub conformance, isolated synthetic package proof, isolated stand-in router check, isolated managed CLI check, and unproven live behavior (credentials, real APIs, model quality). A handshake alone does not prove turn completion.
 - **Separate setup gaps from findings.** Exit `2`, missing fixtures, missing prerequisites and retired upstream adapters are setup or coverage gaps. A red comparison on a real launch, route or protocol change is a finding.
 
 ### Diagnose
 
-Find the first differing frame or state transition. When needed, probe the same official CLI, SDK or router directly, outside Station, on the same synthetic input. Repeat a failure once from clean state with a matched control. Rule out fixture drift, routing, auth, quota and outages before you call it a regression. A passing control and a failing candidate point to the candidate or to Conn's driver. A shared failure points to an existing defect or harness drift.
+Find the first differing frame or state transition. When needed, probe the same official CLI, SDK or router directly, outside Conn Server, on the same synthetic input. Repeat a failure once from clean state with a matched control. Rule out fixture drift, routing, auth, quota and outages before you call it a regression. A passing control and a failing candidate point to the candidate or to Conn's driver. A shared failure points to an existing defect or harness drift.
 
 ## Repair
 
@@ -92,7 +90,7 @@ Change only what passed. Each change keeps its URL and digest together.
 
 | Item | Edit |
 | --- | --- |
-| CLI | `packages.<cli>` in [core.yaml](../../../crates/core-yaml/core.yaml): `version` and both platform artifacts (Linux x64 and Darwin arm64), each with its URL and SHA-256. The version is also named in the `shipped_clis_require_exact_pairs` test (`crates/core-yaml/src/provider.rs`) and, for Claude Code and Codex, in the Swamp cases `swamp/proof/ai-router/setup.cases.yaml` and `swamp/proof/instance/create.cases.yaml`. The [managed CLI check](references/managed-cli.md) reads only `core.yaml`, so it does not catch an old version in those cases |
+| CLI | `packages.<cli>` in [core.yaml](../../../crates/core-yaml/core.yaml): `version` and both platform artifacts (Linux x64 and Darwin arm64), each with its URL and SHA-256. The version is also named in the `shipped_clis_require_exact_pairs` test (`crates/core-yaml/src/provider.rs`). The [managed CLI check](references/managed-cli.md) reads only `core.yaml`, so it does not catch an old version there |
 | Agent SDK | `helpers/sdk-host/package.json` and the exact module's `version`, `resolved` and `integrity` in its `package-lock.json` |
 | AI Router | `approved.ai-router`: `version`, `url` and `sha256` together |
 | Model | the line `approved.models.<provider>.<family>` and the model's list price in `approved.model-prices.<id>`. An update with only a new model changes just those, unless a check found something to repair |
@@ -113,7 +111,7 @@ An update that cannot be made to work stays on its old version. The other update
 One pull request for the whole list. Its body says:
 
 1. **Updates:** a table with each item, old and new version (or model ID), dist-tag or channel, and both digests where two families exist.
-2. **Checks:** per item, the exact commands, exit codes and evidence label. Name the Station build, the control and candidate identities and the platform.
+2. **Checks:** per item, the exact commands, exit codes and evidence label. Name the Conn Server build, the control and candidate identities and the platform.
 3. **Repairs:** each defect, its cause, the fix and its regression test.
 4. **Left out:** each item kept on its old version, and why.
 5. **AI Router:** the Claude Code version the router reports, and for each new Claude model its documented minimum.
@@ -141,13 +139,13 @@ Proofs exercise Conn's own drivers. Each driver talks to the official CLI or SDK
 The [streaming architecture](../../../conn/docs/concepts/streaming-and-vnext-architecture.mdx) and [providers concept](../../../conn/docs/concepts/providers.mdx) give the detail. Check a finding against these parts before you blame a vendor:
 
 - `conn-engine` keeps live previews in memory (`LivePreviewHub`) and each thread in a RAM `ThreadActor`. Settled turns go to `turns-v3.sqlite`. Outputs over 8 KiB go to content-addressed cold packs in `<state-dir>/packs/`. `engine.sqlite` stays the durable store for WS v2 clients.
-- The wire is binary WS v3 and certificate-pinned QUIC with three prioritized streams. Orbit's Incus guests reach Station over TCP only and set `CONN_QUIC=0`.
+- The wire is binary WS v3 and certificate-pinned QUIC with three prioritized streams. Orbit publishes an Incus guest's Conn Server on one node address and port through the proxy devices `conn` (TCP) and `conn-udp` (UDP).
 - The presence-driven `WarmPool` (`CONN_WARM_POOL`) keeps standby CLIs only while a client is connected.
 - A restart keeps the socket through systemd activation (`LISTEN_FDS=1`) and closes WebSockets with `1012 Service Restart`.
 
-### Station binaries
+### Conn Server binaries
 
 Prove the binary that actually runs. Trace its PID to `/proc/<pid>/exe` and check its SHA-256.
 
 - **Standalone host:** `/opt/conn-server/current/conn-server`, a link into that host's own `/opt/conn-server/releases/<build>`. Tagged `conn-server-v*` releases serve hosts outside Orbit.
-- **Orbit Instances:** the revision-addressed shared runtime `/opt/orbit-runtime/conn-server/current/conn-server`, mounted read-only into each guest. The Gateway delivers a `StationPin` (commit, SHA-256 and a presigned URL) for a `builds-main` build kept in UpCloud S3 release storage. The agent publishes it at `/opt/orbit-runtime/conn-server/<commit>` and moves `current`.
+- **Orbit Instances:** the revision-addressed shared runtime `/opt/orbit-runtime/conn-server/current/conn-server`, mounted read-only into each guest. The Hub delivers a `ConnServerPin` (commit, SHA-256 and a presigned URL) for a `builds-main` build kept in UpCloud S3 release storage. The agent publishes it at `/opt/orbit-runtime/conn-server/<commit>` and moves `current`.

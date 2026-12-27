@@ -94,7 +94,10 @@ pub struct Tool {
     pub error_code: Option<String>,
     /// Orbit installed or adopted the package on this node.
     pub owned: bool,
-    /// The Hub recorded this Tool only for the Mac's Simulators ([`set_for_devices`]) and they are off: the package and
+    /// The Hub recorded this Tool only for the Mac's Simulators ([`set_for_devices`]). No caller asked for it, so the Mac
+    /// writes it only while its Orbit user owns the console.
+    pub for_devices: bool,
+    /// [`Self::for_devices`], and Simulators are off: the package and
     /// its record stay, but nothing converges or updates it.
     pub resting: bool,
     /// The last installed and confirmed [`Intent`] a rolled-back write puts back.
@@ -186,7 +189,8 @@ macro_rules! tool_select {
                 t.available_version, t.needs_quit, t.updates_checked_at,
                 t.previous_version, t.installed_at, t.delivery_attempts,
                 t.for_devices = 1 AND NOT EXISTS (SELECT 1 FROM nodes d
-                    WHERE d.name = t.node AND json_extract(d.settings, '$.devices') = 1)
+                    WHERE d.name = t.node AND json_extract(d.settings, '$.devices') = 1),
+                t.for_devices
              FROM tools t LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id ",
             $rest
         )
@@ -223,6 +227,7 @@ fn tool_row(r: &Row) -> Result<Tool> {
         error_code: r.try_get(11)?,
         owned: r.try_get::<i64>(12)? != 0,
         resting: r.try_get::<i64>(25)? != 0,
+        for_devices: r.try_get::<i64>(26)? != 0,
         confirmed_intent: confirmed_intent
             .map(|s| serde_json::from_str(&s))
             .transpose()
@@ -295,20 +300,11 @@ pub async fn list_orbit_ios_apps_for_packages(packages: &[&str]) -> Result<Vec<T
     if unique.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = sql(
-        "SELECT t.id, t.node, t.manager, t.package, t.desired_version, t.apt_repository_id, r.name, t.release,
-                t.status, t.installed_version, t.failed_operation, t.error_code, t.owned, t.created_at, t.updated_at,
-                t.version_constraint, t.confirmed_intent, t.pinned, t.display_name,
-                t.available_version, t.needs_quit, t.updates_checked_at,
-                t.previous_version, t.installed_at, t.delivery_attempts, 0
-         FROM tools t
-         INNER JOIN nodes n ON n.name = t.node
-         LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id
-         WHERE t.manager = ?1
-           AND t.package != ?2
-           AND n.platform IN ('ios', 'ipados')
-         ORDER BY t.node ASC, t.id ASC",
-    )?
+    let rows = sql(tool_select!(
+        "WHERE t.manager = ?1 AND t.package != ?2
+           AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = t.node AND n.platform IN ('ios', 'ipados'))
+         ORDER BY t.node ASC, t.id ASC"
+    ))?
     .bind(ORBIT_MANAGER)
     .bind(AGENT_PACKAGE)
     .select()
@@ -591,7 +587,7 @@ pub async fn reset_orbit_app_for_force_update(tool_id: i64, now: DateTime<Utc>) 
 }
 
 /// Releases a single non-core Orbit app Tool stuck in `'installing'` or `'updating'` after a
-/// Gateway restart back to `'installed'` (if `installed_version` is present) or `'pending'`.
+/// Hub restart back to `'installed'` (if `installed_version` is present) or `'pending'`.
 pub async fn release_interrupted_orbit_app(
     node: &str,
     package: &str,
@@ -628,13 +624,13 @@ pub async fn release_interrupted_orbit_app(
 }
 
 /// Releases all non-core `manager = 'orbit'` Tool rows stuck in `'installing'` or `'updating'` on
-/// Gateway startup that have no open (`queued`/`running`) `macos.ios_delivery` or
+/// Hub startup that have no open (`queued`/`running`) `macos.ios_delivery` or
 /// `macos.app_install` Operation, resetting them back to `'installed'` (if `installed_version IS
 /// NOT NULL`) or `'pending'`.
 ///
 /// Actively resumed durable `macos.ios_delivery` (and any open `macos.app_install`) Operations
 /// retain their `'installing'`/`'updating'` Tool rows so mid-flight `DELETE`/`UPDATE` guards stay
-/// intact across Gateway restarts.
+/// intact across Hub restarts.
 pub async fn release_interrupted_orbit_apps(now: DateTime<Utc>) -> Result<usize> {
     let stuck: Vec<(i64, bool)> = sql("SELECT t.id, t.installed_version IS NOT NULL
          FROM tools t
@@ -1620,7 +1616,7 @@ mod orbit_app_tests {
         let cmd = tdb::find_orbit_app("mac-mig", "commander")
             .await
             .unwrap()
-            .expect("commander backfilled");
+            .expect("Conn backfilled");
         assert_eq!(cmd.status, "installed");
         assert_eq!(cmd.display_name.as_deref(), Some("Commander"));
         assert_eq!(cmd.desired_version.as_deref(), Some(c2));
@@ -1633,7 +1629,7 @@ mod orbit_app_tests {
         let sta = tdb::find_orbit_app("mac-mig", "station")
             .await
             .unwrap()
-            .expect("station backfilled");
+            .expect("Conn Server backfilled");
         assert_eq!(sta.status, "updating");
         assert_eq!(sta.installed_version.as_deref(), Some(c2));
         assert_eq!(sta.previous_version.as_deref(), Some(c1));

@@ -25,7 +25,7 @@ use super::{
 
 #[derive(PartialEq)]
 pub(super) struct Job {
-    pub station: HostConnServer,
+    pub conn_server: HostConnServer,
     domain: String,
     target: String,
     original: Vec<u8>,
@@ -75,37 +75,37 @@ impl Job {
             return Err("conn.host_station_ambiguous");
         }
         let job = job.map_err(|_| UNAVAILABLE)?;
-        let station = host::resolve(host, &job).map_err(|_| UNAVAILABLE)?;
+        let conn_server = host::resolve(host, &job).map_err(|_| UNAVAILABLE)?;
         let domain = match job.user {
-            RunAs::Owner(_) => format!("gui/{}", station.account.uid),
+            RunAs::Owner(_) => format!("gui/{}", conn_server.account.uid),
             RunAs::Named(_) => "system".to_owned(),
         };
-        let label = station
+        let label = conn_server
             .source
             .file_stem()
             .and_then(|v| v.to_str())
             .filter(|s| host::LAUNCHD_LABELS.contains(s))
             .ok_or(UNAVAILABLE)?;
         let target = format!("{domain}/{label}");
-        let meta = fs::symlink_metadata(&station.source).map_err(|_| UNAVAILABLE)?;
+        let meta = fs::symlink_metadata(&conn_server.source).map_err(|_| UNAVAILABLE)?;
         if !meta.is_file() || meta.len() > 1024 * 1024 {
             return Err(UNAVAILABLE);
         }
-        let original = fs::read(&station.source).map_err(|_| UNAVAILABLE)?;
+        let original = fs::read(&conn_server.source).map_err(|_| UNAVAILABLE)?;
         Ok(Some(Self {
-            station,
+            conn_server,
             domain,
             target,
             original,
         }))
     }
 
-    pub(super) fn guest(station: HostConnServer, label: &str) -> Outcome<Self> {
-        let domain = format!("gui/{}", station.account.uid);
+    pub(super) fn guest(conn_server: HostConnServer, label: &str) -> Outcome<Self> {
+        let domain = format!("gui/{}", conn_server.account.uid);
         let target = format!("{domain}/{label}");
-        let original = fs::read(&station.source).map_err(|_| UNAVAILABLE)?;
+        let original = fs::read(&conn_server.source).map_err(|_| UNAVAILABLE)?;
         let job = Self {
-            station,
+            conn_server,
             domain,
             target,
             original,
@@ -294,7 +294,7 @@ impl Plan {
     pub(super) fn stage_guest(&self, job: &Job) -> Outcome<()> {
         if let Some(bytes) = &self.replacement {
             let meta = job.checked_source(&job.original)?;
-            orbit_atomic_file::publish_file(&job.station.source, bytes, meta.mode() & 0o777)
+            orbit_atomic_file::publish_file(&job.conn_server.source, bytes, meta.mode() & 0o777)
                 .map_err(|_| UNAVAILABLE)?;
         }
         Ok(())
@@ -307,7 +307,7 @@ impl Plan {
         current: &Process,
         restart: &Path,
     ) -> Outcome<()> {
-        let source = &job.station.source;
+        let source = &job.conn_server.source;
         let meta = job.checked_source(&job.original)?;
         let publish = |old: &[u8], new: &[u8]| {
             replace_plist(source, &meta, old, new).map_err(|_| UNAVAILABLE)
@@ -375,12 +375,12 @@ impl Plan {
 
 impl Job {
     fn checked_source(&self, expected: &[u8]) -> Outcome<fs::Metadata> {
-        let source = &self.station.source;
+        let source = &self.conn_server.source;
         let meta = fs::symlink_metadata(source).map_err(|_| CHANGED)?;
         let owner = if self.domain == "system" {
             crate::macos::host::effective_uid()
         } else {
-            self.station.account.uid
+            self.conn_server.account.uid
         };
         if !meta.is_file()
             || meta.nlink() != 1
@@ -400,8 +400,8 @@ impl Job {
         let mut hash = Sha256::new();
         for field in [
             self.target.as_bytes(),
-            self.station.source.as_os_str().as_bytes(),
-            self.station.environment_id.as_bytes(),
+            self.conn_server.source.as_os_str().as_bytes(),
+            self.conn_server.environment_id.as_bytes(),
             plist,
         ] {
             hash.update(field.len().to_le_bytes());
@@ -414,7 +414,7 @@ impl Job {
         self.checked_source(&self.original)?;
         manager.enabled(self)?;
         manager
-            .bootstrap(&self.domain, &self.station.source)
+            .bootstrap(&self.domain, &self.conn_server.source)
             .map_err(|_| RESTART)
     }
 
@@ -499,7 +499,7 @@ pub(super) trait Manager {
             .pid
             .and_then(|pid| i32::try_from(pid).ok())
             .ok_or(NOT_RUNNING)?;
-        inspect(pid, &job.station.binary, job.station.account.uid)
+        inspect(pid, &job.conn_server.binary, job.conn_server.account.uid)
     }
     fn holds_address(&self, ip: Ipv4Addr) -> Outcome<bool> {
         crate::macos::host::holds_address(ip).map_err(|_| UNAVAILABLE)
@@ -554,7 +554,7 @@ impl Manager for Launchd<'_> {
         let text = Zeroizing::new(String::from_utf8(output.stdout).map_err(|_| UNAVAILABLE)?);
         if !text.lines().any(|l| {
             l.strip_prefix("\tpath = ")
-                .is_some_and(|p| Path::new(p) == job.station.source)
+                .is_some_and(|p| Path::new(p) == job.conn_server.source)
         }) {
             return Err(CHANGED);
         }

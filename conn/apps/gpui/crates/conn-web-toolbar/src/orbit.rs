@@ -1,9 +1,9 @@
 //! The toolbar's Orbit tool, GPUI-free (`apps/web/src/laravelToolbar/orbit.ts`,
 //! `apps/desktop/src/ipc/methods/orbitTool.ts`): the Orbit Instance that serves the page, its
-//! processes, logs and dependencies, through the Orbit Gateway.
+//! processes, logs and dependencies, through the Orbit Hub.
 //!
 //! Only the calls in [`OrbitCall`] exist, with integer ids and the listed query keys, and each
-//! goes through the shared Gateway client and its allowlist (`conn_orbit::gateway`). Nothing here
+//! goes through the shared Hub client and its allowlist (`conn_orbit::hub`). Nothing here
 //! runs on its own: the panel asks only when the user does. Controls load only for the thread's
 //! authorized environment's Instance, and a process action also checks, right before the write,
 //! that the process belongs to that Instance.
@@ -12,11 +12,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use conn_orbit::client::OrbitTasksClient;
-use conn_orbit::gateway::{GatewayError, GatewayRequest, GatewayTransport, OrbitGateway};
+use conn_orbit::hub::{HubError, HubRequest, HubTransport, OrbitHub};
 use conn_orbit::tasks::OrbitEnvironment;
 use serde_json::{Map, Value};
 
-pub use conn_orbit::gateway::DEFAULT_ORBIT_HUB_URL;
+pub use conn_orbit::hub::DEFAULT_ORBIT_HUB_URL;
 
 /// `unknown`: Orbit could not observe the runtime (container Instances, for now).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +134,7 @@ fn integer(value: Option<&Value>) -> Option<i64> {
     value.and_then(Value::as_i64)
 }
 
-/// systemd and Docker report different words. When the Gateway could not observe the runtime, its
+/// systemd and Docker report different words. When the Hub could not observe the runtime, its
 /// own `status` decides; a missing answer is never shown as a crash.
 #[must_use]
 pub fn process_status(data: Option<&Map<String, Value>>) -> ProcessStatus {
@@ -185,7 +185,7 @@ pub fn process_status(data: Option<&Map<String, Value>>) -> ProcessStatus {
     }
 }
 
-/// One process of the Gateway's process list.
+/// One process of the Hub's process list.
 #[must_use]
 pub fn parse_process(value: &Value) -> Option<OrbitProcess> {
     let data = value.as_object()?;
@@ -431,15 +431,15 @@ pub fn parse_dependencies(value: &Value) -> OrbitDependencies {
 
 // ─── The calls ──────────────────────────────────────────────────────────────
 
-/// How long the Gateway may take to return a process log tail.
+/// How long the Hub may take to return a process log tail.
 pub const LOG_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
-/// The Gateway serves at most this many log lines per tail.
+/// The Hub serves at most this many log lines per tail.
 const MAX_LINES: u32 = 1_000;
 
-/// Every call the Orbit tool makes. Each one goes through the shared Gateway client
-/// (`conn_orbit::gateway`), whose allowlist admits exactly these root calls.
+/// Every call the Orbit tool makes. Each one goes through the shared Hub client
+/// (`conn_orbit::hub`), whose allowlist admits exactly these root calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrbitCall {
     Resolve {
@@ -469,40 +469,40 @@ pub enum OrbitCall {
 /// and `-`, at most 253 characters.
 #[must_use]
 pub fn valid_domain(domain: &str) -> bool {
-    conn_orbit::gateway::is_resolvable_domain(domain)
+    conn_orbit::hub::is_resolvable_domain(domain)
 }
 
 impl OrbitCall {
-    /// The Gateway request, or why the call is refused (bad ids, a domain that is not a name).
+    /// The Hub request, or why the call is refused (bad ids, a domain that is not a name).
     ///
     /// # Errors
     /// A message when an id is not positive, `lines` is out of range or the domain is not a name.
-    pub fn request(&self) -> Result<GatewayRequest, String> {
+    pub fn request(&self) -> Result<HubRequest, String> {
         let id = |value: i64| {
             if value > 0 {
                 Ok(value)
             } else {
-                Err(conn_orbit::gateway::PATH_NOT_ALLOWED.to_owned())
+                Err(conn_orbit::hub::PATH_NOT_ALLOWED.to_owned())
             }
         };
         let lines = |value: u32| {
             if (1..=MAX_LINES).contains(&value) {
                 Ok(value.to_string())
             } else {
-                Err(conn_orbit::gateway::QUERY_NOT_ALLOWED.to_owned())
+                Err(conn_orbit::hub::QUERY_NOT_ALLOWED.to_owned())
             }
         };
         Ok(match self {
             Self::Resolve { domain } => {
                 if !valid_domain(domain) {
-                    return Err(conn_orbit::gateway::QUERY_NOT_ALLOWED.to_owned());
+                    return Err(conn_orbit::hub::QUERY_NOT_ALLOWED.to_owned());
                 }
-                GatewayRequest::get("/instances/resolve")
+                HubRequest::get("/instances/resolve")
                     .at_root()
                     .with_query("domain", domain.clone())
                     .with_timeout(DEFAULT_TIMEOUT)
             }
-            Self::Processes { instance_id } => GatewayRequest::get("/processes")
+            Self::Processes { instance_id } => HubRequest::get("/processes")
                 .at_root()
                 .with_query("target_type", "instance")
                 .with_query("target_id", id(*instance_id)?.to_string())
@@ -510,24 +510,24 @@ impl OrbitCall {
             Self::ProcessLogs {
                 process_id,
                 lines: n,
-            } => GatewayRequest::get(format!("/processes/{}/logs", id(*process_id)?))
+            } => HubRequest::get(format!("/processes/{}/logs", id(*process_id)?))
                 .at_root()
                 .with_query("lines", lines(*n)?)
                 .with_timeout(LOG_TIMEOUT),
             Self::ProcessAction { process_id, action } => {
-                GatewayRequest::post(format!("/processes/{}/{}", id(*process_id)?, action.word()))
+                HubRequest::post(format!("/processes/{}/{}", id(*process_id)?, action.word()))
                     .at_root()
                     .with_timeout(ACTION_TIMEOUT)
             }
             Self::Dependencies { instance_id } => {
-                GatewayRequest::get(format!("/instances/{}/dependencies", id(*instance_id)?))
+                HubRequest::get(format!("/instances/{}/dependencies", id(*instance_id)?))
                     .at_root()
                     .with_timeout(DEFAULT_TIMEOUT)
             }
             Self::InstanceLogs {
                 instance_id,
                 lines: n,
-            } => GatewayRequest::get(format!("/instances/{}/logs", id(*instance_id)?))
+            } => HubRequest::get(format!("/instances/{}/logs", id(*instance_id)?))
                 .at_root()
                 .with_query("lines", lines(*n)?)
                 .with_timeout(DEFAULT_TIMEOUT),
@@ -568,18 +568,18 @@ impl OrbitToolError {
     }
 }
 
-impl From<GatewayError> for OrbitToolError {
-    fn from(error: GatewayError) -> Self {
+impl From<HubError> for OrbitToolError {
+    fn from(error: HubError) -> Self {
         match error {
-            GatewayError::PathNotAllowed
-            | GatewayError::QueryNotAllowed
-            | GatewayError::InvalidRequest(_) => Self::Refused(error.to_string()),
-            GatewayError::Timeout | GatewayError::Network(_) => Self::Network(error.to_string()),
+            HubError::PathNotAllowed | HubError::QueryNotAllowed | HubError::InvalidRequest(_) => {
+                Self::Refused(error.to_string())
+            }
+            HubError::Timeout | HubError::Network(_) => Self::Network(error.to_string()),
         }
     }
 }
 
-/// The Gateway's JSON answer: `data` of a 2xx, or the API error.
+/// The Hub's JSON answer: `data` of a 2xx, or the API error.
 ///
 /// # Errors
 /// [`OrbitToolError::Api`] for a non-2xx status.
@@ -709,11 +709,11 @@ pub fn match_authorized(
     }
 }
 
-/// The Orbit tool's Gateway client: the shared `conn_orbit` transport, so every call passes the
+/// The Orbit tool's Hub client: the shared `conn_orbit` transport, so every call passes the
 /// shared allowlist. Cheap to clone.
 #[derive(Clone)]
 pub struct OrbitToolClient {
-    transport: Arc<dyn GatewayTransport>,
+    transport: Arc<dyn HubTransport>,
 }
 
 impl std::fmt::Debug for OrbitToolClient {
@@ -723,19 +723,18 @@ impl std::fmt::Debug for OrbitToolClient {
 }
 
 impl OrbitToolClient {
-    /// A client for the live Gateway at [`DEFAULT_ORBIT_HUB_URL`].
+    /// A client for the live Hub at [`DEFAULT_ORBIT_HUB_URL`].
     ///
     /// # Errors
-    /// [`OrbitToolError::Network`] when the shared Gateway client cannot start.
+    /// [`OrbitToolError::Network`] when the shared Hub client cannot start.
     pub fn new() -> Result<Self, OrbitToolError> {
-        let gateway =
-            OrbitGateway::new().map_err(|error| OrbitToolError::Network(error.to_string()))?;
-        Ok(Self::with_transport(Arc::new(gateway)))
+        let hub = OrbitHub::new().map_err(|error| OrbitToolError::Network(error.to_string()))?;
+        Ok(Self::with_transport(Arc::new(hub)))
     }
 
-    /// A client over any Gateway transport (the offline fakes of tests).
+    /// A client over any Hub transport (the offline fakes of tests).
     #[must_use]
-    pub fn with_transport(transport: Arc<dyn GatewayTransport>) -> Self {
+    pub fn with_transport(transport: Arc<dyn HubTransport>) -> Self {
         Self { transport }
     }
 
@@ -922,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_systemd_and_docker_states_and_the_gateway_status_when_the_runtime_is_unobserved() {
+    fn maps_systemd_and_docker_states_and_the_hub_status_when_the_runtime_is_unobserved() {
         use ProcessStatus::{Crashed, Running, Starting, Stopped, Unknown};
         let none = json!({});
         assert_eq!(status(Some("active"), "running", none.clone()), Running);
@@ -981,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_process_from_the_gateways_process_list() {
+    fn reads_a_process_from_the_hubs_process_list() {
         let process = parse_process(&json!({
             "id": 7, "name": "vite", "runtime_config": { "command": ["vp", "run", "dev"] },
             "desired_state": "running", "runtime_status": "active", "cpu": 1.5, "memory_bytes": 1024
@@ -1103,7 +1102,7 @@ mod tests {
 
     #[test]
     fn builds_only_the_allowed_requests_with_integer_ids() {
-        use conn_orbit::gateway::{GatewayMethod, checked_url};
+        use conn_orbit::hub::{HubMethod, checked_url};
         let resolve = OrbitCall::Resolve {
             domain: "dlf.test".into(),
         }
@@ -1111,7 +1110,7 @@ mod tests {
         .expect("allowed");
         assert_eq!(
             (resolve.method, resolve.path.as_str(), resolve.root),
-            (GatewayMethod::Get, "/instances/resolve", true)
+            (HubMethod::Get, "/instances/resolve", true)
         );
         assert_eq!(
             resolve.query.get("domain").map(String::as_str),
@@ -1125,9 +1124,9 @@ mod tests {
         .expect("allowed");
         assert_eq!(
             (action.method, action.path.as_str()),
-            (GatewayMethod::Post, "/processes/4/restart")
+            (HubMethod::Post, "/processes/4/restart")
         );
-        // Every call the tool builds passes the shared Gateway allowlist as it is.
+        // Every call the tool builds passes the shared Hub allowlist as it is.
         for call in [
             OrbitCall::Resolve {
                 domain: "dlf.test".into(),
@@ -1237,29 +1236,29 @@ mod tests {
         );
     }
 
-    // ─── Through the shared Gateway transport ───────────────────────────────
+    // ─── Through the shared Hub transport ───────────────────────────────
 
     mod transport {
         use std::sync::Mutex;
 
-        use conn_orbit::gateway::{
-            BoxFuture, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, checked_url,
+        use conn_orbit::hub::{
+            BoxFuture, HubError, HubRequest, HubResponse, HubTransport, checked_url,
         };
         use serde_json::json;
 
         use super::super::*;
 
         /// Answers each request by its method and path, and records it. Every request must pass
-        /// the shared allowlist, as the live Gateway client checks.
+        /// the shared allowlist, as the live Hub client checks.
         #[derive(Default)]
         struct Fake {
             sent: Mutex<Vec<String>>,
-            answers: Vec<(&'static str, Result<(u16, Value), GatewayError>)>,
+            answers: Vec<(&'static str, Result<(u16, Value), HubError>)>,
         }
 
         impl Fake {
             fn answering(
-                answers: Vec<(&'static str, Result<(u16, Value), GatewayError>)>,
+                answers: Vec<(&'static str, Result<(u16, Value), HubError>)>,
             ) -> Arc<Self> {
                 Arc::new(Self {
                     sent: Mutex::new(Vec::new()),
@@ -1272,11 +1271,8 @@ mod tests {
             }
         }
 
-        impl GatewayTransport for Fake {
-            fn send(
-                &self,
-                request: GatewayRequest,
-            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        impl HubTransport for Fake {
+            fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
                 assert!(
                     checked_url(&request).is_ok(),
                     "outside the allowlist: {request:?}"
@@ -1303,7 +1299,7 @@ mod tests {
                         |(_, answer)| answer.clone(),
                     );
                 Box::pin(async move {
-                    answer.map(|(status, body)| GatewayResponse {
+                    answer.map(|(status, body)| HubResponse {
                         status,
                         body: body.to_string(),
                     })
@@ -1311,7 +1307,7 @@ mod tests {
             }
         }
 
-        fn list(rows: Value) -> Result<(u16, Value), GatewayError> {
+        fn list(rows: Value) -> Result<(u16, Value), HubError> {
             Ok((
                 200,
                 json!({ "data": rows, "meta": { "next_cursor": null } }),
@@ -1319,7 +1315,7 @@ mod tests {
         }
 
         /// The session's fleet: environment `env-27` is Instance 27 on `beast`.
-        fn fleet() -> Vec<(&'static str, Result<(u16, Value), GatewayError>)> {
+        fn fleet() -> Vec<(&'static str, Result<(u16, Value), HubError>)> {
             vec![
                 ("GET /nodes", list(json!([]))),
                 ("GET /projects", list(json!([{ "id": 1, "name": "DLF" }]))),
@@ -1335,19 +1331,19 @@ mod tests {
         }
 
         fn with(
-            mut answers: Vec<(&'static str, Result<(u16, Value), GatewayError>)>,
-            more: Vec<(&'static str, Result<(u16, Value), GatewayError>)>,
-        ) -> Vec<(&'static str, Result<(u16, Value), GatewayError>)> {
+            mut answers: Vec<(&'static str, Result<(u16, Value), HubError>)>,
+            more: Vec<(&'static str, Result<(u16, Value), HubError>)>,
+        ) -> Vec<(&'static str, Result<(u16, Value), HubError>)> {
             answers.extend(more);
             answers
         }
 
-        fn resolved(id: i64) -> Result<(u16, Value), GatewayError> {
+        fn resolved(id: i64) -> Result<(u16, Value), HubError> {
             Ok((200, json!({ "data": { "instance_id": id } })))
         }
 
         fn client(fake: &Arc<Fake>) -> OrbitToolClient {
-            OrbitToolClient::with_transport(Arc::clone(fake) as Arc<dyn GatewayTransport>)
+            OrbitToolClient::with_transport(Arc::clone(fake) as Arc<dyn HubTransport>)
         }
 
         fn resolves(sent: &[String]) -> usize {
@@ -1445,8 +1441,8 @@ mod tests {
         async fn an_unavailable_hub_is_refused_cleanly() {
             // The lookup fails.
             for answer in [
-                Err(GatewayError::Timeout),
-                Err(GatewayError::Network("offline".into())),
+                Err(HubError::Timeout),
+                Err(HubError::Network("offline".into())),
                 Ok((
                     500,
                     json!({ "error": { "code": "internal", "message": "boom" } }),
@@ -1463,10 +1459,7 @@ mod tests {
                 );
             }
             // The session's fleet cannot be read: no lookup goes out.
-            let fake = Fake::answering(vec![(
-                "GET /",
-                Err(GatewayError::Network("offline".into())),
-            )]);
+            let fake = Fake::answering(vec![("GET /", Err(HubError::Network("offline".into())))]);
             let refusal = client(&fake)
                 .authorize_page("dlf.test", Some("env-27"))
                 .await;

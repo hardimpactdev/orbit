@@ -45,7 +45,7 @@ if [[ "$SANDBOX" == "1" ]]; then
   export CONN_GPUI_CONTROL_STATE_DIR="${CONN_GPUI_CONTROL_STATE_DIR:-$DEV/state}"
 fi
 
-# One CEF host per browser profile, shared by every Commander on it. A persistent
+# One CEF host per browser profile, shared by every Conn on it. A persistent
 # `conn-cef-host` holding the profile is expected: the app dx starts attaches to it (or replaces
 # it when it is another build). Another Conn app holding the profile itself (an older build with
 # Chromium inside) would leave the app dx starts with no browser and no agent tabs, so that still
@@ -129,7 +129,7 @@ SIGN_IDENTITY="$(pick_signing_identity)"
 # leaves the installed app and its link as they were.
 # Keep the out-of-process declarative browser panel binary current alongside conn-app.
 (cd "$ROOT/../.." && cargo build -p conn-browser-panel)
-# Commander links no CEF: its web pages live in the persistent CEF host, which the app dx runs
+# Conn links no CEF: its web pages live in the persistent CEF host, which the app dx runs
 # finds through CONN_CEF_HOST_BIN (dx's bundle has no nested host).
 (cd "$ROOT" && cargo build -p conn-cef-host --bin conn-cef-host)
 CEF_HOST_TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"

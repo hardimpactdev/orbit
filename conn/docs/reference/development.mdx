@@ -43,7 +43,7 @@ cargo run -p conn-server -- --state-dir /tmp/conn-state /path/to/repo
 # One-time setup for real Claude Agent SDK sessions from a checkout
 (cd helpers/sdk-host && npm ci)
 
-# Claude conformance check (compares stub CLI argv, env, stdin vs. T3 server)
+# Claude conformance check (compares stub CLI argv, env, stdin vs. Upstream server)
 crates/conn-provider-claude/tools/conformance/run.sh
 ```
 

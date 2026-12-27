@@ -2,32 +2,16 @@
 //!
 //! Mirrors Conn's `serve-sim` MJPEG fallback (`/vendor/serve-sim/helper/{device}/stream.mjpeg`).
 
-use thiserror::Error;
 use url::Url;
 
 use crate::ClientError;
-use crate::device_hub::{DeviceHubAccess, DeviceHubVendor};
+use crate::device_hub::{DeviceHubAccess, DeviceHubError, DeviceHubVendor};
 
 /// Maximum multipart header size (16 KiB, matching Conn's `mjpegStillFrame.ts`).
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 /// Maximum single JPEG frame size (16 MiB, matching Conn's `mjpegStillFrame.ts`).
 const MAX_PART_BYTES: usize = 16 * 1024 * 1024;
-
-/// Errors returned while reading a device MJPEG stream.
-#[derive(Debug, Error)]
-pub enum MjpegStreamError {
-    #[error("invalid mjpeg url: {0}")]
-    InvalidUrl(#[from] ClientError),
-    #[error("mjpeg stream unauthorized")]
-    Unauthorized,
-    #[error("device hub requires WebRTC streaming")]
-    TransportLockedWebRtc,
-    #[error("mjpeg stream returned HTTP {0}")]
-    HttpStatus(u16),
-    #[error("mjpeg stream network error: {0}")]
-    Network(String),
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ParserState {
@@ -242,39 +226,33 @@ pub fn mjpeg_stream_url(access: &DeviceHubAccess, device_id: &str) -> Result<Url
 ///
 /// # Errors
 ///
-/// Returns [`MjpegStreamError::Unauthorized`] on HTTP 401/403,
-/// [`MjpegStreamError::TransportLockedWebRtc`] on HTTP 409 (`stream_transport_locked`),
-/// [`MjpegStreamError::HttpStatus`] on other non-2xx responses, or [`MjpegStreamError::Network`]
+/// Returns [`DeviceHubError::Unauthorized`] on HTTP 401, [`DeviceHubError::Forbidden`] on 403,
+/// [`DeviceHubError::TransportLocked`] on HTTP 409 (`stream_transport_locked`),
+/// [`DeviceHubError::HttpStatus`] on other non-2xx responses, or [`DeviceHubError::Network`]
 /// on transport errors.
 pub async fn stream_mjpeg_frames<F>(
     http: &reqwest::Client,
-    access: &DeviceHubAccess,
+    access: DeviceHubAccess,
     device_id: &str,
     mut on_frame: F,
-) -> Result<(), MjpegStreamError>
+) -> Result<(), DeviceHubError>
 where
     F: FnMut(Vec<u8>) -> bool,
 {
-    let url = mjpeg_stream_url(access, device_id)?;
-    let mut request = http.get(url);
-    for (name, value) in access.http_headers() {
-        request = request.header(name, value);
-    }
-
-    let mut response = request
+    let url = mjpeg_stream_url(&access, device_id)?;
+    let mut response = http
+        .get(url)
+        .headers(access.headers())
         .send()
         .await
-        .map_err(|err| MjpegStreamError::Network(err.to_string()))?;
+        .map_err(DeviceHubError::network)?;
 
     let status = response.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(MjpegStreamError::Unauthorized);
-    }
     if status == reqwest::StatusCode::CONFLICT {
-        return Err(MjpegStreamError::TransportLockedWebRtc);
+        return Err(DeviceHubError::TransportLocked);
     }
-    if !status.is_success() {
-        return Err(MjpegStreamError::HttpStatus(status.as_u16()));
+    if let Some(refused) = DeviceHubError::of_status(status.as_u16()) {
+        return Err(refused);
     }
 
     let content_type = response
@@ -284,11 +262,7 @@ where
         .map(str::to_owned);
     let mut parser = MjpegParser::new(content_type.as_deref());
 
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| MjpegStreamError::Network(err.to_string()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(DeviceHubError::network)? {
         for frame in parser.push(&chunk) {
             if !on_frame(frame) {
                 return Ok(());
@@ -346,6 +320,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::device_hub::test_support::access;
 
     #[test]
     fn parses_content_length_parts_across_split_chunks() {
@@ -439,18 +414,9 @@ mod tests {
             let _ = socket.shutdown().await;
         });
 
-        let access = DeviceHubAccess::from_ticket(
-            &Url::parse(&format!("http://{addr}"))?,
-            "/api/device-hub",
-            "t-mjpeg".to_owned(),
-            None,
-            Some("local".to_owned()),
-            Some("bearer-1".to_owned()),
-        )?;
-
         let http = reqwest::Client::new();
         let mut received = Vec::new();
-        stream_mjpeg_frames(&http, &access, "UDID-99", |frame| {
+        stream_mjpeg_frames(&http, access(addr, "t-mjpeg"), "UDID-99", |frame| {
             received.push(frame);
             true
         })
@@ -459,7 +425,7 @@ mod tests {
         let raw_req = req_rx.await?;
         assert!(
             raw_req.starts_with(
-                "GET /api/device-hub/vendor/serve-sim/helper/UDID-99/stream.mjpeg?wsTicket=t-mjpeg&hostId=local HTTP/1.1\r\n"
+                "GET /api/device-hub/vendor/serve-sim/helper/UDID-99/stream.mjpeg HTTP/1.1\r\n"
             ),
             "must request authenticated serve-sim MJPEG path, got: {raw_req}"
         );

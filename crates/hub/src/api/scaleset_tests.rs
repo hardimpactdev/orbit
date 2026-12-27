@@ -5,7 +5,7 @@
 //! and restricted org token minting, official `actions/scaleset` v0.5.0 wire protocol
 //! (`af394d86c0d5024225238b0209043c70193bcfe6`), GitHub REST correlation, durable fail-closed
 //! restart recovery and quarantine, libsodium-sealed `ci.scaleset_run` order dispatch, and the
-//! real Technician runner (`orbit_agent::scaleset_runner::execute`) against an in-process
+//! real Orbit Agent runner (`orbit_agent::scaleset_runner::execute`) against an in-process
 //! synthetic GitHub + Actions Scale Set server and synthetic Incus daemon (`orbit_incus::fake::Fake`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -61,7 +61,7 @@ use uuid::Uuid;
 
 use crate::api::resource_tests::instance_environment::logs;
 use crate::api::tests::{
-    GatewayRequests, TestState, assert_operations_hold_none_of, call, finished, operation_count,
+    HubRequests, TestState, assert_operations_hold_none_of, call, finished, operation_count,
     record_serving, state,
 };
 use crate::bus;
@@ -1987,9 +1987,9 @@ async fn hub_restart_recovery_reconciles_owned_resources_without_replay_and_quar
         .await;
     }
 
-    // 3. Interrupted during DispatchingOrder (Technician cleanup unverified!):
+    // 3. Interrupted during DispatchingOrder (Orbit Agent cleanup unverified!):
     //    Hub cleans owned GitHub resources (session, runner, Scale Set), leaves foreign resources
-    //    untouched, NEVER replays `ci.scaleset_run`, quarantines because Technician cleanup is
+    //    untouched, NEVER replays `ci.scaleset_run`, quarantines because Orbit Agent cleanup is
     //    unverified, and blocks new proofs across restarts!
     {
         let gh = SyntheticGitHub::start();
@@ -2101,7 +2101,7 @@ async fn hub_restart_recovery_reconciles_owned_resources_without_replay_and_quar
             );
             assert!(
                 !rec.agent_cleanup_verified,
-                "Technician cleanup stays unverified"
+                "Orbit Agent cleanup stays unverified"
             );
 
             {
@@ -2299,7 +2299,7 @@ async fn auth_negative_controls_fail_closed_and_expose_no_token_or_jwt_endpoints
             assert_eq!(st.jit_configs_minted, 0, "{label}: zero JIT mints");
             assert!(
                 s.bus.agent().unwrap().runs().is_empty(),
-                "{label}: zero technician orders"
+                "{label}: zero Orbit Agent orders"
             );
             assert!(
                 st.all_created_scale_sets_deleted(),
@@ -2496,7 +2496,7 @@ async fn correlation_negative_controls_fail_closed_with_zero_jit_and_verified_te
             assert_eq!(st.jit_configs_minted, 0, "{label}: zero JIT mints");
             assert!(
                 s.bus.agent().unwrap().runs().is_empty(),
-                "{label}: zero technician orders"
+                "{label}: zero Orbit Agent orders"
             );
             assert!(
                 st.all_owned_sessions_deleted(),
@@ -2514,7 +2514,7 @@ async fn correlation_negative_controls_fail_closed_with_zero_jit_and_verified_te
 #[tokio::test]
 async fn deduplication_max_one_idempotency_and_existing_resource_protection() {
     // 1. Duplicate JobAvailable + JobAssigned for the same runnerRequestId -> deduplicated to 1 JIT
-    //    mint and 1 Technician run.
+    //    mint and 1 Orbit Agent run.
     {
         let gh = SyntheticGitHub::start();
         let dup_body = json!([
@@ -2856,7 +2856,7 @@ async fn wait_timeout_cancellation_and_runner_failure_clean_up_all_resources() {
             assert!(st.all_owned_sessions_deleted());
             assert!(st.all_created_scale_sets_deleted());
 
-            // Container created by Technician was deleted and is absent.
+            // Container created by Orbit Agent was deleted and is absent.
             let create = fake_incus
                 .calls()
                 .into_iter()
@@ -3030,7 +3030,7 @@ async fn verified_cleanup_on_start_failure_and_timeout_preserves_failure_and_adm
 #[tokio::test]
 async fn uncertain_cleanup_mismatched_evidence_or_bare_error_code_quarantines_and_blocks_next_proof()
  {
-    // 1. Incomplete teardown on Technician (delete fails after start error) -> preserves primary
+    // 1. Incomplete teardown on Orbit Agent (delete fails after start error) -> preserves primary
     //    failure, omits CleanupEvidence, quarantines both sides, and blocks next proof.
     {
         let gh = SyntheticGitHub::start();
@@ -4197,7 +4197,7 @@ async fn private_repo_cancellation_cleanup_failure_and_restart_recovery() {
         .await;
     }
 
-    // 3. Cancellation / failure with unverified Technician cleanup quarantines, while verified
+    // 3. Cancellation / failure with unverified Orbit Agent cleanup quarantines, while verified
     //    cleanup preserves cancellation/failure and cleans up via repo-scoped client.
     {
         let gh = SyntheticGitHub::start();
@@ -4256,7 +4256,7 @@ async fn private_repo_cancellation_cleanup_failure_and_restart_recovery() {
         .await;
     }
 
-    // 4. Technician failure without cleanup evidence quarantines the private proof and blocks
+    // 4. Orbit Agent failure without cleanup evidence quarantines the private proof and blocks
     //    subsequent proofs even after Hub cleanup succeeds.
     {
         let gh = SyntheticGitHub::start();
@@ -4517,7 +4517,7 @@ async fn private_repo_direct_zero_id_negative_controls_and_teardown_failure() {
     // 1. Pre-dispatch negative controls: missing/malformed runnerRequestId, negative ID, zero
     //    JobAvailable, nil/non-UUID jobId, two unrelated zero-ID UUIDs, switched positive+zero in
     //    same batch, and REST job ID mismatch. All must fail closed with 0 acquirejobs, 0 JIT
-    //    mints, 0 Technician runs, verified cleanup, and safe static diagnostics.
+    //    mints, 0 Orbit Agent runs, verified cleanup, and safe static diagnostics.
     type Setup = Box<dyn Fn(&mut MockGitHubState)>;
     let pre_dispatch_cases: Vec<(&str, Setup, &str, &str)> = vec![
         (
@@ -4678,7 +4678,7 @@ async fn private_repo_direct_zero_id_negative_controls_and_teardown_failure() {
             assert_eq!(st.jit_configs_minted, 0, "{label}: zero JIT mints");
             assert!(
                 s.bus.agent().unwrap().runs().is_empty(),
-                "{label}: zero Technician runs"
+                "{label}: zero Orbit Agent runs"
             );
             assert!(st.all_owned_sessions_deleted(), "{label}");
             assert!(st.all_created_scale_sets_deleted(), "{label}");
@@ -5120,7 +5120,7 @@ async fn guarded_cleanup_synthetic_incident_reproduction_verified_absence_and_ow
             assert_eq!(rec.quarantine_reason, None);
 
             // Verify repo-limited recovery auth ONLY, strict 200 cross-check, zero mutations,
-            // zero JIT, zero Technician orders.
+            // zero JIT, zero Orbit Agent orders.
             {
                 let st = gh.state.lock().unwrap();
                 assert_eq!(st.org_installation_calls, 0);
@@ -5143,7 +5143,7 @@ async fn guarded_cleanup_synthetic_incident_reproduction_verified_absence_and_ow
             }
             assert!(
                 s.bus.agent().unwrap().wire_orders().is_empty(),
-                "pre-JIT cleanup must never dispatch any Technician order"
+                "pre-JIT cleanup must never dispatch any Orbit Agent order"
             );
 
             // Safe duplicate handling: calling cleanup again returns 409 scaleset.already_cleaned
@@ -6058,7 +6058,7 @@ async fn guarded_cleanup_guards_authorization_idempotency_concurrency_drift_and_
         .await;
     }
 
-    // 4. Gateway startup / interruption while `ci.scaleset_proof_cleanup` was running marks the
+    // 4. Hub startup / interruption while `ci.scaleset_proof_cleanup` was running marks the
     //    cleanup Operation failed (`operation.interrupted`), leaves original failed proof and
     //    quarantine intact, and allows a clean retry afterwards.
     {
@@ -6079,7 +6079,7 @@ async fn guarded_cleanup_guards_authorization_idempotency_concurrency_drift_and_
             )
             .await;
 
-            // Simulate an in-flight `ci.scaleset_proof_cleanup` cut off by Gateway restart.
+            // Simulate an in-flight `ci.scaleset_proof_cleanup` cut off by Hub restart.
             let interrupted_cleanup = crate::operations::record(
                 PRIVATE_PROOF_NODE,
                 orbit_hub_core::operations::kinds::CI_SCALESET_PROOF_CLEANUP,

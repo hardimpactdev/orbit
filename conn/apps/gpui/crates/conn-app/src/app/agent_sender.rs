@@ -5,7 +5,7 @@
 use conn_state::AgentMessageSender;
 use gpui_kit::Context;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use super::thread_links::LinkEnvironment;
 use crate::chat::SenderView;
 
@@ -15,7 +15,7 @@ const SENDER_GONE: &str = "This thread is no longer available.";
 /// primary server), and the thread id.
 type SenderThread = (Option<String>, String);
 
-impl ConnApp {
+impl ConnMacApp {
     /// The sender's thread, when this app can reach its environment. A local sender shares the
     /// environment of `viewed`, the thread its message arrived in.
     fn sender_thread(

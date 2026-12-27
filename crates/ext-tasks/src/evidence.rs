@@ -1,8 +1,8 @@
-//! The recorded evidence of a task as `GET /api/v1/tasks/{task}` shows it: the Gateway's own checks, the delivery
+//! The recorded evidence of a task as `GET /api/v1/tasks/{task}` shows it: the Hub's own checks, the delivery
 //! and review receipts, the findings reviewers raised, and the agents' conversations with their summed usage.
 //!
 //! A read is strictly passive. It reads stored records only, so a completed, cancelled or torn-down task answers the
-//! same evidence it recorded, without a Station session, a wake, a metrics pull or a workflow step.
+//! same evidence it recorded, without a Conn Server session, a wake, a metrics pull or a workflow step.
 
 pub(crate) mod delivery;
 pub(crate) mod history;
@@ -41,7 +41,7 @@ pub(crate) async fn of(group: i64, work: Option<i64>) -> HostResult<Value> {
                     "subtask_id": subtask,
                     "agent_id": handoff.agent,
                     "commit": handoff.commit,
-                    // What the implementer reports it ran, not a check the Gateway ran.
+                    // What the implementer reports it ran, not a check the Hub ran.
                     "reported_checks": receipt["check_results"],
                     "verification_summary": receipt["verification_summary"],
                     "created_at": handoff.created_at,

@@ -7,19 +7,19 @@ sequenceDiagram
   %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant B as NATS<br/>message bus
   participant N as Serving host<br/>orbit-agent
   C->>GW: node:agent:remove<br/>DELETE /api/v1/nodes/{node}/agent
   %%> Request:
   %%> - `DELETE /api/v1/nodes/{node}/agent` (no body)
   %%> What it does:
-  %%> - removes Technician (`orbit-agent`) from the serving host while it is reachable and returns its Node record to agentless
+  %%> - removes Orbit Agent (`orbit-agent`) from the serving host while it is reachable and returns its Node record to agentless
   %%> - keeps the Node record, its WireGuard address and public key, roles, and access grants intact
   Note over GW: Validate and record Operation<br/>node.agent_remove · status: running
   %%> Requirements:
-  %%> - requires Gateway authority (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
-  %%> - checks that the node exists (`404 not_found`), is the Gateway's serving host (`409 node.not_serving_host`), currently runs a Linux agent (`409 node.executor_unavailable`), is online (`409 node.unreachable`), and has no running node lifecycle, role, or converge Operation (`409 operation.target_busy`)
+  %%> - requires Hub authority (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
+  %%> - checks that the node exists (`404 not_found`), is the Hub's serving host (`409 node.not_serving_host`), currently runs a Linux agent (`409 node.executor_unavailable`), is online (`409 node.unreachable`), and has no running node lifecycle, role, or converge Operation (`409 operation.target_busy`)
   %%> - returns `500` (`internal`) on a database error
   %%> Result:
   %%> - records a `node.agent_remove` Operation (`status: running`) and spawns the background job
@@ -52,7 +52,7 @@ sequenceDiagram
     %%> - if stopping fails or the unit stays active, removes nothing so `node:agent:remove` can be retried
     %%> - once stopped: disables and removes `/etc/systemd/system/orbit-agent.service`, reloads systemd, deletes the `inet <prefix>_firewall` nftables table via netlink when present (leaving external firewalls such as `ufw` untouched), removes `/etc/orbit/agent.env`, `/etc/orbit/nats.nkey`, and `/var/lib/orbit/agent` (`seal.key`, `journal/`, firewall state), and removes `/etc/orbit` and `/var/lib/orbit` only if empty
     %%> Kept on the host:
-    %%> - Gateway files (`/etc/orbit/gateway.env`, `/var/lib/orbit/gateway.db`), `/opt/orbit-agent`, WireGuard configuration, `ufw`, login user, sudoers rule, and SSH config stay
+    %%> - Hub files (`/etc/orbit/gateway.env`, `/var/lib/orbit/gateway.db`), `/opt/orbit-agent`, WireGuard configuration, `ufw`, login user, sudoers rule, and SSH config stay
     alt contact succeeded
       Note over GW: Return record to agentless<br/>agent: false · clear NATS key & Tools
       %%> Result:

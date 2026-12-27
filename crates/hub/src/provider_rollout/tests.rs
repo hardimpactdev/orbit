@@ -1,5 +1,5 @@
 //! A fleet of fake Agents that take CLIs, change the AI Router and send messages. The Hub, its database, the sealed
-//! orders and the Agents' journals are real, so a restart is a second Gateway on the same file.
+//! orders and the Agents' journals are real, so a restart is a second Hub on the same file.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -228,7 +228,7 @@ impl Fleet {
         }
     }
 
-    /// Runs `work` on a Gateway that starts on this fleet's database, then stops it.
+    /// Runs `work` on a Hub that starts on this fleet's database, then stops it.
     fn hub<T>(&self, work: impl AsyncFnOnce(&TestState) -> T) -> T {
         let router = self.router;
         let app: Application = crate::app::testing_on_builder(
@@ -1125,7 +1125,7 @@ mod keeping_machines_on_their_set {
             ..earlier.clone()
         };
         // A Mac without a Remote Control setting, a Linux app node, a Linux machine without roles whose own Conn
-        // service lives outside the Station release tree, and an Agent from before the approved set.
+        // service lives outside the Conn Server release tree, and an Agent from before the approved set.
         machine(&state, "mac", "macos", Some(hosting.clone())).await;
         machine(&state, "solo", "linux", Some(hosting)).await;
         machine(&state, "dev", "linux", Some(earlier)).await;

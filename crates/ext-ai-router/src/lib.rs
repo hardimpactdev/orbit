@@ -1,4 +1,4 @@
-//! AI Router setup and its Gateway-owned snapshot storage.
+//! AI Router setup and its Hub-owned snapshot storage.
 
 mod aliases;
 mod api;
@@ -7,6 +7,7 @@ mod collector;
 mod command;
 mod compatibility;
 mod credentials;
+mod discovery;
 mod grpc;
 mod lifecycle;
 mod node_access;
@@ -18,7 +19,7 @@ pub mod store;
 pub use catalog::{resolve_model_family, task_model_family};
 pub use credentials::InstanceCredentials;
 #[cfg(feature = "test-fixtures")]
-pub use snapshot::SnapshotFixture;
+pub use orbit_hub_core::testing::SnapshotFixture;
 
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ use laravel::{
 };
 use orbit_extension::{
     Api, ApprovedModel, ApprovedModels, EncryptedColumn, EncryptedTable, Extension, Host,
-    HostResult, Registry, ScheduledWork,
+    HostResult, NewModel, Registry, ScheduledWork,
 };
 
 const SLUG: &str = "ai-router";
@@ -77,7 +78,7 @@ impl Extension for AiRouter {
     }
 
     fn description(&self) -> &'static str {
-        "AI Router collects CLIProxyAPI provider and model data on the Gateway."
+        "AI Router collects CLIProxyAPI provider and model data on the Hub."
     }
 
     fn offline_command(&self) -> Option<orbit_extension::OfflineCommand> {
@@ -180,6 +181,10 @@ impl Extension for AiRouter {
         Box::pin(api::unreleased(models))
     }
 
+    fn new_models(&self) -> BoxFuture<'_, HostResult<Option<Vec<NewModel>>>> {
+        Box::pin(discovery::new_models())
+    }
+
     fn ai_router_url(&self) -> BoxFuture<'_, HostResult<Option<String>>> {
         Box::pin(api::router_url())
     }
@@ -238,7 +243,7 @@ impl Extension for AiRouter {
     }
 }
 
-/// Adds AI Router to the Gateway's extension registry.
+/// Adds AI Router to the Hub's extension registry.
 pub fn register(registry: &mut Registry) {
     registry.register(AiRouter);
 }

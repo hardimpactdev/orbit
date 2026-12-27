@@ -6,9 +6,9 @@ use gpui_kit::{App, Context, Window};
 
 use crate::drafts::{DraftContent, DraftThreadState, new_draft_id, now_ms};
 
-use super::{ConnApp, DiscardedDraft, draft_workspace_strategy};
+use super::{ConnMacApp, DiscardedDraft, draft_workspace_strategy};
 
-impl ConnApp {
+impl ConnMacApp {
     /// Sets the runtime mode (`approval-required`, `full-access`, ...) for the active draft.
     #[cfg(feature = "automation")]
     pub(crate) fn set_draft_runtime_mode(
@@ -802,7 +802,7 @@ impl ConnApp {
             strategy,
         );
         payload["workspaceStrategy"] = draft_workspace_strategy(&draft);
-        // The draft's pins carry this same `sourceDraftId`: Station moves them onto the new
+        // The draft's pins carry this same `sourceDraftId`: Conn Server moves them onto the new
         // thread as it launches it.
         payload["sourceDraftId"] = serde_json::Value::String(draft_id.clone());
         let message_id = payload["initialMessage"]["messageId"]

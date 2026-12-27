@@ -252,7 +252,7 @@ mod tests {
         );
         assert!(
             !state.0.join("orbit-gateway-url").exists(),
-            "the retired command must not save a Gateway address"
+            "the retired command must not save a Hub address"
         );
     }
 

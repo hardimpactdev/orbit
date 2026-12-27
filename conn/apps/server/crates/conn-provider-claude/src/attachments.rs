@@ -3,7 +3,7 @@
 //! Every attachment gets a line in the text with its saved path (`attachmentPrompt.ts`), so
 //! Claude can read it with its tools; the attachments folder is passed with `--add-dir`.
 //! Images of a type the API takes are also sent inline as base64 blocks, before the text, while
-//! the session's budget lasts. Paths follow T3's attachment store (`attachmentStore.ts`):
+//! the session's budget lasts. Paths follow upstream's attachment store (`attachmentStore.ts`):
 //! `<dir>/<id><ext>`.
 //!
 use std::{fs::OpenOptions, io::Read, path::Path};

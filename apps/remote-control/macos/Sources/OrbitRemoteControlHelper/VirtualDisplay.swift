@@ -76,7 +76,7 @@ final class VirtualDisplayController: VirtualDisplays, @unchecked Sendable {
     static let shared = VirtualDisplayController()
 
     /// The view sizes served, in points: up to a 6K Pro Display XDR panel in landscape
-    /// (3008x1692 pt) and a Studio Display panel in portrait (1440x2560 pt). Commander's
+    /// (3008x1692 pt) and a Studio Display panel in portrait (1440x2560 pt). Conn's
     /// `DYNAMIC_WIDTH` and `DYNAMIC_HEIGHT` ask for the same range.
     ///
     /// Measured on macOS 27.2 (studio-vm, 24 Dec 2026) with a 6144x5120 descriptor: new displays

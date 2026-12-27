@@ -143,7 +143,7 @@ struct State {
     /// The attached viewer that answers terminal queries (DA, DSR, DECRQM), until it detaches.
     query_owner: HashMap<Key, ViewerId>,
     /// Each attached viewer's grid: its first sized attach, then its resizes. It goes when the
-    /// viewer's last attach stream closes, as T3's `retainViewer` and `releaseViewer`.
+    /// viewer's last attach stream closes, as upstream's `retainViewer` and `releaseViewer`.
     grids: HashMap<Key, HashMap<ViewerId, (u16, u16)>>,
     poller: bool,
     next_id: u64,
@@ -608,7 +608,7 @@ impl TerminalManager {
     }
 
     /// Closes the thread's terminals that were opened with `stopOnSettle`, keeping their
-    /// scrollback. For the engine, when a thread settles; T3's `closeOnSettle` then calls
+    /// scrollback. For the engine, when a thread settles; upstream's `closeOnSettle` then calls
     /// [`Self::close_idle`] for the thread.
     pub fn close_on_settle(&self, thread_id: &str) {
         let mut state = self.inner.lock();
@@ -1005,7 +1005,7 @@ impl Inner {
     }
 
     /// Checks each running terminal's foreground job and its command name, and publishes
-    /// `activity` when either changes, as T3 does. The name is read again on every poll while
+    /// `activity` when either changes, as upstream does. The name is read again on every poll while
     /// a job runs: a poll between the shell's `fork` and `exec` sees the shell's own name.
     /// Returns `false`, and stops polling, when no terminal runs.
     async fn poll(&self) -> bool {

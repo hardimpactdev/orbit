@@ -1,9 +1,9 @@
-//! `wake.sock`: the agent wakes a sleeping Instance on this node when a visit arrives, without the Gateway.
+//! `wake.sock`: the agent wakes a sleeping Instance on this node when a visit arrives, without the Hub.
 //!
 //! While an Instance sleeps its sites' upstream is `unix//run/<prefix>/wake.sock`
 //! ([`crate::executor::instance::wake_socket`]), so Caddy proxies each visit here. [`server`] holds the visits and
-//! shares one wake per Instance; [`Node`] runs that wake through the same power path as the Gateway's `instance.wake`
-//! (resume, `instance.env`, web check, sites swapped back) and then tells the Gateway, which only records it.
+//! shares one wake per Instance; [`Node`] runs that wake through the same power path as the Hub's `instance.wake`
+//! (resume, `instance.env`, web check, sites swapped back) and then tells the Hub, which only records it.
 
 #[cfg(test)]
 mod caddy_tests;
@@ -23,9 +23,9 @@ use crate::executor::Context;
 use orbit_caddy as caddy;
 use server::{Backend, Flavor, Target};
 
-/// How long the Gateway may take to answer one notice.
+/// How long the Hub may take to answer one notice.
 const NOTICE_REPLY: Duration = Duration::from_secs(5);
-/// The waits between the tries of a notice the Gateway did not take. Its idle check reads the sleeping set too, so a
+/// The waits between the tries of a notice the Hub did not take. Its idle check reads the sleeping set too, so a
 /// notice lost after the last try is corrected there.
 const NOTICE_RETRIES: [Duration; 4] = [
     Duration::from_secs(1),
@@ -248,7 +248,7 @@ async fn send_notice(client: async_nats::Client, subject: String, notice: PowerN
     }
     tracing::warn!(
         instance = notice.instance_id,
-        "the Gateway did not take the power notice"
+        "the Hub did not take the power notice"
     );
 }
 

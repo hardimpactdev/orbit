@@ -22,7 +22,7 @@ use gpui_kit::{
 };
 
 use crate::a11y::ConnA11yExt as _;
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::icons;
 use crate::sidebar::ThreadProject;
 use crate::sidebar::hover_card_state::{
@@ -47,7 +47,7 @@ const ICON_PX: f32 = 12.0;
 /// Characters of branch that fit one row at `max-w-80` (`MiddleTruncate`, ~7px per glyph).
 const BRANCH_CHAR_BUDGET: usize = 38;
 
-impl ConnApp {
+impl ConnMacApp {
     /// Row `on_hover` handler.
     pub(crate) fn thread_hover_changed(
         &mut self,
@@ -197,7 +197,7 @@ pub(crate) fn render_thread_hover_card(
     executed_model: Option<&str>,
     catalog: &ModelCatalog,
     rect: &RowRectCell,
-    app: WeakEntity<ConnApp>,
+    app: WeakEntity<ConnMacApp>,
     tokens: &Tokens,
 ) -> AnyElement {
     let measure = {

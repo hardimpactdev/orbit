@@ -8,7 +8,7 @@ description: "Edit a Hub annotation’s comment or report a missing screenshot."
 Replaces the owner thread's annotation comment, only while it is still at `expected_revision` and not `done`.
 
 ```bash
-curl -s -X PATCH "$GATEWAY/api/v1/annotations/12" \
+curl -s -X PATCH "$HUB/api/v1/annotations/12" \
   -H 'Content-Type: application/json' \
   -d '{"environment_id":"env-acme-dev","thread_id":"thread-1","expected_revision":3,"comment":"The pay button overlaps the total."}'
 ```
@@ -19,12 +19,12 @@ curl -s -X PATCH "$GATEWAY/api/v1/annotations/12" \
 - **Kept**: The capture, status, claim, number and summary stay as they are. A comment edit advances the revision.
 - **Stale revisions**: An annotation that changed since `expected_revision` answers `409 annotation.revision_conflict` with `details.current_revision` and `details.annotation`, the annotation as the owner sees it now.
 - **Done annotations**: A `done` annotation keeps its comment: `409 annotation.done`, with the same details.
-- **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Gateway authority alone does not reach another node's threads.
+- **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Hub authority alone does not reach another node's threads.
 - **Sibling threads**: Only the owner thread's annotations are read or changed. An annotation another thread owns answers exactly as one that does not exist.
 - **Project access**: The caller must reach the annotation's Project, or the answer is `403 node_access.required`.
 - **Archived tasks**: An annotation bound to an archived task or subtask takes no further changes: `409 annotations.task_archived`.
 - **Change feed**: A committed change advances the annotation change cursor, so a `GET /api/v1/annotations` with `cursor` answers the row, and queues one opaque `annotation.invalidated`. A replay or a refusal does neither.
-- **Instance callers** (planned): Annotator and Factory inside an Instance call this route through the host's Orbit-services door, and the Hub narrows them to that one Instance. `X-Orbit-Instance` without valid node proof is refused. See [Callers inside an Instance](/concepts/annotations#callers-inside-an-instance).
+- **Instance callers** (planned): Annotator and Conn Server inside an Instance call this route through the host's Orbit-services door, and the Hub narrows them to that one Instance. `X-Orbit-Instance` without valid node proof is refused. See [Callers inside an Instance](/concepts/annotations#callers-inside-an-instance).
 - **Default owner** (planned): An Instance caller may leave out `environment_id` and `thread_id` for the Instance's root task thread. With no active task the answer is `409 annotations.owner_required`.
 - If an expected upload fails for good, send `screenshot: "missing"` with the owner environment and thread IDs. This releases any waiting delivery. A screenshot report alone needs no `expected_revision` and leaves the revision unchanged. See [Screenshot timing](/concepts/annotations#screenshot-timing).
 - **Activity**: Activity records the command with the method and the literal path. It never keeps the body, the comment or the summary.

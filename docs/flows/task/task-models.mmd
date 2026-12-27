@@ -6,11 +6,11 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>Hub defaults
   C->>G: task-models:show or task-models:update<br/>GET or PATCH /api/v1/task-models
   %%> MCP tools: task-models-show and task-models-update
-  alt peer identity or Gateway access denied
+  alt peer identity or Hub access denied
     G--xC: 403 Forbidden
   else tasks disabled
     G--xC: 409 extension.disabled

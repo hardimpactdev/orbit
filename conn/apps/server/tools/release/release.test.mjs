@@ -616,8 +616,8 @@ test("verify-release: a replaced, unattested, extra or moved file fails", () => 
 
 // ---- the Linux Conn Server on builds-main ---------------------------------------------------
 
-const STATION = "c".repeat(40);
-const SN = R.stationNames(STATION);
+const CONN_SERVER_SHA = "c".repeat(40);
+const SN = R.connServerNames(CONN_SERVER_SHA);
 
 /** A minimal static x86-64 ELF that prints `conn-server <version>` and exits 0, or one that names
  * a program interpreter (dynamically linked). */
@@ -655,7 +655,7 @@ function elf({ version = V, dynamic = false, machine = 62 } = {}) {
 }
 
 /** The release folder's members, with a runnable static conn-server and a working SDK host. */
-function stationMembers({ exe = elf(), drop = [], extra = [] } = {}) {
+function connServerMembers({ exe = elf(), drop = [], extra = [] } = {}) {
   const t = N.linuxFolder;
   const sdk = `${t}/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk`;
   return [
@@ -675,10 +675,10 @@ function stationMembers({ exe = elf(), drop = [], extra = [] } = {}) {
 }
 
 /** A folder with the archive and its sidecar. */
-function stationPair(options = {}, { sidecar } = {}) {
+function connServerPair(options = {}, { sidecar } = {}) {
   const dir = tmp();
   const stage = NodePath.join(dir, "stage");
-  for (const m of stationMembers(options)) {
+  for (const m of connServerMembers(options)) {
     const path = NodePath.join(stage, m.path);
     if (m.type === "dir") NodeFS.mkdirSync(path, { recursive: true });
     else { NodeFS.mkdirSync(NodePath.dirname(path), { recursive: true }); NodeFS.writeFileSync(path, m.data); NodeFS.chmodSync(path, m.mode ?? 0o644); }
@@ -688,24 +688,24 @@ function stationPair(options = {}, { sidecar } = {}) {
   const archive = NodePath.join(out, SN.archive);
   packTar(stage, archive);
   const digest = R.sha256(NodeFS.readFileSync(archive));
-  NodeFS.writeFileSync(NodePath.join(out, SN.sidecar), sidecar ?? R.stationSidecar(digest, SN.archive));
+  NodeFS.writeFileSync(NodePath.join(out, SN.sidecar), sidecar ?? R.connServerSidecar(digest, SN.archive));
   return { out, archive, digest };
 }
 
-const checkStation = (out, extra = []) => cli(["check-station", out, "--sha", STATION, "--version", V, ...extra]);
+const checkConnServer = (out, extra = []) => cli(["check-conn-server", out, "--sha", CONN_SERVER_SHA, "--version", V, ...extra]);
 const VERIFY = NodePath.join(here, "conn-server-verify.sh");
 const runsHere = process.platform === "linux" && process.arch === "x64";
-const verify = (out, extra = []) => NodeChildProcess.spawnSync("bash", [VERIFY, out, STATION, V, ...extra], {
+const verify = (out, extra = []) => NodeChildProcess.spawnSync("bash", [VERIFY, out, CONN_SERVER_SHA, V, ...extra], {
   encoding: "utf8",
   env: { PATH: process.env.PATH, HOME: tmp() },
 });
 
-test("station: names are commit-keyed and refuse anything but a full lowercase commit", () => {
-  NodeAssert.deepEqual(SN, { archive: `conn-server-${STATION}-linux-x86_64.tar.gz`, sidecar: `conn-server-${STATION}-linux-x86_64.tar.gz.sha256` });
-  for (const bad of ["C".repeat(40), "c".repeat(39), "", undefined, `${"c".repeat(40)}/..`]) NodeAssert.throws(() => R.stationNames(bad), R.ReleaseError);
+test("conn-server: names are commit-keyed and refuse anything but a full lowercase commit", () => {
+  NodeAssert.deepEqual(SN, { archive: `conn-server-${CONN_SERVER_SHA}-linux-x86_64.tar.gz`, sidecar: `conn-server-${CONN_SERVER_SHA}-linux-x86_64.tar.gz.sha256` });
+  for (const bad of ["C".repeat(40), "c".repeat(39), "", undefined, `${"c".repeat(40)}/..`]) NodeAssert.throws(() => R.connServerNames(bad), R.ReleaseError);
 });
 
-test("station: static ELF check accepts a static x86-64 executable and refuses the rest", () => {
+test("conn-server: static ELF check accepts a static x86-64 executable and refuses the rest", () => {
   NodeAssert.deepEqual(R.staticElfProblems(elf()), []);
   NodeAssert.match(R.staticElfProblems(elf({ dynamic: true })).join(), /program interpreter/);
   NodeAssert.match(R.staticElfProblems(elf({ machine: 183 })).join(), /not x86-64/);
@@ -788,17 +788,17 @@ mv "$CARGO_TARGET_DIR/fixture" "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/rele
   NodeAssert.doesNotMatch(result.stderr, /--version printed/);
 });
 
-test("station: check-station passes the real packager layout and binds the expected digest", () => {
-  const { out, digest } = stationPair();
-  const ok = checkStation(out, ["--sha256", digest]);
+test("conn-server: check-conn-server passes the real packager layout and binds the expected digest", () => {
+  const { out, digest } = connServerPair();
+  const ok = checkConnServer(out, ["--sha256", digest]);
   NodeAssert.equal(ok.status, 0, ok.stderr);
   NodeAssert.match(ok.stdout, new RegExp(`ok ${SN.archive}: sha256 ${digest}`));
-  const other = checkStation(out, ["--sha256", "e".repeat(64)]);
+  const other = checkConnServer(out, ["--sha256", "e".repeat(64)]);
   NodeAssert.equal(other.status, 1);
   NodeAssert.match(other.stderr, /expected e{64}/);
 });
 
-test("station: corrupted, incomplete and wrong archives fail with a recomputed sidecar", () => {
+test("conn-server: corrupted, incomplete and wrong archives fail with a recomputed sidecar", () => {
   const cases = {
     "missing chrome.json": [{ drop: ["chrome.json"] }, /chrome.json: missing/],
     "missing runtime member": [{ drop: ["sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json"] }, /claude-agent-sdk\/package.json: missing/],
@@ -808,27 +808,27 @@ test("station: corrupted, incomplete and wrong archives fail with a recomputed s
     "extra node module": [{ extra: [{ path: `${N.linuxFolder}/sdk-host/node_modules/left-pad/index.js`, type: "file", data: "x" }] }, /left-pad: only/],
   };
   for (const [label, [options, pattern]] of Object.entries(cases)) {
-    const { out } = stationPair(options);
-    const result = checkStation(out);
+    const { out } = connServerPair(options);
+    const result = checkConnServer(out);
     NodeAssert.equal(result.status, 1, label);
     NodeAssert.match(result.stderr, pattern, label);
   }
   // A corrupted archive: its bytes changed after the sidecar was written.
-  const { out, archive } = stationPair();
+  const { out, archive } = connServerPair();
   const bytes = NodeFS.readFileSync(archive);
   bytes[bytes.length - 12] ^= 0xff;
   NodeFS.writeFileSync(archive, bytes);
-  const corrupt = checkStation(out);
+  const corrupt = checkConnServer(out);
   NodeAssert.equal(corrupt.status, 1);
   NodeAssert.match(corrupt.stderr, /not exactly/);
   // Truncated and unreadable, even with a matching sidecar.
   NodeFS.writeFileSync(archive, bytes.subarray(0, 100));
-  NodeFS.writeFileSync(NodePath.join(out, SN.sidecar), R.stationSidecar(R.sha256(bytes.subarray(0, 100)), SN.archive));
-  NodeAssert.match(checkStation(out).stderr, /unreadable archive/);
+  NodeFS.writeFileSync(NodePath.join(out, SN.sidecar), R.connServerSidecar(R.sha256(bytes.subarray(0, 100)), SN.archive));
+  NodeAssert.match(checkConnServer(out).stderr, /unreadable archive/);
 });
 
-test("station: only the strict sidecar and exactly the pair are accepted", () => {
-  const good = stationPair();
+test("conn-server: only the strict sidecar and exactly the pair are accepted", () => {
+  const good = connServerPair();
   const sidecars = {
     "packager name": (d) => `${d}  ${N.linuxTarball}\n`,
     "one space": (d) => `${d} ${SN.archive}\n`,
@@ -840,44 +840,44 @@ test("station: only the strict sidecar and exactly the pair are accepted", () =>
   };
   for (const [label, line] of Object.entries(sidecars)) {
     NodeFS.writeFileSync(NodePath.join(good.out, SN.sidecar), line(good.digest));
-    const result = checkStation(good.out);
+    const result = checkConnServer(good.out);
     NodeAssert.equal(result.status, 1, label);
   }
-  NodeFS.writeFileSync(NodePath.join(good.out, SN.sidecar), R.stationSidecar(good.digest, SN.archive));
-  NodeAssert.equal(checkStation(good.out).status, 0);
+  NodeFS.writeFileSync(NodePath.join(good.out, SN.sidecar), R.connServerSidecar(good.digest, SN.archive));
+  NodeAssert.equal(checkConnServer(good.out).status, 0);
   // The co-published orbit-station name never stands in for, or beside, the staged one.
   const legacy = SN.archive.replace("conn-server-", "orbit-station-");
   NodeFS.copyFileSync(good.archive, NodePath.join(good.out, legacy));
-  NodeAssert.match(checkStation(good.out).stderr, /exactly/);
+  NodeAssert.match(checkConnServer(good.out).stderr, /exactly/);
   NodeFS.rmSync(NodePath.join(good.out, legacy));
   NodeFS.writeFileSync(NodePath.join(good.out, "extra.txt"), "x");
-  NodeAssert.match(checkStation(good.out).stderr, /exactly/);
+  NodeAssert.match(checkConnServer(good.out).stderr, /exactly/);
   NodeFS.rmSync(NodePath.join(good.out, "extra.txt"));
   NodeFS.rmSync(NodePath.join(good.out, SN.sidecar));
-  NodeAssert.match(checkStation(good.out).stderr, /exactly/);
-  const wrongCommit = cli(["check-station", good.out, "--sha", "d".repeat(40), "--version", V]);
+  NodeAssert.match(checkConnServer(good.out).stderr, /exactly/);
+  const wrongCommit = cli(["check-conn-server", good.out, "--sha", "d".repeat(40), "--version", V]);
   NodeAssert.equal(wrongCommit.status, 1);
-  const wrongVersion = stationPair();
-  NodeAssert.match(cli(["check-station", wrongVersion.out, "--sha", STATION, "--version", "9.9.9"]).stderr, /outside conn-server-9.9.9-linux-x64/);
+  const wrongVersion = connServerPair();
+  NodeAssert.match(cli(["check-conn-server", wrongVersion.out, "--sha", CONN_SERVER_SHA, "--version", "9.9.9"]).stderr, /outside conn-server-9.9.9-linux-x64/);
 });
 
 test("conn-server-verify.sh: runs the extracted executable and SDK host after the read-only checks", { skip: !runsHere && "needs Linux x86-64" }, () => {
-  const { out, digest } = stationPair();
+  const { out, digest } = connServerPair();
   const ok = verify(out, [digest]);
   NodeAssert.equal(ok.status, 0, `${ok.stdout}${ok.stderr}`);
   NodeAssert.match(ok.stdout, new RegExp(`ok ${SN.archive}: conn-server ${V.replaceAll(".", "\\.")}, ${digest}`));
   // An executable reporting another version fails after extraction.
-  const stale = stationPair({ exe: elf({ version: "0.0.1" }) });
+  const stale = connServerPair({ exe: elf({ version: "0.0.1" }) });
   const result = verify(stale.out);
   NodeAssert.equal(result.status, 1);
   NodeAssert.match(result.stderr, /not version/);
   // A broken SDK host fails.
-  const host = stationPair({ extra: [] });
+  const host = connServerPair({ extra: [] });
   const work = tmp();
   NodeChildProcess.spawnSync("tar", ["-xzf", host.archive, "-C", work]);
   NodeFS.writeFileSync(NodePath.join(work, N.linuxFolder, "sdk-host/index.mjs"), "process.exit(0);\n");
   packTar(work, host.archive);
-  NodeFS.writeFileSync(NodePath.join(host.out, SN.sidecar), R.stationSidecar(R.sha256(NodeFS.readFileSync(host.archive)), SN.archive));
+  NodeFS.writeFileSync(NodePath.join(host.out, SN.sidecar), R.connServerSidecar(R.sha256(NodeFS.readFileSync(host.archive)), SN.archive));
   NodeAssert.match(verify(host.out).stderr, /did not start/);
   // The read-only checks still refuse first: a corrupted archive never runs.
   const bytes = NodeFS.readFileSync(host.archive);
@@ -887,8 +887,8 @@ test("conn-server-verify.sh: runs the extracted executable and SDK host after th
 });
 
 test("conn-server-verify.sh: refuses to run downloads while a GitHub token is set", () => {
-  const { out } = stationPair();
-  const result = NodeChildProcess.spawnSync("bash", [VERIFY, out, STATION, V], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: tmp(), GITHUB_TOKEN: "x" } });
+  const { out } = connServerPair();
+  const result = NodeChildProcess.spawnSync("bash", [VERIFY, out, CONN_SERVER_SHA, V], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: tmp(), GITHUB_TOKEN: "x" } });
   NodeAssert.equal(result.status, 1);
   NodeAssert.match(result.stderr, /token set/);
   NodeAssert.equal(NodeChildProcess.spawnSync("bash", [VERIFY, out], { encoding: "utf8" }).status, 2);

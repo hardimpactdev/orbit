@@ -2,13 +2,13 @@
 title: "annotation:create"
 sidebarTitle: "annotation:create"
 openapi: "/openapi.json POST /api/v1/annotations"
-description: "Accept a capture as a numbered Hub annotation for one thread, with its destination resolved by the Gateway."
+description: "Accept a capture as a numbered Hub annotation for one thread, with its destination resolved by the Hub."
 ---
 
-Accepts one capture for an owner thread and numbers it in its destination Project. Chrome, Commander Browser, a native app capture and a registered Conn panel send the capture with the same lookup they send to [`annotation:resolve-target`](/api/annotations/resolve-target). The Gateway resolves it again and decides the destination itself.
+Accepts one capture for an owner thread and numbers it in its destination Project. Chrome, Conn's browser, a native app capture and a registered Conn panel send the capture with the same lookup they send to [`annotation:resolve-target`](/api/annotations/resolve-target). The Hub resolves it again and decides the destination itself.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/annotations" \
+curl -s -X POST "$HUB/api/v1/annotations" \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: cap-7f3a' \
   -d '{"environment_id":"env-acme-dev","thread_id":"thread-1",
@@ -37,9 +37,9 @@ curl -s -X POST "$GATEWAY/api/v1/annotations" \
 - **Screenshot**: `screenshot` is `null` until [`annotation:screenshot:upload`](/api/annotations/screenshot-upload) stores one, then its metadata. An annotation never carries image bytes.
 - **Capture environment**: When `capture.environment_id` differs from the owner's, the caller needs the direct access edge to it too.
 - **Display binding**: `task_id` and `attempt_id` say where the annotation is shown. `attempt_id` names a Tasks conversation row and needs `task_id`. It binds only while that row exists and Tasks is enabled. A missing row is no binding, and the annotation is still accepted.
-- **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Gateway authority alone does not reach another node's threads.
+- **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Hub authority alone does not reach another node's threads.
 - **Sibling threads**: Only the owner thread's annotations are read or changed. An annotation another thread owns answers exactly as one that does not exist. No list count, claim error, replay or conflict names it.
-- **Instance callers** (planned): Annotator and Factory inside an Instance call this route through the host's Orbit-services door, and the Hub narrows them to that one Instance. `X-Orbit-Instance` without valid node proof is refused. See [Callers inside an Instance](/concepts/annotations#callers-inside-an-instance).
+- **Instance callers** (planned): Annotator and Conn Server inside an Instance call this route through the host's Orbit-services door, and the Hub narrows them to that one Instance. `X-Orbit-Instance` without valid node proof is refused. See [Callers inside an Instance](/concepts/annotations#callers-inside-an-instance).
 - **Default owner** (planned): An Instance caller may leave out `environment_id` and `thread_id`, and `capture.environment_id`. The owner is then the Instance's root task thread, the first implementer conversation of its active task. With no active task the answer is `409 annotations.owner_required`.
 - The Hub queues **delivery** to the owner thread for an Instance caller or an intake with `notify_owner: true`. See [Delivery to the owning thread](/concepts/annotations#delivery-to-the-owning-thread).
 - The answer reports **screenshot_state** as `none`, `expected`, `stored` or `missing`. An expected screenshot holds delivery until the upload succeeds or the owner [reports it missing](/api/annotations/update).

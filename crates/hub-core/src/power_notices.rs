@@ -1,4 +1,4 @@
-//! Records local idle sleeps and wakes a node reports on `<prefix>.agent.<node>.power`. The Gateway
+//! Records local idle sleeps and wakes a node reports on `<prefix>.agent.<node>.power`. The Hub
 //! follows with its record and also reconciles from the node-state watch if a notice was lost.
 //!
 //! Only the Instance's own node may report it. A notice is safe to repeat and records a wake after Conn revocation.
@@ -19,7 +19,7 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
     serve(state, requests).await
 }
 
-/// Subscribes to every node's power notices. The Gateway subscribes during boot and serves after Operation recovery.
+/// Subscribes to every node's power notices. The Hub subscribes during boot and serves after Operation recovery.
 pub async fn subscribe(state: &AppState) -> anyhow::Result<NodeRequests> {
     NodeRequests::subscribe(&state.nats, subject::power_all(&state.subject_prefix)).await
 }
@@ -292,7 +292,7 @@ mod tests {
         // A sleep notice that was delayed until after the wake cannot send the record backwards.
         assert!(answer(&state, &host, &asleep).await.ok);
         assert_eq!(idb::get(i).await.unwrap().unwrap().power, idb::power::AWAKE);
-        // The next wake may arrive before its sleep, while Gateway already records the Instance as awake.
+        // The next wake may arrive before its sleep, while Hub already records the Instance as awake.
         let delayed = serde_json::to_vec(&PowerNotice {
             instance_id: i.unsigned_abs(),
             power: PowerState::Asleep,

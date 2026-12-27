@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   %% lane GH icon=cloud pill=external tone=green
   participant T as Hints and timers<br/>webhooks · startup · refresh · tick
-  participant G as Hub<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>pr_sources · pull_requests
   participant GH as GitHub<br/>GraphQL & REST API
   Note over G,D: One source per Orbit Project<br/>project ID · installation ID · repository ID

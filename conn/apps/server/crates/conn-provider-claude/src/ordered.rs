@@ -1,20 +1,20 @@
-//! JSON text with the key order the T3 server writes.
+//! JSON text with the key order the upstream server writes.
 //!
 //! `serde_json` sorts object keys. The SDK writes our prompts, permission answers, MCP server
 //! configs and `--settings` to the CLI in the order it receives them, so the helper must get
-//! them in T3's insertion order to give the CLI the same bytes. Each known object shape has its
+//! them in upstream's insertion order to give the CLI the same bytes. Each known object shape has its
 //! order here; other keys follow in sorted order.
 
 use serde_json::Value;
 
-/// T3's key order for an object with these keys.
+/// Upstream's key order for an object with these keys.
 fn preferred(keys: &[&String]) -> &'static [&'static str] {
     let has = |k: &str| keys.iter().any(|key| key.as_str() == k);
     if has("parent_tool_use_id") {
         // SDKUserMessage (`claudeUserMessage`)
         &["type", "message", "parent_tool_use_id", "priority", "uuid"]
     } else if has("behavior") {
-        // PermissionResult as T3's canUseTool returns it.
+        // PermissionResult as upstream's canUseTool returns it.
         &[
             "behavior",
             "updatedInput",
@@ -74,7 +74,7 @@ pub fn raw(text: String) -> Value {
     Value::Object(map)
 }
 
-/// Serializes `value` with T3's key order.
+/// Serializes `value` with upstream's key order.
 pub fn to_string(value: &Value) -> String {
     let mut out = String::new();
     write(value, &mut out);
@@ -134,7 +134,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn user_messages_keep_t3_order() {
+    fn user_messages_keep_upstream_order() {
         let message = json!({
             "uuid": "u",
             "type": "user",

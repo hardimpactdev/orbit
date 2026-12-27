@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 pub mod approved;
+pub mod github;
 pub mod provider;
 
 /// The machine recipe embedded in builds.

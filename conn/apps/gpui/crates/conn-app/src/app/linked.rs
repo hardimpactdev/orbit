@@ -2,12 +2,12 @@
 //!
 //! Conn keeps one connection per registered Orbit server (Nodes are paired automatically, an
 //! Instance's server once the user connected it) and merges their shells into one sidebar.
-//! `ConnApp` does the same beside its primary connection: [`plan_linked_environments`] picks the
+//! `ConnMacApp` does the same beside its primary connection: [`plan_linked_environments`] picks the
 //! servers, [`EnvironmentSet`] connects them, and every environment's shell is merged into
-//! `ConnApp::shell` (`conn_state::environments`). A thread remembers its environment, so opening
+//! `ConnMacApp::shell` (`conn_state::environments`). A thread remembers its environment, so opening
 //! it subscribes on that environment's connection and its chat sends there too.
 //!
-//! Decided by Nick on 2026-11-23 ("same state in Conn GPUI as in the current Conn"); see
+//! Decided by Nick on 2026-11-23 ("same state in Conn for Mac as in the current Conn"); see
 //! `docs/scope.md`, section "Linked environments".
 
 use std::collections::{HashMap, HashSet};
@@ -28,7 +28,7 @@ use conn_state::ShellChange;
 use conn_state::environments::{LinkedShellSnapshot, LinkedShells, Origins};
 use gpui_kit::Context;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use crate::panels::terminal_target::{SessionKey, TerminalFolder, TerminalTarget, runs_on_server};
 
 /// How often a linked shell is written at most: the file is megabytes.
@@ -238,7 +238,7 @@ pub(super) struct LinkedEnvironments {
     pub(super) settings: LinkedEnvironmentSettings,
     /// Connection state of each held environment, for Settings.
     pub(super) statuses: HashMap<String, ConnectionStatus>,
-    /// When each known server was first missing from the Gateway's list (`GONE_CONFIRM_MS`).
+    /// When each known server was first missing from the Hub's list (`GONE_CONFIRM_MS`).
     missing_since_ms: HashMap<String, i64>,
     /// Environments whose live shell changed since it was last saved.
     dirty: HashSet<String>,
@@ -269,7 +269,7 @@ pub(super) struct LinkedEnvironments {
     pending_child_gen: u64,
     /// The Orbit targets background work needs now: a remote subagent of an unsettled thread
     /// still at work there, or an unsettled thread of the user's there. With the pending click
-    /// and the thread in view it is the planner's `demand` ([`ConnApp::linked_demand`]).
+    /// and the thread in view it is the planner's `demand` ([`ConnMacApp::linked_demand`]).
     work_demand: HashSet<String>,
     /// The subagent the user last opened from its parent, and when (`CONN_GPUI_PERF_LOG`): the
     /// log times its connection, first message and live stream from that click.
@@ -296,14 +296,14 @@ pub(super) struct LinkedEnvironments {
     /// How linked event batches caught up, for tests.
     batches: LinkedBatchCounts,
     /// What the thread link directory was last scanned from; `None` marks it stale
-    /// ([`ConnApp::thread_directory_stale`]).
+    /// ([`ConnMacApp::thread_directory_stale`]).
     directory: Option<DirectoryKey>,
     /// How often the thread link directory was scanned, for tests.
     directory_scans: u64,
     /// Counts the [`EnvironmentSet`]s made, so a pump of a replaced set stops.
     set_epoch: u64,
     /// While a new primary connection's shell has not synchronized, the linked environments no
-    /// one looks at wait ([`ConnApp::hold_background_linked`]): the hold's number, `None` once
+    /// one looks at wait ([`ConnMacApp::hold_background_linked`]): the hold's number, `None` once
     /// released.
     background_hold: Option<u64>,
     /// Counts the holds, so a timer releases only its own.
@@ -551,7 +551,7 @@ impl LinkedEnvironments {
     }
 }
 
-/// The fleet's primary agent Node, as [`ConnApp::agent_node`] finds it.
+/// The fleet's primary agent Node, as [`ConnMacApp::agent_node`] finds it.
 pub(super) enum AgentNode {
     /// No Node is the fleet's primary agent (or Orbit is off).
     Unknown,
@@ -563,7 +563,7 @@ pub(super) enum AgentNode {
     Unavailable(String),
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// The id of the environment the primary connection talks to: the Orbit server it was paired
     /// as, else the fleet entry at its address, else its address.
     pub(super) fn primary_environment_id(&self) -> String {
@@ -779,7 +779,7 @@ impl ConnApp {
             self.linked.child_first_logged = false;
         }
         // Name the environment by its Orbit target id, whichever id the receipt carries: the
-        // Gateway's environment id, or the id the child's own server reports for itself.
+        // Hub's environment id, or the id the child's own server reports for itself.
         let environment = match self.link_environment(environment) {
             super::thread_links::LinkEnvironment::Target(target) => target,
             super::thread_links::LinkEnvironment::Primary => primary.clone(),
@@ -905,7 +905,7 @@ impl ConnApp {
     /// must not reach `environment` now, or `None` when it may: the primary, a connected
     /// environment and an awake Orbit target pass. An Instance Orbit lists asleep, and an
     /// environment a complete Orbit inventory no longer lists, are refused with words that say
-    /// so: such an open never wakes the Instance and never contacts the gone Station.
+    /// so: such an open never wakes the Instance and never contacts the gone Conn Server.
     pub(super) fn passive_link_blocked(&self, environment: &str) -> Option<String> {
         if environment == self.primary_environment_id()
             || self.linked_connection(environment).is_some()
@@ -1476,38 +1476,17 @@ impl ConnApp {
         }
     }
 
-    /// Ready host Macs and VMs come from the Hub registry and inventory.
-    fn screen_candidates(&mut self) -> Vec<conn_panel_device::ScreenTarget> {
-        use conn_panel_device::{ScreenCandidate, ScreenTarget};
-
+    /// The Hub's nodes and ready VMs, as Devices shows them. Neither needs a connected server.
+    fn device_fleet(&mut self) -> conn_panel_device::DeviceFleet {
         let current = self
             .context_environment()
             .unwrap_or_else(|| self.primary_environment_id());
-        let mut candidates = Vec::new();
-        if !(self.orbit.fleet.registry_nodes.is_empty() && self.orbit.fleet.inventory.is_empty())
-            && let Some(hub) = self.orbit.fleet_client()
-        {
-            let local_node = self
-                .orbit
-                .node
-                .as_ref()
-                .map(|node| node.name.as_str())
-                .or(self.orbit.fleet.local_node_name.as_deref());
-            let current_node = self
-                .orbit
-                .fleet
-                .nodes
-                .iter()
-                .find(|target| target.server_id == current)
-                .and_then(|target| target.node_name());
-            candidates.extend(self.orbit.fleet.registry_nodes.iter().filter_map(|node| {
-                if local_node.is_some_and(|name| name.eq_ignore_ascii_case(&node.name)) {
-                    return None;
-                }
-                ScreenTarget::hub_host(node, current_node, &hub, crate::live::RT.handle())
-            }));
-            candidates.extend(self.orbit.fleet.screen_discovery_instances().map(|vm| {
-                ScreenTarget::Instance(ScreenCandidate {
+        let hub = self.orbit.fleet_client();
+        let fleet = &self.orbit.fleet;
+        let vms = hub.iter().flat_map(|hub| {
+            fleet
+                .screen_discovery_instances()
+                .map(|vm| conn_panel_device::ScreenCandidate {
                     label: vm.name.clone(),
                     host: vm.node_name.clone(),
                     current: vm.environment_id.as_deref() == Some(current.as_str()),
@@ -1515,16 +1494,33 @@ impl ConnApp {
                     hub: hub.clone(),
                     runtime: crate::live::RT.handle().clone(),
                 })
-            }));
+        });
+        conn_panel_device::DeviceFleet {
+            // The registry lists at least the Hub's own node, so an empty one was not read yet.
+            nodes: (!fleet.registry_nodes.is_empty()).then(|| fleet.registry_nodes.clone()),
+            read: self.orbit.fleet_reads,
+            vms: vms.collect(),
+            local_node: self
+                .orbit
+                .node
+                .as_ref()
+                .map(|node| node.name.clone())
+                .or_else(|| fleet.local_node_name.clone()),
+            current_node: fleet
+                .nodes
+                .iter()
+                .find(|target| target.server_id == current)
+                .and_then(|target| target.node_name())
+                .map(str::to_owned),
+            hub: hub.clone(),
         }
-        candidates
     }
 
-    /// Hands [`Self::screen_candidates`] to the right panel.
-    pub(super) fn sync_screen_candidates(&mut self, cx: &mut Context<'_, Self>) {
-        let candidates = self.screen_candidates();
+    /// Hands [`Self::device_fleet`] to the right panel.
+    pub(super) fn sync_device_fleet(&mut self, cx: &mut Context<'_, Self>) {
+        let fleet = self.device_fleet();
         self.right_panel
-            .update(cx, |panel, cx| panel.set_screen_candidates(candidates, cx));
+            .update(cx, |panel, cx| panel.set_device_fleet(fleet, cx));
     }
 
     /// Points the chat and the right panel at the connection of what is open, when that moved to
@@ -1548,7 +1544,7 @@ impl ConnApp {
         });
         self.right_panel
             .update(cx, |panel, cx| panel.set_connection(Some(connection), cx));
-        self.sync_screen_candidates(cx);
+        self.sync_device_fleet(cx);
     }
 
     /// Merges the linked environments' shells into `self.shell` again. Call after the primary
@@ -1921,7 +1917,7 @@ impl ConnApp {
             .map(|environment| environment.id)
             .collect();
         // A switched-off environment stays listed to be switched back on; so does a paired one
-        // the Gateway still lists that has no threads yet.
+        // the Hub still lists that has no threads yet.
         for id in self
             .linked
             .settings
@@ -2220,6 +2216,7 @@ impl ConnApp {
     #[cfg(test)]
     pub(crate) fn set_fleet_for_test(&mut self, fleet: conn_desktop::orbit::OrbitFleet) {
         self.orbit.fleet = fleet;
+        self.orbit.fleet_reads += 1;
     }
 
     /// Test helper: the saved Orbit session IDs.
@@ -2672,7 +2669,7 @@ impl ConnApp {
             self.sync_chat(cx);
             cx.notify();
         }
-        self.sync_screen_candidates(cx);
+        self.sync_device_fleet(cx);
     }
 
     /// Reconnects the saved environments the plan names. Each opens only once the Hub confirms
@@ -3078,7 +3075,7 @@ impl ConnApp {
 
     fn can_pair_linked(&self, environment_id: &str) -> bool {
         #[cfg(test)]
-        if crate::orbit_sync::held_session_gateway::has_script(environment_id) {
+        if crate::orbit_sync::held_session_hub::has_script(environment_id) {
             return true;
         }
         let _ = environment_id;
@@ -3916,7 +3913,7 @@ mod tests {
                 app.linked.store = Some(store.clone());
                 app.linked.shells.ensure("mini", "mini");
                 app.linked.shells.restore("mini", shell_with_a_thread());
-                let writes = |app: &mut ConnApp, flush: bool| {
+                let writes = |app: &mut ConnMacApp, flush: bool| {
                     app.linked.dirty.insert("mini".to_owned());
                     app.take_linked_shell_writes(flush).len()
                 };

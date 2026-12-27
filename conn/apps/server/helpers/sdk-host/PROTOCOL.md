@@ -19,7 +19,7 @@ host's `request` (a callback the SDK made) gets a `response`.
 | `call`     | `sessionId`, `id`, `method`, `args`                                | A session method. `claude`: `interrupt`, `setModel`, `setPermissionMode`, `applyFlagSettings`, `setMcpServers`, `reconnectMcpServer`, `stopTask`, `backgroundTasks`, `initializationResult`, `mcpServerStatus`. |
 | `response` | `sessionId`, `id`, `value` or `error`                              | Answers a host `request`.                                                                                   |
 | `close`    | `sessionId`                                                        | Closes the session (`claude`: ends the prompt stream, `Query.close()`). An `end` follows.                  |
-| `abort`    | `sessionId`                                                        | Gives up a session whose open the server interrupted (a Stop during a cold start). `claude`: T3's teardown of an interrupted `openQuery`: ends the prompt stream, SIGKILLs the CLI's wrapper (its exit kills the CLI's group), waits up to 10 s for the exit, then disposes the query. A driver without `abort` closes. An `end` follows. |
+| `abort`    | `sessionId`                                                        | Gives up a session whose open the server interrupted (a Stop during a cold start). `claude`: upstream's teardown of an interrupted `openQuery`: ends the prompt stream, SIGKILLs the CLI's wrapper (its exit kills the CLI's group), waits up to 10 s for the exit, then disposes the query. A driver without `abort` closes. An `end` follows. |
 | `fn`       | `driver`, `instanceId`, `id`, `name`, `args`, driver extras        | A call with no session. `claude`: `forkSession`, `getSessionMessages`, `getSubagentMessages`, `resolveSettings`, `probeCapabilities` (below); extra `configDir` runs it with that `CLAUDE_CONFIG_DIR` (such calls run one at a time). |
 | `shutdown` |                                                                    | Closes every session and exits once they ended (at most 15 s). EOF on stdin, SIGTERM and SIGINT do the same. |
 
@@ -50,17 +50,17 @@ Write `drivers/<name>.mjs` exporting `createDriver({describeError})`, which retu
 ## What the `claude` driver adds to `options`
 
 - `canUseTool`, `onElicitation`, `onUserDialog`: forwarded to the server as `request`.
-- `hooks.Stop` answering `{}`, when `stopHook` is `true` (T3's `onStop` for a thread without an
+- `hooks.Stop` answering `{}`, when `stopHook` is `true` (upstream's `onStop` for a thread without an
   active Claude goal; the Conn Server tracks no goals).
 
-The `claude` driver's `call` also takes `renameSession` (`[title]`): T3's `rename_session`
+The `claude` driver's `call` also takes `renameSession` (`[title]`): upstream's `rename_session`
 control request (`source: "host"`), sent through the Query's `request`.
-- `spawnClaudeCodeProcess`, unless `wrap` is `false`: the T3 server's spawn. The CLI runs as
+- `spawnClaudeCodeProcess`, unless `wrap` is `false`: the upstream server's spawn. The CLI runs as
   `/bin/sh -c <watch script> t3-claude <claude> <args...>` in its own process group, with a
   fourth pipe (fd 3) that only the host holds: when it closes (also when the host dies), the
   watcher sends SIGTERM to the group and SIGKILL 5 s later. When the CLI exits, its group gets
   SIGKILL. While the CLI runs, its process tree is recorded every second, and what is still
-  alive after it exits is killed (T3's descendant tracker).
+  alive after it exits is killed (upstream's descendant tracker).
 
 ## Bounds and failure rules
 
@@ -78,9 +78,9 @@ control request (`source: "host"`), sent through the Query's `request`.
 
 ## `probeCapabilities` (`claude`)
 
-T3's `probeClaudeCapabilities`. `args`: `[options, extra]`. `options` is T3's
+Upstream's `probeClaudeCapabilities`. `args`: `[options, extra]`. `options` is upstream's
 `buildClaudeCapabilitiesProbeQueryOptions` as JSON; `extra` holds `includeStatus`,
-`unsetEnv` (variables T3 sets to undefined), `timeoutMs` (initialization), `graceMs` (gateway
+`unsetEnv` (variables upstream sets to undefined), `timeoutMs` (initialization), `graceMs` (gateway
 model discovery) and `spawnThroughEnv` (Linux: `env -C` enters the cwd). The SDK starts the CLI
 with a prompt that never yields, so the CLI initializes and no request reaches the API. The
 reply holds `account` (only `email`, `subscriptionType`, `tokenSource`, `apiKeySource`,

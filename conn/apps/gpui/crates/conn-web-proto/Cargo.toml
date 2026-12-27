@@ -1,6 +1,6 @@
 [package]
 name = "conn-web-proto"
-description = "Desktop-private wire protocol between Commander (conn-app) and the persistent CEF host."
+description = "Desktop-private wire protocol between Conn (conn-app) and the persistent CEF host."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,4 +1,4 @@
-//! Composer uploads, as T3's `attachmentUploads.ts`: a file starts uploading as soon as it is
+//! Composer uploads, as upstream's `attachmentUploads.ts`: a file starts uploading as soon as it is
 //! attached and waits on the server as a pending upload; a send only claims it. Images are
 //! re-encoded first ([`prepare`]) so they carry no more pixels than a provider reads.
 

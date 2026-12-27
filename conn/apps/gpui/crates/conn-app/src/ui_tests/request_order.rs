@@ -9,7 +9,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 use super::{kitchen_sink_shell, kitchen_sink_thread, mount_app, press};
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 
 const THREAD: &str = "thread-selected";
 const APPROVAL_ENTRY: &str = "approval-1";
@@ -68,7 +68,7 @@ fn resolve_approval(thread: &mut ThreadState) {
     thread.pending_requests.remove(APPROVAL_REQUEST);
 }
 
-fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
+fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| app.update(cx, |app, cx| app.set_shell(kitchen_sink_shell(), cx)));
     (window, app)
@@ -76,7 +76,7 @@ fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
 
 /// Shows `thread` as the server's next update of the open thread: a new revision, as every
 /// change of its requests brings.
-fn show(cx: &mut TestAppContext, app: &Entity<ConnApp>, mut thread: ThreadState) {
+fn show(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, mut thread: ThreadState) {
     static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     thread.revision = REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     cx.update(|cx| {
@@ -88,7 +88,11 @@ fn show(cx: &mut TestAppContext, app: &Entity<ConnApp>, mut thread: ThreadState)
 }
 
 /// The stack, top first, and which panel the window shows on top.
-fn stack(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>) -> Vec<String> {
+fn stack(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<ConnMacApp>,
+) -> Vec<String> {
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
     let order = cx.read(|cx| chat.read(cx).request_stack_order_for_test());
     let _ = cx.update_window(window, |_, window, cx| {
@@ -124,13 +128,13 @@ fn approval_then_question() -> Vec<String> {
     ]
 }
 
-fn composer_text(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> String {
+fn composer_text(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> String {
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
     let composer = cx.read(|cx| chat.read(cx).composer_for_test());
     cx.read(|cx| composer.read(cx).draft_text_for_test(cx))
 }
 
-fn add_child_approval(cx: &mut TestAppContext, app: &Entity<ConnApp>) {
+fn add_child_approval(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) {
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
     cx.update(|cx| {
         chat.update(cx, |chat, cx| {

@@ -1,4 +1,4 @@
-//! Inline Vault login suggestions in the Browser panel (port of T3's
+//! Inline Vault login suggestions in the Browser panel (port of upstream's
 //! `CredentialInlineSuggestions.tsx` and `credentialInline.ts`), drawn like the picker of Vault's
 //! Chrome extension (`ChromeExtension/picker.html`, `picker.js`, `inline.js`).
 //!
@@ -152,7 +152,7 @@ pub(super) struct PageFields {
 }
 
 impl PageFields {
-    /// The fields one pick fills, from what the page shows (T3's `fieldsToFill`).
+    /// The fields one pick fills, from what the page shows (upstream's `fieldsToFill`).
     pub(super) fn fields_to_fill(self) -> Vec<VaultLoginField> {
         if self.password {
             if self.username {
@@ -402,7 +402,7 @@ pub(super) enum KeyOutcome {
     Handled,
     /// Enter on a row. The picker took the key.
     Run(RowAction),
-    /// Escape closed the picker. The page still gets the key, as in T3.
+    /// Escape closed the picker. The page still gets the key, as in upstream.
     Dismissed,
 }
 
@@ -564,7 +564,7 @@ impl InlineLogins {
         self.generation += 1;
     }
 
-    /// Starts a lookup unless one is running (T3 skips a refresh while Vault is busy; an unlock
+    /// Starts a lookup unless one is running (upstream skips a refresh while Vault is busy; an unlock
     /// goes ahead anyway). Returns the lookup's generation.
     pub(super) fn begin_lookup(&mut self, allow_unlock: bool) -> Option<u64> {
         if self.loading && !allow_unlock {

@@ -259,11 +259,11 @@ async fn another_provider_threads_roster_wakes_nothing() {
     }
 }
 
-/// Claude's scheduled wakeup (a `/loop` timer) died with the CLI: as in T3
+/// Claude's scheduled wakeup (a `/loop` timer) died with the CLI: as in upstream
 /// (`cancelledRosterTaskWork`, `isAwaitedWork`), it is awaited work, so the thread wakes, and
 /// the note names it. It wakes as any other task does, so the start-wide cap covers it.
 #[tokio::test(flavor = "current_thread")]
-async fn a_scheduled_wakeup_wakes_its_thread_as_t3_does() {
+async fn a_scheduled_wakeup_wakes_its_thread_as_upstream_does() {
     let db = TempDb::new("restart-scheduled-wakeup");
     {
         let (engine, _) = end_turn_with_background_task(&db, false).await;

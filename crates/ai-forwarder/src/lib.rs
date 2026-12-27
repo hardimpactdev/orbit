@@ -1,8 +1,9 @@
-//! Bridge-side model and annotation forwarding, and a node's local state for it. Model requests go from the node straight
-//! to the AI router; annotation requests go to the Hub.
+//! Bridge-side model, annotation and device forwarding, and a node's local state for it. Model requests go from the node
+//! straight to the AI router; annotation and device requests go to the Hub.
 
 mod access;
 mod credential;
+mod devices;
 mod files;
 mod http;
 mod watch;

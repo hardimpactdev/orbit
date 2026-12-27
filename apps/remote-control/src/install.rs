@@ -95,7 +95,7 @@ fn installed_config(agent: &Path) -> Result<Option<PathBuf>, String> {
 }
 
 /// [`install`] for either mode. `config` is the value of [`CONFIG_PATH_ENV`], which the installed service gets
-/// too. Without it, the path an earlier install chose stays: the Technician installs updates without it.
+/// too. Without it, the path an earlier install chose stays: the Orbit Agent installs updates without it.
 ///
 /// # Errors
 /// What failed, in a sentence.
@@ -380,7 +380,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn host_install_keeps_factory_and_pins_both_socket_paths() {
+    fn host_install_keeps_tasks_and_pins_both_socket_paths() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let agents = home.join("Library/LaunchAgents");
@@ -485,7 +485,7 @@ pub(crate) mod tests {
         assert!(enabled(&custom));
         assert!(!standard.screen.exists());
 
-        // The Technician's update has no such variable. The paused switch stays the one in use.
+        // The Orbit Agent's update has no such variable. The paused switch stays the one in use.
         std::fs::write(&custom, r#"{"enabled":false}"#).unwrap();
         for unset in [None, Some(Path::new(""))] {
             assert_eq!(install(unset).unwrap().screen, custom);

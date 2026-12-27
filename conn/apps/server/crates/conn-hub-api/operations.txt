@@ -1,9 +1,9 @@
-# The Gateway operations Conn calls or called (nckrtl/conn#227, "Scope filter"), by operationId.
+# The Hub operations Conn calls or called (nckrtl/conn#227, "Scope filter"), by operationId.
 # The generator writes types and ops only for the plain ids, so a change to a route Conn does not
 # use never breaks Conn's build. One id per line; `#` starts a comment.
 #
 # `contract <id>` names an operation Conn reads with its Rust definition in
-# contracts/hub-shared-operations (orbit-hub-shared-operations), the one the Gateway answers from and
+# contracts/hub-shared-operations (orbit-hub-shared-operations), the one the Hub answers from and
 # exports to docs/openapi.json. Nothing is generated for it. The generator fails when the
 # document does not serve it at the definition's method and path, and tests/contract.rs checks
 # the published statuses and shapes against the definition.
@@ -57,9 +57,9 @@ unsupported conn-managed-realtime   # RETIRED: conn-server no longer calls it; m
 unsupported conn-thread-record      # RETIRED: conn-server no longer calls it; thread title uploads were removed in 2D-7
 
 # Not served by docs/openapi.json. No Conn code calls these (the conn-orbit allowlist refuses them):
-unsupported conn-environment-cleanup      # no caller; Gateway-side session cleanup
+unsupported conn-environment-cleanup      # no caller; Hub-side session cleanup
 unsupported conn-environment-list         # no caller; Conn lists environments with node-list and instance-list
-unsupported conn-environment-renew        # no caller; Gateway-side session renewal
+unsupported conn-environment-renew        # no caller; Hub-side session renewal
 unsupported conn-instance-create          # no caller; conn-orbit creates clones with core POST /api/v1/instances
 unsupported conn-instance-destroy         # no caller
 unsupported conn-instance-name-check      # no caller; conn-orbit only names it in doc comments

@@ -285,7 +285,7 @@ async fn lease_with_config(
 mod tests {
     use axum::{Router, http::Method, routing::get};
     use laravel::Application;
-    use orbit_hub_test_support::GatewayRequests;
+    use orbit_hub_test_support::HubRequests;
     use serde_json::{Value, json};
 
     use crate::github::oidc::test_helpers::{jwks_json_for_key, sign_oidc_jwt, test_rsa_key};

@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane M icon=server pill=members tone=amber
   %% lane V icon=server pill=dns tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant R as Router<br/>orbit-agent · Caddy
   participant M as Members<br/>orbit-agent · Caddy
   participant V as VPN hub<br/>private DNS
@@ -18,7 +18,7 @@ sequenceDiagram
   %%> - MCP: `tools/call cluster-mode-set`
   Note over GW: Authenticate and check the explicit mode<br/>active Cluster · settled routing · members online
   %%> Requirements:
-  %%> - WireGuard peer identity and Gateway access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409` on mismatch)
+  %%> - WireGuard peer identity and Hub access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409` on mismatch)
   %%> - `mode` is `router` or `direct`; `router` names the Router and `direct` takes none (`422 validation.failed`)
   %%> - the Cluster exists (`404 not_found`) and is active (`409 cluster.inactive`)
   %%> - `direct`: the Cluster has no TLD, a catch-all no single member owns (`409 cluster.direct_tld_ambiguous`), and every member is online (`409 node.unreachable`)
@@ -36,11 +36,11 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     alt router to direct
       GW->>M: Capability probe on every member<br/>cluster.router_probe · direct_client_policy
-      alt a Technician lacks the capability
+      alt an Orbit Agent lacks the capability
         M--xGW: no direct_client_policy
         Note over GW: Refuse by capability<br/>nothing changed · failed
         %%> Failure:
-        %%> - fails with `cluster.direct_capability_missing` before any member changes; a Technician is judged by its reported capability, never its version
+        %%> - fails with `cluster.direct_capability_missing` before any member changes; an Orbit Agent is judged by its reported capability, never its version
       else every member is capable
         Note over GW: Record staging<br/>Router mode and DNS stay selected
         GW->>M: Stage a deny-all direct policy<br/>cluster.caddy_configure · Router still allowed

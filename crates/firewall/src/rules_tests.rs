@@ -1,5 +1,5 @@
-// The order and render cases are ported from the old Rust Gateway's firewall_policy_tests.rs; the admission cases follow
-// the PHP Gateway's rule identity checks (ADR 0245).
+// The order and render cases are ported from the old Rust Hub's firewall_policy_tests.rs; the admission cases follow
+// the PHP Hub's rule identity checks (ADR 0245).
 
 use serde_json::json;
 

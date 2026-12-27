@@ -1,6 +1,6 @@
 //! The GitHub App family against recorded GitHub answers (laravel-rust's HTTP fake): no request leaves the test.
 
-use crate::api::tests::GatewayRequests;
+use crate::api::tests::HubRequests;
 use axum::http::{Method, StatusCode};
 use chrono::{TimeDelta, Utc};
 use hmac::{Hmac, Mac};
@@ -161,7 +161,7 @@ async fn install_registers_the_webhook_manifest_through_the_callback(app: Applic
     let wrong = s.app.get("/api/v1/github/app/register?state=nope").await;
     assert_eq!(wrong.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    // GitHub redirects back with a one-time code; the Gateway exchanges it once.
+    // GitHub redirects back with a one-time code; the Hub exchanges it once.
     let http = client::fake()
         .with(
             "api.github.com/app-manifests/code-1/conversions",

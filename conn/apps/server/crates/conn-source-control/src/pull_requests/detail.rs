@@ -80,7 +80,7 @@ impl Client {
             }
         }
         detail["reviewers"] = json!(reviewers);
-        // Only when the host has them (`mergeCommitSha`, `mergedBy` in T3's detail).
+        // Only when the host has them (`mergeCommitSha`, `mergedBy` in upstream's detail).
         if let Some(sha) = trimmed(raw.pointer("/mergeCommit/oid")).as_str() {
             detail["mergeCommitSha"] = json!(sha);
         }

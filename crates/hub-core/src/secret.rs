@@ -1,4 +1,4 @@
-//! Random credentials the Gateway generates (Orbit's `Str::random`).
+//! Random credentials the Hub generates (Orbit's `Str::random`).
 
 use std::io::Read;
 

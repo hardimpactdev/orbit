@@ -1,6 +1,6 @@
 //! Tunnel admission for macOS private Conn routes.
 //!
-//! A route listens on the Gateway's trusted private IPv4 `conn.listen` only when that address is
+//! A route listens on the Hub's trusted private IPv4 `conn.listen` only when that address is
 //! proven to belong to the Orbit tunnel:
 //! - When the agent's own managed WireGuard tunnel runs (`managed_interface()` returns `Some`),
 //!   `conn.listen` must be uniquely held by that exact up interface. A mismatch never falls through
@@ -1643,7 +1643,7 @@ destination: {target}
         let err = make(probe).check(listen).unwrap_err();
         assert!(err.starts_with("conn.listen_unavailable"), "{err}");
 
-        // 10. Kernel route toward Orbit Gateway exits via a different interface (`en0`).
+        // 10. Kernel route toward Orbit Hub exits via a different interface (`en0`).
         let probe = Arc::new(FakeProbe::healthy(listen, "utun4", control));
         probe.state.lock().unwrap().routes.insert(
             IpAddr::V4(control),
@@ -1652,7 +1652,7 @@ destination: {target}
         let err = make(probe).check(listen).unwrap_err();
         assert!(err.starts_with("conn.listen_unsafe"), "{err}");
 
-        // 11. Kernel route toward Orbit Gateway is REJECT / BLACKHOLE.
+        // 11. Kernel route toward Orbit Hub is REJECT / BLACKHOLE.
         let probe = Arc::new(FakeProbe::healthy(listen, "utun4", control));
         probe.state.lock().unwrap().routes.insert(
             IpAddr::V4(control),

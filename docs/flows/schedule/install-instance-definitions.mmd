@@ -4,7 +4,7 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as Instance container<br/>systemd · /etc/orbit/schedules
   Note over GW: Record Project schedules for Instance<br/>environments includes development

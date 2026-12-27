@@ -264,7 +264,7 @@ async fn settle_a_while(fake: &Fake) {
     }
 }
 
-/// A repeated merged delivery (as the merge queue's tick sends it too) and Gateway start, for task `group`.
+/// A repeated merged delivery (as the merge queue's tick sends it too) and Hub start, for task `group`.
 async fn merged_again(fake: &Fake, group: &Row) {
     crate::merged::PullRequests
         .merged(

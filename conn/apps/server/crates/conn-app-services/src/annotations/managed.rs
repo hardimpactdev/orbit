@@ -1,4 +1,4 @@
-//! Annotations that another store owns: the Orbit Hub, for the Orbit Project this Station's
+//! Annotations that another store owns: the Orbit Hub, for the Orbit Project this Conn Server's
 //! Instance serves (8D-1a Pt2c-i). [`Annotations`](super::Annotations) asks the
 //! [`ManagedAnnotations`] hook first. When it names a [`ManagedScope`], every read and change
 //! of that project goes to the hook only. A failed hook call fails the call: nothing falls
@@ -51,7 +51,7 @@ impl StagedAnnotation {
 /// A project whose annotations the hook owns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManagedScope {
-    /// The Station project id (`project:<hash>` or a project row's id).
+    /// The Conn Server project id (`project:<hash>` or a project row's id).
     pub project_id: String,
     /// The Orbit Project id from `/etc/orbit/instance`.
     pub orbit_project_id: i64,
@@ -59,7 +59,7 @@ pub struct ManagedScope {
 
 /// The store that owns a managed project's annotations. Each record it answers has the shape
 /// of a local one (`id`, `comment`, `projectId`, `number`, `revision`, `status`, ...), with
-/// the Station project id as `projectId`.
+/// the Conn Server project id as `projectId`.
 pub trait ManagedAnnotations: Send + Sync + std::fmt::Debug {
     /// `Some` when this store owns `project_id`'s annotations, `None` when they stay local.
     /// An error fails the call: a project that might be managed is never served locally.
@@ -137,7 +137,7 @@ pub trait ManagedAnnotations: Send + Sync + std::fmt::Debug {
     ) -> BoxFuture<'_, Result<Vec<String>, AnnotationError>>;
 }
 
-/// The folder a project works in, for deciding whether it is the checkout this Station serves.
+/// The folder a project works in, for deciding whether it is the checkout this Conn Server serves.
 pub trait ProjectRoots: Send + Sync + std::fmt::Debug {
     fn root(&self, project_id: String) -> BoxFuture<'_, Result<Option<PathBuf>, String>>;
 }

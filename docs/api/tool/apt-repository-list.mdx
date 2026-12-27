@@ -5,10 +5,10 @@ openapi: "/openapi.json GET /api/v1/apt-repositories"
 description: "List the signed apt repositories recorded for a node."
 ---
 
-Use `tool:apt-repository-list` to see the signed [apt repositories](/concepts/tools#apt-repositories) Orbit manages on one node, with their status and how many Tools use each. It reads only the Gateway's records. A repository's login is never shown.
+Use `tool:apt-repository-list` to see the signed [apt repositories](/concepts/tools#apt-repositories) Orbit manages on one node, with their status and how many Tools use each. It reads only the Hub's records. A repository's login is never shown.
 
 ```sh
-curl "https://gateway.example/api/v1/apt-repositories?node=web-1"
+curl "https://hub.example/api/v1/apt-repositories?node=web-1"
 ```
 
 ## Query parameters

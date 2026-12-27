@@ -291,7 +291,7 @@ enum PendingKind {
     },
     UserInput {
         /// (the id the client sees, Codex's own id), in question order. The client sees the
-        /// trimmed id, or `question-<n>` for an empty one (`nativeQuestionIds` in T3).
+        /// trimmed id, or `question-<n>` for an empty one (`nativeQuestionIds` in upstream).
         question_ids: Vec<(String, String)>,
     },
 }
@@ -351,7 +351,7 @@ pub struct Mapper<E: Env> {
     /// (`TerminalCause::SessionClosed`).
     closing: bool,
     /// Background processes of turns a Stop was settling when they ended, by native turn, oldest
-    /// first; at most [`STOP_PROCESS_TURNS_KEPT`]. The Stop terminates them (T3 reads
+    /// first; at most [`STOP_PROCESS_TURNS_KEPT`]. The Stop terminates them (upstream reads
     /// `runningCommandItemsByTurn` when it settles the lineage).
     stop_processes: VecDeque<(String, Vec<String>)>,
     goals: goals::Goals,
@@ -1874,7 +1874,7 @@ impl<E: Env> Mapper<E> {
         let now = self.env.now();
         let (ordinal, started_at) = turn.position(&native_item, now.clone());
         let node_id = ids::node_from_item(DRIVER, &native_item);
-        // Each update is a complete snapshot and nothing later completes it (T3 #22617).
+        // Each update is a complete snapshot and nothing later completes it (upstream #22617).
         let node = node_json(
             turn,
             &node_id,
@@ -2168,7 +2168,7 @@ impl<E: Env> Mapper<E> {
         ));
     }
 
-    /// `hook/completed` on the turn and thread it names (T3's `hook/completed` handler): its
+    /// `hook/completed` on the turn and thread it names (upstream's `hook/completed` handler): its
     /// warning entries become a `system_notice` item, and when it stopped the turn its stop
     /// entries become the turn's reason.
     fn hook_completed(&mut self, p: &Value, out: &mut Vec<Out>) {
@@ -2473,7 +2473,7 @@ impl<E: Env> Mapper<E> {
             if self.closing {
                 terminal["cause"] = json!("sessionClosed");
             }
-            // T3's failed terminal carries no reason.
+            // Upstream's failed terminal carries no reason.
             if terminal_status != "failed"
                 && let Some(reason) = &turn.hook_stop_reason
             {
@@ -2750,7 +2750,7 @@ impl<E: Env> Mapper<E> {
                 | "applyPatchApproval"
                 | "mcpServer/elicitation/request"
         );
-        // T3 cancels at once an elicitation an approval cannot answer (a URL, or a form with
+        // Upstream cancels at once an elicitation an approval cannot answer (a URL, or a form with
         // required fields it cannot fill), and one with no active turn. In full access it
         // accepts the rest without asking.
         if method == "mcpServer/elicitation/request" {
@@ -2811,7 +2811,7 @@ impl<E: Env> Mapper<E> {
                 )
             }
             "item/commandExecution/requestApproval" => {
-                // T3's Full access policy is granular, under which Codex still asks before
+                // Upstream's Full access policy is granular, under which Codex still asks before
                 // commands it deems dangerous. Managed-network asks enforce the user's allowlist,
                 // so they still ask.
                 if self
@@ -3052,7 +3052,7 @@ impl<E: Env> Mapper<E> {
                 let answers = to_json(answers);
                 let mut map = Map::new();
                 for (id, value) in answers.as_object().into_iter().flatten() {
-                    // The last question with that shown id wins, as in T3's `new Map(...)`.
+                    // The last question with that shown id wins, as in upstream's `new Map(...)`.
                     let native = question_ids
                         .iter()
                         .rev()

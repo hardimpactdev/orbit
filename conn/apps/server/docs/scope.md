@@ -1,6 +1,6 @@
 # Conn Server scope
 
-`apps/server` is the Conn Server: our own Rust server behind the T3 client contract. It
+`apps/server` is the Conn Server: our own Rust server behind the upstream client contract. It
 came in with its history from `hardimpactdev/conn-server` on 2026-11-15. Its own `AGENTS.md`
 and `README.md` apply there. See [upkeep.md](upkeep.md) for native checks.
 
@@ -8,10 +8,10 @@ and `README.md` apply there. See [upkeep.md](upkeep.md) for native checks.
 
 Conn's GUI targets macOS and iOS only. The Conn Server runs on Linux in Orbit containers
 (macOS later). Windows, Android and the Linux desktop app are out of scope, and so are the
-hosted web app (app.t3.codes and its previews), the T3 Connect relay (`infra/relay`) and the
+hosted web app (app.t3.codes and its previews), the upstream Connect relay (`infra/relay`) and the
 marketing site (`apps/marketing`). None of them is a Conn surface.
 
-Orbit Remote Control serves Mac desktops directly. Commander obtains its access token
+Orbit Remote Control serves Mac desktops directly. Conn obtains its access token
 from the Hub. Conn Server no longer serves screen routes, accepts the `screen` command
 or bundles a capture helper.
 
@@ -49,26 +49,26 @@ and parity work skips them:
   its retry (the Settings › Diagnostics CPU and memory panel). Orbit tracks resources.
 - The Usage page: `server.getUsageSummary` and `server.refreshUsageRates`.
 - Session import: `agentSessions.scan` and `agentSessions.import` (provider transcripts
-  turned into threads). This is not the T3 state import: a Conn Server that starts in a
-  T3 server's state folder carries that server's threads over once
-  (T3 state import).
+  turned into threads). This is not the upstream state import: a Conn Server that starts in a
+  upstream server's state folder carries that server's threads over once
+  (upstream state import).
 - Clone from the client: `projectClone.*`. The `/mcp` clone tool stays.
 - The test-login group of the browser's key menu: `credentials.listForSite` and
   `credentials.fillForSite`. Vault logins in that menu stay; the desktop fills them itself.
 - Linear and other standalone trackers: `issueTrackers.*`. GitHub issues stay.
 - Provider install and update: `provider.install.*` and `server.updateProvider`. Orbit
-  installs and updates provider CLIs (see above). The T3 server does not mount them either.
+  installs and updates provider CLIs (see above). The upstream server does not mount them either.
 - Server self-update (Nick, 2026-11-21): `server.getNpmRelease`, `server.updateServer`,
-  `server.updateServerWithProgress` and `server.commitDesktopUpdate`. They fetch T3's own
+  `server.updateServerWithProgress` and `server.commitDesktopUpdate`. They fetch upstream's own
   releases. Orbit releases the Conn Server in containers; on Macs the Conn desktop build
   carries it.
 - The ACP registry: its 11 `server.*AcpRegistry*` methods. Orbit tools install agent CLIs,
   and the Conn Server runs ACP agents such as Antigravity without the registry.
 - ChatGPT profile and handoff (`provider.chatgpt.*`) and `provider.consumeResetCredit`.
   They need provider account tokens, which the server never holds.
-- T3 cloud: `cloud.getRelayClientStatus`, `cloud.installRelayClient` and
-  `guestShare.create`. Conn links through the Orbit Gateway.
-- `server.prepareTriage` (a bug report about T3 itself), `server.checkOtlpEndpoint` (the
+- Upstream cloud: `cloud.getRelayClientStatus`, `cloud.installRelayClient` and
+  `guestShare.create`. Conn links through the Orbit Hub.
+- `server.prepareTriage` (a bug report about upstream itself), `server.checkOtlpEndpoint` (the
   server sends no telemetry), `server.checkSecretSource` (the server never reads secret
   references), and storage cleanup (`server.getStorageCleanupReport`,
   `server.runStorageCleanup`).

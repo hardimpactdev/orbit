@@ -581,7 +581,7 @@ impl Following {
     async fn start() -> Self {
         let nats_key = KeyPair::new_user();
         let live = Live::start(&[("first", &nats_key)]).await;
-        let nats = live.gateway.clone();
+        let nats = live.hub.clone();
         let app = crate::app::testing_builder(move |state| {
             state.nats = nats.clone();
             state.subject_prefix = PREFIX.into();
@@ -745,11 +745,11 @@ async fn live_nats_the_first_clone_of_a_mac_gets_its_router_after_a_failed_regis
                 .unwrap();
             let mut asked = node
                 .live
-                .gateway
+                .hub
                 .subscribe(orbit_ai_forwarder::access_subject(prefix, "first"))
                 .await
                 .unwrap();
-            node.live.gateway.flush().await.unwrap();
+            node.live.hub.flush().await.unwrap();
             let credentials = CredentialClient::new(node.client.clone(), prefix, "first");
             assert!(matches!(
                 credentials.fetch(clone).await,
@@ -798,12 +798,12 @@ async fn live_nats_a_key_registered_while_the_extension_goes_off_never_reaches_t
             let (arrived, arrives) = oneshot::channel();
             let (go_on, waits) = oneshot::channel();
             *router.gate.lock().unwrap() = Some((arrived, waits));
-            let gateway = &node.live.gateway;
+            let hub = &node.live.hub;
             let disabled = async {
                 arrives.await.unwrap();
                 crate::api::extensions::disable("ai-router").await.unwrap();
                 models.wait_for(|on| *on == Some(false)).await.unwrap();
-                let updates = gateway.subscribe(access_updates(PREFIX, "*")).await;
+                let updates = hub.subscribe(access_updates(PREFIX, "*")).await;
                 go_on.send(()).unwrap();
                 updates.unwrap()
             };
@@ -814,7 +814,7 @@ async fn live_nats_a_key_registered_while_the_extension_goes_off_never_reaches_t
             assert_eq!(router.keys().len(), 2, "the router took the key");
             // The broker keeps the order, so anything the check sent arrives before this.
             let last = access_updates(PREFIX, "nobody");
-            gateway.publish(last.clone(), "".into()).await.unwrap();
+            hub.publish(last.clone(), "".into()).await.unwrap();
             let update = tokio::time::timeout(LIMIT, updates.next()).await.unwrap();
             assert_eq!(update.unwrap().subject.as_str(), last);
             assert_eq!(node.router(), None);

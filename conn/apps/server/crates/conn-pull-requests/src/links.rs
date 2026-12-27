@@ -1,4 +1,4 @@
-//! The pull request link sweep, as T3's `PullRequestSyncReactor` and
+//! The pull request link sweep, as upstream's `PullRequestSyncReactor` and
 //! `ThreadPullRequestService` run it. Every minute, and at once on a new link, it reads each
 //! due linked pull request from GitHub through the panel's client (`gh`'s login) and writes its
 //! snapshot and stack with `thread.pull-request-link.sync`. It also looks up each active
@@ -251,7 +251,7 @@ impl Links {
         let groups = self
             .branches
             .groups(array(shell.get("threads")), thread, now);
-        // Git reads first, then one GitHub document per 25 heads of a host (T3 batches its
+        // Git reads first, then one GitHub document per 25 heads of a host (upstream batches its
         // background head lookups by host and credential), then the writes.
         let mut prepared = Vec::new();
         for group in groups {

@@ -22,7 +22,7 @@ pub(super) struct DispatchMode {
     pub(super) kind: String,
     pub(super) target_run_id: Option<String>,
     /// `defer_start` with a workspace: the run waits in `preparing` until
-    /// `prepared-run.release` (T3's `workspacePreparation`).
+    /// `prepared-run.release` (upstream's `workspacePreparation`).
     pub(super) workspace_strategy: Option<Value>,
 }
 
@@ -175,7 +175,7 @@ fn delivery(
     })
 }
 
-/// `validateReusableThread` in T3's `ThreadLaunchService`: a launch may reuse only an empty,
+/// `validateReusableThread` in upstream's `ThreadLaunchService`: a launch may reuse only an empty,
 /// active thread of its own project.
 fn check_reusable(tx: &Tx<'_>, thread_id: &str, project_id: &str) -> Result<(), CommandError> {
     let thread = live_thread(tx, thread_id)?;
@@ -218,7 +218,7 @@ fn refuse_above_mode_limit(
     ))
 }
 
-/// A launch's own checks, run in its command's write before the decision. T3 runs them in
+/// A launch's own checks, run in its command's write before the decision. Upstream runs them in
 /// `ThreadLaunchService` (`validateReusableThread`, the project check, `DispatchModeLimit`),
 /// outside the orchestrator: a refusal here is no outcome of the command, so it records no
 /// receipt and the launch id stays usable.
@@ -234,7 +234,7 @@ pub(crate) fn admit_launch(tx: &Tx<'_>, command: &Value) -> Result<(), CommandEr
     if let Some(project) = command["reuseProjectId"].as_str() {
         check_reusable(tx, thread_id, project)?;
     }
-    // The checkout the launch's claim recorded: T3 carries the workspace with the accepted
+    // The checkout the launch's claim recorded: upstream carries the workspace with the accepted
     // message, so a reuse that rebound the thread meanwhile does not move this one.
     if let Some(checkout) = command.get("launchCheckout").filter(|c| c.is_object())
         && live_thread(tx, thread_id)?["worktreePath"] != checkout["worktreePath"]
@@ -385,7 +385,7 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     }
     // `sendToThread`'s archive guard for a schedule's, an agent's, or a declined steer's send,
     // checked again in the write that admits the message: an archive that landed after the
-    // caller read the thread still keeps it out. T3 checks only before dispatch; this closes
+    // caller read the thread still keeps it out. Upstream checks only before dispatch; this closes
     // that window.
     if (c.scheduled_task_id.is_some()
         || (c.created_by == "agent" && c.creation_source == "mcp")
@@ -712,7 +712,7 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     // An explicit steer into a turn whose provider turn is not running yet waits as a queued
     // run and becomes a steer once it runs (`deliverDeferredSteers`). An `auto` send is no
     // explicit steer: it keeps its own run, so its sender can wait on that run, even when the
-    // turn it would have steered ended or had not started yet (T3's `resolveDeliveryIntent`).
+    // turn it would have steered ended or had not started yet (upstream's `resolveDeliveryIntent`).
     let explicit_steer = match c.delivery_intent.as_deref() {
         Some("auto") => false,
         Some("steer") => true,
@@ -919,7 +919,7 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     }
     if let Some(target) = interrupt {
         // A run stopped before its provider started also abandons that start, and the
-        // restart's message starts at once (T3's queued command path).
+        // restart's message starts at once (upstream's queued command path).
         effects.extend(stop_run(tx, &c.thread_id, &target, None, false)?);
     } else if !queued && preparation.is_none() {
         effects.push(Effect::StartTurn {
@@ -1028,7 +1028,7 @@ pub(super) fn queued_provider_thread(run: &Value, thread: &Value) -> Value {
     }
 }
 
-/// T3's refusals of a fresh start (`dispatchMessage`): not a schedule's while a fork is still
+/// Upstream's refusals of a fresh start (`dispatchMessage`): not a schedule's while a fork is still
 /// being applied (a user's supersedes the fork), and not while the current session runs background work that a new session would
 /// end, unless a schedule sent it (nobody is there to wait or press Stop).
 fn fresh_context_allowed(

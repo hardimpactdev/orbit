@@ -233,6 +233,8 @@ export async function targets({ w, steps, project, instance, as }: Context) {
 
   const direct = "https://proof-annotate.test", front = "https://proof-annotate-public.test";
   await run("POST", "/routes", { domain: "proof-annotate.test", instance_id: instance.id }, { kind: "route.create", node: "dev", seconds: 60 });
+  // A public Route has its Node ask Let's Encrypt for a certificate. No proof may do that.
+  script(w, "dev", "echo '127.0.0.1 acme-v02.api.letsencrypt.org' >>/etc/hosts");
   await run("POST", "/routes", { domain: "proof-annotate-public.test", publication: "public", node: "dev", upstream: direct }, { kind: "route.create", node: "dev", seconds: 60 });
   const mine = { project_id: project.id, instance_id: instance.id };
   expect(resolve({ origin: direct, surface }).target).toMatchObject({ ...mine, route: "direct" });
@@ -253,7 +255,7 @@ export async function targets({ w, steps, project, instance, as }: Context) {
   expect(JSON.stringify(activity)).not.toContain("proof-annotate.test");
 }
 
-// The Conn Server's own way to the Gateway: it may ask for its environment, and for no neighbour's.
+// The Conn Server's own way to the Hub: it may ask for its environment, and for no neighbour's.
 export function servicesDoor(w: World, container: string, own: string, sibling: string) {
   const source = `pid=$(systemctl show --property=MainPID --value conn-server.service)
 value() { tr '\\0' '\\n' <"/proc/$pid/environ" | sed -n "s/^$1=//p"; }

@@ -141,7 +141,7 @@ pub(crate) struct Store {
     starts: StartLedger,
     /// Raised after a commit that wrote outbox rows (`outbox.rs`): the effect worker wakes.
     pub(crate) effects_wake: std::sync::Arc<tokio::sync::Notify>,
-    /// The latest committed sequence, sent by the commit itself (T3's `EventSink` publishes
+    /// The latest committed sequence, sent by the commit itself (upstream's `EventSink` publishes
     /// after its transaction), so a caller that goes away cannot keep clients from seeing it.
     pub(crate) published: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     /// The sequence of the last commit that wrote a shell change, for shell streams: most
@@ -364,8 +364,8 @@ impl Store {
         self.next_seq - 1
     }
 
-    /// The T3 import boundary, 0 when this store was never imported. A cursor
-    /// at or below it may come from the T3 server, whose rows have no events here.
+    /// The upstream import boundary, 0 when this store was never imported. A cursor
+    /// at or below it may come from the upstream server, whose rows have no events here.
     pub(crate) fn imported_through(&self) -> u64 {
         self.imported_through
     }

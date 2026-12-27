@@ -8,7 +8,7 @@ description: "Enable one extension after checking its dependencies and running i
 Turn one registered extension on for every HTTP API and MCP client.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/extensions/{extension}/enable"
+curl -s -X POST "$HUB/api/v1/extensions/{extension}/enable"
 ```
 
 ## Behavior
@@ -18,7 +18,7 @@ curl -s -X POST "$GATEWAY/api/v1/extensions/{extension}/enable"
 - **Dependencies**: Checks every extension listed in `dependencies` inside a database transaction. If any dependency is off (or not registered), returns HTTP `409` (`extension.dependency_disabled`) with `error.details` containing `extension` and `dependency`, leaving the switch off.
 - **Enable check**: Runs the extension's enable check while the switch is still off. If the check refuses, returns the check's HTTP status and error code (`error.code`, `error.message`) and leaves the switch off. Setup that needs fleet resources belongs in the extension's own setup operation, not in the enable check.
 - **Repeatable**: Enabling an extension that is already enabled runs the enable check again, keeps its original `enabled_at` timestamp, and returns HTTP `200` with `data: { name, enabled: true }`.
-- **Gateway only**: Writes to `extension_switches` in the Gateway's SQLite database. Contacts no nodes and starts no Operation.
+- **Hub only**: Writes to `extension_switches` in the Hub's SQLite database. Contacts no nodes and starts no Operation.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `extension-enable` with required argument `extension` (string).
 
 ## Flow
@@ -26,9 +26,9 @@ curl -s -X POST "$GATEWAY/api/v1/extensions/{extension}/enable"
 <div className="flow-at" data-chart="extension/enable"></div>
 
 <Accordion title="Changes from Orbit">
-- Unknown slugs return `422 validation_failed` directly from the Gateway (there is no CLI pre-check returning `extension.unknown`).
+- Unknown slugs return `422 validation_failed` directly from the Hub (there is no CLI pre-check returning `extension.unknown`).
 - Returns `{ data: { name, enabled: true } }` without a `meta` object and does not queue container agent-instruction updates.
-- Runs directly in the Rust Gateway inside one SQLite transaction with no PHP proxy layer.
+- Runs directly in the Rust Hub inside one SQLite transaction with no PHP proxy layer.
 </Accordion>
 
 ## Error codes

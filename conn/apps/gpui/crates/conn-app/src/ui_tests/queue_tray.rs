@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 use super::{
     kitchen_sink_shell, kitchen_sink_thread, mount_app, mount_app_with_server, settle_timeline,
 };
-use crate::app::ConnApp;
+use crate::app::ConnMacApp;
 use crate::chat::{ChatEvent, ChatView};
 use crate::live::RT;
 
@@ -57,7 +57,7 @@ pub(super) fn working_thread_with_queue(messages: &[&str]) -> ThreadState {
 
 struct Mounted {
     window: AnyWindowHandle,
-    app: Entity<ConnApp>,
+    app: Entity<ConnMacApp>,
     chat: Entity<ChatView>,
     /// Every event the chat view emitted to the shell since it mounted.
     events: Rc<RefCell<Vec<ChatEvent>>>,

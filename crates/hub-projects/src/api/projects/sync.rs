@@ -1,5 +1,5 @@
 //! `GET /api/v1/project-sync` (`project:sync`): one authoritative snapshot of the Projects, icons and General-thread
-//! filings a caller sees, so a Commander client reconciles them in one request instead of one call per thread.
+//! filings a caller sees, so a Conn client reconciles them in one request instead of one call per thread.
 //!
 //! The snapshot is read in one SQLite transaction with set-based queries, so every filing names a Project in the same
 //! snapshot, and a thread in a listed environment without a filing is unfiled. The authenticated [`Caller`] decides
@@ -7,7 +7,7 @@
 //! it; nothing the request carries counts as access:
 //!
 //! - environments: an Instance's or a host Node's Conn Server whose serving node is the caller or a node it holds a
-//!   direct grant to, as [`access::thread_filing_access`] decides one. Gateway authority alone does not reach them.
+//!   direct grant to, as [`access::thread_filing_access`] decides one. Hub authority alone does not reach them.
 //! - Projects: those [`access::allows_project`] admits, and every Project filed in a reached environment (its filings
 //!   already disclose its `{ id, slug }`).
 //! - filings: every filing in a reached environment.
@@ -135,7 +135,7 @@ fn filing(r: &Row) -> db::Result<SyncFiling> {
 
 /// Reads the snapshot `consumer` sees. Runs inside the caller's transaction.
 async fn read(state: &AppState, consumer: &str) -> ApiResult<Snapshot> {
-    let authority = access::has_gateway_authority(state, consumer).await?;
+    let authority = access::has_hub_authority(state, consumer).await?;
     let environments = db::sql(with_reach!("SELECT environment_id FROM envs ORDER BY 1"))?
         .bind(consumer)
         .select()

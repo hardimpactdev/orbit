@@ -1,4 +1,4 @@
-//! T3's `agentScope.test.ts` and `AgentScope.test.ts`, on a fake systemd.
+//! Upstream's `agentScope.test.ts` and `AgentScope.test.ts`, on a fake systemd.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -272,7 +272,7 @@ async fn codex(scope: &AgentScope) -> ScopeCommand {
 }
 
 #[test]
-fn owned_slice_matches_t3() {
+fn owned_slice_matches_upstream() {
     // node -e 'crypto.createHash("sha256").update("/state").digest("hex").slice(0,12)'
     let hash = conn_support::hex::hex(&conn_support::hmac::sha256(b"/state"));
     assert_eq!(
@@ -286,7 +286,7 @@ fn owned_slice_matches_t3() {
 }
 
 #[test]
-fn memory_limits_follow_t3() {
+fn memory_limits_follow_upstream() {
     const GIB: u64 = super::GIB;
     assert_eq!(
         memory_properties(16 * GIB, true),
@@ -385,7 +385,7 @@ fn builds_t3s_launch_commands() {
     );
 }
 
-/// T3's `AgentScope.test.ts`: the launch raises the OOM score and execs the command with its
+/// Upstream's `AgentScope.test.ts`: the launch raises the OOM score and execs the command with its
 /// arguments in the same process.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1080,7 +1080,7 @@ fn tracked_threads(scope: &AgentScope) -> Vec<String> {
     })
 }
 
-/// T3 probes only the oldest scope and keeps the list when that one runs; the scan goes on to
+/// Upstream probes only the oldest scope and keeps the list when that one runs; the scan goes on to
 /// an ended one, so running scopes at the front never let the list grow.
 #[tokio::test(flavor = "current_thread")]
 async fn running_scopes_at_the_front_do_not_grow_the_tracked_list() {

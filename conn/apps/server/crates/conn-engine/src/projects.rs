@@ -23,7 +23,7 @@ pub(crate) struct ProjectFailure {
     pub message: String,
     pub cause: Option<Value>,
     pub internal: bool,
-    /// Refused by planning against the stored projects (T3's `planProjectCommand`): the
+    /// Refused by planning against the stored projects (upstream's `planProjectCommand`): the
     /// refusal is the command's receipt. Others (the folder, the store) can be retried.
     planned: bool,
 }
@@ -53,7 +53,7 @@ impl ProjectFailure {
         }
     }
 
-    /// The receipt's form of a planned refusal: the typed cause, as T3's
+    /// The receipt's form of a planned refusal: the typed cause, as upstream's
     /// `encodeProjectCommandRejection`.
     fn encode(&self) -> String {
         self.cause
@@ -95,7 +95,7 @@ fn mutate(tx: &mut Tx<'_>, input: &Value) -> ProjectResult<(Value, Vec<Effect>)>
     match input["type"].as_str() {
         Some("project.create") => {
             // Other areas name folders after a project id; `.` and `..` name no folder of
-            // their own. The T3 server takes them.
+            // their own. The upstream server takes them.
             if matches!(project_id.as_str(), "." | "..") {
                 return Err(ProjectFailure::tagged(
                     "ProjectInvalidError",
@@ -111,7 +111,7 @@ fn mutate(tx: &mut Tx<'_>, input: &Value) -> ProjectResult<(Value, Vec<Effect>)>
             }
             let normalized = normalize_workspace_root(raw);
             let root = normalized.as_str();
-            // T3 checks the folder before it plans (`ProjectService.create`): a missing one
+            // Upstream checks the folder before it plans (`ProjectService.create`): a missing one
             // is a retryable refusal, never a recorded conflict.
             let path = Path::new(root);
             if !path.is_dir() {
@@ -123,7 +123,7 @@ fn mutate(tx: &mut Tx<'_>, input: &Value) -> ProjectResult<(Value, Vec<Effect>)>
                         )
                     })?;
                 } else {
-                    // T3 fails to normalize the folder (`ProjectOperationError`).
+                    // Upstream fails to normalize the folder (`ProjectOperationError`).
                     return Err(ProjectFailure::tagged(
                         "ProjectOperationError",
                         format!("{root} is not a folder."),
@@ -177,7 +177,7 @@ fn mutate(tx: &mut Tx<'_>, input: &Value) -> ProjectResult<(Value, Vec<Effect>)>
             if let Some(raw) = input["workspaceRoot"].as_str().map(str::trim) {
                 let normalized = normalize_workspace_root(raw);
                 let root = normalized.as_str();
-                // T3 normalizes the folder first and fails when it is not one.
+                // Upstream normalizes the folder first and fails when it is not one.
                 if !Path::new(root).is_dir() {
                     return Err(ProjectFailure::tagged(
                         "ProjectOperationError",
@@ -307,7 +307,7 @@ fn bootstrap(tx: &mut Tx<'_>, title: &str, root: &str) -> ProjectResult<(String,
     Ok((id, true))
 }
 
-/// The No project's folder when none is configured: `<home>/scratch`, as T3.
+/// The No project's folder when none is configured: `<home>/scratch`, as upstream.
 pub(crate) fn default_scratch_root(home: &Path) -> String {
     home.join("scratch").to_string_lossy().into_owned()
 }
@@ -498,7 +498,7 @@ fn make_project_folder(home: &Path, name: &str) -> ProjectResult<(PathBuf, Optio
     Ok((folder, commit_error))
 }
 
-/// A project command's receipt key: its id, T3's command type and its project.
+/// A project command's receipt key: its id, upstream's command type and its project.
 struct ProjectCommand {
     id: String,
     kind: &'static str,
@@ -509,7 +509,7 @@ impl ProjectCommand {
     fn from_input(input: &Value) -> Self {
         Self {
             id: input["commandId"].as_str().unwrap_or_default().to_owned(),
-            // T3's receipt names the command it dispatched (`ProjectService.update`).
+            // Upstream's receipt names the command it dispatched (`ProjectService.update`).
             kind: match input["type"].as_str().unwrap_or_default() {
                 "project.update" => "project.meta.update",
                 "project.delete" => "project.delete",
@@ -527,7 +527,7 @@ impl ProjectCommand {
         }
     }
 
-    /// Whether this command may answer from the receipt another write holds (T3's
+    /// Whether this command may answer from the receipt another write holds (upstream's
     /// `ProjectService.commit`): its own accepted one replays, its own refusal is refused
     /// again, and any other is a conflict.
     fn check(&self, receipt: Receipt) -> ProjectResult<()> {
@@ -566,7 +566,7 @@ impl Inner {
     }
 
     /// Runs one project write. A command with an id reads its receipt in the same write, as
-    /// T3's `commitProjectCommand`: a retry of it answers with `replay`, and an id another
+    /// Upstream's `commitProjectCommand`: a retry of it answers with `replay`, and an id another
     /// command used is refused with that receipt kept.
     async fn project_command_write<T: Send + 'static>(
         self: &Arc<Self>,
@@ -603,7 +603,7 @@ impl Inner {
                 }
                 Err(e) => {
                     tx.rollback();
-                    // A refusal from planning is the command's outcome (T3's
+                    // A refusal from planning is the command's outcome (upstream's
                     // `commitRejectedProjectCommand`); others stay retryable.
                     if e.planned
                         && let Some(command) = &command
@@ -621,7 +621,7 @@ impl Inner {
 
     pub(crate) async fn project_mutate(self: &Arc<Self>, input: Value) -> ProjectResult<Value> {
         let command = ProjectCommand::from_input(&input);
-        // A retried command returns the project as it is now (T3's `readCommitted`).
+        // A retried command returns the project as it is now (upstream's `readCommitted`).
         let pid = command.project_id.clone();
         self.project_command_write(
             Some(command),
@@ -683,7 +683,7 @@ impl Inner {
         let written = root.clone();
         let created = self
             .project_write(move |tx| {
-                // A fresh id, as T3's `createNamedProject`: a folder freed by a moved project
+                // A fresh id, as upstream's `createNamedProject`: a folder freed by a moved project
                 // must not bring that project's id back.
                 let id = conn_support::uuid_v4();
                 if tx
@@ -704,7 +704,7 @@ impl Inner {
             Ok(id) => id,
             Err(e) => {
                 // The folder stays: another request may own it by now, and removing it could
-                // take that project's files (T3 removes it only while no project owns it; this
+                // take that project's files (upstream removes it only while no project owns it; this
                 // keeps it in every case).
                 return Err(e);
             }
@@ -841,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_roots_normalize_as_t3_resolves_them() {
+    fn workspace_roots_normalize_as_upstream_resolves_them() {
         use super::normalize_workspace_root as normalize;
         let home = std::env::var("HOME").unwrap_or_default();
         assert_eq!(normalize("/work/repo/."), "/work/repo");

@@ -109,7 +109,6 @@ fn assert_implementer_policy(prompt: &str) {
         "contracts/check-hub-api.sh",
         "contracts/typescript/check.sh",
         "docs/flows/check.py",
-        "swamp/proof/runner/tests",
         "Never rerun a failed PR",
     ] {
         assert!(!prompt.contains(absent), "{absent}");
@@ -254,6 +253,7 @@ async fn review_prompts_pin_the_task_subtask_and_repair_diffs(_app: Application)
             merge_base: None,
             conflict_scope: context::ConflictScope::Draft,
             rejected: Some(&rejected),
+            prior_approved: None,
             check: None,
         },
     )
@@ -408,7 +408,7 @@ fn a_passing_check_states_its_report_output_and_how_to_use_them() {
     ));
     for expected in [
         &format!(
-            "- Verified check observations (from the Gateway, for delivery handoff 7 of {CANDIDATE}):"
+            "- Verified check observations (from the Hub, for delivery handoff 7 of {CANDIDATE}):"
         ),
         "  - Ran: the Project's task_check command.",
         "  - Status: passed, exit code 0",
@@ -557,7 +557,7 @@ fn dispatch_policy_the_output_tail_is_bounded_and_redacted() {
     assert!(prompt.contains("| line 39\n"), "{prompt}");
 }
 
-/// Records a delivery handoff of `commit` in `work` and the Gateway check that settled it.
+/// Records a delivery handoff of `commit` in `work` and the Hub check that settled it.
 async fn kept_check(group: i64, work: i64, commit: &Commit, status: &str) -> i64 {
     let agent = store::agent_for(group, Role::Implementer).await.unwrap();
     let handoff = tasks_store::sql(
@@ -648,7 +648,7 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
     let prompt = review_prompt(&group, context::Pins::default()).await;
     for expected in [
         &format!(
-            "- Verified check observations (from the Gateway, for delivery handoff {handoff} of {CANDIDATE}):"
+            "- Verified check observations (from the Hub, for delivery handoff {handoff} of {CANDIDATE}):"
         ),
         "  - Status: passed, exit code 0",
         "    - orbit / passed step: passed",
@@ -689,6 +689,7 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
             merge_base: None,
             conflict_scope: context::ConflictScope::Draft,
             rejected: Some(&rejected),
+            prior_approved: None,
             check: Some(&current),
         },
         context::Pins {
@@ -696,6 +697,7 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
             merge_base: None,
             conflict_scope: context::ConflictScope::Draft,
             rejected: None,
+            prior_approved: None,
             check: Some(&current),
         },
     ] {
@@ -1009,4 +1011,66 @@ fn conflict_review_pins_incoming_base_and_excludes_inherited_base_defects() {
         rendered_policy.contains("Never rerun a failed PR or merge-group check"),
         "ORBIT_REVIEW overflowed POLICY_LIMIT:\n{rendered_policy}"
     );
+}
+
+/// The review of a hosted CI fix names the approved head, replaces the re-review rule and fits the policy with every
+/// optional section. A first review and a re-review never carry the rule.
+#[test]
+fn post_approval_ci_fix_review_is_scoped_to_the_diff_since_approval() {
+    let passed = live(
+        task_checks::Kind::Command,
+        Checked {
+            objective_results: vec![],
+            project_exit_code: Some(0),
+            deliverables: Vec::new(),
+            exit_code: 0,
+            output: String::new(),
+            report: None,
+        },
+    );
+    let facts = |round: bool, check: Option<task_checks::Observation>| Facts {
+        orbit: true,
+        task_check: true,
+        round,
+        base: Some(commit(BASE)),
+        candidate: Some(commit(CANDIDATE)),
+        check,
+        ..Facts::default()
+    };
+    for check in [Some(passed), None] {
+        for round in [false, true] {
+            let prompt = context::render(&Facts {
+                prior_approved: Some(commit(FIRST)),
+                ..facts(round, check.clone())
+            });
+            assert!(
+                prompt.contains(&format!("- Repair diff: {FIRST}..{CANDIDATE}\n")),
+                "{prompt}"
+            );
+            let rules = policy(&prompt);
+            for expected in [
+                "- Post-approval CI fix: the prior approved head already passed review.",
+                "Inspect only the Repair diff (scope repair)",
+                "an incomplete or weakened CI fix",
+                "Weakened assertions, deleted or skipped tests and disabled checks always block.",
+                "data loss or corruption, a security hole, or stopping live work outside this task",
+                "Do not reopen untouched code already approved in the prior head.",
+                // The optional Orbit section is dropped when the policy overflows its limit.
+                "Never rerun a failed PR or merge-group check",
+            ] {
+                assert!(rules.contains(expected), "{expected}\n{rules}");
+            }
+            assert!(!rules.contains("- Re-review:"), "{rules}");
+        }
+    }
+    let first = context::render(&facts(false, None));
+    let rereview = context::render(&Facts {
+        rejected: Some((commit(REJECTED), Vec::new())),
+        ..facts(false, None)
+    });
+    for prompt in [&first, &rereview] {
+        assert!(!prompt.contains("Post-approval CI fix"), "{prompt}");
+    }
+    assert!(!first.contains("Repair diff:"), "{first}");
+    assert!(policy(&rereview).contains("- Re-review:"), "{rereview}");
 }

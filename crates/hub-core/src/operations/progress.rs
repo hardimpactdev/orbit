@@ -1,5 +1,5 @@
 //! The phase progress of running Operations. Agents report each phase of a whole action on
-//! `<prefix>.agent.<node>.progress`; the Gateway keeps the latest state of each phase per Operation, in the order the
+//! `<prefix>.agent.<node>.progress`; the Hub keeps the latest state of each phase per Operation, in the order the
 //! phases started, and `GET /operations/{id}` shows it. Reports are plain NATS: a lost one changes nothing, as the receipt
 //! names every phase again.
 

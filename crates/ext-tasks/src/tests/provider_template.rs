@@ -27,7 +27,7 @@ fn at(seconds: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
 }
 
-/// The Gateway records a refresh request as this queued Operation: its place in the Mac FIFO.
+/// The Hub records a refresh request as this queued Operation: its place in the Mac FIFO.
 async fn request(node: &str, id: &str, seconds: i64) {
     request_template(node, "base", id, seconds).await;
 }
@@ -42,7 +42,7 @@ async fn turn(node: &NodeFacts, id: &str) -> bool {
     turn_among(std::slice::from_ref(node), id).await
 }
 
-/// The Gateway claims the turn in this same check-and-claim transaction.
+/// The Hub claims the turn in this same check-and-claim transaction.
 async fn turn_among(nodes: &[NodeFacts], id: &str) -> bool {
     tasks::transaction(async {
         if !provider_template_turn(nodes, id).await? {

@@ -217,7 +217,7 @@ impl VerdictSubmission {
     }
 
     /// Reads `task:brief-review`'s body: `version`, `verdict`, `reviewer` and, with `changes_requested`, `findings`.
-    /// The `system:` reviewers and `migrated_legacy_todo` are the Gateway's own, so a caller can never name them.
+    /// The `system:` reviewers and `migrated_legacy_todo` are the Hub's own, so a caller can never name them.
     ///
     /// # Errors
     ///
@@ -253,7 +253,7 @@ impl VerdictSubmission {
         match reviewer.map(crate::trim_text) {
             None => errors.push("reviewer: must be a string".to_owned()),
             Some(r) if r.starts_with("system:") || r == LEGACY_TODO => {
-                errors.push(format!("reviewer: {r} is reserved for the Gateway"));
+                errors.push(format!("reviewer: {r} is reserved for the Hub"));
             }
             Some(_) => {}
         }
@@ -666,6 +666,7 @@ mod tests {
                 title: "Repair main".into(),
                 brief: "**Problem:**\n- Main is red.\n\n**Expected outcome:**\n- Main is green.\n\n**Guardrails:**\n- Must hold: no unrelated changes.\n\n**Proof:**\n- Main CI passes.".into(),
                 review: "Confirm main is green.",
+                items: Vec::new(),
             },
         )
         .await

@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 
 use super::{ThreadSeedSpec, kitchen_sink_shell, kitchen_sink_thread, make_thread_shell};
-use crate::app::{ConnApp, register_keybindings};
+use crate::app::{ConnMacApp, register_keybindings};
 use crate::render_stats::{self, RenderCounts};
 
 /// One vsync of a 120 Hz (ProMotion) display.
@@ -62,9 +62,9 @@ fn working_thread() -> ThreadState {
     thread
 }
 
-/// A 1440×900 `ConnApp` window on the headless platform with Core Text shaping, showing a
+/// A 1440×900 `ConnMacApp` window on the headless platform with Core Text shaping, showing a
 /// working thread next to a sidebar of `extra` + 6 threads.
-fn mount_working(extra: usize) -> (HeadlessAppContext, AnyWindowHandle, Entity<ConnApp>) {
+fn mount_working(extra: usize) -> (HeadlessAppContext, AnyWindowHandle, Entity<ConnMacApp>) {
     mount_working_in("dark-ocean", extra)
 }
 
@@ -72,7 +72,7 @@ fn mount_working(extra: usize) -> (HeadlessAppContext, AnyWindowHandle, Entity<C
 fn mount_working_in(
     theme_id: &str,
     extra: usize,
-) -> (HeadlessAppContext, AnyWindowHandle, Entity<ConnApp>) {
+) -> (HeadlessAppContext, AnyWindowHandle, Entity<ConnMacApp>) {
     mount_thread_in(theme_id, busy_shell(extra), working_thread())
 }
 
@@ -80,7 +80,7 @@ pub(super) fn mount_thread_in(
     theme_id: &str,
     shell: ShellState,
     mut thread: ThreadState,
-) -> (HeadlessAppContext, AnyWindowHandle, Entity<ConnApp>) {
+) -> (HeadlessAppContext, AnyWindowHandle, Entity<ConnMacApp>) {
     // A loaded timeline keeps its loading spinner out of the frame measurements.
     thread.synchronized = true;
     // `current_platform(true)` needs the main thread, which libtest does not give a test.
@@ -109,7 +109,7 @@ pub(super) fn mount_thread_in(
             cx,
             |window, cx| {
                 let tokens = tokens.clone();
-                cx.new(|cx| ConnApp::new(theme.id, tokens, None, window, cx))
+                cx.new(|cx| ConnMacApp::new(theme.id, tokens, None, window, cx))
             },
         )
         .expect("a window")
@@ -459,7 +459,7 @@ fn mount_with_layers(
 ) -> (
     HeadlessAppContext,
     AnyWindowHandle,
-    Entity<ConnApp>,
+    Entity<ConnMacApp>,
     Recorded,
 ) {
     mount_thread_with_layers(shell, ThreadState::new("idle"))
@@ -472,7 +472,7 @@ fn mount_thread_with_layers(
 ) -> (
     HeadlessAppContext,
     AnyWindowHandle,
-    Entity<ConnApp>,
+    Entity<ConnMacApp>,
     Recorded,
 ) {
     let (mut ctx, window, app) = mount_thread_in("dark-ocean", shell, thread);
@@ -492,7 +492,7 @@ fn mount_thread_with_layers(
 }
 
 /// Whether GPUI painted the turning glyphs in the last frame.
-fn gpui_painted(ctx: &mut HeadlessAppContext, app: &Entity<ConnApp>) -> bool {
+fn gpui_painted(ctx: &mut HeadlessAppContext, app: &Entity<ConnMacApp>) -> bool {
     ctx.update(|cx| {
         let host = app.read(cx).turning_for_test();
         host.read(cx).gpui_painted_for_test()
@@ -557,7 +557,7 @@ fn an_overlay_hides_the_layers_and_gpui_paints_the_badges() {
     };
     assert_eq!(covered(&mut ctx, &layers), (false, false));
 
-    type Open = Box<dyn Fn(&mut ConnApp, &mut gpui_kit::Context<'_, ConnApp>)>;
+    type Open = Box<dyn Fn(&mut ConnMacApp, &mut gpui_kit::Context<'_, ConnMacApp>)>;
     let overlays: [(&str, Open, Open); 2] = [
         (
             "thread menu",
@@ -1048,7 +1048,7 @@ fn mount_goal(
 ) -> (
     HeadlessAppContext,
     AnyWindowHandle,
-    Entity<ConnApp>,
+    Entity<ConnMacApp>,
     Recorded,
 ) {
     let mut thread = ThreadState::new(GOAL_THREAD);

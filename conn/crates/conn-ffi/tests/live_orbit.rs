@@ -1,7 +1,7 @@
-//! Read-only live smoke test against the Orbit Gateway (`https://hub.orbit`).
+//! Read-only live smoke test against the Orbit Hub (`https://hub.orbit`).
 //!
 //! Strictly read-only (`me`, `fleet`, `primary_agent`, `projects`, `tasks_board`) — never mints
-//! pairings, starts threads, or mutates Gateway state. Gated behind `CONN_FFI_LIVE_ORBIT=1` and
+//! pairings, starts threads, or mutates Hub state. Gated behind `CONN_FFI_LIVE_ORBIT=1` and
 //! `#[ignore]` so `cargo test --workspace` stays offline-safe.
 //!
 //! Run manually on an Orbit Node Mac:
@@ -10,7 +10,7 @@
 use conn_ffi::{FfiTasksBoardQuery, OrbitCore};
 
 #[test]
-#[ignore = "needs live Orbit Gateway; set CONN_FFI_LIVE_ORBIT=1"]
+#[ignore = "needs live Orbit Hub; set CONN_FFI_LIVE_ORBIT=1"]
 #[expect(
     clippy::panic_in_result_fn,
     reason = "live smoke test prints summary counts and asserts reachability"
@@ -54,7 +54,7 @@ fn reads_me_fleet_primary_agent_projects_and_tasks_board() -> Result<(), Box<dyn
 
     assert!(
         !me.name.is_empty(),
-        "Orbit Gateway /me must return a non-empty node name"
+        "Orbit Hub /me must return a non-empty node name"
     );
     Ok(())
 }

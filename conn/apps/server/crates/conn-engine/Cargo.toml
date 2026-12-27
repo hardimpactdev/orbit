@@ -17,7 +17,7 @@ conn-provider.workspace = true
 conn-provider-support.workspace = true
 # Git checkpoints per turn (`src/checkpoint.rs`); already in the server binary.
 conn-vcs.workspace = true
-# Pull request link keys as T3 writes them, and a watch's combined wake
+# Pull request link keys as upstream writes them, and a watch's combined wake
 # (`src/pull_requests.rs`). The core only: the engine never depends on a feature crate.
 conn-source-control-core.workspace = true
 # In-thread Find searches the text a message's Markdown shows (`src/thread_find.rs`).
@@ -27,18 +27,18 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }
 # Bundled SQLite with JSON1 (built in since 3.38) and statement cache (`prepare_cached`).
 rusqlite.workspace = true
-# The server's zone for a command time without one, as T3's `DateTime.make` reads it
+# The server's zone for a command time without one, as upstream's `DateTime.make` reads it
 # (`src/time.rs`); already in the server binary through conn-features.
 jiff.workspace = true
-# A monogram counts graphemes, as T3's `Intl.Segmenter` (`src/projects.rs`); already in the
+# A monogram counts graphemes, as upstream's `Intl.Segmenter` (`src/projects.rs`); already in the
 # server binary through conn-files' nucleo-matcher.
 unicode-segmentation = "1.13"
-# Search folding (`src/fold.rs`): canonical and compatibility decomposition, NFC, as T3.
+# Search folding (`src/fold.rs`): canonical and compatibility decomposition, NFC, as upstream.
 unicode-normalization.workspace = true
 # ULIDs for outbox and attempt ids (`src/attention.rs`), filled from the OS random source.
 ulid.workspace = true
 getrandom.workspace = true
-# Search word rules (`src/fold.rs`): T3's `\p{L}`, `\p{N}`, `\p{Ll}`, `\p{Lu}` and `\p{So}`, exactly.
+# Search word rules (`src/fold.rs`): upstream's `\p{L}`, `\p{N}`, `\p{Ll}`, `\p{Lu}` and `\p{So}`, exactly.
 regex-syntax.workspace = true
 # Workspace dirty watcher (`src/dirty_watch.rs`); already in Cargo.lock via conn-files.
 notify = "8.2"

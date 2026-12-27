@@ -12,14 +12,14 @@ sequenceDiagram
   %% lane I icon=server pill=instance tone=amber
   %% lane H icon=cloud pill=external tone=teal
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>tasks extension
+  participant G as Hub<br/>tasks extension
   participant D as Database<br/>task records
   participant I as Task Instance<br/>Conn Server · agents · tasks.check
   participant H as GitHub<br/>pull request · merge queue
   opt read the task first
-    C->>G: task:show or task:list<br/>same Gateway access as the lifecycle commands
+    C->>G: task:show or task:list<br/>same Hub access as the lifecycle commands
     G->>D: Read the published approval and the copy<br/>status · publication · approval · Instance
-    alt caller lacks Gateway access, or the task is not eligible
+    alt caller lacks Hub access, or the task is not eligible
       G-->>C: No request_changes action<br/>hub.head_sha null
     else eligible published head
       G-->>C: request_changes in hub.available_actions<br/>hub.head_sha
@@ -34,7 +34,7 @@ sequenceDiagram
   %%> - MCP: `tools/call` `task-request-changes` with `{ "task": <id>, "head_sha": "<sha>", "feedback": "...", "request_id": "<uuid>" }`
   Note over G: Authorize, validate, replay or check the open head<br/>caller · request_id · task lock · recheck under lock
   %%> Checks:
-  %%> - WireGuard peer identity and Gateway access, before any replay or record (`403 node_access.required`). The `tasks` switch (`409 extension.disabled`)
+  %%> - WireGuard peer identity and Hub access, before any replay or record (`403 node_access.required`). The `tasks` switch (`409 extension.disabled`)
   %%> - A missing head_sha returns 422 tasks.head_sha_required even with review_approval_id.
   %%> - a valid task ID, a full commit SHA `head_sha`, non-blank `feedback` of at most 16,000 characters and a UUID `request_id`; a deprecated `review_approval_id` is ignored (`422 validation_failed`)
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`)
@@ -51,7 +51,7 @@ sequenceDiagram
     G->>D: Read the stored correction<br/>original Operation and result
     G-->>C: 202 Accepted<br/>the original tasks.request_changes Operation
     %%> Result:
-    %%> - after a lost response, a later round, a pull request that advanced or a Gateway restart, the replay returns the same Operation and result and changes nothing; it never revokes a newer approval or sends the feedback again
+    %%> - after a lost response, a later round, a pull request that advanced or a Hub restart, the replay returns the same Operation and result and changes nothing; it never revokes a newer approval or sends the feedback again
   else eligible
     G->>H: Read the pull request live, dequeue it<br/>same number · open · head_sha
     %%> Checks:
@@ -97,5 +97,5 @@ sequenceDiagram
   Note over G,I: Restart, cancel and other paths<br/>recovery follows the fixup round
   %%> What it does:
   %%> - Cancellation before a confirmed merge follows task/cancel. The correction history stays readable.
-  %%> - Gateway restart resumes the saved round. A recorded merge stops publication and follows task/complete.
+  %%> - Hub restart resumes the saved round. A recorded merge stops publication and follows task/complete.
   %%> - the round, its wake, its recovery and its republication to the same pull request follow `task/publish-and-merge` and `task/park-and-wake`

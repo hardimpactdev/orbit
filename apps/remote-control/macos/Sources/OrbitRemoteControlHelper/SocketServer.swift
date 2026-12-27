@@ -49,10 +49,16 @@ final class SocketServer: @unchecked Sendable {
     /// The socket file this process created, unlinked at shutdown. Nil under launchd.
     private var ownedSocketPath: String?
     private let virtualDisplays: VirtualDisplays
+    private let environment: SessionEnvironment
 
-    init(socketPath: String, virtualDisplays: VirtualDisplays = VirtualDisplayController.shared) {
+    init(
+        socketPath: String,
+        virtualDisplays: VirtualDisplays = VirtualDisplayController.shared,
+        environment: SessionEnvironment = SessionEnvironment()
+    ) {
         self.socketPath = socketPath
         self.virtualDisplays = virtualDisplays
+        self.environment = environment
     }
 
     /// Takes the launchd listeners, or binds `socketPath` when launchd did not start us.
@@ -147,7 +153,7 @@ final class SocketServer: @unchecked Sendable {
             }
             let id = nextID
             nextID += 1
-            let session = Session(fd: fd, id: id) { [weak self] ended in
+            let session = Session(fd: fd, id: id, environment: environment) { [weak self] ended in
                 guard let self else { return }
                 self.queue.async {
                     if self.active === ended { self.active = nil }

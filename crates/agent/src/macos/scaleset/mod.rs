@@ -1,4 +1,4 @@
-//! Native macOS Technician module for bounded opt-in GitHub Actions Scale Set execution.
+//! Native macOS Orbit Agent module for bounded opt-in GitHub Actions Scale Set execution.
 //!
 //! Enforces disabled-by-default admission restricted to explicit opt-in on `nick` (trusted Apple
 //! Silicon `arm64` host under a root `euid 0` controller spawning jobs exclusively as the

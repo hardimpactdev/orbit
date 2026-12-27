@@ -1,6 +1,6 @@
 //! The private route of each clone's Conn Server: the Mac counterpart of the Linux Instance's `conn` proxy device.
 //!
-//! The Gateway advertises an Instance's Conn Server at `conn.listen:conn.port`, the node's private Orbit address and the
+//! The Hub advertises an Instance's Conn Server at `conn.listen:conn.port`, the node's private Orbit address and the
 //! port it reserved. On a Mac, VMPal's forward binds that port on loopback only (`127.0.0.1` and `::1`) and carries it to
 //! the guest's 3773; the agent's own relay and turns use that forward. A [`Routes`] entry listens on the private address
 //! at the same port and copies every connection's bytes to the forward and back, as the Incus proxy device does on
@@ -24,8 +24,9 @@
 //!   listens on the same private address at the Instance's Remote Control port and copies bytes to VMPal's forward of
 //!   that port, which reaches the guest's Remote Control on 3780. It opens, closes and recovers with the Conn route. The
 //!   guest's Remote Control accepts connections only from the VM's gateway, the host, and checks each viewer's token.
-//! - UDP uses the same Remote Control endpoint and peer rules. Each viewer gets its own bridge socket to the
-//!   verified guest, bypassing VMPal's TCP-only forward. Failure of this optional path leaves TCP running.
+//! - Each route carries UDP on the same endpoint, for Conn Server's QUIC and Remote Control's video. Each client gets
+//!   its own bridge socket to the verified guest, bypassing VMPal's TCP-only forward. A Conn route that cannot bind its
+//!   UDP port is refused; a Remote Control route keeps TCP. Remote Control's peer rules cover its UDP flows too.
 //! - A Remote Control route records each connection's peer (its WireGuard address) with a cancel handle of its own.
 //!   [`Routes::drop_peer`] (`remote_control.drop_peer`, sent when the Hub revokes a grant or an identity) closes one
 //!   peer's connections on one Instance or on all of them, and refuses that peer's new connections there until a
@@ -322,7 +323,7 @@ impl Routes {
         }
     }
 
-    /// Enables Remote Control datagrams with independent guest and host address evidence.
+    /// Enables both services' datagrams with independent guest and host address evidence.
     pub(crate) fn with_udp(
         mut self,
         links: Arc<super::Links>,
@@ -390,11 +391,7 @@ impl Routes {
         self.check(key, at)?;
         self.close_key(key);
         let socket = bind(at)?;
-        let udp = if key.service == Service::RemoteControl && self.udp.is_some() {
-            udp::bind(at, key.instance)
-        } else {
-            None
-        };
+        let udp = self.bind_udp(key, at)?;
         let mut state = self.state();
         conflict(&state, key, at)?;
         let generation = state.alloc_generation();
@@ -407,6 +404,21 @@ impl Routes {
             },
         );
         Ok(generation)
+    }
+
+    /// The route's UDP socket, when datagrams are enabled. Only Remote Control does without one it cannot bind.
+    fn bind_udp(&self, key: Key, at: SocketAddrV4) -> Result<Option<std::net::UdpSocket>, String> {
+        if self.udp.is_none() {
+            return Ok(None);
+        }
+        match (std::net::UdpSocket::bind(at), key.service) {
+            (Ok(socket), _) => Ok(Some(socket)),
+            (Err(error), Service::Conn) => Err(listen_error(format_args!("UDP {at}"), &error)),
+            (Err(error), Service::RemoteControl) => {
+                tracing::warn!(instance = key.instance, %error, "Remote Control UDP unavailable");
+                Ok(None)
+            }
+        }
     }
 
     /// Rechecks tunnel admission and starts forwarding the endpoint Instance `instance` holds to VMPal's forward at
@@ -451,6 +463,18 @@ impl Routes {
             return Ok(());
         };
         let at = route.at;
+        // The held socket may have queued datagrams before activation. Only a
+        // new bind after the final admission check may carry client traffic.
+        let udp = match held_udp {
+            Some(held) => {
+                drop(held);
+                self.bind_udp(key, at)?
+            }
+            None => None,
+        };
+        let relay = self.udp.as_ref().zip(udp).map(|(config, socket)| {
+            config.relay(socket, key, udp::Profile::new(key.service, &self.peers))
+        });
         let listener = {
             let _entered = runtime.enter();
             // Linux checks TIME_WAIT again at listen, so restore reuse when the hold ends.
@@ -468,15 +492,7 @@ impl Routes {
             Service::Conn => None,
             Service::RemoteControl => Some((Arc::clone(&self.peers), key.instance)),
         };
-        // The held socket may have queued datagrams before activation. Only a
-        // new bind after the final admission check may carry viewer traffic.
-        let udp = held_udp.and_then(|held| {
-            drop(held);
-            let config = self.udp.as_ref()?;
-            let socket = udp::bind(at, key.instance)?;
-            Some(config.relay(socket, key.instance, Arc::clone(&self.peers)))
-        });
-        let task = runtime.spawn(serve_route(listener, forward, stop.clone(), track, udp));
+        let task = runtime.spawn(serve_route(listener, forward, stop.clone(), track, relay));
         let generation = state.alloc_generation();
         state.open.insert(
             key,
@@ -687,6 +703,8 @@ impl Drop for Routes {
 /// # Errors
 /// `conn.unready` when it does not answer, or `conn.environment_mismatch` when another server answers.
 pub(crate) fn same_environment(at: SocketAddrV4, expected: &str) -> Result<(), String> {
+    #[cfg(test)]
+    let at = fake::placed(at);
     let found = orbit_agent::conn_guest::environment(at)?;
     if found.id == expected {
         Ok(())
@@ -704,18 +722,17 @@ pub(crate) fn same_environment(at: SocketAddrV4, expected: &str) -> Result<(), S
 /// the port, so a wildcard socket of either family refuses the route first. A socket on exactly `at` refuses the bind
 /// itself.
 fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
-    let refuse = |e: std::io::Error| {
-        let code = if e.kind() == std::io::ErrorKind::AddrInUse {
-            "conn.listen_conflict"
-        } else {
-            "conn.listen_unavailable"
-        };
-        format!("{code}: cannot listen on {at}: {e}")
-    };
+    let refuse = |e: std::io::Error| listen_error(at, &e);
     // A test hands over the socket it has held on `at` since it chose the port, so no other socket can take the
     // endpoint first (`fake::claim`). It carries `SO_REUSEADDR` again, as a fresh socket would, so the probe passes it by.
     #[cfg(test)]
     let claimed = fake::take_claim(at);
+    #[cfg(test)]
+    let unclaimed_wildcard = if claimed.is_some() {
+        fake::settled_wildcard
+    } else {
+        unclaimed_wildcard
+    };
     unclaimed_wildcard(at.port())?;
     #[cfg(test)]
     if let Some(socket) = claimed {
@@ -725,11 +742,23 @@ fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
     }
     let socket = TcpSocket::new_v4().map_err(refuse)?;
     socket.set_reuseaddr(true).map_err(refuse)?;
+    #[cfg(test)]
+    let at = fake::placed(at);
     socket.bind(at.into()).map_err(refuse)?;
     // Linux permits a second SO_REUSEADDR socket to listen while this one is only bound.
     #[cfg(all(test, target_os = "linux"))]
     socket.set_reuseaddr(false).map_err(refuse)?;
     Ok(socket)
+}
+
+/// Why `endpoint` cannot be bound: another socket holds it, or this host cannot listen there.
+fn listen_error(endpoint: impl std::fmt::Display, error: &std::io::Error) -> String {
+    let code = if error.kind() == std::io::ErrorKind::AddrInUse {
+        "conn.listen_conflict"
+    } else {
+        "conn.listen_unavailable"
+    };
+    format!("{code}: cannot listen on {endpoint}: {error}")
 }
 
 /// Refuses a port a wildcard socket holds: a probe binds each wildcard with `SO_REUSEADDR`, which only an exact holder
@@ -909,6 +938,69 @@ pub(crate) mod fake {
 
     use super::*;
 
+    /// Whether this host delivers connections to this test binary on none of its private addresses. macOS's Application
+    /// Firewall withholds them from an unsigned binary, whatever the route does.
+    fn withheld() -> bool {
+        static WITHHELD: OnceLock<bool> = OnceLock::new();
+        *WITHHELD.get_or_init(|| {
+            std::env::var_os("ORBIT_TEST_ROUTES_ON_LOOPBACK").is_some()
+                || !private_addresses()
+                    .iter()
+                    .any(|(_, addr)| refuses_a_closed_port(*addr) && accepts(*addr))
+        })
+    }
+
+    /// Where the endpoint `at` is on this host: the one place that says so, for the route under test, its holders and its
+    /// clients alike. That is `at` itself, unless the host withholds connections on private addresses. Then every private
+    /// endpoint has a loopback port of its own, which a firewall leaves alone, and the tests prove the same.
+    pub(crate) fn placed(at: SocketAddrV4) -> SocketAddrV4 {
+        static PLACES: Mutex<Option<HashMap<SocketAddrV4, u16>>> = Mutex::new(None);
+        if at.port() == 0 || !at.ip().is_private() || !withheld() {
+            return at;
+        }
+        let mut places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
+        let port = *places.get_or_insert_default().entry(at).or_insert_with(|| {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .and_then(|free| free.local_addr())
+                .expect("a free loopback port")
+                .port()
+        });
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+    }
+
+    /// `at` with a port the host picks now, when it is placed elsewhere and names none.
+    fn numbered(at: SocketAddrV4) -> std::io::Result<SocketAddrV4> {
+        if at.port() != 0 || !at.ip().is_private() || !withheld() {
+            return Ok(at);
+        }
+        let port = TcpListener::bind(at)?.local_addr()?.port();
+        Ok(SocketAddrV4::new(*at.ip(), port))
+    }
+
+    /// Another process's listener on a private endpoint of `listen`.
+    pub(crate) fn holder(listen: Ipv4Addr) -> std::io::Result<(TcpListener, SocketAddrV4)> {
+        let at = numbered(SocketAddrV4::new(listen, 0))?;
+        let listener = TcpListener::bind(placed(at))?;
+        let port = if at.port() == 0 {
+            listener.local_addr()?.port()
+        } else {
+            at.port()
+        };
+        Ok((listener, SocketAddrV4::new(listen, port)))
+    }
+
+    /// A connection to the endpoint `at`.
+    pub(crate) fn connect(at: SocketAddrV4) -> std::io::Result<TcpStream> {
+        TcpStream::connect(placed(at))
+    }
+
+    /// What the server at the endpoint `at` answers for its environment.
+    pub(crate) fn environment(
+        at: SocketAddrV4,
+    ) -> Result<orbit_agent::conn_guest::Environment, String> {
+        orbit_agent::conn_guest::environment(placed(at))
+    }
+
     /// Sockets tests bound on private endpoints, each waiting for the route that binds its address.
     static CLAIMS: Mutex<Vec<(SocketAddrV4, TcpSocket)>> = Mutex::new(Vec::new());
 
@@ -946,15 +1038,21 @@ pub(crate) mod fake {
     /// # Errors
     /// Another socket holds `at` (`AddrInUse`), or the socket cannot be made.
     pub(crate) fn claim(at: SocketAddrV4) -> std::io::Result<Claim> {
+        let at = numbered(at)?;
         let socket = TcpSocket::new_v4()?;
         socket.set_reuseaddr(true)?;
-        socket.bind(at.into())?;
+        socket.bind(placed(at).into())?;
         // As `bind` does: Linux lets a second `SO_REUSEADDR` socket bind beside one that does not listen yet.
         #[cfg(target_os = "linux")]
         socket.set_reuseaddr(false)?;
-        let std::net::SocketAddr::V4(at) = socket.local_addr()? else {
-            unreachable!("an IPv4 socket")
-        };
+        let at = SocketAddrV4::new(
+            *at.ip(),
+            if at.port() == 0 {
+                socket.local_addr()?.port()
+            } else {
+                at.port()
+            },
+        );
         CLAIMS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1013,8 +1111,12 @@ pub(crate) mod fake {
     /// closed there, so [`refused`]'s wait for a released descriptor does not apply, and anything else (an answer, or a
     /// connection macOS drops for a bound socket) is another holder. It takes at most [`FREE_WAIT`].
     pub(crate) fn refuses_now(at: SocketAddrV4) -> bool {
+        refuses(placed(at).into())
+    }
+
+    fn refuses(at: std::net::SocketAddr) -> bool {
         matches!(
-            TcpStream::connect_timeout(&at.into(), FREE_WAIT),
+            TcpStream::connect_timeout(&at, FREE_WAIT),
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused
         )
     }
@@ -1099,19 +1201,15 @@ pub(crate) mod fake {
     /// A private, non-loopback IPv4 address of this host that stands in for the Orbit tunnel address, with its
     /// interface. Loopback cannot stand in: VMPal's forward holds `127.0.0.1` on the same port.
     ///
-    /// The tests prove a closed endpoint by its refusal, so the first private address that refuses a port nothing holds
-    /// is taken, whatever order the host lists its interfaces in. A host's own WireGuard tunnel address may drop such a
-    /// connection instead; only when every private address does is the first one taken.
+    /// The first private address that delivers connections and refuses a closed port is taken, whatever order the host
+    /// lists its interfaces in. A host's own WireGuard tunnel address may drop a connection to a closed port. When no
+    /// address does both, any will do: [`placed`] keeps the tests' sockets off it.
     pub(crate) fn stand_in() -> Option<(String, Ipv4Addr)> {
-        let private: Vec<_> = interfaces()
-            .into_iter()
-            .filter(|(_, addr)| addr.is_private())
-            .collect();
-        let found = private
+        let private = private_addresses();
+        let usable = private
             .iter()
-            .find(|(_, addr)| refuses_a_closed_port(*addr))
-            .or(private.first())
-            .cloned();
+            .find(|(_, addr)| refuses_a_closed_port(*addr) && accepts(*addr));
+        let found = usable.or(private.first()).cloned();
         if found.is_none() {
             eprintln!(
                 "no private IPv4 address on this host: the route proof needs one and is skipped"
@@ -1120,14 +1218,40 @@ pub(crate) mod fake {
         found
     }
 
+    fn private_addresses() -> Vec<(String, Ipv4Addr)> {
+        interfaces()
+            .into_iter()
+            .filter(|(_, addr)| addr.is_private())
+            .collect()
+    }
+
+    /// Whether a listener of this process on `addr` gets a connection made to it. A firewall can complete the handshake
+    /// and still withhold the connection from the listener, so only the accept counts.
+    pub(crate) fn accepts(addr: Ipv4Addr) -> bool {
+        let accepted = || -> std::io::Result<bool> {
+            let listener = TcpListener::bind((addr, 0))?;
+            listener.set_nonblocking(true)?;
+            let _client = TcpStream::connect_timeout(&listener.local_addr()?, FREE_WAIT)?;
+            let deadline = Instant::now() + FREE_WAIT;
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok(_) => return Ok(true),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(false)
+        };
+        accepted().unwrap_or(false)
+    }
+
     /// Whether `addr` refuses a connection to a port that was just bound there and released.
     fn refuses_a_closed_port(addr: Ipv4Addr) -> bool {
         TcpListener::bind((addr, 0))
             .and_then(|probe| probe.local_addr())
-            .is_ok_and(|at| match at {
-                std::net::SocketAddr::V4(at) => refuses_now(at),
-                std::net::SocketAddr::V6(_) => false,
-            })
+            .is_ok_and(refuses)
     }
 
     /// Routes that admit only `listen`.
@@ -1338,14 +1462,14 @@ pub(crate) mod fake {
 
     /// One HTTP/1.0 request through `at` with `bearer`; answers the status.
     pub(crate) fn status(at: SocketAddrV4, path: &str, bearer: Option<&str>) -> u16 {
-        orbit_agent::conn_guest::http(at, "GET", path, bearer, None)
+        orbit_agent::conn_guest::http(placed(at), "GET", path, bearer, None)
             .expect("the request is answered")
             .0
     }
 
     /// Opens an echo stream through `at` with `bearer`; answers the socket after the response head.
     pub(crate) fn open_stream(at: SocketAddrV4, bearer: &str) -> TcpStream {
-        stream_on(TcpStream::connect(at).expect("connect"), at, bearer)
+        stream_on(connect(at).expect("connect"), at, bearer)
     }
 
     /// A connection to `at` from source address `from`, so the route sees `from` as its peer.
@@ -1365,7 +1489,7 @@ pub(crate) mod fake {
             socket
                 .bind(SocketAddrV4::new(from, 0).into())
                 .map_err(|e| failed("bind", e))?;
-            let stream = socket.connect(at.into()).await;
+            let stream = socket.connect(placed(at).into()).await;
             stream.map_err(|e| failed("connect", e))?.into_std()
         })?;
         stream.set_nonblocking(false)?;
@@ -1452,10 +1576,28 @@ pub(crate) mod fake {
     const SOCKET_RELEASE_WAIT: Duration = Duration::from_secs(10);
     const SOCKET_RELEASE_POLL: Duration = Duration::from_millis(10);
 
+    /// The route's wildcard check for a port the test claimed. [`claimed`] probed the same wildcards just before, and a
+    /// child that another test thread starts meanwhile inherits that closed probe until its `execve()`. The check would
+    /// take it for another holder, so it runs again until the probe is gone. A holder that stays is still refused.
+    pub(super) fn settled_wildcard(port: u16) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + SOCKET_RELEASE_WAIT;
+        loop {
+            match unclaimed_wildcard(port) {
+                Err(e)
+                    if e.starts_with("conn.listen_conflict")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(SOCKET_RELEASE_POLL);
+                }
+                checked => return checked,
+            }
+        }
+    }
+
     /// Binds `at` after the route or fake guest that held it has been closed, polling briefly on
     /// `AddrInUse` while any concurrent `fork()` child finishes `execve()` or `_exit()`.
     pub(crate) fn bind_released(at: SocketAddrV4) -> std::io::Result<TcpListener> {
-        released(|| TcpListener::bind(at))
+        released(|| TcpListener::bind(placed(at)))
     }
 
     fn released<T>(bind: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
@@ -1477,7 +1619,7 @@ pub(crate) mod fake {
     /// Whether no connection to `at` is established: refused, or, as macOS does for a bound socket that does not listen,
     /// dropped until the timeout.
     pub(crate) fn unreachable(at: SocketAddrV4) -> bool {
-        TcpStream::connect_timeout(&at.into(), Duration::from_secs(1)).is_err()
+        TcpStream::connect_timeout(&placed(at).into(), Duration::from_secs(1)).is_err()
     }
 
     /// Whether nothing listens on `at`, polling briefly while any concurrent `fork()` child in
@@ -1489,7 +1631,7 @@ pub(crate) mod fake {
             let timeout = deadline
                 .saturating_duration_since(now)
                 .clamp(Duration::from_millis(1), Duration::from_millis(200));
-            match TcpStream::connect_timeout(&at.into(), timeout) {
+            match TcpStream::connect_timeout(&placed(at).into(), timeout) {
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return true,
                 _ if std::time::Instant::now() < deadline => {
                     std::thread::sleep(SOCKET_RELEASE_POLL);
@@ -1532,6 +1674,8 @@ mod tests {
     const OTHER_VM: Ipv4Addr = Ipv4Addr::new(192, 168, 64, 10);
     const LOCAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
     const LIMIT: Duration = Duration::from_secs(10);
+    const RC_IDLE: Duration = Duration::from_secs(60);
+    const RC_MAX_FLOWS: usize = 32;
 
     fn datagrams() -> UdpSocket {
         let socket = UdpSocket::bind(LOCAL).unwrap();
@@ -1612,34 +1756,51 @@ mod tests {
             }
         }
 
+        /// The next matching progress of the Instance's Remote Control relay.
         fn wait(&self, instance: u64, done: impl Fn(&udp::Progress) -> bool) -> udp::Progress {
+            self.wait_for(Key::remote_control(instance), done)
+        }
+
+        fn wait_for(&self, key: Key, done: impl Fn(&udp::Progress) -> bool) -> udp::Progress {
             let deadline = Instant::now() + LIMIT;
             loop {
                 let p = self
                     .progress
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     .unwrap();
-                if p.instance == instance && done(&p) {
+                if p.key == key && done(&p) {
                     return p;
                 }
             }
         }
 
         fn hold(&self, instance: u64) -> SocketAddrV4 {
+            self.hold_key(Key::remote_control(instance))
+        }
+
+        fn hold_key(&self, key: Key) -> SocketAddrV4 {
             let (probe, claim) = claimed_datagrams();
             drop(probe);
-            self.routes
-                .hold(Key::remote_control(instance), claim.at)
-                .unwrap();
+            self.routes.hold(key, claim.at).unwrap();
             claim.at
         }
 
         fn open(&self, instance: u64, ip: Ipv4Addr) -> SocketAddrV4 {
             self.links.report(instance, Some(ip), true);
-            let at = self.hold(instance);
-            self.routes.activate(Key::remote_control(instance)).unwrap();
-            let p = self.wait(instance, |p| p.checks == 1);
-            assert_eq!(p.target, Some(SocketAddrV4::new(ip, 3780)));
+            self.activated(Key::remote_control(instance), ip, 3780)
+        }
+
+        /// Opens the Conn route of a guest whose Remote Control is not ready.
+        fn open_conn(&self, instance: u64, ip: Ipv4Addr) -> SocketAddrV4 {
+            self.links.report(instance, Some(ip), false);
+            self.activated(instance.into(), ip, 3773)
+        }
+
+        fn activated(&self, key: Key, ip: Ipv4Addr, port: u16) -> SocketAddrV4 {
+            let at = self.hold_key(key);
+            self.routes.activate(key).unwrap();
+            let p = self.wait_for(key, |p| p.checks == 1);
+            assert_eq!(p.target, Some(SocketAddrV4::new(ip, port)));
             at
         }
 
@@ -1973,7 +2134,7 @@ mod tests {
             let peers = Arc::new(Peers::new(Box::new(Instant::now)));
             let tracked = peers.admit(7, PEER_A).unwrap();
             let (_link, ready) = tokio::sync::watch::channel(Some(VM));
-            udp::send(&tracked, &ready, || {
+            udp::send(Some(&tracked), &ready, || {
                 assert!(
                     peers.state.try_lock().is_ok(),
                     "a send holds the host-wide peer lock"
@@ -1988,7 +2149,7 @@ mod tests {
                     (Arc::clone(&revoked), Arc::clone(&sent), Arc::clone(&late));
                 std::thread::spawn(move || {
                     while !tracked.cancel.is_cancelled() || sent.load(Ordering::Relaxed) == 0 {
-                        udp::send(&tracked, &ready, || {
+                        udp::send(Some(&tracked), &ready, || {
                             if revoked.load(Ordering::SeqCst) {
                                 late.fetch_add(1, Ordering::SeqCst);
                             }
@@ -1999,7 +2160,7 @@ mod tests {
                     }
                     // Sends after the drop are suppressed, not errors.
                     for _ in 0..10 {
-                        udp::send(&tracked, &ready, || {
+                        udp::send(Some(&tracked), &ready, || {
                             late.fetch_add(1, Ordering::SeqCst);
                             Ok(1)
                         })
@@ -2025,13 +2186,13 @@ mod tests {
     fn check_flow_limit() {
         let test = UdpTest::new();
         let at = test.open(7, VM);
-        let viewers: Vec<_> = (0..udp::MAX_FLOWS).map(|_| datagrams()).collect();
+        let viewers: Vec<_> = (0..RC_MAX_FLOWS).map(|_| datagrams()).collect();
         for viewer in &viewers {
             test.request(viewer, at, b"bind");
         }
         datagrams().send_to(b"overflow", at).unwrap();
-        let full = test.wait(7, |p| p.packets > udp::MAX_FLOWS);
-        assert_eq!(full.flows, udp::MAX_FLOWS);
+        let full = test.wait(7, |p| p.packets > RC_MAX_FLOWS);
+        assert_eq!(full.flows, RC_MAX_FLOWS);
         test.request(&viewers[0], at, b"still live");
         test.routes.close(7);
     }
@@ -2059,7 +2220,16 @@ mod tests {
         let (_link, ready) = tokio::sync::watch::channel(Some(VM));
         let client = viewer.local_addr().unwrap();
         let mut flow = tokio::spawn(async move {
-            udp::carry(upstream, &listener, client, rx, tracked, ready).await
+            udp::carry(
+                upstream,
+                &listener,
+                client,
+                rx,
+                Some(tracked),
+                ready,
+                RC_IDLE,
+            )
+            .await
         });
 
         // spawn_blocking inhibits Tokio's clock auto-advance while the kernel
@@ -2071,7 +2241,7 @@ mod tests {
         })
         .await
         .unwrap();
-        tokio::time::advance(udp::IDLE / 2).await;
+        tokio::time::advance(RC_IDLE / 2).await;
         spawn_blocking(move || {
             guest.send_to(&[2], from).unwrap();
             assert_eq!(receive(&viewer, &[2]), at);
@@ -2081,11 +2251,11 @@ mod tests {
 
         // Video extends the flow past the original deadline, then silence expires it.
         assert!(
-            timeout(udp::IDLE / 2 + Duration::from_secs(1), &mut flow)
+            timeout(RC_IDLE / 2 + Duration::from_secs(1), &mut flow)
                 .await
                 .is_err()
         );
-        timeout(udp::IDLE / 2, flow)
+        timeout(RC_IDLE / 2, flow)
             .await
             .expect("idle flow expired")
             .unwrap()
@@ -2119,7 +2289,16 @@ mod tests {
         let (_link, ready) = tokio::sync::watch::channel(Some(VM));
         let client = datagrams().local_addr().unwrap();
         let mut flow = tokio::spawn(async move {
-            udp::carry(upstream, &listener, client, rx, tracked, ready).await
+            udp::carry(
+                upstream,
+                &listener,
+                client,
+                rx,
+                Some(tracked),
+                ready,
+                RC_IDLE,
+            )
+            .await
         });
 
         let bind = vec![7; 28];
@@ -2141,7 +2320,7 @@ mod tests {
 
         // The viewer is gone: no more keepalives, and the flow ends 60 s after the last one.
         assert!(
-            timeout(udp::IDLE - KEEPALIVE - Duration::from_secs(1), &mut flow)
+            timeout(RC_IDLE - KEEPALIVE - Duration::from_secs(1), &mut flow)
                 .await
                 .is_err()
         );
@@ -2182,7 +2361,15 @@ mod tests {
                 (
                     guest,
                     tx,
-                    udp::carry(upstream, listener, viewer, rx, tracked, ready),
+                    udp::carry(
+                        upstream,
+                        listener,
+                        viewer,
+                        rx,
+                        Some(tracked),
+                        ready,
+                        RC_IDLE,
+                    ),
                 )
             }
         };
@@ -2217,17 +2404,137 @@ mod tests {
         let (probe, conn) = claimed_datagrams();
         // Only Remote Control starts with its UDP port occupied.
         drop(probe);
+        test.links.report(7, Some(VM), true);
         test.routes.open(7, conn.at).unwrap();
         test.routes.open(Key::remote_control(7), rc.at).unwrap();
         for at in [conn.at, rc.at] {
             let mut stream = open_stream(at, TOKEN);
             assert_eq!(echo(&mut stream, b"TCP"), b"TCP");
         }
-        UdpSocket::bind(conn.at)
-            .expect("Conn has no UDP listener")
-            .send_to(b"holder", rc.at)
-            .unwrap();
+        let viewer = datagrams();
+        viewer.send_to(b"holder", rc.at).unwrap();
         receive(&occupied, b"holder");
+        test.wait_for(7.into(), |p| p.target.is_some());
+        test.request(&viewer, conn.at, b"QUIC");
+        test.routes.close(7);
+    }
+
+    #[test]
+    fn udp_relay_profiles_bound_each_service() {
+        let peers = Arc::new(Peers::new(Box::new(Instant::now)));
+        let conn = udp::Profile::new(Service::Conn, &peers);
+        assert_eq!((conn.guest_port, conn.max_flows), (3773, 64));
+        assert_eq!(conn.queue_capacity, 256);
+        assert_eq!(conn.idle_timeout, Duration::from_secs(130));
+        assert!(conn.peers.is_none());
+        let rc = udp::Profile::new(Service::RemoteControl, &peers);
+        assert_eq!((rc.guest_port, rc.max_flows), (3780, RC_MAX_FLOWS));
+        assert_eq!((rc.queue_capacity, rc.idle_timeout), (4, RC_IDLE));
+        assert!(rc.peers.is_some_and(|own| Arc::ptr_eq(&own, &peers)));
+    }
+
+    #[test]
+    fn udp_relay_conn_carries_bursts_both_ways_and_close_releases_its_socket() {
+        isolated_udp_test(check_conn_burst);
+    }
+
+    fn check_conn_burst() {
+        const BURST: u8 = 64;
+        let test = UdpTest::new();
+        let at = test.open_conn(7, VM);
+        let client = datagrams();
+        let upstream = test.request(&client, at, b"initial");
+        for n in 0..BURST {
+            client.send_to(&[n], at).unwrap();
+        }
+        for n in 0..BURST {
+            assert_eq!(receive(&test.guest, &[n]), upstream);
+        }
+        for n in 0..BURST {
+            test.guest.send_to(&[n], upstream).unwrap();
+        }
+        for n in 0..BURST {
+            assert_eq!(receive(&client, &[n]), at.into());
+        }
+        // Remote Control coming up or going away leaves Conn's flow and its upstream socket alone.
+        for ready in [true, false] {
+            test.links.report(7, Some(VM), ready);
+            assert_eq!(test.request(&client, at, b"same flow"), upstream);
+        }
+        test.routes.close(7);
+        UdpSocket::bind(upstream).expect("upstream closed");
+        UdpSocket::bind(at).expect("private UDP endpoint released");
+    }
+
+    /// The burst waits in the flow's own queue here: the flow is not polled until all of it has arrived.
+    #[test]
+    fn udp_relay_conn_queue_holds_a_burst_that_overflows_remote_control() {
+        let peers = Arc::new(Peers::new(Box::new(Instant::now)));
+        let accepted = |service| {
+            let (tx, _rx) = tokio::sync::mpsc::channel::<Vec<u8>>(
+                udp::Profile::new(service, &peers).queue_capacity,
+            );
+            (0..64).filter(|n| tx.try_send(vec![*n]).is_ok()).count()
+        };
+        assert_eq!(accepted(Service::Conn), 64);
+        assert_eq!(accepted(Service::RemoteControl), 4);
+    }
+
+    #[test]
+    fn udp_relay_drop_peer_never_touches_conn_flows() {
+        isolated_udp_test(check_drop_peer_spares_conn);
+    }
+
+    fn check_drop_peer_spares_conn() {
+        let test = UdpTest::new();
+        let rc = test.open(7, VM);
+        let conn = test.activated(7.into(), VM, 3773);
+        let client = datagrams();
+        test.request(&client, rc, b"video");
+        let upstream = test.request(&client, conn, b"QUIC");
+        for instance in [Some(7), None] {
+            test.routes.drop_peer(instance, PEER_A);
+            assert_eq!(test.request(&client, conn, b"still QUIC"), upstream);
+            // A new flow of the refused peer opens too.
+            test.request(&datagrams(), conn, b"new QUIC");
+        }
+        // The same drop ended and refuses this peer's Remote Control flow.
+        client.send_to(b"refused", rc).unwrap();
+        test.wait(7, |p| p.packets == 2 && p.flows == 0);
+        empty(&test.guest);
+        test.routes.close(7);
+    }
+
+    #[test]
+    fn udp_relay_occupied_port_refuses_the_conn_route() {
+        isolated_udp_test(check_occupied_conn_port);
+    }
+
+    fn check_occupied_conn_port() {
+        let test = UdpTest::new();
+        let (occupied, claim) = claimed_datagrams();
+        let error = test.routes.open(7, claim.at).unwrap_err();
+        assert!(error.starts_with("conn.listen_conflict: "), "{error}");
+        assert!(error.contains("UDP"), "{error}");
+        assert_eq!(test.routes.at(7), None);
+        assert!(refused(claim.at), "no TCP listener without UDP");
+        drop(occupied);
+
+        // The port is lost between the hold and the activation.
+        let at = test.hold_key(7.into());
+        let occupied = {
+            let mut state = test.routes.state();
+            let Stage::Held(_, held) = &mut state.open.get_mut(&7.into()).unwrap().stage else {
+                unreachable!()
+            };
+            held.as_ref().unwrap().try_clone().unwrap()
+        };
+        let error = test.routes.activate(7).unwrap_err();
+        assert!(error.starts_with("conn.listen_conflict: "), "{error}");
+        assert_eq!(test.routes.at(7), None);
+        assert!(refused(at), "no TCP listener without UDP");
+        drop(occupied);
+        test.routes.open(7, at).unwrap();
         test.routes.close(7);
     }
 
@@ -2247,10 +2554,7 @@ mod tests {
         let routes = routes_for(listen);
         routes.open(7, at).unwrap();
         assert_eq!(routes.at(7), Some(at));
-        assert_eq!(
-            orbit_agent::conn_guest::environment(at).unwrap().id,
-            "env-7"
-        );
+        assert_eq!(environment(at).unwrap().id, "env-7");
         let mut stream = open_stream(at, TOKEN);
         assert_eq!(echo(&mut stream, b"first turn"), b"first turn");
         let large = vec![b'x'; 256 * 1024];
@@ -2278,7 +2582,10 @@ mod tests {
         routes.hold(7, at).unwrap();
         assert!(!routes.active(7));
         assert!(unreachable(at), "a held endpoint forwards nothing");
-        assert!(StdListener::bind(at).is_err(), "no other socket takes it");
+        assert!(
+            StdListener::bind(placed(at)).is_err(),
+            "no other socket takes it"
+        );
         let error = routes.hold(8, at).unwrap_err();
         assert!(error.starts_with("conn.listen_conflict"), "{error}");
         routes.activate(7).unwrap();
@@ -2335,15 +2642,12 @@ mod tests {
         assert_eq!(status(at, "/api/threads", Some(TOKEN)), 200);
 
         // A socket of another process on the private address keeps it, even with `SO_REUSEADDR` on its side.
-        let holder = StdListener::bind((listen, 0)).unwrap();
-        let std::net::SocketAddr::V4(taken) = holder.local_addr().unwrap() else {
-            unreachable!()
-        };
+        let (holder, taken) = holder(listen).unwrap();
         let error = routes.open(9, taken).unwrap_err();
         assert!(error.starts_with("conn.listen_conflict"), "{error}");
         assert_eq!(routes.at(9), None);
         holder.set_nonblocking(true).unwrap();
-        let _client = std::net::TcpStream::connect(taken).unwrap();
+        let _client = connect(taken).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert!(holder.accept().is_ok(), "the holder still accepts");
 
@@ -2373,14 +2677,8 @@ mod tests {
         let routes = routes_for(listen);
         let (mut first, at7) = open_claimed_guest(&routes, listen, 7, "env-7", &[TOKEN]);
         let (_second, at8) = open_claimed_guest(&routes, listen, 8, "env-8", &[TOKEN]);
-        assert_eq!(
-            orbit_agent::conn_guest::environment(at7).unwrap().id,
-            "env-7"
-        );
-        assert_eq!(
-            orbit_agent::conn_guest::environment(at8).unwrap().id,
-            "env-8"
-        );
+        assert_eq!(environment(at7).unwrap().id, "env-7");
+        assert_eq!(environment(at8).unwrap().id, "env-8");
         let mut stream7 = open_stream(at7, TOKEN);
         let mut stream8 = open_stream(at8, TOKEN);
         assert_eq!(echo(&mut stream7, b"seven"), b"seven");
@@ -2396,13 +2694,10 @@ mod tests {
 
         // The endpoint is free at once: the Instance's route opens on it again.
         routes.open(7, at7).unwrap();
-        assert_eq!(
-            orbit_agent::conn_guest::environment(at7).unwrap().id,
-            "env-7"
-        );
+        assert_eq!(environment(at7).unwrap().id, "env-7");
         // A guest that is gone leaves the route refusing nothing at the listener but ending every connection.
         first.stop();
-        assert!(orbit_agent::conn_guest::environment(at7).is_err());
+        assert!(environment(at7).is_err());
         routes.close(7);
         routes.close(8);
         assert!(refused(at8));
@@ -2498,6 +2793,32 @@ mod tests {
         assert_eq!(routes.at(7), None);
     }
 
+    /// Another test thread's child can hold the claim's own closed probe for a moment. The route waits for it.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_claimed_endpoint_opens_after_an_inherited_probe_is_gone() {
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        let (_guest, claim) = claimed_guest(listen, "env-7", &[TOKEN]);
+        let at = claim.at;
+        let inherited = TcpSocket::new_v4().unwrap();
+        inherited.set_reuseaddr(true).unwrap();
+        // The claim's own probe may linger here too.
+        let wildcard = SocketAddr::from((Ipv4Addr::UNSPECIFIED, at.port()));
+        while inherited.bind(wildcard).is_err() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(unclaimed_wildcard(at.port()).is_err());
+        let child = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(inherited);
+        });
+        let routes = routes_for(listen);
+        routes.hold(7, at).unwrap();
+        child.join().unwrap();
+    }
+
     #[test]
     fn disconnect_before_activation_rechecks_and_releases_held_endpoint() {
         use std::sync::Arc;
@@ -2538,7 +2859,8 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
-        // Pick two distinct bindable IPv4 addresses separate from FakeGuest's 127.0.0.1.
+        // Pick two distinct bindable IPv4 addresses separate from FakeGuest's 127.0.0.1, those that accept connections
+        // first. An address a firewall filters is still used when there is no other: the test then fails, never skips.
         let pair = if StdListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).is_ok()
             && StdListener::bind((Ipv4Addr::new(127, 0, 0, 3), 0)).is_ok()
         {
@@ -2551,6 +2873,7 @@ mod tests {
                 .collect();
             addrs.sort();
             addrs.dedup();
+            addrs.sort_by_cached_key(|ip| !accepts(*ip));
             (addrs.len() >= 2).then(|| (addrs[0], addrs[1]))
         };
         let Some((addr_a, addr_b)) = pair else {
@@ -2753,7 +3076,7 @@ mod tests {
                 "env-rc-8",
                 &[TOKEN],
             );
-            // The Instance's Conn route (Factory's route) is open on the same address beside it.
+            // The Instance's Conn route (Conn Server's route) is open on the same address beside it.
             let (_conn7, conn7_at) = open_claimed_guest(&routes, listen, 7, "env-7", &[TOKEN]);
 
             let mut a7 = open_stream_from(PEER_A, rc7_at, TOKEN)?;

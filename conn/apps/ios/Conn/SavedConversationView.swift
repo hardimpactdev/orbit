@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// A finished task agent's current conversation as Hub saved it: its user and assistant text, in
-/// order. Read only. Built from the resolver's History answer, never from a Station, and never
+/// order. Read only. Built from the resolver's History answer, never from a Conn Server, and never
 /// stored.
 struct SavedConversation: Equatable {
     struct Row: Identifiable, Equatable {

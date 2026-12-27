@@ -113,7 +113,7 @@ private func hubClient(_ host: String = "hub.invalid") -> AgentClient {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [HubStub.self]
     return AgentClient(
-        gatewayBaseURL: URL(string: "https://\(host)/root")!, session: URLSession(configuration: configuration))
+        hubBaseURL: URL(string: "https://\(host)/root")!, session: URLSession(configuration: configuration))
 }
 
 @Test func groupedSearchUsesLocalIdentityAndPreservesManagerStates() async throws {

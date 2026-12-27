@@ -1,7 +1,7 @@
 import XCTest
 @testable import Conn
 
-/// The app shows the Commander identity, keeps its Conn bundle identifier and opens both `orbit://` and
+/// The app shows the Conn identity, keeps its Conn bundle identifier and opens both `orbit://` and
 /// `conn://` links.
 final class AppMetadataTests: XCTestCase {
     #if DEBUG && targetEnvironment(simulator)
@@ -16,8 +16,8 @@ final class AppMetadataTests: XCTestCase {
         get throws { try XCTUnwrap(Bundle(for: CoreStore.self).infoDictionary) }
     }
 
-    func testDisplayNameIsCommander() throws {
-        XCTAssertEqual(try info["CFBundleDisplayName"] as? String, "Commander")
+    func testDisplayNameIsConn() throws {
+        XCTAssertEqual(try info["CFBundleDisplayName"] as? String, "Conn")
     }
 
     func testBundleIdentifierIsUnchanged() throws {
@@ -30,13 +30,13 @@ final class AppMetadataTests: XCTestCase {
         XCTAssertEqual(Set(schemes), ["orbit", "conn"])
     }
 
-    func testUsageDescriptionsNameCommanderAndFactory() throws {
+    func testUsageDescriptionsNameConn() throws {
         let info = try info
         XCTAssertEqual(info["NSLocalNetworkUsageDescription"] as? String,
-                       "Commander connects to your Factory on the local network.")
+                       "Conn connects to your Orbit devices on the local network.")
         XCTAssertEqual(info["NSMicrophoneUsageDescription"] as? String,
-                       "Commander records your voice to dictate messages.")
+                       "Conn records your voice to dictate messages.")
         XCTAssertEqual(info["NSSpeechRecognitionUsageDescription"] as? String,
-                       "Commander uses speech recognition on this device to turn your dictation into text.")
+                       "Conn uses speech recognition on this device to turn your dictation into text.")
     }
 }

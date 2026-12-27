@@ -1,16 +1,21 @@
-//! Tool family handler tests. NATS is not running, so every job that reaches the agent fails as for
-//! an offline node; the agent paths are proven end to end (see `docs/api/tool`).
+//! Tool family handler tests. NATS is not running, so a job that reaches the agent fails as for an offline node
+//! unless the test's app has a fake agent; the agent itself is proven end to end (see `docs/api/tool`).
 
 use std::collections::BTreeMap;
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
-use orbit_proto::{Heartbeat, InstallOutcome, InstallRecord, action, state::NodeState};
+use orbit_proto::{
+    ActionError, Heartbeat, InstallOutcome, InstallRecord, action, state::NodeState,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::api::tests::{TestState, assert_operations_hold_none_of, call, finished, state};
+use crate::api::tests::{
+    TestState, assert_operations_hold_none_of, call, finished, online_node, state,
+};
+use crate::bus::{Bus, fake::Agent};
 use crate::db::{self, tools as tdb};
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -665,7 +670,7 @@ async fn darwin_dispatch_blocks_legacy_pin_and_signs_node_bound_verified_pin(app
     assert!(url.contains("node=mac1"));
 }
 
-/// macOS agent pins require a 40-char commit, the configured Gateway `darwin-arm64` download URL
+/// macOS agent pins require a 40-char commit, the configured Hub `darwin-arm64` download URL
 /// for that commit, `source = "orbit-agent"`, and a verified retained signed archive; Linux agent
 /// pins keep their existing URL rules, and `release` Tools admit no query at all.
 #[laravel::test(app = testing_with_darwin_verifier)]
@@ -845,7 +850,7 @@ async fn agent_pins_enforce_verified_darwin_pins_and_preserve_linux(app: Applica
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
     finished(&state, answer["data"]["id"].as_str().unwrap()).await;
 
-    // Existing Linux agent pins still accept Gateway Linux pins and direct HTTPS URLs.
+    // Existing Linux agent pins still accept Hub Linux pins and direct HTTPS URLs.
     node("n1").await;
     let linux_id = agent_tool("n1").await.id;
     let linux_uri = format!("/api/v1/tools/{linux_id}/update");
@@ -1377,6 +1382,193 @@ async fn scan_and_manager_list_need_an_online_node(app: Application) {
         None,
     )
     .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// An agent that answers each Tool read and removal, or refuses it on the node `broken`.
+fn with_tool_agent() -> Application {
+    crate::app::testing_builder(|state| {
+        let agent = Agent::new_with_node(|node, kind, _| {
+            if node == "broken" {
+                return Err(ActionError::coded("tool.package_held", "dpkg is locked"));
+            }
+            Ok(match kind {
+                orbit_proto::rpc::kind::TOOL_SCAN => json!({"managers": [
+                    {"manager": "apt", "scan_state": "complete", "scope": "system",
+                     "packages": {"jq": "1.7.1-3"}},
+                    {"manager": "brew", "scan_state": "not_observed"},
+                ]}),
+                action::TOOL_MANAGER_LIST => {
+                    json!({"managers": [{"manager": "apt", "writable": true}]})
+                }
+                _ => json!({"status": "removed"}),
+            })
+        });
+        state.bus = std::sync::Arc::new(
+            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+    .create()
+}
+
+/// The agent's `(node, kind, params)` so far.
+fn sent(agent: &Agent) -> Vec<(String, String, Value)> {
+    agent
+        .runs()
+        .into_iter()
+        .map(|run| (run.node, run.kind, run.params))
+        .collect()
+}
+
+#[laravel::test(app = with_tool_agent)]
+async fn scan_and_manager_list_answer_what_the_agent_reports(app: Application) {
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap().clone();
+    online_node(&agent, "n1", &[]).await;
+    online_node(&agent, "broken", &[]).await;
+    let get = async |uri: &str| call(&state, Method::GET, uri, None).await;
+
+    let (status, scan) = get("/api/v1/tool-inventory?node=n1").await;
+    assert_eq!(status, StatusCode::OK, "{scan}");
+    assert_eq!(
+        scan["data"],
+        json!({"node": "n1", "managers": [
+            {"manager": "apt", "scan_state": "complete", "scope": "system", "packages": {"jq": "1.7.1-3"}},
+            {"manager": "brew", "scan_state": "not_observed"},
+        ]})
+    );
+    let (status, managers) = get("/api/v1/tool-managers?node=n1").await;
+    assert_eq!(status, StatusCode::OK, "{managers}");
+    assert_eq!(
+        managers["data"],
+        json!({"node": "n1", "managers": [{"manager": "apt", "writable": true}]})
+    );
+
+    for (path, code) in [
+        ("tool-inventory", "tool.scan_failed"),
+        ("tool-managers", "tool.manager_list_failed"),
+    ] {
+        let (status, failed) = get(&format!("/api/v1/{path}?node=broken")).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{path}: {failed}");
+        assert_eq!(failed["error"]["code"], code);
+        let message = failed["error"]["message"].as_str().unwrap();
+        assert!(message.contains("dpkg is locked"), "{failed}");
+    }
+
+    let orders = [
+        ("n1", "tool.scan"),
+        ("n1", "tool.manager_list"),
+        ("broken", "tool.scan"),
+        ("broken", "tool.manager_list"),
+    ]
+    .map(|(node, kind)| (node.to_owned(), kind.to_owned(), json!({})));
+    assert_eq!(sent(&agent), orders);
+    // Both are reads: they register no Tool and record no Operation.
+    assert!(tdb::find("n1", "apt", "jq").await.unwrap().is_none());
+    assert_eq!(crate::api::tests::operation_count().await, 0);
+}
+
+/// A removal forgets its record once the agent confirms it, and keeps a failed one with the agent's code.
+#[laravel::test(app = with_tool_agent)]
+async fn removals_send_one_order_and_settle_with_its_reply(app: Application) {
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap().clone();
+    let remove = async |uri: String, kind: &str| {
+        let (status, answer) = call(&state, Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        assert_eq!(answer["data"]["kind"], kind);
+        finished(&state, answer["data"]["id"].as_str().unwrap()).await
+    };
+    for node in ["n1", "broken"] {
+        online_node(&agent, node, &[]).await;
+        let fails = node == "broken";
+        let tool = owned(node, "jq", None).await;
+        let auth = json!({"login": "deploy", "password": "s3cret-pass"});
+        let repo =
+            tdb::upsert_repository(node, "github-cli", &definition(), Some(auth), Utc::now())
+                .await
+                .unwrap();
+        let before = agent.runs().len();
+        let tool_done = remove(format!("/api/v1/tools/{}", tool.id), "tool.remove").await;
+        let repo_done = remove(
+            format!("/api/v1/apt-repositories/{}", repo.id),
+            "tool.apt_repository_remove",
+        )
+        .await;
+
+        let orders = &sent(&agent)[before..];
+        assert_eq!(orders.len(), 2, "{orders:?}");
+        assert_eq!(
+            (orders[0].0.as_str(), orders[0].1.as_str()),
+            (node, action::TOOL_REMOVE)
+        );
+        assert_eq!(orders[0].2["id"], tool.id);
+        assert_eq!(orders[0].2["manager"], "apt");
+        assert_eq!(orders[0].2["package"], "jq");
+        assert_eq!(orders[0].2["package_owned"], true);
+        // The agent removes a repository by its name; the order carries no login.
+        assert_eq!(
+            orders[1],
+            (
+                node.to_owned(),
+                action::TOOL_APT_REPOSITORY_REMOVE.to_owned(),
+                json!({"name": "github-cli"})
+            )
+        );
+
+        let (tool, repo) = (
+            tdb::get(tool.id).await.unwrap(),
+            tdb::get_repository(repo.id).await.unwrap(),
+        );
+        for done in [&tool_done, &repo_done] {
+            if fails {
+                assert_eq!(done["status"], "failed", "{done}");
+                assert_eq!(done["error_code"], "tool.package_held", "{done}");
+            } else {
+                assert_eq!(done["status"], "succeeded", "{done}");
+                assert_eq!(done["result"], json!({"status": "removed"}));
+            }
+        }
+        if fails {
+            let (tool, repo) = (tool.unwrap(), repo.unwrap());
+            assert_eq!(
+                (tool.status.as_str(), tool.error_code.as_deref()),
+                ("failed", Some("tool.package_held"))
+            );
+            assert_eq!(repo.status, "failed");
+        } else {
+            assert!(tool.is_none() && repo.is_none());
+        }
+    }
+    assert_operations_hold_none_of(&["s3cret-pass"]).await;
+}
+
+/// An offline node gets no order: the removal fails and the repository stays for a retry.
+#[laravel::test(app = with_tool_agent)]
+async fn an_offline_apt_repository_removal_fails_and_can_be_retried(app: Application) {
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap().clone();
+    node("n1").await;
+    let repo = tdb::upsert_repository("n1", "github-cli", &definition(), None, Utc::now())
+        .await
+        .unwrap();
+    let uri = format!("/api/v1/apt-repositories/{}", repo.id);
+    let remove = async || {
+        let (status, answer) = call(&state, Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        finished(&state, answer["data"]["id"].as_str().unwrap()).await
+    };
+    let done = remove().await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["error_code"], "tool.node_offline", "{done}");
+    assert!(agent.runs().is_empty());
+    let kept = tdb::get_repository(repo.id).await.unwrap().unwrap();
+    assert_eq!(kept.status, "failed");
+
+    online_node(&agent, "n1", &[]).await;
+    let done = remove().await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let (status, _) = call(&state, Method::GET, &uri, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -2813,7 +3005,7 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         let cmd_id = answer["data"]["id"].as_i64().unwrap();
         assert_eq!(answer["data"]["manager"], "orbit");
         assert_eq!(answer["data"]["package"], "commander");
-        assert_eq!(answer["data"]["display_name"], "Commander");
+        assert_eq!(answer["data"]["display_name"], "Conn for Mac");
         assert_eq!(answer["data"]["status"], "pending");
         assert_eq!(answer["data"]["owned"], true);
         assert_eq!(*wake_calls.lock().unwrap(), vec![true]);
@@ -3001,11 +3193,11 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         assert_eq!(answer["data"]["display_name"], "Alias App");
 
         // Disabled built-in override keyed via `delivery.target_id = "station"` blocks enrolling `"station"`.
-        let disabled_station = ReleasePipeline {
-            id: TargetId::parse("station-override").unwrap(),
+        let disabled_conn_server = ReleasePipeline {
+            id: TargetId::parse("conn-server-override").unwrap(),
             kind: PipelineKind::MacosApp,
             enabled: true,
-            package: Some("station-custom".into()),
+            package: Some("conn-server-custom".into()),
             display_name: None,
             source: pipeline.source,
             signing: pipeline.signing,
@@ -3019,7 +3211,9 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
             }),
             ios_delivery: None,
         };
-        upsert_release_pipeline(&disabled_station).await.unwrap();
+        upsert_release_pipeline(&disabled_conn_server)
+            .await
+            .unwrap();
         let (status, answer) = post(
             &state,
             "/api/v1/tools",

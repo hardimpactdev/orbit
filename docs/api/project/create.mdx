@@ -2,13 +2,13 @@
 title: "project:create"
 sidebarTitle: "project:create"
 openapi: "/openapi.json POST /api/v1/projects"
-description: "Create a Project record in the Gateway."
+description: "Create a Project record in the Hub."
 ---
 
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Stores a Project record in the Gateway database and returns HTTP `201 Created`. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields are rejected with `422`.
+- **Execution**: Stores a Project record in the Hub database and returns HTTP `201 Created`. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields are rejected with `422`.
 - **Fields and validation**:
   - `slug`: required, 1 to 63 ASCII letters, digits, `-`, or `_`.
   - `type`: required, one of `monorepo`, `laravel-app`, `symfony-app`, `laravel-package`, `node-package`, or `generic`.
@@ -19,7 +19,7 @@ description: "Create a Project record in the Gateway."
     - `repository_url`: required https Git origin (`https://host[:port]/path`), at most 2048 characters, with no user information, whitespace, control characters, `?`, `#`, or `%`. Instances fetch over https only, so a `github.com` SSH origin (`git@github.com:owner/repo` or `ssh://git@github.com/owner/repo`) is stored as `https://github.com/owner/repo`, and any other SSH origin is refused.
     - `root`: required normalized relative path, at most 255 characters, with no `.` or `..` segments. `.` is allowed only for `laravel-package`, `node-package`, and `monorepo`. A `monorepo` at `.` serves no web pages until an Instance sets a web `root` of its own.
     - `source_access`: optional, `github_app` (default) or `gh_cli`. `gh_cli` requires a `github.com` repository URL.
-    - `default_branch`: optional valid Git branch name (`git check-ref-format --branch` rules, at most 255 bytes; shared by the Gateway and the agent, accepting characters such as `+`, `#`, `@`, and UTF-8 while refusing `HEAD`, bare `@`, `.lock` path segments, `..`, `//`, `@{`, control characters, spaces, and `~^:?*[\`). Defaults to `null`.
+    - `default_branch`: optional valid Git branch name (`git check-ref-format --branch` rules, at most 255 bytes; shared by the Hub and the agent, accepting characters such as `+`, `#`, `@`, and UTF-8 while refusing `HEAD`, bare `@`, `.lock` path segments, `..`, `//`, `@{`, control characters, spaces, and `~^:?*[\`). Defaults to `null`.
     - `node` is not allowed.
   - **`generic` Projects**:
     - `node`: optional name of an existing registered node (at most one generic Project per node).

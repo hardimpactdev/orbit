@@ -190,7 +190,7 @@ impl StoreRead<'_> {
         crate::settlement::candidates(self.conn, thread_id)
     }
 
-    /// T3's projection also lists the provider threads this thread's subagents run on
+    /// Upstream's projection also lists the provider threads this thread's subagents run on
     /// (`provider_thread_id IN (SELECT provider_thread_id FROM subagents WHERE thread_id =
     /// …)` in `ProjectionStore`). Those rows live on the child threads; each is read by key.
     pub(super) fn add_subagent_provider_threads(
@@ -244,7 +244,7 @@ impl StoreRead<'_> {
     /// local rows are exactly the first turn items, `omit_local_items` leaves them out of
     /// `turnItems` (the client restores them from `visibleTurnItems` when the snapshot says
     /// `turnItemsOmitLocalVisible`) and the flag is `true`. Otherwise `turnItems` is whole, as
-    /// T3's `omitLocalVisibleTurnItems` returns nothing then.
+    /// Upstream's `omitLocalVisibleTurnItems` returns nothing then.
     pub(crate) fn thread_projection_with(
         &self,
         thread_id: &str,
@@ -348,7 +348,7 @@ impl StoreRead<'_> {
     }
 }
 
-/// `sortMessagesByTurnItemOrder` in T3's `ProjectionStore`: a projection lists messages in
+/// `sortMessagesByTurnItemOrder` in upstream's `ProjectionStore`: a projection lists messages in
 /// the order of the lowest turn item ordinal that shows each (a user or assistant message
 /// item), then by `createdAt`, then by id. So a queued message sits after the answer before
 /// it, whatever the clock stamped.

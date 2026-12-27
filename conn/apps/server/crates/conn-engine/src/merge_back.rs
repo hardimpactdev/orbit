@@ -1,4 +1,4 @@
-//! `thread.merge_back`, as the T3 server merges a fork's work back into its parent
+//! `thread.merge_back`, as the upstream server merges a fork's work back into its parent
 //! (`Orchestrator.ts` `dispatchThreadMergeBack` and the merge-back part of `dispatchMessage`).
 //!
 //! The command records a pending `merge_back` context transfer on the parent. The parent's
@@ -332,7 +332,7 @@ pub(crate) fn consume(
     };
     // This server names the run's provider thread when the run starts (a first run, or after
     // a provider switch). Until then the handoff names a provisional one, which the delivery
-    // replaces (T3 names it `pending:<run>` the same way).
+    // replaces (upstream names it `pending:<run>` the same way).
     let to_provider_thread = if place.provider_thread_id.is_string() {
         place.provider_thread_id.clone()
     } else {
@@ -449,7 +449,7 @@ pub(crate) fn consume(
     }))
 }
 
-/// Appends what the run carries, in T3's order: the handoff, then the transfers.
+/// Appends what the run carries, in upstream's order: the handoff, then the transfers.
 pub(crate) fn append_records(
     tx: &mut Tx<'_>,
     consumption: &Consumption,
@@ -459,7 +459,7 @@ pub(crate) fn append_records(
     instance: Option<&str>,
 ) -> StoreResult<()> {
     // Written before the run they belong to, so their envelopes take the destination
-    // instance from the caller, as T3's do (`modelSelection.instanceId`).
+    // instance from the caller, as upstream's do (`modelSelection.instanceId`).
     tx.append(
         Draft::new(
             thread_id,

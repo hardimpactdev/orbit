@@ -1,4 +1,4 @@
-//! The Gateway command dispatcher supplies no serving services. Use the same
+//! The Hub command dispatcher supplies no serving services. Use the same
 //! authenticated HTTP route as a remote operator, without opening the local DB.
 
 use std::{ffi::OsString, time::Duration};
@@ -10,7 +10,7 @@ use url::Url;
 use crate::catalog::{Catalog, Pin};
 
 const HELP: &str = "usage: orbit-hub ai-router-models <gateway-url> [pin <provider> <family> <model> | clear <provider> <family>]
-Uses the calling WireGuard peer's Gateway access. Pin and clear take effect immediately.
+Uses the calling WireGuard peer's Hub access. Pin and clear take effect immediately.
 ";
 
 #[derive(Deserialize)]
@@ -42,7 +42,7 @@ pub(super) async fn run(args: Vec<OsString>) -> laravel::Result<String> {
     url.set_path("/api/v1/ai-router/models");
     let client = orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(10))
         .build()
-        .map_err(|_| Error::msg("Could not start the Gateway client."))?;
+        .map_err(|_| Error::msg("Could not start the Hub client."))?;
     let request = match args {
         [] => client.get(url),
         ["pin", provider, family, model] => client.patch(url).json(&Pin {
@@ -60,16 +60,16 @@ pub(super) async fn run(args: Vec<OsString>) -> laravel::Result<String> {
     let response = request
         .send()
         .await
-        .map_err(|_| Error::msg("Could not reach the Gateway."))?;
+        .map_err(|_| Error::msg("Could not reach the Hub."))?;
     if !response.status().is_success() {
         return Err(Error::msg(format!(
-            "Gateway refused the model request (HTTP {}).",
+            "Hub refused the model request (HTTP {}).",
             response.status().as_u16()
         )));
     }
     let answer: Answer = orbit_http::read_bounded_json(response, 4 * 1024 * 1024)
         .await
-        .map_err(|_| Error::msg("Invalid Gateway model response."))?;
+        .map_err(|_| Error::msg("Invalid Hub model response."))?;
     let output = serde_json::to_string_pretty(&answer.catalog)
         .map_err(|_| Error::msg("Could not encode the catalog."))?;
     Ok(format!("{output}\n"))

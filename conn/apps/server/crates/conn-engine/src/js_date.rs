@@ -1,4 +1,4 @@
-//! A time string read as T3 reads one with Effect's `DateTime.make`: JavaScript's `Date.parse`
+//! A time string read as upstream reads one with Effect's `DateTime.make`: JavaScript's `Date.parse`
 //! (V8's `DateParser`, `src/date/dateparser*.{h,cc}` and `ParseDateTimeString` in
 //! `src/date/date.cc`), after Effect appends `Z` to a string it finds no zone in.
 //!
@@ -13,7 +13,7 @@
 //! - Kept quirks: V8 reads UTF-16 units and stops at a NUL; a day composer reads its count
 //!   after filling it, so `"12"` is 2001-12-01; time-zone offsets overflow as V8's unsigned
 //!   32-bit sum does, against 32-bit Smis (Node builds V8 without pointer compression).
-//! - Proof: `conn-engine`'s `date_input_matches_t3s` holds T3's own answers for each recorded
+//! - Proof: `conn-engine`'s `date_input_matches_t3s` holds upstream's own answers for each recorded
 //!   string in five zones.
 
 /// Milliseconds since the epoch of `text` as Effect's `DateTime.make(text)` gives it, or `None`

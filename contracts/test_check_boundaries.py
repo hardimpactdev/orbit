@@ -75,16 +75,16 @@ class Boundaries(unittest.TestCase):
     def test_contracts_share_crates_and_orbit_and_conn_both_use_them(self):
         exporter = package("orbit-hub-openapi", "contracts/hub-openapi/Cargo.toml",
                            [path_dep("orbit-hub-shared-operations", "contracts/hub-shared-operations")])
-        gateway = package("orbit-hub", "crates/hub/Cargo.toml",
+        server = package("orbit-hub", "crates/hub/Cargo.toml",
                           [path_dep("orbit-hub-shared-operations", "contracts/hub-shared-operations")])
         api = package("conn-hub-api", "conn/apps/server/crates/conn-hub-api/Cargo.toml",
                       [path_dep("orbit-hub-shared-operations", "contracts/hub-shared-operations")])
-        self.assertEqual(self.check(exporter, gateway, api), [])
+        self.assertEqual(self.check(exporter, server, api), [])
 
     def test_no_product_uses_the_exporter_or_its_feature(self):
-        gateway = package("orbit-hub", "crates/hub/Cargo.toml",
+        server = package("orbit-hub", "crates/hub/Cargo.toml",
                           [path_dep("orbit-hub-openapi", "contracts/hub-openapi")])
-        found = self.check(gateway)
+        found = self.check(server)
         self.assertEqual(len(found), 1, found)
         self.assertIn("orbit-hub-openapi is export-only", found[0])
         operations = dict(package("orbit-hub-shared-operations", "contracts/hub-shared-operations/Cargo.toml"), id="ops")
@@ -106,16 +106,16 @@ class Boundaries(unittest.TestCase):
     def test_no_conn_workspace_resolves_hub_operations(self):
         hub = package("orbit-hub-operations", "contracts/hub-operations/Cargo.toml",
                       [path_dep("orbit-hub-shared-operations", "contracts/hub-shared-operations")])
-        gateway = package("orbit-hub", "crates/hub/Cargo.toml",
+        server = package("orbit-hub", "crates/hub/Cargo.toml",
                           [path_dep("orbit-hub-operations", "contracts/hub-operations")])
-        self.assertEqual(self.check(hub, gateway), [])
+        self.assertEqual(self.check(hub, server), [])
         for manifest in ("conn/Cargo.toml", "conn/apps/server/Cargo.toml", "conn/apps/gpui/Cargo.toml"):
             found = cb.violations(ROOT, manifest, {"packages": [hub]})
             self.assertEqual(len(found), 1, found)
             self.assertIn("resolves orbit-hub-operations, which is Orbit's only", found[0])
 
     def test_shipped_binaries_forbid_non_dev_dependencies(self):
-        gateway_normal = package(
+        hub_normal = package(
             "orbit-hub",
             "crates/hub/Cargo.toml",
             [path_dep("orbit-agent", "crates/agent")],
@@ -130,19 +130,19 @@ class Boundaries(unittest.TestCase):
             "crates/agent/Cargo.toml",
             [path_dep("orbit-dns", "crates/dns")],
         )
-        found = self.check(gateway_normal, helper_build, agent_normal)
+        found = self.check(hub_normal, helper_build, agent_normal)
         self.assertEqual(len(found), 3, found)
         self.assertIn("shipped binary crate `orbit-agent` is forbidden", found[0])
         self.assertIn("shipped binary crate `orbit-hub` is forbidden", found[1])
         self.assertIn("shipped binary crate `orbit-dns` is forbidden", found[2])
 
     def test_shipped_binaries_allow_dev_dependencies(self):
-        gateway_dev = package(
+        hub_dev = package(
             "orbit-hub",
             "crates/hub/Cargo.toml",
             [path_dep("orbit-agent", "crates/agent", kind="dev")],
         )
-        self.assertEqual(self.check(gateway_dev), [])
+        self.assertEqual(self.check(hub_dev), [])
 
 
 if __name__ == "__main__":

@@ -361,7 +361,7 @@ impl<'a> HostFirewall<'a, NodeNetfilter> {
 #[derive(Clone, Copy)]
 struct NoNetfilter;
 
-/// Read-only preview of the exact `inet` nftables table Technician would apply.
+/// Read-only preview of the exact `inet` nftables table Orbit Agent would apply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct RenderReport {
     pub table: String,
@@ -532,7 +532,7 @@ impl RenderReport {
         }
         let _ = writeln!(
             out,
-            "# note: a later Gateway converge sending different transport_ports would override the persisted ones"
+            "# note: a later Hub converge sending different transport_ports would override the persisted ones"
         );
         out.push('\n');
         match &self.nft {
@@ -1271,7 +1271,7 @@ fn with_firewall<T>(
     run(host.firewall(config.mode, config.transport_ports)).map_err(failure)
 }
 
-/// Parses Gateway transport configuration on role changes.
+/// Parses Hub transport configuration on role changes.
 pub(super) fn parse_ports(params: &Value) -> Result<Option<TransportPorts>, String> {
     Option::<TransportPorts>::deserialize(&params["transport_ports"])
         .map_err(|err| format!("invalid transport_ports: {err}"))
@@ -1356,7 +1356,7 @@ pub(super) fn prepare_process_ports(roles: &roles::Settings) -> Result<(), Strin
     .map(drop)
 }
 
-/// Persists Gateway transport configuration and projects it with the current role marks and rules.
+/// Persists Hub transport configuration and projects it with the current role marks and rules.
 pub(crate) fn sync(roles: &roles::Settings, ports: Option<TransportPorts>) -> Result<(), String> {
     configure(roles, ports, || None)
 }
@@ -1911,7 +1911,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn first_boot_migrates_gateway_transport_ports_and_keeps_operator_rules() {
+    fn first_boot_migrates_hub_transport_ports_and_keeps_operator_rules() {
         let dir = tempfile::tempdir().unwrap();
         let settings = settings(&dir);
         fs::create_dir_all(settings.role_marks()).unwrap();
@@ -2162,7 +2162,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn gateway_drops_the_broker_agent_and_websocket_ports_after_the_broker_cutover() {
+    fn hub_drops_the_broker_agent_and_websocket_ports_after_the_broker_cutover() {
         let dir = tempfile::tempdir().unwrap();
         let settings = settings(&dir);
         fs::create_dir_all(settings.role_marks()).unwrap();
@@ -2565,7 +2565,7 @@ Port invalid
         assert!(text.contains("4252/tcp [nats]"));
         assert!(text.contains("# operator_rules: 2 ("));
         assert!(text.contains(&format!("# table_comment: {}", rendered_ruleset.comment)));
-        assert!(text.contains("Gateway converge sending different transport_ports"));
+        assert!(text.contains("Hub converge sending different transport_ports"));
         assert!(text.contains("table inet orbit_firewall {"));
         assert!(text.contains(&format!("comment \"{}\"", rendered_ruleset.comment)));
 

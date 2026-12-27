@@ -10,11 +10,11 @@ sequenceDiagram
   %% lane D icon=database pill=target tone=amber
   %% deviation: HTTP only (no MCP tool) so the RSA private key and webhook secret never land in an MCP transcript
   participant C as HTTP caller<br/>API only · no MCP
-  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
-  participant G as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub label instead of Rust handler / PHP passthrough — plain Orbit naming
+  participant G as Hub<br/>orbit-hub
   %% deviation: added GitHub lane to verify the key signs for `app_id` (`GET /app`) before storing anything
   participant GH as GitHub<br/>REST API
-  participant D as Database<br/>Gateway records
+  participant D as Database<br/>Hub records
   C->>G: Adopt existing App<br/>POST /api/v1/github/app/adopt
   %%> Request:
   %%> - `POST /api/v1/github/app/adopt`

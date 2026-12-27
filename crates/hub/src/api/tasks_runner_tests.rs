@@ -39,7 +39,7 @@ fn mac_app() -> Application {
     crate::app::testing_with(answering)
 }
 
-/// A Gateway whose macOS node has room for one VM: its Conn port and its Remote Control port.
+/// A Hub whose macOS node has room for one VM: its Conn port and its Remote Control port.
 fn one_port_app() -> Application {
     crate::app::testing_with(|state| {
         answering(state);
@@ -355,7 +355,7 @@ async fn tasks_runner_start_refuses_an_unavailable_node_without_reserving(app: A
     assert_eq!(show(&s, id).await["status"], "backlog");
     assert_eq!(reserved(id).await, None);
 
-    // It came back as a Linux node, then it was removed from the Gateway.
+    // It came back as a Linux node, then it was removed from the Hub.
     crate::presence::test_seen(MAC, "0.1.0", Utc::now())
         .await
         .unwrap();
@@ -852,10 +852,10 @@ async fn a_core_refusal_of_an_automatic_start_records_no_retry(app: Application)
     assert_eq!(count("SELECT COUNT(*) FROM task_retries").await, 0);
 }
 
-/// The Gateway's start checks each `todo` task it queues on its own: a legacy one whose runner node is gone is flagged
+/// The Hub's start checks each `todo` task it queues on its own: a legacy one whose runner node is gone is flagged
 /// `start_failed` and keeps no reservation, and the sweep goes on to start the next.
 #[laravel::test(app = mac_app)]
-async fn the_gateway_start_flags_a_todo_task_whose_runner_node_is_gone_and_starts_the_rest(
+async fn the_hub_start_flags_a_todo_task_whose_runner_node_is_gone_and_starts_the_rest(
     app: Application,
 ) {
     let (s, project) = ready(&app).await;

@@ -82,7 +82,7 @@ pub(crate) struct ReadError {
 impl ReadError {
     pub(crate) const UNREACHABLE: Self = Self {
         code: "analytics.stats_unreadable",
-        message: "The Gateway could not reach the Plausible Stats API.",
+        message: "The Hub could not reach the Plausible Stats API.",
     };
 
     const INVALID_RESPONSE: Self = Self {

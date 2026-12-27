@@ -5,9 +5,9 @@
 //! WireGuard. The row holds addresses only: no credentials, no seeds (`ORBIT_NATS_SEED` stays in the environment), and
 //! nothing about `ORBIT_REALTIME_URL`, which API clients use and [`crate::nats_config`] owns.
 //!
-//! The Gateway reads the row before it connects to NATS, which is before it migrates the database, so [`read_stored`]
+//! The Hub reads the row before it connects to NATS, which is before it migrates the database, so [`read_stored`]
 //! opens the file read-only on its own and treats a missing file or table like a missing row. [`get`] and [`put`] run
-//! on the Gateway's connection once it has migrated.
+//! on the Hub's connection once it has migrated.
 //!
 //! [`adopt`] and [`unadopt`] serve `orbit-hub broker-adopt` and `broker-unadopt`: once the read-only probe
 //! ([`crate::broker_probe`]) has verified an installed broker, [`adopt`] records the node's `nats` placement and the
@@ -58,7 +58,7 @@ pub const ADOPTION_COLUMNS: [&str; 3] = [
 /// Who runs the NATS broker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrokerOwner {
-    /// The Hub's host runs the broker beside the Gateway, as every env-only deployment does.
+    /// The Hub's host runs the broker beside the Hub, as every env-only deployment does.
     Hub,
     /// The broker runs apart from the Hub; the Hub only dials it.
     External,
@@ -148,9 +148,9 @@ fn check_url(field: &str, url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads the record from the SQLite file at `path` without the Gateway's connection, before migrations run.
+/// Reads the record from the SQLite file at `path` without the Hub's connection, before migrations run.
 ///
-/// A missing file, a database without the table (one the Gateway has not migrated yet) and a table without the row all
+/// A missing file, a database without the table (one the Hub has not migrated yet) and a table without the row all
 /// answer `None`.
 ///
 /// # Errors
@@ -163,7 +163,7 @@ pub fn read_stored(path: &Path) -> anyhow::Result<Option<BrokerSettings>> {
     )
 }
 
-/// Reads the pending handoff's destination ([`HANDOFF_TABLE`]) from the SQLite file at `path` without the Gateway's
+/// Reads the pending handoff's destination ([`HANDOFF_TABLE`]) from the SQLite file at `path` without the Hub's
 /// connection, as [`read_stored`] does. Its owner is always [`BrokerOwner::External`].
 ///
 /// # Errors
@@ -219,7 +219,7 @@ fn read_row(path: &Path, table: &str, query: &str) -> anyhow::Result<Option<Brok
         })
 }
 
-/// The record on the Gateway's connection.
+/// The record on the Hub's connection.
 pub async fn get() -> Result<Option<BrokerSettings>> {
     let Some(row) = sql("SELECT owner, hub_url, agent_url FROM hub_broker_settings WHERE id = 1")?
         .select_one()
@@ -236,7 +236,7 @@ pub async fn get() -> Result<Option<BrokerSettings>> {
     .map_err(|err| laravel::Error::msg(format!("stored NATS broker settings: {err:#}")))
 }
 
-/// Stores the record. The Gateway resolves its broker at startup, so a new record applies from its next start.
+/// Stores the record. The Hub resolves its broker at startup, so a new record applies from its next start.
 pub async fn put(settings: &BrokerSettings) -> Result<()> {
     sql("INSERT INTO hub_broker_settings (id, owner, hub_url, agent_url, updated_at) VALUES (1, ?1, ?2, ?3, ?4)
          ON CONFLICT (id) DO UPDATE SET owner = excluded.owner, hub_url = excluded.hub_url,
@@ -251,7 +251,7 @@ pub async fn put(settings: &BrokerSettings) -> Result<()> {
 }
 
 /// Records, at a `nats` relocation's cutover, the broker the Hub moves to. The stored settings keep naming the old
-/// broker until [`finish_handoff`], so a Gateway that starts in between dials whichever of the two answers.
+/// broker until [`finish_handoff`], so a Hub that starts in between dials whichever of the two answers.
 pub async fn begin_handoff(operation: uuid::Uuid, settings: &BrokerSettings) -> Result<()> {
     sql("INSERT INTO hub_broker_handoff (id, operation_id, hub_url, agent_url, created_at) VALUES (1, ?1, ?2, ?3, ?4)
          ON CONFLICT (id) DO UPDATE SET operation_id = excluded.operation_id, hub_url = excluded.hub_url,
@@ -304,7 +304,7 @@ pub struct NodeIdentity {
     pub name: String,
     pub host: String,
     pub platform: String,
-    /// Whether the node runs a Technician; `false` for the agentless serving Hub.
+    /// Whether the node runs an Orbit Agent; `false` for the agentless serving Hub.
     pub agent: bool,
     pub wireguard_ip: Option<String>,
     pub seal_key: Option<String>,
@@ -789,8 +789,8 @@ mod tests {
         }
     }
 
-    /// The startup order: the Gateway resolves its broker before it migrates, so the read sees a fresh database first
-    /// and, after the real migrations and a stored record, the record, while the Gateway's own WAL connection is open.
+    /// The startup order: the Hub resolves its broker before it migrates, so the read sees a fresh database first
+    /// and, after the real migrations and a stored record, the record, while the Hub's own WAL connection is open.
     #[test]
     fn the_pre_connect_read_follows_the_real_migrations() {
         use laravel::crypt::{Cipher, Encrypter};

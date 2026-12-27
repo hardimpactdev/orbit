@@ -221,12 +221,12 @@ pub async fn delete_process(id: i64) -> Result<()> {
     .await
 }
 
-/// The Instance Operations that plan an Instance's Processes and resume after a Gateway restart: their job finishes
+/// The Instance Operations that plan an Instance's Processes and resume after a Hub restart: their job finishes
 /// the Processes it recorded `creating`.
 const PLANNING_KINDS: &str =
     r#"["instance.create", "instance.deploy", "instance.rollback", "instance.clone"]"#;
 
-/// After a Gateway restart: an abandoned deploy's `creating` Project-process reservation on an
+/// After a Hub restart: an abandoned deploy's `creating` Project-process reservation on an
 /// active Instance is deleted (as `abandon_instance_plan` does), any abandoned `creating`
 /// Project-process row that would collide on `(instance_id, name)` with an existing Process or
 /// with a newer `creating` reservation is deleted (repairing databases left in that state by an
@@ -396,7 +396,7 @@ mod tests {
         assert!(get_process(p.id).await.unwrap().is_some());
     }
 
-    /// A Gateway restart in the middle of an Instance's deploy: the deploy resumes and finishes the Processes it
+    /// A Hub restart in the middle of an Instance's deploy: the deploy resumes and finishes the Processes it
     /// recorded `creating`, so they stay `creating`; another Instance's cut-off Process is `failed`.
     #[laravel::test(app = crate::testing::testing)]
     async fn a_restart_keeps_the_creating_processes_of_a_resumed_deploy() {

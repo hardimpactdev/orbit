@@ -1,4 +1,4 @@
-//! Page operations over CDP: T3's `PageOperations` (`packages/shared/src/previewPage.ts`), as
+//! Page operations over CDP: upstream's `PageOperations` (`packages/shared/src/previewPage.ts`), as
 //! `conn-preview/src/page.rs` ports them for the server's own browser. Browser-side work uses
 //! Playwright's pinned injected DOM engine; Rust owns the transport.
 
@@ -124,7 +124,7 @@ pub(crate) async fn secrets(cdp: &dyn Cdp) -> Result<Vec<String>, PageError> {
 }
 
 /// Replaces every occurrence of a secret (raw, URI-encoded or JSON-escaped) in the strings and
-/// keys of `value` (T3's `redactSensitiveValues`).
+/// keys of `value` (upstream's `redactSensitiveValues`).
 pub(crate) fn redact(value: &mut Value, secrets: &[String]) {
     let mut variants = Vec::new();
     for secret in secrets.iter().filter(|s| !s.is_empty()) {
@@ -284,7 +284,7 @@ pub(crate) async fn snapshot(
 }
 
 /// Masked field values in the top document and in every frame this session can read. A frame's
-/// own content never reaches a snapshot, but the page around it may mirror a value (T3 reads
+/// own content never reaches a snapshot, but the page around it may mirror a value (upstream reads
 /// each frame's values too). A frame that cannot be read (another process) is skipped.
 async fn dotted_values(cdp: &dyn Cdp, tree: &Value, script: &str) -> Result<Value, PageError> {
     let mut values = utility(cdp, &format!("return {script};")).await?;
@@ -1012,7 +1012,7 @@ pub(crate) async fn evaluate(
 /// Marks an exception the evaluated expression threw.
 pub(crate) const PAGE_EXCEPTION: &str = "__conn_page_exception";
 
-/// T3's `MAX_EVALUATION_BYTES`.
+/// Upstream's `MAX_EVALUATION_BYTES`.
 pub(crate) const MAX_EVALUATION_BYTES: usize = 64_000;
 
 async fn evaluation_timeout(cdp: &dyn Cdp, timeout_ms: u64) -> PageError {

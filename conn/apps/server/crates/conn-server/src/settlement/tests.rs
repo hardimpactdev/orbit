@@ -1,4 +1,4 @@
-//! Cases from `ThreadSettlementService.test.ts` (each names the T3 case it ports), then the sweep
+//! Cases from `ThreadSettlementService.test.ts` (each names the upstream case it ports), then the sweep
 //! on a real engine whose clock the test moves.
 
 use std::sync::Arc;
@@ -130,7 +130,7 @@ fn a_linked_pull_request_keeps_the_thread_only_when_asked() {
 /// `settles an idle thread with an open persisted link only while retention is off` and
 /// `keeps an idle thread whose persisted link was never synced`.
 #[test]
-fn persisted_links_settle_only_as_t3_allows() {
+fn persisted_links_settle_only_as_upstream_allows() {
     let open = shell(json!({"latestUserMessageAt": at(-4 * DAY_MS),
         "pullRequests": [persisted_link(Some("open"), &at(-5 * DAY_MS))]}));
     assert_eq!(
@@ -485,7 +485,7 @@ async fn a_sweep_settles_threads_idle_past_the_threshold_and_nothing_else() {
     assert!(h.thread("later").await["settledOverride"].is_null());
 }
 
-/// The opt-out (`thread.auto-settle.set`), as T3's `isAutoSettlementCandidate` and its candidate
+/// The opt-out (`thread.auto-settle.set`), as upstream's `isAutoSettlementCandidate` and its candidate
 /// read (`ProjectionSettlement.test.ts`, "auto-settle-disabled"; `ThreadSettlementService.test.ts`,
 /// the "opted-out" delegate of a settled parent): a thread set to never settle stays past the
 /// threshold, a delegate set so stays behind its settled parent, and each settles at the next
@@ -590,7 +590,7 @@ async fn a_pending_guest_message_keeps_an_idle_thread() {
 }
 
 /// The final eligibility check: user activity between the sweep's read and its command keeps
-/// the thread, as T3's `thread.auto-settle` refuses a thread changed since its snapshot.
+/// the thread, as upstream's `thread.auto-settle` refuses a thread changed since its snapshot.
 #[tokio::test(flavor = "current_thread")]
 async fn activity_between_the_sweeps_read_and_its_command_keeps_the_thread() {
     let h = harness("race");
@@ -621,7 +621,7 @@ async fn activity_between_the_sweeps_read_and_its_command_keeps_the_thread() {
 }
 
 /// The production loop (`start`): it sweeps every minute and at once on a settings change,
-/// as T3's `forkParked` sweep and its settings stream.
+/// as upstream's `forkParked` sweep and its settings stream.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn the_loop_sweeps_each_minute_and_on_a_settings_change() {
     let h = harness("loop");

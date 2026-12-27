@@ -17,19 +17,19 @@ pub const SESSION_PENDING: ErrorCode = ErrorCode {
     status: 409,
     code: "conn.session_pending",
 };
-/// `409 conn.environment_unavailable`: the Instance is not active, or the host server, its node's Technician, or a
+/// `409 conn.environment_unavailable`: the Instance is not active, or the host server, its node's Orbit Agent, or a
 /// Conn Server on that node serving the environment cannot be reached.
 pub const ENVIRONMENT_UNAVAILABLE: ErrorCode = ErrorCode {
     status: 409,
     code: "conn.environment_unavailable",
 };
-/// `409 conn.admin_session_expired`: the host server refused the Gateway's admin session, which revokes the held
+/// `409 conn.admin_session_expired`: the host server refused the Hub's admin session, which revokes the held
 /// session, so none is issued.
 pub const ADMIN_SESSION_EXPIRED: ErrorCode = ErrorCode {
     status: 409,
     code: "conn.admin_session_expired",
 };
-/// `502 conn.session_failed`: the host node's Technician failed to issue the session.
+/// `502 conn.session_failed`: the host node's Orbit Agent failed to issue the session.
 pub const SESSION_FAILED: ErrorCode = ErrorCode {
     status: 502,
     code: "conn.session_failed",
@@ -49,7 +49,7 @@ pub const OPERATION: Operation = Operation {
     method: Method::Get,
     path: "/api/v1/conn/environments/{environment}/session",
     summary: "Read a held Conn Server session",
-    description: "Returns the calling node's held bearer session for a host Node's or development Instance's Conn Server (`200 OK` with `Cache-Control: no-store`), or starts `conn.session_hold` (`202 Accepted`) to mint an Instance session. A host Node's session is issued during the request by that node's Technician, through its installed Conn Server's CLI, never through a pairing link: `409 conn.admin_session_expired` when that server refuses the Gateway's admin session that would revoke it, `409 conn.environment_unavailable` when the server or the node's Technician cannot be reached or no Conn Server on the node serves the environment, and `502 conn.session_failed` when the Technician fails to issue.",
+    description: "Returns the calling node's held bearer session for a host Node's or development Instance's Conn Server (`200 OK` with `Cache-Control: no-store`), or starts `conn.session_hold` (`202 Accepted`) to mint an Instance session. A host Node's session is issued during the request by that node's Orbit Agent, through its installed Conn Server's CLI, never through a pairing link: `409 conn.admin_session_expired` when that server refuses the Hub's admin session that would revoke it, `409 conn.environment_unavailable` when the server or the node's Orbit Agent cannot be reached or no Conn Server on the node serves the environment, and `502 conn.session_failed` when the Orbit Agent fails to issue.",
     tags: &["Conn"],
     auth: Auth {
         access: Access::ServingNodeGrant,
@@ -107,7 +107,7 @@ pub const OPERATION: Operation = Operation {
                     },
                     Example {
                         name: "environment_unavailable",
-                        summary: "The Instance is not active, or the host server or its Technician cannot be reached",
+                        summary: "The Instance is not active, or the host server or its Orbit Agent cannot be reached",
                         file: FIXTURE,
                         key: "environment_unavailable",
                     },
@@ -129,11 +129,11 @@ pub const OPERATION: Operation = Operation {
         Response {
             status: 502,
             body: Body::Json {
-                description: "The host node's Technician failed to issue the session (`conn.session_failed`).",
+                description: "The host node's Orbit Agent failed to issue the session (`conn.session_failed`).",
                 schema: Schema::Component("ErrorResponse"),
                 examples: &[Example {
                     name: "session_failed",
-                    summary: "The host node's Technician failed to issue",
+                    summary: "The host node's Orbit Agent failed to issue",
                     file: FIXTURE,
                     key: "session_failed",
                 }],

@@ -7,7 +7,7 @@ use chrono::Utc;
 use laravel::Application;
 use serde_json::{Value, json};
 
-use crate::api::tests::{GatewayRequests, TestState, call, state};
+use crate::api::tests::{HubRequests, TestState, call, state};
 use crate::db::{self, firewall as fdb};
 
 async fn node(name: &str, roles: &[&str]) {
@@ -153,7 +153,7 @@ async fn update_validates_its_fields(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn a_wireguard_key_change_needs_gateway_authority(app: Application) {
+async fn a_wireguard_key_change_needs_hub_authority(app: Application) {
     let state = state(&app).await;
     node("mac", &[]).await;
     db::access::insert_operator_node("phone", "10.44.0.40", "ios", Utc::now())
@@ -570,8 +570,8 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         pki: None,
         runtimes: None,
         mail: None,
-        station: None,
-        host_station: None,
+        conn_server: None,
+        host_conn_server: None,
         provider_clis: None,
         fleet_root_ca: None,
         transport_ports: None,
@@ -746,11 +746,11 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         firewall: None,
     };
 
-    let gateway = app.resolve::<crate::AppState>().await;
+    let app_state = app.resolve::<crate::AppState>().await;
     for flag in [true, false] {
         let mut report = observed.clone();
         report.reboot_required = flag;
-        gateway.node_states.record(report, Utc::now());
+        app_state.node_states.record(report, Utc::now());
         for path in ["/api/v1/nodes/beast", "/api/v1/nodes/beast/doctor"] {
             let (status, reply) = call(&test, Method::GET, path, None).await;
             assert_eq!(status, StatusCode::OK, "{reply}");
@@ -763,7 +763,7 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
             }
             assert_eq!(
                 reply["data"]["broker"]["configured_target"],
-                crate::converge::broker_target(gateway.broker.agent_url()).unwrap()
+                crate::converge::broker_target(app_state.broker.agent_url()).unwrap()
             );
         }
     }
@@ -774,7 +774,7 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         running_release: Some("6.8.0-85-generic".into()),
         ..Default::default()
     });
-    gateway.node_states.record(report, Utc::now());
+    app_state.node_states.record(report, Utc::now());
     for (platform, agent) in [("macos", 1), ("linux", 0)] {
         db::sql("UPDATE nodes SET platform = ?1, agent = ?2 WHERE name = 'beast'")
             .unwrap()
@@ -855,7 +855,7 @@ async fn node_show_reports_each_machines_active_provider_clis_and_marks_old_repo
         firewall: None,
     };
     let approved = orbit_proto::provider_cli::ApprovedSet::core();
-    let gateway = app.resolve::<crate::AppState>().await;
+    let app_state = app.resolve::<crate::AppState>().await;
     let mut report = observed;
     let mut active = approved.versions();
     active.insert("claude".into(), "0.0.1".into());
@@ -866,7 +866,7 @@ async fn node_show_reports_each_machines_active_provider_clis_and_marks_old_repo
         failed: Some(INSTALL_FAILED.into()),
         host: Some(orbit_proto::provider_cli::HostUse::Managed),
     });
-    gateway.node_states.record(report, Utc::now());
+    app_state.node_states.record(report, Utc::now());
     let show = async || {
         let (status, reply) = call(&test, Method::GET, "/api/v1/nodes/beast", None).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
@@ -1056,8 +1056,8 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         pki: None,
         runtimes: None,
         mail: None,
-        station: None,
-        host_station: None,
+        conn_server: None,
+        host_conn_server: None,
         provider_clis: None,
         fleet_root_ca: None,
         transport_ports: None,
@@ -1459,8 +1459,8 @@ async fn node_list_and_show_expose_live_task_slots_used(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn remote_control_is_mac_only_and_requires_gateway_authority(app: Application) {
-    use orbit_hub_test_support::GatewayRequests;
+async fn remote_control_is_mac_only_and_requires_hub_authority(app: Application) {
+    use orbit_hub_test_support::HubRequests;
     let state = state(&app).await;
     node("linux", &[]).await;
     let now = Utc::now();
@@ -1566,8 +1566,8 @@ fn recording_reconciles() -> Application {
 }
 
 #[laravel::test(app = recording_reconciles)]
-async fn devices_switches_are_independent_and_need_gateway_authority(app: Application) {
-    use orbit_hub_test_support::GatewayRequests;
+async fn devices_switches_are_independent_and_need_hub_authority(app: Application) {
+    use orbit_hub_test_support::HubRequests;
     let state = state(&app).await;
     node("linux", &[]).await;
     let now = Utc::now();

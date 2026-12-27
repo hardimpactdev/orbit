@@ -2,11 +2,31 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use conn_orbit::hub::BoxFuture;
+use conn_orbit::{HubError, HubRequest, HubResponse, HubTransport, OrbitFleetClient};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::*;
-use crate::ScreenTarget;
+use crate::vm_stream::ScreenTarget;
+
+/// The Hub of a panel that shows a Mac's Screen, which never answers.
+///
+/// Such a panel reads the registry and connects the Screen on [`conn_ui::RT`], whose threads wake it whenever they get
+/// that far. The test scheduler fails a test woken from another thread unless parking is allowed. Without an answer
+/// those wakes change nothing the test asserts.
+fn silent_hub(cx: &TestAppContext) -> OrbitFleetClient {
+    struct Silent;
+
+    impl HubTransport for Silent {
+        fn send(&self, _: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    cx.executor().allow_parking();
+    OrbitFleetClient::new(Arc::new(Silent))
+}
 
 fn ready_node() -> conn_orbit::fleet::OrbitFleetNode {
     serde_json::from_value(json!({
@@ -44,29 +64,123 @@ fn hub_host_requires_an_online_opted_in_ready_mac() {
 fn hub_host_appears_beside_vm_and_closes_when_removed(cx: &mut TestAppContext) {
     let rt = idle_runtime();
     let (window, panel) = mount(cx);
-    apply(cx, &panel, state("ready", 1));
     let vm = vm_candidate(&rt);
-    let node = ScreenTarget::hub_host(&ready_node(), None, &vm.hub, rt.handle()).unwrap();
+    let hub = silent_hub(cx);
+    let fleet = |nodes: Vec<conn_orbit::fleet::OrbitFleetNode>| crate::DeviceFleet {
+        read: next_read(),
+        nodes: Some(nodes),
+        vms: vec![vm.clone()],
+        hub: Some(hub.clone()),
+        ..crate::DeviceFleet::default()
+    };
     cx.update(|cx| {
         panel.update(cx, |p, cx| {
+            p.set_fleet(fleet(vec![ready_node()]), cx);
             p.set_visible(true, cx);
-            p.set_screen_candidates(vec![vm.clone()], cx);
-            p.set_screen_candidates(vec![node, vm.into()], cx);
         })
     });
     let rows = labels(cx, window);
     for label in ["Open mini screen", "Open mac-vm-1 screen"] {
-        assert!(rows.iter().any(|row| row == label), "missing {label}");
+        assert_eq!(
+            rows.iter().filter(|row| *row == label).count(),
+            1,
+            "{label}"
+        );
     }
     cx.update_window(window, |_, w, cx| w.click("vm-row-node:mini", cx))
         .unwrap();
     cx.update(|cx| {
         panel.update(cx, |p, cx| {
-            assert_eq!(p.vm.selected.as_ref().unwrap().key(), "node:mini");
-            p.set_screen_candidates(vec![vm_candidate(&rt)], cx);
-            assert!(p.vm.selected.is_none() && p.vm.stream.is_none());
+            assert_eq!(p.vm.selected_key().unwrap(), "node:mini");
+            p.set_fleet(fleet(Vec::new()), cx);
+            assert!(p.vm.selected_key().is_none() && !p.has_active_stream());
         })
     });
+    assert!(
+        labels(cx, window)
+            .iter()
+            .any(|row| row == "Open mac-vm-1 screen")
+    );
+}
+
+/// The Mac sleeps with its Screen open: the thread keeps it, disconnected, and it connects anew once the Mac is ready.
+/// Turning Screen off or losing the Mac ends it, and what the user or another viewer ended stays ended.
+#[gpui_kit::test]
+fn hub_host_screen_survives_sleep_but_not_disable_or_disconnect(cx: &mut TestAppContext) {
+    let (window, panel) = mount(cx);
+    let hub = silent_hub(cx);
+    let hand = |cx: &mut TestAppContext,
+                change: &dyn Fn(&mut conn_orbit::fleet::OrbitFleetNode)| {
+        let mut node = ready_node();
+        change(&mut node);
+        let fleet = crate::DeviceFleet {
+            read: next_read(),
+            nodes: Some(vec![node]),
+            hub: Some(hub.clone()),
+            ..crate::DeviceFleet::default()
+        };
+        cx.update(|cx| panel.update(cx, |p, cx| p.set_fleet(fleet, cx)));
+    };
+    let ready = |cx: &mut TestAppContext| hand(cx, &|_| {});
+    let offline = |cx: &mut TestAppContext| hand(cx, &|node| node.online = false);
+    let restarting = |cx: &mut TestAppContext| {
+        hand(cx, &|node| node.remote_control = Some("not_running".into()))
+    };
+    let open = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("vm-row-node:mini", cx);
+        })
+        .unwrap();
+    };
+    let stream = |cx: &TestAppContext| {
+        cx.read(|cx| {
+            let session = panel.read(cx).vm.selected_session()?;
+            Some(session.stream.as_ref().map(|_| session.stream_gen))
+        })
+    };
+
+    ready(cx);
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_visible(true, cx)));
+    open(cx);
+    let first = stream(cx).flatten().expect("connects");
+    for away in [&offline as &dyn Fn(&mut TestAppContext), &restarting] {
+        away(cx);
+        assert_eq!(stream(cx), Some(None), "still open, and nothing connects");
+        ready(cx);
+        assert!(stream(cx).flatten().expect("connects again") > first);
+    }
+    // The Hub refused a grant while the Mac was going: that was its absence, not a decision.
+    let end = |cx: &mut TestAppContext, why: &str| {
+        cx.update(|cx| {
+            panel.update(cx, |p, _| {
+                let key = p.vm.selected_key().unwrap().clone();
+                p.vm.sessions.get_mut(&key).unwrap().end(why.to_owned());
+            });
+        });
+    };
+    end(cx, "not available");
+    offline(cx);
+    ready(cx);
+    assert!(stream(cx).flatten().is_some());
+    end(cx, "access removed");
+    offline(cx);
+    ready(cx);
+    assert_eq!(
+        stream(cx),
+        Some(None),
+        "a lost grant does not come back by itself"
+    );
+
+    cx.update(|cx| panel.update(cx, |p, cx| p.vm_close(cx)));
+    offline(cx);
+    ready(cx);
+    assert_eq!(stream(cx), None, "disconnected by the user");
+    open(cx);
+    hand(cx, &|node| node.remote_control_enabled = false);
+    assert_eq!(stream(cx), None, "Screen is off");
+    ready(cx);
+    assert_eq!(stream(cx), None);
 }
 
 #[tokio::test]
@@ -75,10 +189,6 @@ fn hub_host_appears_beside_vm_and_closes_when_removed(cx: &mut TestAppContext) {
     reason = "tungstenite fixes the handshake callback error"
 )]
 async fn hub_host_reconnects_with_a_fresh_node_token_and_stops_on_denial() {
-    use conn_orbit::{
-        GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitFleetClient,
-        gateway::BoxFuture,
-    };
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
     struct Hub {
@@ -86,24 +196,21 @@ async fn hub_host_reconnects_with_a_fresh_node_token_and_stops_on_denial() {
         requests: AtomicUsize,
     }
 
-    impl GatewayTransport for Hub {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for Hub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             assert_eq!(
                 request,
-                GatewayRequest::post("/nodes/mini/remote-control/token").at_root()
+                HubRequest::post("/nodes/mini/remote-control/token").at_root()
             );
             let number = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
             let response = match number {
-                1 | 2 => GatewayResponse {
+                1 | 2 => HubResponse {
                     status: 200,
                     body: json!({"data":{"url":self.url, "token":format!("synthetic-{number}"),
                         "expires_at":2_000_000_000}})
                     .to_string(),
                 },
-                3 => GatewayResponse {
+                3 => HubResponse {
                     status: 403,
                     body: String::new(),
                 },
@@ -125,8 +232,9 @@ async fn hub_host_reconnects_with_a_fresh_node_token_and_stops_on_denial() {
         &tokio::runtime::Handle::current(),
     )
     .unwrap();
-    let (_handle, mut receivers) = crate::vm_stream::start_vm_stream(&target);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let (handle, mut receivers) = crate::vm_stream::start_vm_stream(&target);
+    // Only a hang takes this long: the test waits out no backoff.
+    tokio::time::timeout(Duration::from_secs(20), async {
         for number in 1..=2 {
             let (mut tcp, _) = listener.accept().await.unwrap();
             assert_eq!(hub.requests.load(Ordering::SeqCst), number);
@@ -155,6 +263,8 @@ async fn hub_host_reconnects_with_a_fresh_node_token_and_stops_on_denial() {
             .await
             .unwrap();
             drop(ws);
+            // Skips the back-off of 1 s and then 2 s, so the limit covers only the exchanges.
+            handle.reconnect_now();
         }
         let mut last = None;
         while let Some(event) = receivers.events_rx.recv().await {

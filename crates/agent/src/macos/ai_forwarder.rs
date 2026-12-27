@@ -52,7 +52,7 @@ use zeroize::Zeroizing;
 
 use super::vmpal::{self, BRIDGE};
 
-/// The identity the Gateway knows an Instance by.
+/// The identity the Hub knows an Instance by.
 pub(crate) fn identity(instance_id: u64) -> String {
     format!("instance-{instance_id}")
 }
@@ -406,7 +406,7 @@ pub(crate) fn admit(
 /// A created clone already holds its model files and its admission ([`admit`]); its output gets only
 /// `ai_router: {base_url}`, so the credential never reaches the Operation's output. A failed create revokes the
 /// admission, because the lifecycle already removed the clone. A destroy revokes it whatever the outcome, so a clone
-/// that could not be deleted still stops reaching the Gateway.
+/// that could not be deleted still stops reaching the Hub.
 fn settle(
     clones: &Clones,
     kind: &str,
@@ -521,7 +521,7 @@ fn peer_resolver(
     }
 }
 
-/// What the forwarder needs to reach the Gateway.
+/// What the forwarder needs to reach the Hub.
 pub(crate) struct Settings {
     #[cfg(target_os = "macos")]
     pub(crate) state: PathBuf,
@@ -1117,7 +1117,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gateways_instance_identity_is_what_is_admitted() {
+    fn the_hubs_instance_identity_is_what_is_admitted() {
         let clones = Clones::new();
         clones.register(7, None);
         assert!(clones.admits("instance-7"));

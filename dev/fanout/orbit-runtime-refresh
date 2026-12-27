@@ -6,7 +6,7 @@
 #   /srv/orbit-runtime/<id>/{VERSION,bin/orbit-hub,bin/nats-server}, current       mounted at /opt/orbit-runtime in gateway
 #   /srv/orbit-agent/<id>/bin/orbit-agent, current                                  mounted at /opt/orbit-agent in gateway
 #
-# Each <id> is the first 12 hex digits of a SHA-256 of what the version holds. The Gateway's node:add copies the agent from
+# Each <id> is the first 12 hex digits of a SHA-256 of what the version holds. The Hub's node:add copies the agent from
 # /opt/orbit-agent to each node's own agent folder; fanout-fleet.py join brings a new agent to joined nodes.
 set -euo pipefail
 RT=/srv/orbit-runtime
@@ -29,7 +29,7 @@ if [ ! -x "$NATS" ]; then
   install -m 755 nats-server-v$NATS_VERSION-linux-amd64/nats-server "$NATS"
   cd /; rm -rf "$tmp"
 fi
-# A fleet seeded before the Hub was named orbit-hub has no such unit. Refuse it before `current` moves, so its Gateway
+# A fleet seeded before the Hub was named orbit-hub has no such unit. Refuse it before `current` moves, so its Hub
 # keeps running.
 incus exec gateway -- test -f "$GW_UNIT" </dev/null \
   || { echo "orbit-runtime-refresh: the inner gateway has no orbit-hub.service; make this fleet again from a base seeded with orbit-hub" >&2; exit 1; }

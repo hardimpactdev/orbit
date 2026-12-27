@@ -1,5 +1,5 @@
 //! Runs a provider CLI for a status probe (Grok's status and Antigravity's health check), as
-//! T3's `spawnAndCollect` does (`packages/provider-core/src/server/snapshotProbe.ts` on Effect's Node spawner): its own
+//! Upstream's `spawnAndCollect` does (`packages/provider-core/src/server/snapshotProbe.ts` on Effect's Node spawner): its own
 //! process group, the given environment and nothing else, stdin a pipe that stays open, stdout
 //! and stderr collected, and on a timeout SIGTERM to the group, then SIGKILL after 1 s
 //! (`PROBE_FORCE_KILL_AFTER`) unless the CLI and every pipe holder have ended. The CLI is
@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// `PROBE_FORCE_KILL_AFTER`.
 const FORCE_KILL_AFTER: Duration = Duration::from_secs(1);
-/// T3 collects all output. We keep the first 4 MiB of each stream, so a CLI that floods its
+/// Upstream collects all output. We keep the first 4 MiB of each stream, so a CLI that floods its
 /// output cannot grow the server's memory without bound. No probe output comes near it.
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 

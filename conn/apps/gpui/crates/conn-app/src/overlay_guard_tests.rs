@@ -6,7 +6,7 @@
 //!
 //! - a deferred draw (menus, popovers, hover cards, pins): `conn_ui::overlay::deferred`;
 //! - a tooltip: `conn_ui::chrome::ConnTooltipExt`, whose view is a `conn_ui::overlay::cover`;
-//! - a root overlay (menus, modals, the palette): `ConnApp`'s `overlays` list, after the
+//! - a root overlay (menus, modals, the palette): `ConnMacApp`'s `overlays` list, after the
 //!   turning host, which sets the host covered;
 //! - a drag ghost: nothing to do, `App::has_active_drag` tells the host.
 //!
@@ -151,7 +151,7 @@ fn every_tooltip_goes_through_conn_tooltip() {
     );
 }
 
-/// A root overlay goes in `ConnApp`'s `overlays` list, after the turning host: nothing else is
+/// A root overlay goes in `ConnMacApp`'s `overlays` list, after the turning host: nothing else is
 /// added to the root after the host.
 #[test]
 fn every_root_overlay_goes_through_the_overlays_list() {

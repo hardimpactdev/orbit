@@ -11,8 +11,8 @@ sequenceDiagram
   %% lane GH icon=cloud pill=external tone=purple
   %% deviation: GitHub webhook delivery caller replaces CLI / MCP lane — no WireGuard peer check, no MCP tool, not recorded in Activity
   participant C as GitHub<br/>Webhook delivery
-  %% deviation: plain orbit-gateway label replaces Laravel API — plain Orbit naming
-  participant GW as Gateway<br/>orbit-gateway
+  %% deviation: plain orbit-hub label replaces Laravel API — plain Orbit naming
+  participant GW as Hub<br/>orbit-hub
   participant GH as GitHub<br/>REST API
   C->>GW: Deliver App webhook<br/>POST /api/v1/github/webhook
   %%> Request:
@@ -56,7 +56,7 @@ sequenceDiagram
         Note over GW: Store observation, record delivery<br/>installations · observed_at · GUID
         %%> Result:
         %%> - stores the installation list and `observed_at` in SQLite
-        %%> - records the delivery's GUID; the Gateway keeps at most 2,000 deliveries from the last 30 days
+        %%> - records the delivery's GUID; the Hub keeps at most 2,000 deliveries from the last 30 days
         GW-->>C: 200 Synced<br/>handled: synced · installations
         %%> Result:
         %%> - returns `{ "data": { "event", "handled": "synced", "installations": <count> } }`
@@ -69,7 +69,7 @@ sequenceDiagram
       end
     else any other event
       %% path: scheduled
-      Note over GW: Match the event to Orbit work<br/>task PRs · automatic deploys · Gateway release
+      Note over GW: Match the event to Orbit work<br/>task PRs · automatic deploys · Hub release
       %%> Task pull requests:
       %%> - `check_suite` and `check_run` (`completed`), `status` (`success`, `failure`, or `error`), `pull_request` (`opened`, `reopened`, `ready_for_review`, `synchronize`, `dequeued` with its reason, or `closed` when merged), and `merge_group` (`checks_requested`, or `destroyed` with its reason) go to the merge queue of each Project that uses the App for that repository; each only starts the reconciliation of the pull requests it concerns, which reads them live (see `task/publish-and-merge`)
       %%> - a green `check_run` (`success`, `neutral`, or `skipped`) does not: its suite's `check_suite` delivery reads the head once, not once per job
@@ -80,7 +80,7 @@ sequenceDiagram
       %%> - a red check alone, an unknown or clean answer, or a stale, held or unrelated pull request starts nothing and leaves the task as it is; the reply is the same either way
       %%> Deployments:
       %%> - `push`, `check_suite`, `check_run`, and `status` wake automatic deployment for the Instances that deploy that repository: a push to the Instance's deployment branch, or a check the Instance waits for
-      %%> - a successful check on the release branch, or a published release with the build tag, wakes Gateway release automation when the repository is the release source
+      %%> - a successful check on the release branch, or a published release with the build tag, wakes Hub release automation when the repository is the release source
       %%> How:
       %%> - the handler only schedules: source reads, admission, and Operations run in the workers it wakes
       %%> Actions observation:

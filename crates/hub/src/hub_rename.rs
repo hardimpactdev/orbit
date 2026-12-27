@@ -42,7 +42,7 @@ use orbit_hub_core::{EffectiveBroker, bus::Bus, nats_auth::Keys, presence};
 use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE};
 use serde::{Deserialize, Serialize};
 
-use crate::gateway_release::{self, broker_config};
+use crate::hub_release::{self, broker_config};
 
 pub(crate) const COMMAND: &str = "hub-rename";
 
@@ -130,7 +130,7 @@ fn run(command: &str) -> Result<String> {
             std::env::var("ORBIT_NATS_URL").ok(),
             std::env::var("ORBIT_AGENT_NATS_URL").ok(),
         )?,
-        health_url: gateway_release::health_url(
+        health_url: hub_release::health_url(
             &std::env::var("ORBIT_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into()),
         )?,
         subject_prefix: std::env::var("ORBIT_SUBJECT_PREFIX")
@@ -864,7 +864,7 @@ impl<H: Host> Rename<H> {
         let path = self.state_dir().join(name);
         let copy = path.clone();
         self.db(async move || {
-            gateway_release::backup::vacuum(&copy)
+            hub_release::backup::vacuum(&copy)
                 .await
                 .map_err(|err| laravel::Error::msg(format!("{err:#}")))
         })
@@ -1017,8 +1017,7 @@ impl System {
     }
 
     async fn property(&self, unit: &str, name: &str) -> Result<String> {
-        let out =
-            gateway_release::systemctl(&["show", "--property", name, "--value", unit]).await?;
+        let out = hub_release::systemctl(&["show", "--property", name, "--value", unit]).await?;
         Ok(String::from_utf8(out)?.trim().to_owned())
     }
 
@@ -1034,7 +1033,7 @@ impl System {
             let pid = self.property(unit, "MainPID").await?;
             let ok = match http.get(&self.health_url).send().await {
                 Ok(response) if response.status().is_success() => {
-                    orbit_http::read_bounded_json::<gateway_release::Health>(response, 64 * 1024)
+                    orbit_http::read_bounded_json::<hub_release::Health>(response, 64 * 1024)
                         .await
                         .is_ok_and(|health| health.status == "ok")
                 }
@@ -1056,7 +1055,7 @@ impl System {
 
 impl Host for System {
     async fn hub_unit(&mut self) -> Result<String> {
-        let (unit, pid) = gateway_release::running_unit().await?;
+        let (unit, pid) = hub_release::running_unit().await?;
         let serving = fs::read_link(format!("/proc/{pid}/exe"))
             .context("read the running Hub's binary; run this as root")?;
         ensure!(
@@ -1097,14 +1096,14 @@ impl Host for System {
     }
 
     async fn stop_hub(&mut self, unit: &str) -> Result<()> {
-        gateway_release::systemctl(&["stop", unit]).await?;
+        hub_release::systemctl(&["stop", unit]).await?;
         Ok(())
     }
 
     async fn start_hub(&mut self, unit: &str) -> Result<()> {
         // A unit that failed too often would refuse to start.
-        let _ = gateway_release::systemctl(&["reset-failed", unit]).await;
-        gateway_release::systemctl(&["start", unit]).await?;
+        let _ = hub_release::systemctl(&["reset-failed", unit]).await;
+        hub_release::systemctl(&["start", unit]).await?;
         tokio::time::timeout(HEALTH_WINDOW, self.serves(unit))
             .await
             .with_context(|| {
@@ -1116,12 +1115,12 @@ impl Host for System {
     }
 
     async fn restart_agent(&mut self, unit: &str) -> Result<()> {
-        gateway_release::systemctl(&["restart", unit]).await?;
+        hub_release::systemctl(&["restart", unit]).await?;
         Ok(())
     }
 
     async fn converge_broker(&mut self, restart: bool) -> Result<bool> {
-        let (_, pid) = gateway_release::running_unit().await?;
+        let (_, pid) = hub_release::running_unit().await?;
         let binary = std::env::current_exe()?;
         let applied = broker_config::apply_on_host(&binary, pid, &self.database, restart).await?;
         Ok(applied.is_some())

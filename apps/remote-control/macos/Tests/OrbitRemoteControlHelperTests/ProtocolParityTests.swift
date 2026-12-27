@@ -160,6 +160,16 @@ final class ProtocolParityTests: XCTestCase {
                 pixelWidth: 2880, pixelHeight: 1800, scale: 2
             )
         ),
+        "hello_again_after_a_lock": .hello(
+            tcc: TccStatus(screenCapture: true, accessibility: true, postEvents: true),
+            screenLocked: true,
+            secureInput: false,
+            controlGranted: true,
+            display: DisplayInfo(
+                displayID: 1, logicalWidth: 1440, logicalHeight: 900,
+                pixelWidth: 2880, pixelHeight: 1800, scale: 2
+            )
+        ),
         "hello_locked_without_display": .hello(
             tcc: TccStatus(screenCapture: false, accessibility: true, postEvents: false),
             screenLocked: true,

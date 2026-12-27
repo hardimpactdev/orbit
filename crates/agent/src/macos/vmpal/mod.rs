@@ -3,7 +3,7 @@
 //! `vmpal exec` and `vmpal cp`.
 //!
 //! A task Instance on a Mac is a VMPal clone of a validated `vm_template`, named `orbit-task-<instance_id>`, in
-//! VMPal's `shared` (NAT) network mode with the guest's Conn Server forwarded to the Gateway's `conn.port` on loopback,
+//! VMPal's `shared` (NAT) network mode with the guest's Conn Server forwarded to the Hub's `conn.port` on loopback,
 //! and published on `conn.listen` at that port by the agent's private route ([`route`]). VMPal
 //! addresses every VM by name: `clone <template> --name <clone>` and `delete <clone> --force --permanently`. The guest
 //! holds no WireGuard, enrollment or GitHub credentials.
@@ -171,7 +171,7 @@ pub(crate) fn create(
     Ok(receipt)
 }
 
-/// The blocking worker shares a single budget across discovery, the Gateway read and deletion.
+/// The blocking worker shares a single budget across discovery, the Hub read and deletion.
 pub(super) struct TaskSweep<'a> {
     pub host: &'a dyn Host,
     pub cancel: &'a tokio_util::sync::CancellationToken,
@@ -746,8 +746,9 @@ mod tests {
 
     use super::lifecycle::fake::{FakeHost, FakeOrigin, exit_error, model_files, ok};
     use super::route::fake::{
-        FakeGuest, bind_released, claim, claimed, claimed_guest, echo, ended, open_stream, refused,
-        refuses_now, retry_taken_port, routes_for, stand_in, status, unbound_port, unreachable,
+        FakeGuest, bind_released, claim, claimed, claimed_guest, connect, echo, ended, holder,
+        open_stream, refused, refuses_now, retry_taken_port, routes_for, stand_in, status,
+        unbound_port, unreachable,
     };
     use super::*;
     use serde_json::json;
@@ -1135,13 +1136,13 @@ mod tests {
     fn wake_stops_on_failed_readiness_or_partial_route_publication() {
         let (_, listen) = stand_in().expect("private IPv4 address for the Mac route test");
         let (_guest, conn) = claimed_guest(listen, "env-1", &[HELD]);
-        let holder = std::net::TcpListener::bind((listen, 0)).unwrap();
+        let (_holder, held) = holder(listen).unwrap();
         let mac = Mac::new(listen);
         let reservation = Reservation {
             port: conn.at.port(),
             listen,
             environment: "env-1".into(),
-            remote_control: Some(holder.local_addr().unwrap().port()),
+            remote_control: Some(held.port()),
         };
         mac.ports.reserve(7, &reservation).unwrap();
         for (answer, reason) in [
@@ -1251,8 +1252,8 @@ mod tests {
                 assert_eq!(error.code(), "validation.failed", "{rc}: {error:?}");
             }
             // Another process holds the Remote Control endpoint.
-            let holder = TcpListener::bind((listen, 0))?;
-            let taken = holder.local_addr()?.port();
+            let (_holder, held) = holder(listen)?;
+            let taken = held.port();
             let claim = conn()?;
             let error = mac
                 .create(&remote_control_order(7, listen, claim.at.port(), taken))
@@ -1388,8 +1389,8 @@ mod tests {
         assert_eq!(status(at, "/api/threads", Some(HELD)), 200);
 
         // Another process holds a private endpoint: refused before any clone, and that process keeps it.
-        let holder = TcpListener::bind((listen, 0)).unwrap();
-        let taken = holder.local_addr().unwrap().port();
+        let (holder, held) = holder(listen).unwrap();
+        let taken = held.port();
         let clones_before = mac.host.words().iter().filter(|w| *w == "clone").count();
         let error = mac.create(&order(listen, taken)).unwrap_err();
         assert!(
@@ -1401,7 +1402,7 @@ mod tests {
             clones_before
         );
         holder.set_nonblocking(true).unwrap();
-        let _client = std::net::TcpStream::connect((listen, taken)).unwrap();
+        let _client = connect(held).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(holder.accept().is_ok(), "the holder still accepts");
         mac.destroy(8).unwrap();

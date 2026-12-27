@@ -1,7 +1,7 @@
 //! Repository access through the App: a repository's installation and an installation token that holds only the read
 //! permissions asked for, on that one repository.
 //!
-//! Ported from the Rust Gateway's `github_app.rs` (`repository_token`, `read_token_permissions`) and Orbit's
+//! Ported from the Rust Hub's `github_app.rs` (`repository_token`, `read_token_permissions`) and Orbit's
 //! `HttpGitHubApi::repositoryInstallation` and `repositoryToken`.
 
 use chrono::{DateTime, Utc};

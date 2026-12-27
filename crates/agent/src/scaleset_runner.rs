@@ -12,18 +12,18 @@
 //! - Durable non-secret intent/ownership record is atomically persisted in `target.state_dir`
 //!   BEFORE calling `instance_create`, updated on container creation/cleanup, and removed ONLY
 //!   after identity-verified deletion reads back absent. Ambiguous/failed cleanup or identity
-//!   mismatch quarantines the Technician against new CI proofs across restarts.
+//!   mismatch quarantines the Orbit Agent against new CI proofs across restarts.
 //! - Startup reconciliation (`reconcile_interrupted`) inspects ONLY durable intent records and
 //!   reconciles each exact owned container by all four identity markers (`OWNER_KEY`,
 //!   `RUN_ID_KEY`, `user.source_image`, `FINGERPRINT_KEY`) — never a broad Incus sweep.
 //! - Safe reconciliation boundaries (no blanket override):
 //!   - Failed or cancelled executions return [`RunFailure`], carrying explicit assignment-bound
-//!     [`CleanupEvidence`] ONLY when the Technician either refused before `instance_create` on a
+//!     [`CleanupEvidence`] ONLY when the Orbit Agent either refused before `instance_create` on a
 //!     clear durable store (`CleanupDisposition::NotCreated`) or completed identity-checked removal,
 //!     confirmed read-back absence from Incus, and deleted the durable intent record
 //!     (`CleanupDisposition::RemovedAndAbsent`).
 //!   - Any incomplete teardown, Incus error during cleanup, identity mismatch, corrupted state,
-//!     or already-quarantined Technician emits `cleanup: None` and keeps quarantine active across
+//!     or already-quarantined Orbit Agent emits `cleanup: None` and keeps quarantine active across
 //!     restarts; there is no blanket override or force-clear switch.
 //! - Hands the one-use JIT config to a root-owned in-guest bootstrap script solely over the private
 //!   Incus exec stdin WebSocket stream, which exports `ACTIONS_RUNNER_INPUT_JITCONFIG` (Runner
@@ -132,10 +132,10 @@ impl IncusTarget {
     }
 }
 
-/// Durable lifecycle phase of one Technician CI runner intent record.
+/// Durable lifecycle phase of one Orbit Agent CI runner intent record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TechnicianPhase {
+pub enum AgentPhase {
     /// Non-secret intent persisted BEFORE calling `instance_create`.
     IntentRecorded,
     /// `instance_create` completed; container exists with our four identity markers.
@@ -160,7 +160,7 @@ pub struct DurableRunRecord {
     pub owner_value: String,
     pub run_id_key: String,
     pub fingerprint_key: String,
-    pub phase: TechnicianPhase,
+    pub phase: AgentPhase,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
@@ -180,7 +180,7 @@ pub struct ReconcileReport {
 /// explicit assignment-bound [`CleanupEvidence`].
 ///
 /// `cleanup` is `Some(...)` ONLY when container absence for this exact assignment was verified
-/// (never created on a clear Technician, or identity-checked removal read back absent with durable
+/// (never created on a clear Orbit Agent, or identity-checked removal read back absent with durable
 /// intent cleared). Uncertain cleanup, identity mismatch, or pre-existing quarantine ALWAYS sets
 /// `cleanup: None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,7 +340,7 @@ impl<'a> StateStore<'a> {
                         format!("CI runner state is corrupted; refusing new proof: {err}"),
                     ));
                 }
-                Ok(rec) if rec.phase == TechnicianPhase::Quarantined => {
+                Ok(rec) if rec.phase == AgentPhase::Quarantined => {
                     return Err(ActionError::coded(
                         "ci.scaleset_quarantined",
                         format!(
@@ -370,7 +370,7 @@ impl<'a> StateStore<'a> {
     }
 }
 
-/// Safely reconciles interrupted owned CI runner containers on Technician startup by reading ONLY
+/// Safely reconciles interrupted owned CI runner containers on Orbit Agent startup by reading ONLY
 /// durable non-secret intent records from `target.state_dir` (never a broad Incus sweep).
 ///
 /// - Absent container -> removes durable record (`cleaned += 1`).
@@ -408,7 +408,7 @@ pub fn reconcile_interrupted(target: &IncusTarget) -> ReconcileReport {
                 continue;
             }
         };
-        if record.phase == TechnicianPhase::Quarantined {
+        if record.phase == AgentPhase::Quarantined {
             tracing::warn!(
                 run_id = %record.run_id,
                 container = %record.container_name,
@@ -456,7 +456,7 @@ pub fn reconcile_interrupted(target: &IncusTarget) -> ReconcileReport {
                     code = %err.code(),
                     "failed to reconcile interrupted CI container; quarantining"
                 );
-                record.phase = TechnicianPhase::Quarantined;
+                record.phase = AgentPhase::Quarantined;
                 record.updated_at = Utc::now();
                 record.quarantine_reason = Some(format!("{}: {}", err.code(), err.message()));
                 let _ = store.write(&record);
@@ -470,7 +470,7 @@ pub fn reconcile_interrupted(target: &IncusTarget) -> ReconcileReport {
 
 /// Executes one validated [`RunRequest`] against `target`.
 ///
-/// Both the Technician daemon (`executor::scaleset::run_action`) and isolated integration tests
+/// Both the Orbit Agent daemon (`executor::scaleset::run_action`) and isolated integration tests
 /// call this exact function so production code is exercised end-to-end without duplication.
 pub fn execute(
     target: &IncusTarget,
@@ -543,7 +543,7 @@ pub fn execute(
         owner_value: OWNER_VALUE.into(),
         run_id_key: RUN_ID_KEY.into(),
         fingerprint_key: FINGERPRINT_KEY.into(),
-        phase: TechnicianPhase::IntentRecorded,
+        phase: AgentPhase::IntentRecorded,
         created_at: now,
         updated_at: now,
         quarantine_reason: None,
@@ -593,7 +593,7 @@ pub fn execute(
         };
     }
 
-    record.phase = TechnicianPhase::ContainerCreated;
+    record.phase = AgentPhase::ContainerCreated;
     record.updated_at = Utc::now();
     if let Err(state_err) = store.write(&record) {
         return match settle_durable_cleanup(&store, &mut record, cleanup.verify_and_remove()) {
@@ -615,7 +615,7 @@ pub fn execute(
 
     let run_outcome = start_bootstrap_and_run(target, request, cancel);
 
-    record.phase = TechnicianPhase::CleaningUp;
+    record.phase = AgentPhase::CleaningUp;
     record.updated_at = Utc::now();
     let _ = store.write(&record);
 
@@ -658,7 +658,7 @@ fn settle_durable_cleanup(
     match cleanup_outcome {
         Ok(()) => store.remove(&record.run_id),
         Err(err) => {
-            record.phase = TechnicianPhase::Quarantined;
+            record.phase = AgentPhase::Quarantined;
             record.updated_at = Utc::now();
             record.quarantine_reason = Some(format!("{}: {}", err.code(), err.message()));
             let _ = store.write(record);
@@ -1803,7 +1803,7 @@ mod tests {
         let store = StateStore::open(&target.state_dir).unwrap();
         let now = Utc::now();
 
-        // Interrupted owned container left running after Technician crash.
+        // Interrupted owned container left running after Orbit Agent crash.
         let owned_key = "/1.0/instances/orbit-ci-crashed1?project=orbit-instances";
         fake.insert(
             owned_key,
@@ -1846,7 +1846,7 @@ mod tests {
                 owner_value: OWNER_VALUE.into(),
                 run_id_key: RUN_ID_KEY.into(),
                 fingerprint_key: FINGERPRINT_KEY.into(),
-                phase: TechnicianPhase::ContainerCreated,
+                phase: AgentPhase::ContainerCreated,
                 created_at: now,
                 updated_at: now,
                 quarantine_reason: None,
@@ -1912,7 +1912,7 @@ mod tests {
                 owner_value: OWNER_VALUE.into(),
                 run_id_key: RUN_ID_KEY.into(),
                 fingerprint_key: FINGERPRINT_KEY.into(),
-                phase: TechnicianPhase::IntentRecorded,
+                phase: AgentPhase::IntentRecorded,
                 created_at: now,
                 updated_at: now,
                 quarantine_reason: None,
@@ -2047,7 +2047,7 @@ mod tests {
             assert_eq!(fs::read_dir(&target.state_dir).unwrap().count(), 0);
         }
 
-        // 3. Start failure + failed delete -> omits CleanupEvidence and quarantines Technician.
+        // 3. Start failure + failed delete -> omits CleanupEvidence and quarantines Orbit Agent.
         {
             let (fake, _tmp, target) = setup_fake_incus();
             fake.fail_next_start("simulated start error");
@@ -2062,7 +2062,7 @@ mod tests {
             let receipt = to_action_result(Uuid::nil(), Err(err));
             assert!(!receipt.ok);
             assert!(receipt.output.is_null());
-            // Technician itself is now quarantined against future runs.
+            // Orbit Agent itself is now quarantined against future runs.
             let next = execute(&target, &req, &OutputCancel::default()).unwrap_err();
             assert_eq!(next.error.code(), "ci.scaleset_quarantined");
             assert!(next.cleanup.is_none());

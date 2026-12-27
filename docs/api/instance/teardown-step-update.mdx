@@ -8,7 +8,7 @@ description: "Change a teardown step."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Updates only the fields sent in the Gateway database and returns `200 OK` with the updated step. At least one change is required (`422 validation.failed` on an empty update). Makes no node contact and starts no Operation.
+- **Execution**: Updates only the fields sent in the Hub database and returns `200 OK` with the updated step. At least one change is required (`422 validation.failed` on an empty update). Makes no node contact and starts no Operation.
 - **Validation** (unknown JSON fields, including `inputs`, are refused with `422 validation.failed`):
   - `command`: optional, 1 to 16 KiB (16,384 bytes), no NUL bytes. Stored encrypted with `APP_KEY` and shown in full only to authenticated callers.
   - `timeout_seconds`: optional integer from `1` to `900`. A list holds at most 32 steps whose timeouts total at most 3,600 seconds, the limit every step list keeps.
@@ -22,7 +22,7 @@ MCP returns the step metadata. Use the HTTP API to read the command.
 
 <Accordion title="Changes from Orbit">
 - Every step list keeps one limit: 900 seconds a step and 3,600 seconds a list. The `rebalance` field is gone.
-- Aligned `404 teardown_step.not_found`, and `422 validation.failed` with `orbit-gateway`; removed the PHP/Rust proxy contrast from the chart notes.
+- Aligned `404 teardown_step.not_found`, and `422 validation.failed` with `orbit-hub`; removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
 
 ## Error codes

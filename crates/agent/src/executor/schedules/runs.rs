@@ -3,7 +3,7 @@
 //!
 //! Each Schedule's `ExecStopPost` records how a run ended in the guest's runs folder ([`folder`]). The guest's reporter
 //! ([`super::reporter`]) sends the records to the agent's socket as they land; the agent identifies the container by the
-//! caller's cgroup ([`caller`]) and keeps each run in a durable queue on the node ([`accept`]) until the Gateway
+//! caller's cgroup ([`caller`]) and keeps each run in a durable queue on the node ([`accept`]) until the Hub
 //! acknowledges it. The agent never reads a container on a schedule. Stopping a release moves the records it still holds
 //! into the same queue ([`drain_stopped`]).
 
@@ -312,7 +312,7 @@ fn queue(s: &Settings) -> PathBuf {
     PathBuf::from(s.lib()).join("agent/schedule-runs")
 }
 
-/// The runs the node holds for the Gateway.
+/// The runs the node holds for the Hub.
 pub fn pending(s: &Settings) -> Result<Vec<Ended>, String> {
     read_queue(&queue(s))
 }
@@ -448,7 +448,7 @@ fn drain_with(
     Ok(count)
 }
 
-/// Removes a queued run once the Gateway holds it.
+/// Removes a queued run once the Hub holds it.
 pub fn acknowledge(ended: &Ended) -> Result<(), String> {
     let Some(path) = &ended.queued_at else {
         return Ok(());
@@ -684,7 +684,7 @@ mod tests {
 
     /// A parked release's written and held records go into the queue, where they stay until acknowledged.
     #[test]
-    fn a_stopped_release_queues_its_runs_until_the_gateway_acknowledges_them() {
+    fn a_stopped_release_queues_its_runs_until_the_hub_acknowledges_them() {
         let s = crate::executor::tests::ctx().roles;
         let prod = instances::project(&s, Flavor::Production);
         let parked = "instance-7-bbbbbbbbbbbb";

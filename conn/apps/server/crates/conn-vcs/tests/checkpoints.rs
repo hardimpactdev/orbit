@@ -103,7 +103,7 @@ async fn patch(dir: &TempDir, from: &str, to: &str) -> String {
 }
 
 #[test]
-fn refs_match_the_t3_server() {
+fn refs_match_the_upstream_server() {
     // Computed with Node: sha256 hex, first 32 digits, base64url (CheckpointService.ts).
     assert_eq!(
         checkpoint_ref("checkpoint-scope:thread:thread%3Aabc:name:root", 3),
@@ -221,7 +221,7 @@ async fn an_unchanged_tree_gives_an_empty_diff_and_ignored_files_stay_out() {
     assert_eq!(patch(&dir, &r0, &r1).await, "", "empty diff");
 }
 
-/// T3's "GitVcsDriver fails repository probes when git cannot read the repository config":
+/// Upstream's "GitVcsDriver fails repository probes when git cannot read the repository config":
 /// a broken repository is an error, even when a path in Git's message holds the words
 /// "not a git repository".
 #[tokio::test]

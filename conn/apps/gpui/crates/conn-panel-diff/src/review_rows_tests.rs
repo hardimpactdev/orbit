@@ -22,7 +22,7 @@ use crate::review_submit::{
     ReviewSubmitError, ReviewVerdict,
 };
 use crate::review_threads::{
-    CurrentRevision, PullRequestThreadsLoader, PullRequestThreadsStation, ReviewThreadError,
+    CurrentRevision, PullRequestThreadsConnServer, PullRequestThreadsLoader, ReviewThreadError,
     ReviewThreadFuture,
 };
 use crate::{DiffPanel, PullRequestContentsLoader, PullRequestDiffError, PullRequestDiffSource};
@@ -40,16 +40,16 @@ fn tokens() -> Tokens {
     Tokens::derive(&theme)
 }
 
-/// Station: the current head, and how many times threads were read.
+/// Conn Server: the current head, and how many times threads were read.
 #[derive(Default)]
-struct Station {
+struct ConnServer {
     head: RefCell<Option<String>>,
     activities: RefCell<usize>,
 }
 
-struct Threads(Rc<Station>);
+struct Threads(Rc<ConnServer>);
 
-impl PullRequestThreadsStation for Threads {
+impl PullRequestThreadsConnServer for Threads {
     fn revision(&self, _input: PullRequestRef) -> ReviewThreadFuture<CurrentRevision> {
         let head = self
             .0
@@ -158,14 +158,14 @@ fn contents_loader(new_five: Rc<RefCell<String>>) -> PullRequestContentsLoader {
 struct Fixture {
     window: AnyWindowHandle,
     panel: Entity<DiffPanel>,
-    station: Rc<Station>,
+    conn_server: Rc<ConnServer>,
     hub: Rc<Hub>,
     new_five: Rc<RefCell<String>>,
 }
 
 impl Fixture {
     fn open(&self, cx: &mut TestAppContext, source: PullRequestDiffSource) {
-        let threads = PullRequestThreadsLoader::new(Threads(Rc::clone(&self.station)));
+        let threads = PullRequestThreadsLoader::new(Threads(Rc::clone(&self.conn_server)));
         let loader = contents_loader(Rc::clone(&self.new_five));
         let client = PullRequestReviewClient::new(HubClient(Rc::clone(&self.hub)));
         self.panel.update(cx, |panel, cx| {
@@ -251,7 +251,7 @@ fn fixture(cx: &mut TestAppContext) -> Fixture {
     let f = Fixture {
         window,
         panel,
-        station: Rc::new(Station::default()),
+        conn_server: Rc::new(ConnServer::default()),
         hub: Rc::new(Hub::default()),
         new_five: Rc::new(RefCell::new("line five".to_owned())),
     };
@@ -383,7 +383,7 @@ fn submitting_blocks_duplicates_keeps_drafts_on_failure_and_refreshes_on_success
     });
 
     // Retry through the button; Hub accepts it and the threads refresh.
-    let reads = *f.station.activities.borrow();
+    let reads = *f.conn_server.activities.borrow();
     f.click(cx, "panel.diff.review.comment");
     assert_eq!(f.hub.reviews.borrow().len(), 2);
     let (project, number, payload) = f.hub.reviews.borrow()[1].clone();
@@ -400,7 +400,10 @@ fn submitting_blocks_duplicates_keeps_drafts_on_failure_and_refreshes_on_success
     f.hub.answer(1, Ok(()));
     cx.run_until_parked();
     assert!(f.drafts(cx).is_empty());
-    assert!(*f.station.activities.borrow() > reads, "threads refreshed");
+    assert!(
+        *f.conn_server.activities.borrow() > reads,
+        "threads refreshed"
+    );
     assert!(f.shown(cx, "panel-diff-review-done"));
     assert!(f.rows(cx).iter().all(|row| !row.starts_with("D ")));
 
@@ -487,8 +490,8 @@ fn a_draft_whose_line_left_the_diff_is_kept_on_the_review_card(cx: &mut TestAppC
         panel.set_review_draft_body(id, "Keep me", cx)
     });
 
-    // The pull request moved: Station reports the new head and line 5 now reads otherwise.
-    *f.station.head.borrow_mut() = Some(MOVED.to_owned());
+    // The pull request moved: Conn Server reports the new head and line 5 now reads otherwise.
+    *f.conn_server.head.borrow_mut() = Some(MOVED.to_owned());
     // Submitting against the old pin is refused before Hub hears of it.
     f.submit(cx, ReviewVerdict::Comment).expect("starts");
     f.panel.read_with(cx, |panel, _| {

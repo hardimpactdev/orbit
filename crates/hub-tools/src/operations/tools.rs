@@ -8,7 +8,7 @@
 //!
 //! Jobs read the current Tool or repository and keep the node lock through result recording.
 //! Repository logins come from the encrypted column and are sealed for the node.
-//! A Gateway restart fails these short Operations, which callers may retry.
+//! A Hub restart fails these short Operations, which callers may retry.
 
 use crate::operations::JobError;
 
@@ -115,9 +115,18 @@ pub async fn input(tool: &Tool, removing: bool) -> Result<Value, String> {
     Ok(out)
 }
 
-/// Includes the last confirmed repository so a write can move the package's apt pin.
+/// Whether the Mac postponed this Tool until its Orbit user logs in. It wrote nothing, so the record stays as it was.
+pub fn waits_for_login(result: &Value) -> bool {
+    result["status"] == "waiting"
+}
+
+/// Includes the last confirmed repository so a write can move the package's apt pin, and whether the Tool is there only
+/// for the Mac's Simulators.
 async fn write_input(tool: &Tool) -> Result<Value, String> {
     let mut params = input(tool, false).await?;
+    if tool.for_devices {
+        params["devices"] = json!(true);
+    }
     if let Some(previous) = tool.rollback_intent()
         && previous.apt_repository_id != tool.apt_repository_id
     {
@@ -223,7 +232,7 @@ pub async fn apply_deferred_update(update: &DeferredUpdate) -> Result<Tool, JobE
 /// inside the transaction; when earlier work holds the node (`Status::Queued`), leaves the Tool's
 /// stored pin and status untouched until exclusive ownership is acquired, and when
 /// `persist_deferred` is true persists the non-secret [`DeferredUpdate`] in `operations.params` so
-/// a queued manual agent update resumes in its original FIFO place across a Gateway restart.
+/// a queued manual agent update resumes in its original FIFO place across a Hub restart.
 pub async fn record_update(
     tool: &Tool,
     desired: Option<&str>,
@@ -295,8 +304,8 @@ fn is_lower_hex(value: &str, len: usize) -> bool {
 }
 
 /// Validates a macOS `agent` (`orbit-agent`) Tool pin: requires a 40-char commit SHA,
-/// `source = "orbit-agent"`, no `unit`, configured Gateway `AssetOrigin` with the exact
-/// `darwin-arm64` download URL for that commit, and a confirmed retained signed Darwin Technician
+/// `source = "orbit-agent"`, no `unit`, configured Hub `AssetOrigin` with the exact
+/// `darwin-arm64` download URL for that commit, and a confirmed retained signed Darwin Agent
 /// match via `Hooks::verify_darwin_agent_pin`.
 pub(crate) async fn verify_darwin_pin(
     state: &AppState,
@@ -312,7 +321,7 @@ pub(crate) async fn verify_darwin_pin(
     };
     let (Some(version), Some(release)) = (desired_version, release) else {
         return Err(invalid(
-            "the macOS agent Tool needs a 40-character desired_version and a signed Gateway release pin",
+            "the macOS agent Tool needs a 40-character desired_version and a signed Hub release pin",
         ));
     };
     if !is_lower_hex(version, 40) {
@@ -337,7 +346,7 @@ pub(crate) async fn verify_darwin_pin(
         crate::api::ApiError::new(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "hub.agent_assets_disabled",
-            "The Gateway has no HTTPS release origin.",
+            "The Hub has no HTTPS release origin.",
         )
     })?;
     let release = &origin.current_pin(release);
@@ -346,7 +355,7 @@ pub(crate) async fn verify_darwin_pin(
         .url;
     if release.url != expected_url {
         return Err(invalid(
-            "macOS agent release.url must be the Gateway darwin-arm64 agent-asset download pin for desired_version",
+            "macOS agent release.url must be the Hub darwin-arm64 agent-asset download pin for desired_version",
         ));
     }
     let Some(verify) = state.hooks.verify_darwin_agent_pin else {
@@ -452,6 +461,7 @@ pub async fn write_held(
         Err(e) => Err(e),
     };
     let res = match res {
+        Ok(out) if tool.for_devices && waits_for_login(&out) => return Ok(out),
         Ok(out) => settle_write(state, tool, out, verified_darwin.as_ref())
             .await
             .map_err(|failed| failed.error),
@@ -868,6 +878,27 @@ fn is_pending(tool: &Tool) -> bool {
     matches!(tool.status.as_str(), "installing" | "updating")
 }
 
+/// Puts the Tools `waiting` back as they were before this Operation: what its claim made pending, or without a claim the
+/// status each had when it was sent.
+async fn release_waiting_tools(node: &str, waiting: &[&Tool]) -> Result<(), String> {
+    let claim = load_step(STEP_DEVICE_TOOLS).await?;
+    let claim = claim.and_then(|c| serde_json::from_value(c).ok());
+    let now = Utc::now();
+    db::transaction(async |_| {
+        let Some(claim) = &claim else {
+            for tool in waiting {
+                tdb::set_status(tool.id, &tool.status, now).await?;
+            }
+            return Ok(());
+        };
+        let mut records = tdb::list(node).await?;
+        records.retain(|t| waiting.iter().any(|w| w.id == t.id));
+        release_device_tools(claim, &records, now).await
+    })
+    .await
+    .map_err(db_err)
+}
+
 /// Ends the writes of an interrupted `claim` that are still pending: a Tool goes back to what was installed before, and a
 /// record the claim added goes. A Mac that did install one is adopted from its report the next time.
 async fn release_device_tools(
@@ -911,6 +942,28 @@ pub async fn converge_tools(
     tools: &[Tool],
     order: String,
 ) -> JobResult {
+    send_converge(state, node, tools, order, false).await
+}
+
+/// As [`converge_tools`], for the Tools [`claim_device_tools`] answered. The Mac writes them only while its Orbit user
+/// owns the console. It answers `waiting` for the others and installs them itself after the login, so they keep no
+/// pending record: a converge adopts them once the Mac reports its devices.
+pub async fn converge_device_tools(
+    state: &AppState,
+    node: &str,
+    tools: &[Tool],
+    order: String,
+) -> JobResult {
+    send_converge(state, node, tools, order, true).await
+}
+
+async fn send_converge(
+    state: &AppState,
+    node: &str,
+    tools: &[Tool],
+    order: String,
+    devices: bool,
+) -> JobResult {
     if tools.is_empty() {
         return Ok(json!({"repositories": [], "tools": [], "changed": 0}));
     }
@@ -927,7 +980,12 @@ pub async fn converge_tools(
         },
         None => None,
     };
-    let params = converge_params(tools).await?;
+    let mut params = converge_params(tools).await?;
+    if devices {
+        for tool in params["tools"].as_array_mut().into_iter().flatten() {
+            tool["devices"] = json!(true);
+        }
+    }
     for t in tools {
         tdb::set_status(
             t.id,
@@ -954,6 +1012,7 @@ pub async fn converge_tools(
         }
     };
     let mut failures = Vec::new();
+    let mut waiting = Vec::new();
     let mut core_result = None;
     if let Some(repositories) = out["repositories"].as_array() {
         record_repository_outcomes(node, repositories, &mut failures).await?;
@@ -963,6 +1022,10 @@ pub async fn converge_tools(
             let Some(tool) = tools.iter().find(|t| result["id"] == json!(t.id)) else {
                 continue;
             };
+            if (devices || tool.for_devices) && waits_for_login(result) {
+                waiting.push(tool);
+                continue;
+            }
             let (settled, busy_reason) = if result["status"] == "failed" {
                 (
                     Err(JobError::coded(
@@ -1008,6 +1071,9 @@ pub async fn converge_tools(
                 core_result = Some((settled, busy_reason));
             }
         }
+    }
+    if !waiting.is_empty() {
+        release_waiting_tools(node, &waiting).await?;
     }
     if let Some(tool) = core {
         match core_result {
@@ -1365,6 +1431,7 @@ mod tests {
             failed_operation: None,
             error_code: None,
             owned: true,
+            for_devices: false,
             resting: false,
             confirmed_intent: None,
             created_at: now,

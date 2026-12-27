@@ -52,7 +52,7 @@ pub(crate) fn icon_write_outcome(
             ProjectIconWriteError::Conflict { current_revision } => {
                 Ok(FfiOrbitProjectIconWriteOutcome::Conflict { current_revision })
             }
-            ProjectIconWriteError::Gateway(error) => Err(error.into()),
+            ProjectIconWriteError::Hub(error) => Err(error.into()),
             refused @ (ProjectIconWriteError::MissingRevision
             | ProjectIconWriteError::InvalidRevision(_)
             | ProjectIconWriteError::InvalidProject) => Err(FfiError::InvalidInput {
@@ -157,7 +157,7 @@ impl OrbitCore {
 
 /// Indexes a `project-sync` snapshot for the sidebar, as `origin` says it was read: by
 /// `(environment, thread)` and by Project. A cached index resolves exactly like a live one, so a
-/// cached `Unfiled` still blocks Station's metadata.
+/// cached `Unfiled` still blocks Conn Server's metadata.
 #[must_use]
 pub fn hub_filings_of(snapshot: &ProjectSyncSnapshot, origin: HubFilingsOrigin) -> HubFilings {
     let environments = snapshot.environments.iter().cloned();
@@ -191,7 +191,7 @@ pub fn hub_filings_of_cached(entry: &CachedProjectIdentity) -> HubFilings {
 /// The Hub and account a live, verified `GET /conn/me` answer confirmed: the scope of the
 /// Project identity cache.
 ///
-/// `hub` is the identity of the Hub that answered (the Gateway origin and its Fleet Root CA's key
+/// `hub` is the identity of the Hub that answered (the Hub origin and its Fleet Root CA's key
 /// identifier, read from the TLS chain the platform verifier accepted), with the Orbit Node id
 /// the answer carries. `account` is the Node the answer named. Neither is ever a Project id, a
 /// Project's display name or anything read back from a saved session.
@@ -247,7 +247,7 @@ pub struct FfiProjectIdentityStatus {
     /// A live Hub answer confirmed the Hub and account the cache serves.
     pub confirmed: bool,
     /// Where the shown identity came from; `None` when none is shown (threads then fall back to
-    /// Station's filings).
+    /// Conn Server's filings).
     pub shown: Option<FfiProjectIdentityOrigin>,
 }
 
@@ -411,7 +411,7 @@ impl HubProjection {
 pub(crate) fn access_withdrawn(error: &ProfileError) -> bool {
     matches!(
         error,
-        ProfileError::Gateway {
+        ProfileError::Hub {
             status: 401 | 403,
             ..
         }
@@ -419,14 +419,14 @@ pub(crate) fn access_withdrawn(error: &ProfileError) -> bool {
 }
 
 /// The icon slot of a thread's Orbit Project filing, by the shared fallback rules: the Hub
-/// Project's own icon, else its label's monogram. A Station filing knows only its slug.
+/// Project's own icon, else its label's monogram. A Conn Server filing knows only its slug.
 pub(crate) fn filing_face(filing: &OrbitFiling<'_>) -> Option<FfiOrbitProjectIconFace> {
     match filing {
         OrbitFiling::Hub(project) => {
             let icon = project.icon.as_ref().map(orbit_icon_of);
             Some(monogram::project_icon_face(&project.name, &project.slug, icon.as_ref()).into())
         }
-        OrbitFiling::Station(project) => {
+        OrbitFiling::ConnServer(project) => {
             Some(monogram::project_icon_face("", &project.slug, None).into())
         }
         OrbitFiling::None => None,
@@ -624,12 +624,12 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use conn_orbit::gateway::{GatewayError, GatewayResponse};
+    use conn_orbit::hub::{HubError, HubResponse};
     use conn_state::HubFiling;
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::orbit::tests::MockGateway;
+    use crate::orbit::tests::MockHub;
 
     fn body(filings: Value, icon: Value) -> String {
         json!({"data": {
@@ -650,18 +650,16 @@ mod tests {
     }
 
     /// An [`OrbitCore`] answering each sync with the next `(status, body)` reply.
-    fn core(
-        replies: Vec<Result<(u16, String), GatewayError>>,
-    ) -> (Arc<OrbitCore>, Arc<AtomicUsize>) {
+    fn core(replies: Vec<Result<(u16, String), HubError>>) -> (Arc<OrbitCore>, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
         let mut replies = replies.into_iter();
-        let transport = MockGateway::new(move |_| {
+        let transport = MockHub::new(move |_| {
             counter.fetch_add(1, Ordering::SeqCst);
             replies
                 .next()
                 .expect("one request per sync")
-                .map(|(status, body)| GatewayResponse { status, body })
+                .map(|(status, body)| HubResponse { status, body })
         });
         (
             OrbitCore::with_transport(transport).expect("OrbitCore"),
@@ -669,7 +667,7 @@ mod tests {
         )
     }
 
-    fn ok(body: String) -> Result<(u16, String), GatewayError> {
+    fn ok(body: String) -> Result<(u16, String), HubError> {
         Ok((200, body))
     }
 
@@ -739,7 +737,7 @@ mod tests {
         let lost = json!({"error": {"code": "node_access.required", "message": "no"}}).to_string();
         let (orbit, _) = core(vec![
             ok(body(json!([filing("t1", 7)]), Value::Null)),
-            Err(GatewayError::Timeout),
+            Err(HubError::Timeout),
             Ok((403, lost)),
         ]);
         assert!(matches!(
@@ -795,7 +793,7 @@ mod tests {
     }
 
     #[test]
-    fn project_sync_feeds_hub_filings_without_letting_station_override_it() {
+    fn project_sync_feeds_hub_filings_without_letting_conn_server_override_it() {
         let snapshot = conn_orbit::decode_project_sync(
             &serde_json::from_str(&body(
                 json!([filing("t1", 7)]),
@@ -879,17 +877,17 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// A transport answering by path, naming `hub` as the verified Hub it reached.
-    struct HubGateway {
+    struct HubServer {
         hub: Option<String>,
         replies: std::sync::Mutex<std::collections::VecDeque<(u16, String)>>,
         me: std::sync::Mutex<(u16, String)>,
     }
 
-    impl conn_orbit::gateway::GatewayTransport for HubGateway {
+    impl conn_orbit::hub::HubTransport for HubServer {
         fn send(
             &self,
-            request: conn_orbit::gateway::GatewayRequest,
-        ) -> conn_orbit::gateway::BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+            request: conn_orbit::hub::HubRequest,
+        ) -> conn_orbit::hub::BoxFuture<'_, Result<HubResponse, HubError>> {
             let (status, body) = if request.path == "/me" {
                 self.me.lock().expect("me").clone()
             } else {
@@ -899,7 +897,7 @@ mod tests {
                     .pop_front()
                     .expect("one reply per project-sync read")
             };
-            Box::pin(async move { Ok(GatewayResponse { status, body }) })
+            Box::pin(async move { Ok(HubResponse { status, body }) })
         }
 
         fn hub_identity(&self) -> Option<String> {
@@ -914,16 +912,16 @@ mod tests {
         )
     }
 
-    fn hub_gateway(hub: Option<&str>, replies: Vec<(u16, String)>) -> Arc<HubGateway> {
-        Arc::new(HubGateway {
+    fn hub_answering(hub: Option<&str>, replies: Vec<(u16, String)>) -> Arc<HubServer> {
+        Arc::new(HubServer {
             hub: hub.map(str::to_owned),
             replies: std::sync::Mutex::new(replies.into()),
             me: std::sync::Mutex::new(me("iphone")),
         })
     }
 
-    fn orbit_over(gateway: &Arc<HubGateway>, dir: &Path) -> Arc<OrbitCore> {
-        let orbit = OrbitCore::with_transport(Arc::clone(gateway) as _).expect("OrbitCore");
+    fn orbit_over(hub: &Arc<HubServer>, dir: &Path) -> Arc<OrbitCore> {
+        let orbit = OrbitCore::with_transport(Arc::clone(hub) as _).expect("OrbitCore");
         orbit
             .set_project_cache_directory(dir.to_string_lossy().into_owned())
             .expect("dir");
@@ -945,10 +943,10 @@ mod tests {
         }
     }
 
-    /// A shell of environment `env-a` holding `t1` (Station filed it under Orbit Project 85,
+    /// A shell of environment `env-a` holding `t1` (Conn Server filed it under Orbit Project 85,
     /// `mini`) and `t2`, both in Conn project `p1`.
     fn shell() -> conn_state::ShellState {
-        let thread = |id: &str, station: Value| {
+        let thread = |id: &str, conn_server: Value| {
             conn_contract::from_json::<conn_contract::OrchestrationV2ThreadShell>(json!({
                 "createdBy": "user", "creationSource": "web", "id": id, "projectId": "p1",
                 "title": format!("Thread {id}"), "providerInstanceId": "claudeAgent",
@@ -963,7 +961,7 @@ mod tests {
                 "hasActionableProposedPlan": false, "itemCount": 0, "visibleItemCount": 0,
                 "createdAt": "2026-11-13T09:00:00.000Z", "updatedAt": "2026-11-13T09:00:00.000Z",
                 "archivedAt": null, "settledOverride": null, "settledAt": null,
-                "deletedAt": null, "orbitProject": station
+                "deletedAt": null, "orbitProject": conn_server
             }))
             .expect("thread")
         };
@@ -1016,7 +1014,7 @@ mod tests {
     fn project_sync_projection_hydrates_the_confirmed_cache_into_thread_rows_on_a_cold_start() {
         let dir = tempfile::tempdir().expect("tempdir");
         let emoji = json!({"kind": "emoji", "emoji": "🚀"});
-        let first = hub_gateway(None, vec![(200, body(json!([filing("t1", 7)]), emoji))]);
+        let first = hub_answering(None, vec![(200, body(json!([filing("t1", 7)]), emoji))]);
         let orbit = orbit_over(&first, dir.path());
         let mut projection = HubProjection::default();
         let generation = projection.generation();
@@ -1028,7 +1026,7 @@ mod tests {
         assert!(!live.is_cached());
 
         // A new process: nothing is shown until the Hub confirms the scope.
-        let restarted = orbit_over(&hub_gateway(None, vec![]), dir.path());
+        let restarted = orbit_over(&hub_answering(None, vec![]), dir.path());
         let mut cold = HubProjection::default();
         assert_eq!(cold.status().shown, None);
         assert_eq!(
@@ -1043,7 +1041,7 @@ mod tests {
                     None
                 )),
             ),
-            "without Hub identity the row keeps Station's filing"
+            "without Hub identity the row keeps Conn Server's filing"
         );
         assert!(matches!(
             cold.confirm(&restarted.project_sync, &scope("hub-1", "other")),
@@ -1079,7 +1077,7 @@ mod tests {
     fn project_sync_projection_replaces_cached_identity_with_live_reads_and_unfiles() {
         let dir = tempfile::tempdir().expect("tempdir");
         let lucide = json!({"kind": "lucide", "name": "rocket", "color": "sky"});
-        let seed = hub_gateway(
+        let seed = hub_answering(
             None,
             vec![(200, body(json!([filing("t1", 7)]), lucide.clone()))],
         );
@@ -1088,7 +1086,7 @@ mod tests {
         let _ = projection.confirm(&seeding.project_sync, &scope("hub-1", "iphone"));
         let _ = projection.apply(0, &seeding.project_sync, &read(&seeding));
 
-        let gateway = hub_gateway(
+        let hub = hub_answering(
             None,
             vec![
                 // Reassigned to Project 8, which has no icon and a blank name.
@@ -1099,7 +1097,7 @@ mod tests {
                 (200, body(json!([]), lucide)),
             ],
         );
-        let orbit = orbit_over(&gateway, dir.path());
+        let orbit = orbit_over(&hub, dir.path());
         let mut projection = HubProjection::default();
         let cached = shown(projection.confirm(&orbit.project_sync, &scope("hub-1", "iphone")));
         assert!(
@@ -1154,7 +1152,7 @@ mod tests {
         assert_eq!(
             row(Some(unfiled), "t1"),
             ("p1".to_owned(), None, None, None),
-            "the Hub's unfiling never brings Station's older filing back"
+            "the Hub's unfiling never brings Conn Server's older filing back"
         );
         assert_eq!(
             projection.status().shown,
@@ -1165,7 +1163,7 @@ mod tests {
     #[test]
     fn project_sync_projection_rejects_superseded_and_out_of_order_answers() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let gateway = hub_gateway(
+        let hub = hub_answering(
             None,
             vec![
                 (200, body(json!([filing("t1", 7)]), Value::Null)),
@@ -1173,7 +1171,7 @@ mod tests {
                 (200, body(json!([]), Value::Null)),
             ],
         );
-        let orbit = orbit_over(&gateway, dir.path());
+        let orbit = orbit_over(&hub, dir.path());
         let mut projection = HubProjection::default();
         let _ = projection.confirm(&orbit.project_sync, &scope("hub-1", "iphone"));
         let generation = projection.generation();
@@ -1231,7 +1229,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let files = || std::fs::read_dir(dir.path()).expect("dir").count();
         let lost = json!({"error": {"code": "node_access.required", "message": "no"}}).to_string();
-        let gateway = hub_gateway(
+        let hub = hub_answering(
             None,
             vec![
                 (200, body(json!([filing("t1", 7)]), Value::Null)),
@@ -1239,7 +1237,7 @@ mod tests {
                 (200, body(json!([filing("t1", 7)]), Value::Null)),
             ],
         );
-        let orbit = orbit_over(&gateway, dir.path());
+        let orbit = orbit_over(&hub, dir.path());
         let mut projection = HubProjection::default();
         let _ = projection.confirm(&orbit.project_sync, &scope("hub-1", "iphone"));
         let generation = projection.generation();
@@ -1333,7 +1331,7 @@ mod tests {
     fn project_sync_session_confirms_projects_and_signs_out_through_the_hub() {
         let dir = tempfile::tempdir().expect("tempdir");
         let lost = json!({"error": {"code": "node_access.required", "message": "no"}}).to_string();
-        let gateway = hub_gateway(
+        let hub = hub_answering(
             Some("https://gateway.orbit#fleet-ca=ab"),
             vec![
                 (200, body(json!([filing("t1", 7)]), Value::Null)),
@@ -1341,7 +1339,7 @@ mod tests {
             ],
         );
         let session = crate::session::ConnSession::with_orbit(
-            OrbitCore::with_transport(Arc::clone(&gateway) as _).expect("OrbitCore"),
+            OrbitCore::with_transport(Arc::clone(&hub) as _).expect("OrbitCore"),
             None,
             Arc::new(Quiet),
         );
@@ -1389,7 +1387,7 @@ mod tests {
 
         // The Hub confirms again, then withdraws the account on `/conn/me`.
         futures::executor::block_on(session.refresh_project_identity()).expect("refresh");
-        *gateway.me.lock().expect("me") = (401, lost);
+        *hub.me.lock().expect("me") = (401, lost);
         assert!(futures::executor::block_on(session.refresh_project_identity()).is_err());
         assert_eq!(
             session.project_identity_status(),
@@ -1404,12 +1402,12 @@ mod tests {
     #[test]
     fn project_sync_session_without_a_verified_hub_shows_live_reads_but_caches_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let gateway = hub_gateway(
+        let hub = hub_answering(
             None,
             vec![(200, body(json!([filing("t1", 7)]), Value::Null))],
         );
         let session = crate::session::ConnSession::with_orbit(
-            OrbitCore::with_transport(Arc::clone(&gateway) as _).expect("OrbitCore"),
+            OrbitCore::with_transport(Arc::clone(&hub) as _).expect("OrbitCore"),
             None,
             Arc::new(Quiet),
         );

@@ -31,9 +31,6 @@ mod wire_v3;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-pub use crate::device_hub::{
-    DEFAULT_DEVICE_HUB_BASE_PATH, DeviceHubAccess, DeviceHubVendor, mint_device_hub_access,
-};
 pub use crate::driver::AUTH_REJECTED_MESSAGE;
 pub use crate::history::{build_thread_history_url, is_invalid_history_cursor};
 pub use conn_proto::TransportKind;
@@ -92,7 +89,7 @@ pub fn is_full_commit_sha(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// A request refused before it leaves the client, shaped like a Station failure exit so
+/// A request refused before it leaves the client, shaped like a Conn Server failure exit so
 /// callers decode one form.
 fn pull_request_refusal(operation: &str, detail: &str) -> ClientError {
     ClientError::Rpc(serde_json::json!([{
@@ -508,53 +505,10 @@ impl Connection {
         }
     }
 
-    /// Mints a short-lived media ticket (`POST /api/auth/websocket-ticket/media`) for accessing
-    /// the device hub proxy (`/api/device-hub/vendor/...`) over HTTP, SSE, and WebSockets.
-    ///
-    /// Safe to await from any async executor (including GPUI's main executor).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Auth`] if no bearer token has been issued yet or the server rejects
-    /// it, [`ClientError::InvalidUrl`] if URL construction fails, [`ClientError::Codec`] if the
-    /// response JSON is invalid, or [`ClientError::Connection`] on transport errors.
-    pub async fn mint_device_hub_access(
-        &self,
-        hub_base_path: &str,
-        host_id: Option<&str>,
-    ) -> Result<DeviceHubAccess, ClientError> {
-        let token = self
-            .bearer
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone())
-            .ok_or_else(|| {
-                ClientError::Auth("no bearer token available for device hub access yet".to_owned())
-            })?;
-        let http = self.http.clone();
-        let http_base_url = self.http_base_url.clone();
-        let hub_base_path = hub_base_path.to_owned();
-        let host_id = host_id.map(str::to_owned);
-        self.run_on_tokio(
-            async move {
-                mint_device_hub_access(
-                    &http,
-                    &http_base_url,
-                    &token,
-                    &hub_base_path,
-                    host_id.as_deref(),
-                )
-                .await
-            },
-            "device hub access",
-        )
-        .await
-    }
-
     /// Looks up a Laravel definition on the server that owns this thread.
     ///
-    /// When `query.expected_head_sha` is set, targets come back only when Station attests
-    /// that exact checkout `HEAD` in its answer (`verifiedHeadSha`). An older Station ignores
+    /// When `query.expected_head_sha` is set, targets come back only when Conn Server attests
+    /// that exact checkout `HEAD` in its answer (`verifiedHeadSha`). An older Conn Server ignores
     /// the field and attests nothing, so its answer gives no targets: the check fails closed.
     pub async fn source_definition(
         &self,
@@ -618,7 +572,7 @@ impl Connection {
     /// (`pullRequests.diffFileContents`).
     ///
     /// The read is always revision-bound: `base_sha` and `head_sha` must both be full 40- or
-    /// 64-character hex commit hashes. Station then answers for that pair or reports that the
+    /// 64-character hex commit hashes. Conn Server then answers for that pair or reports that the
     /// pull request changed; it never substitutes the current revision.
     ///
     /// # Errors
@@ -1509,8 +1463,8 @@ const _: () = {
     assert_send_sync::<ServerConfig>();
     assert_send_sync::<ClientEvent>();
     assert_send_sync::<StreamId>();
-    assert_send_sync::<DeviceHubAccess>();
-    assert_send_sync::<DeviceHubVendor>();
+    assert_send_sync::<device_hub::DeviceHubAccess>();
+    assert_send_sync::<device_hub::DeviceHubVendor>();
 };
 
 #[cfg(test)]
@@ -1761,7 +1715,7 @@ mod tests {
 
         let base = "0123456789abcdef0123456789abcdef01234567";
         let head = "f".repeat(64);
-        // Partial or abbreviated pairs never reach Station.
+        // Partial or abbreviated pairs never reach Conn Server.
         for input in [
             file_contents_input(base, None),
             file_contents_input("0123456", Some(&head)),
@@ -2405,7 +2359,7 @@ mod redirect_tests {
     fn diff_connection(base: &str) -> Connection {
         let config = ServerConfig {
             http_base_url: url::Url::parse(base).expect("base"),
-            credential: Credential::Bearer("synthetic-station-bearer".to_owned()),
+            credential: Credential::Bearer("synthetic-conn-server-bearer".to_owned()),
         };
         Connection::start(config, &tokio::runtime::Handle::current()).0
     }
@@ -2448,7 +2402,7 @@ mod redirect_tests {
             start_seen.lock().expect("log").last().cloned(),
             Some((
                 "/api/pull-requests/diff".to_owned(),
-                Some("Bearer synthetic-station-bearer".to_owned())
+                Some("Bearer synthetic-conn-server-bearer".to_owned())
             ))
         );
 
@@ -2468,7 +2422,7 @@ mod redirect_tests {
                     .await
                     .expect_err("a redirect is not followed");
                 assert!(
-                    !untyped.to_string().contains("synthetic-station-bearer"),
+                    !untyped.to_string().contains("synthetic-conn-server-bearer"),
                     "{code} {case}: {untyped}"
                 );
             }
@@ -2655,7 +2609,7 @@ mod redirect_tests {
     }
 
     /// Binds a loopback TCP listener and UDP socket on the exact same port so tests can exercise
-    /// same-port QUIC discovery without port translation.
+    /// a QUIC dial of the HTTP URL's port.
     async fn bind_matching_tcp_and_udp() -> (tokio::net::TcpListener, tokio::net::UdpSocket) {
         for _ in 0..32 {
             let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2741,104 +2695,11 @@ mod redirect_tests {
     }
 
     #[tokio::test]
-    async fn translated_quic_port_skips_quic_and_connects_over_ws_v3() {
-        use serde_json::json;
-        use std::time::Duration;
-
-        // Bind a UDP listener on a DIFFERENT port from the HTTP/WS listener (modeling a TCP-only
-        // port forward such as 10.44.0.18:3800 -> guest 3773) and advertise a pin that would
-        // trigger TrustRejected if QUIC were ever attempted.
-        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("tcp bind");
-        let tcp_port = tcp_listener.local_addr().expect("tcp addr").port();
-        let udp_listener = loop {
-            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
-                .await
-                .expect("udp bind");
-            if sock.local_addr().expect("udp addr").port() != tcp_port {
-                break sock;
-            }
-        };
-        let udp_port = udp_listener.local_addr().expect("udp addr").port();
-
-        let discovery = json!({
-            "environmentId": "env-translated-port",
-            "binaryProtocolVersion": 3,
-            "quic": {
-                "port": udp_port,
-                "certSha256": "invalid-pin-must-not-be-checked",
-                "alpn": "conn-v3"
-            }
-        })
-        .to_string();
-        let (addr, ws_accepts, _, _) = spawn_discovery_and_ws_fixture_on(
-            tcp_listener,
-            discovery,
-            true,
-            Arc::new(AtomicBool::new(true)),
-            false,
-        )
-        .await;
-
-        for pref in [
-            ProtocolPreference::Auto,
-            ProtocolPreference::QuicThenBinaryWsV3,
-        ] {
-            let (conn, mut events) = Connection::start_with_options(
-                ServerConfig {
-                    http_base_url: url::Url::parse(&format!("http://{addr}")).expect("url"),
-                    credential: Credential::Bearer("synthetic-bearer".to_owned()),
-                },
-                &tokio::runtime::Handle::current(),
-                StartOptions {
-                    protocol: pref,
-                    ..StartOptions::default()
-                },
-            );
-
-            let mut connected = false;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            while tokio::time::Instant::now() < deadline {
-                if let Ok(Some(ClientEvent::Status(ConnectionStatus::Connected))) =
-                    tokio::time::timeout(Duration::from_millis(100), events.recv()).await
-                {
-                    connected = true;
-                    break;
-                }
-            }
-            assert!(
-                connected,
-                "translated port must connect over WS v3 for {pref:?}"
-            );
-            assert_eq!(
-                conn.active_transport(),
-                TransportKind::WebSocketBinaryV3,
-                "translated port must pick WebSocketBinaryV3 for {pref:?}"
-            );
-            assert!(
-                !conn.trust_rejected(),
-                "translated port must skip QUIC before checking any pin"
-            );
-            conn.close();
-        }
-
-        assert_eq!(ws_accepts.load(Ordering::SeqCst), 2);
-        let mut buf = [0u8; 64];
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), udp_listener.recv_from(&mut buf))
-                .await
-                .is_err(),
-            "no UDP datagram may be sent to a mismatched QUIC port"
-        );
-    }
-
-    #[tokio::test]
     async fn silent_udp_drop_races_ws_v3_fast_and_caches_negative_hint() {
         use serde_json::json;
         use std::time::Duration;
 
-        // Bind a TCP listener and a silent UDP blackhole on the SAME port so equal-port QUIC is
+        // Bind a TCP listener and a silent UDP blackhole on the SAME port so QUIC is
         // genuinely attempted and raced against binary WS v3.
         let (tcp_listener, blackhole) = bind_matching_tcp_and_udp().await;
         let blackhole_port = blackhole.local_addr().expect("udp addr").port();
@@ -3007,7 +2868,7 @@ mod pull_request_thread_tests {
 
     /// A connected client against a socket that answers each request with `answer` and
     /// reports every `(tag, payload)` it saw.
-    async fn pull_request_station(
+    async fn pull_request_conn_server(
         answer: impl Fn(&str, &Value) -> Exit + Send + 'static,
     ) -> Result<
         (
@@ -3098,7 +2959,7 @@ mod pull_request_thread_tests {
         reason = "test uses assert! for diffs while propagating setup errors with ?"
     )]
     async fn pull_request_activity_decodes_threads() -> Result<(), Box<dyn std::error::Error>> {
-        let (conn, mut seen, server) = pull_request_station(|_, _| {
+        let (conn, mut seen, server) = pull_request_conn_server(|_, _| {
             Exit::success(json!({
                 "comments": [],
                 "commentCount": 0,
@@ -3167,7 +3028,7 @@ mod pull_request_thread_tests {
         reason = "test uses assert! for diffs while propagating setup errors with ?"
     )]
     async fn pull_request_thread_comments_sends_cursor() -> Result<(), Box<dyn std::error::Error>> {
-        let (conn, mut seen, server) = pull_request_station(|_, _| {
+        let (conn, mut seen, server) = pull_request_conn_server(|_, _| {
             Exit::success(json!({
                 "comments": [{
                     "id": "c4",
@@ -3219,7 +3080,7 @@ mod pull_request_thread_tests {
     )]
     async fn pull_request_reply_to_thread_disallows_stale_cache()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (conn, mut seen, server) = pull_request_station(|_, payload| {
+        let (conn, mut seen, server) = pull_request_conn_server(|_, payload| {
             if payload["body"] == json!("denied") {
                 Exit::fail(json!({
                     "_tag": "EnvironmentAuthorizationError",
@@ -3288,7 +3149,7 @@ mod pull_request_thread_tests {
     async fn pull_request_set_thread_resolution_disallows_stale_cache()
     -> Result<(), Box<dyn std::error::Error>> {
         let (conn, mut seen, server) =
-            pull_request_station(|_, _| Exit::success(Value::Null)).await?;
+            pull_request_conn_server(|_, _| Exit::success(Value::Null)).await?;
         let input = |account: Option<&str>, thread: &str, resolved: bool| {
             conn_contract::PullRequestThreadResolutionInput {
                 project_id: "p1".to_owned(),
@@ -3397,7 +3258,7 @@ mod definition_tests {
     fn connection(address: std::net::SocketAddr) -> Connection {
         let config = ServerConfig {
             http_base_url: url::Url::parse(&format!("http://{address}/")).expect("base"),
-            credential: Credential::Bearer("synthetic-station-bearer".to_owned()),
+            credential: Credential::Bearer("synthetic-conn-server-bearer".to_owned()),
         };
         Connection::start(config, &tokio::runtime::Handle::current()).0
     }
@@ -3426,7 +3287,7 @@ mod definition_tests {
     }
 
     /// Both lookups forward `expectedHeadSha` in the body, beside `expectedLine`, and keep
-    /// the targets when Station attests that exact `HEAD` (hex case aside).
+    /// the targets when Conn Server attests that exact `HEAD` (hex case aside).
     #[tokio::test]
     async fn a_verified_head_keeps_the_targets_and_the_sha_is_forwarded() {
         let body = format!(
@@ -3468,13 +3329,13 @@ mod definition_tests {
         }
     }
 
-    /// An older Station ignores `expectedHeadSha` and answers the bare list: unverified, so
+    /// An older Conn Server ignores `expectedHeadSha` and answers the bare list: unverified, so
     /// no targets. So are an answer without `verifiedHeadSha` and one for another commit.
     #[tokio::test]
     async fn an_unattested_or_mismatched_answer_gives_no_targets() {
         let other = "f".repeat(40);
         for (case, body) in [
-            ("older Station", TARGETS.to_owned()),
+            ("older Conn Server", TARGETS.to_owned()),
             ("no verifiedHeadSha", format!(r#"{{"targets":{TARGETS}}}"#)),
             (
                 "null verifiedHeadSha",

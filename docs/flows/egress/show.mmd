@@ -5,7 +5,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=amber
   participant C as API caller
-  participant G as Gateway
+  participant G as Hub
   participant D as Database
   C->>G: GET /api/v1/egress
   Note over G: Authenticate and require Project and node collection access

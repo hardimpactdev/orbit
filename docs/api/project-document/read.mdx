@@ -8,12 +8,12 @@ description: "Read the current text content of a Project Document file."
 Fetch the current version's text content from private S3 and verify its SHA-256 digest.
 
 ```bash
-curl -s "$GATEWAY/api/v1/projects/acme/documents/12/content"
+curl -s "$HUB/api/v1/projects/acme/documents/12/content"
 ```
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `documents` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `project-document-read` when `documents` is enabled.
 
@@ -21,7 +21,7 @@ curl -s "$GATEWAY/api/v1/projects/acme/documents/12/content"
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Project or document entry not found. |
 | `409` | `extension.disabled` | The `documents` extension switch is off. |
 | `413` | `payload_too_large` | File exceeds the inline text read limit (use [`project:document:download`](/api/project-document/download)). |

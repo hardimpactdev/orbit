@@ -8,7 +8,7 @@
 //! The panel bridge ([`PanelBridge`]) runs one bounded request for a page under the shared `2P-2`
 //! guard ([`conn_orbit::panels::bridge_guard`]): the request is bound to the panel's registration
 //! ID, the current profile, the route the registration selects and the page's committed origin.
-//! Only the status, an allowlist of response headers and the body come back. The Gateway's
+//! Only the status, an allowlist of response headers and the body come back. The Hub's
 //! answers about this device, held sessions, cookies, authorization headers and transport errors
 //! stay in Rust.
 //!
@@ -581,10 +581,8 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use conn_orbit::GatewayTransport;
-    use conn_orbit::gateway::{
-        BoxFuture, GatewayError, GatewayMethod, GatewayRequest, GatewayResponse,
-    };
+    use conn_orbit::HubTransport;
+    use conn_orbit::hub::{BoxFuture, HubError, HubMethod, HubRequest, HubResponse};
     use conn_orbit::panels::bridge_guard::CAPABILITY_API_SEND;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -899,26 +897,23 @@ mod tests {
         assert_eq!(response.body.len(), MAX_BRIDGE_RESPONSE_BODY);
     }
 
-    /// The Gateway reads the bridge makes: `/me` with profile `bound`, and that profile's panels.
-    struct ProfileGateway {
+    /// The Hub reads the bridge makes: `/me` with profile `bound`, and that profile's panels.
+    struct ProfileHub {
         bound: Option<i64>,
         items: Value,
     }
 
-    impl GatewayTransport for ProfileGateway {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+    impl HubTransport for ProfileHub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
             let body = match (request.method, request.path.as_str()) {
-                (GatewayMethod::Get, "/me") => json!({ "data": {
+                (HubMethod::Get, "/me") => json!({ "data": {
                     "name": "phone",
                     "profile": self.bound.map(|id| json!({
                         "id": id, "name": "Nick", "settings_version": 1,
                         "updated_at": "2026-12-18T00:00:00Z"
                     })),
                 }}),
-                (GatewayMethod::Get, path)
+                (HubMethod::Get, path)
                     if Some(path)
                         == self
                             .bound
@@ -930,10 +925,10 @@ mod tests {
                         "settings": { "workspaces": [], "panels": { "schema": 2, "items": self.items } }
                     }})
                 }
-                _ => return Box::pin(async { Err(GatewayError::Network("unexpected".into())) }),
+                _ => return Box::pin(async { Err(HubError::Network("unexpected".into())) }),
             };
             Box::pin(async move {
-                Ok(GatewayResponse {
+                Ok(HubResponse {
                     status: 200,
                     body: body.to_string(),
                 })
@@ -951,7 +946,7 @@ mod tests {
             { "id": "desk", "driver": "orbit", "name": "Desk", "url": "https://desk.orbit",
               "orbitProject": "orbit", "orbitProjectId": 3, "capabilities": [CAPABILITY_API_SEND] }
         ]);
-        OrbitCore::with_transport(Arc::new(ProfileGateway { bound, items })).expect("core")
+        OrbitCore::with_transport(Arc::new(ProfileHub { bound, items })).expect("core")
     }
 
     fn send(

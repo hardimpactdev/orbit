@@ -1,7 +1,7 @@
-//! Durable Gateway check settlements. The transient workflow forgets a check once the task moves on or ends; each
+//! Durable Hub check settlements. The transient workflow forgets a check once the task moves on or ends; each
 //! settlement is also kept here, inside the settlement's own transaction, so a task's evidence outlives it.
 //!
-//! A row keeps what the Gateway decided, never the raw output: a run of Project or objective commands, a commandless
+//! A row keeps what the Hub decided, never the raw output: a run of Project or objective commands, a commandless
 //! verification of the candidate, an unchanged-commit refusal that ran nothing, or an error. Each check Operation
 //! settles one row. A settlement with no recorded Operation keeps at most one row per handoff, kind and commit, so a
 //! replay never adds a second.
@@ -33,7 +33,7 @@ pub(crate) const OUTPUT_LINES: usize = 64;
 /// The most characters of one output line an agent is shown.
 pub(crate) const OUTPUT_LINE_CHARS: usize = 160;
 
-/// What the Gateway ordered for a delivery.
+/// What the Hub ordered for a delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     /// Project or objective commands at the candidate commit.
@@ -300,7 +300,7 @@ fn output_line(text: &str) -> String {
     cut
 }
 
-/// What the Gateway's check of a delivered candidate verified, as the independent reviewer is told.
+/// What the Hub's check of a delivered candidate verified, as the independent reviewer is told.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Observation {
     /// The delivery handoff the check settled.
@@ -460,7 +460,7 @@ pub(crate) async fn record(
     Ok(())
 }
 
-/// The kept Gateway checks of task group `group`, or of its piece of work `work` only, oldest first.
+/// The kept Hub checks of task group `group`, or of its piece of work `work` only, oldest first.
 pub(crate) async fn list(group: i64, work: Option<i64>) -> HostResult<Vec<Value>> {
     sql(
         "SELECT id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at,

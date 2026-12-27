@@ -5,10 +5,10 @@ openapi: "/openapi.json GET /api/v1/apt-repositories/{repository}"
 description: "Show one signed apt repository without its login."
 ---
 
-Use `tool:apt-repository-show` to read one apt repository by its numeric ID. It reads only the Gateway's records and never shows the repository's login.
+Use `tool:apt-repository-show` to read one apt repository by its numeric ID. It reads only the Hub's records and never shows the repository's login.
 
 ```sh
-curl https://gateway.example/api/v1/apt-repositories/3
+curl https://hub.example/api/v1/apt-repositories/3
 ```
 
 ## Response

@@ -1,4 +1,4 @@
-//! Reads a held Conn session from the Gateway: one shared state machine for every transport.
+//! Reads a held Conn session from the Hub: one shared state machine for every transport.
 //!
 //! The machine does no I/O and keeps no clock. A transport asks it what to do next, does that,
 //! and reports back with the current monotonic [`Instant`]:
@@ -12,8 +12,8 @@
 //!
 //! Both operations, their answers by status, their error codes and their wire types are the
 //! Rust definitions in `contracts/hub-shared-operations` (`orbit-hub-shared-operations`), the same
-//! values the Gateway answers from and its OpenAPI document is exported from. Nothing here is
-//! generated. A documented status whose code the definition does not list (the Gateway's
+//! values the Hub answers from and its OpenAPI document is exported from. Nothing here is
+//! generated. A documented status whose code the definition does not list (the Hub's
 //! middleware can answer `403 peer.identity_unknown` on any route) still ends the read by its
 //! status, with the checked code, exactly as a listed one does; only the definition's own
 //! `409 conn.session_pending` is retried.
@@ -48,7 +48,7 @@ pub const MAX_DEADLINE: Duration = Duration::from_secs(60);
 /// The wait after `409 conn.session_pending`, and after an Operation without a supported
 /// `poll_after_seconds`.
 pub const PENDING_INTERVAL: Duration = Duration::from_secs(2);
-/// The longest `poll_after_seconds` the machine follows; the Gateway caps it there too.
+/// The longest `poll_after_seconds` the machine follows; the Hub caps it there too.
 pub const MAX_POLL_AFTER: Duration = Duration::from_secs(15);
 /// The Operation kind that issues a held session.
 pub const HOLD_KIND: &str = "conn.session_hold";
@@ -134,7 +134,7 @@ pub struct HeldSession {
     /// The Conn Server's direct URL, not empty. The transport checks it as a destination.
     pub url: String,
     pub access_token: AccessToken,
-    /// UTC expiry in the Gateway's RFC 3339 form, or `None` for a session that lasts until it is
+    /// UTC expiry in the Hub's RFC 3339 form, or `None` for a session that lasts until it is
     /// revoked. Only timestamp characters are let through; the transport parses it.
     pub expires_at: Option<String>,
 }
@@ -165,7 +165,7 @@ impl fmt::Display for OperationId {
     }
 }
 
-/// A Gateway code, such as `node_access.required`: 1 to 128 of `a-z`, `0-9`, `.`, `_`, `-`.
+/// A Hub code, such as `node_access.required`: 1 to 128 of `a-z`, `0-9`, `.`, `_`, `-`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ErrorCode(String);
 
@@ -194,17 +194,17 @@ impl fmt::Display for ErrorCode {
 /// One request for the transport. Send it with `method`, `path_and_query` and `auth`, and give
 /// up after `timeout`: the time left of the read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GatewayRequest {
+pub struct HubRequest {
     /// The operation's `operationId`.
     pub operation_id: &'static str,
     pub method: Method,
     pub auth: AuthKind,
-    /// Below the Gateway's origin, starting with `/api/v1/`.
+    /// Below the Hub's origin, starting with `/api/v1/`.
     pub path_and_query: String,
     pub timeout: Duration,
 }
 
-impl GatewayRequest {
+impl HubRequest {
     /// A request for `operation`, its one path parameter set to `value`.
     fn of(operation: &'static contract::Operation, value: &str, timeout: Duration) -> Self {
         Self {
@@ -234,7 +234,7 @@ fn path(operation: &contract::Operation, value: &str) -> String {
 pub enum Step {
     /// Send the request, bounded by its `timeout`, and report with
     /// [`HeldSessionFlow::on_response`] or [`HeldSessionFlow::on_timed_out`].
-    Send(GatewayRequest),
+    Send(HubRequest),
     /// Sleep this long (already within the deadline), then call [`HeldSessionFlow::on_waited`].
     Wait(Duration),
     /// The read ended.
@@ -514,7 +514,7 @@ impl HeldSessionFlow {
             return self.fail(HoldError::TimedOut { operation_id: None });
         }
         self.state = State::Reading;
-        Step::Send(GatewayRequest::of(
+        Step::Send(HubRequest::of(
             &session::OPERATION,
             &self.target.environment_id,
             remaining,
@@ -528,7 +528,7 @@ impl HeldSessionFlow {
                 operation_id: Some(followed.id),
             });
         }
-        let request = GatewayRequest::of(&show::OPERATION, followed.id.as_str(), remaining);
+        let request = HubRequest::of(&show::OPERATION, followed.id.as_str(), remaining);
         self.state = State::Following(followed);
         Step::Send(request)
     }
@@ -584,7 +584,7 @@ impl HeldSessionFlow {
         })
     }
 
-    /// A `202`: the Gateway started (or is running) a hold Operation.
+    /// A `202`: the Hub started (or is running) a hold Operation.
     fn started(&mut self, now: Instant, status: u16, operation: OperationRecord) -> Step {
         let Some(id) = OperationId::parse(&operation.id) else {
             return self.fail(malformed(Stage::Operation, status, Malformed::OperationId));
@@ -730,7 +730,7 @@ impl HeldSessionFlow {
                     }
                 }
                 // The first success reads the session at once; a later one waits first, so a
-                // Gateway that keeps starting Operations is paced, not capped.
+                // Hub that keeps starting Operations is paced, not capped.
                 let first = self.succeeded.replace(followed.id).is_none();
                 if first {
                     self.read_session(now)

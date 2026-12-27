@@ -88,11 +88,11 @@ version and SHA-256 for the candidate. If equal, label the run as a historical p
 and use the previous stable release as control.
 
 Download and offline modes:
-  --from-state STATE_JSON  codex-proof.sh verifies the state checksum, exact pinned
-                           rust-v<version> GitHub asset URLs and SHA-256 digests, and
-                           downloads those exact URLs on the host before entering the
-                           offline loopback-only namespace (never queries releases/latest).
-  --cache-dir DIR          With --from-state, reuses verified <version>.tar.gz archives
+  --download               codex-proof.sh takes versions and SHA-256 digests, downloads the exact
+                           rust-v<version> GitHub assets on the host and checks them before
+                           entering the offline loopback-only namespace (never queries
+                           releases/latest).
+  --cache-dir DIR          With --download, reuses verified <version>.tar.gz archives
                            offline when present and downloads only missing ones.
   (7-argument mode)        Completely offline using two pre-downloaded verified
                            codex-package-x86_64-unknown-linux-musl.tar.gz archives;
@@ -117,7 +117,7 @@ Model mode:
                      documented levels and its default are inputs, so no file changes. Codex uses
                      Orbit's provider shape (auth.command) and reads the model from the stand-in's
                      /v1/models?client_version= catalogue, as it does through the AI Router.
-                     Requires the exact ID, levels and default in Station's list, then one full
+                     Requires the exact ID, levels and default in Conn Server's list, then one full
                      turn per level and one with the effort omitted.
 
 Failure classification:
@@ -131,12 +131,13 @@ Exit 1 reports sanitized observed proof mismatches (with scenario, kind, expecte
   after both releases complete setup, isolation, identity and cleanup.
 Exit 2 means setup, isolation, archive/binary integrity, identity, cleanup or an incomplete run failed.
 
-Use absolute paths for STATE_JSON, DIR, SERVER and ARCHIVE on a Linux x86_64 Orbit feature instance:
+Use absolute paths for DIR, SERVER and ARCHIVE on a Linux x86_64 Orbit feature instance:
 tools/upkeep/codex-proof.sh --self-test
 tools/upkeep/codex-proof.sh [--object-options|--catalog|--release-check] /abs/path/to/conn-server \\
   CONTROL_VERSION SHA256 /abs/path/to/control.tar.gz CANDIDATE_VERSION SHA256 /abs/path/to/candidate.tar.gz
 tools/upkeep/codex-proof.sh [--object-options|--catalog|--release-check] \\
-  --from-state /abs/path/to/state.json [--cache-dir /abs/path/to/cache] /abs/path/to/conn-server
+  --download [--cache-dir /abs/path/to/cache] /abs/path/to/conn-server \\
+  CONTROL_VERSION SHA256 CANDIDATE_VERSION SHA256
 tools/upkeep/codex-proof.sh --model ID --efforts LEVEL[,LEVEL...] --default-effort LEVEL \\
   /abs/path/to/conn-server VERSION SHA256 /abs/path/to/codex.tar.gz`);
 }
@@ -179,27 +180,15 @@ function expectedCodexUrl(version) {
   return `https://github.com/openai/codex/releases/download/rust-v${version}/codex-package-x86_64-unknown-linux-musl.tar.gz`;
 }
 
-function parseScannerState(filePath) {
-  const stat = fs.lstatSync(filePath);
-  assert.ok(stat.isFile() && stat.size > 0 && stat.size <= 65536, "small regular state file");
-  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-  assert.ok(parsed && typeof parsed === "object" && !Array.isArray(parsed), "state object");
-  assert.ok(parsed.linux_x86_64 && typeof parsed.linux_x86_64 === "object", "linux_x86_64 state");
-  assert.match(parsed.checksum ?? "", /^[a-f0-9]{64}$/, "state checksum format");
-  const digest = createHash("sha256").update(JSON.stringify(parsed.linux_x86_64)).digest("hex");
-  assert.equal(parsed.checksum, digest, "state checksum mismatch");
-  const codex = parsed.linux_x86_64.codex;
-  assert.ok(codex && typeof codex === "object", "missing codex state");
-  const parseEntry = (label, entry) => {
-    assert.ok(entry && typeof entry === "object", `missing codex ${label}`);
-    assert.match(entry.version ?? "", /^\d+\.\d+\.\d+$/, `invalid codex ${label} version`);
-    assert.equal(entry.url, expectedCodexUrl(entry.version), `non-official or moving codex ${label} URL`);
-    const match = /^sha256:([a-f0-9]{64})$/.exec(entry.integrity ?? "");
-    assert.ok(match, `invalid codex ${label} sha256 integrity`);
-    return { version: entry.version, sha256: match[1], url: entry.url };
+// The download pair as the launcher takes it. The URL always follows from the version.
+function parsePair([controlVersion, controlSha256, candidateVersion, candidateSha256]) {
+  const entry = (label, version, sha256) => {
+    assert.match(version ?? "", /^\d+\.\d+\.\d+$/, `invalid codex ${label} version`);
+    assert.match(sha256 ?? "", /^[a-f0-9]{64}$/, `invalid codex ${label} sha256`);
+    return { version, sha256, url: expectedCodexUrl(version) };
   };
-  const control = parseEntry("last_good", codex.last_good);
-  const candidate = parseEntry("seen", codex.seen);
+  const control = entry("control", controlVersion, controlSha256);
+  const candidate = entry("candidate", candidateVersion, candidateSha256);
   assert.ok(compareSemver(candidate.version, control.version) > 0, "candidate must be newer than control");
   return { control, candidate };
 }
@@ -209,9 +198,9 @@ if (args.length === 1 && args[0] === "--help") {
   usage();
   process.exit(0);
 }
-if (args.length === 2 && args[0] === "--read-state") {
+if (args.length === 5 && args[0] === "--read-pair") {
   try {
-    const { control, candidate } = parseScannerState(resolve(args[1]));
+    const { control, candidate } = parsePair(args.slice(1));
     process.stdout.write(
       `${control.version}\t${control.sha256}\t${control.url}\t${candidate.version}\t${candidate.sha256}\t${candidate.url}\n`,
     );
@@ -220,7 +209,7 @@ if (args.length === 2 && args[0] === "--read-state") {
     const label = error instanceof assert.AssertionError && !error.generatedMessage
       ? sanitizeReason(error.message)
       : (error?.name ?? "Error");
-    console.error(`Invalid scanner state: ${label}`);
+    console.error(`Invalid download pair: ${label}`);
     process.exit(2);
   }
 }
@@ -239,7 +228,7 @@ if (args.length !== ({ "self-test": 0, model: 4 }[mode] ?? 7)) {
   process.exit(2);
 }
 
-const station = selfTest ? "" : resolve(args[0]);
+const connServer = selfTest ? "" : resolve(args[0]);
 const root = fs.mkdtempSync("/tmp/conn-codex-proof-");
 process.on("exit", () => fs.rmSync(root, { recursive: true, force: true }));
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => process.exit(2));
@@ -320,11 +309,11 @@ function readCmdline(pid) {
   return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
 }
 
-// While the HTTP request is pending, inspect Station's own child, including the
+// While the HTTP request is pending, inspect Conn Server's own child, including the
 // executable mapped by the kernel. A configured path or a PATH probe alone can lie.
 async function childIdentity(pid) {
   const servers = childProcesses(pid).filter((child) => readCmdline(child)[1] === "app-server");
-  assert.equal(servers.length, 1, "one Station app-server child");
+  assert.equal(servers.length, 1, "one Conn Server app-server child");
   checkPrivileges(servers[0]);
   const exe = `/proc/${servers[0]}/exe`;
   return { exe, path: fs.readlinkSync(exe), digest: await sha256(exe) };
@@ -335,7 +324,7 @@ async function tapChildIdentity(pid, tapPath) {
     const argv = readCmdline(child);
     return argv[1] === tapPath && argv[2] === "app-server";
   });
-  assert.equal(taps.length, 1, "one Station tap child");
+  assert.equal(taps.length, 1, "one Conn Server tap child");
   checkPrivileges(taps[0]);
   return childIdentity(taps[0]);
 }
@@ -389,12 +378,12 @@ async function listen(server) {
   return server.address().port;
 }
 
-async function waitForStation(origin) {
+async function waitForConnServer(origin) {
   for (let i = 0; i < 100; i++) {
     if (await fetch(`${origin}/.well-known/conn/environment`).then((r) => r.ok, () => false)) return;
     await sleep(100);
   }
-  assert.fail("Station startup");
+  assert.fail("Conn Server startup");
 }
 
 async function fetchEffectiveCatalog(origin, port, token) {
@@ -823,8 +812,8 @@ child.on("exit", (code, signal) => {
 }
 
 async function launch(origin, options, state, selection, { fetchCapabilities = false } = {}) {
-  await waitForStation(origin);
-  const token = run(station, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
+  await waitForConnServer(origin);
+  const token = run(connServer, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
   const mcp = new McpSession(origin, `Bearer ${token}`);
   await mcp.initialize();
   const tool = async (name, toolArgs) => {
@@ -849,7 +838,7 @@ async function launch(origin, options, state, selection, { fetchCapabilities = f
   assert.ok(typeof runId === "string" && runId, "launched run ID");
   const result = await tool("conn_thread_wait", { threadId, runId, timeoutMs: 20000 });
   await mcp.close();
-  assert.equal(result.status, "completed", "Station run");
+  assert.equal(result.status, "completed", "Conn Server run");
   return { threadId, runId, modelSelection: launched.modelSelection, capabilities, token };
 }
 
@@ -880,7 +869,7 @@ async function checkCompletion(state, { threadId, runId }) {
   }
 }
 
-async function runIsolatedStation({ pkg, other, stationHash, probeOn = false, useTap = false, catalogue = null, runTurn }) {
+async function runIsolatedConnServer({ pkg, other, connServerHash, probeOn = false, useTap = false, catalogue = null, runTurn }) {
   const dir = fs.mkdtempSync(join(root, "scenario-"));
   try {
     const env = profile(dir, probeOn ? { CONN_CODEX_STATUS_PROBE: "on" } : {});
@@ -954,12 +943,12 @@ ${auth}`);
           environment: [{ name: "PROOF_KEY", value: "dummy" }] },
       },
     }));
-    server = spawn(station, ["serve", "--state-dir", state, "--host", host, "--port", String(port), "--no-browser"],
+    server = spawn(connServer, ["serve", "--state-dir", state, "--host", host, "--port", String(port), "--no-browser"],
       { ...options, stdio: "ignore" });
     const exited = once(server, "exit");
     let turnResult;
     try {
-      assert.equal(await sha256(`/proc/${server.pid}/exe`), stationHash, "Station binary changed");
+      assert.equal(await sha256(`/proc/${server.pid}/exe`), connServerHash, "Conn Server binary changed");
       turnResult = await runTurn({ origin: `http://${host}:${port}`, port, options, state });
     } finally {
       server.kill("SIGTERM");
@@ -968,7 +957,7 @@ ${auth}`);
       clearTimeout(force);
       endpoint.close();
       if (failure) throw failure;
-      assert.equal(code, 0, "graceful Station shutdown");
+      assert.equal(code, 0, "graceful Conn Server shutdown");
     }
     assert.ok(request, "missing HTTP request");
     await checkCompletion(state, turnResult.launched);
@@ -981,7 +970,7 @@ ${auth}`);
   }
 }
 
-async function explicitScenario(pkg, other, phase, stationHash) {
+async function explicitScenario(pkg, other, phase, connServerHash) {
   activeContext.scenario = `${pkg.version}:${phase}`;
   const selection = { instanceId: "proof", model: explicitModel };
   if (phase === "object-options") {
@@ -989,8 +978,8 @@ async function explicitScenario(pkg, other, phase, stationHash) {
   } else if (phase !== "omitted") {
     selection.options = [{ id: "reasoningEffort", value: explicitEffort }];
   }
-  const { request } = await runIsolatedStation({
-    pkg, other, stationHash,
+  const { request } = await runIsolatedConnServer({
+    pkg, other, connServerHash,
     runTurn: async ({ origin, options, state }) => ({
       launched: await launch(origin, options, state, selection),
     }),
@@ -1008,13 +997,13 @@ async function explicitScenario(pkg, other, phase, stationHash) {
   return failures;
 }
 
-async function catalogScenario(pkg, other, stationHash) {
+async function catalogScenario(pkg, other, connServerHash) {
   activeContext.scenario = `${pkg.version}:catalog`;
-  const { request, launched, configEntry } = await runIsolatedStation({
-    pkg, other, stationHash, probeOn: true,
+  const { request, launched, configEntry } = await runIsolatedConnServer({
+    pkg, other, connServerHash, probeOn: true,
     runTurn: async ({ origin, port, options, state }) => {
-      await waitForStation(origin);
-      const token = run(station, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
+      await waitForConnServer(origin);
+      const token = run(connServer, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
       const configEntry = await fetchEffectiveCatalog(origin, port, token);
       const launched = await launch(origin, options, state, undefined, { fetchCapabilities: true });
       return { configEntry, launched };
@@ -1055,18 +1044,18 @@ async function catalogScenario(pkg, other, stationHash) {
   return { summary, failures };
 }
 
-async function persistentScenario(pkg, other, modelSlug, stationHash) {
+async function persistentScenario(pkg, other, modelSlug, connServerHash) {
   activeContext.scenario = `${pkg.version}:persistent`;
   const selection = {
     instanceId: "proof",
     model: modelSlug,
     options: [{ id: "reasoningEffort", value: "persistent" }],
   };
-  const { request, boundaryFrames } = await runIsolatedStation({
-    pkg, other, stationHash, probeOn: true, useTap: true,
+  const { request, boundaryFrames } = await runIsolatedConnServer({
+    pkg, other, connServerHash, probeOn: true, useTap: true,
     runTurn: async ({ origin, port, options, state }) => {
-      await waitForStation(origin);
-      const token = run(station, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
+      await waitForConnServer(origin);
+      const token = run(connServer, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
       await fetchEffectiveCatalog(origin, port, token);
       const launched = await launch(origin, options, state, selection);
       return { launched };
@@ -1086,18 +1075,18 @@ async function persistentScenario(pkg, other, modelSlug, stationHash) {
   return failures;
 }
 
-async function modelScenario(pkg, target, effort, stationHash) {
+async function modelScenario(pkg, target, effort, connServerHash) {
   const phase = effort ?? "omitted";
   activeContext.scenario = `${pkg.version}:model:${phase}`;
   const selection = { instanceId: "proof", model: target.model };
   if (effort !== null) selection.options = [{ id: "reasoningEffort", value: effort }];
-  const { request, launched, configEntry } = await runIsolatedStation({
+  const { request, launched, configEntry } = await runIsolatedConnServer({
     // One release has no other package, so the wrong-child control uses an identity nothing has.
     pkg, other: { path: `${pkg.path}.other`, digest: "0".repeat(64) },
-    stationHash, probeOn: true, catalogue: modelCatalogue(target),
+    connServerHash, probeOn: true, catalogue: modelCatalogue(target),
     runTurn: async ({ origin, port, options, state }) => {
-      await waitForStation(origin);
-      const token = run(station, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
+      await waitForConnServer(origin);
+      const token = run(connServer, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
       const configEntry = await fetchEffectiveCatalog(origin, port, token);
       const launched = await launch(origin, options, state, selection, { fetchCapabilities: true });
       return { configEntry, launched };
@@ -1447,38 +1436,16 @@ function negativeFixtures() {
   ).some((f) => f.kind === "invariant" && f.code === "responses-effort" && f.observed === "low"));
   console.log("Rejected seeded Persistent app-server boundary and Responses mapping mismatches");
 
-  // Seeded saved scanner state validation rejections (never accept moving latest or tampered checksum).
-  activeContext.scenario = "scanner-state";
-  const writeState = (name, linuxObj, checksumOverride) => {
-    const file = join(root, `${name}.json`);
-    const checksum = checksumOverride ?? createHash("sha256").update(JSON.stringify(linuxObj)).digest("hex");
-    fs.writeFileSync(file, JSON.stringify({ linux_x86_64: linuxObj, checksum }));
-    return file;
-  };
-  const validLinux = {
-    codex: {
-      last_good: { version: "0.177.1", url: expectedCodexUrl("0.177.1"), integrity: `sha256:${"1".repeat(64)}` },
-      seen: { version: "0.177.4", url: expectedCodexUrl("0.177.4"), integrity: `sha256:${"2".repeat(64)}` },
-    },
-  };
-  const parsedValid = parseScannerState(writeState("state-valid", validLinux));
-  assert.equal(parsedValid.control.version, "0.177.1");
-  assert.equal(parsedValid.candidate.version, "0.177.4");
-  assert.throws(() => parseScannerState(writeState("state-bad-sum", validLinux, "0".repeat(64))), /state checksum mismatch/);
-  assert.throws(() => parseScannerState(writeState("state-latest", {
-    codex: {
-      last_good: validLinux.codex.last_good,
-      seen: {
-        version: "0.177.4",
-        url: "https://github.com/openai/codex/releases/latest/download/codex-package-x86_64-unknown-linux-musl.tar.gz",
-        integrity: `sha256:${"2".repeat(64)}`,
-      },
-    },
-  })), /non-official or moving/);
-  assert.throws(() => parseScannerState(writeState("state-equal", {
-    codex: { last_good: validLinux.codex.last_good, seen: validLinux.codex.last_good },
-  })), /candidate must be newer/);
-  console.log("Rejected tampered scanner state, moving latest URL and non-advancing versions");
+  // Seeded download pair rejections: a moving version, a malformed digest and a candidate that is not newer.
+  activeContext.scenario = "download-pair";
+  const [one, two] = ["1".repeat(64), "2".repeat(64)];
+  const pair = parsePair(["0.177.1", one, "0.177.4", two]);
+  assert.deepEqual(pair.candidate, { version: "0.177.4", sha256: two, url: expectedCodexUrl("0.177.4") });
+  assert.equal(pair.control.version, "0.177.1");
+  assert.throws(() => parsePair(["0.177.1", one, "latest", two]), /invalid codex candidate version/);
+  assert.throws(() => parsePair(["0.177.1", one, "0.177.4", `sha256:${two}`]), /invalid codex candidate sha256/);
+  assert.throws(() => parsePair(["0.177.1", one, "0.177.1", one]), /candidate must be newer/);
+  console.log("Rejected a moving version, a malformed digest and a non-advancing download pair");
 }
 
 async function withDeadline(label, fn) {
@@ -1514,13 +1481,13 @@ async function main() {
   if (mode === "model") {
     const target = parseModelTarget(...modelInputs);
     const pkg = await unpack("pinned", args.slice(1, 4));
-    const stationHash = await sha256(station);
-    console.log(`Station ${station} sha256=${stationHash}`);
+    const connServerHash = await sha256(connServer);
+    console.log(`Conn Server ${connServer} sha256=${connServerHash}`);
     activeContext.pair = `${pkg.version}+${target.model}`;
     const failures = [];
     for (const effort of [null, ...target.efforts]) {
       failures.push(...await withDeadline(
-        `${pkg.version}:model:${effort ?? "omitted"}`, () => modelScenario(pkg, target, effort, stationHash),
+        `${pkg.version}:model:${effort ?? "omitted"}`, () => modelScenario(pkg, target, effort, connServerHash),
       ));
     }
     reportFailures(failures);
@@ -1530,8 +1497,8 @@ async function main() {
   const control = await unpack("control", args.slice(1, 4));
   const candidate = await unpack("candidate", args.slice(4));
   assert.notEqual(control.digest, candidate.digest, "need distinct executables");
-  const stationHash = await sha256(station);
-  console.log(`Station ${station} sha256=${stationHash}`);
+  const connServerHash = await sha256(connServer);
+  console.log(`Conn Server ${connServer} sha256=${connServerHash}`);
   activeContext.pair = `${control.version}->${candidate.version}`;
 
   const failures = [];
@@ -1540,7 +1507,7 @@ async function main() {
     for (const pkg of [control, candidate]) {
       const other = pkg === control ? candidate : control;
       const { summary, failures: catFailures } = await withDeadline(
-        `${pkg.version}:catalog`, () => catalogScenario(pkg, other, stationHash),
+        `${pkg.version}:catalog`, () => catalogScenario(pkg, other, connServerHash),
       );
       summaries.set(pkg.version, summary);
       for (const f of catFailures) failures.push(formatFinding(`${pkg.version} catalog`, f));
@@ -1549,7 +1516,7 @@ async function main() {
         ?? summary.models.find((m) => m.efforts.some((e) => e.id === "persistent"));
       if (persistentModel) {
         const persFailures = await withDeadline(
-          `${pkg.version}:persistent`, () => persistentScenario(pkg, other, persistentModel.slug, stationHash),
+          `${pkg.version}:persistent`, () => persistentScenario(pkg, other, persistentModel.slug, connServerHash),
         );
         for (const f of persFailures) failures.push(formatFinding(`${pkg.version} persistent`, f));
       } else if (compareSemver(pkg.version, minCandidateModelVersion) >= 0) {
@@ -1585,7 +1552,7 @@ async function main() {
       const other = pkg === control ? candidate : control;
       for (const phase of phases) {
         const phaseFailures = await withDeadline(
-          `${pkg.version}:${phase}`, () => explicitScenario(pkg, other, phase, stationHash),
+          `${pkg.version}:${phase}`, () => explicitScenario(pkg, other, phase, connServerHash),
         );
         for (const f of phaseFailures) failures.push(formatFinding(`${pkg.version} ${phase}`, f));
       }

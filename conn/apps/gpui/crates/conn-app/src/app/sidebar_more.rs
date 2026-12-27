@@ -22,7 +22,7 @@ use conn_state::{
 };
 use gpui_kit::{Context, Pixels, Point, px};
 
-use super::{ConnApp, ThreadUndoKind};
+use super::{ConnMacApp, ThreadUndoKind};
 use crate::sidebar::thread_list::{Excerpt, older_project_scope, settled_shelf, sidebar_lists};
 
 /// How long a drop is held on screen for the server's shell to show it through.
@@ -286,7 +286,7 @@ fn now_ms() -> f64 {
 
 // ---- The Settled shelf -------------------------------------------------------------------
 
-impl ConnApp {
+impl ConnMacApp {
     /// The key a project scope starts the shelf's paging over for (`projectScopeKey`).
     pub(crate) fn settled_scope_key(&self) -> String {
         self.active_workspace.clone().unwrap_or_default()
@@ -426,7 +426,7 @@ impl ConnApp {
 
 // ---- Message search ----------------------------------------------------------------------
 
-impl ConnApp {
+impl ConnMacApp {
     /// The box's text changed: a new query is sent once it has rested `THREAD_SEARCH_DEBOUNCE_MS`
     /// (`useDebouncedValue`), and what was found for the old one stays while it runs.
     pub(crate) fn sidebar_search_changed(&mut self, cx: &mut Context<'_, Self>) {
@@ -562,7 +562,7 @@ impl ConnApp {
 
 // ---- Dragging rows and sweeping runs of them --------------------------------------------
 
-impl ConnApp {
+impl ConnMacApp {
     /// The pointer went down on a thread row (or on its Settle or Un-settle button): a move of
     /// `DRAG_DISTANCE_PX` turns the press into a drag of the row, or into a sweep. A drop still
     /// in flight, a rename and a search hold the rows still (`sortableDisabled`).
@@ -1154,7 +1154,7 @@ fn plan_for(
 }
 
 #[cfg(test)]
-impl ConnApp {
+impl ConnMacApp {
     /// Scrolls the sidebar list the least that shows the row `key`.
     pub(crate) fn reveal_sidebar_row_for_test(&self, key: &str) {
         self.sidebar_tree.reveal_row(key);

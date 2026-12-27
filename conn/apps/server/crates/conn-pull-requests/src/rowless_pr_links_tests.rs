@@ -1,5 +1,5 @@
 //! Pull request links of threads bound to their own folder (`folderPath`, 7D-8b), with and
-//! without a Station project row.
+//! without a Conn Server project row.
 //!
 //! - Two bound folders with the same branch are two checkouts: each is looked up apart, and
 //!   each write names its own folder.

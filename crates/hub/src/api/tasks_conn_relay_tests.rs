@@ -168,7 +168,7 @@ async fn mcp(
     let result = match params["name"].as_str().unwrap() {
         "conn_thread_launch" => {
             // The relay launches on the task checkout itself, under Conn Server's id for its root and with no
-            // Station project row; an MCP client outside a Conn thread must name a project.
+            // Conn Server project row; an MCP client outside a Conn thread must name a project.
             assert_eq!(params["arguments"]["projectId"], "project:697001a97dde0d09");
             assert_eq!(
                 params["arguments"]["workspaceStrategy"],
@@ -286,7 +286,7 @@ async fn task_instance(state: &crate::api::tests::TestState, project: i64, name:
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_tasks_conn_observations_and_reads_progress_while_another_task_is_locked() {
     let live = crate::nats_auth::tests::Live::start(&[]).await;
-    let nats = live.gateway.clone();
+    let nats = live.hub.clone();
     let app = crate::app::testing_mcp_with(move |state| {
         state.nats = nats.clone();
         state.bus = Arc::new(Bus::new(nats.clone(), &state.subject_prefix));
@@ -379,7 +379,7 @@ async fn live_nats_tasks_conn_observations_and_reads_progress_while_another_task
 async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_after_disconnects() {
     let node_key = nkeys::KeyPair::new_user();
     let live = crate::nats_auth::tests::Live::start(&[(NODE, &node_key)]).await;
-    let nats = live.gateway.clone();
+    let nats = live.hub.clone();
     let app = crate::app::testing_mcp_with(move |state| {
         state.nats = nats.clone();
         state.subject_prefix = "alt".into();
@@ -512,7 +512,7 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
         assert_eq!(finished.instance_id, first as u64);
         assert_eq!(finished.thread_id, THREAD);
         assert_eq!(finished.event, Event::TurnFinished {run_id:RUN.into()});
-        // The relay asks Conn when the work settles; the Gateway then reads the turn's receipt by its handoff ID, over
+        // The relay asks Conn when the work settles; the Hub then reads the turn's receipt by its handoff ID, over
         // the node's sealed call subject.
         settle.send(true).unwrap();
         let settled = observation!();

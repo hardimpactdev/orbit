@@ -8,7 +8,7 @@
 //! - a Process's journal is followed by [`journal`], which cuts entries as `process.logs` does;
 //! - a docker Process's container is followed by [`docker`] through the Docker Engine API.
 //!
-//! Orbit's agent fetched the Gateway's stream list over HTTPS after a prompt on its Reverb channel. Here the Gateway
+//! Orbit's agent fetched the Hub's stream list over HTTPS after a prompt on its Reverb channel. Here the Hub
 //! sends the whole list as one `log.streams_apply` action over NATS (at least every 15 seconds while a viewer
 //! watches), and the agent publishes each stream's events on `<prefix>.logs.<node>.<stream>`. Without a list for 60
 //! seconds, every stream ends (`list_unavailable`).
@@ -72,7 +72,7 @@ pub fn valid_stream_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// A stream's source as the Gateway names it. The agent resolves it to what it reads; the Gateway never names a path
+/// A stream's source as the Hub names it. The agent resolves it to what it reads; the Hub never names a path
 /// on the node.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -236,7 +236,7 @@ fn redacted_text(raw: Vec<String>) -> String {
 mod tests {
     use super::*;
 
-    /// The Gateway names `flavor` only for a production Instance: a log without it is a development container's.
+    /// The Hub names `flavor` only for a production Instance: a log without it is a development container's.
     #[test]
     fn a_log_without_a_flavor_is_a_development_container_s() {
         let p: InstanceLogsParams = serde_json::from_value(

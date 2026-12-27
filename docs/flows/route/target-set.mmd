@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant GW as Gateway<br/>orbit-gateway
+  participant GW as Hub<br/>orbit-hub
   participant A as Node agent<br/>orbit-agent
   participant N as Serving node<br/>web proxy
   C->>GW: route:target:set<br/>PUT /api/v1/routes/{route}/target
@@ -45,7 +45,7 @@ sequenceDiagram
       %%> What it does:
       %%> - only the Route's target changes, so the agent patches that Route's handlers through the admin socket without removing the domain
       opt production pool and private DNS move (not built yet)
-        %% not built yet: multi-target production pool staging, per-target TLS SNI probe, Router pool switch, detached target retirement, and private DNS move on VPN node for domains outside the Gateway suffix
+        %% not built yet: multi-target production pool staging, per-target TLS SNI probe, Router pool switch, detached target retirement, and private DNS move on VPN node for domains outside the Hub suffix
         A->>N: Stage pool · probe TLS · switch Router · move private DNS<br/>not built yet
       end
       alt every step succeeds

@@ -2,7 +2,7 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/deployment-source-head.mmd
   %% command: instance:deployment-source:head
   %% kind: instance.deployment_source.head
-  %% deviation: Gateway reads GitHub's refs API (ORBIT_GITHUB_API_URL) with a GitHub App contents:read installation token when installed, or anonymously for public repositories (60 req/hr), instead of spawning git ls-remote; gh_cli and non-github.com projects return 502 source.head_unavailable
+  %% deviation: Hub reads GitHub's refs API (ORBIT_GITHUB_API_URL) with a GitHub App contents:read installation token when installed, or anonymously for public repositories (60 req/hr), instead of spawning git ls-remote; gh_cli and non-github.com projects return 502 source.head_unavailable
   %% deviation: enforces cloning/active production Instance guard (409 deployment_config.unavailable) and removes the PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -10,8 +10,8 @@ sequenceDiagram
   %% lane D icon=database pill=state tone=purple
   %% lane GH icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   participant GH as GitHub API<br/>ORBIT_GITHUB_API_URL
   C->>G: Read the branch head<br/>GET /api/v1/instances/{instance}/deployment-source/head
   %%> Request:

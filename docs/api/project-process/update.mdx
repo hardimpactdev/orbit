@@ -27,7 +27,7 @@ description: "Update a Project process template."
 
 <Accordion title="Changes from Orbit">
 - Renamed Orbit's `project:process-definition:update` (`/projects/{project}/process-definitions/{process_definition}`, `process_definitions`) to `project:process:update` (`/projects/{project}/processes/{process}`, `project_processes`).
-- Handled directly in `orbit-gateway` with strict JSON validation.
+- Handled directly in `orbit-hub` with strict JSON validation.
 - Merges sent `spec` fields onto the stored `spec` (keeping omitted fields and `[REDACTED]` environment keys) and returns `{ data }` without a `meta` object.
 </Accordion>
 

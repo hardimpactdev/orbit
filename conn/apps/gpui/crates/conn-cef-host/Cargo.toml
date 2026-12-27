@@ -1,6 +1,6 @@
 [package]
 name = "conn-cef-host"
-description = "The persistent CEF host daemon: Page Registry and the authenticated socket Commander attaches to."
+description = "The persistent CEF host daemon: Page Registry and the authenticated socket Conn attaches to."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 # Production dependencies stay on this allow-list (`tests/dependency_allow_list.rs`): no GPUI,
-# no Commander crates, no web-panel bridge, no MCP and no Nodes, anywhere in the graph.
+# no Conn crates, no web-panel bridge, no MCP and no Nodes, anywhere in the graph.
 [dependencies]
 conn-web = { workspace = true, features = ["cef"] }
 conn-web-proto.workspace = true

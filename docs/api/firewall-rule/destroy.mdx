@@ -5,10 +5,10 @@ openapi: "/openapi.json DELETE /api/v1/nodes/{node}/firewall-rules/{firewall_rul
 description: "Remove one firewall rule from a node by its id."
 ---
 
-Remove one firewall rule from a Linux node, named by its id from [`firewall-rule:list`](/api/firewall-rule/list). The node's agent removes the rule from its table, then the Gateway deletes the record.
+Remove one firewall rule from a Linux node, named by its id from [`firewall-rule:list`](/api/firewall-rule/list). The node's agent removes the rule from its table, then the Hub deletes the record.
 
 ```bash
-curl -s -X DELETE $GATEWAY/api/v1/nodes/beast/firewall-rules/12
+curl -s -X DELETE $HUB/api/v1/nodes/beast/firewall-rules/12
 ```
 
 ## Behavior

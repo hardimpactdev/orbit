@@ -408,7 +408,7 @@ class TestProductionCefPinAndContract(unittest.TestCase):
         self.assertEqual(len(inv.native_binaries), 4)
         self.assertEqual(len(inv.redistribution_notices), 3)
 
-    def test_production_contract_is_pure_cef_without_commander_helpers_or_app_coupling(self) -> None:
+    def test_production_contract_is_pure_cef_without_conn_mac_helpers_or_app_coupling(self) -> None:
         proc = subprocess.run(
             [sys.executable, str(SCRIPTS_DIR / "chromium_runtime.py"), "contract"],
             check=False,
@@ -418,7 +418,7 @@ class TestProductionCefPinAndContract(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         contract = json.loads(proc.stdout)
 
-        self.assertTrue(contract["decoupled_from_commander_app"])
+        self.assertTrue(contract["decoupled_from_conn_mac_app"])
         self.assertEqual(contract["cache_key"], "156.0.26+g8ea0c73+chromium-156.0.8078.88-macosarm64")
         policy = contract["signing_policy"]
         self.assertEqual(policy["trusted_team_id"], "9SVJ4SYB9B")
@@ -428,7 +428,7 @@ class TestProductionCefPinAndContract(unittest.TestCase):
 
         wire = contract["wire_inputs"]
         self.assertFalse(wire["depends_on_conn_app"])
-        self.assertFalse(wire["depends_on_commander_commit"])
+        self.assertFalse(wire["depends_on_conn_mac_commit"])
         self.assertEqual([i["name"] for i in wire["inputs"]], ["cef_upstream"])
 
         out_inv = contract["output_inventory"]

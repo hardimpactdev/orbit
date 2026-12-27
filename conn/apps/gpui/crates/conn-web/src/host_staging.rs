@@ -1,4 +1,4 @@
-//! Staging of `Conn CEF Host.app` outside Commander's own bundle, so a running host keeps
+//! Staging of `Conn CEF Host.app` outside Conn's own bundle, so a running host keeps
 //! spawning Chromium processes after `Conn.app` is replaced or deleted.
 //!
 //! - **Where.** [`crate::AppChannel::staged_host_dir`]: `<release CEF root>/host-staged` or
@@ -8,15 +8,15 @@
 //!   `staging.lock`, the staged `Conn CEF Host.app` and, only while a copy is under way,
 //!   `.stage-<pid>-<nonce>/`.
 //! - **Lock.** `staging.lock` (`O_CREAT | O_NOFOLLOW`, `0o600`, this user's single-link regular
-//!   file) is held shared by every host that runs from the staged copy and by the Commander
-//!   launching one, and exclusively only by a Commander replacing it. The launch hands its shared
+//!   file) is held shared by every host that runs from the staged copy and by the Conn
+//!   launching one, and exclusively only by a Conn replacing it. The launch hands its shared
 //!   lock to the host as an inherited descriptor (`--staging-lock-fd`), so the lock, bound to
-//!   that one open file description, is held without a gap even if Commander dies before the
+//!   that one open file description, is held without a gap even if Conn dies before the
 //!   host is `READY`. A replacement takes the lock with `LOCK_EX | LOCK_NB` and fails cleanly,
 //!   touching nothing, while any host still runs from the staged copy.
 //! - **Reuse.** Under the shared lock a staged copy that still matches is used as it is: for
 //!   Release the final path verifies in full ([`crate::official::verify_staged_official_cef_host`])
-//!   with Commander's pinned host code directory hash and archive digest; for Dev it holds
+//!   with Conn's pinned host code directory hash and archive digest; for Dev it holds
 //!   exactly the source bundle's files with the same SHA-256 digests, single-linked, no symlink
 //!   leaving the bundle and no official helpers.
 //! - **Replace.** Under the exclusive lock: stale `.stage-*` directories go, the source bundle is
@@ -137,7 +137,7 @@ fn lock_shared(file: &File, cancel: Option<&AtomicBool>) -> Result<(), WebError>
         }
         if Instant::now() >= deadline {
             return Err(contention(
-                "another Commander kept the CEF host staging lock".into(),
+                "another Conn kept the CEF host staging lock".into(),
             ));
         }
         std::thread::sleep(LOCK_POLL);
@@ -180,7 +180,7 @@ pub(crate) fn prepare_stage_dir(stage_dir: &Path) -> Result<(), WebError> {
 pub(crate) enum StageCheck<'a> {
     /// A development bundle: the same files as the source, digest for digest.
     Dev,
-    /// An official bundle: full verification against Commander's pins.
+    /// An official bundle: full verification against Conn's pins.
     Release {
         pins: &'a CefHostPins,
         bounds: ZipBounds,
@@ -590,7 +590,7 @@ fn replace(
         }
         Err(err) => return Err(err.into()),
     }
-    // Another Commander may have staged a matching copy in between.
+    // Another Conn may have staged a matching copy in between.
     if verify_final(source, stage_dir, check).is_ok() {
         return Ok(());
     }

@@ -1,5 +1,5 @@
 //! The SDK host (`helpers/sdk-host`, protocol in its `PROTOCOL.md`): one Node process that runs
-//! vendor SDKs as the T3 server does. A provider names its driver ([`HostDriver`]):
+//! vendor SDKs as the upstream server does. A provider names its driver ([`HostDriver`]):
 //! `conn-provider-claude` uses `claude` (the official Claude Agent SDK) for every Claude query.
 //!
 //! The helper starts with the first query and stops when the last query has ended and no
@@ -193,7 +193,7 @@ impl std::fmt::Debug for Helper {
 }
 
 /// The SDK host driver a provider uses (`drivers/<name>.mjs`), and how its commands are
-/// written. Claude writes them with T3's key order, since the SDK passes some of them to the
+/// written. Claude writes them with upstream's key order, since the SDK passes some of them to the
 /// CLI verbatim.
 #[derive(Clone, Copy, Debug)]
 pub struct HostDriver {
@@ -999,7 +999,7 @@ impl QueryHandle {
         let _ = writer.send(response).await;
     }
 
-    /// Gives up a query whose open was interrupted, as the T3 server's query runner does: the
+    /// Gives up a query whose open was interrupted, as the upstream server's query runner does: the
     /// prompt stream ends, the CLI gets SIGKILL, the host waits up to 10 s for it to exit, then
     /// disposes the query. The query's `End` follows.
     pub async fn abort(&self) {

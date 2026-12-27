@@ -2,7 +2,7 @@
 //! `database.write`: one bounded statement as the connection's own login, through sqlx.
 //!
 //! Ported from the old Orbit agent's `sql_read.rs` (the session, the catalog queries and the row limits) and the old
-//! Rust Gateway's `families/database/read.rs` (`shape`: PHP's result for each mode, its JSON limits and the password
+//! Rust Hub's `families/database/read.rs` (`shape`: PHP's result for each mode, its JSON limits and the password
 //! redaction), both on `feat/gateway-rust-migration`, for PostgreSQL. The SQL checks are in [`super::sql`].
 //!
 //! A read runs inside a READ ONLY transaction with a statement limit and is rolled back. Values come back as the

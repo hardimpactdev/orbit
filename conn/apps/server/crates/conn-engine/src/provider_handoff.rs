@@ -1,4 +1,4 @@
-//! The context handoff of a provider switch, as the T3 server prepares it when a run starts on
+//! The context handoff of a provider switch, as the upstream server prepares it when a run starts on
 //! another provider instance than the conversation's (`Orchestrator.ts`, the provider switch
 //! parts of `dispatchMessage` and `startNextQueuedRun`).
 //!
@@ -76,7 +76,7 @@ impl Switch {
     }
 
     /// The handoff item's sources, from the covered runs. A merge-back's item shows them too
-    /// when the run carries both (T3 shows one handoff item per run).
+    /// when the run carries both (upstream shows one handoff item per run).
     pub(crate) fn sources(&self) -> (Value, Value) {
         let mut instances: Vec<Value> = Vec::new();
         let mut selections: Vec<(String, Value)> = Vec::new();
@@ -102,7 +102,7 @@ impl Switch {
         )
     }
 
-    /// Appends the transfer, then the handoff, in T3's order.
+    /// Appends the transfer, then the handoff, in upstream's order.
     pub(crate) fn append_records(
         &self,
         tx: &mut Tx<'_>,
@@ -153,7 +153,7 @@ fn ordinal(run: &Value) -> u64 {
 }
 
 /// The instance of the provider thread a message continues (`dispatchProviderThread`). A
-/// switch clears the active provider thread here, where T3 keeps it until the next run starts;
+/// switch clears the active provider thread here, where upstream keeps it until the next run starts;
 /// then the newest run that reached a provider names it.
 pub(crate) fn conversation_instance(
     tx: &Tx<'_>,
@@ -257,7 +257,7 @@ fn items_of(
     Ok(items)
 }
 
-/// T3's readOwnHistoryItems. Only the history visible at the fork and after the last
+/// Upstream's readOwnHistoryItems. Only the history visible at the fork and after the last
 /// interactive context reset can reach the child.
 fn fork_history_segment(
     tx: &Tx<'_>,
@@ -413,7 +413,7 @@ pub(crate) fn prepare(
     items.extend(items_of(tx, thread_id, &covered_ids, false)?);
 
     let provider_thread_id = target.as_ref().map_or(Value::Null, |pt| pt["id"].clone());
-    // Until the run starts, the handoff names a provisional provider thread (T3's
+    // Until the run starts, the handoff names a provisional provider thread (upstream's
     // `pending:<run>`); the delivery replaces it.
     let to_provider_thread = if provider_thread_id.is_string() {
         provider_thread_id.clone()

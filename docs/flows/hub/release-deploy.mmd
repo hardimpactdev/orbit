@@ -87,7 +87,7 @@ sequenceDiagram
           %%> - held by a busy Node: `node.converge_held` whose `held_by` names a Node of this same Operation whose own outcome is that busy swap
           %%> - at least one Node is busy; Nodes that converged or stayed `unchanged` are already current and count for nothing
           %%> - any other code, a missing or other `busy_reason` (`swap_pending`), a generic hold, a hold whose `held_by` is not busy, or an unreadable result is a failure; text and timestamps are never read
-          %%> - each Node and Agent commit has separate retry limits for each cause. For `replica_transfer`, retry after 30, 60 and 120 s. For `active_orders`, retry every 60 s up to 20 times. When several Nodes are busy, wait for the longest delay
+          %%> - each Node and Agent commit has separate retry limits for each cause. For `replica_transfer`, retry after 30, 60 and 120 s. For `active_orders`, allow 71 retries at 60 s intervals (the check budget plus 10 minutes, rounded up). When several Nodes are busy, wait for the longest delay
           %%> - the record survives a Hub restart; the timer resumes from `next_retry_at`, at once if that passed
           %%> - pins, watermarks and the pause stay unchanged; the failed Operation keeps its error in history
         else Busy swap with no retry left, or any other failure
@@ -107,7 +107,7 @@ sequenceDiagram
         %%> - Two-step fixed-path rollout: Pass 1 installs the verified signed build and waits for settlement and live heartbeat confirmation; Pass 2 sends an idempotent same signed `(commit, pin)` `tool.update` to switch onto the fixed live path and records durable completion (`hub:auto-release:macos-fixed-path`); subsequent releases upgrade in one pass
         %%> - Interrupted or transient errors (`operation.interrupted`, `tool.node_offline`, `tool.agent_swap_unconfirmed`) retry up to 3 times per `(node, commit)` with a 5 s cooldown; a busy helper (`tool.agent_update_busy`) waits out the same cooldown without using a retry and never pauses
         %%> - A terminal install, signature, receipt or health failure, a cancelled update or spent retries pause automation · `mac_install_failed` with the Node and error code, before any later Mac or Linux Node takes the build
-        %%> - A terminal Conn Server `macos.app_install` failure (`download_mismatch`, `archive_invalid`, `verify_failed`, `swap_failed`, `state_failed`, `policy_violation`, `bad_receipt`) pauses the same way, and while `mac_install_failed` is set no Mac takes a Conn Server build (later Nodes of the same pass, forced passes and retries after the delivery backoff included); Commander failures and download, busy, offline or pre-Conn Server agent failures retry through the delivery backoff
+        %%> - A terminal Conn Server `macos.app_install` failure (`download_mismatch`, `archive_invalid`, `verify_failed`, `swap_failed`, `state_failed`, `policy_violation`, `bad_receipt`) pauses the same way, and while `mac_install_failed` is set no Mac takes a Conn Server build (later Nodes of the same pass, forced passes and retries after the delivery backoff included); Conn failures and download, busy, offline or pre-Conn Server agent failures retry through the delivery backoff
         %%> - `mac_install_failed` never clears itself: a periodic check, a webhook, a newer verified commit or a Hub restart leaves it, and it replaces an unresolved `fleet_rollout_failed`; only an operator resume clears it, and an unresolved failure pauses again
         G->>D: Dispatch per-Node macOS tool.update with node-bound signed grant
       end
@@ -125,6 +125,8 @@ sequenceDiagram
       %%> - the attempt number and the Operation are recorded in one transaction with `Idempotency-Key` `auto-release:<hub_sha>:<agent_sha>:retry-<n>`, so webhooks, periodic checks and restarts admit at most one Operation per attempt
       %%> - the retry converges only the busy and held Nodes of the deferred attempt, in canary order: a deferred canary still goes first and its wave waits behind it; Nodes that succeeded are never admitted again, and a waiting Node that already runs the target finds nothing to swap
       %%> - a waiting Node that left the fleet or lost the target pin starts a fresh attempt for the same release instead, keeping its used retries
+      %%> - if every retry target reported `active_orders` and JetStream still shows a taken, unacknowledged order on each, recheck within 60 s without opening an Operation or spending another retry. Stop this wait one check budget (60 min 30 s) after the first recorded failure, even across Hub restarts or consecutive checks.
+      %%> - queued orders alone, missing broker evidence or a ready peer leave the batch together for normal admission. The Agent still makes the final swap decision.
       %%> - the Operation settles as above; a busy target at admission defers without using the attempt
     end
   end

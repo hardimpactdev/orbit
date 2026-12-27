@@ -1,18 +1,18 @@
-//! The effect worker (T3's `EffectWorker.ts`, `OrchestrationEffectWorkerV2`): claims outbox
+//! The effect worker (upstream's `EffectWorker.ts`, `OrchestrationEffectWorkerV2`): claims outbox
 //! rows (`outbox.rs`), runs them, and settles them.
 //!
-//! T3 runs 4 worker slots, and after 30 s a slot leaves a slow effect to claim other work. Here
+//! Upstream runs 4 worker slots, and after 30 s a slot leaves a slow effect to claim other work. Here
 //! one loop on the runtime thread claims, and each claimed row runs as its own task (AGENTS
 //! rule 2: one runtime thread, no worker pools). Each thread's lane holds one running row, so
 //! the tasks in flight stay bounded by the threads with work. Titles run in their own lane, as
-//! in T3, without T3's cap on running titles.
+//! in upstream, without upstream's cap on running titles.
 //!
-//! Known deviation: T3 retries a failed effect up to 5 times with backoff (`maxAttempts`). Our
+//! Known deviation: upstream retries a failed effect up to 5 times with backoff (`maxAttempts`). Our
 //! effects record their own failures (a failed start fails its run), so a row that ran is
-//! settled `succeeded`. Porting T3's retries is a planned follow-up.
+//! settled `succeeded`. Porting upstream's retries is a planned follow-up.
 //!
 //! The worker is bound to its engine: the engine's drop stops it, and the store refuses every
-//! write of an engine that was dropped or replaced (`Store::take_ownership`). T3 gets the same
+//! write of an engine that was dropped or replaced (`Store::take_ownership`). Upstream gets the same
 //! from the scope that owns its workers and the database.
 
 use std::{
@@ -111,7 +111,7 @@ pub(crate) struct TestHooks {
 }
 
 /// The wait before settlement or transient-lock try `failures + 1`: 100 ms, doubling, at most
-/// 30 s (the backoff of T3's `retry`).
+/// 30 s (the backoff of upstream's `retry`).
 pub(crate) fn settle_backoff(failures: u32) -> Duration {
     let factor = 2u32.saturating_pow(failures.saturating_sub(1));
     LOCK_RETRY
@@ -308,11 +308,11 @@ impl Inner {
 
     /// Settles a row whose effect ran, so its lane frees without running it again.
     ///
-    /// T3's recovery (`EffectWorker.ts`, `recoverPostSuccessSettlement`): a settlement that
+    /// Upstream's recovery (`EffectWorker.ts`, `recoverPostSuccessSettlement`): a settlement that
     /// meets a locked store tries again (`retryWhileLocked`); one that fails otherwise settles
-    /// the row `failed` instead (`terminalizeClaim`). T3 puts a replay-safe effect back in the
+    /// the row `failed` instead (`terminalizeClaim`). Upstream puts a replay-safe effect back in the
     /// queue there; we never run an effect twice (no worker retries yet), so every kind ends
-    /// `failed`, with the reason. Where T3 gives up after one failed `fail`, the row would hold
+    /// `failed`, with the reason. Where upstream gives up after one failed `fail`, the row would hold
     /// its thread until a restart; here the settlement is tried again with backoff for as long
     /// as this engine owns the store.
     async fn settle_ran(&self, id: i64, failure: Option<String>) {

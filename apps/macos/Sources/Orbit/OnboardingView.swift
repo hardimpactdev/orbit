@@ -117,7 +117,7 @@ struct OnboardingView: View {
         .frame(width: 340, height: 312)
         .background(Color.kitContent)
         .task {
-            await probeGateway()
+            await probeHub()
         }
     }
 
@@ -181,7 +181,7 @@ struct OnboardingView: View {
             hero(
                 icon: .warning,
                 iconColor: .orbitWarning,
-                title: "Can't reach gateway.orbit",
+                title: "Can't reach hub.orbit",
                 detail: "Import a WireGuard configuration to join your Orbit network. Orbit runs the tunnel itself."
             )
         }
@@ -203,7 +203,7 @@ struct OnboardingView: View {
             hero(
                 icon: .warning,
                 iconColor: .orbitWarning,
-                title: state.checkError ?? "Checking gateway.orbit…",
+                title: state.checkError ?? "Checking hub.orbit…",
                 detail: state.checkError?.contains("/nodes/whoami") == true
                     ? "Update the Hub to enable /api/v1/nodes/whoami, then try again."
                     : "Add this Mac's IP address to a node on the Hub, then try again."
@@ -264,9 +264,9 @@ struct OnboardingView: View {
     private var footerStatus: String {
         switch step {
         case .join:
-            importedFile == nil ? "Waiting for gateway.orbit…" : ""
+            importedFile == nil ? "Waiting for hub.orbit…" : ""
         case .check:
-            state.gatewayReachable == true ? "Connected to gateway.orbit" : "Checking gateway.orbit…"
+            state.hubReachable == true ? "Connected to hub.orbit" : "Checking hub.orbit…"
         case .enroll, .done:
             ""
         }
@@ -293,7 +293,7 @@ struct OnboardingView: View {
                         do {
                             try await state.saveAndConnect(id: id, name: connectionName, config: file.content)
                             actionError = nil
-                            await probeGateway()
+                            await probeHub()
                         } catch {
                             actionError = error.localizedDescription
                         }
@@ -316,7 +316,7 @@ struct OnboardingView: View {
                 }
             } else {
                 secondaryButton(busy ? "Checking…" : "Try Again", disabled: busy) {
-                    Task { await probeGateway() }
+                    Task { await probeHub() }
                 }
             }
 
@@ -352,11 +352,11 @@ struct OnboardingView: View {
         Rectangle().fill(Color.kitSeparator).frame(height: 0.5)
     }
 
-    private func probeGateway() async {
+    private func probeHub() async {
         busy = true
         defer { busy = false }
-        await state.checkGateway()
-        if state.gatewayReachable == false {
+        await state.checkHub()
+        if state.hubReachable == false {
             needsJoin = true
             step = .join
         } else {

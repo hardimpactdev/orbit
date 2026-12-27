@@ -230,7 +230,7 @@ fn stage(
     for (index, raw) in mutations.into_iter().enumerate() {
         let invalid = |message: String| BatchError::Invalid { index, message };
         let mut mutation = canonical(raw).map_err(invalid)?;
-        // `30.0` is a whole number to T3: read it as the file stores it.
+        // `30.0` is a whole number to upstream: read it as the file stores it.
         file::normalize_numbers(&mut mutation);
         if conn_contract::from_json::<ProviderInstanceMutation>(mutation.clone()).is_err() {
             return Err(invalid(

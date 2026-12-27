@@ -8,7 +8,7 @@ description: "List a production Instance's deploy steps in run order."
 Lists the named bash deploy steps configured on a production Instance. `before_activation` steps appear first, followed by `after_activation` steps, each in execution order. Makes no node contact and starts no Operation.
 
 ```sh
-curl  https://gateway.example/api/v1/instances/14/deploy-steps
+curl  https://hub.example/api/v1/instances/14/deploy-steps
 ```
 
 ## Behavior
@@ -22,7 +22,7 @@ curl  https://gateway.example/api/v1/instances/14/deploy-steps
 <div className="flow-at" data-chart="instance/deploy-step-list"></div>
 
 <Accordion title="Changes from Orbit">
-- Checks that the production Instance is cloning or active with a branch (`409 deployment_config.unavailable`) and returns `before_activation` steps followed by `after_activation` steps from `orbit-gateway` without the PHP/Rust proxy contrast.
+- Checks that the production Instance is cloning or active with a branch (`409 deployment_config.unavailable`) and returns `before_activation` steps followed by `after_activation` steps from `orbit-hub` without the PHP/Rust proxy contrast.
 </Accordion>
 
 ## Error codes

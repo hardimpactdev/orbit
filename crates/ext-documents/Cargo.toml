@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Gateway-owned Project Documents and private S3 storage."
+description = "Hub-owned Project Documents and private S3 storage."
 
 [dependencies]
 orbit-extension = { path = "../extension" }

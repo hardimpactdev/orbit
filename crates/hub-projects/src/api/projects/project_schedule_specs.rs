@@ -345,3 +345,138 @@ async fn teardown_steps_follow_the_setup_step_rules(app: Application) {
     let (status, _) = call(&s, Method::DELETE, &format!("{url}/drop"), None).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+async fn step_names(s: &TestState, url: &str) -> Vec<String> {
+    let (status, listed) = call(s, Method::GET, url, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let steps = listed["data"].as_array().unwrap();
+    steps
+        .iter()
+        .map(|step| step["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// `after` puts a dev deploy or teardown step behind the named one, on create and on update. An unknown name, or
+/// `before` beside it, is refused and changes nothing.
+#[laravel::test(app = crate::app::testing)]
+async fn steps_go_after_the_named_step(app: Application) {
+    let s = state(&app).await;
+    instance("shop", instance_status::ACTIVE).await;
+    for list in ["dev-deploy-steps", "teardown-steps"] {
+        let url = format!("/api/v1/projects/shop/{list}");
+        for body in [
+            json!({"name": "first", "command": "true"}),
+            json!({"name": "last", "command": "true"}),
+            json!({"name": "middle", "command": "true", "after": "first"}),
+        ] {
+            let (status, res) = post(&s, &url, Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{list}: {res}");
+        }
+        assert_eq!(
+            step_names(&s, &url).await,
+            ["first", "middle", "last"],
+            "{list}"
+        );
+
+        let first = format!("{url}/first");
+        let (status, res) = call(&s, Method::PATCH, &first, Some(json!({"after": "last"}))).await;
+        assert_eq!(status, StatusCode::OK, "{list}: {res}");
+        let moved = ["middle", "last", "first"];
+        assert_eq!(step_names(&s, &url).await, moved, "{list}");
+
+        for (placement, field) in [
+            (json!({"after": "nope"}), "after"),
+            // A step cannot follow itself.
+            (json!({"after": "first"}), "after"),
+            (json!({"after": "last", "before": "middle"}), "before"),
+        ] {
+            let (status, res) = call(&s, Method::PATCH, &first, Some(placement.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{list}: {res}");
+            assert!(res["error"]["details"][field].is_array(), "{list}: {res}");
+            if placement["after"] == "first" {
+                continue;
+            }
+            let mut created = placement;
+            created["name"] = json!("extra");
+            created["command"] = json!("true");
+            let (status, res) = post(&s, &url, Some(created)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{list}: {res}");
+            assert!(res["error"]["details"][field].is_array(), "{list}: {res}");
+        }
+        assert_eq!(step_names(&s, &url).await, moved, "{list}");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_teardown_step_update_changes_only_the_given_fields(app: Application) {
+    let s = state(&app).await;
+    instance("shop", instance_status::ACTIVE).await;
+    let url = "/api/v1/projects/shop/teardown-steps";
+    for name in ["dump", "drop", "notify"] {
+        let body = json!({"name": name, "command": format!("echo {name}"), "timeout_seconds": 100});
+        let (status, res) = post(&s, url, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{res}");
+    }
+    let update = async |step: &str, body: Value| {
+        call(&s, Method::PATCH, &format!("{url}/{step}"), Some(body)).await
+    };
+    for (body, command, timeout, order) in [
+        (
+            json!({"command": "echo changed"}),
+            "echo changed",
+            100,
+            ["dump", "drop", "notify"],
+        ),
+        (
+            json!({"timeout_seconds": 900}),
+            "echo changed",
+            900,
+            ["dump", "drop", "notify"],
+        ),
+        (
+            json!({"before": "dump"}),
+            "echo changed",
+            900,
+            ["drop", "dump", "notify"],
+        ),
+        (
+            json!({"after": "notify", "command": "echo moved", "timeout_seconds": 60}),
+            "echo moved",
+            60,
+            ["dump", "notify", "drop"],
+        ),
+    ] {
+        let (status, res) = update("drop", body).await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        let step = json!({"name": "drop", "command": command, "timeout_seconds": timeout});
+        assert_eq!(res["data"], step);
+        assert_eq!(step_names(&s, url).await, order);
+    }
+
+    let (_, before) = call(&s, Method::GET, url, None).await;
+    for (body, field) in [
+        (json!({"command": ""}), "command"),
+        (json!({"command": "echo \u{0}"}), "command"),
+        (json!({"command": "x".repeat(16 * 1024 + 1)}), "command"),
+        (json!({"timeout_seconds": 0}), "timeout_seconds"),
+        (json!({"timeout_seconds": 901}), "timeout_seconds"),
+        (json!({"before": "nope"}), "before"),
+        (json!({"after": "nope"}), "after"),
+        (json!({"before": "dump", "after": "notify"}), "before"),
+    ] {
+        // The valid command beside a refused field is not stored either.
+        let mut body = body;
+        if field != "command" {
+            body["command"] = json!("echo refused");
+        }
+        let (status, res) = update("drop", body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {res}");
+        assert_eq!(code(&res), "validation.failed", "{field}");
+        assert!(res["error"]["details"][field].is_array(), "{field}: {res}");
+    }
+    let (status, res) = update("nope", json!({"command": "true"})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(code(&res), "teardown_step.not_found");
+    let (_, after) = call(&s, Method::GET, url, None).await;
+    assert_eq!(after, before);
+}

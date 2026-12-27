@@ -3,7 +3,7 @@ name = "orbit-vpn-zone"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The private DNS zone the Gateway builds and the hub's agent answers from: its shape, names and lookup"
+description = "The private DNS zone the Hub builds and the hub's agent answers from: its shape, names and lookup"
 
 [dependencies]
 serde.workspace = true

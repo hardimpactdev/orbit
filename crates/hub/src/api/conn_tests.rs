@@ -1,4 +1,4 @@
-//! `conn:environment:session` and the held session's revoke, against a Gateway whose agent is the fake one
+//! `conn:environment:session` and the held session's revoke, against a Hub whose agent is the fake one
 //! ([`crate::bus::fake::Agent`]): it carries out each order once and answers it.
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::access::{RevokeFailure, RevokeFailureCode, RevokeTargetKind};
-use crate::api::tests::GatewayRequests;
+use crate::api::tests::HubRequests;
 use axum::http::{Method, StatusCode, header};
 use chrono::Utc;
 use laravel::crypt::{Cipher, Encrypter};
@@ -115,7 +115,7 @@ fn assert_revoke_failures(body: &Value, mut expected: Vec<Value>, secrets: &[&st
     }
 }
 
-/// Runs `test` on a Gateway with a file database and the fake agent answering with `answer`.
+/// Runs `test` on a Hub with a file database and the fake agent answering with `answer`.
 fn with_agent(answer: Answer, test: impl AsyncFnOnce(TestState, Arc<Agent>)) {
     let dir = tempfile::tempdir().unwrap();
     let agent = Agent::new(answer);
@@ -1033,7 +1033,7 @@ fn a_failed_issue_leaves_nothing_held() {
 struct FakeHostConnState {
     environment_id: String,
     admin_tokens: std::collections::HashMap<String, String>, // token -> session_id
-    /// Sessions the Gateway neither registered with nor holds.
+    /// Sessions the Hub neither registered with nor holds.
     other_sessions: Vec<HostSession>,
     held_sessions: Vec<HostSession>,
     revoked_session_ids: Vec<String>,
@@ -1041,11 +1041,11 @@ struct FakeHostConnState {
     /// The server answers every revoke with HTTP 500 and keeps the session.
     fail_revoke: bool,
     /// Every request to a route the fake does not serve, such as `/api/auth/pairing-token` or `/oauth/token`: the
-    /// Gateway never mints a held session over HTTP.
+    /// Hub never mints a held session over HTTP.
     unserved: Vec<String>,
-    /// Set: the node's Technician refuses to issue with this code.
+    /// Set: the node's Orbit Agent refuses to issue with this code.
     refuse_issue: Option<&'static str>,
-    /// The subject of each session the node's Technician issued, in order.
+    /// The subject of each session the node's Orbit Agent issued, in order.
     issued: Vec<String>,
     next_id: usize,
 }
@@ -1060,7 +1060,7 @@ struct HostSession {
 }
 
 impl HostSession {
-    /// A session the server's CLI issued without a subject, as a Technician registers the Gateway.
+    /// A session the server's CLI issued without a subject, as an Orbit Agent registers the Hub.
     fn cli(id: &str, label: &str) -> Self {
         Self {
             id: id.to_owned(),
@@ -1091,10 +1091,10 @@ impl HostSession {
 const CLI_SUBJECT: &str = "cli-issued-session";
 
 type HostConn = Arc<std::sync::Mutex<FakeHostConnState>>;
-/// The fake host Conn Servers of one test, by environment id: what each node's Technician finds installed.
+/// The fake host Conn Servers of one test, by environment id: what each node's Orbit Agent finds installed.
 type Hosts = Arc<std::sync::Mutex<std::collections::HashMap<String, HostConn>>>;
 
-/// The serving node's Technician (`conn.host_session_issue`): finds the host Conn Server serving the requested
+/// The serving node's Orbit Agent (`conn.host_session_issue`): finds the host Conn Server serving the requested
 /// environment, drops any session under the subject, and issues one, its token sealed to the order's key.
 fn host_issue(hosts: &Hosts, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     let mut keys: Vec<&str> = params
@@ -1180,7 +1180,7 @@ async fn start_fake_host_conn(
     hosts: &Hosts,
     environment_id: &str,
     admin_token: &str,
-    prior_gateway_id: Option<&str>,
+    prior_hub_id: Option<&str>,
 ) -> (String, HostConn) {
     use axum::{
         Json, Router,
@@ -1195,7 +1195,7 @@ async fn start_fake_host_conn(
     initial
         .admin_tokens
         .insert(admin_token.to_owned(), "admin-current".to_owned());
-    if let Some(prior) = prior_gateway_id {
+    if let Some(prior) = prior_hub_id {
         initial
             .other_sessions
             .push(HostSession::cli(prior, "Orbit Gateway"));
@@ -1382,7 +1382,7 @@ fn host_node_conn_register_list_held_session_and_access_revoke() {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
-        // Only Gateway authority makes a server the primary agent.
+        // Only Hub authority makes a server the primary agent.
         let (status, body) = send_as(
             &s,
             nick_ip,
@@ -1427,7 +1427,7 @@ fn host_node_conn_register_list_held_session_and_access_revoke() {
                 .unwrap()
                 .revoked_session_ids
                 .contains(&"old-gw-sid".to_owned()),
-            "earlier Orbit Gateway admin session must be revoked on register"
+            "earlier Orbit Hub admin session must be revoked on register"
         );
 
         // Before `polar` has a direct grant to `nick`, `GET /nodes` hides `nick.conn` and `/session` returns 403.
@@ -1483,7 +1483,7 @@ fn host_node_conn_register_list_held_session_and_access_revoke() {
         let token = first["data"]["access_token"].as_str().unwrap().to_owned();
         assert!(token.starts_with("host-bearer-"), "{first}");
         assert_eq!(fake.lock().unwrap().held_sessions.len(), 1);
-        // nick's Technician issued it, under the row's subject, sealed to the Gateway; nothing minted over HTTP.
+        // nick's Orbit Agent issued it, under the row's subject, sealed to the Hub; nothing minted over HTTP.
         let issued: Vec<Run> = agent
             .runs()
             .into_iter()
@@ -1531,7 +1531,7 @@ fn host_node_conn_register_list_held_session_and_access_revoke() {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{after}");
 
-        // Unregister removes the record and logs out the Gateway admin session.
+        // Unregister removes the record and logs out the Hub admin session.
         let (status, removed) = send_as(
             &s,
             nick_ip,
@@ -1547,7 +1547,7 @@ fn host_node_conn_register_list_held_session_and_access_revoke() {
                 .unwrap()
                 .logged_out_tokens
                 .contains(&"admin-tok-1".to_owned()),
-            "unregister must log out the Gateway admin session"
+            "unregister must log out the Hub admin session"
         );
     });
 }
@@ -1632,7 +1632,7 @@ const POLAR: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 8));
 const MINI: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 9));
 
 /// A host node whose registered host is the local listener's, so a fake Conn Server on it passes the URL check.
-/// It is online with the agent's seal key, so its Technician takes orders.
+/// It is online with the agent's seal key, so its Orbit Agent takes orders.
 async fn host_node(agent: &Agent, name: &str, ip: IpAddr) {
     let now = Utc::now();
     db::insert_node(name, "127.0.0.1", &[], now).await.unwrap();
@@ -1688,7 +1688,7 @@ fn ensure_custom_registration_label() -> &'static str {
     LABEL
 }
 
-/// A Technician renews the registration of the same environment with a new admin session: the superseded one stops
+/// An Orbit Agent renews the registration of the same environment with a new admin session: the superseded one stops
 /// working, whatever label it was issued under, and every other session stays.
 #[test]
 fn a_renewed_registration_revokes_the_superseded_admin_sessions_only() {
@@ -1794,7 +1794,7 @@ fn a_new_environment_id_revokes_the_replaced_servers_sessions_and_logs_it_out() 
 }
 
 #[test]
-fn a_forced_unregister_needs_gateway_authority_and_drops_a_dead_server() {
+fn a_forced_unregister_needs_hub_authority_and_drops_a_dead_server() {
     with_hosts(answer, async |s, agent, hosts| {
         let (url, fake) = start_fake_host_conn(&hosts, "env-nick", "admin-nick", None).await;
         host_node(&agent, "nick", NICK).await;
@@ -1856,7 +1856,7 @@ fn a_forced_unregister_needs_gateway_authority_and_drops_a_dead_server() {
             None,
         )
         .await;
-        // An unknown environment needs Gateway authority, so polar learns nothing about it.
+        // An unknown environment needs Hub authority, so polar learns nothing about it.
         assert_eq!(status, StatusCode::FORBIDDEN);
     });
 }
@@ -1951,12 +1951,12 @@ fn a_host_server_serving_another_environment_issues_nothing() {
 }
 
 #[test]
-fn an_offline_technician_refuses_without_recording_or_minting() {
+fn an_offline_agent_refuses_without_recording_or_minting() {
     with_hosts(answer, async |s, agent, hosts| {
         let nick = polar_reads_nick(&s, &agent, &hosts).await;
         let token = hold_on(&s, POLAR, "env-nick").await;
         s.presence.forget("nick");
-        // A held session is still read from the Gateway.
+        // A held session is still read from the Hub.
         assert_eq!(hold_on(&s, POLAR, "env-nick").await, token);
 
         host_node(&agent, "mini", MINI).await;
@@ -2041,7 +2041,7 @@ fn a_lost_reply_is_recovered_under_the_same_subject() {
     });
 }
 
-/// Access removed while nick's Technician issues: the session never reaches polar and is revoked on nick's server.
+/// Access removed while nick's Orbit Agent issues: the session never reaches polar and is revoked on nick's server.
 #[test]
 fn access_withdrawn_during_issue_revokes_the_new_session() {
     with_hosts(answer, async |s, agent, hosts| {

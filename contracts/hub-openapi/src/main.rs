@@ -1,6 +1,6 @@
-//! Writes the Gateway's OpenAPI document: `docs/openapi.json` with every operation defined in
+//! Writes the Hub's OpenAPI document: `docs/openapi.json` with every operation defined in
 //! `orbit-hub-shared-operations` and `orbit-hub-operations` and every component schema their wire
-//! types derive written into their slots. Offline; builds without the Gateway.
+//! types derive written into their slots. Offline; builds without the Hub.
 //!
 //! ```text
 //! orbit-hub-openapi [--base <file>] [--fixtures <dir>] [--check | --write | --out <file>]

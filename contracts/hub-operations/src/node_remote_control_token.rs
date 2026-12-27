@@ -13,7 +13,7 @@ pub const OPERATION: Operation = Operation {
     method: Method::Post,
     path: "/api/v1/nodes/{node}/remote-control/token",
     summary: "Issue a Remote Control connect token for a Mac",
-    description: "Requires a grant to the node or Gateway authority. The Hub signs single-use Ed25519 claims with `v` 2, `target_node`, viewer `node` and `wireguard_ip`, `scope` control, `iat`, `exp` 60 seconds later and a random `jti`. Connect at `http://<node wireguard_ip>:3780`. The Hub checks the setting independently of the last readiness report. No request body or node contact.",
+    description: "Requires a grant to the node or Hub authority. The Hub signs single-use Ed25519 claims with `v` 2, `target_node`, viewer `node` and `wireguard_ip`, `scope` control, `iat`, `exp` 60 seconds later and a random `jti`. Connect at `http://<node wireguard_ip>:3780`. The Hub checks the setting independently of the last readiness report. No request body or node contact.",
     tags: &["Nodes"],
     auth: instance::OPERATION.auth,
     parameters: &[Parameter::Component {

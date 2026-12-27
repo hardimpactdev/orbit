@@ -83,7 +83,7 @@ struct CreateParams {
     seed_archive: Option<SeedArchive>,
     /// The application folder, which holds `.env`.
     application: String,
-    /// The `.env` the Gateway rendered and how it merges into the file already there. Secrets.
+    /// The `.env` the Hub rendered and how it merges into the file already there. Secrets.
     environment: Environment,
     /// The databases the create attaches, before the setup steps run; none attaches nothing. Secrets.
     #[serde(default)]
@@ -3378,7 +3378,7 @@ mod tests {
         let order = json!({"instance_id": 1, "instance_name": "x", "repository_url": "https://x/y",
             "branch": "task-7", "application": "/srv/workspace", "environment": {"content": ""},
             "conn": conn});
-        // An older Gateway sends none; the copy then starts a branch the origin lacks at its seed's commit.
+        // An older Hub sends none; the copy then starts a branch the origin lacks at its seed's commit.
         assert_eq!(parse::<CreateParams>(&order).unwrap().base_branch, None);
         let mut based = order.clone();
         based["base_branch"] = json!("main");

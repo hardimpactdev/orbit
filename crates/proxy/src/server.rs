@@ -433,7 +433,7 @@ async fn handle_connect_via_parent(
         Err(_) => {
             return text_response(
                 StatusCode::GATEWAY_TIMEOUT,
-                "gateway timeout",
+                "Hub timeout",
                 Some(AccessLog::new(
                     client_ip,
                     "CONNECT",
@@ -488,7 +488,7 @@ async fn handle_connect_via_parent(
         Err(_) => {
             return text_response(
                 StatusCode::GATEWAY_TIMEOUT,
-                "gateway timeout",
+                "Hub timeout",
                 Some(AccessLog::new(
                     client_ip,
                     "CONNECT",
@@ -686,7 +686,7 @@ async fn handle_http(
         Err(_) => {
             return text_response(
                 StatusCode::GATEWAY_TIMEOUT,
-                "gateway timeout",
+                "Hub timeout",
                 Some(AccessLog::new(
                     client_ip,
                     method_str,

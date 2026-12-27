@@ -216,14 +216,14 @@ for helper in "$BROWSER_PANEL_BIN" "$DATABASE_HELPER_BIN"; do
   [[ -x "$helper" ]] || die "missing $helper after building it"
 done
 
-# The persistent CEF host Commander drives its web pages in (Commander itself links no CEF). A
+# The persistent CEF host Conn drives its web pages in (Conn itself links no CEF). A
 # development host is its own CEF helper, so it ships alone in its nested bundle.
 (cd "$ROOT" && cargo build --profile "$PROFILE" -p conn-cef-host --bin conn-cef-host) \
   || die "failed to build conn-cef-host ($PROFILE)"
 CEF_HOST_BIN="$TARGET_DIR/$PROFILE/conn-cef-host"
 [[ -x "$CEF_HOST_BIN" ]] || die "missing $CEF_HOST_BIN after building it"
 
-# The persistent web-panel service Commander starts when a panel needs a bridge. It ships beside
+# The persistent web-panel service Conn starts when a panel needs a bridge. It ships beside
 # `conn` in Contents/MacOS, signed under its own identifier with no entitlements.
 (cd "$ROOT" && cargo build --profile "$PROFILE" -p conn-panel-service --bin conn-panel-service) \
   || die "failed to build conn-panel-service ($PROFILE)"
@@ -428,7 +428,7 @@ echo "dev-daily: installed $DEST (${GIT_SHA:-unknown commit})" >&2
 
 # The daily app from before the rename, installed as Conn.app: it writes the same drafts and session
 # files, and knows nothing of this app. This one, opened while that one runs, shows it and ends
-# (`commander_transition.rs`); the other way round only moving it away helps.
+# (`app_transition.rs`); the other way round only moving it away helps.
 OLD_DAILY="$DEST_PARENT/Conn.app"
 if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$OLD_DAILY/Contents/Info.plist" 2>/dev/null || true)" == "com.nckrtl.conn.dev" ]]; then
   echo "dev-daily: warning: $OLD_DAILY is the old daily app and uses the same drafts; quit it and move it away" >&2

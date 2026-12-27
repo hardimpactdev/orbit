@@ -1,4 +1,4 @@
-//! The T3 server's secret store (`apps/server/src/auth/ServerSecretStore.ts`): one file per
+//! The upstream server's secret store (`apps/server/src/auth/ServerSecretStore.ts`): one file per
 //! secret, `<dir>/<name>.bin`, the folder 0700 and each file 0600. Either server reads what
 //! the other wrote.
 //!
@@ -7,7 +7,7 @@
 
 use std::{fs, io, path::Path, path::PathBuf};
 
-/// Whether `name` can name a file in the store: the T3 server's names are fixed prefixes,
+/// Whether `name` can name a file in the store: the upstream server's names are fixed prefixes,
 /// base64url parts and dashes, so anything else (a path separator, a dot) is refused.
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -28,7 +28,7 @@ fn path(dir: &Path, name: &str) -> io::Result<PathBuf> {
     }
 }
 
-/// Makes the folder and sets it to 0700, as the T3 store does when it starts.
+/// Makes the folder and sets it to 0700, as the upstream store does when it starts.
 pub fn ensure_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -52,7 +52,7 @@ pub fn read(dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
 pub fn write(dir: &Path, name: &str, value: &[u8]) -> io::Result<()> {
     ensure_dir(dir)?;
     let target = path(dir, name)?;
-    // A name per write, as T3's `<name>.bin.<uuid>.tmp`, so two writers never share one.
+    // A name per write, as upstream's `<name>.bin.<uuid>.tmp`, so two writers never share one.
     crate::fs::write_atomic_with_candidates(&target, value, 0o600, || temp_path(dir, name))
 }
 

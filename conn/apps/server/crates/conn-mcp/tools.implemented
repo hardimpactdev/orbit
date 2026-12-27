@@ -1,4 +1,4 @@
-# The T3 tools conn-server serves, one per line. Their definitions are in src/catalog.jsonl
+# The upstream tools conn-server serves, one per line. Their definitions are in src/catalog.jsonl
 # (hand-owned); a test checks every name has a handler.
 orchestrator_capabilities
 delegate_task

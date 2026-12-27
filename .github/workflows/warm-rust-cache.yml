@@ -58,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [gateway, agent, ext, crates]
+        shard: [hub, agent, ext, crates]
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -109,7 +109,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, agent-bin, gateway-bin]
+        shard: [core, agent-bin, hub-bin]
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -184,8 +184,8 @@ jobs:
           for package in "${packages[@]}"; do affected+=(-p "$package"); done
           cargo clippy --locked "${affected[@]}" --all-targets
 
-  gateway-api:
-    name: Warm Gateway API cache
+  hub-api:
+    name: Warm Hub API cache
     if: github.repository == 'hardimpactdev/orbit' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -229,7 +229,7 @@ jobs:
             conn/apps/server/crates/conn-hub-api -> target
           shared-key: conn-hub-api-v3
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Warm Gateway API workspaces
+      - name: Warm Hub API workspaces
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -382,8 +382,8 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --no-run
 
-  gateway-api-neg:
-    name: Warm Gateway API negative-proof cache
+  hub-api-neg:
+    name: Warm Hub API negative-proof cache
     if: github.repository == 'hardimpactdev/orbit' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -420,15 +420,15 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: |
-            contracts -> ../target/gateway-negative/contracts-export
-            conn -> ../target/gateway-negative/conn-root
-            conn/apps/server/crates/conn-hub-api -> ../../../../target/gateway-negative/conn-hub-api
+            contracts -> ../target/hub-negative/contracts-export
+            conn -> ../target/hub-negative/conn-root
+            conn/apps/server/crates/conn-hub-api -> ../../../../target/hub-negative/conn-hub-api
           shared-key: conn-hub-api-neg-v2
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Warm negative-proof workspaces
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          (cd contracts && CARGO_TARGET_DIR="$PWD/../target/gateway-negative/contracts-export" cargo build --locked -p orbit-hub-openapi)
-          (cd conn && CARGO_TARGET_DIR="$PWD/../target/gateway-negative/conn-root" cargo test --locked -p conn-orbit --lib --no-run)
-          (cd conn/apps/server/crates/conn-hub-api && CARGO_TARGET_DIR="$PWD/../../../../target/gateway-negative/conn-hub-api" cargo test --locked --no-run)
+          (cd contracts && CARGO_TARGET_DIR="$PWD/../target/hub-negative/contracts-export" cargo build --locked -p orbit-hub-openapi)
+          (cd conn && CARGO_TARGET_DIR="$PWD/../target/hub-negative/conn-root" cargo test --locked -p conn-orbit --lib --no-run)
+          (cd conn/apps/server/crates/conn-hub-api && CARGO_TARGET_DIR="$PWD/../../../../target/hub-negative/conn-hub-api" cargo test --locked --no-run)

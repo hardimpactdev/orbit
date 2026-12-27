@@ -162,7 +162,7 @@ async fn records_wait_in_the_held_folder_until_the_agent_serves() {
     assert!(Guest::names(&guest.runs).is_empty());
     assert_eq!(Guest::names(&guest.held), [ID]);
     assert!(guest.queued().is_empty());
-    // A newer run of the same Schedule replaces the held one: the Gateway keeps only the newest.
+    // A newer run of the same Schedule replaces the held one: the Hub keeps only the newest.
     std::thread::sleep(Duration::from_millis(1100));
     guest.run_ends(ID, "success", "exited", "0");
     let agent = guest.serve(Some(instance_9()));

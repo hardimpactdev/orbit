@@ -8,7 +8,7 @@ description: "List a Project's setup steps in run order."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Reads the Project's ordered list of setup steps from the Gateway database by Project `slug`. Makes no node contact and starts no Operation.
+- **Execution**: Reads the Project's ordered list of setup steps from the Hub database by Project `slug`. Makes no node contact and starts no Operation.
 - **Lifecycle**: Setup steps execute in order as `agent` in the application folder during [`instance:create`](/api/instance/create). [`instance:deploy`](/api/instance/deploy) runs the [dev deploy steps](/concepts/projects-and-instances#dev-deploy-steps) instead. Commands may hold secrets and are returned only to authenticated callers.
 
 ## Flow
@@ -16,7 +16,7 @@ description: "List a Project's setup steps in run order."
 <div className="flow-at" data-chart="instance/setup-step-list"></div>
 
 <Accordion title="Changes from Orbit">
-- Removed the PHP/Rust proxy contrast; looks up the Project by `slug` and returns ordered setup steps with `inputs` in `orbit-gateway`.
+- Removed the PHP/Rust proxy contrast; looks up the Project by `slug` and returns ordered setup steps with `inputs` in `orbit-hub`.
 </Accordion>
 
 ## Error codes

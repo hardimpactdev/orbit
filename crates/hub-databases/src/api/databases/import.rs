@@ -1,5 +1,5 @@
 //! `database:import`: the caller uploads a PostgreSQL or MySQL dump (`.sql` or gzipped) as the request body; the
-//! Gateway streams it into its artifact store ([`crate::objects`]) for the server's node, which alone gets a ticket to
+//! Hub streams it into its artifact store ([`crate::objects`]) for the server's node, which alone gets a ticket to
 //! read it, computing its SHA-256 and size as it goes, then sends one long `database.import` order. The agent loads the dump on its own order task, keeps the order alive with progress
 //! acknowledgements, and answers the load's result as the receipt. The job holds the server fence, the database and the
 //! object until the receipt arrives or the import's budget is spent; the object is deleted at the end, whatever the
@@ -259,7 +259,7 @@ fn store_unavailable(err: String) -> ApiError {
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "database.import_store_unavailable",
-        "the Gateway could not store the dump",
+        "the Hub could not store the dump",
     )
 }
 
@@ -332,14 +332,18 @@ fn outcome(result: &Value) -> JobResult {
 
 #[cfg(test)]
 mod tests {
-    use crate::api::tests::GatewayRequests as _;
+    use crate::api::tests::HubRequests as _;
     use axum::{body::BodyDataStream, http::Method};
     use laravel::Application;
     use tokio::io::AsyncReadExt as _;
 
     use super::*;
-    use crate::{api::tests::state, db::databases as ddb};
+    use crate::{
+        api::tests::{TestState, assert_operations_hold_none_of, finished, state},
+        db::databases as ddb,
+    };
     use chrono::Utc;
+    use orbit_hub_test_support::databases::reachable_database;
 
     fn hex(bytes: &[u8]) -> String {
         Sha256::digest(bytes)
@@ -409,6 +413,169 @@ mod tests {
             budget.to_std().unwrap() > orbit_proto::database_limits::IMPORT_LOAD,
             "the order outlives the load: {budget}"
         );
+    }
+
+    /// Uploads `dump` to database `shop`. Answers the accepted Operation.
+    async fn upload(s: &TestState, dump: &[u8]) -> Value {
+        let res = s
+            .app
+            .request(Method::POST, "/api/v1/database-connections/shop/import")
+            .body(dump.to_vec())
+            .await;
+        assert_eq!(res.status(), StatusCode::ACCEPTED, "{}", res.text());
+        let body: Value = serde_json::from_str(&res.text()).unwrap();
+        body["data"].clone()
+    }
+
+    /// The Hub keeps the whole dump for the node before the one order that names it, and loses it with the receipt.
+    #[laravel::test(app = loading_agent)]
+    async fn a_plain_or_gzipped_dump_is_stored_for_its_order_and_deleted_after_it(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        reachable_database(&s).await;
+        let agent = s.bus.agent().unwrap().clone();
+        let bucket = orbit_proto::object::in_bucket(&s.subject_prefix, "db");
+        for (n, (dump, suffix)) in [
+            (&b"CREATE TABLE orders (id bigint);\n"[..], ".sql"),
+            (&b"\x1f\x8b\x08synthetic gzip bytes"[..], ".sql.gz"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            agent.hold_kind(action::DATABASE_IMPORT);
+            let op = upload(&s, dump).await;
+            assert_eq!(op["kind"], kind::IMPORT);
+            agent.wait_for_held_receipt().await;
+
+            // The order is out and unanswered: it names the stored object by its size and digest.
+            let runs = agent.runs();
+            assert_eq!(runs.len(), n + 1);
+            let order = &runs[n];
+            assert_eq!(
+                (order.node.as_str(), order.kind.as_str()),
+                ("db", action::DATABASE_IMPORT)
+            );
+            let import = order.params["import"].as_str().unwrap();
+            let name = format!("{import}{suffix}");
+            assert_eq!(
+                order.params["dump"],
+                json!({"name": name, "size": dump.len(), "sha256": hex(dump)})
+            );
+            assert_eq!(op["input"]["dump"], order.params["dump"]);
+            assert_eq!(order.params["password"], "shop-secret");
+            assert_eq!(agent.get_object(&bucket, &name).as_deref(), Some(dump));
+            let stored = format!("{bucket}: {name} ({} bytes)", dump.len());
+            assert_eq!(agent.object_moves()[2 * n..], [stored]);
+
+            s.bus.release_held();
+            let done = finished(&s, op["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            assert_eq!(
+                done["result"],
+                json!({"exit_code": 0, "bytes_read": 9, "tables": 2})
+            );
+            assert_eq!(agent.stored_object_count(), 0);
+            assert_eq!(
+                agent.object_moves()[2 * n + 1..],
+                [format!("{bucket} -> deleted: {name}")]
+            );
+        }
+        assert_operations_hold_none_of(&["shop-secret"]).await;
+    }
+
+    fn refusing_agent() -> Application {
+        crate::app::testing_with(|s| {
+            // A gzipped dump reaches the load and is malformed; the node fails before it loads a plain one.
+            let agent = crate::bus::fake::Agent::new(|_, params| {
+                if params["dump"]["name"].as_str().unwrap().ends_with(".gz") {
+                    Ok(json!({
+                        "outcome": "failed", "database_state": "unchanged", "exit_code": 1,
+                        "bytes_read": 0, "tables": 0, "error": "invalid gzip header",
+                    }))
+                } else {
+                    Err("the node could not start the load".into())
+                }
+            });
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = refusing_agent)]
+    async fn a_failed_import_deletes_its_dump_and_frees_the_database(app: Application) {
+        let s = state(&app).await;
+        reachable_database(&s).await;
+        let agent = s.bus.agent().unwrap().clone();
+        for (dump, detail) in [
+            (&b"\x1f\x8bnot gzip"[..], "invalid gzip header"),
+            (&b"SELECT 1;"[..], "the node could not start the load"),
+        ] {
+            let op = upload(&s, dump).await;
+            let done = finished(&s, op["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "failed", "{done}");
+            assert_eq!(done["error_code"], "database.import_failed", "{done}");
+            assert!(done["error"].as_str().unwrap().contains(detail), "{done}");
+            assert_eq!(agent.stored_object_count(), 0);
+            assert!(!busy(
+                &s,
+                &ddb::get_database("shop").await.unwrap().unwrap()
+            ));
+        }
+        assert_eq!(agent.runs().len(), 2);
+
+        // An offline node takes no dump.
+        crate::presence::test_seen("db", "0.1.0", Utc::now() - chrono::Duration::minutes(5))
+            .await
+            .unwrap();
+        let moves = agent.object_moves();
+        let res = s
+            .app
+            .request(Method::POST, "/api/v1/database-connections/shop/import")
+            .body(b"SELECT 1;".as_slice())
+            .await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert!(
+            res.text().contains("database.node_offline"),
+            "{}",
+            res.text()
+        );
+        assert_eq!(agent.object_moves(), moves);
+        assert_eq!(agent.runs().len(), 2);
+    }
+
+    /// An upload past the limit or cut off fails the store, says why, and leaves no object.
+    #[laravel::test(app = loading_agent)]
+    async fn an_oversized_or_broken_upload_stores_nothing(app: Application) {
+        let s = state(&app).await;
+        let mut oversized = Upload::new(chunks(&[b"SELECT 1;"]));
+        oversized.size = DUMP_MAX;
+        let cut = [
+            Ok(Bytes::from_static(b"SELECT")),
+            Err(axum::Error::new(io::Error::other("connection reset"))),
+        ];
+        let mut broken =
+            Upload::new(Body::from_stream(futures::stream::iter(cut)).into_data_stream());
+        for (upload, flags) in [
+            (&mut oversized, (true, false)),
+            (&mut broken, (false, true)),
+        ] {
+            crate::objects::put_for_node(
+                &s,
+                "db",
+                "dump.sql",
+                orbit_bulk::ticket::Kind::DatabaseDump,
+                upload,
+                DUMP_MAX,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!((upload.too_large, upload.failed), flags);
+        }
+        let agent = s.bus.agent().unwrap();
+        assert_eq!(agent.stored_object_count(), 0);
+        assert!(agent.object_moves().is_empty());
     }
 
     #[test]

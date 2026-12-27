@@ -1,10 +1,10 @@
 //! The versioned runtimes (PHP and Bun) a node installs side by side, and the minors an Instance selects.
 //!
 //! Core YAML pins each runtime per minor (`php.minors`, `bun.minors`). A Project names the PHP and Bun minors its
-//! Instances use; an Instance may override either. The Gateway sums every Instance's selection on a node into the
+//! Instances use; an Instance may override either. The Hub sums every Instance's selection on a node into the
 //! node's [`NodeRuntimes`] and sends it with `role.add` and `node.converge`. The agent installs exactly those minors
 //! under `/opt/<prefix>-runtime/{php,bun}/<patch>` with a `<minor>` link to each, and reports the
-//! [`NodeRuntimes::digest`] it applied, so the Gateway sees drift when its set and the node's differ. The default PHP
+//! [`NodeRuntimes::digest`] it applied, so the Hub sees drift when its set and the node's differ. The default PHP
 //! minor is always part of a node's set: FrankenPHP serves every Instance, PHP or not, and the runtime folder's
 //! compatibility links name it.
 
@@ -57,7 +57,7 @@ pub fn field(
 
 /// The PHP and Bun minors one Instance runs with: its own override, else its Project's. `php: None` means the
 /// Instance needs no PHP on its `PATH` (FrankenPHP still serves it from the default minor); `bun: None` means no Bun.
-/// A wire type between the Gateway and agents: unknown fields are ignored, so either side can add one first.
+/// A wire type between the Hub and agents: unknown fields are ignored, so either side can add one first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selection {
     #[serde(default)]
@@ -104,7 +104,7 @@ impl Selection {
 }
 
 /// The PHP and Bun minors a node's app roles install. Always holds the default PHP minor. A wire type between the
-/// Gateway and agents: unknown fields are ignored, so either side can add one first.
+/// Hub and agents: unknown fields are ignored, so either side can add one first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeRuntimes {
     pub php: BTreeSet<String>,
@@ -142,7 +142,7 @@ impl NodeRuntimes {
     }
 
     /// Drops every minor Core YAML does not pin and adds the default PHP minor. Answers the minors it dropped, as
-    /// `php <minor>` or `bun <minor>`: a newer Gateway may send a minor this build does not pin yet.
+    /// `php <minor>` or `bun <minor>`: a newer Hub may send a minor this build does not pin yet.
     pub fn retain_pinned(&mut self) -> Vec<String> {
         let mut dropped = Vec::new();
         self.php.retain(|m| {
@@ -288,7 +288,7 @@ mod tests {
             bun: Some("0.1".into()),
         };
         assert_eq!(NodeRuntimes::serving([&retired]), NodeRuntimes::default());
-        // A set from a newer Gateway keeps what this build pins and always the default PHP minor.
+        // A set from a newer Hub keeps what this build pins and always the default PHP minor.
         let mut sent = NodeRuntimes {
             php: BTreeSet::from(["9.9".to_owned()]),
             bun: BTreeSet::from([bun().default.to_owned(), "9.9".to_owned()]),

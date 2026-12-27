@@ -5,13 +5,13 @@
 //! resolves every thread by `(environment, thread)` without scanning the snapshot.
 //!
 //! An environment the snapshot lists holds all of its filings: a thread there without a filing
-//! is [`HubFiling::Unfiled`], and Station's older `orbitProject` metadata never overrides that.
+//! is [`HubFiling::Unfiled`], and Conn Server's older `orbitProject` metadata never overrides that.
 //! An environment the snapshot does not list is [`HubFiling::Unknown`]; only then may a client
-//! fall back to what Station reported.
+//! fall back to what Conn Server reported.
 //!
 //! A client may hydrate an index from `conn-orbit`'s confirmed Project identity cache before the
 //! first live read answers ([`HubFilings::cached`]). It resolves exactly like a live one, so a
-//! cached `Unfiled` still blocks Station's metadata, and it records its [`HubFilingsOrigin`] so a
+//! cached `Unfiled` still blocks Conn Server's metadata, and it records its [`HubFilingsOrigin`] so a
 //! client can tell display data from a confirmed live read. Cached filings are display data only:
 //! they never authorize access, confirm a Hub or restore a session.
 //!

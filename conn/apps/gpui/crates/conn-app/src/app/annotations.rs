@@ -7,13 +7,13 @@
 //! panel; Release and Complete act on any claim, so they also free a stuck one.
 //!
 //! Each pin names who made it: the live thread (`sourceThreadId`) or the new-thread draft
-//! (`sourceDraftId`, which that draft's launch repeats so Station moves the pin onto the new
+//! (`sourceDraftId`, which that draft's launch repeats so Conn Server moves the pin onto the new
 //! thread). A thread or draft sees only its own pins and the project's legacy, ownerless ones.
 //!
 //! Move to… hands a pin to another thread with the Hub's `annotation:reassign`. Only a pin of an
 //! Orbit-managed project lives in the Hub: its thread's environment reports, in its own server
 //! config, the Orbit Project its Instance serves and the folder it serves, and the thread's
-//! project is that folder (as Station decides, `hub_annotations.rs`). A pin may move only to a
+//! project is that folder (as Conn Server decides, `hub_annotations.rs`). A pin may move only to a
 //! live thread of a project managed for the same Orbit Project, so it never lands in a list that
 //! does not show it. Every environment is named by the id its own server reports, never by an
 //! Orbit target id. The moved pin leaves this thread's list at once; the destination's own list
@@ -31,14 +31,14 @@ use conn_state::{
 };
 use gpui_kit::Context;
 
-use super::ConnApp;
+use super::ConnMacApp;
 use super::thread_links::LinkEnvironment;
 use crate::panels::annotations::{
     AnnotationAction, CreateReply, MoveDestination, MoveTargets, movable_revision,
 };
 
 /// Move to… requests out to the Orbit Hub, and the client tests give the app in place of the
-/// live Gateway.
+/// live Hub.
 #[derive(Default)]
 pub(super) struct AnnotationMoves {
     #[cfg(test)]
@@ -119,7 +119,7 @@ struct PinTarget {
     source: AnnotationSource,
 }
 
-/// Whether `record` shows to `viewer`, as Station lists it: a pin shows only in the thread or
+/// Whether `record` shows to `viewer`, as Conn Server lists it: a pin shows only in the thread or
 /// draft that made it, and a legacy pin naming neither shows in every thread of its project.
 /// With no viewer only legacy pins show.
 fn shows_to(record: &AnnotationRecord, viewer: Option<&AnnotationSource>) -> bool {
@@ -143,7 +143,7 @@ fn claim_failed(change: ClaimChange) -> &'static str {
     }
 }
 
-impl ConnApp {
+impl ConnMacApp {
     /// Synchronizes `annotations.subscribe` for the active project on the environment that owns
     /// the open thread, and pushes the list into the Browser and Device panels.
     pub(super) fn sync_annotations_state(
@@ -649,7 +649,7 @@ impl ConnApp {
         self.sync_annotations_state(project.as_deref(), cx);
     }
 
-    /// Test helper: the Gateway client Move to… uses instead of the live one.
+    /// Test helper: the Hub client Move to… uses instead of the live one.
     #[cfg(test)]
     pub(crate) fn set_annotation_reassign_client_for_test(
         &mut self,

@@ -6,8 +6,8 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
   C->>G: Resolve an environment path to its Project<br/>GET /api/v1/project-destinations/resolve?environment_id=ENV&path=PATH
   %%> Request:
   %%> - `GET /api/v1/project-destinations/resolve` with the required query parameters `environment_id`, the Conn environment ID of an Orbit Instance, and `path`, an absolute path in that environment (for example `/srv/workspace/app/Models`)
@@ -22,7 +22,7 @@ sequenceDiagram
     G->>D: Read the environment, its Instance and Project<br/>conn_environments · instances · projects
     %%> What it does:
     %%> - reads the one Conn environment whose `environment_id` matches exactly; each environment belongs to one Orbit Instance, so there is at most one
-    %%> - checks the caller's access to that Instance before it looks at `path`, with the rule `instance:show` uses (grants to its node and to its worker node when it has one, or Gateway authority)
+    %%> - checks the caller's access to that Instance before it looks at `path`, with the rule `instance:show` uses (grants to its node and to its worker node when it has one, or Hub authority)
     %%> - the Instance must be `active`; `creating`, `failed` and `destroying` Instances own no destination
     %%> - reads the Instance's Project and its effective root: the Instance's `root`, else the Project's `root`, a relative path or `null`
     %%> - collapses repeated `/` in `path` and drops a trailing `/`; it never resolves `.`, `..` or symbolic links, and a path with such a segment, a NUL byte, or no leading `/` matches nothing

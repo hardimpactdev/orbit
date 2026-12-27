@@ -1,4 +1,4 @@
-//! The `conn` extension: what Conn devices read from the Gateway besides held sessions.
+//! The `conn` extension: what Conn devices read from the Hub besides held sessions.
 //!
 //! Profiles: a profile is a named settings document that the nodes bound to it share (Conn on the Mac, the Mini and
 //! the iPhone). Its sections are versioned one by one, so devices that change different sections never conflict.
@@ -95,7 +95,7 @@ async fn registered_panel(
         .and_then(|profile| sections::registered_orbit_panel(&profile.settings, panel_id)))
 }
 
-/// Adds the conn extension to the Gateway's registry.
+/// Adds the conn extension to the Hub's registry.
 pub fn register(registry: &mut Registry) {
     registry.register(Conn);
 }
@@ -117,14 +117,14 @@ fn caller_node(caller: Option<&RequestExtension<Caller>>) -> Result<&str, Refusa
         })
 }
 
-/// The calling node and whether it holds Gateway authority.
+/// The calling node and whether it holds Hub authority.
 async fn viewer<'c>(
     host: &dyn Host,
     caller: Option<&'c RequestExtension<Caller>>,
 ) -> Result<profiles::Viewer<'c>, Refusal> {
     let node = caller_node(caller)?;
     let admin = match caller {
-        Some(RequestExtension(caller)) => host.gateway_access(caller).await?,
+        Some(RequestExtension(caller)) => host.hub_access(caller).await?,
         None => false,
     };
     Ok(profiles::Viewer { node, admin })

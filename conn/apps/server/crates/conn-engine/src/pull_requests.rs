@@ -1,4 +1,4 @@
-//! `thread.pull-request.link` and `thread.pull-request.unlink`, as T3's decider writes them
+//! `thread.pull-request.link` and `thread.pull-request.unlink`, as upstream's decider writes them
 //! (`Orchestrator.ts`, the `thread.pull-request.link | unlink | -link.sync` case). Keys are
 //! the registry's (`normalizeThreadPullRequestKey`, `legacyThreadPullRequestKey`): host and
 //! repository lower case and canonical. URLs keep the caller's spelling.
@@ -82,8 +82,8 @@ fn without_watch(link: &Value) -> Value {
     link
 }
 
-/// The thread after `command`, or `None` when T3's decider returns the thread unchanged.
-/// T3 emits `thread.pull-request-synced` with the thread either way.
+/// The thread after `command`, or `None` when upstream's decider returns the thread unchanged.
+/// Upstream emits `thread.pull-request-synced` with the thread either way.
 pub(crate) fn decide(thread: &Value, command: &Value, now: &str) -> Option<Value> {
     let key = key_of(command);
     let links = links_of(thread);
@@ -124,7 +124,7 @@ fn with_links(thread: &Value, pull_requests: Vec<Value>, now: Option<&str>) -> V
 // ---- Host syncs: `thread.pull-request-link.sync` and `thread.pull-request.sync` -------------
 
 /// `thread.pull-request-link.sync`: the link's snapshot and stack as the host read them.
-/// `None` when no link has the key; T3 then returns the thread unchanged and emits nothing.
+/// `None` when no link has the key; upstream then returns the thread unchanged and emits nothing.
 /// `updatedAt` stays: a host read is not thread activity.
 pub(crate) fn decide_link_sync(thread: &Value, command: &Value) -> Option<Value> {
     let key = key_of(command);
@@ -423,7 +423,7 @@ fn fresh_watch(existing: &Value, started_at: &str) -> Value {
     watch
 }
 
-/// T3's decider for `thread.pull-request.watch` and `thread.pull-request-watch.sync`: the
+/// Upstream's decider for `thread.pull-request.watch` and `thread.pull-request-watch.sync`: the
 /// thread after the command, or `None` when it stays as it was.
 pub(crate) fn decide_watch(thread: &Value, command: &Value, now: &str) -> Option<Value> {
     let key = key_of(command);

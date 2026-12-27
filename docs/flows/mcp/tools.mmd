@@ -8,13 +8,13 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   %% lane H icon=server pill=handlers tone=amber
   participant C as HTTP / MCP<br/>MCP client
-  participant G as Gateway<br/>orbit-gateway /mcp
+  participant G as Hub<br/>orbit-hub /mcp
   participant D as Database<br/>extension_switches
   participant H as Tool handlers<br/>core · extensions
   C->>G: JSON-RPC 2.0 request<br/>POST /mcp
   %%> Request:
   %%> - `initialize`, `tools/list`, `tools/call`, or a notification (no `id` -> `202 Accepted`)
-  %%> - requires a WireGuard node identity and access to the Gateway
+  %%> - requires a WireGuard node identity and access to the Hub
   Note over G: Check node identity, access, and JSON<br/>403 · 400 -32700 · 202
   %%> Checks:
   %%> - an unknown peer or a peer without access receives `403`

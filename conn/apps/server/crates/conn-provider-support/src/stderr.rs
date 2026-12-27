@@ -1,4 +1,4 @@
-//! The line of a provider's stderr tail that says what failed (`stderrExcerpt` in T3's
+//! The line of a provider's stderr tail that says what failed (`stderrExcerpt` in upstream's
 //! `effect-codex-app-server` `_internal/stdio.ts`).
 
 /// `stripVTControlCharacters`: ANSI escape sequences (7-bit and C1).
@@ -159,9 +159,9 @@ pub fn excerpt(tail: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// T3's own cases for `stderrExcerpt` (`effect-codex-app-server` `_internal/stdio.test.ts`).
+    /// Upstream's own cases for `stderrExcerpt` (`effect-codex-app-server` `_internal/stdio.test.ts`).
     #[test]
-    fn stderr_excerpts_match_t3() {
+    fn stderr_excerpts_match_upstream() {
         let cases: [(&str, &str, String); 15] = [
             (
                 "node launcher",

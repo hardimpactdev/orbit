@@ -56,7 +56,7 @@ const HOST_PORTS: [u16; 2] = [
 ];
 
 /// The next free port of `ports` after `last`, the one the node reserved last, wrapping at the end; `None` when every
-/// port is taken (Orbit's T3 port: "the next free port after the Node's last one, wrapping").
+/// port is taken (Orbit's upstream port: "the next free port after the Node's last one, wrapping").
 pub fn next_port(ports: (u16, u16), used: &[u16], last: Option<u16>) -> Option<u16> {
     let (first, end) = ports;
     let span = u32::from(end) - u32::from(first) + 1;
@@ -366,7 +366,7 @@ pub async fn get_held(id: i64) -> Result<Option<Held>> {
         .transpose()
 }
 
-/// Records a session the Gateway is about to issue under `subject`.
+/// Records a session the Hub is about to issue under `subject`.
 pub async fn insert_issuing(
     instance_id: i64,
     consumer: &str,
@@ -448,7 +448,7 @@ pub async fn hold_operation(held: i64) -> Result<Option<String>> {
 }
 
 /// Every open session of `consumer` on Instances and host Conn Servers of `serving` turns `revoking` and loses its
-/// token, so the Gateway never hands it out again.
+/// token, so the Hub never hands it out again.
 pub async fn mark_revoking(consumer: &str, serving: &str, now: DateTime<Utc>) -> Result<()> {
     let ts_now = ts(now);
     sql(
@@ -754,7 +754,7 @@ pub struct NodeHeld {
     pub status: String,
     pub session_id: Option<String>,
     pub token: Option<String>,
-    /// `orbit-held-<32 lowercase hex>`, chosen before the Technician issues it. `None` only on a row issued over HTTP
+    /// `orbit-held-<32 lowercase hex>`, chosen before the Orbit Agent issues it. `None` only on a row issued over HTTP
     /// before subjects were recorded.
     pub subject: Option<String>,
 }

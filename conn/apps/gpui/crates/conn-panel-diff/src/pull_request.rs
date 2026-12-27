@@ -1,6 +1,6 @@
 //! Revision-bound pull request diff source.
 //!
-//! A pull request diff is read from Station with `pullRequests.diffFileContents`: the full old
+//! A pull request diff is read from Conn Server with `pullRequests.diffFileContents`: the full old
 //! and new contents of one changed file at one exact `(baseSha, headSha)` pair. It needs no
 //! thread, workspace, checkout or worktree, so it never provisions one. The contents are diffed
 //! here into the same [`DiffFile`] the local Git and turn scopes produce, so the panel's
@@ -31,9 +31,9 @@ const DIFF_TIMEOUT: Duration = Duration::from_secs(2);
 /// or its workspace.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PullRequestDiffSource {
-    /// The authorized Station environment the pull request was read from.
+    /// The authorized Conn Server environment the pull request was read from.
     pub environment_id: String,
-    /// The Station project that owns the repository.
+    /// The Conn Server project that owns the repository.
     pub project_id: String,
     /// The provider host, such as `github.com`.
     pub host: String,
@@ -116,7 +116,7 @@ impl PullRequestDiffSource {
         Ok(())
     }
 
-    /// The Station request for this file: always the caller's full revision pair, never stale.
+    /// The Conn Server request for this file: always the caller's full revision pair, never stale.
     #[must_use]
     pub fn input(&self) -> PullRequestDiffFileContentsInput {
         PullRequestDiffFileContentsInput {
@@ -273,7 +273,7 @@ pub enum PullRequestDiffError {
     RevisionChanged(String),
     /// The file is no longer part of the pull request.
     FileNotFound(String),
-    /// The provider's contents are binary, or over Station's expansion limit.
+    /// The provider's contents are binary, or over Conn Server's expansion limit.
     Unreadable(String),
     Failed(String),
 }
@@ -291,7 +291,7 @@ impl fmt::Display for PullRequestDiffError {
 }
 
 impl PullRequestDiffError {
-    /// Maps a Station failure (`PullRequestsActivityError`) or transport error.
+    /// Maps a Conn Server failure (`PullRequestsActivityError`) or transport error.
     #[must_use]
     pub fn from_client(error: &ClientError) -> Self {
         let ClientError::Rpc(exit) = error else {
@@ -362,9 +362,9 @@ impl fmt::Debug for PullRequestContentsLoader {
 }
 
 impl PullRequestContentsLoader {
-    /// Reads from the authorized environment's Station connection.
+    /// Reads from the authorized environment's Conn Server connection.
     #[must_use]
-    pub fn station(connection: Connection) -> Self {
+    pub fn conn_server(connection: Connection) -> Self {
         Self::new(move |input| {
             let connection = connection.clone();
             Box::pin(async move {
@@ -533,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn station_failures_map_to_reader_facing_errors() {
+    fn conn_server_failures_map_to_reader_facing_errors() {
         let map = |value| {
             PullRequestDiffError::from_client(&ClientError::Rpc(
                 json!([{"_tag":"Fail","error":value}]),

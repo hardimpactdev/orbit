@@ -6,7 +6,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=reads tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP<br/>Conn Desktop · iOS · Panel
-  participant G as Gateway<br/>orbit-gateway
+  participant G as Hub<br/>orbit-hub
   participant D as Database<br/>github_app_oauth · github_user_tokens · github_personal_tokens · github_node_grants
   C->>G: Inspect GitHub viewer & write readiness<br/>GET /api/v1/github/oauth/status
   G->>D: Read OAuth config, connected viewer, personal auth flag & caller node write grant

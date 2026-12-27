@@ -33,7 +33,7 @@ export const IPHONE_UNSUPPORTED_MESSAGE = "This Conn panel cannot open native co
 
 /** The pull request and comparison the panel shows. Nothing here is guessed. */
 export interface PullRequestCodeIdentity {
-  /** The Station project that owns the repository (`PullRequestRef.projectId`). */
+  /** The Conn Server project that owns the repository (`PullRequestRef.projectId`). */
   projectId: string;
   /** Provider host, such as `github.com`. */
   host: string | null;
@@ -288,7 +288,7 @@ export function macOpenPullRequestCode(
 /**
  * The iPhone `openPullRequestCode` message, or `null` when a field the strict
  * `PullRequestCodeHandoff` parser needs is missing or invalid. `oldPath` is sent only for a
- * rename. The iPhone panel has no Station environment in its context, so none is named.
+ * rename. The iPhone panel has no Conn Server environment in its context, so none is named.
  */
 export function iphoneOpenPullRequestCode(
   identity: PullRequestCodeIdentity,

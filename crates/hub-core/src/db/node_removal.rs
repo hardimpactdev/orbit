@@ -57,7 +57,7 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
     {
         return Ok(Some(refusal(
             "node.hub_removal_forbidden",
-            "The gateway Node cannot be removed.",
+            "The Hub Node cannot be removed.",
         )));
     }
     if owns(
