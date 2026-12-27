@@ -5,6 +5,8 @@
 //! Instance wakes it on its node without the Hub, which only records the agent's notice
 //! ([`crate::power_notices`]). Both actions are safe to repeat: the agent holds one lock per Instance.
 
+use std::time::Instant;
+
 use chrono::Utc;
 use orbit_proto::{PowerState, action};
 use serde_json::{Map, Value, json};
@@ -309,13 +311,47 @@ pub fn frozen_input(id: i64) -> Value {
     json!({"instance_id": id, "freeze_only": true})
 }
 
+/// Keep the RPC boundary visible even when the agent or the follow-up work fails.
+struct PowerTiming<'a> {
+    instance_id: i64,
+    kind: &'a str,
+    started: Instant,
+    sent: Instant,
+    received: Instant,
+}
+
+impl Drop for PowerTiming<'_> {
+    fn drop(&mut self) {
+        let now = Instant::now();
+        tracing::info!(
+            instance_id = self.instance_id,
+            kind = self.kind,
+            prep_ms = (self.sent - self.started).as_millis(),
+            agent_rpc_ms = (self.received - self.sent).as_millis(),
+            post_agent_ms = (now - self.received).as_millis(),
+            total_ms = (now - self.started).as_millis(),
+            "instance power operation"
+        );
+    }
+}
+
 async fn sleep_with(state: AppState, id: i64, kind: &str) -> JobResult {
+    let started = Instant::now();
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         return finish_sleep_rollback(&state, id, &rollback).await;
     }
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
-    let res = send_step(&state, &i.node, kind, "sleep", sleep_params(&i)).await;
+    let params = sleep_params(&i);
+    let sent = Instant::now();
+    let res = send_step(&state, &i.node, kind, "sleep", params).await;
+    let _timing = PowerTiming {
+        instance_id: id,
+        kind,
+        started,
+        sent,
+        received: Instant::now(),
+    };
     match res {
         Ok(out) => {
             idb::set_power(id, power::ASLEEP, Utc::now())
@@ -380,6 +416,7 @@ async fn sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> JobResul
 /// task step that talks to the Instance's Conn Server next, the wake also waits until that server answers
 /// (`conn.unready` when it does not). The Hub records it awake after pending Conn revocations have completed.
 pub async fn wake(state: AppState, id: i64, conn: bool) -> JobResult {
+    let started = Instant::now();
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
     let mut params = wake_params(
@@ -392,7 +429,16 @@ pub async fn wake(state: AppState, id: i64, conn: bool) -> JobResult {
     if conn {
         params["conn"] = json!(true);
     }
-    let out = send_action(&state, &i.node, action::INSTANCE_WAKE, params).await?;
+    let sent = Instant::now();
+    let out = send_action(&state, &i.node, action::INSTANCE_WAKE, params).await;
+    let _timing = PowerTiming {
+        instance_id: id,
+        kind: action::INSTANCE_WAKE,
+        started,
+        sent,
+        received: Instant::now(),
+    };
+    let out = out?;
     record_awake(&state, &i).await?;
     Ok(json!({"instance_id": id, "power": power::AWAKE, "wake": out}))
 }
