@@ -9,6 +9,7 @@
 //!
 //! Orders and calls can hold passwords. Nothing here logs one, or puts one into an error.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -38,6 +39,8 @@ const NO_RESPONDERS_MAX_BACKOFF: Duration = Duration::from_secs(2);
 pub struct Bus {
     /// The connection; none before the Hub knows where the bus is. A bus that moves replaces it.
     client: RwLock<Option<(Client, Endpoint)>>,
+    /// The Hub stops and left the bus for good.
+    closed: AtomicBool,
     follows: Follows,
     /// Tests: the agent that takes every order and call in place of the bus.
     #[cfg(any(test, feature = "test-fixtures"))]
@@ -137,8 +140,10 @@ impl Bus {
             .clone()
     }
 
-    /// Leaves the bus, so that its nodes learn now that the Hub is away, and another Hub takes over cleanly.
+    /// Leaves the bus, so that its nodes learn now that the Hub is away, and another Hub takes over cleanly. A call fails at
+    /// once from now on: whoever still waits for one holds up the Hub's stop. The next Hub goes on with the orders.
     pub async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         let client = self
             .client
             .write()
@@ -152,6 +157,9 @@ impl Bus {
     async fn ask(&self, subject: &str, payload: Bytes, limit: Duration) -> Result<Bytes, Error> {
         match self.client() {
             Some(client) => client.call(subject, payload, limit).await,
+            None if self.closed.load(Ordering::Acquire) => {
+                Err(Refusal::new(code::SHUTDOWN, "the Hub stops").into())
+            }
             None => Err(Refusal::new(code::NO_SERVICE, "the Hub has no bus yet").into()),
         }
     }
@@ -1018,5 +1026,41 @@ pub mod fake {
                 Some(result)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call waits for a node that is away for a moment. Once the Hub stops, nobody is coming back: whoever waited for the
+    /// whole budget then would hold up the stop as long.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_of_a_hub_that_stops_ends_at_once() {
+        let bus = Bus::new();
+        let long = Duration::from_secs(60);
+        let call = async || {
+            let start = tokio::time::Instant::now();
+            let call = rpc::RunningOrders {};
+            let answer = bus.call_answer_retrying("beast", &call, long, NO_RESPONDERS_RETRY_BUDGET);
+            (answer.await.map(drop), start.elapsed())
+        };
+        let (away, waited) = call().await;
+        assert!(
+            matches!(away, Err(rpc::CallError::NoResponders)),
+            "{away:?}"
+        );
+        assert_eq!(waited, NO_RESPONDERS_RETRY_BUDGET);
+
+        bus.close().await;
+        let (stopped, waited) = call().await;
+        assert!(
+            matches!(stopped, Err(rpc::CallError::Failed(_))),
+            "{stopped:?}"
+        );
+        assert_eq!(waited, Duration::ZERO);
+        // The answer to an order may still come: the next Hub asks for it.
+        let ended = bus.ask("node.beast.order", Bytes::new(), long).await;
+        assert!(comes_back(&ended.unwrap_err()));
     }
 }
