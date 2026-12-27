@@ -885,7 +885,27 @@ fn wake_container_with_ready(
                 if let Some(ip) = wake.pin {
                     super::pin_address(&project, &name, ip)?;
                 }
-                start_container(&project, &name, None)?;
+                if project == super::nested_project(&ctx.roles) {
+                    // A standalone wake has no fleet order. Use the actual attached disk.
+                    let present = super::incus::read(&project, &name)?;
+                    let pool = present
+                        .as_ref()
+                        .and_then(|c| c.expanded_devices.get(orbit_proto::nested_fleet::DEVICE))
+                        .and_then(|disk| disk.get("pool"));
+                    let stopped = present.as_ref().is_some_and(|c| c.status != "Running");
+                    super::nested::unshift_start(
+                        &project,
+                        &name,
+                        None,
+                        stopped,
+                        pool.map(String::as_str),
+                    )?;
+                    let boot = std::time::Instant::now();
+                    wait_systemd(&project, &name)?;
+                    tracing::info!(container = %name, systemd_ms = boot.elapsed().as_millis(), "boot ready");
+                } else {
+                    start_container(&project, &name, None)?;
+                }
                 if wake.probe != WebProbe::NotConfigured && wake.pin.is_none() {
                     address(&project, &name)?;
                 }

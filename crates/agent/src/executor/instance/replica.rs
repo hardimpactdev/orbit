@@ -5,14 +5,14 @@ use super::{
     copy::{self, Stopped},
     incus::{self, incus_error},
     instances,
-    nested::FeatureMemory,
+    nested::{FeatureMemory, pool_driver, zfs_volume_lock},
 };
 mod inner;
 mod relay;
 mod root;
 use crate::executor::instance_lock::{self, Guard};
 use inner::{Side, Stage};
-use orbit_incus::{Local, PoolQuery, State, VolumeRequest};
+use orbit_incus::{Local, State, VolumeRequest};
 use orbit_proto::{
     ActionError, nested_fleet,
     replica::{
@@ -224,13 +224,7 @@ impl Store {
     }
 
     fn driver(&self) -> Result<String, ActionError> {
-        Ok(orbit_incus::pool_read(&PoolQuery {
-            pool: self.pool.clone(),
-            timeout_ms: 30_000,
-            socket: self.socket.clone(),
-        })
-        .map_err(incus_error)?
-        .driver)
+        Ok(pool_driver(&self.pool, self.socket.as_deref()).map_err(incus_error)?)
     }
 
     fn capacity(&self, ctx: &Context, p: &Plan) -> Result<(), ActionError> {
@@ -313,7 +307,8 @@ impl Store {
     fn stage_inner(&self, p: &Plan, hold: Guard, part: Part) -> Result<(), ActionError> {
         let fleet = p.nested.as_ref().ok_or_else(invalid)?;
         let name = replica::volume(p.generation);
-        let mut config = super::nested::volume_config(&self.driver()?, fleet)?;
+        let driver = self.driver()?;
+        let mut config = super::nested::volume_config(&driver, fleet)?;
         config.insert(MARK.into(), p.generation.to_string());
         let snapshot = format!("{}/{}", nested_fleet::volume(p.instance_id), p.snapshot);
         let body = json!({"name":name, "type":"custom","content_type":"filesystem","config":config,
@@ -322,9 +317,11 @@ impl Store {
             "/1.0/storage-pools/{}/volumes/custom?project={}",
             self.pool, self.project
         );
-        self.local
-            .change("POST", &path, Some(&body), None, deadline(1800))
-            .map_err(incus_error)?;
+        zfs_volume_lock(&driver, &self.pool, "stage_inner", || {
+            self.local
+                .change("POST", &path, Some(&body), None, deadline(1800))
+        })
+        .map_err(incus_error)?;
         self.volume_owned(p, &name)?;
         if part == Part::Container {
             drop(hold);
@@ -422,9 +419,14 @@ impl Store {
 
     fn pull(&self, ctx: &Context, p: &Plan, part: Part, offer: Offer) -> Result<(), ActionError> {
         let ticket = Ticket::open(ctx, &offer)?;
-        let (url, body) = self.pull_request(p, part, &ticket, &offer.operation, &self.driver()?)?;
+        let driver = self.driver()?;
+        let (url, body) = self.pull_request(p, part, &ticket, &offer.operation, &driver)?;
         route(p.source_ip, p.destination_ip)?;
-        self.receive(&ticket, &url, &body, deadline(7000))
+        let receive = || self.receive(&ticket, &url, &body, deadline(7000));
+        match part {
+            Part::Inner => zfs_volume_lock(&driver, &self.pool, "pull_inner", receive),
+            Part::Container => receive(),
+        }
     }
 
     fn receive(
@@ -659,7 +661,7 @@ impl Store {
                 .map_err(incus_error)?;
         }
         if volume {
-            orbit_incus::volume_ensure(&VolumeRequest {
+            let request = VolumeRequest {
                 project: self.project.clone(),
                 pool: self.pool.clone(),
                 name: v,
@@ -668,6 +670,9 @@ impl Store {
                 with_snapshots: true,
                 socket: self.socket.clone(),
                 ..Default::default()
+            };
+            zfs_volume_lock(&self.driver()?, &self.pool, "remove_generation", || {
+                orbit_incus::volume_ensure(&request)
             })
             .map_err(incus_error)?;
         }
