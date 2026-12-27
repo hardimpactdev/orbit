@@ -35,6 +35,7 @@ use install::{LAYOUTS, Layout};
 pub(crate) use install::{Version, is_hex, release_id};
 
 pub use orbit_hub_core::operations::kinds::HUB_RELEASE as KIND;
+use orbit_hub_core::release_assets::HUB_DOWNLOAD_UNAVAILABLE;
 pub(crate) const FAILED: &str = "hub.release_failed";
 pub(crate) const SWAP_ARG: &str = swap::ARG;
 pub(crate) use swap::{main as run_helper, running_unit, serving_unit, systemctl};
@@ -304,6 +305,14 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
     Ok(plan)
 }
 
+/// A download that broke off says nothing about the build, unlike a wrong checksum or any other preparation failure.
+fn prepare_error(err: &anyhow::Error) -> &'static str {
+    match err.downcast_ref() {
+        Some(crate::github::GitHubError::Unavailable) => HUB_DOWNLOAD_UNAVAILABLE,
+        _ => "hub.release_prepare_failed",
+    }
+}
+
 async fn release(service: &Service, api: &str, rec: &records::Record) -> ResultRecord {
     let settings = &service.settings;
     let plan = match swap::resume(rec, settings.layout) {
@@ -311,7 +320,7 @@ async fn release(service: &Service, api: &str, rec: &records::Record) -> ResultR
         Ok(None) => match prepare(service, api, rec).await {
             Ok(plan) => plan,
             Err(err) => {
-                return ResultRecord::failed("hub.release_prepare_failed", format!("{err:#}"));
+                return ResultRecord::failed(prepare_error(&err), format!("{err:#}"));
             }
         },
         Err(err) => {

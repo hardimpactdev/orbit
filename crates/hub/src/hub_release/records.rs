@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::db::{self, Result};
 
-use super::{KIND, Outcome, ResultRecord, automation};
+use super::{HUB_DOWNLOAD_UNAVAILABLE, KIND, Outcome, ResultRecord, automation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +40,14 @@ pub(crate) struct Record {
     pub message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Record {
+    /// The release ended before the switch because its binary could not be downloaded ([`HUB_DOWNLOAD_UNAVAILABLE`]).
+    pub(super) fn download_unavailable(&self) -> bool {
+        self.outcome == Outcome::Failed
+            && self.error_code.as_deref() == Some(HUB_DOWNLOAD_UNAVAILABLE)
+    }
 }
 
 const SELECT: &str = "SELECT id, operation_id, sha, trigger, previous, restore_from, outcome,
@@ -137,11 +145,13 @@ pub(super) async fn unfinished() -> Result<Option<Record>> {
         .transpose()
 }
 
+/// The commits whose last release failed. One that was only not downloaded stays a candidate.
 pub(super) async fn failed_commits() -> Result<HashSet<String>> {
     db::sql(
         "SELECT sha FROM hub_releases WHERE id IN (SELECT MAX(id) FROM hub_releases GROUP BY sha)
-        AND outcome IN ('failed', 'switched_back')",
+        AND outcome IN ('failed', 'switched_back') AND error_code IS NOT ?1",
     )?
+    .bind(HUB_DOWNLOAD_UNAVAILABLE)
     .select()
     .await?
     .iter()
@@ -156,6 +166,30 @@ pub(crate) async fn list() -> Result<Vec<Record>> {
         .iter()
         .map(row)
         .collect()
+}
+
+/// How many of the newest releases in a row could not download their binary, counted up to `limit`, and when the last
+/// one ended.
+///
+/// The count goes on across commits on purpose. A broken download says something about GitHub or the network, not about
+/// the commit, so a newer commit would meet the same outage: with a count of its own, every merge during an outage would
+/// start another round of downloads at once. Any release that got its binary ends the count, whatever became of it.
+pub(super) async fn unavailable_downloads(limit: usize) -> Result<Option<(usize, DateTime<Utc>)>> {
+    let newest = sql(format!("{SELECT} ORDER BY id DESC LIMIT ?1"))?
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .select()
+        .await?
+        .iter()
+        .map(row)
+        .collect::<Result<Vec<_>>>()?;
+    let count = newest
+        .iter()
+        .take_while(|record| record.download_unavailable())
+        .count();
+    Ok(newest
+        .first()
+        .filter(|_| count > 0)
+        .map(|record| (count, record.updated_at)))
 }
 
 pub(crate) async fn by_id(id: i64) -> Result<Option<Record>> {

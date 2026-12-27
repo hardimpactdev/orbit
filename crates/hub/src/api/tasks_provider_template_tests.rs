@@ -749,6 +749,62 @@ async fn provider_template_the_mac_refuses_to_clone_requeues_the_task(app: Appli
     created(&s, 2).await;
 }
 
+/// A queued refresh does not hold a Hub release back. Its turn comes while the release downloads or activates: it stays
+/// queued, and goes on once the release settled.
+#[laravel::test(app = template_app)]
+async fn provider_template_takes_no_turn_during_a_hub_release(app: Application) {
+    use crate::hub_release::{self, Outcome, ResultRecord, records};
+    let (s, project) = setup(&app).await;
+    let [busy, earlier] = [
+        todo(&s, project, json!({})).await,
+        todo(&s, project, json!({})).await,
+    ];
+    running(&s, &busy, 901).await;
+    begin(&app, &s, &earlier).await;
+    let id = refresh(&s, "mac-base").await;
+    let (mut release, _) = records::admit(
+        MAC,
+        records::Admission {
+            commit: &"b".repeat(40),
+            previous: &"a".repeat(40),
+            trigger: records::Trigger::Auto,
+            restore_from: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Nothing else is ahead of it any more, and the Mac reports again and again.
+    cancel(&app, &s, &earlier).await;
+    for outcome in ["queued", "running"] {
+        db::sql("UPDATE hub_releases SET outcome = ?1")
+            .unwrap()
+            .bind(outcome)
+            .update()
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            report_templates(&s, &["mac-base"]).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert_eq!(status(&id).await, "queued", "during a {outcome} release");
+        }
+    }
+    assert!(!db::has_running_node_operation(MAC).await.unwrap());
+
+    // The release settles and its Operation lets go, as when its job ends.
+    let settled = ResultRecord {
+        outcome: Outcome::Verified,
+        error_code: None,
+        message: None,
+        snapshot: None,
+    };
+    hub_release::finish_hub_release(&mut release, Ok(json!(settled)))
+        .await
+        .unwrap();
+    s.locks.release(release.id);
+    held(&id).await;
+}
+
 /// The Hub is upgraded or rolled back during the wait. The refresh keeps its place and installs what the new Hub
 /// approves, whether the earlier one recorded another approved set or, from before there was one, a recipe digest.
 #[test]

@@ -34,7 +34,7 @@ const FINISH: &str = "tasks.main_repair_finish";
 const CHECK_APP: &str = "github-actions";
 /// Checks that summarize other jobs rather than run one of their own: Orbit CI's planner, verdicts and gates
 /// (`.github/workflows/`), each as its job names it. A job of a reusable workflow reports as `<caller> / <job>`.
-const AGGREGATES: [&str; 11] = [
+const AGGREGATES: [&str; 13] = [
     "Required checks",
     "Checks verdict",
     "checks-verdict",
@@ -46,6 +46,8 @@ const AGGREGATES: [&str; 11] = [
     "Require protected checks",
     "Main deploy ready",
     "Deployment gate inactive",
+    "Linux deploy ready",
+    "Linux deployment gate inactive",
 ];
 /// The whole-workflow verdicts of Orbit CI: each finishes only once every job of the run did. A planner or a reusable
 /// workflow's own gate finishes while other jobs still run, so it never settles a check that did not run.
@@ -608,6 +610,7 @@ mod tests {
             "Conn checks",
             "Require protected checks",
             "Main deploy ready",
+            "Linux deploy ready",
             "Conn panels, API, contracts and docs / Conn checks",
             "Conn core and GPUI / Conn for Mac checks",
             "Conn iOS / Conn iOS checks",

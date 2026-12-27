@@ -12,6 +12,9 @@ pub const DOWNLOAD_ROUTE: &str = "/hub/agent-assets/{commit}/download";
 /// Error code returned when a verified retained signed Darwin agent asset is not ready
 /// (missing, not retained, or failed integrity verification).
 pub const DARWIN_ASSET_NOT_READY: &str = "hub.agent_asset_not_ready";
+/// Error code of a `hub.release` whose binary GitHub or the network would not deliver. Nothing was switched and the
+/// build itself was not judged, so automation tries again instead of pausing.
+pub const HUB_DOWNLOAD_UNAVAILABLE: &str = "hub.release_download_unavailable";
 /// Release `source` path for a signed `Orbit Agent.app` `.zip` archive delivered to macOS nodes.
 pub const DARWIN_APP_BUNDLE_SOURCE: &str = "Orbit Agent.app/Contents/MacOS/orbit-agent";
 const PATH: &str = "/api/v1/hub/agent-assets/";

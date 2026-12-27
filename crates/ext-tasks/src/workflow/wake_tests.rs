@@ -283,6 +283,8 @@ pub(crate) struct Fake {
     pub(crate) ancestry_reads: std::sync::atomic::AtomicUsize,
     /// The Projects on the Hub's release repository.
     pub(super) release_projects: Mutex<Vec<i64>>,
+    /// The commits whose needs the fleet does not run yet: `hub_release_rolled_out` answers `false` for them.
+    pub(super) not_rolled_out: Mutex<std::collections::HashSet<String>>,
     /// What `recent_settled_deployments` answers.
     pub(super) settled_deployments: Mutex<Vec<orbit_extension::DeploymentSettled>>,
 }
@@ -749,6 +751,15 @@ impl Host for Fake {
     fn hub_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
         let projects = self.release_projects.lock().unwrap().clone();
         Box::pin(async move { Ok(projects) })
+    }
+
+    fn hub_release_rolled_out<'a>(
+        &'a self,
+        _project: i64,
+        commit: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        let waits = self.not_rolled_out.lock().unwrap().contains(commit);
+        Box::pin(async move { Ok(!waits) })
     }
 
     fn recent_settled_deployments(

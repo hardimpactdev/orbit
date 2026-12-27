@@ -414,6 +414,39 @@ impl Resources for HubResources {
         })
     }
 
+    fn hub_release_rolled_out<'a>(
+        &'a self,
+        project: i64,
+        commit: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let release = crate::hub_release::service().await.map_err(db_error)?;
+            let needs = tokio::time::timeout(
+                crate::github::release::CHECK_TIMEOUT,
+                release.source.needs(&self.state.github_api, commit),
+            )
+            .await
+            .unwrap_or(Err(crate::github::GitHubError::Unavailable))
+            .unwrap_or_else(|error| {
+                tracing::debug!(%error, commit, "could not read what a merge needs deployed");
+                None
+            });
+            let awaited = crate::hub_release::automation::awaited_rollouts(needs)
+                .await
+                .map_err(db_error)?;
+            let Some(awaited) = awaited else {
+                return Ok(false);
+            };
+            for rollout in &awaited {
+                if self.commit_is_ancestor(project, commit, rollout).await? != Some(true) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+    }
+
     fn github_runner_registration<'a>(
         &'a self,
         repository: &'a str,

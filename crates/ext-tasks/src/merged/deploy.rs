@@ -12,6 +12,16 @@
 //! - `rolled_back` from `B` to `T`: each merged task whose commit `B` contains and `T` does not clears `deployed_at`
 //!   and records `deploy_outcome = rolled_back` with `deploy_commit = B`. A later verified release verifies it again.
 //!
+//! A Hub release verifies a merge only once everything the merge changed is live. The new Hub serves before the fleet
+//! takes the new Agent, so a merge that needs an Agent, alone or beside a Hub change, waits for the fleet converge that
+//! covers it ([`Host::hub_release_rolled_out`]). A merge that changed a shipped runtime the Hub does not deploy, such as
+//! the Conn Server or an Apple app, alone or beside a Hub or Agent, is never recorded as deployed, and neither is one
+//! whose needs cannot be read. This holds for a release that settles, for its replay, and for the reports below.
+//!
+//! The Hub reports its serving release as verified again when the fleet converged, and at a later main commit `V` once
+//! main's checks passed there and no push up to `V` needs another Hub. Agent merges are recorded through the first,
+//! merges that changed no shipped runtime, such as docs or tests, through the second, with `deploy_commit = V`.
+//!
 //! A compare GitHub could not answer changes nothing. A Project on the Hub's release repository (Orbit itself)
 //! deploys through `hub.release`, so only Hub releases verify its tasks, never its default Instance; every
 //! other Project follows its production Instance, or its default when it has none. A task merged before
@@ -170,6 +180,25 @@ impl Compare<'_> {
         answer
     }
 
+    /// Whether nothing `commit` needs besides the released commit itself is still to come. Only a Hub release leaves
+    /// something behind: the fleet's Agents.
+    async fn rolled_out(&self, event: &DeploymentSettled, commit: &str) -> bool {
+        if event.source != DeploymentSource::HubRelease {
+            return true;
+        }
+        match self.host.hub_release_rolled_out(self.project, commit).await {
+            Ok(rolled_out) => rolled_out,
+            Err(error) => {
+                tracing::warn!(
+                    project = self.project,
+                    code = error.code,
+                    "Could not tell whether the fleet runs a merged commit"
+                );
+                false
+            }
+        }
+    }
+
     /// `commit` is known not to be in `baseline`, or there was no baseline (a first release).
     async fn not_in(&mut self, commit: &str, baseline: Option<&str>) -> bool {
         match baseline {
@@ -208,7 +237,11 @@ async fn apply_to(
         for task in tasks {
             match (event.outcome, target, displaced) {
                 (DeploymentOutcome::Verified, Some(target), _) => {
-                    if compare.contains(&task.commit, target).await == Some(true) {
+                    // First what the Hub mostly knows already: merges that need another runtime stay here for good, and
+                    // must not cost a compare each time.
+                    if compare.rolled_out(event, &task.commit).await
+                        && compare.contains(&task.commit, target).await == Some(true)
+                    {
                         record(task.id, Record::Verified, event, target).await?;
                     }
                 }

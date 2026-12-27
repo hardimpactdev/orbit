@@ -22,6 +22,8 @@ KEYED_LOOKUPS = 5
 # first. A Hub build from before its rename has only its orbit-gateway pair.
 BINARIES = {"orbit-hub": ("orbit-hub", "orbit-gateway"), "orbit-agent": ("orbit-agent",)}
 SUPPLEMENT_BINARIES = {**BINARIES, "orbit-dns": ("orbit-dns",)}
+# The archive suffixes each binary's asset may carry, preferred first. A bare name is the binary itself.
+SUFFIXES = {"orbit-hub": (".tar.gz", ""), "orbit-agent": (".tar.gz",), "orbit-dns": ("",)}
 
 
 def released(tokens, binaries):
@@ -169,9 +171,9 @@ def missing_pairs(chain, assets, deadline, binaries=BINARIES):
     sizes = {a["name"]: a["size"] for a in assets if a["state"] == "uploaded"}
     missing = {}
     for binary in binaries:
-        suffix = ".tar.gz" if binary == "orbit-agent" else ""
         for index, sha in enumerate(chain):
-            names = [f"{name}-{sha}-linux-x86_64{suffix}" for name in SUPPLEMENT_BINARIES[binary]]
+            names = [f"{name}-{sha}-linux-x86_64{suffix}"
+                     for name in SUPPLEMENT_BINARIES[binary] for suffix in SUFFIXES[binary]]
             if any(0 < sizes.get(name, 0) <= 256 * 1024 * 1024
                    and 0 < sizes.get(name + ".sha256", 0) <= 512 for name in names):
                 # The runtime stops at the newest complete pair, even on a revert.
@@ -187,7 +189,10 @@ def missing_pairs(chain, assets, deadline, binaries=BINARIES):
 
 def supplement_plan(chain, assets, plan_releases, plan_packages,
                     hub_changed, agent_changed, dns_changed, deadline):
-    """Supplement an unpromoted main push plan with any builds-main binary that is missing or stale."""
+    """Supplement an unpromoted main push plan with any builds-main binary that is missing or stale.
+
+    Only a published pair counts. An earlier push that is still building may yet fail, and then nothing would build its
+    binary for this commit."""
     missing = missing_pairs(chain, assets, deadline, binaries=SUPPLEMENT_BINARIES)
     selected = set(plan_releases) | set(missing)
     ordered = [b for b in SUPPLEMENT_BINARIES if b in selected]

@@ -275,6 +275,14 @@ async fn admit(
         if matches!(&request, Request::Deploy(commit) if *commit == current.commit) {
             return Err(already_current());
         }
+        // The release would restart the Hub under the converge. The last guard runs in the admission's transaction, as
+        // the converge's own check for an open release does, so one of the two always sees the other.
+        if release::automation::open_converge().await?.is_some() {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                "A node converge is in progress. Release again once it ended.",
+            ));
+        }
         Ok((current, serving))
     };
     // Never hold the write transaction over GitHub I/O. Repeat the guards at admission.
@@ -528,6 +536,88 @@ mod tests {
             .assert_json_path("data.pause.record", record.id);
     }
 
+    /// The compressed Hub wins over the bare one, GitHub's first failure to serve it is retried, and the release gets
+    /// the unpacked binary with that binary's own digest.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_compressed_hub_downloads_after_a_broken_first_attempt(app: laravel::Application) {
+        use axum::{
+            Router,
+            routing::{get, post},
+        };
+        use orbit_hub_test_support::github::{TEST_KEY, store_app};
+        use sha2::Digest as _;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let mut packed = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(9);
+        header.set_mode(0o755);
+        packed
+            .append_data(&mut header, "orbit-hub", &b"hub bytes"[..])
+            .unwrap();
+        let packed = packed.into_inner().unwrap().finish().unwrap();
+        let checksum = format!(
+            "{:x}  orbit-hub-{SHA}-linux-x86_64.tar.gz\n",
+            sha2::Sha256::digest(&packed)
+        );
+        let bare = format!("orbit-hub-{SHA}-linux-x86_64");
+        let assets = json!([
+            {"id": 1, "name": bare, "size": 3, "state": "uploaded"},
+            {"id": 2, "name": format!("{bare}.sha256"), "size": 140, "state": "uploaded"},
+            {"id": 3, "name": format!("{bare}.tar.gz"), "size": packed.len(), "state": "uploaded"},
+            {"id": 4, "name": format!("{bare}.tar.gz.sha256"), "size": checksum.len(), "state": "uploaded"},
+        ]);
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&downloads);
+        let repository = "/repos/hardimpactdev/orbit";
+        let routes = Router::new()
+            .route(&format!("{repository}/installation"), get(async || Json(json!({"id": 5}))))
+            .route("/app/installations/5/access_tokens", post(async || Json(json!({
+                "token": "fixture",
+                "permissions": {"contents": "read"},
+                "expires_at": (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339()
+            }))))
+            .route(&format!("{repository}/releases/tags/builds-main"), get(async || Json(json!({"id": 1}))))
+            .route(&format!("{repository}/releases/1/assets"), get(async move || Json(assets)))
+            .route(&format!("{repository}/releases/assets/3"), get(async move || {
+                if served.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err(StatusCode::BAD_GATEWAY)
+                } else {
+                    Ok(packed)
+                }
+            }))
+            .route(&format!("{repository}/releases/assets/4"), get(async move || checksum));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        store_app(TEST_KEY).await;
+        let release = app.resolve::<release::Service>().await;
+        let directory = tempfile::tempdir().unwrap();
+        let hub = release
+            .source
+            .download(
+                &api,
+                crate::github::release::Binary::Hub,
+                SHA,
+                directory.path(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(hub.file.path()).unwrap(), b"hub bytes");
+        assert_eq!(
+            hub.sha256,
+            format!("{:x}", sha2::Sha256::digest(b"hub bytes"))
+        );
+        assert_eq!(downloads.load(Ordering::Relaxed), 2);
+    }
+
     /// The Hub serving `SHA`, deployed over `PREVIOUS` with the backup `snapshot`.
     async fn deployed(snapshot: std::path::PathBuf) {
         let (mut op, _) = crate::db::transaction(async |_| {
@@ -553,6 +643,30 @@ mod tests {
         release::finish_hub_release(&mut op, Ok(json!(verified)))
             .await
             .unwrap();
+    }
+
+    /// `refused` answers what a release admission is refused with, while a converge is queued and while it runs. Once it
+    /// ended, the caller's own admissions show that nothing is left in the way.
+    async fn under_open_converges(refused: impl AsyncFn() -> ApiError) {
+        for status in ["queued", "running"] {
+            let converge = crate::operations::record("n1", "node.converge", json!({}))
+                .await
+                .unwrap();
+            let set = async |status: &str| {
+                crate::db::sql("UPDATE operations SET status = ?2 WHERE id = ?1")
+                    .unwrap()
+                    .bind(converge.id.to_string())
+                    .bind(status)
+                    .update()
+                    .await
+                    .unwrap();
+            };
+            set(status).await;
+            let error = refused().await;
+            assert_eq!(error.status(), StatusCode::CONFLICT, "{status}");
+            assert_eq!(error.code, "operation.target_busy", "{status}");
+            set("succeeded").await;
+        }
     }
 
     fn serving_version() -> anyhow::Result<release::Version> {
@@ -616,6 +730,14 @@ mod tests {
         assert_eq!(records::list().await.unwrap().len(), 1);
 
         std::fs::create_dir(&snapshot).unwrap();
+        for (service, restore_database) in [(&current, false), (&former, true)] {
+            under_open_converges(async || {
+                let error = refused(service, id, restore_database).await;
+                assert_eq!(records::list().await.unwrap().len(), 1);
+                error
+            })
+            .await;
+        }
         for (service, restore_from) in [(&current, None), (&former, Some(snapshot))] {
             let (mut op, record) = rollback(service, id, restore_from.is_some()).await.unwrap();
             assert_eq!(op.kind, release::KIND);
@@ -671,6 +793,12 @@ mod tests {
         assert_eq!(error.code, "hub.release_already_current");
         assert!(records::list().await.unwrap().is_empty());
 
+        under_open_converges(async || {
+            let error = deploy(PREVIOUS).await.err().unwrap();
+            assert!(records::list().await.unwrap().is_empty());
+            error
+        })
+        .await;
         let (op, record) = deploy(PREVIOUS).await.unwrap();
         assert_eq!(
             op.input,

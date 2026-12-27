@@ -258,7 +258,7 @@
       "tools/ci-plan/test_plan.py": {"gateway": 1, "orbit-gateway": 1},
       "tools/ci-plan/test_release_selection.py": {"commander": 1, "commander-ios-arm64": 1, "station-linux": 2, "station-linux-build": 1},
       "tools/ci-plan/test_surfaces.py": {"gateway": 1, "station-linux": 2},
-      "tools/ci-plan/test_workflows.py": {"Commander": 2, "commander-ios-arm64": 2, "download-orbit-station": 1, "orbit-gateway": 1, "orbit-station": 4, "station": 2, "station-linux": 1},
+      "tools/ci-plan/test_workflows.py": {"Commander": 2, "commander-ios-arm64": 2, "download-orbit-station": 1, "orbit-station": 4, "station": 2, "station-linux": 1},
       "tools/main_deploy_ready.py": {"orbit-gateway": 2},
       "tools/provider-proofs/provider-audit/evidence-2026-12-25.md": {"STATION": 4},
       "tools/test_main_deploy_ready.py": {"orbit-gateway": 1}

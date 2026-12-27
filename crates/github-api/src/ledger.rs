@@ -582,8 +582,11 @@ fn parse_retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<DateTime
         .filter(|dt| *dt > now)
 }
 
+/// The longest body searched for a secondary rate limit.
+pub(crate) const SECONDARY_LIMIT_BODY: usize = 32 * 1024;
+
 fn body_indicates_secondary_limit(body: &[u8]) -> bool {
-    if body.is_empty() || body.len() > 32 * 1024 {
+    if body.is_empty() || body.len() > SECONDARY_LIMIT_BODY {
         return false;
     }
     let Ok(text) = std::str::from_utf8(body) else {

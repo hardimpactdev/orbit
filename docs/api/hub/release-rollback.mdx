@@ -27,5 +27,5 @@ curl -s -X POST "$HUB/api/v1/hub/releases/1/rollback"
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `409` | `hub.release_not_prepared` | The requested release is not the previous kept one, its requested backup is unavailable, or it cannot read the current database without `restore_database`. |
-| `409` | `operation.target_busy` or rollback conflict | Another Hub release Operation is running, or the target release cannot be rolled back to. |
+| `409` | `operation.target_busy` or rollback conflict | Another Hub release Operation is running, a node converge is queued or running, or the target release cannot be rolled back to. |
 | `422` | `validation.failed` | Invalid release identifier. |
