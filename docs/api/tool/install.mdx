@@ -98,7 +98,7 @@ Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `f
 | `422` | `tool.repository_missing` | The node has no repository with this name. |
 | `500` | `internal` | Internal database error. |
 | `502` | `hub.agent_asset_unavailable` | The Hub could not verify the retained signed `darwin-arm64` archive for a macOS `agent` Tool. |
-| `503` | `hub.agent_assets_disabled` | `ORBIT_GATEWAY_RELEASE_URL` is unconfigured while admitting a macOS `agent` Tool pin. |
+| `503` | `hub.agent_assets_disabled` | `ORBIT_HUB_RELEASE_URL` is unconfigured while admitting a macOS `agent` Tool pin. |
 
 The Operation fails with `error` set to `"<code>: <detail>"`. The code is stored on the Tool. Common codes:
 

@@ -29,17 +29,16 @@ pub mod schema_migration;
 #[doc(hidden)]
 #[path = "../database/migrations/2026_12_18_120000_dns_role_on_vpn_owner.rs"]
 pub mod dns_role_migration;
+
+#[expect(
+    clippy::duplicate_mod,
+    reason = "Laravel registers the migration in a private module; a release that gives way puts its renames back"
+)]
+#[path = "../database/migrations/2026_12_27_130000_scaleset_macos_agent_slot.rs"]
+pub mod agent_slot_migration;
+
 /// Adds the optional GitHub App webhook subscription observation.
 pub const ADD_WEBHOOK_EVENTS: &str = "ALTER TABLE github_app ADD COLUMN webhook_events TEXT";
-
-/// Fleet history kept across an explicit Hub database restore, as a database from before
-/// `2026_12_26_120000_hub_release_names` holds it. That migration names it `hub_fleet_rollout`.
-pub const CREATE_FLEET_ROLLOUT: &str = "CREATE TABLE IF NOT EXISTS gateway_fleet_rollout (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    last_rolled_out_gateway_sha TEXT,
-    last_rolled_out_agent_sha TEXT,
-    latest TEXT
-);";
 
 /// The name of the Hub's SQLite connection, the default one.
 const CONNECTION: &str = "gateway";

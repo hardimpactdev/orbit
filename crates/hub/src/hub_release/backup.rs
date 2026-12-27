@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
-use orbit_hub_core::state::DATABASE_NAMES;
+use orbit_hub_core::db::hub_names;
 use rusqlite::{Connection, OpenFlags, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -13,8 +13,7 @@ use zeroize::Zeroizing;
 use super::install::write_secret;
 use super::{Outcome, records};
 
-/// The name new snapshots use. A snapshot of a release from before the rename holds the database
-/// under the other of [`DATABASE_NAMES`], and still restores.
+/// The name of the database in a snapshot.
 pub(crate) const DATABASE: &str = "hub.db";
 const SECRETS: [(&str, &str); 2] = [("APP_KEY", "app.key"), ("ORBIT_NATS_SEED", "nats.seed")];
 
@@ -65,18 +64,23 @@ pub(crate) async fn vacuum(destination: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The one database a snapshot holds, under either name.
-pub(super) fn saved_database(source: &Path) -> Result<PathBuf> {
-    let mut found = DATABASE_NAMES
-        .iter()
-        .map(|name| source.join(name))
-        .filter(|path| path.is_file());
-    let database = found
-        .next()
-        .context("the previous release has no retained database backup")?;
+/// The database a snapshot holds. Only one with the Hub's present names restores: a release from before them is never a
+/// target, and nothing copies the live release history and rollout under other names.
+fn saved_database(source: &Path) -> Result<PathBuf> {
+    let database = source.join(DATABASE);
     ensure!(
-        found.next().is_none(),
-        "the retained backup holds more than one Hub database"
+        database.is_file(),
+        "the previous release has no retained database backup"
+    );
+    let saved = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let present: bool = saved.query_row(
+        "SELECT EXISTS (SELECT 1 FROM migrations WHERE migration = ?1)",
+        [hub_names::MIGRATION],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        present,
+        "the retained backup is from before the Hub's records were renamed"
     );
     Ok(database)
 }
@@ -167,10 +171,9 @@ fn copy_releases(staged: &Path, database: &Path) -> Result<()> {
     let mut conn = open_database(staged)?;
     conn.execute("ATTACH DATABASE ? AS live", [format!("{source}?mode=ro")])?;
     let tx = conn.transaction()?;
-    let (main, live) = (Names::of(&tx, "main")?, Names::of(&tx, "live")?);
-    replace_release_records(&tx, main, live)?;
-    copy_automation(&tx, main, live)?;
-    copy_fleet_rollout(&tx, main, live)?;
+    replace_release_records(&tx)?;
+    copy_automation(&tx)?;
+    copy_fleet_rollout(&tx)?;
     copy_webhook_events(&tx)?;
     copy_nats_user(&tx)?;
     tx.commit()?;
@@ -178,71 +181,11 @@ fn copy_releases(staged: &Path, database: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What one database calls the release records. `2026_12_26_120000_hub_release_names` renamed them, and a rollback may
-/// restore a database from before it for a Hub that knows only those names. What is copied takes the names of the
-/// restored database, whichever the live one has.
-struct Names {
-    releases: &'static str,
-    automation: &'static str,
-    rollout: &'static str,
-    rolled_out_sha: &'static str,
-    /// The Operation kind of a release, and the scope of its idempotency keys.
-    kind: &'static str,
-}
-
-const PRESENT: Names = Names {
-    releases: "hub_releases",
-    automation: "hub_release_automation",
-    rollout: "hub_fleet_rollout",
-    rolled_out_sha: "last_rolled_out_hub_sha",
-    kind: "hub.release",
-};
-
-const FORMER: Names = Names {
-    releases: "gateway_releases",
-    automation: "gateway_release_automation",
-    rollout: "gateway_fleet_rollout",
-    rolled_out_sha: "last_rolled_out_gateway_sha",
-    kind: "gateway.release",
-};
-
-/// Either [`Names::kind`], as SQL.
-const KINDS: &str = "('hub.release', 'gateway.release')";
-
-impl Names {
-    fn of(tx: &Transaction<'_>, schema: &str) -> rusqlite::Result<&'static Self> {
-        Ok(if has_table(tx, schema, PRESENT.releases)? {
-            &PRESENT
-        } else {
-            &FORMER
-        })
-    }
-
-    fn former(&self) -> bool {
-        self.kind == FORMER.kind
-    }
-}
-
-fn has_table(tx: &Transaction<'_>, schema: &str, table: &str) -> rusqlite::Result<bool> {
-    tx.query_row(
-        &format!("SELECT EXISTS (SELECT 1 FROM {schema}.sqlite_schema WHERE type = 'table' AND name = ?1)"),
-        [table],
-        |row| row.get(0),
-    )
-}
-
-fn copy_automation(tx: &Transaction<'_>, main: &Names, live: &Names) -> rusqlite::Result<()> {
-    if !has_table(tx, "live", live.automation)? {
-        return Ok(());
-    }
-    if main.former() {
-        tx.execute_batch(crate::app::schema_migration::GATEWAY_RELEASE_AUTOMATION)?;
-    }
-    tx.execute_batch(&format!(
-        "DELETE FROM main.{to};
-         INSERT INTO main.{to} (id, enabled, revision, pause, last_tick, branch_head)
-         SELECT id, enabled, revision, pause, last_tick, branch_head FROM live.{from};
-         -- As it was written. The snapshot may hold the same row under the name it had before the rename.
+fn copy_automation(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "DELETE FROM main.hub_release_automation;
+         INSERT INTO main.hub_release_automation (id, enabled, revision, pause, last_tick, branch_head)
+         SELECT id, enabled, revision, pause, last_tick, branch_head FROM live.hub_release_automation;
          INSERT INTO main.activities (
              request_id, command, method, path, status, http_status, error_code, message, caller_node,
              caller_ip, target_node, target_type, target_id, operation_id, duration_ms, exit_code, properties, created_at
@@ -250,35 +193,25 @@ fn copy_automation(tx: &Transaction<'_>, main: &Names, live: &Names) -> rusqlite
          SELECT a.request_id, a.command, a.method, a.path, a.status, a.http_status, a.error_code, a.message,
              a.caller_node, a.caller_ip, a.target_node, a.target_type, a.target_id, a.operation_id, a.duration_ms,
              a.exit_code, a.properties, a.created_at
-         FROM (SELECT *, substr(command, instr(command, ':') + 1) AS name FROM live.activities
-               WHERE command GLOB 'hub:auto-release:*' OR command GLOB 'gateway:auto-release:*') a
-         WHERE NOT EXISTS (
-             SELECT 1 FROM main.activities b
-             WHERE b.request_id = a.request_id AND b.command IN ('hub:' || a.name, 'gateway:' || a.name)
+         FROM live.activities a
+         WHERE a.command GLOB 'hub:auto-release:*' AND NOT EXISTS (
+             SELECT 1 FROM main.activities b WHERE b.request_id = a.request_id AND b.command = a.command
          )
          ORDER BY a.id;",
-        to = main.automation,
-        from = live.automation,
-    ))
+    )
 }
 
-fn copy_fleet_rollout(tx: &Transaction<'_>, main: &Names, live: &Names) -> rusqlite::Result<()> {
-    if !has_table(tx, "live", live.rollout)? {
-        return Ok(());
-    }
-    if main.former() {
-        tx.execute_batch(orbit_hub_core::app::CREATE_FLEET_ROLLOUT)?;
-    }
-    tx.execute_batch(&format!(
-        "DELETE FROM main.{to};
-         INSERT INTO main.{to} (id, {to_sha}, last_rolled_out_agent_sha, latest)
-         SELECT id, {from_sha}, last_rolled_out_agent_sha, latest FROM live.{from};
+fn copy_fleet_rollout(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "DELETE FROM main.hub_fleet_rollout;
+         INSERT INTO main.hub_fleet_rollout (id, last_rolled_out_hub_sha, last_rolled_out_agent_sha, latest)
+         SELECT id, last_rolled_out_hub_sha, last_rolled_out_agent_sha, latest FROM live.hub_fleet_rollout;
 
          INSERT INTO operations (id, node, kind, params, status, result, error, error_code, created_at, finished_at)
          SELECT id, node, kind, params, status, result, error, error_code, created_at, finished_at
          FROM live.operations
          WHERE kind = 'node.converge' AND id = (
-             SELECT json_extract(latest, '$.operation_id') FROM main.{to}
+             SELECT json_extract(latest, '$.operation_id') FROM main.hub_fleet_rollout
          )
          ON CONFLICT(id) DO UPDATE SET status = excluded.status, result = excluded.result,
              error = excluded.error, error_code = excluded.error_code, finished_at = excluded.finished_at;
@@ -286,13 +219,9 @@ fn copy_fleet_rollout(tx: &Transaction<'_>, main: &Names, live: &Names) -> rusql
          UPDATE operations SET status = 'failed', error = 'operation.interrupted_by_database_restore',
            error_code = 'operation.interrupted_by_database_restore', finished_at = NULL
          WHERE status IN ('queued', 'running') AND id = (
-             SELECT json_extract(latest, '$.operation_id') FROM main.{to}
+             SELECT json_extract(latest, '$.operation_id') FROM main.hub_fleet_rollout
          );",
-        to = main.rollout,
-        to_sha = main.rolled_out_sha,
-        from = live.rollout,
-        from_sha = live.rolled_out_sha,
-    ))
+    )
 }
 
 fn copy_webhook_events(tx: &Transaction<'_>) -> rusqlite::Result<()> {
@@ -335,39 +264,32 @@ fn copy_nats_user(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn replace_release_records(
-    tx: &Transaction<'_>,
-    main: &Names,
-    live: &Names,
-) -> rusqlite::Result<()> {
+fn replace_release_records(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     // The snapshot includes the old release job that took it. Only the live release history
     // and its idempotency keys should survive a restore. Do not replay old, in-flight jobs: each ends `failed` with
     // no `finished_at`, so the next startup puts the records it captured (a Route `removing`) back once
     // (`interrupt::release_restored`).
-    tx.execute_batch(&format!(
-        "DELETE FROM main.{to};
-         DELETE FROM operation_progress WHERE operation_id IN (SELECT id FROM operations WHERE kind IN {KINDS});
-         DELETE FROM operations WHERE kind IN {KINDS};
+    tx.execute_batch(
+        "DELETE FROM main.hub_releases;
+         DELETE FROM operation_progress WHERE operation_id IN (SELECT id FROM operations WHERE kind = 'hub.release');
+         DELETE FROM operations WHERE kind = 'hub.release';
          UPDATE operation_progress SET state = 'interrupted', updated_at = datetime('now')
            WHERE state = 'running' AND operation_id IN (SELECT id FROM operations WHERE status = 'running');
          DELETE FROM operation_steps WHERE operation IN (SELECT id FROM operations WHERE status = 'running');
          UPDATE operations SET status = 'failed', error = 'operation.interrupted_by_database_restore',
            error_code = 'operation.interrupted_by_database_restore', finished_at = NULL WHERE status IN ('queued', 'running');
          INSERT INTO operations (id, node, kind, params, status, result, error, error_code, created_at, finished_at)
-           SELECT id, node, '{kind}', params, status, result, error, error_code, created_at, finished_at
-           FROM live.operations WHERE kind IN {KINDS};
-         INSERT INTO main.{to} (
+           SELECT id, node, kind, params, status, result, error, error_code, created_at, finished_at
+           FROM live.operations WHERE kind = 'hub.release';
+         INSERT INTO main.hub_releases (
              id, operation_id, sha, trigger, previous, restore_from, outcome, snapshot, error_code, message, created_at, updated_at
            )
            SELECT id, operation_id, sha, trigger, previous, restore_from, outcome, snapshot, error_code, message, created_at, updated_at
-           FROM live.{from};
+           FROM live.hub_releases;
          INSERT INTO operation_idempotency_keys (caller, scope, key, fingerprint, secret_verifier, operation_id, created_at)
-           SELECT caller, '{kind}', key, fingerprint, secret_verifier, operation_id, created_at
-           FROM live.operation_idempotency_keys WHERE scope IN {KINDS};",
-        to = main.releases,
-        from = live.releases,
-        kind = main.kind,
-    ))
+           SELECT caller, scope, key, fingerprint, secret_verifier, operation_id, created_at
+           FROM live.operation_idempotency_keys WHERE scope = 'hub.release';",
+    )
 }
 
 /// Runs before the Hub listens. A helper of a retained release drops the original as soon as this Hub answers healthy,
@@ -552,28 +474,45 @@ mod tests {
         assert_eq!(data, [42]);
     }
 
+    /// A backup from before the Hub's records were renamed is refused while the Hub still serves, before any switch.
     #[test]
-    fn a_snapshot_restores_from_either_database_name_but_never_from_two() {
+    fn only_a_snapshot_with_the_present_names_restores() {
         let dir = tempfile::tempdir().unwrap();
-        let snapshot = dir.path().join("snapshot");
-        fs::create_dir(&snapshot).unwrap();
-        for (_, name) in SECRETS {
-            fs::write(snapshot.join(name), name).unwrap();
-        }
-        for name in DATABASE_NAMES {
-            let source = dir.path().join(format!("source-{name}"));
-            fs::create_dir(&source).unwrap();
+        let folder = |name: &str| {
+            let folder = dir.path().join(name);
+            fs::create_dir(&folder).unwrap();
             for (_, secret) in SECRETS {
-                fs::write(source.join(secret), secret).unwrap();
+                fs::write(folder.join(secret), secret).unwrap();
             }
-            assert!(check_restore(&source, &snapshot).is_err(), "no database");
-            fs::write(source.join(name), "db").unwrap();
-            check_restore(&source, &snapshot).unwrap();
-            assert_eq!(saved_database(&source).unwrap(), source.join(name));
-            for other in DATABASE_NAMES {
-                fs::write(source.join(other), "db").unwrap();
+            folder
+        };
+        let snapshot = folder("snapshot");
+        for (name, migration, refusal) in [
+            ("empty", None, Some("no retained database backup")),
+            (
+                "earlier",
+                Some("2026_12_26_120000_hub_release_names"),
+                Some("records were renamed"),
+            ),
+            ("present", Some(hub_names::MIGRATION), None),
+        ] {
+            let source = folder(name);
+            if let Some(migration) = migration {
+                Connection::open(source.join(DATABASE))
+                    .unwrap()
+                    .execute_batch(&format!(
+                        "CREATE TABLE migrations (migration TEXT);
+                         INSERT INTO migrations VALUES ('{migration}')"
+                    ))
+                    .unwrap();
             }
-            assert!(check_restore(&source, &snapshot).is_err(), "two databases");
+            let refused = check_restore(&source, &snapshot)
+                .err()
+                .map(|err| err.to_string());
+            match refusal {
+                Some(reason) => assert!(refused.unwrap().contains(reason), "{name}"),
+                None => assert_eq!(refused, None, "{name}"),
+            }
         }
     }
 
@@ -599,8 +538,6 @@ mod tests {
         .unwrap();
         drop(app);
         assert!(source.join("hub.db").is_file());
-        // A release from before the rename saved its database as `gateway.db`.
-        fs::rename(source.join(DATABASE), source.join("gateway.db")).unwrap();
 
         // Model a stopped process with committed writes still in the WAL.
         let leave_wal = |value: i64| {
@@ -783,140 +720,6 @@ mod tests {
             .query_row("SELECT n FROM sample", [], |row| row.get(0))
             .unwrap();
         assert_eq!(sample, 2);
-    }
-
-    /// A snapshot from before the release records took the Hub's names is restored for a Hub that knows only the former
-    /// ones: it finds the live release history, automation, pause and rollout under them, also in a snapshot so old that
-    /// it has no automation or rollout yet. Released again, this Hub gives all of it the present names.
-    #[tokio::test]
-    async fn a_snapshot_under_the_former_names_takes_the_live_release_state_and_upgrades_again() {
-        for older in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join(DATABASE);
-            let target = dir.path().join("backup");
-            let app = app::tool(path.to_str().unwrap(), None);
-            let operation = app
-                .scope(async || {
-                    app::migrate_to_former_names().await?;
-                    app::to_present_names().await?;
-                    let conn = open_database(&path).unwrap();
-                    conn.execute_batch(
-                        "INSERT INTO operations (id, node, kind, params, status, created_at)
-                            VALUES ('old', 'n1', 'gateway.release', '{}', 'running', '2026-12-01T00:00:00Z');
-                         INSERT INTO gateway_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
-                            VALUES ('old', printf('%.40c', '2'), 'deploy', printf('%.40c', '1'), 'running',
-                                '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
-                         INSERT INTO operation_idempotency_keys (caller, scope, key, fingerprint, operation_id, created_at)
-                            VALUES ('c', 'gateway.release', 'old-key', 'f', 'old', 't');
-                         INSERT INTO activities (request_id, command, method, path, status, properties, created_at)
-                            VALUES ('both', 'gateway:auto-release:pause', 'SYSTEM', '/p', 'succeeded', '{}', 't');",
-                    )
-                    .unwrap();
-                    snapshot_with_keys(&target, ["test app key", "test seed"])
-                        .await
-                        .unwrap();
-                    if older {
-                        open_database(&target.join(DATABASE))
-                            .unwrap()
-                            .execute_batch(
-                                "DROP TABLE gateway_release_automation; DROP TABLE gateway_fleet_rollout",
-                            )
-                            .unwrap();
-                    }
-                    // The release that snapshot was taken for starts this Hub, which settles it.
-                    app::migrate().await?;
-                    conn.execute_batch(
-                        "UPDATE hub_releases SET outcome = 'verified';
-                         UPDATE operations SET status = 'succeeded';
-                         UPDATE hub_fleet_rollout SET last_rolled_out_hub_sha = 'hub-sha', last_rolled_out_agent_sha = 'agent-sha';",
-                    )
-                    .unwrap();
-                    conn.close().unwrap();
-                    crate::hub_release::automation::change(
-                        crate::hub_release::automation::Change::Enable,
-                    )
-                    .await?;
-                    let (op, _) = records::admit(
-                        "gateway",
-                        Admission {
-                            commit: FIRST,
-                            trigger: Trigger::Rollback,
-                            previous: SECOND,
-                            restore_from: Some(target.clone()),
-                        },
-                    )
-                    .await?;
-                    laravel::db::default_connection()?.close().await;
-                    Ok::<_, laravel::Error>(op.id)
-                })
-                .await
-                .unwrap();
-            drop(app);
-
-            restore(&path, &target, operation).await.unwrap();
-            let read = |query: &str| -> Vec<String> {
-                let db = open_database(&path).unwrap();
-                let mut rows = db.prepare(query).unwrap();
-                rows.query_map([], |row| row.get(0))
-                    .unwrap()
-                    .collect::<rusqlite::Result<_>>()
-                    .unwrap()
-            };
-            let history = ["old verified".to_owned(), format!("{operation} queued")];
-            let kinds = "SELECT DISTINCT kind FROM operations WHERE kind GLOB '*.release'";
-            let commands = "SELECT command FROM activities WHERE command GLOB '*:auto-release:*' ORDER BY command";
-            assert!(read("SELECT name FROM sqlite_schema WHERE name GLOB 'hub_release*' OR name = 'hub_fleet_rollout'")
-                .is_empty());
-            assert_eq!(
-                read("SELECT operation_id || ' ' || outcome FROM gateway_releases ORDER BY id"),
-                history
-            );
-            assert_eq!(read(kinds), ["gateway.release"]);
-            assert_eq!(
-                read("SELECT scope || ' ' || key FROM operation_idempotency_keys"),
-                ["gateway.release old-key"]
-            );
-            assert_eq!(
-                read(
-                    "SELECT enabled || ' ' || json_extract(pause, '$.reason') FROM gateway_release_automation"
-                ),
-                ["1 rollback"]
-            );
-            assert_eq!(
-                read(
-                    "SELECT last_rolled_out_gateway_sha || ' ' || last_rolled_out_agent_sha FROM gateway_fleet_rollout"
-                ),
-                ["hub-sha agent-sha"]
-            );
-            // The one both databases hold comes once, as the snapshot has it; this Hub's own keeps its name.
-            assert_eq!(
-                read(commands),
-                ["gateway:auto-release:pause", "hub:auto-release:pause"]
-            );
-
-            // A later release starts this Hub on it again.
-            let app = app::tool(path.to_str().unwrap(), None);
-            app.scope(async || {
-                app::migrate().await?;
-                let open = records::unfinished().await?.unwrap();
-                assert_eq!(open.operation_id, operation);
-                laravel::db::default_connection()?.close().await;
-                Ok::<_, laravel::Error>(())
-            })
-            .await
-            .unwrap();
-            assert_eq!(
-                read("SELECT operation_id || ' ' || outcome FROM hub_releases ORDER BY id"),
-                history
-            );
-            assert_eq!(read(kinds), ["hub.release"]);
-            assert_eq!(
-                read(
-                    "SELECT last_rolled_out_hub_sha || ' ' || last_rolled_out_agent_sha FROM hub_fleet_rollout"
-                ),
-                ["hub-sha agent-sha"]
-            );
-        }
     }
 
     #[tokio::test]

@@ -241,7 +241,7 @@ macro_rules! assignment_columns {
          installation_id, repository, repository_id, scale_set_name, runner_group_id, \
          workflow_path, git_ref, head_sha, workflow_run_id, run_attempt, job_name, job_id, \
          scale_set_id, runner_request_id, queue_job_id, runner_name, runner_id, order_id, \
-         technician_slot, phase, hub_cleanup_verified, agent_cleanup_verified, \
+         agent_slot, phase, hub_cleanup_verified, agent_cleanup_verified, \
          quarantine_reason, created_at, updated_at"
     };
 }
@@ -839,7 +839,7 @@ pub async fn mark_agent_cleanup_verified(
     match (agent_slot, next_phase) {
         (Some(slot), Some(phase)) => {
             sql("UPDATE ci_scaleset_macos_assignments
-                 SET agent_cleanup_verified = 1, technician_slot = ?2, phase = ?3, updated_at = ?4
+                 SET agent_cleanup_verified = 1, agent_slot = ?2, phase = ?3, updated_at = ?4
                  WHERE operation_id = ?1")?
             .bind(&op_id)
             .bind(slot)
@@ -850,7 +850,7 @@ pub async fn mark_agent_cleanup_verified(
         }
         (Some(slot), None) => {
             sql("UPDATE ci_scaleset_macos_assignments
-                 SET agent_cleanup_verified = 1, technician_slot = ?2, updated_at = ?3
+                 SET agent_cleanup_verified = 1, agent_slot = ?2, updated_at = ?3
                  WHERE operation_id = ?1")?
             .bind(&op_id)
             .bind(slot)
