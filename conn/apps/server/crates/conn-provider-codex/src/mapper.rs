@@ -32,6 +32,7 @@ use conn_provider_support::turn_failure::{TurnFailureReason, of_status};
 use serde_json::{Map, Value, json};
 
 use crate::protocol::{Inbound, reply, reply_error};
+use crate::status::AccountLimit;
 
 mod background;
 mod goals;
@@ -358,7 +359,8 @@ pub struct Mapper<E: Env> {
     goals: goals::Goals,
     // Timed from the first unanswered retry. Repeated notices only update its failure evidence.
     retries: HashMap<String, retries::Retry>,
-    pub(crate) limit_reset: Option<String>,
+    pub(crate) account_limit: AccountLimit,
+    /// The last run's limit error, while a later account report can still change it.
     limited_item: Option<Value>,
     pub(crate) time_zone: Option<String>,
 }
@@ -510,7 +512,7 @@ impl<E: Env> Mapper<E> {
             stop_processes: VecDeque::new(),
             goals: goals::Goals::default(),
             retries: Default::default(),
-            limit_reset: None,
+            account_limit: AccountLimit::default(),
             limited_item: None,
             time_zone: None,
         }
@@ -2020,23 +2022,32 @@ impl<E: Env> Mapper<E> {
     }
 
     pub fn forget_account(&mut self) {
-        self.limit_reset = None;
+        self.account_limit = AccountLimit::default();
         self.limited_item = None;
     }
 
-    pub fn update_reset(&mut self, reset: Option<String>) -> Vec<Out> {
-        self.limit_reset = reset.clone();
+    /// The account reported its usage windows. A spent one changes the reason of the last limit error, whatever its
+    /// message says, and fills a reset time it still lacks.
+    pub fn update_limit(&mut self, limit: AccountLimit) -> Vec<Out> {
+        self.account_limit = limit.clone();
         let mut out = Vec::new();
-        if let Some(reset) = reset
-            && let Some(mut item) = self.limited_item.take()
-        {
-            item["failure"]["resetAt"] = json!(reset);
+        if let Some(item) = self.limited_item.as_mut().filter(|_| limit.spent) {
+            let before = item["failure"].clone();
             window_spent(&mut item["failure"]);
-            item["updatedAt"] = json!(self.env.now());
-            push_event(
-                &mut out,
-                json!({"type":"turn_item.updated","turnItem":item}),
-            );
+            if let Some(reset) = limit.reset.filter(|_| lacks_reset(&before)) {
+                item["failure"]["resetAt"] = json!(reset);
+            }
+            let changed = item["failure"] != before;
+            if changed {
+                item["updatedAt"] = json!(self.env.now());
+                push_event(
+                    &mut out,
+                    json!({"type":"turn_item.updated","turnItem":item}),
+                );
+            }
+            if !lacks_reset(&item["failure"]) {
+                self.limited_item = None;
+            }
         }
         out
     }
@@ -2414,18 +2425,15 @@ impl<E: Env> Mapper<E> {
         });
         // The account's own report of a spent window, never the reset time a message shows.
         if let Some(failure) = &mut failure
-            && self.limit_reset.is_some()
+            && self.account_limit.spent
         {
             window_spent(failure);
         }
         if let Some(failure) = &mut failure
             && failure["class"] == "usage_limit"
         {
-            let shared = failure["code"]
-                .as_str()
-                .is_some_and(|c| c.starts_with("subscription_sharing_"));
-            if !shared
-                && let Some(reset) = self.limit_reset.clone().or_else(|| {
+            if lacks_reset(failure)
+                && let Some(reset) = self.account_limit.reset.clone().or_else(|| {
                     rate_limits::message_reset(
                         failure["message"].as_str()?,
                         &completed_at,
@@ -2454,7 +2462,8 @@ impl<E: Env> Mapper<E> {
             if let Some(run) = &turn.run_id {
                 // The engine writes this row when it settles the run. A later account
                 // update changes that same error so its queue can resume exactly once.
-                if !shared && failure["resetAt"].is_null() {
+                // Its text decides at most the reset time it shows, never whether that update reaches it.
+                if lacks_reset(failure) || may_be_spent(failure) {
                     item["id"] = json!(format!("turn-item:{run}:error"));
                     self.limited_item = Some(item);
                 }
@@ -3931,9 +3940,22 @@ fn error_info_code(info: &Value) -> Option<String> {
     }
 }
 
+/// Whether a limit error waits for a reset time. A shared allowance has none of its own.
+fn lacks_reset(failure: &Value) -> bool {
+    let shared = failure["code"]
+        .as_str()
+        .is_some_and(|c| c.starts_with("subscription_sharing_"));
+    !shared && failure["resetAt"].is_null()
+}
+
+/// Whether an account report of a spent window would still change why the turn failed.
+fn may_be_spent(failure: &Value) -> bool {
+    failure["reason"] == json!(TurnFailureReason::RateLimited)
+}
+
 /// A limit with a spent usage window does not pass soon.
 fn window_spent(failure: &mut Value) {
-    if failure["reason"] == json!(TurnFailureReason::RateLimited) {
+    if may_be_spent(failure) {
         failure["reason"] = json!(TurnFailureReason::QuotaExhausted);
     }
 }

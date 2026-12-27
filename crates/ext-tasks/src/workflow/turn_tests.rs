@@ -655,6 +655,117 @@ async fn turn_failure_reconciles_real_state_keeps_a_lost_failures_own_time(_app:
     assert!(history(task, "run-1").await.unwrap().4, "it recovered too");
 }
 
+/// The failure event is lost, the receipt is valid, and an awaited command still holds the settle: the task advances, and
+/// the history keeps the failed run once, as recovered.
+#[laravel::test(app = app)]
+async fn turn_failure_reconciles_real_state_records_a_lost_failure_behind_background_work(
+    _app: Application,
+) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, task).await.unwrap();
+    let failed_at = "2026-12-27T08:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    let mut answer = ThreadActivity {
+        work_settled: Some(false),
+        ..run_answer("run-1", "failed", Some(TurnFailureReason::ServerError))
+    };
+    answer.run.as_mut().unwrap().completed_at = Some(failed_at);
+    conn_answers(&fake, Some(answer));
+    // The first look finds no receipt yet: the work goes on, and the failure is already kept.
+    let now = Utc::now();
+    assert!(!reconcile_active_turn(&host, task, now).await.unwrap());
+    assert_eq!(history(task, "run-1").await.unwrap().1, "observed");
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+
+    receipt_reads(&fake, valid_delivery());
+    assert!(
+        reconcile_active_turn(&host, task, now + TimeDelta::minutes(5))
+            .await
+            .unwrap()
+    );
+    assert_delivered(task, &fake).await;
+    assert_eq!(
+        history(task, "run-1").await.unwrap(),
+        ("server_error".into(), "settled".into(), 0, failed_at, true)
+    );
+    let kept = tasks_store::sql("SELECT count(*) FROM task_turn_failures WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar::<i64>()
+        .await
+        .unwrap();
+    assert_eq!(kept, Some(1));
+    assert_eq!(streak(task).await, None);
+    assert_eq!(prompts(&fake).len(), 1);
+}
+
+/// How Orbit learns that a run failed.
+#[derive(PartialEq, Eq)]
+enum Learned {
+    ByEvent,
+    ByState,
+}
+
+/// An interactive edit whose run failed after it handed in a receipt stays failed, also when only Conn's state of the run
+/// tells of it: `task:finish` refuses it either way, and the streak of failed turns stays.
+async fn interactive_edit_fails(learned: Learned, activity: ThreadActivity) {
+    let task = interactive_started().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    dispatch_with_host(&host, task).await.unwrap();
+    receipt_reads(&fake, valid_delivery());
+    conn_answers(&fake, Some(activity));
+    if learned == Learned::ByEvent {
+        let failed = failed_event(task, "run-1", Some(TurnFailureReason::ServerError)).await;
+        observe(Arc::clone(&host), &failed).await.unwrap();
+    } else {
+        assert!(
+            reconcile_active_turn(&host, task, Utc::now())
+                .await
+                .unwrap()
+        );
+    }
+    let row = tasks::find(task).await.unwrap();
+    assert_eq!(attention(&row), Some(AttentionReason::TurnFailed));
+    let refused = check_interactive_finish(&*host, &row, &InteractiveFinishInput::Normal)
+        .await
+        .unwrap_err();
+    assert_eq!((refused.status, refused.code), (409, "tasks.turn_failed"));
+    assert_eq!(active_run(task).await, ("run-1".to_owned(), true));
+    let (reason, outcome, ..) = history(task, "run-1").await.unwrap();
+    assert_eq!(
+        (reason.as_str(), outcome.as_str()),
+        ("server_error", "stopped")
+    );
+    assert_eq!(prompts(&fake).len(), 1);
+}
+
+#[laravel::test(app = app)]
+async fn turn_failure_reconciles_real_state_keeps_an_interactive_failure_from_its_event(
+    _app: Application,
+) {
+    interactive_edit_fails(Learned::ByEvent, failed_run()).await;
+}
+
+#[laravel::test(app = app)]
+async fn turn_failure_reconciles_real_state_keeps_an_interactive_failure_whose_event_was_lost(
+    _app: Application,
+) {
+    interactive_edit_fails(Learned::ByState, failed_run()).await;
+}
+
+#[laravel::test(app = app)]
+async fn turn_failure_reconciles_real_state_keeps_an_interactive_failure_behind_background_work(
+    _app: Application,
+) {
+    let busy = ThreadActivity {
+        work_settled: Some(false),
+        ..failed_run()
+    };
+    interactive_edit_fails(Learned::ByState, busy).await;
+}
+
 async fn delivery_task(base: Option<&str>) -> i64 {
     let group = task_with_instance().await;
     tasks_store::sql(

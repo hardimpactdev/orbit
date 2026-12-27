@@ -4783,7 +4783,7 @@ pub(crate) async fn reconcile_active_turn(
         _ => None,
     };
     let mut observed = turn_failures::undecided(task, &coords.run_id).await?;
-    let judged = judge(
+    let mut judged = judge(
         &coords.run_id,
         observed.as_ref().map(|(failure, _)| failure),
         activity,
@@ -4791,8 +4791,10 @@ pub(crate) async fn reconcile_active_turn(
     let ended_at = activity
         .and_then(|activity| activity.run.as_ref())
         .and_then(|run| run.completed_at);
-    // A failure whose event was lost is kept like any other, dated by Conn, before anything decides it.
-    if let (None, Judged::Failed(failure) | Judged::Unsafe(failure, _)) = (&observed, &judged) {
+    // A failure whose event was lost is kept like any other, dated by Conn, also while work goes on and nothing can be
+    // decided yet: a receipt can advance the task from here.
+    let told = failed_turn::told(&coords.run_id, activity);
+    if let (None, Some(failure)) = (&observed, &told) {
         let at = ended_at.unwrap_or(now);
         let of = FailedRun {
             task,
@@ -4803,11 +4805,20 @@ pub(crate) async fn reconcile_active_turn(
         turn_failures::observe(of, failure, retries, at).await?;
         observed = Some((failure.clone(), at));
     }
+    // The caller of an interactive edit decides about a run that did not complete, as on its event: no receipt turns it
+    // into a finished edit, and a failed one stops at once.
+    let interactive = store::workflow(task)
+        .await?
+        .is_some_and(|workflow| workflow.is_interactive_editing());
+    if interactive && let Some(failure) = told {
+        judged = Judged::Failed(failure);
+    }
     let failed_at = observed.as_ref().map_or(now, |(_, at)| *at);
     let expired = failed_turn::undecided_too_long(task, &coords.run_id, now).await?;
     let cut_off = failed_turn::cut_off(&coords.run_id, activity);
     // The receipts decide before any stop or retry: the agent can have handed in its result before the run ended.
     let handed = match &judged {
+        _ if interactive => HandedIn::Nothing,
         Judged::Failed(_) | Judged::Unsafe(..) | Judged::Stopped => {
             handed_in(host, task, &coords).await?
         }

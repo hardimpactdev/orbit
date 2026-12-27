@@ -2021,7 +2021,7 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                 let Some(inner) = inner.upgrade() else { return };
                 let outs = {
                     let mut state = inner.lock();
-                    state.mapper.limit_reset = inner.server.limit_reset();
+                    state.mapper.account_limit = inner.server.account_limit();
                     state.mapper.expire_retries(tokio::time::Instant::now())
                 };
                 inner.deliver(outs).await;
@@ -2090,7 +2090,7 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
             && params["turn"]["status"] == "failed"
         {
             let native = params["turn"]["id"].as_str().unwrap_or_default();
-            if inner.server.limit_reset().is_none()
+            if inner.server.account_limit().reset.is_none()
                 && inner
                     .lock()
                     .mapper
@@ -2098,7 +2098,7 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
             {
                 inner.server.read_usage_limits().await;
             }
-            inner.lock().mapper.limit_reset = inner.server.limit_reset();
+            inner.lock().mapper.account_limit = inner.server.account_limit();
         }
         if let SessionMsg::Frame(crate::protocol::Inbound::Notification { method, params }) = &msg
             && method == "turn/completed"
@@ -2148,7 +2148,9 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                 SessionMsg::ListedTerminals { turn, live } => {
                     state.mapper.reconcile_terminals(&turn, &live)
                 }
-                SessionMsg::AccountLimits => state.mapper.update_reset(inner.server.limit_reset()),
+                SessionMsg::AccountLimits => {
+                    state.mapper.update_limit(inner.server.account_limit())
+                }
                 SessionMsg::PublishBackground => {
                     let mut out = Vec::new();
                     state.mapper.publish_background(&mut out);

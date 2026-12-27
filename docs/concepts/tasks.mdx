@@ -67,9 +67,9 @@ Conn Server gives each failed run one reason, taken from the provider's structur
 | `quota_exhausted`, `auth_failed`, `context_exhausted`, `fatal` | Flags `turn_failed`. |
 | `process_exited`, `instance_unavailable`, `unknown` | Flags `turn_failed`, because the cause is not known to pass. |
 
-Orbit decides once the thread's work has settled. If the agent already handed in a valid receipt, the task advances, whatever the reason. A receipt the node cannot read is read again for 15 minutes, and is never taken as missing. Before Orbit schedules a retry and again before it sends one, it asks Conn about that exact run and reads the receipts. It retries only when the run failed for the same reason, no later run followed and there is no receipt. An interactive edit flags its failure at once and is never retried for its caller.
+Orbit decides once the thread's work has settled. If the agent already handed in a valid receipt, the task advances, whatever the reason. A receipt the node cannot read is read again for 15 minutes, and is never taken as missing. Before Orbit schedules a retry and again before it sends one, it asks Conn about that exact run and reads the receipts. It retries only when the run failed for the same reason, no later run followed and there is no receipt. An interactive edit flags its failure at once, even with a receipt, and is never retried for its caller.
 
-A run that Conn stopped, such as one a Conn Server restart cut off and continued in another run, is never sent again. Its receipt advances the task, or Orbit flags `turn_failed`.
+A run that Conn stopped, such as one a Conn Server restart cut off and continued in another run, is never sent again. Its receipt advances an automated task. Otherwise Orbit flags `turn_failed`.
 
 A task that waits for a retry stays in its status, keeps its Instance and does not need attention. After the third retry fails, Orbit flags `turn_failed` and the idle task can park. Use [task:start](/api/task/start) to continue. Only a turn that ends well gives the task new automatic retries: a start or a wake alone does not. [task:insights](/api/task/task-insights#turn-failures) reports the reasons, retries and recoveries.
 

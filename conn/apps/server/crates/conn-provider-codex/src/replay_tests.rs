@@ -2408,7 +2408,10 @@ fn turn_failure_roundtrip_keeps_codexs_structured_reason() {
                 let mut mapper = Mapper::new(FixedEnv::default());
                 turn_with_command(&mut mapper);
                 if spent {
-                    mapper.update_reset(Some("2026-12-27T12:00:00.000Z".into()));
+                    // An allowance can be spent without a reset time.
+                    mapper.update_limit(crate::status::account_limit(
+                        &json!({"limitId": "codex", "individualLimit": {"remainingPercent": 0}}),
+                    ));
                 }
                 let error = json!({"message": message, "codexErrorInfo": info});
                 let mut frames = vec![
@@ -2435,5 +2438,47 @@ fn turn_failure_roundtrip_keeps_codexs_structured_reason() {
                 }
             }
         }
+    }
+}
+
+/// `turn_failure_roundtrip`: the account's own report, with or without a reset time, says whether a window is spent.
+#[test]
+fn turn_failure_roundtrip_reads_a_spent_window_without_a_reset_time() {
+    let of = |snapshot: Value| crate::status::account_limit(&snapshot);
+    let at = 2_000_000_000_i64;
+    let window = |used: i64, reset: Value| json!({"usedPercent": used, "resetsAt": reset});
+    for (snapshot, spent, reset) in [
+        (json!({}), false, false),
+        (json!({"primary": window(99, json!(at))}), false, false),
+        (json!({"primary": window(100, json!(at))}), true, true),
+        (json!({"primary": window(100, Value::Null)}), true, false),
+        (json!({"secondary": window(100, Value::Null)}), true, false),
+        (
+            json!({"primary": window(100, json!(at)), "secondary": window(100, Value::Null)}),
+            true,
+            false,
+        ),
+        (
+            json!({"individualLimit": {"remainingPercent": 0}}),
+            true,
+            false,
+        ),
+        (
+            json!({"individualLimit": {"remainingPercent": 1}}),
+            false,
+            false,
+        ),
+        (
+            json!({"limitId": "other", "primary": window(100, Value::Null)}),
+            false,
+            false,
+        ),
+    ] {
+        let limit = of(snapshot.clone());
+        assert_eq!(
+            (limit.spent, limit.reset.is_some()),
+            (spent, reset),
+            "{snapshot}"
+        );
     }
 }

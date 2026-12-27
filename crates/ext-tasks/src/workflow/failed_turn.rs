@@ -69,6 +69,14 @@ pub(super) fn cut_off(run: &str, activity: Option<&ThreadActivity>) -> bool {
         })
 }
 
+/// The failure Conn's `activity` tells of run `run`, whatever else its thread still does.
+pub(super) fn told(run: &str, activity: Option<&ThreadActivity>) -> Option<TurnFailure> {
+    activity
+        .and_then(|activity| activity.run.as_ref())
+        .filter(|state| state.run_id == run && state.status == "failed")
+        .map(TurnFailure::of_run)
+}
+
 /// Judges run `run` from Conn's `activity`, with the failure an event already reported for it, if any.
 pub(super) fn judge(
     run: &str,
