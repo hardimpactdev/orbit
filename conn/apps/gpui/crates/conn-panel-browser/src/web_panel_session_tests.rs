@@ -974,6 +974,108 @@ fn a_recovered_session_whose_host_no_longer_fits_is_closed_and_replaced(cx: &mut
     );
 }
 
+/// The fingerprints a Conn from before `conn-panel-host-compat-v2` recorded for [`remote_panel`] and [`loopback_panel`]
+/// at the bridge `http://127.0.0.1:41001`. Its pages could hold the Hub the setting's former name gave them.
+const V1_FINGERPRINTS: [&str; 2] = [
+    "1e911a6328de55f15fa33eefd25ddc1672baddd4ffe5c5633322456904d73b9d",
+    "aea039cc6ada032d41d058f1950ee000b843f895968bc0ffe0da073e6ef5b4c1",
+];
+
+/// Asserts that `host` got a session and page of its own in place of `old`, told of `hub` and no other.
+fn assert_replaced(
+    cx: &mut TestAppContext,
+    service: &AutoService,
+    host: &Entity<WebPanelHost>,
+    old: BridgeSessionId,
+    hub: Option<&str>,
+) {
+    let sent = service.sent();
+    assert_eq!(closes(&sent, old), 1, "the old session is closed: {sent:?}");
+    assert_eq!(creates(service), 1, "and one new session made");
+    host.read_with(cx, |host, _| {
+        assert_ne!(host.session_id(), Some(old));
+        assert!(host.recovered.is_none(), "no page is taken over");
+        let plan = WebPanelHost::plan_view(&host.config, host.session.as_ref());
+        assert_eq!(plan.hub_url.as_deref(), hub);
+        assert_eq!(plan.target_url, host.target_url);
+        let delivery = host
+            .bridge_delivery(&host.target_url)
+            .unwrap_or_else(|| panic!("a delivery"));
+        assert_eq!(delivery.contains("hubUrl"), hub.is_some(), "{delivery}");
+        assert!(hub.is_none_or(|hub| delivery.contains(hub)), "{delivery}");
+    });
+}
+
+/// An update keeps the pages of open and parked panels. One an earlier Conn made may hold a Hub this Conn no longer
+/// reads, so it is replaced before it can send a request, whatever the settings say now.
+#[gpui_kit::test]
+fn a_page_from_before_the_hub_cutover_is_replaced_on_recovery(cx: &mut TestAppContext) {
+    let [current, former] = conn_desktop::orbit::hub::HUB_URL_VARS;
+    let old_hub = (former, "https://old-hub.example.com");
+    let hub = "https://hub.example.com";
+    for (env, expected) in [
+        (vec![], None),
+        (vec![old_hub], None),
+        (vec![old_hub, (current, "ftp://x")], None),
+        (vec![old_hub, (current, hub)], Some(hub)),
+    ] {
+        HUB_ENV_FOR_TEST.set(env.into_iter().collect());
+        for (panel, fingerprint) in [remote_panel(), loopback_panel()]
+            .into_iter()
+            .zip(V1_FINGERPRINTS)
+        {
+            let snapshot = left_session(cx, panel.clone(), "env:a", Some(fingerprint.into()));
+            assert_eq!(snapshot.base_url(), "http://127.0.0.1:41001");
+            let session = snapshot.session_id;
+            let service = AutoService::new();
+            service.leave_running(vec![snapshot]);
+            let owner = format!("env:a\u{1f}{}", panel.id);
+            let (_dir, ledger) = ledger_for(Some(&service), &[(&owner, session)]);
+            install(cx, &service, Some(ledger));
+            let (_window, hosts) = mount(cx, vec![(panel, context("env:a"))]);
+            assert_replaced(cx, &service, &hosts[0], session, expected);
+        }
+
+        let parked = left_session(cx, remote_panel(), "env:a", Some(V1_FINGERPRINTS[0].into()));
+        let session = parked.session_id;
+        let service = AutoService::new();
+        let host = mount_parked(
+            cx,
+            &service,
+            Some(parked),
+            TestPageHost(|_| panic!("the old page is not reclaimed")),
+        );
+        assert_replaced(cx, &service, &host, session, expected);
+    }
+}
+
+/// A page keeps the Hub it was told, so a restart under another setting replaces it. The former setting changes nothing.
+#[gpui_kit::test]
+fn a_recovered_page_is_kept_only_under_the_hub_it_was_told(cx: &mut TestAppContext) {
+    let [current, former] = conn_desktop::orbit::hub::HUB_URL_VARS;
+    let (one, two) = ("https://hub.example.com", "https://hub2.example.com");
+    for (before, after, kept) in [
+        (vec![(current, one)], vec![(current, one)], true),
+        (vec![(former, one)], vec![(former, two)], true),
+        (vec![(current, one)], vec![(current, two)], false),
+        (vec![(current, one)], vec![], false),
+        (vec![], vec![(current, one)], false),
+    ] {
+        HUB_ENV_FOR_TEST.set(before.iter().copied().collect());
+        let snapshot = left_session(cx, remote_panel(), "env:a", None);
+        let session = snapshot.session_id;
+        HUB_ENV_FOR_TEST.set(after.iter().copied().collect());
+        let service = AutoService::new();
+        service.leave_running(vec![snapshot]);
+        let (_dir, ledger) = ledger_for(Some(&service), &[("env:a\u{1f}orbit", session)]);
+        install(cx, &service, Some(ledger));
+        let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+        let held = hosts[0].read_with(cx, |host, _| host.session_id());
+        assert_eq!(held == Some(session), kept, "{before:?} -> {after:?}");
+        assert_eq!(creates(&service), usize::from(!kept));
+    }
+}
+
 #[gpui_kit::test]
 fn recovery_is_one_coalesced_pass_for_open_and_parked_panels_and_closes_the_unclaimed(
     cx: &mut TestAppContext,

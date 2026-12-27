@@ -503,7 +503,7 @@ fn build_panel_url_with_bridge(base_url: &str, bridge: Option<(&str, &str)>) -> 
 
 /// The Hub a page sends its requests to, when the environment names one.
 #[cfg(not(test))]
-fn page_hub_origin() -> Option<String> {
+pub(crate) fn page_hub_origin() -> Option<String> {
     conn_desktop::orbit::hub::panel_hub_origin_from(|name| std::env::var(name).ok())
 }
 
@@ -514,7 +514,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn page_hub_origin() -> Option<String> {
+pub(crate) fn page_hub_origin() -> Option<String> {
     conn_desktop::orbit::hub::panel_hub_origin_from(|name| {
         HUB_ENV_FOR_TEST.with_borrow(|env| env.get(name).map(|value| (*value).to_owned()))
     })
