@@ -33,6 +33,18 @@
       "run": "set -eu\ncd /srv/workspace\nfor attempt in $(seq 1 100); do test -e .git/orbit-proof-release && break; sleep 1; done\ntest -e .git/orbit-proof-release\nmkdir -p public\necho '<p>orbit-proof-marker-A</p>' > public/orbit-proof.html\ngit add public/orbit-proof.html\ngit -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker A'\nprintf '{\"candidate_commit\":\"%s\",\"check_results\":[{\"command\":\"grep marker A\",\"status\":\"passed\"}],\"objective_evidence\":[{\"id\":\"tests\",\"evidence\":\"Checked the proof fixture.\"}],\"verification_summary\":\"Marker A is on the proof page.\"}' \"$(git rev-parse HEAD)\" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'\n"
     }
   ],
+  "handoff": [
+    {
+      "id": "leave",
+      "when": "PROOF-HANDOFF",
+      "run": "set -eu\ncd /srv/workspace\nmkdir -p public\necho '<p>orbit-proof-marker-A</p>' > public/orbit-proof.html\n"
+    },
+    {
+      "id": "correct",
+      "when": "(?s)\\A(?!.*Implement the requested work).*without a valid delivery receipt: no receipt was written.*Orbit sends one correction for a handoff.*\\n- \"public/orbit-proof\\.html\"",
+      "run": "set -eu\ncd /srv/workspace\ngit add public/orbit-proof.html\ngit -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker A'\nprintf '{\"candidate_commit\":\"%s\",\"check_results\":[],\"objective_evidence\":[{\"id\":\"tests\",\"evidence\":\"Checked the proof fixture.\"}],\"verification_summary\":\"Marker A is on the proof page.\"}' \"$(git rev-parse HEAD)\" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'\n"
+    }
+  ],
   "models": [
     {
       "id": "review",

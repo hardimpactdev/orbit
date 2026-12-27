@@ -28,7 +28,7 @@ curl -s -X POST "$HUB/api/v1/tasks/1/complete"
 
 ## Unsaved work
 
-A parked, idle Instance needs no task wake, slot claim or work read unless a Mac VM has Project teardown steps. Core can wake Linux for teardown steps or nested fleets without a task slot. Orbit waits for a running wake. A busy Instance or Mac requiring teardown can need one safety wake. Orbit retries failed reads for up to 30 seconds afterward. Unsaved or unknown work keeps the Instance and flags `unsaved_work`.
+A parked, idle Instance needs no task wake, slot claim or work read unless a Mac VM has Project teardown steps or the published commit may not be all of the task's work. After a fixup that failed or was not published before the merge, for example, or when the agent also left a stash or a commit elsewhere, Orbit wakes the Instance once and reads its work first. Core can wake Linux for teardown steps or nested fleets without a task slot. Orbit waits for a running wake. A busy Instance or Mac requiring teardown can also need one safety wake. Orbit retries failed reads for up to 30 seconds afterward. Unsaved or unknown work keeps the Instance and flags `unsaved_work`.
 
 Send no body or `{}` for normal cleanup. The only optional body field is the boolean `force`. Use `{"force": true}` only to discard remaining work. It skips the unsaved-work check, preserves authorization and merge checks, and records a warning in the Operation result. Supplying `pull_request` returns `422 validation_failed`.
 

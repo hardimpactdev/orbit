@@ -475,7 +475,7 @@ async fn read_work(all: BTreeMap<String, Checkout>, limit: usize) -> Value {
         };
         let (work, reason) = match read {
             Ok(Some(work)) => {
-                dirty |= work.state == conn_vcs::work::WorkState::Dirty;
+                dirty |= work.state != conn_vcs::work::WorkState::Clean;
                 (serde_json::to_value(&work).unwrap_or(Value::Null), None)
             }
             Ok(None) => (Value::Null, Some("not_a_repository")),

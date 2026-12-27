@@ -11,9 +11,9 @@
 
 use super::{
     ActiveAgent, ActiveTurnCoords, Agent, AgentState, Arc, AttentionReason, DateTime, HandedIn,
-    Host, HostResult, SLUG, Step, TaskTurnStatus, ThreadActivity, TimeDelta, Turn, UndecidedRun,
-    Utc, Workflow, changed, conn_failure, dispatch_with_host, flag_agent, recompute_attention,
-    store, tasks, tasks_store, wake,
+    Host, HostResult, RESUME_CORRECTION_INSTRUCTION, SLUG, Step, TaskTurnStatus, ThreadActivity,
+    TimeDelta, Turn, UndecidedRun, Utc, Workflow, changed, conn_failure, dispatch_with_host,
+    flag_agent, recompute_attention, remind, store, tasks, tasks_store, wake,
 };
 use crate::{
     retries::{self, EXHAUSTED, Retry, RetryKind},
@@ -35,7 +35,7 @@ const SUPERSEDED: &str =
     "Another run followed it in the conversation, so Orbit did not continue it.";
 const NOT_RESUMABLE: &str = "Orbit cannot safely continue this conversation by itself.";
 pub(super) const UNREADABLE: &str =
-    "The node could not read the turn's receipt, so its result is not known.";
+    "The node could not read the turn's receipt or checkout, so its result is not known.";
 pub(super) const STOPPED: &str =
     "The agent's run was stopped in Conn and left no valid receipt. Use task:start to retry.";
 
@@ -400,7 +400,7 @@ pub(crate) async fn retry_failed_turn(
 }
 
 /// Claims `retry` and queues the prompt that continues the turn, in the caller's transaction. The turn keeps its agent,
-/// candidate, reminder and the handoff IDs its earlier prompts named.
+/// candidate, reminder and the handoff IDs its earlier prompts named. A correction goes on as that handoff only.
 async fn resume(task: i64, retry: &Retry, now: DateTime<Utc>) -> HostResult<bool> {
     let Some(mut workflow) = store::workflow(task).await? else {
         return Ok(false);
@@ -414,7 +414,17 @@ async fn resume(task: i64, retry: &Retry, now: DateTime<Utc>) -> HostResult<bool
     if let Some(run) = &retry.run {
         turn_failures::retried(task, run).await?;
     }
-    active.queue_prompt(CONTINUE_PROMPT.to_owned());
+    if active.correcting {
+        remind(
+            task,
+            active,
+            RESUME_CORRECTION_INSTRUCTION,
+            &workflow.review.history.inventory(),
+        )
+        .await?;
+    } else {
+        active.queue_prompt(CONTINUE_PROMPT.to_owned());
+    }
     store::state(active.id, AgentState::Working).await?;
     store::save(task, &workflow).await?;
     changed(task).await?;

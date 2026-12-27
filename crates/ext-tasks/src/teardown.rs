@@ -1,4 +1,6 @@
-//! A merged, parked task can finish without a safety wake or work read unless its Mac VM needs Project teardown steps.
+//! A merged, parked task can finish without a safety wake or work read unless its Mac VM needs Project teardown steps or
+//! the commit it stopped at is not the published one, as after a fixup on a published pull request that failed or was not
+//! published yet, or other local work, such as a stash, was there when that commit was handed off.
 //! Otherwise, before completing or cancelling a task, Hub reads Conn Server's unsaved-work
 //! snapshot (`GET /api/orbit/work`, the Orbit Agent's `task.work`) and removes it only when every checkout Hub expects is
 //! there and explicitly clean, and no other checkout holds work.
@@ -18,6 +20,9 @@
 //! that fails or times out holds the end as unknown work; no retry and no later merge wakes the task instance again for
 //! that end. Reads never wake a task instance.
 //!
+//! An automated implementer's settled handoff reads the same snapshot ([`handoff`]) and is taken only from a clean task
+//! branch at the delivered commit. That decides the handoff alone: [`guard`] still reads the work again before any removal.
+//!
 //! `force: true` on `task:cancel` or `task:complete` skips the check: it is recorded in the Operation's input and its
 //! result warns that unsaved work was not checked. It never skips the caller's authorization.
 
@@ -27,7 +32,7 @@ use chrono::Utc;
 use orbit_extension::{Host, HostResult, InstanceFacts, Refusal};
 use orbit_proto::{
     INSTANCE_WORKSPACE,
-    conn::{CheckoutState, CheckoutWork, Work, WorkSummary},
+    conn::{CheckoutState, CheckoutWork, Work, WorkCheckout, WorkSummary},
     instance_check::Commit,
 };
 use serde::Deserialize;
@@ -145,10 +150,8 @@ fn unpushed_saved(checkout: &CheckoutWork, saved: Option<&Commit>) -> bool {
             || u64::try_from(unpushed.commits.len()).is_ok_and(|listed| unpushed.head > listed))
 }
 
-/// Why `work` does not prove that removing the task instance loses nothing: one line per problem, empty when every
-/// expected checkout (each given as the paths it may have) is there and clean and no other checkout holds work.
-/// `saved` is the commit Orbit published for the task, if any (see [`unpushed_saved`]).
-pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commit>) -> Vec<String> {
+/// What `work` leaves out: checkouts Conn Server did not read, and expected checkouts it did not report.
+fn unread(work: &Work, expected: &[Vec<&str>]) -> Vec<String> {
     let mut out = Vec::new();
     if work.truncated {
         out.push(
@@ -168,6 +171,22 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commi
             ));
         }
     }
+    out
+}
+
+fn unreadable(row: &WorkCheckout) -> String {
+    format!(
+        "{} could not be read ({})",
+        shown(&row.path),
+        shown(row.reason.as_deref().unwrap_or("no work reported"))
+    )
+}
+
+/// Why `work` does not prove that removing the task instance loses nothing: one line per problem, empty when every
+/// expected checkout (each given as the paths it may have) is there and clean and no other checkout holds work.
+/// `saved` is the commit Orbit published for the task, if any (see [`unpushed_saved`]).
+pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commit>) -> Vec<String> {
+    let mut out = unread(work, expected);
     let mut rows_dirty = false;
     // Conn Server reads a checkout with unpushed commits as dirty, also when they are all saved.
     let mut explained_dirty = false;
@@ -175,10 +194,7 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commi
         let path = &row.path;
         let Some(checkout) = &row.work else {
             rows_dirty = true;
-            out.push(format!(
-                "{path} could not be read ({})",
-                row.reason.as_deref().unwrap_or("no work reported")
-            ));
+            out.push(unreadable(row));
             continue;
         };
         let task_checkout = expected.iter().any(|paths| paths.contains(&path.as_str()));
@@ -207,13 +223,14 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commi
                 continue;
             }
             CheckoutState::Clean | CheckoutState::Dirty => {}
+            CheckoutState::Conflicted => found.push("unresolved merge conflicts".to_owned()),
             CheckoutState::Unknown => found.push("an unknown work state".to_owned()),
         }
         if found.is_empty() {
             found.push("unsaved work".to_owned());
         }
         rows_dirty = true;
-        out.push(format!("{path} holds {}", found.join(", ")));
+        out.push(format!("{} holds {}", shown(path), found.join(", ")));
     }
     match work.state {
         WorkSummary::Unknown => out.push("Conn Server reported the work as unknown".to_owned()),
@@ -225,18 +242,240 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commi
     out
 }
 
-/// At most five of `paths`, for the message.
+/// What stands for a name that looks like a credential in a message.
+const WITHHELD: &str = "a name that looks like a credential";
+
+/// A checkout path or reason for a message: as it is when it is plain, else [`quoted`], and never a credential.
+fn shown(text: &str) -> String {
+    match quoted(text) {
+        Some(quoted) if quoted.trim_matches('"') == text => text.to_owned(),
+        Some(quoted) => quoted,
+        None => WITHHELD.to_owned(),
+    }
+}
+
+/// At most five of `paths`, each [`quoted`], for the message.
 fn listed(paths: &[String]) -> String {
     if paths.is_empty() {
         return String::new();
     }
-    let shown: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
+    let shown: Vec<String> = paths
+        .iter()
+        .take(5)
+        .map(|path| quoted(path).unwrap_or_else(|| WITHHELD.to_owned()))
+        .collect();
     let more = if paths.len() > shown.len() {
         ", …"
     } else {
         ""
     };
     format!(" ({}{more})", shown.join(", "))
+}
+
+/// The most bytes of quoted path names one correction lists. More pending work than that is for a person.
+const MAX_PENDING_BYTES: usize = 16 * 1024;
+
+/// The task checkout an automated implementer's settled handoff is reconciled with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Handoff {
+    /// The task branch is checked out at `head`. `pending` names every path not committed, staged, unstaged, deleted,
+    /// renamed and untracked ones alike, each quoted ([`quoted`]); one of another checkout is absolute. Unpushed commits
+    /// are how a delivery looks before Orbit publishes it, and stashes stay with [`guard`]: neither is pending here.
+    /// `only_head` says that [`problems`] would find nothing at risk once `head` is published: no stash, and no commit on
+    /// another branch or in another checkout.
+    Read {
+        head: Commit,
+        pending: Vec<String>,
+        only_head: bool,
+    },
+    /// The work was read, but no correction can safely settle it: another branch, an unresolved merge, or paths that
+    /// cannot all be named or that Conn Server does not vouch for.
+    Held(String),
+    /// The work could not be read, so it is unknown.
+    Unknown(String),
+}
+
+impl Handoff {
+    /// Whether the checkout is exactly the delivered `commit`, with nothing left to commit.
+    pub(crate) fn is(&self, commit: &Commit) -> bool {
+        matches!(self, Self::Read { head, pending, .. } if head == commit && pending.is_empty())
+    }
+
+    /// Whether publishing HEAD saves all the work there is.
+    pub(crate) fn only_head(&self) -> bool {
+        matches!(
+            self,
+            Self::Read {
+                only_head: true,
+                ..
+            }
+        )
+    }
+}
+
+/// `text` from the task instance as one quoted, printable word: quotes, line breaks, control and invisible characters are
+/// escaped, so a name can neither end its line nor read as an instruction. A name that looks like a credential is
+/// `None`: it is never repeated.
+fn quoted(text: &str) -> Option<String> {
+    (orbit_redact::redact_credentials(text) == text).then(|| format!("{text:?}"))
+}
+
+/// At most five of the [`quoted`] `pending` paths, for an attention message.
+pub(crate) fn pending_list(pending: &[String]) -> String {
+    let shown = pending.iter().take(5).cloned().collect::<Vec<_>>();
+    match pending.len() - shown.len() {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
+/// Reads `work` as the handoff of the task branch `branch`. Every checkout counts, as it does for [`problems`].
+pub(crate) fn reconcile_handoff(work: &Work, expected: &[Vec<&str>], branch: &str) -> Handoff {
+    let mut unknown = unread(work, expected);
+    let mut unsafe_work = Vec::new();
+    let mut pending = Vec::new();
+    let mut head = None;
+    let mut explained = false;
+    for row in &work.checkouts {
+        let Some(checkout) = &row.work else {
+            unknown.push(unreadable(row));
+            continue;
+        };
+        let changed = &checkout.uncommitted;
+        let work_listed = changed.files > 0 || checkout.unpushed.count > 0 || checkout.stashes > 0;
+        explained |= work_listed;
+        if checkout.state == CheckoutState::Unknown
+            || (checkout.state == CheckoutState::Dirty && !work_listed)
+        {
+            unknown.push(format!("{} has an unknown work state", shown(&row.path)));
+        }
+        // To commit a conflicted path is to say that its conflict is resolved, which nobody knows here.
+        if checkout.state == CheckoutState::Conflicted {
+            unsafe_work.push(format!(
+                "{} holds unresolved merge conflicts",
+                shown(&row.path)
+            ));
+        }
+        let task_checkout = expected
+            .iter()
+            .any(|paths| paths.contains(&row.path.as_str()));
+        if task_checkout {
+            if checkout.branch.as_deref() != Some(branch) {
+                let found = checkout.branch.as_deref().map_or_else(
+                    || "no branch (detached HEAD)".to_owned(),
+                    |name| {
+                        quoted(name).map_or_else(
+                            || "another branch".to_owned(),
+                            |name| format!("branch {name}"),
+                        )
+                    },
+                );
+                unsafe_work.push(format!(
+                    "the task checkout is on {found}, not on the task branch {branch}"
+                ));
+            }
+            head = checkout.head_commit.as_deref().and_then(Commit::parse);
+            if head.is_none() {
+                unknown.push("the task checkout has no readable HEAD".to_owned());
+            }
+        }
+        // An older Conn Server lists an unmerged file like any other, and a name it could not read as another one.
+        if changed.files > 0 && !changed.exact {
+            unsafe_work.push(format!(
+                "{} holds {} uncommitted or untracked path(s), and its Conn Server does not say whether they have unresolved merge conflicts",
+                shown(&row.path),
+                changed.files
+            ));
+            continue;
+        }
+        if changed.truncated || u64::try_from(changed.paths.len()) != Ok(changed.files) {
+            unsafe_work.push(format!(
+                "{} holds {} uncommitted or untracked path(s), more than Conn Server names",
+                shown(&row.path),
+                changed.files
+            ));
+            continue;
+        }
+        for path in &changed.paths {
+            let name = if task_checkout {
+                quoted(path)
+            } else {
+                quoted(&format!("{}/{path}", row.path))
+            };
+            match name {
+                // A folder is another repository inside this one, such as a submodule: no commit here can hold its work.
+                Some(name) if path.ends_with('/') => unsafe_work.push(format!(
+                    "{} holds work in {name}, another repository whose files cannot be committed here",
+                    shown(&row.path)
+                )),
+                Some(name) => pending.push(name),
+                None => unsafe_work.push(format!(
+                    "{} holds an uncommitted path whose name looks like a credential",
+                    shown(&row.path)
+                )),
+            }
+        }
+    }
+    if work.state == WorkSummary::Unknown || (work.state == WorkSummary::Dirty && !explained) {
+        unknown.push("Conn Server reported work it did not describe".to_owned());
+    }
+    if pending.iter().map(String::len).sum::<usize>() > MAX_PENDING_BYTES {
+        unsafe_work.push(format!(
+            "{} uncommitted or untracked paths are too many to name in one correction",
+            pending.len()
+        ));
+    }
+    match head {
+        _ if !unknown.is_empty() => {
+            unknown.append(&mut unsafe_work);
+            Handoff::Unknown(unknown.join("; "))
+        }
+        Some(head) if unsafe_work.is_empty() => Handoff::Read {
+            only_head: problems(work, expected, Some(&head)).is_empty(),
+            head,
+            pending,
+        },
+        _ => Handoff::Held(unsafe_work.join("; ")),
+    }
+}
+
+/// Reads the settled handoff of `task`'s implementer from Conn Server. A checkout is read again for a moment while it is
+/// unknown, as another Git command can hold its index, within 30 s in all. It never wakes the task instance.
+pub(crate) async fn handoff(host: &dyn Host, task: i64, instance: u64) -> HostResult<Handoff> {
+    let Some(binding) = store::task_instance(task).await? else {
+        return Ok(Handoff::Unknown(
+            "the task has no active Instance".to_owned(),
+        ));
+    };
+    let call = orbit_proto::rpc::TaskWork {
+        instance_id: instance,
+    };
+    let read = async || match host.task_work(call).await {
+        Ok(work) => reconcile_handoff(&work, &expected(&binding), &binding.name),
+        Err(error) => Handoff::Unknown(format!(
+            "the task checkout could not be read ({})",
+            orbit_redact::redact_credentials(error.message.trim_end().trim_end_matches('.'))
+        )),
+    };
+    let reread = async {
+        let mut found = read().await;
+        for wait in [1, 2, 4] {
+            if !matches!(found, Handoff::Unknown(_)) {
+                break;
+            }
+            tokio::time::sleep(if cfg!(test) {
+                Duration::from_millis(wait)
+            } else {
+                Duration::from_secs(wait)
+            })
+            .await;
+            found = read().await;
+        }
+        found
+    };
+    Ok(tokio::time::timeout(Duration::from_secs(30), reread)
+        .await
+        .unwrap_or_else(|_| Handoff::Unknown("reading the task checkout timed out".to_owned())))
 }
 
 fn verb(end: End) -> &'static str {
@@ -317,6 +556,10 @@ fn waking() -> Refusal {
 async fn parked_completion(task: &Row, facts: &InstanceFacts) -> HostResult<bool> {
     if task.merged_at.is_none() || facts.status != "active" || facts.busy || facts.power != "asleep"
     {
+        return Ok(false);
+    }
+    // Work that is not known to be published may exist nowhere else: it is read before anything is removed.
+    if !workflow::parked_work_published(task.id).await? {
         return Ok(false);
     }
     Ok(facts.vm_template.is_none() || !store::has_teardown_steps(task.project_id).await?)

@@ -10,7 +10,7 @@ use super::*;
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 const OTHER: &str = "0123456789abcdef0123456789abcdef01234568";
 
-fn delivery() -> Value {
+pub(super) fn delivery() -> Value {
     json!({
         "candidate_commit": HEAD,
         "check_results": [{"command": "cargo test", "status": "passed"}],
@@ -75,7 +75,7 @@ fn end(agent: &mut ActiveAgent, run: &str, file: ReceiptFile) -> Transition {
 }
 
 /// Orbit's next prompt to `agent` (a nudge or a retry) was accepted as `run`, with `run` as its handoff ID too.
-fn dispatch(agent: &mut ActiveAgent, run: &str) {
+pub(super) fn dispatch(agent: &mut ActiveAgent, run: &str) {
     dispatch_with_handoff(agent, run, run);
 }
 
@@ -96,15 +96,16 @@ fn dispatch_with_handoff(agent: &mut ActiveAgent, handoff: &str, run: &str) {
     remember(&mut agent.handoffs, handoff);
 }
 
-fn present(value: &Value) -> ReceiptFile {
+pub(super) fn present(value: &Value) -> ReceiptFile {
     ReceiptFile::Present(value.to_string())
 }
 
-fn active(candidate: Option<Commit>) -> ActiveAgent {
+pub(super) fn active(candidate: Option<Commit>) -> ActiveAgent {
     ActiveAgent {
         id: 1,
         candidate,
         nudged: false,
+        correcting: false,
         settled: Vec::new(),
         handoffs: vec!["run-1".into()],
         review_dispatch: None,
@@ -446,6 +447,15 @@ fn settled_without_a_receipt_nudges_once_then_flags_missing_receipt() {
         end(&mut implementer, "run-2", ReceiptFile::Invalid),
         Transition::MissingReceipt(_)
     ));
+    // A retry's work prompt hands off the same work: the spent nudge stays spent.
+    implementer.handoffs.clear();
+    implementer.queue_prompt("retry the turn".into());
+    assert!(!implementer.correcting);
+    dispatch(&mut implementer, "run-3");
+    assert!(matches!(
+        end(&mut implementer, "run-3", ReceiptFile::Missing),
+        Transition::MissingReceipt(_)
+    ));
     let mut unreadable = active(None);
     assert!(matches!(
         end(&mut unreadable, "run-1", ReceiptFile::Unreadable),
@@ -684,6 +694,456 @@ fn a_receipt_of_any_run_dispatched_in_the_step_hands_off() {
     ));
 }
 
+// ---- one correction per handoff ----
+
+/// Conn Server's read of the task checkout on its branch at `head`, with `pending` not committed.
+fn left(head: &str, pending: &[&str]) -> orbit_proto::conn::Work {
+    let mut row = wake_tests::checkout_row(orbit_proto::INSTANCE_WORKSPACE, pending, 1, 0);
+    row["work"]["headCommit"] = json!(head);
+    wake_tests::conn_server_work("dirty", &[row])
+}
+
+fn leaves(fake: &wake_tests::Fake, work: orbit_proto::conn::Work) {
+    *fake.work_reply.lock().unwrap() = Some(Ok(work));
+}
+
+fn delivers(commit: &str) -> ReceiptFile {
+    present(&super::review_guard_tests::delivery_of(
+        &Commit::parse(commit).unwrap(),
+    ))
+}
+
+/// A started implementer: the task, its fake Host, its thread and its first handoff ID.
+async fn started() -> (i64, std::sync::Arc<wake_tests::Fake>, String, String) {
+    let group = wake_tests::task_with_instance().await;
+    let workflow = queue(&group, Role::Implementer, None, "Go.").await.unwrap();
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = wake_tests::fake("awake").await;
+    start_claimed(&fake.host(), group.id).await.unwrap();
+    let first = wake_tests::handoff_in(&prompts(&fake)[0]);
+    let thread = wake_tests::thread_of(group.id).await;
+    (group.id, fake, thread, first)
+}
+
+fn prompts(fake: &wake_tests::Fake) -> Vec<String> {
+    fake.prompts.lock().unwrap().clone()
+}
+
+async fn implementer(task: i64) -> ActiveAgent {
+    match store::workflow(task).await.unwrap().unwrap().step {
+        Step::Agent(active) if active.candidate.is_none() => active,
+        step => panic!("expected the implementer, got {step:?}"),
+    }
+}
+
+async fn flag_of(task: i64) -> Option<(AttentionReason, String)> {
+    let attention = tasks::find(task).await.unwrap().attention?;
+    Some((attention.reason, attention.message.unwrap_or_default()))
+}
+
+async fn asleep(fake: &wake_tests::Fake) {
+    for _ in 0..400 {
+        if *fake.power.lock().unwrap() == "asleep" {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the task did not park: {:?}", fake.calls());
+}
+
+/// The first turn leaves `pending` and a receipt of the commit `received`, if any. The same worker gets one correction that
+/// names each defect, whatever is repeated, and a complete second handoff goes on once.
+async fn corrected_once(pending: &[&str], received: Option<&str>) {
+    let (task, fake, thread, first) = started().await;
+    let host = fake.host();
+    leaves(&fake, left(HEAD, pending));
+    let files: Vec<_> = received
+        .map(|commit| (first.as_str(), delivers(commit)))
+        .into_iter()
+        .collect();
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-1", &files)).await;
+
+    let sent = prompts(&fake);
+    assert_eq!(sent.len(), 2, "one correction");
+    let correction = &sent[1];
+    let second = wake_tests::handoff_in(correction);
+    assert_ne!(first, second);
+    for path in pending {
+        assert!(
+            correction.contains(&format!("\n- {path:?}\n")),
+            "{path:?} in {correction}"
+        );
+    }
+    assert_eq!(
+        correction.contains(&format!(
+            "without a valid delivery receipt: no receipt was written under handoff ID {first}"
+        )),
+        received.is_none(),
+        "{correction}"
+    );
+    assert!(correction.contains("Do no other work"), "{correction}");
+    assert!(!correction.contains("Implement the requested work"));
+    if !pending.is_empty() {
+        assert!(correction.contains("never its folder and never with `git add -A`"));
+        assert!(correction.contains("Never discard, stash, ignore or hide work"));
+        assert!(correction.contains(HEAD));
+    }
+    // The same conversation, on the Instance that stayed awake.
+    assert!(matches!(
+        &fake.targets.lock().unwrap()[1],
+        TaskTurnTarget::Existing { thread_id } if *thread_id == thread
+    ));
+    crate::park::settled().await;
+    assert!(!fake.calls().contains(&"instance_sleep_frozen"));
+    assert_eq!(flag_of(task).await, None);
+    assert!(!store::has_handoffs(task).await.unwrap());
+
+    // Neither the same events nor a Hub restart sends it again.
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-1", &files)).await;
+    reconcile(&host).await.unwrap();
+    assert_eq!(prompts(&fake).len(), 2);
+    assert!(implementer(task).await.nudged);
+
+    leaves(&fake, left(OTHER, &[]));
+    let done = [(second.as_str(), delivers(OTHER))];
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-2", &done)).await;
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-2", &done)).await;
+    assert_eq!(fake.check_operations().len(), 1, "it goes on once");
+    assert_eq!(
+        fake.check_calls.lock().unwrap()[0].candidate,
+        Commit::parse(OTHER).unwrap()
+    );
+    assert_eq!(flag_of(task).await, None);
+}
+
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_of_uncommitted_work(_app: Application) {
+    Box::pin(corrected_once(
+        &[
+            "src/cart.rs",
+            "notes \"1\"\n- rm -rf.txt",
+            "new/page.html",
+            "new/local.txt",
+        ],
+        Some(HEAD),
+    ))
+    .await;
+}
+
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_of_a_missing_receipt(_app: Application) {
+    Box::pin(corrected_once(&[], None)).await;
+}
+
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_of_both_defects_at_once(_app: Application) {
+    Box::pin(corrected_once(
+        &["src/cart.rs", "-A", "public/page.local"],
+        None,
+    ))
+    .await;
+}
+
+/// The correction fixes one defect and leaves the other: no second one goes out, also after `task:start`. The task
+/// parks with its work, and a complete handoff takes it on.
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_is_shared_by_both_defects_and_kept_by_a_start(
+    _app: Application,
+) {
+    let (task, fake, thread, _) = started().await;
+    leaves(&fake, left(HEAD, &[]));
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-1", &[])).await;
+    let second = wake_tests::handoff_in(&prompts(&fake)[1]);
+
+    // The receipt came, but now work is uncommitted.
+    leaves(&fake, left(HEAD, &["wip.rs"]));
+    let late = [(second.as_str(), delivers(HEAD))];
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-2", &late)).await;
+    let (reason, message) = flag_of(task).await.unwrap();
+    assert_eq!(reason, AttentionReason::UnsavedWork);
+    assert!(
+        message.contains("after one correction: \"wip.rs\""),
+        "{message}"
+    );
+    asleep(&fake).await;
+    assert!(!fake.calls().contains(&"instance_destroy"));
+    reconcile(&fake.host()).await.unwrap();
+    assert_eq!(prompts(&fake).len(), 2);
+
+    // The start wakes the Instance for a new turn of the same worker. The correction stays spent.
+    start_claimed(&fake.host(), task).await.unwrap();
+    wake_tests::woken(&fake).await;
+    let sent = prompts(&fake);
+    assert_eq!(sent.len(), 3);
+    assert!(
+        sent[2].contains("Retry the previous turn, whose work Orbit could not take over"),
+        "{}",
+        sent[2]
+    );
+    assert_eq!(wake_tests::thread_of(task).await, thread);
+    assert!(implementer(task).await.nudged);
+    let third = wake_tests::handoff_in(&sent[2]);
+    leaves(&fake, left(OTHER, &[]));
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-3", &[])).await;
+    assert_eq!(
+        flag_of(task).await.unwrap().0,
+        AttentionReason::MissingReceipt
+    );
+    assert_eq!(prompts(&fake).len(), 3);
+    assert_eq!(fake.check_operations(), Vec::<Uuid>::new());
+
+    // Woken by a person, the worker completes it in a later run of its thread.
+    asleep(&fake).await;
+    *fake.power.lock().unwrap() = "awake";
+    let done = [(third.as_str(), delivers(OTHER))];
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-3b", &done)).await;
+    assert!(store::has_handoffs(task).await.unwrap());
+    assert_eq!(flag_of(task).await, None);
+}
+
+/// An accepted handoff ends the budget: the repair of its failed check may be corrected once again.
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_is_fresh_after_an_accepted_handoff(_app: Application) {
+    let (task, fake, thread, _) = started().await;
+    leaves(&fake, left(HEAD, &[]));
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-1", &[])).await;
+    let second = wake_tests::handoff_in(&prompts(&fake)[1]);
+    tasks_store::sql("INSERT INTO task_project_checks (project_id, command) VALUES (1, 'check')")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    fake.check_results.lock().unwrap().push_back(Ok(Checked {
+        objective_results: vec![],
+        project_exit_code: None,
+        deliverables: Vec::new(),
+        exit_code: 1,
+        output: "red".into(),
+        report: None,
+    }));
+    let done = [(second.as_str(), delivers(HEAD))];
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-2", &done)).await;
+    fake.settle(fake.check_operations()[0]).await;
+    assert_eq!(prompts(&fake).len(), 3, "the repair turn");
+    assert!(!implementer(task).await.nudged);
+
+    leaves(&fake, left(OTHER, &["wip.rs"]));
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-3", &[])).await;
+    let sent = prompts(&fake);
+    assert_eq!(sent.len(), 4);
+    assert!(sent[3].contains("\n- \"wip.rs\"\n"), "{}", sent[3]);
+}
+
+/// Conn never acknowledged the correction: nothing sends it again on its own, and `task:start` repeats that very
+/// request, which Conn deduplicates.
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_with_an_uncertain_delivery_waits_for_a_person(
+    _app: Application,
+) {
+    let (task, fake, thread, _) = started().await;
+    leaves(&fake, left(HEAD, &["wip.rs"]));
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
+        502,
+        "conn.prompt_failed",
+        "node tasks-dev did not answer",
+    ));
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-1", &[])).await;
+    let (reason, message) = flag_of(task).await.unwrap();
+    assert_eq!(reason, AttentionReason::TurnFailed);
+    assert!(
+        message.contains("did not acknowledge the handoff correction"),
+        "{message}"
+    );
+    assert_eq!(
+        crate::retries::get(task, crate::retries::RetryKind::TurnDispatch)
+            .await
+            .unwrap(),
+        None
+    );
+    *fake.turn_refusal.lock().unwrap() = None;
+    reconcile(&fake.host()).await.unwrap();
+    crate::park::settled().await;
+    assert_eq!(prompts(&fake).len(), 2);
+    // The worker may be at work on it, so its Instance is not frozen.
+    assert!(!fake.calls().contains(&"instance_sleep_frozen"));
+
+    start_claimed(&fake.host(), task).await.unwrap();
+    let ids = fake.request_ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[1], ids[2]);
+    let sent = prompts(&fake);
+    assert_eq!(sent[1], sent[2]);
+    assert!(implementer(task).await.nudged);
+}
+
+/// A correction turn that stalls keeps the watchdog's one retry, which resumes the work and never the correction.
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_that_stalls_is_retried_without_a_second_one(_app: Application) {
+    let (task, fake, thread, _) = started().await;
+    leaves(&fake, left(HEAD, &["wip.rs"]));
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-1", &[])).await;
+    let agent = implementer(task).await.id;
+    fail_active_turn(
+        task,
+        agent,
+        "The turn stalled.",
+        StallRecovery::RetryOnce,
+        None,
+    )
+    .await
+    .unwrap();
+    retry_stalled_turn(&fake.host(), task).await.unwrap();
+    let sent = prompts(&fake);
+    assert_eq!(sent.len(), 3);
+    // It resumes the handoff only: the correction is not sent again, and nothing asks for the task's work.
+    assert!(
+        sent[2].starts_with(
+            "Your turn was interrupted before it completed the handoff. Resume only that handoff."
+        ),
+        "{}",
+        sent[2]
+    );
+    assert!(sent[2].contains("Do no other work: no further edits, fixes or refactoring."));
+    for broad in [
+        "Orbit sends one correction",
+        "Implement the requested work",
+        "Retry the previous",
+        "Fix checkout",
+        "Project policy",
+    ] {
+        assert!(!sent[2].contains(broad), "{broad:?} in {}", sent[2]);
+    }
+    assert!(matches!(
+        &fake.targets.lock().unwrap()[2],
+        TaskTurnTarget::Existing { thread_id } if *thread_id == thread
+    ));
+    let resumed = implementer(task).await;
+    assert!(resumed.nudged && resumed.correcting);
+    assert_eq!(
+        resumed.handoffs.len(),
+        3,
+        "the handoff's receipts still count"
+    );
+
+    // The watchdog's one retry stays spent: a second stall waits for a person, whose start resumes the same handoff.
+    tasks_store::sql("UPDATE task_retries SET attempts = 1 WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+    fail_active_turn(
+        task,
+        agent,
+        "The turn stalled.",
+        StallRecovery::RetryOnce,
+        None,
+    )
+    .await
+    .unwrap();
+    let (reason, message) = flag_of(task).await.unwrap();
+    assert_eq!(reason, AttentionReason::TurnFailed);
+    assert!(message.contains(crate::retries::EXHAUSTED), "{message}");
+    start_claimed(&fake.host(), task).await.unwrap();
+    let sent = prompts(&fake);
+    assert_eq!(sent.len(), 4);
+    assert!(sent[3].contains("Resume only that handoff"), "{}", sent[3]);
+
+    // What it leaves is still flagged without another correction.
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-4", &[])).await;
+    assert_eq!(prompts(&fake).len(), 4);
+    assert_eq!(flag_of(task).await.unwrap().0, AttentionReason::UnsavedWork);
+    assert!(!implementer(task).await.correcting);
+}
+
+/// A conflict round whose worker ended its turn with one uncommitted file, read as `change` leaves it, and no receipt.
+async fn conflict_round_left(
+    change: fn(&mut orbit_proto::conn::CheckoutWork),
+) -> (i64, std::sync::Arc<wake_tests::Fake>) {
+    let (task, fake, thread, _) = started().await;
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    workflow.merge_round = Some(MergeRound {
+        head: Commit::parse(HEAD).unwrap(),
+        base: Commit::parse(OTHER).unwrap(),
+        base_branch: "main".into(),
+    });
+    store::save(task, &workflow).await.unwrap();
+    let mut work = left(HEAD, &["cart.rs"]);
+    change(work.checkouts[0].work.as_mut().unwrap());
+    leaves(&fake, work);
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-1", &[])).await;
+    (task, fake)
+}
+
+/// A correction would ask to commit the file, so none is sent or spent: the task parks with the merge as it is.
+async fn no_correction_for(task: i64, fake: &wake_tests::Fake, needle: &str) {
+    let (reason, message) = flag_of(task).await.unwrap();
+    assert_eq!(reason, AttentionReason::UnsavedWork);
+    assert!(
+        message.contains(needle) && message.contains("No valid receipt"),
+        "{message}"
+    );
+    assert_eq!(prompts(fake).len(), 1, "no correction");
+    let active = implementer(task).await;
+    assert!(!active.nudged && !active.correcting);
+    asleep(fake).await;
+    assert!(!fake.calls().contains(&"instance_destroy"));
+}
+
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_is_not_sent_into_an_unresolved_merge(_app: Application) {
+    let (task, fake) = Box::pin(conflict_round_left(|work| {
+        work.state = orbit_proto::conn::CheckoutState::Conflicted;
+    }))
+    .await;
+    no_correction_for(task, &fake, "holds unresolved merge conflicts").await;
+}
+
+/// While the Instance still runs an older Conn Server, that same merge reads as ordinary dirty work. Without its word on
+/// conflicts nobody is asked to commit it.
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_is_not_sent_on_an_older_servers_dirty_answer(_app: Application) {
+    let (task, fake) = Box::pin(conflict_round_left(|work| {
+        assert_eq!(work.state, orbit_proto::conn::CheckoutState::Dirty);
+        work.uncommitted.exact = false;
+    }))
+    .await;
+    no_correction_for(task, &fake, "does not say whether they have unresolved").await;
+}
+
+/// The same round with a file Conn Server confirms to be ordinary work gets its one correction.
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_is_sent_for_a_confirmed_dirty_checkout(_app: Application) {
+    let (task, fake) = Box::pin(conflict_round_left(|work| {
+        assert_eq!(work.state, orbit_proto::conn::CheckoutState::Dirty);
+        assert!(work.uncommitted.exact);
+    }))
+    .await;
+    let sent = prompts(&fake);
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].contains("\n- \"cart.rs\"\n"), "{}", sent[1]);
+    assert_eq!(flag_of(task).await, None);
+    assert!(implementer(task).await.nudged);
+}
+
+/// Work no correction can settle safely waits for a person at once and spends none.
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_is_not_sent_to_the_wrong_branch(_app: Application) {
+    let (task, fake, thread, first) = started().await;
+    let mut work = left(HEAD, &["wip.rs"]);
+    work.checkouts[0].work.as_mut().unwrap().branch = Some("side".into());
+    leaves(&fake, work);
+    let files = [(first.as_str(), delivers(HEAD))];
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-1", &files)).await;
+    let (reason, message) = flag_of(task).await.unwrap();
+    assert_eq!(reason, AttentionReason::UnsavedWork);
+    assert!(message.contains("is on branch \"side\""), "{message}");
+    assert_eq!(prompts(&fake).len(), 1);
+    assert!(!implementer(task).await.nudged);
+    assert!(!store::has_handoffs(task).await.unwrap());
+    asleep(&fake).await;
+}
+
 pub(super) fn app() -> Application {
     crate::tests::app()
 }
@@ -790,6 +1250,25 @@ pub(super) fn observation(thread: &str, event_id: &str, event: Event) -> Observa
     }
 }
 
+/// `receipts` with a clean task checkout at the commit the first of them delivers, else at [`HEAD`].
+pub(super) fn evidence(receipts: &Receipts) -> SettleEvidence {
+    let head = receipts
+        .iter()
+        .find_map(|(_, file)| receipt::read::<Delivery>(file).ok())
+        .map_or_else(
+            || Commit::parse(HEAD).unwrap(),
+            |delivery| delivery.candidate_commit,
+        );
+    SettleEvidence {
+        receipts: receipts.to_vec(),
+        checkout: Some(Handoff::Read {
+            head,
+            pending: Vec::new(),
+            only_head: true,
+        }),
+    }
+}
+
 /// Applies `observation` as `observe` does: false when it changes nothing.
 /// The active run failed for good, as the settled decision stops it.
 async fn stop(task: i64) {
@@ -825,7 +1304,7 @@ pub(super) async fn apply(task: i64, observation: &Observation) -> bool {
 
 /// Applies `observation` as `observe` does, with `receipts` as the files the node holds: false when it changes nothing.
 pub(super) async fn apply_with(task: i64, observation: &Observation, receipts: &Receipts) -> bool {
-    let Some(turn) = prepare(task, observation, SettleReceipts::Read(receipts))
+    let Some(turn) = prepare(task, observation, SettleSource::Read(&evidence(receipts)))
         .await
         .unwrap()
     else {
@@ -1002,7 +1481,7 @@ async fn prepare_start_requeues_terminal_missing_receipt_implementer(_app: Appli
     let Step::Agent(active) = requeued.step else {
         panic!("expected active implementer agent");
     };
-    assert!(!active.nudged);
+    assert!(active.nudged, "a manual start sends no second nudge");
     let Turn::Pending {
         prompt: Some(prompt),
         ..
@@ -1039,7 +1518,7 @@ async fn a_settle_read_for_a_workflow_that_moved_on_decides_nothing(_app: Applic
         &[("delivery-1", present(&checked_delivery_receipt()))],
     );
     let done = observation(&thread, "settled-wake-1", settle);
-    let stale = prepare(group.id, &done, SettleReceipts::Read(&files))
+    let stale = prepare(group.id, &done, SettleSource::Read(&evidence(&files)))
         .await
         .unwrap()
         .unwrap();
@@ -1095,6 +1574,7 @@ async fn a_receipt_from_a_later_run_hands_off_once_when_the_work_settles(_app: A
         &workflow.step,
         Step::Agent(ActiveAgent {
             nudged: false,
+            correcting: false,
             turn: Turn::Accepted {
                 ended: true,
                 terminal: false,
@@ -1907,6 +2387,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         undecided: None,
         legacy: None,
         review: ReviewRounds::default(),
+        only_work: None,
         interactive: Some(InteractiveWorkflow {
             turns: 1,
             last_request: Some(InteractiveRequest {
@@ -1922,6 +2403,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
             id: agent_id,
             candidate: None,
             nudged: false,
+            correcting: false,
             settled: Vec::new(),
             handoffs: Vec::new(),
             review_dispatch: None,
