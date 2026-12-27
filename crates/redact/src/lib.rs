@@ -352,6 +352,16 @@ pub const COMMAND_OUTPUT_FIELDS: &[(&str, &[&str])] = &[
     ("instance.check", &["output"]),
     ("instance.check", &["objective_results", "*", "output"]),
     ("instance.check", &["deliverables", "*", "output"]),
+    // Every text an external workflow wrote. The receipt's checked commits and patch digest are data.
+    ("instance.workflow_run", &["output_tail"]),
+    ("instance.workflow_run", &["receipt", "changed_files", "*"]),
+    ("instance.workflow_run", &["receipt", "ecosystems", "*"]),
+    ("instance.workflow_run", &["receipt", "package_summary"]),
+    ("instance.workflow_run", &["receipt", "failed_command"]),
+    ("instance.workflow_run", &["receipt", "sanitized_summary"]),
+    ("instance.workflow_run", &["receipt", "evidence_excerpt"]),
+    ("instance.workflow_run", &["receipt", "pr_title"]),
+    ("instance.workflow_run", &["receipt", "pr_body"]),
     // Agent `node.converge` action: per-role failed-step error.
     ("node.converge", &["roles", "*", "error"]),
     // Hub `node.converge` Operation: per-node role and tool failed-step errors.

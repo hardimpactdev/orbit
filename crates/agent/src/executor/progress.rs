@@ -27,6 +27,11 @@ impl Drop for Scope {
     }
 }
 
+/// The id of the order this thread runs, `None` without a reporter.
+pub fn order() -> Option<String> {
+    SINK.with(|s| s.borrow().as_ref().map(|(order, _)| order.clone()))
+}
+
 /// Reports one phase of the order this thread runs. `detail` never holds a secret.
 pub fn report(phase: &str, state: &str, seconds: Option<f64>, detail: Option<&str>) {
     SINK.with(|s| {
@@ -58,7 +63,9 @@ mod tests {
                 Box::new(move |p| seen.lock().expect("seen").push(p)),
             );
             report("container", "done", Some(1.5), None);
+            assert_eq!(order().as_deref(), Some("op.0"));
         }
+        assert_eq!(order(), None);
         report("after", "running", None, None);
         let seen = seen.lock().expect("seen");
         assert_eq!(seen.len(), 1);

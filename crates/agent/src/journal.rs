@@ -40,7 +40,8 @@ pub enum Recall {
 /// the write twice. A `ci.scaleset_run` consumes a one-use GitHub Actions JIT configuration and runs an ephemeral job.
 /// A `macos.app_sign` order publishes signed artifact chunks under one single-use output object key: when the agent
 /// stopped mid-signing or mid-upload, re-running the same order would risk ambiguous or corrupted output; the caller
-/// must issue a fresh order with a new output key.
+/// must issue a fresh order with a new output key. An `instance.workflow_run` commits to the task's workspace: after an
+/// interruption nothing says how far the workflow came.
 pub fn at_most_once(kind: &str) -> bool {
     matches!(
         kind,
@@ -48,6 +49,7 @@ pub fn at_most_once(kind: &str) -> bool {
             | action::CI_SCALESET_RUN
             | action::MACOS_APP_SIGN
             | action::MACOS_IOS_DELIVERY
+            | action::INSTANCE_WORKFLOW_RUN
     )
 }
 
@@ -69,6 +71,10 @@ fn interrupted(kind: &str) -> ActionError {
         action::MACOS_IOS_DELIVERY => ActionError::coded(
             "operation.interrupted",
             "macos.ios_delivery was interrupted before completion; inspect state or send a fresh order with a new id",
+        ),
+        action::INSTANCE_WORKFLOW_RUN => ActionError::coded(
+            "operation.interrupted",
+            "the agent stopped while the instance.workflow_run ran; it may have changed the workspace and never runs again",
         ),
         _ => ActionError::coded(
             "operation.interrupted",
@@ -435,6 +441,30 @@ mod tests {
             journal.recall(done_id, action::MACOS_IOS_DELIVERY).unwrap(),
             Recall::Answer(receipt)
         );
+    }
+
+    #[test]
+    fn a_started_workflow_run_is_interrupted_forever_and_a_finished_one_is_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let kind = action::INSTANCE_WORKFLOW_RUN;
+        assert!(at_most_once(kind));
+
+        let id = "op.instance.workflow-run.0";
+        assert_eq!(journal.recall(id, kind).unwrap(), Recall::New);
+        journal.start(id, kind).unwrap();
+        let Recall::Answer(answer) = journal.recall(id, kind).unwrap() else {
+            panic!("a started instance.workflow_run resumed");
+        };
+        assert!(!answer.ok);
+        assert_eq!(answer.error_code.as_deref(), Some("operation.interrupted"));
+        assert_eq!(journal.recall(id, kind).unwrap(), Recall::Answer(answer));
+
+        let done = "op.instance.workflow-run.1";
+        let receipt = ActionResult::success(uuid::Uuid::nil(), json!({"process_exit_code": 0}));
+        journal.start(done, kind).unwrap();
+        journal.put(done, kind, &receipt).unwrap();
+        assert_eq!(journal.recall(done, kind).unwrap(), Recall::Answer(receipt));
     }
 
     #[test]

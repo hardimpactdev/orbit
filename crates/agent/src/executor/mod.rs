@@ -36,6 +36,7 @@ pub mod vpn;
 mod websocket;
 
 use chrono::{DateTime, Utc};
+use orbit_proto::instance_workflow::WorkflowRun;
 use orbit_proto::{ActionError, ActionRequest, ActionResult, action};
 
 use crate::orders::finalize;
@@ -93,12 +94,22 @@ pub struct Context {
 }
 
 /// Runs one action by its kind, taking ownership of `req` so secret-bearing JSON params (such as
-/// `ci.scaleset_run`'s one-use `jit_config`) are zeroized before long-running execution begins.
+/// `ci.scaleset_run`'s one-use `jit_config` and `instance.workflow_run`'s repository token) are zeroized before
+/// long-running execution begins.
 pub(crate) fn dispatch_owned(ctx: &Context, mut req: ActionRequest) -> ActionResult {
     if req.kind == action::CI_SCALESET_RUN {
         let result = scaleset::run_owned_action(ctx, req.id, &mut req.params);
         orbit_proto::seal::zeroize_value(&mut req.params);
         return result;
+    }
+    if req.kind == action::INSTANCE_WORKFLOW_RUN {
+        let order = WorkflowRun::parse(&req.params);
+        orbit_proto::seal::zeroize_value(&mut req.params);
+        let result = order.and_then(|order| {
+            let _instance = instance_lock::hold(order.instance_id);
+            instance::workflow::run(ctx, order)
+        });
+        return finalize(req.id, &req.kind, result);
     }
     let result = dispatch(ctx, &req);
     orbit_proto::seal::zeroize_value(&mut req.params);
@@ -126,6 +137,9 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     }
     let result = match req.kind.as_str() {
         action::INSTANCE_CHECK => instance::check::run(ctx, &req.params),
+        action::INSTANCE_WORKFLOW_RUN => {
+            WorkflowRun::parse(&req.params).and_then(|order| instance::workflow::run(ctx, order))
+        }
         action::INSTANCE_TASK_EXPORT => instance::publish::export(ctx, &req.params),
         action::INSTANCE_TASK_VERIFY => instance::publish::verify(ctx, &req.params),
         action::INSTANCE_TASK_MERGE_BASE => instance::publish::fetch_merge_base(ctx, &req.params),

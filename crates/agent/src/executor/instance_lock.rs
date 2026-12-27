@@ -34,6 +34,7 @@ pub fn instance_of(kind: &str, params: &Value) -> Option<u64> {
         kind,
         action::INSTANCE_CREATE
             | action::INSTANCE_CHECK
+            | action::INSTANCE_WORKFLOW_RUN
             | action::INSTANCE_TASK_EXPORT
             | action::INSTANCE_TASK_VERIFY
             | action::INSTANCE_TASK_MERGE_BASE
@@ -206,6 +207,7 @@ mod tests {
     fn only_changes_of_an_instances_processes_hold_it() {
         let i = json!({"instance_id": 7, "process_id": 3});
         assert_eq!(instance_of(action::INSTANCE_DEPLOY, &i), Some(7));
+        assert_eq!(instance_of(action::INSTANCE_WORKFLOW_RUN, &i), Some(7));
         assert_eq!(instance_of(action::PROCESS_CREATE, &i), Some(7));
         assert_eq!(instance_of(action::PROCESS_STOP, &i), Some(7));
         assert_eq!(

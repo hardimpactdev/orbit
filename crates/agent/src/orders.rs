@@ -416,6 +416,80 @@ mod tests {
         assert_eq!(checked.deliverables[1].output, "format TOKEN=[REDACTED]");
     }
 
+    #[test]
+    fn finalized_workflow_run_redacts_every_text_and_keeps_the_patch_digest() {
+        use orbit_proto::instance_workflow::WorkflowReply;
+        let secret = "ghp_syntheticLeakedByWorkflow0123456789";
+        let text = format!("TOKEN={secret}");
+        let digest = "b".repeat(64);
+        let result = finalize(
+            uuid::Uuid::new_v4(),
+            action::INSTANCE_WORKFLOW_RUN,
+            Ok(json!({
+                "receipt": {
+                    "schema_version": 1, "request_id": "run-1", "outcome": "ready_for_pr",
+                    "base_commit": "a".repeat(40), "head_commit": "c".repeat(40),
+                    "changed_files": [text], "ecosystems": [text], "package_summary": text,
+                    "patch_sha256": digest, "patch_bytes": 1, "failed_command": text,
+                    "exit_code": 1, "sanitized_summary": text, "evidence_excerpt": text,
+                    "evidence_truncated": false, "pr_title": text, "pr_body": text,
+                },
+                "output_tail": text, "process_exit_code": 0,
+            })),
+        );
+        let stored = result.output.to_string();
+        assert!(!stored.contains(secret), "{stored}");
+        assert_eq!(stored.matches("TOKEN=[REDACTED]").count(), 9, "{stored}");
+        let reply: WorkflowReply = serde_json::from_value(result.output).unwrap();
+        assert_eq!(reply.receipt.patch_sha256, Some(digest));
+        assert_eq!(reply.receipt.validate(), Ok(()));
+
+        let failed = finalize(
+            uuid::Uuid::new_v4(),
+            action::INSTANCE_WORKFLOW_RUN,
+            Err(ActionError::coded("workflow.runner_failed", &text)),
+        );
+        assert_eq!(failed.error_code.as_deref(), Some("workflow.runner_failed"));
+        assert!(!failed.error.unwrap().contains(secret));
+    }
+
+    /// A workflow commits to the workspace: a copy that arrives while it runs is left to that run, and one that arrives
+    /// after the agent stopped in the middle is answered as interrupted. Neither runs it again.
+    #[tokio::test]
+    async fn a_workflow_run_never_runs_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Arc::new(SealKey::generate());
+        let consumer = test_consumer(dir.path(), &key, true);
+        let kind = action::INSTANCE_WORKFLOW_RUN;
+        let id = "op.instance.workflow-run.0";
+        let payload = sealed_payload(id, kind, &key);
+        let deliver = async || {
+            let (delivery, acks) = FakeDelivery::new(payload.clone());
+            consumer.handle(delivery, Duration::from_secs(30)).await;
+            acks.sent()
+        };
+
+        let running = consumer.handler.claim(id).unwrap();
+        consumer.journal.start(id, kind).unwrap();
+        assert!(deliver().await.is_empty());
+        assert_eq!(consumer.journal.get(id).unwrap().unwrap().result, None);
+
+        // The agent stops here, before it stored a result.
+        drop(running);
+        for _ in 0..2 {
+            assert_eq!(deliver().await, [Sent::DoubleAck]);
+        }
+        let published = consumer.receipts.published.lock().unwrap();
+        assert_eq!(published.len(), 2);
+        for receipt in published.iter() {
+            assert_eq!(
+                receipt.result.error_code.as_deref(),
+                Some("operation.interrupted")
+            );
+        }
+        assert_eq!(consumer.handler.runs.load(Ordering::SeqCst), 0);
+    }
+
     struct FakeDelivery {
         payload: Vec<u8>,
         acks: Recorder,

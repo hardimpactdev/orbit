@@ -29,9 +29,9 @@ use super::{Context, WORKSPACE, conn, container_name, git_at, in_workspace, pars
 use crate::executor::cancellation;
 
 /// `runuser`'s own path.
-const RUNUSER: &str = "/usr/sbin/runuser";
+pub(super) const RUNUSER: &str = "/usr/sbin/runuser";
 /// The `PATH` systemd starts from before the runtime folder's part (`roles::instances`' `SYSTEM_PATH`).
-const SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub(super) const SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// How long resolving the application folder may take.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -61,7 +61,7 @@ fi
 "#;
 
 /// Open without following links or blocking on a FIFO. Check the opened descriptor before reading.
-const REPORT_READ: &str = r#"/usr/bin/python3 -IS -c '
+pub(super) const REPORT_READ: &str = r#"/usr/bin/python3 -IS -c '
 import os, stat, sys
 fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 info = os.fstat(fd)
@@ -240,7 +240,7 @@ impl Steps for Instance<'_> {
 
 /// The runtime's login-shell file in the container, which `roles::instances` writes beside its systemd
 /// `DefaultEnvironment` drop-in.
-fn runtime_profile(prefix: &str) -> String {
+pub(super) fn runtime_profile(prefix: &str) -> String {
     format!("/etc/profile.d/90-{prefix}-runtime.sh")
 }
 
@@ -319,7 +319,7 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
 }
 
 /// The last `limit` bytes of the output.
-fn output_tail(reader: &mut dyn BufRead, limit: usize) -> io::Result<Vec<u8>> {
+pub(super) fn output_tail(reader: &mut dyn BufRead, limit: usize) -> io::Result<Vec<u8>> {
     let mut output = Vec::with_capacity(limit.min(OUTPUT_BYTES));
     let mut chunk = [0; 8192];
     loop {

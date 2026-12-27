@@ -12,6 +12,7 @@ pub mod interrupt;
 pub mod kinds;
 pub mod power;
 pub mod progress;
+pub mod workflow;
 
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Mutex, time::Duration};
 
@@ -287,6 +288,7 @@ fn plain_order_timeout(kind: &str, params: &Value) -> Duration {
         action::ROUTE_INGRESS_WATCH => orbit_proto::INGRESS_CUTOVER_TIMEOUT + ACTION_TIMEOUT,
         action::CI_SCALESET_RUN => ci_scaleset_run_timeout(params),
         action::MACOS_IOS_DELIVERY => ios_delivery_timeout(params),
+        action::INSTANCE_WORKFLOW_RUN => workflow_run_timeout(params),
         _ => action_timeout(kind),
     }
 }
@@ -321,6 +323,17 @@ fn ci_scaleset_run_timeout(params: &Value) -> Duration {
         exec.saturating_add(cleanup)
             .saturating_add(ss::ORDER_TIMEOUT_MARGIN_SECONDS),
     )
+}
+
+/// The budget of an `instance.workflow_run` order: the runner's own limit and the work around it.
+fn workflow_run_timeout(params: &Value) -> Duration {
+    use orbit_proto::instance_workflow as iw;
+    let runner = params
+        .get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(iw::DEFAULT_TIMEOUT_SECONDS)
+        .clamp(iw::MIN_TIMEOUT_SECONDS, iw::MAX_TIMEOUT_SECONDS);
+    Duration::from_secs(runner) + iw::ORDER_MARGIN
 }
 
 /// The budget of a `macos.ios_delivery` order: phase timeout (10m prepare / 15m deliver) plus
@@ -1440,6 +1453,30 @@ pub async fn send_order(
 }
 
 pub use cancel::OrderReceiptOutcome;
+pub use workflow::{cancel_workflow_run, recall_workflow_run, send_workflow_run};
+
+/// The public key an order or call to `node` is sealed to.
+async fn seal_recipient(node: &str) -> Result<String, JobError> {
+    match db::node_seal_key(node).await.map_err(db_err)? {
+        None => Err(format!("node {node} not found").into()),
+        Some(None) => Err(format!(
+            "node {node} has no seal key yet: its agent sends one with its first heartbeat"
+        )
+        .into()),
+        Some(Some(key)) => Ok(key),
+    }
+}
+
+fn check_order_id(id: &str) -> Result<(), JobError> {
+    if orbit_proto::is_order_id(id) {
+        Ok(())
+    } else {
+        Err(JobError::coded(
+            "operation.order_id_invalid",
+            format_args!("order id {id} is not 1 to 100 letters, digits, '-' or '.'"),
+        ))
+    }
+}
 
 /// Sends one action as order `id` ([`step_order_id`]) and returns the full [`orbit_proto::ActionResult`]
 /// receipt, preserving structured failure evidence in `output` when `ok` is `false`.
@@ -1469,28 +1506,14 @@ pub async fn send_order_receipt_outcome(
 ) -> Result<OrderReceiptOutcome, JobError> {
     let mut params = ZeroizingParams(params);
     // The agent drops an order whose id it cannot journal without a receipt; refuse it here instead of waiting it out.
-    if !orbit_proto::is_order_id(&id) {
-        return Err(JobError::coded(
-            "operation.order_id_invalid",
-            format_args!("order id {id} is not 1 to 100 letters, digits, '-' or '.'"),
-        ));
-    }
+    check_order_id(&id)?;
     state.firewall_ports.configure_order(kind, &mut params.0)?;
     let timeout = order_timeout(kind, &params.0);
     if !state.node_states.reads_present_names(node) {
         former_names::apply(kind, &mut params.0);
     }
     // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.
-    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
-        None => return Err(format!("node {node} not found").into()),
-        Some(None) => {
-            return Err(format!(
-                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-            )
-            .into());
-        }
-        Some(Some(key)) => key,
-    };
+    let recipient = seal_recipient(node).await?;
     let order = Order::sealed(
         id,
         kind.into(),
@@ -1523,12 +1546,7 @@ pub async fn wait_order_receipt(
     order_id: &str,
     timeout: Duration,
 ) -> Result<orbit_proto::ActionResult, JobError> {
-    if !orbit_proto::is_order_id(order_id) {
-        return Err(JobError::coded(
-            "operation.order_id_invalid",
-            format_args!("order id {order_id} is not 1 to 100 letters, digits, '-' or '.'"),
-        ));
-    }
+    check_order_id(order_id)?;
     state.bus.wait_receipt(node, order_id, timeout).await
 }
 
@@ -1543,22 +1561,8 @@ pub async fn recall_order_journal(
     order_id: &str,
     timeout: Duration,
 ) -> Result<orbit_proto::ActionResult, JobError> {
-    if !orbit_proto::is_order_id(order_id) {
-        return Err(JobError::coded(
-            "operation.order_id_invalid",
-            format_args!("order id {order_id} is not 1 to 100 letters, digits, '-' or '.'"),
-        ));
-    }
-    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
-        None => return Err(format!("node {node} not found").into()),
-        Some(None) => {
-            return Err(format!(
-                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-            )
-            .into());
-        }
-        Some(Some(key)) => key,
-    };
+    check_order_id(order_id)?;
+    let recipient = seal_recipient(node).await?;
     let expired_at = Utc::now() - chrono::Duration::seconds(60);
     let probe = Order::sealed(
         order_id.to_owned(),
@@ -2403,6 +2407,15 @@ mod order_id_tests {
                     + margin
             )
         );
+    }
+
+    #[test]
+    fn a_workflow_run_order_outlasts_its_runner() {
+        let waits = |params| order_timeout(action::INSTANCE_WORKFLOW_RUN, &params).as_secs();
+        let margin = orbit_proto::instance_workflow::ORDER_MARGIN.as_secs();
+        assert_eq!(waits(json!({"timeout_seconds": 60})), 60 + margin);
+        assert_eq!(waits(json!({})), 1800 + margin);
+        assert_eq!(waits(json!({"timeout_seconds": 999_999})), 86_400 + margin);
     }
 
     #[test]

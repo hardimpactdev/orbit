@@ -40,6 +40,7 @@ pub mod instance;
 pub mod instance_check;
 pub mod instance_inventory;
 pub mod instance_publish;
+pub mod instance_workflow;
 pub mod ios_delivery;
 pub mod jetstream;
 pub mod kv;
@@ -582,6 +583,10 @@ pub mod action {
     pub const INSTANCE_DESTROY: &str = "instance.destroy";
     /// Verify a candidate and run a Project check in a restricted Instance.
     pub const INSTANCE_CHECK: &str = "instance.check";
+    /// Runs one pinned external Swamp workflow in a restricted Instance ([`super::instance_workflow::WorkflowRun`] ->
+    /// [`super::instance_workflow::WorkflowReply`]). The host fetches the workflow repository; its token never enters the
+    /// Instance. Runs at most once.
+    pub const INSTANCE_WORKFLOW_RUN: &str = "instance.workflow_run";
     pub const INSTANCE_TASK_EXPORT: &str = "instance.task_export";
     pub const INSTANCE_TASK_VERIFY: &str = "instance.task_verify";
     pub const INSTANCE_TASK_MERGE_BASE: &str = "instance.task_merge_base";
@@ -908,6 +913,7 @@ pub mod action {
         INSTANCE_DEPLOY,
         INSTANCE_DESTROY,
         INSTANCE_CHECK,
+        INSTANCE_WORKFLOW_RUN,
         INSTANCE_TASK_EXPORT,
         INSTANCE_TASK_VERIFY,
         INSTANCE_TASK_MERGE_BASE,

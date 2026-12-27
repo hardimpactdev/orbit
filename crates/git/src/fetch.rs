@@ -151,7 +151,7 @@ impl Drop for Credential {
 }
 
 /// A source whose operands are checked and whose credential is read.
-enum Checked<'a> {
+pub(crate) enum Checked<'a> {
     Url(&'a str, Option<Credential>),
     Bundle(String),
 }
@@ -648,7 +648,7 @@ impl Drop for Scratch {
 use std::os::unix::fs::DirBuilderExt as _;
 
 /// The `GIT_ALLOW_PROTOCOL` value, settings, and environment one source's calls take.
-fn transport<'a>(
+pub(crate) fn transport<'a>(
     source: &'a Checked<'_>,
 ) -> (Option<&'static str>, Vec<String>, &'a [(String, String)]) {
     match source {
@@ -671,7 +671,7 @@ pub(crate) fn fetching(transport: &str) -> Vec<String> {
 }
 
 /// A failure of one transport call: Git's own message only when no credential took part.
-fn transport_failure(source: &Checked<'_>, what: &str, ran: &crate::Ran) -> Failure {
+pub(crate) fn transport_failure(source: &Checked<'_>, what: &str, ran: &crate::Ran) -> Failure {
     match source {
         Checked::Url(_, Some(_)) => Failure::new(
             CODE,
@@ -685,7 +685,7 @@ fn transport_failure(source: &Checked<'_>, what: &str, ran: &crate::Ran) -> Fail
 }
 
 /// The node's egress proxy ([`orbit_host::egress_proxy`]), confined to Node HTTPS fetches.
-fn proxy_env(
+pub(crate) fn proxy_env(
     system: &NodeSystem,
     source: &Checked<'_>,
     env: &[(String, String)],

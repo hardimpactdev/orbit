@@ -4,6 +4,7 @@
 //! - [`checkout`]: the branch of one work tree, checked out, renamed, reset or cleaned.
 //! - [`worktree_read`]: the state of one work tree, read only.
 //! - [`history_read`]: answers about one repository's commit graph, read only.
+//! - [`archive_commit`]: the files of one pinned commit of an HTTPS remote, as one tar file on the node.
 //! - [`bundle_ensure`]: one bundle file of one ref, written from a repository on the node.
 //!
 //! An input may name `at`: one Incus instance on this host and a non-root user in it. Git then runs inside that instance,
@@ -25,6 +26,7 @@ macro_rules! git_fixture {
     };
 }
 
+mod archive;
 mod bundle;
 mod checkout;
 mod fetch;
@@ -42,6 +44,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+pub use archive::archive_commit;
 pub use bundle::{bundle_ensure, header as bundle_header, verify_checkout, BundleInput, Head};
 pub use checkout::{checkout, head_commit, init_worktree, CheckedOut, CheckoutInput};
 pub use fetch::{askpass_env, fetch, remote_head, FetchInput, Fetched};

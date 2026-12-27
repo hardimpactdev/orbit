@@ -86,6 +86,7 @@ mod power;
 mod rebind;
 mod rootfs;
 mod transfer;
+pub(super) mod workflow;
 pub(super) use power::ensure_live_awake;
 pub use power::{
     power_discard, power_forget, reconcile_stopped_defaults, restore_autostart_if_running,

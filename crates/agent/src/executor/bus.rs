@@ -1125,6 +1125,42 @@ mod tests {
         );
     }
 
+    /// A cancel before the start fences a workflow run for good; one during it stops its exec, and one after it changes
+    /// nothing.
+    #[test]
+    fn a_workflow_run_is_fenced_before_it_starts_and_signaled_while_it_runs() {
+        use crate::journal::Recall;
+        use rpc::CancelOrderReply;
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let running = Running::default();
+        let kind = action::INSTANCE_WORKFLOW_RUN;
+        let cancel = |id: &str| {
+            let call = rpc::CancelOrder {
+                id: id.into(),
+                kind: kind.into(),
+            };
+            running.cancel(&journal, call).unwrap()
+        };
+
+        assert_eq!(cancel("op.workflow.0"), CancelOrderReply::Fenced);
+        let Recall::Answer(fenced) = journal.recall("op.workflow.0", kind).unwrap() else {
+            panic!("a fenced workflow run may start");
+        };
+        assert_eq!(fenced.error_code.as_deref(), Some(rpc::CANCELLED));
+
+        let active = running.claim("op.workflow.1").unwrap();
+        journal.start("op.workflow.1", kind).unwrap();
+        assert!(!active.signal.is_cancelled());
+        assert_eq!(cancel("op.workflow.1"), CancelOrderReply::Signaled);
+        assert!(active.signal.is_cancelled());
+        let done = ActionResult::failure(Uuid::nil(), rpc::cancelled());
+        journal.put("op.workflow.1", kind, &done).unwrap();
+        drop(active);
+        assert_eq!(cancel("op.workflow.1"), CancelOrderReply::Finished);
+    }
+
     /// The swap waits for background host changes, at most `settle`; none starts meanwhile.
     #[tokio::test]
     async fn the_swap_waits_for_background_changes_up_to_a_bound() {
