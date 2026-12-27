@@ -78,7 +78,8 @@ Install on a host: `rsync -a dev/fanout/ <host>:orbit-fanout/` (`orbit-host-copy
 - **Bases from before `orbit-hub`:** a base whose inner Hub guest has no `orbit-hub.service` is not converted. `refresh` and
   `orbit-runtime-refresh` refuse it before they change its runtime: delete the base, `seed` it again, and make its clones again.
 - **Bases from before `orbit-bus`:** `orbit-runtime-refresh` replaces the inner Hub guest's former broker by `orbit-bus` once. The
-  inner agents keep their settings and find the Hub at the address they had for the broker.
+  inner agents keep their settings and find the Hub at the address they had for the broker. A fleet whose broker was moved to a
+  node is refused before anything changes: that node cannot take the bus over, so make the fleet again.
 
 ## Use
 

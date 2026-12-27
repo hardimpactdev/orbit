@@ -234,7 +234,6 @@ UNIT
 cat >/etc/systemd/system/orbit-hub.service <<UNIT
 [Unit]
 After=orbit-bus.service
-Wants=orbit-bus.service
 [Service]
 EnvironmentFile=/etc/orbit/hub.env
 ${managed ? "EnvironmentFile=-/opt/orbit-hub/current/proof.env" : ""}

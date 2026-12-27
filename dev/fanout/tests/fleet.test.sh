@@ -1005,10 +1005,11 @@ sed -e "s|^RT=.*|RT=$RT_TEST|" -e "s|^AG=.*|AG=$tmp/agent|" -e "s|^SRC=.*|SRC=$t
     -e "s|^GW_ENV=.*|GW_ENV=$tmp/etc/orbit/hub.env|" \
     -e "s|^UNITS=.*|UNITS=$tmp/units|" \
     -e "s|^BUS_CONFIG=.*|BUS_CONFIG=$tmp/etc/orbit/bus.json|" \
+    -e "s|^SUDOERS=.*|SUDOERS=$tmp/sudoers|" \
     -e "s|/var/lib/orbit/hub.db|$tmp/hub.db|" \
     -e 's|^commit=.*|commit=$TEST_COMMIT|' -e "s|/opt/orbit-runtime/current/bin/|$RT_TEST/current/bin/|g" \
     -e "s|/proc/\$pid/exe|$tmp/running/\$u|g" "$HERE/orbit-runtime-refresh" >"$tmp/refresh"
-mkdir -p "$tmp/running" "$tmp/units" "$tmp/etc/orbit"
+mkdir -p "$tmp/running" "$tmp/units" "$tmp/etc/orbit" "$tmp/sudoers"
 : >"$tmp/units/orbit-hub.service"
 : >"$tmp/units/orbit-bus.service"
 cat >"$tmp/chown" <<'SH'
@@ -1058,7 +1059,7 @@ HUB
     chmod +x "$tmp/release/orbit-hub"
 }
 config="$tmp/etc/orbit/bus.json"
-printf 'ORBIT_SERVING_ADDRESS=10.232.2.11\n' >"$tmp/etc/orbit/hub.env"
+printf 'ORBIT_SERVING_NODE=home\nORBIT_SERVING_ADDRESS=10.232.2.11\n' >"$tmp/etc/orbit/hub.env"
 hub one
 echo bus >"$tmp/release/orbit-bus"
 echo agent >"$tmp/release/orbit-agent"
@@ -1069,6 +1070,10 @@ refresh $'orbit-bus\norbit-hub\n'
 grep -q '"root":"root-1"' "$config"
 if grep -q secret- "$RT_TEST/out"; then echo "FAIL: the bus's key reached the output" >&2; exit 1; fi
 first=$(cat "$config")
+# The Hub's user may switch the bus off, and nothing else.
+[ "$(stat -c '%a' "$tmp/sudoers/orbit-bus")" = 440 ]
+[ "$(cat "$tmp/sudoers/orbit-bus")" = 'orbit-hub ALL=(root) NOPASSWD: /usr/bin/systemctl disable --now orbit-bus.service' ]
+[ -z "$(find "$tmp/sudoers" -name '*.new')" ]
 
 # Under the same root and address the config stays, and only what changed restarts.
 echo newer >"$tmp/release/orbit-agent"
@@ -1124,30 +1129,52 @@ fi
 grep -q "no orbit-hub.service" "$RT_TEST/err"
 [ "$(readlink "$RT_TEST/current")" = "$before" ]
 
-# One seeded with the former broker gets the bus in its place, and the Hub starts after the bus from then on.
+# So is one whose former broker was moved to a node: its records would name a bus that nobody runs.
+records() {
+    python3 - "$tmp/hub.db" "$@" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("CREATE TABLE IF NOT EXISTS node_roles (node, role, status)")
+db.execute("DELETE FROM node_roles")
+db.execute("INSERT INTO node_roles VALUES (?, ?, 'active')", sys.argv[2:])
+db.commit()
+PY
+}
+mv "$tmp/former.service" "$tmp/units/orbit-hub.service"
+records app-dev nats
+: >"$RT_TEST/events"
+if TEST_COMMIT=refused bash "$tmp/refresh" 2>"$RT_TEST/err"; then
+    echo "FAIL: a fleet whose broker was moved to a node must be refused" >&2
+    exit 1
+fi
+grep -q "moved to app-dev" "$RT_TEST/err"
+[ "$(readlink "$RT_TEST/current")" = "$before" ]
+[ ! -s "$RT_TEST/events" ]
+
+# One seeded with the former broker gets the bus in its place, also when the Hub's own node holds the broker's role. The Hub
+# starts after the bus from then on, and never starts it.
+records home nats
 printf '[Unit]\nAfter=network-online.target nats-server.service\nWants=nats-server.service\n' >"$tmp/units/orbit-hub.service"
 rm "$tmp/units/orbit-bus.service" "$config"
 hub three root-2
 refresh $'orbit-bus\n'
 diff <(bash "$tmp/refresh" unit) "$tmp/units/orbit-bus.service"
-[ "$(cat "$tmp/units/orbit-hub.service")" = $'[Unit]\nAfter=network-online.target orbit-bus.service\nWants=orbit-bus.service' ]
+[ "$(cat "$tmp/units/orbit-hub.service")" = $'[Unit]\nAfter=network-online.target orbit-bus.service' ]
 grep -q '^disable --now --quiet nats-server.service$' "$RT_TEST/events"
 [ -f "$config" ]
 
 # While a node holds the bus role, its agent runs the bus: the one beside the Hub is neither needed nor touched.
-python3 - "$tmp/hub.db" <<'PY'
-import sqlite3, sys
-db = sqlite3.connect(sys.argv[1])
-db.execute("CREATE TABLE node_roles (node, role, status)")
-db.execute("INSERT INTO node_roles VALUES ('app-dev', 'bus', 'active')")
-db.commit()
-PY
+records app-dev bus
 mv "$tmp/units/orbit-bus.service" "$tmp/former.service"
 rm "$config"
 hub five
 echo another >"$tmp/release/orbit-bus"
 refresh $'orbit-hub\n' orbit-bus orbit-bus
 [ ! -e "$config" ] && [ ! -e "$tmp/units/orbit-bus.service" ]
+if grep -q '^Wants=.*orbit-bus' "$tmp/units/orbit-hub.service" "$HERE/inner-setup.sh"; then
+    echo "FAIL: a Hub that starts must not start the bus that was moved away" >&2
+    exit 1
+fi
 mv "$tmp/former.service" "$tmp/units/orbit-bus.service"
 rm "$tmp/hub.db"
 hub three root-2

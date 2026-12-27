@@ -19,18 +19,19 @@ SRC=/srv/workspace/target/release
 GW_ENV=/etc/orbit/hub.env
 UNITS=/etc/systemd/system
 BUS_CONFIG=/etc/orbit/bus.json
+SUDOERS=/etc/sudoers.d
 
 # hub_guest <command...>: runs it in the Hub's guest.
 hub_guest() { incus exec gateway -- "$@"; }
 
-# bus_holder: the node that holds the bus role in the Hub's records, whose agent runs the bus there. Nothing while the bus
-# runs beside the Hub.
-bus_holder() {
-  hub_guest python3 - /var/lib/orbit/hub.db <<'PY'
+# holder <role>: the node that holds the role in the Hub's records. For bus that is the node whose agent runs the bus, and
+# nothing while the bus runs beside the Hub.
+holder() {
+  hub_guest python3 - /var/lib/orbit/hub.db "$1" <<'PY'
 import os, sqlite3, sys
 if os.path.exists(sys.argv[1]):
     db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=10)
-    for row in db.execute("SELECT node FROM node_roles WHERE role = 'bus' AND status = 'active'"):
+    for row in db.execute("SELECT node FROM node_roles WHERE role = ? AND status = 'active'", sys.argv[2:]):
         print(row[0])
 PY
 }
@@ -75,13 +76,29 @@ adopt_bus() {
   echo "orbit-runtime-refresh: the inner Hub guest runs orbit-bus from now on"
 }
 
+# own_bus: what the Hub's guest lets its Hub do with the bus beside it. The Hub starts after the bus but does not start it:
+# once the bus moved to a node, the one here stays off. The Hub switches it off then. It is not root, so its user may run
+# exactly that command (stop_command in crates/hub/src/operations/relocate/bus.rs).
+own_bus() {
+  hub_guest sh -euc '
+    unit=$1/orbit-hub.service rule=$2/orbit-bus
+    if grep -q "^Wants=.*orbit-bus\.service" "$unit"; then
+      sed -i -e "/^Wants=/s/ *orbit-bus\.service//" -e "/^Wants=$/d" "$unit"
+      systemctl daemon-reload
+    fi
+    umask 337
+    echo "orbit-hub ALL=(root) NOPASSWD: /usr/bin/systemctl disable --now orbit-bus.service" > "$rule.new"
+    mv -f "$rule.new" "$rule"
+  ' sh "$UNITS" "$SUDOERS" </dev/null
+}
+
 # services <bus changed> <hub changed>: writes the bus's config when there is none, or when the Fleet Root CA or the
 # address in it is no longer the Hub's, then restarts the services that run from the runtime folder: the bus first,
 # because the Hub connects to it. The config holds the bus's private key, so it never reaches a log. The app nodes run
 # their own agent folder. A bus that moved to a node is that node's: only the Hub is looked at then.
 services() {
   local holder
-  holder=$(bus_holder)
+  holder=$(holder bus)
   hub_guest sh -eu -c '
   bus_changed=$1
   hub_changed=$2
@@ -154,6 +171,12 @@ install -d -m 755 "$RT" "$AG"
 # A fleet seeded before orbit-hub lacks its unit. Refuse it before `current` moves, so its Hub keeps running.
 hub_guest test -f "$UNITS/orbit-hub.service" </dev/null \
   || { echo "orbit-runtime-refresh: the inner Hub guest has no orbit-hub.service; make this fleet again from a base seeded with orbit-hub" >&2; exit 1; }
+# The records of a fleet whose former broker was moved to a node make that node the bus's, and it runs none: neither the Hub
+# nor a node would find the bus, whether or not one ran here. Refuse it before anything changes too.
+former=$(holder nats)
+serving=$(hub_guest sh -c '. "$1"; echo "${ORBIT_SERVING_NODE:-}"' sh "$GW_ENV" </dev/null)
+[ -z "$former" ] || [ "$former" = "$serving" ] \
+  || { echo "orbit-runtime-refresh: the former message broker of this fleet was moved to $former, which cannot take the message bus over; make this fleet again from a base" >&2; exit 1; }
 commit=$(git -C /srv/workspace -c safe.directory='*' rev-parse HEAD 2>/dev/null || echo unknown)
 
 # publish <folder> <stage>: moves the stage to <folder>/<id> (or drops it when that version exists), flips current, and
@@ -196,7 +219,8 @@ incus config device get gateway runtime source >/dev/null 2>&1 \
   || incus config device add gateway runtime disk source="$RT" path=/opt/orbit-runtime readonly=true shift=false </dev/null
 incus config device get gateway agent source >/dev/null 2>&1 \
   || incus config device add gateway agent disk source="$AG" path=/opt/orbit-agent readonly=true shift=false </dev/null
-if [ -z "$(bus_holder)" ] && ! hub_guest test -f "$UNITS/orbit-bus.service" </dev/null; then
+if [ -z "$(holder bus)" ] && ! hub_guest test -f "$UNITS/orbit-bus.service" </dev/null; then
   adopt_bus
 fi
+own_bus
 services "$bus_changed" "$hub_changed"

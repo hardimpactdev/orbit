@@ -72,6 +72,7 @@ CI
 - curl
 - ca-certificates
 - python3
+- sudo
 CI
   fi
   cat >> "/tmp/ci-$n.yaml" <<CI
@@ -174,7 +175,7 @@ cat > /etc/systemd/system/orbit-hub.service <<'UNIT'
 [Unit]
 Description=Orbit Hub (inner fleet)
 After=network-online.target orbit-bus.service
-Wants=orbit-bus.service
+Wants=network-online.target
 
 [Service]
 Type=simple
