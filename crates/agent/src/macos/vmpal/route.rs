@@ -727,8 +727,11 @@ fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
     // endpoint first (`fake::claim`). It carries `SO_REUSEADDR` again, as a fresh socket would, so the probe passes it by.
     #[cfg(test)]
     let claimed = fake::take_claim(at);
+    // An endpoint a test has the route close and bind again (`fake::rebinds`).
     #[cfg(test)]
-    let unclaimed_wildcard = if claimed.is_some() {
+    let rebound = fake::rebound(at);
+    #[cfg(test)]
+    let unclaimed_wildcard = if claimed.is_some() || rebound {
         fake::settled_wildcard
     } else {
         unclaimed_wildcard
@@ -744,7 +747,16 @@ fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
     socket.set_reuseaddr(true).map_err(refuse)?;
     #[cfg(test)]
     let at = fake::placed(at);
-    socket.bind(at.into()).map_err(refuse)?;
+    let bind = || socket.bind(at.into());
+    #[cfg(test)]
+    let bind = || {
+        if rebound {
+            fake::released(bind)
+        } else {
+            bind()
+        }
+    };
+    bind().map_err(refuse)?;
     // Linux permits a second SO_REUSEADDR socket to listen while this one is only bound.
     #[cfg(all(test, target_os = "linux"))]
     socket.set_reuseaddr(false).map_err(refuse)?;
@@ -1606,7 +1618,39 @@ pub(crate) mod fake {
         released(|| claim(at)).unwrap_or_else(|e| panic!("{at} is not released: {e}"))
     }
 
-    fn released<T>(bind: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    /// Endpoints a test has the route under test close and bind again at once ([`rebinds`]).
+    static REBOUND: Mutex<Vec<SocketAddrV4>> = Mutex::new(Vec::new());
+
+    /// While it lives, the route's own bind of the endpoint `at` waits for a concurrent `fork()` child to let go of the
+    /// socket the route closed there just before. It waits on `AddrInUse` alone and for [`SOCKET_RELEASE_WAIT`] at most:
+    /// every other refusal, and every step before the bind, fails as it would in the agent.
+    pub(crate) fn rebinds(at: SocketAddrV4) -> Rebinds {
+        REBOUND
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(at);
+        Rebinds(at)
+    }
+
+    pub(crate) struct Rebinds(SocketAddrV4);
+
+    impl Drop for Rebinds {
+        fn drop(&mut self) {
+            REBOUND
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|at| *at != self.0);
+        }
+    }
+
+    pub(super) fn rebound(at: SocketAddrV4) -> bool {
+        REBOUND
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&at)
+    }
+
+    pub(super) fn released<T>(bind: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
         let deadline = std::time::Instant::now() + SOCKET_RELEASE_WAIT;
         loop {
             match bind() {
