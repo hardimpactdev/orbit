@@ -1122,6 +1122,7 @@ pub async fn claim_operation_in_tx(id: Uuid) -> Result<bool> {
             .update()
             .await?;
     if updated != 0 {
+        schedules::start_operation_run(id, Utc::now()).await?;
         realtime::updated(Record::Operation(id)).await?;
     }
     Ok(updated != 0)
@@ -1205,6 +1206,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     if updated == 0 {
         return Ok(());
     }
+    schedules::finish_operation_run(op).await?;
     // A finished Operation has no running phase: a phase that never reported its end takes the Operation's outcome.
     if let Some(settled) = op.status.settled_phase() {
         sql("UPDATE operation_progress SET state = ?2, updated_at = ?3 WHERE operation_id = ?1 AND state = 'running'")?

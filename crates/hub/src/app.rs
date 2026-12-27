@@ -1298,113 +1298,28 @@ mod tests {
 
     /// As the earlier chain left a database: its extra columns (dev-server bookkeeping too), its record event outbox and
     /// triggers, its tables for running Operations' secrets and plans and for Caddy adoptions and backups, no Fleet Root CA tables,
-    /// and its migration records in place of the schema's. It starts from [`migrate_to_former_names`].
+    /// and its migration records in place of the schema's.
+    ///
+    /// It runs the schema migration alone and undoes what that one changed on adoption. No later migration has run, so
+    /// a new table or column needs no line here, as it would if this ran every migration and dropped what they added.
     async fn as_the_earlier_chain_left_it(names: &[&str]) {
+        let all = migrations();
+        let schema_alone = laravel::db::Migrations::__new(
+            0,
+            false,
+            vec![*all.by_name()["2026_12_07_000000_schema"]],
+        );
+        laravel_database::db::migrations::Migrator {
+            connection: laravel::db::default_connection().unwrap(),
+            migrations: &schema_alone,
+        }
+        .migrate(|_| {})
+        .await
+        .unwrap();
         remove_access_schema().await;
         let mut statements = vec![
             "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0".to_owned(),
             "ALTER TABLE nodes ADD COLUMN last_seen TEXT".to_owned(),
-            "DROP TABLE tool_preferences".to_owned(),
-            "DROP TABLE provider_approval".to_owned(),
-            "DROP TABLE provider_updates".to_owned(),
-            "ALTER TABLE tools DROP COLUMN for_devices".to_owned(),
-            "ALTER TABLE tools DROP COLUMN confirmed_intent".to_owned(),
-            "ALTER TABLE tools DROP COLUMN pinned".to_owned(),
-            "ALTER TABLE tools DROP COLUMN display_name".to_owned(),
-            "ALTER TABLE tools DROP COLUMN available_version".to_owned(),
-            "ALTER TABLE tools DROP COLUMN needs_quit".to_owned(),
-            "ALTER TABLE tools DROP COLUMN updates_checked_at".to_owned(),
-            "ALTER TABLE instance_deploy_steps DROP COLUMN inputs".to_owned(),
-            "ALTER TABLE projects DROP COLUMN php_version".to_owned(),
-            "ALTER TABLE projects DROP COLUMN bun_version".to_owned(),
-            "ALTER TABLE instances DROP COLUMN php_version".to_owned(),
-            "ALTER TABLE instances DROP COLUMN bun_version".to_owned(),
-            "DROP TRIGGER nodes_delete_instances".to_owned(),
-            "DROP TRIGGER instances_insert_removing_node".to_owned(),
-            "DROP TRIGGER instances_update_removing_node".to_owned(),
-            "ALTER TABLE instances DROP COLUMN worker_node".to_owned(),
-            "ALTER TABLE instances DROP COLUMN metrics".to_owned(),
-            "DROP TABLE instance_replica_resources".to_owned(),
-            "DROP TABLE instance_replicas".to_owned(),
-            "ALTER TABLE instances DROP COLUMN seed_revision".to_owned(),
-            "CREATE TRIGGER nodes_delete_instances BEFORE DELETE ON nodes
-                WHEN EXISTS (SELECT 1 FROM instances WHERE node = OLD.name)
-                BEGIN SELECT RAISE(ABORT, 'node.has_instances'); END"
-                .to_owned(),
-            "CREATE TRIGGER instances_insert_removing_node BEFORE INSERT ON instances
-                WHEN EXISTS (SELECT 1 FROM node_removals WHERE node = NEW.node)
-                BEGIN SELECT RAISE(ABORT, 'node.removing'); END"
-                .to_owned(),
-            "CREATE TRIGGER instances_update_removing_node BEFORE UPDATE OF node ON instances
-                WHEN EXISTS (SELECT 1 FROM node_removals WHERE node = NEW.node)
-                BEGIN SELECT RAISE(ABORT, 'node.removing'); END"
-                .to_owned(),
-            "DROP TABLE ci_scaleset_macos_assignments".to_owned(),
-            "DROP TABLE ci_scaleset_macos_sets".to_owned(),
-            "DROP TABLE ci_scaleset_proofs".to_owned(),
-            "DROP TABLE ci_runner_leases".to_owned(),
-            "DROP TABLE ci_actions_jobs".to_owned(),
-            "DROP TABLE ci_actions_attempts".to_owned(),
-            "DROP TABLE ci_actions_sources".to_owned(),
-            "DROP TABLE node_maintenance_receipts".to_owned(),
-            "DROP TABLE database_user_reservations".to_owned(),
-            "DROP TABLE conn_port_reservations".to_owned(),
-            "DROP TABLE route_edge_caches".to_owned(),
-            "DROP TABLE release_promotion_publications".to_owned(),
-            "DROP TABLE release_promotion".to_owned(),
-            "DROP TABLE release_manifests".to_owned(),
-            "DROP TABLE release_publications".to_owned(),
-            "DROP TABLE release_artifact_storage".to_owned(),
-            "DROP TABLE hub_backup_status".to_owned(),
-            "DROP TRIGGER nodes_insert_reserved_name".to_owned(),
-            "DROP TRIGGER nodes_update_reserved_name".to_owned(),
-            "DROP TRIGGER operations_insert_hub_rename".to_owned(),
-            "DROP TABLE hub_rename".to_owned(),
-            "DROP TABLE hub_rename_history".to_owned(),
-            "DROP TABLE hub_nats_user".to_owned(),
-            "DROP TABLE hub_broker_handoff".to_owned(),
-            "DROP TABLE hub_broker_settings".to_owned(),
-            "DROP INDEX node_roles_single_nats".to_owned(),
-            "DROP TABLE project_previous_defaults".to_owned(),
-            "DROP TABLE instance_nested".to_owned(),
-            "DROP TABLE project_nested_fleets".to_owned(),
-            "DROP TABLE project_schedule_runs".to_owned(),
-            "ALTER TABLE project_schedules DROP COLUMN target_kind".to_owned(),
-            "ALTER TABLE project_schedules DROP COLUMN enabled".to_owned(),
-            "ALTER TABLE project_schedules DROP COLUMN concurrency".to_owned(),
-            "ALTER TABLE project_schedules DROP COLUMN next_run_at".to_owned(),
-            "ALTER TABLE project_schedules DROP COLUMN last_run_at".to_owned(),
-            "ALTER TABLE project_schedules DROP COLUMN last_run_status".to_owned(),
-            "DROP TABLE github_webhook_deliveries".to_owned(),
-            "DROP TABLE github_node_grants".to_owned(),
-            "DROP TABLE github_oauth_states".to_owned(),
-            "DROP TABLE github_personal_tokens".to_owned(),
-            "DROP TABLE github_user_tokens".to_owned(),
-            "DROP TABLE github_app_oauth".to_owned(),
-            "DROP TABLE pull_requests".to_owned(),
-            "DROP TABLE pr_sources".to_owned(),
-            "ALTER TABLE projects DROP COLUMN pr_actor".to_owned(),
-            "ALTER TABLE projects DROP COLUMN icon_revision".to_owned(),
-            "ALTER TABLE projects DROP COLUMN icon".to_owned(),
-            "DROP TABLE hub_egress".to_owned(),
-            "ALTER TABLE projects DROP COLUMN egress_allow_domains".to_owned(),
-            "DROP TABLE release_pipelines".to_owned(),
-            "ALTER TABLE nodes DROP COLUMN tags".to_owned(),
-            "DROP TABLE project_external_domains".to_owned(),
-            "DROP TABLE project_app_bundle_ids".to_owned(),
-            "ALTER TABLE nodes DROP COLUMN offline_since".to_owned(),
-            "DROP INDEX conn_environments_node_remote_control_port".to_owned(),
-            "ALTER TABLE conn_environments DROP COLUMN remote_control_port".to_owned(),
-            "ALTER TABLE instances DROP COLUMN ip".to_owned(),
-            "ALTER TABLE instances DROP COLUMN remote_control".to_owned(),
-            "ALTER TABLE nodes DROP COLUMN dns_server_override".to_owned(),
-            "ALTER TABLE vpn DROP COLUMN dns_applied".to_owned(),
-            "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
-            "ALTER TABLE github_app DROP COLUMN webhook_route_id".to_owned(),
-            "ALTER TABLE github_app DROP COLUMN webhook_configured_at".to_owned(),
-            "ALTER TABLE github_app DROP COLUMN webhook_events".to_owned(),
-            "ALTER TABLE routes DROP COLUMN restricted_proxy".to_owned(),
-            "ALTER TABLE routes DROP COLUMN github_webhook".to_owned(),
             "ALTER TABLE routes ADD COLUMN published_vite TEXT".to_owned(),
             "ALTER TABLE routes ADD COLUMN published_vite_known INTEGER NOT NULL DEFAULT 0".to_owned(),
             "ALTER TABLE processes ADD COLUMN rendered_projection TEXT".to_owned(),
@@ -1438,123 +1353,11 @@ mod tests {
             "ALTER TABLE websocket_nodes ADD COLUMN certificate TEXT NOT NULL DEFAULT ''".to_owned(),
             "DROP TABLE fleet_ca".to_owned(),
             "DROP TABLE node_pki".to_owned(),
+            "ALTER TABLE tools DROP COLUMN confirmed_intent".to_owned(),
+            "ALTER TABLE vpn DROP COLUMN dns_applied".to_owned(),
             "DROP TABLE gateway_releases".to_owned(),
-            "DROP TABLE gateway_fleet_rollout".to_owned(),
             "DROP TABLE gateway_release_automation".to_owned(),
-            "DROP TABLE capacity_reservations".to_owned(),
-            "CREATE TABLE capacity_reservations (
-                operation_id TEXT PRIMARY KEY,
-                node TEXT NOT NULL,
-                instance_id INTEGER NOT NULL,
-                ram INTEGER NOT NULL,
-                pool INTEGER NOT NULL,
-                created_at TEXT NOT NULL
-            )"
-            .to_owned(),
-            "CREATE INDEX capacity_reservations_node ON capacity_reservations (node)".to_owned(),
-            "DROP TRIGGER conn_environments_delete_thread_filings".to_owned(),
-            "DROP TRIGGER conn_environments_reid_thread_filings".to_owned(),
-            "DROP TABLE project_thread_filings".to_owned(),
-            "DROP TABLE cluster_router_lan_changes".to_owned(),
-            "DROP TABLE cluster_lan_refreshes".to_owned(),
-            "DROP TABLE annotation_purge_files".to_owned(),
-            "DROP TABLE archived_annotation_tasks".to_owned(),
-            "DROP TABLE annotation_changes".to_owned(),
-            "DROP TABLE annotation_change_cursor".to_owned(),
-            "DROP TABLE annotation_deliveries".to_owned(),
-            "DROP TABLE annotation_assets".to_owned(),
-            "DROP TABLE annotation_requests".to_owned(),
-            "DROP TABLE annotation_tombstones".to_owned(),
-            "DROP TABLE annotation_project_sequences".to_owned(),
-            "DROP TABLE annotations".to_owned(),
             "DELETE FROM migrations".to_owned(),
-            "DROP TABLE ai_router_guarded_instances".to_owned(),
-            "DROP TABLE ai_router_instance_credentials".to_owned(),
-            "DROP TABLE ai_router_setups".to_owned(),
-            "DROP TABLE task_checks".to_owned(),
-            "DROP TABLE task_conversation_child_exports".to_owned(),
-            "DROP TABLE task_conversation_exports".to_owned(),
-            "DROP TABLE task_agent_conversations".to_owned(),
-            "DROP TABLE task_agent_turns".to_owned(),
-            "DROP TABLE task_role_models".to_owned(),
-            "DROP TABLE task_project_role_models".to_owned(),
-            "DROP TABLE task_default_role_models".to_owned(),
-            "DROP TABLE task_retries".to_owned(),
-            "DROP TABLE task_start_failovers".to_owned(),
-            "DROP TABLE task_turn_failures".to_owned(),
-            "DROP TABLE task_attention_events".to_owned(),
-            "DROP TABLE task_wake_requests".to_owned(),
-            "DROP TABLE task_conflict_rounds".to_owned(),
-            "DROP TABLE task_corrections".to_owned(),
-            "DROP TABLE task_published_revisions".to_owned(),
-            "DROP TABLE task_publications".to_owned(),
-            "DROP TABLE task_workflows".to_owned(),
-            "DROP TABLE task_approval_carries".to_owned(),
-            "DROP TABLE task_handoffs".to_owned(),
-            "DROP TABLE model_prices".to_owned(),
-            "DROP TABLE task_agents".to_owned(),
-            "DROP VIEW task_starts".to_owned(),
-            "DROP TABLE task_start_queue".to_owned(),
-            "DROP TABLE task_instances".to_owned(),
-            "DROP TABLE instance_vm_templates".to_owned(),
-            "DROP TABLE instance_restricted_guests".to_owned(),
-            "DROP TABLE task_ci_retries".to_owned(),
-            "DROP TABLE instance_create_failures".to_owned(),
-            "DROP TABLE task_feedback_fixups".to_owned(),
-            "DROP TABLE task_submissions".to_owned(),
-            "DROP TABLE task_provenance".to_owned(),
-            "DROP TABLE task_annotation_batches".to_owned(),
-            "DROP TABLE task_project_reservations".to_owned(),
-            "DROP TABLE task_brief_review_runs".to_owned(),
-            "DROP TABLE task_brief_reviews".to_owned(),
-            "DROP TABLE task_brief_versions".to_owned(),
-            "DROP TABLE task_dependencies".to_owned(),
-            "DROP TABLE task_number_counters".to_owned(),
-            "DROP TABLE tasks".to_owned(),
-            "DROP TABLE task_project_execution".to_owned(),
-            "DROP TABLE task_project_runners".to_owned(),
-            "DROP TABLE task_project_checks".to_owned(),
-            "DROP TABLE task_project_settings".to_owned(),
-            "DROP TABLE task_first_ci".to_owned(),
-            "DROP TABLE task_main_repairs".to_owned(),
-            "DROP TABLE task_pull_state".to_owned(),
-            "DROP TABLE factory_first_ci".to_owned(),
-            "DROP TABLE factory_main_repairs".to_owned(),
-            "DROP TABLE factory_pull_state".to_owned(),
-            "DROP TABLE factory_maintenance_rounds".to_owned(),
-            "DROP TABLE factory_ci_places".to_owned(),
-            "DROP TABLE factory_project_observations".to_owned(),
-            "DROP TABLE factory_dependency_merges".to_owned(),
-            "DROP TABLE factory_project_settings".to_owned(),
-            "DROP TABLE upcloud_changes".to_owned(),
-            "DROP TABLE upcloud_firewalls".to_owned(),
-            "DROP TABLE upcloud_previews".to_owned(),
-            "DROP TABLE upcloud_settings".to_owned(),
-            "DROP TABLE vault_items".to_owned(),
-            "DROP TABLE vault_setups".to_owned(),
-            "DROP TABLE metrics_stack".to_owned(),
-            "DROP TABLE metrics_credentials".to_owned(),
-            "DROP TABLE metrics_pending_password".to_owned(),
-            "DROP TABLE metrics_exporters".to_owned(),
-            "DROP TABLE analytics_credentials".to_owned(),
-            "DROP TABLE analytics_stack".to_owned(),
-            "DROP TABLE analytics_runtime".to_owned(),
-            "DROP TABLE analytics_tracking".to_owned(),
-            "DROP TABLE conn_profile_bindings".to_owned(),
-            "DROP TABLE conn_profiles".to_owned(),
-            "DROP TABLE conn_node_held_sessions".to_owned(),
-            "DROP TABLE conn_node_environments".to_owned(),
-            "DROP TRIGGER project_document_search_insert".to_owned(),
-            "DROP TRIGGER project_document_search_move".to_owned(),
-            "DROP TRIGGER project_document_search_delete".to_owned(),
-            "DROP TABLE project_document_search".to_owned(),
-            "DROP TABLE project_document_cleanup".to_owned(),
-            "DROP TABLE project_document_versions".to_owned(),
-            "DROP TABLE project_document_entries".to_owned(),
-            "DROP TABLE project_document_storages".to_owned(),
-            "DROP TABLE probe_project_settings".to_owned(),
-            "DROP TABLE probe_secrets".to_owned(),
-            "DROP TABLE probe_dependent_secrets".to_owned(),
         ];
         for (name, on) in RECORD_TRIGGERS {
             statements.push(format!(
@@ -1804,7 +1607,6 @@ mod tests {
         let fresh = fresh_schema("adopt-fresh");
         let (dir, app) = scratch("adopt");
         laravel::testing::__run(app.scope(async || {
-            migrate_to_former_names().await.unwrap();
             let names = earlier();
             assert_eq!(names.len(), 40);
             as_the_earlier_chain_left_it(&names).await;
@@ -2298,9 +2100,16 @@ mod tests {
     }
 
     /// The upgrade moves the URL of this Hub's own Agent pins, desired and confirmed, off the former path. Every other
-    /// URL and field that holds the same text is the operator's and stays.
+    /// URL and field that holds the same text is the operator's and stays. Without a configured origin the Hub's own names
+    /// tell its pins.
     #[test]
     fn an_upgrade_moves_only_the_hubs_own_agent_pins() {
+        for origin in [Some("https://hub.orbit"), None] {
+            upgrade_agent_pins(origin);
+        }
+    }
+
+    fn upgrade_agent_pins(origin: Option<&'static str>) {
         use orbit_hub_core::{db::hub_names, release_assets::AssetOrigin};
         use serde_json::{Value, json};
 
@@ -2313,8 +2122,10 @@ mod tests {
             Env::from_iter([("APP_KEY", key)]),
             sqlite(path.to_str().unwrap()),
         )
-        .with_config(|config, _| {
-            config.set(AssetOrigin::parse("https://hub.orbit").unwrap());
+        .with_config(move |config, _| {
+            if let Some(origin) = origin {
+                config.set(AssetOrigin::parse(origin).unwrap());
+            }
         })
         .create();
         let commit = "a".repeat(40);
@@ -2625,7 +2436,6 @@ mod tests {
     fn a_database_the_earlier_chain_left_unfinished_is_refused() {
         let (dir, app) = scratch("unfinished");
         laravel::testing::__run(app.scope(async || {
-            migrate_to_former_names().await.unwrap();
             let names = earlier();
             as_the_earlier_chain_left_it(&names[..names.len() - 1]).await;
             let err = migrate().await.unwrap_err().to_string();

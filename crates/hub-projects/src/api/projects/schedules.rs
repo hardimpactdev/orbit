@@ -4,7 +4,8 @@
 //! Rules follow Orbit's `ScheduleDefinitionRequest` and its actions: a name, one or two environments, and a spec
 //! `{command, calendar, timeout_seconds}` that passes the Schedule rules. An update replaces all three and keeps the
 //! optional `enabled` and `concurrency` it leaves out. `target_kind` is `command`, the only target there is yet, and
-//! never changes. `enable` and `disable` also set the timers of the Schedules already recorded from it. Orbit allows only
+//! never changes. `enable` and `disable` also set the timers of the Schedules already recorded from it, `run` starts each
+//! of them once, and `runs` lists the history. Orbit allows only
 //! `production`; Orbit's Instances are development ones, so `development` is allowed too, as for Project processes. The
 //! command is a secret: the spec is stored encrypted and a list leaves the command out.
 
@@ -25,10 +26,15 @@ use crate::validation::schedule::check_spec;
 use crate::{
     AppState,
     api::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_limit},
-    db::schedules::{self as sdb, Concurrency, ProjectSchedule, ProjectScheduleSpec, TargetKind},
+    db::{
+        idempotency::is_valid_key,
+        parse_time,
+        schedules::{self as sdb, Concurrency, ProjectSchedule, ProjectScheduleSpec, TargetKind},
+        ts,
+    },
     validation::ToolCall,
 };
-use orbit_hub_schedules::api::schedules::set_project_timers;
+use orbit_hub_schedules::api::schedules::{run_project_schedule, set_project_timers};
 
 const ENVIRONMENTS: [&str; 2] = ["production", "development"];
 
@@ -67,6 +73,16 @@ pub fn routes(route: &mut crate::api::Api<'_>) {
         "project:schedule:disable",
         "/projects/{project}/schedules/{schedule}/disable",
         disable,
+    );
+    route.post(
+        "project:schedule:run",
+        "/projects/{project}/schedules/{schedule}/run",
+        run,
+    );
+    route.get(
+        "project:schedule:runs",
+        "/projects/{project}/schedules/{schedule}/runs",
+        runs,
     );
 }
 
@@ -328,4 +344,65 @@ async fn set_enabled(
     let mut answer = view(&d, with_command);
     answer["timers"] = json!(set_project_timers(state, &d.id, enabled).await?);
     Ok(data(answer))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunBody {
+    idempotency_key: Option<String>,
+}
+
+/// Starts one run on each linked Instance that can take it, and names the others. Refuses when it reaches none.
+async fn run(
+    state: Inject<AppState>,
+    Path((project, name)): Path<(String, String)>,
+    body: Result<Option<Json<RunBody>>, JsonRejection>,
+) -> ApiResult {
+    let key = body?.and_then(|Json(b)| b.idempotency_key);
+    if key.as_deref().is_some_and(|key| !is_valid_key(key)) {
+        return Err(ApiError::validation(
+            "idempotency_key",
+            "must have 1 to 128 characters from A-Z a-z 0-9 . _ : -",
+        ));
+    }
+    let p = find_project(&project).await?;
+    let d = find(p.id, &name).await?;
+    let started = run_project_schedule(&state, &d, key.as_deref()).await?;
+    if started.runs.is_empty() {
+        let mut message = format!("no Instance can run Project schedule {name} now");
+        for target in &started.unavailable {
+            let id = target.instance_id.unwrap_or_default();
+            message.push_str(&format!("; instance {id}: {}", target.error_code));
+        }
+        return Err(ApiError::conflict("schedule.target_unavailable", message));
+    }
+    Ok(data(started))
+}
+
+/// The runs, newest first.
+async fn runs(
+    Path((project, name)): Path<(String, String)>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> ApiResult {
+    let Query(q) = query?;
+    let limit = page_limit(q.limit)?;
+    let after = match q.cursor.as_deref().map(decode_cursor).transpose()? {
+        None => None,
+        Some(c) => Some(
+            c.split_once('\n')
+                .and_then(|(at, id)| Some((parse_time(at).ok()?, id.to_owned())))
+                .ok_or_else(|| ApiError::validation("cursor", "invalid cursor"))?,
+        ),
+    };
+    let p = find_project(&project).await?;
+    let d = find(p.id, &name).await?;
+    let mut rows = sdb::list_project_schedule_runs(&d.id, after, limit + 1).await?;
+    let next = if rows.len() > limit {
+        rows.truncate(limit);
+        rows.last()
+            .map(|run| encode_cursor(&format!("{}\n{}", ts(run.created_at), run.id)))
+    } else {
+        None
+    };
+    Ok(page(rows, next))
 }

@@ -152,9 +152,9 @@ pub fn render(input: &Intent, paths: &Paths) -> Result<Artifacts, ScheduleError>
     .join(" ");
     let login = if context.login_shell { " --login" } else { "" };
     let service = format!(
-        "[Unit]\nDescription=Orbit Schedule {id}\n{marker}\nAfter=network.target\n\n[Service]\nType=oneshot\nUser={user}\nGroup={group}\nWorkingDirectory={directory}\nExecStart={exec}{login} {script_path}\nTimeoutStartSec={timeout}\n{stop_post}\n",
+        "[Unit]\nDescription=Orbit Schedule {id}\n{marker}\nAfter=network.target\n\n[Service]\nType=oneshot\nUser={user}\nGroup={group}\nWorkingDirectory={directory}\nExecStart={exec}{login} {script_path}\nTimeoutStartSec={timeout}\n{hooks}",
         marker = unit_marker(id),
-        stop_post = stop_post(&paths.runs, id),
+        hooks = hooks(paths, id),
         group = context.group,
         directory = context
             .working_directory
@@ -176,18 +176,44 @@ pub fn render(input: &Intent, paths: &Paths) -> Result<Artifacts, ScheduleError>
     })
 }
 
-/// `ExecStopPost`, as root: records how the run ended in `<runs>/<id>` (written whole, then renamed), one line of
-/// `<unix seconds> <SERVICE_RESULT> <EXIT_CODE> <EXIT_STATUS>`, `-` for a value systemd did not set. The container's
-/// [`super::reporter`] sends it to the agent ([`super::runs`]); it holds no command and no output. `$$` and `%%` are systemd's escapes.
-fn stop_post(runs: &str, id: &str) -> String {
+const START_HOOK: &str = "ExecStartPre=";
+const STOP_HOOK: &str = "ExecStopPost=";
+
+/// The service's lines that record a run, as root. `ExecStartPre` keeps when it started and what started it; it never
+/// stops the command from running. `ExecStopPost` adds how it ended and writes `<runs>/<id>` whole, then renames it: one
+/// line of `<unix seconds> <SERVICE_RESULT> <EXIT_CODE> <EXIT_STATUS> <start in unix seconds> <timer|manual>`, `-` for
+/// what is not known. The container's [`super::reporter`] sends it to the agent ([`super::runs`]); it holds no command and
+/// no output. `$$` and `%%` are systemd's escapes.
+fn hooks(paths: &Paths, id: &str) -> String {
+    let shell = |script: &str| script.replace('$', "$$").replace('%', "%%");
     format!(
-        "ExecStopPost=+/bin/sh -c '{}' sh {runs} {id}",
-        STOP_POST.replace('$', "$$").replace('%', "%%")
+        "{START_HOOK}-+/bin/sh -c '{}' sh {starts} {id}\n{STOP_HOOK}+/bin/sh -c '{}' sh {runs} {id} {starts}\n",
+        shell(START_PRE),
+        shell(STOP_POST),
+        starts = paths.starts,
+        runs = paths.runs,
     )
 }
 
-/// The `ExecStopPost` shell, before systemd's escapes: `$1` the runs folder, `$2` the Schedule id.
-pub(crate) const STOP_POST: &str = r#"umask 077; mkdir -p -- "$1" && echo "$(date +%s) ${SERVICE_RESULT:--} ${EXIT_CODE:--} ${EXIT_STATUS:--}" > "$1/.$2" && mv -f -- "$1/.$2" "$1/$2""#;
+/// An installed service with the current [`hooks`], and everything else as it is.
+pub fn with_current_hooks(service: &str, paths: &Paths, id: &str) -> String {
+    let mut text = String::new();
+    for line in service.lines() {
+        if !line.starts_with(START_HOOK) && !line.starts_with(STOP_HOOK) {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    text + &hooks(paths, id)
+}
+
+/// The `ExecStartPre` shell, before systemd's escapes: `$1` the starts folder, `$2` the Schedule id. systemd names the
+/// timer that started a run in `TRIGGER_UNIT` and sets nothing for a run by hand. It is read here, as the run starts, so a
+/// timer that fires while a run by hand goes on does not claim that run.
+pub(crate) const START_PRE: &str = r#"umask 077; by=${TRIGGER_UNIT:+timer}; mkdir -p -- "$1" && echo "$(date +%s) ${by:-manual}" > "$1/$2""#;
+
+/// The `ExecStopPost` shell, before systemd's escapes: `$1` the runs folder, `$2` the Schedule id, `$3` the starts folder.
+pub(crate) const STOP_POST: &str = r#"umask 077; start=$(cat -- "$3/$2" 2>/dev/null); rm -f -- "$3/$2"; mkdir -p -- "$1" && echo "$(date +%s) ${SERVICE_RESULT:--} ${EXIT_CODE:--} ${EXIT_STATUS:--} ${start:-- -}" > "$1/.$2" && mv -f -- "$1/.$2" "$1/$2""#;
 
 /// The context and command of an installed script.
 pub fn execution(script: &str, id: &str) -> Result<(ExecutionContext, String), ScheduleError> {

@@ -15561,7 +15561,7 @@
                       "forbid",
                       "allow"
                     ],
-                    "description": "Whether a run may start while an earlier one goes on. A `command` runs from systemd timers, which never overlap its runs.",
+                    "description": "Whether `project:schedule:run` may start a run on an Instance whose earlier manual run is still open. Timers never overlap the runs of a `command`.",
                     "example": "forbid",
                     "default": "forbid"
                   },
@@ -15908,6 +15908,144 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/schedules/{schedule}/run": {
+      "post": {
+        "operationId": "project-schedule-run",
+        "summary": "Run a Project schedule now",
+        "tags": [
+          "Project schedules"
+        ],
+        "description": "Starts one `schedule.run` Operation on each Instance with a Schedule recorded from the Project schedule, and records a `manual` run for each. It does not wait for the Operations and works while the Project schedule is disabled. An Instance that cannot run it now is named in `unavailable` and gets no run. With `concurrency` `forbid`, an Instance whose earlier manual run is still `queued` or `running` gets a `skipped` run. Send the same `idempotency_key` again to read the runs it recorded and to reach the Instances it did not.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/ProjectScheduleName"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "idempotency_key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9._:-]+$",
+                    "description": "Records at most one run per Instance for this key.",
+                    "example": "nightly-2026-12-27"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The runs, started now or recorded before with the same key, and the Instances it did not reach.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectScheduleRunStart"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "No Instance can run it now: none has a Schedule recorded from it, or each is asleep, busy, not `active`, on an offline node or without a live release (`schedule.target_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/schedules/{schedule}/runs": {
+      "get": {
+        "operationId": "project-schedule-runs",
+        "summary": "List the runs of a Project schedule",
+        "tags": [
+          "Project schedules"
+        ],
+        "description": "Lists the runs of a Project schedule, newest first: `manual` runs that `project:schedule:run` recorded and `scheduled` runs that the timers of its Schedules started.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/ProjectScheduleName"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated runs, newest first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ProjectScheduleRun"
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/CursorMeta"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -37816,7 +37954,7 @@
               "forbid",
               "allow"
             ],
-            "description": "Whether a run may start while an earlier one goes on. A `command` runs from systemd timers, which never overlap its runs.",
+            "description": "Whether `project:schedule:run` may start a run on an Instance whose earlier manual run is still open. Timers never overlap the runs of a `command`.",
             "example": "forbid"
           },
           "next_run_at": {
@@ -37833,14 +37971,14 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When the last run the Hub started ended. `null` for a `command`; see its Schedules."
+            "description": "When its last run ended, on any Instance. `null` before the first."
           },
           "last_run_status": {
             "type": [
               "string",
               "null"
             ],
-            "description": "How that run ended. `null` for a `command`."
+            "description": "How that run ended: `succeeded`, `failed` or `cancelled`."
           },
           "spec": {
             "$ref": "#/components/schemas/ProjectScheduleListSpec"
@@ -37917,7 +38055,7 @@
               "forbid",
               "allow"
             ],
-            "description": "Whether a run may start while an earlier one goes on. A `command` runs from systemd timers, which never overlap its runs.",
+            "description": "Whether `project:schedule:run` may start a run on an Instance whose earlier manual run is still open. Timers never overlap the runs of a `command`.",
             "example": "forbid"
           },
           "next_run_at": {
@@ -37934,14 +38072,14 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When the last run the Hub started ended. `null` for a `command`; see its Schedules."
+            "description": "When its last run ended, on any Instance. `null` before the first."
           },
           "last_run_status": {
             "type": [
               "string",
               "null"
             ],
-            "description": "How that run ended. `null` for a `command`."
+            "description": "How that run ended: `succeeded`, `failed` or `cancelled`."
           },
           "spec": {
             "$ref": "#/components/schemas/ProjectScheduleSpec"
@@ -38009,6 +38147,200 @@
             }
           }
         ]
+      },
+      "ProjectScheduleRun": {
+        "type": "object",
+        "required": [
+          "id",
+          "project_schedule_id",
+          "trigger",
+          "scheduled_for",
+          "idempotency_key",
+          "status",
+          "summary",
+          "error",
+          "error_code",
+          "schedule_id",
+          "operation_id",
+          "task_id",
+          "workflow_run_id",
+          "created_at",
+          "started_at",
+          "finished_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Run UUID."
+          },
+          "project_schedule_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The Project schedule."
+          },
+          "trigger": {
+            "type": "string",
+            "enum": [
+              "scheduled",
+              "manual"
+            ],
+            "description": "`manual` for a run that `project:schedule:run` recorded, `scheduled` for a run that a Schedule's timer started and its node reported."
+          },
+          "scheduled_for": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The calendar time of a run the Hub starts itself. `null` for a `command`."
+          },
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key of the request that recorded a `manual` run."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "skipped"
+            ],
+            "description": "A `manual` run has the status of its `schedule.run` Operation, which ends when the node has started the command. How that command ended is the Schedule's `last_run_status`. A `scheduled` run is `succeeded` or `failed`, as the command ended. `skipped` runs started nothing.",
+            "example": "succeeded"
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 500,
+            "description": "What happened, redacted and at most 500 characters."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 500,
+            "description": "Why it failed, redacted and at most 500 characters."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The error code of the Operation, or `schedule.run_active` for a `skipped` run."
+          },
+          "schedule_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The Instance's Schedule that ran."
+          },
+          "operation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The `schedule.run` Operation. A `skipped` run names the one of the run that is still open. `null` for a run a node reported."
+          },
+          "task_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Reserved for `task` targets."
+          },
+          "workflow_run_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Reserved for `workflow` targets."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When a `manual` run was requested, or when a `scheduled` run started. The history is ordered by it."
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the timer started the command, or when the Operation of a `manual` run started. `null` for a run that has not started."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the command of a `scheduled` run ended, or when the Operation of a `manual` run ended."
+          }
+        }
+      },
+      "ProjectScheduleUnavailableTarget": {
+        "type": "object",
+        "required": [
+          "schedule_id",
+          "instance_id",
+          "error_code"
+        ],
+        "properties": {
+          "schedule_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The Schedule recorded from the Project schedule."
+          },
+          "instance_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The Schedule's Instance."
+          },
+          "error_code": {
+            "type": "string",
+            "description": "Why it cannot run now: `schedule.target_inactive` (the Instance is asleep), `schedule.target_unavailable` (it is not active, or has no live release), `schedule.node_unreachable` (its node is offline), `schedule.state_invalid` (the Schedule is not active), `schedule.project_schedule_inactive` (the Project schedule does not name its environment), or `operation.target_busy`.",
+            "example": "schedule.target_inactive"
+          }
+        }
+      },
+      "ProjectScheduleRunStart": {
+        "type": "object",
+        "required": [
+          "runs",
+          "unavailable"
+        ],
+        "properties": {
+          "runs": {
+            "type": "array",
+            "minItems": 1,
+            "description": "One run per Instance it reached.",
+            "items": {
+              "$ref": "#/components/schemas/ProjectScheduleRun"
+            }
+          },
+          "unavailable": {
+            "type": "array",
+            "description": "The Instances that cannot run it now. No run is recorded for them.",
+            "items": {
+              "$ref": "#/components/schemas/ProjectScheduleUnavailableTarget"
+            }
+          }
+        }
       },
       "DevDeployStep": {
         "type": "object",
@@ -41393,6 +41725,14 @@
             "minimum": 0,
             "description": "Known tokens of the rows divided by their merged rows with known tokens, rounded down."
           },
+          "wait_time_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Median from first entering todo (ready_at) to first starting (started_at), over rows with both times."
+          },
           "lead_time_ms": {
             "type": [
               "integer",
@@ -41407,7 +41747,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Median from ready to the verified live release that contains the merge, over merged rows with a recorded deploy."
+            "description": "Median from first starting (started_at) to done (merged_at, or ended_at when completed without a merge)."
           },
           "deploy_wait_ms": {
             "type": [
@@ -41456,7 +41796,7 @@
             ],
             "minimum": 0,
             "maximum": 1,
-            "description": "Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result, whatever their rework. A draft's CI is not recorded. Null when none has one."
+            "description": "Share of merged rows with a pull request and complete revision history that had exactly one published revision and no review round that requested changes. Older rows whose revision history is incomplete are excluded. Null when none is judged."
           },
           "wasted_share": {
             "type": [
@@ -41474,6 +41814,22 @@
             ],
             "minimum": 0,
             "description": "Review verdicts per reviewed subtask. A blocked review is no verdict and does not count."
+          },
+          "checks_reruns": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows."
+          },
+          "stuck_prs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Live count of open task pull requests created more than two hours ago, independent of the requested period. Reported in current; null in previous and trend buckets."
           },
           "touchless_share": {
             "type": [
@@ -41665,12 +42021,36 @@
                       ],
                       "minimum": 0
                     },
+                    "wait_time_ms": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0,
+                      "description": "Median from ready to started, over the model's rows with both times. Absent from older Hubs."
+                    },
                     "lead_time_ms": {
                       "type": [
                         "integer",
                         "null"
                       ],
                       "minimum": 0
+                    },
+                    "delivery_time_ms": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0,
+                      "description": "Median from started to done (merged, or completed without a merge), over the model's rows. Absent from older Hubs."
+                    },
+                    "checks_reruns": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "minimum": 0,
+                      "description": "Mean executed Hub check reruns after the first run over the model's merged rows. Absent from older Hubs."
                     },
                     "yield": {
                       "type": [

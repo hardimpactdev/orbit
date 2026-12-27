@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use chrono::DateTime;
 use orbit_incus::{FilePath, Local, LocalCommand};
-use orbit_proto::{ScheduleRun, ScheduleRunStatus, ScheduleTimerState};
+use orbit_proto::{ScheduleRun, ScheduleRunStatus, ScheduleRunTrigger, ScheduleTimerState};
 
 use super::super::instance::{self, incus};
 use super::super::roles::{Settings, instances, runtime::Flavor};
@@ -32,6 +32,12 @@ pub fn folder(prefix: &str) -> String {
     format!("/var/lib/{prefix}/schedule-runs")
 }
 
+/// Where a run that goes on keeps its start until `ExecStopPost` adds it to the record. A start left by a machine that
+/// stopped is gone with `/run`.
+pub fn starts_folder(prefix: &str) -> String {
+    format!("/run/{prefix}-schedule-starts")
+}
+
 /// The folder the guest's reporter moves each record into before it sends it, and where a record stays until the agent
 /// has queued it. The records leave [`folder`] at once, so the reporter's trigger never fires again for a record the
 /// agent could not take.
@@ -45,7 +51,7 @@ pub struct Ended {
     /// The Incus project and container holding the record (dev instance or production release).
     pub project: String,
     pub container: String,
-    /// The record's text, `<unix seconds> <SERVICE_RESULT> <EXIT_CODE> <EXIT_STATUS>`.
+    /// The record's text ([`spec::render`] writes the service that leaves it).
     pub record: String,
     pub run: ScheduleRun,
     queued_at: Option<PathBuf>,
@@ -66,9 +72,17 @@ fn observed_timer_state(enabled: &str, active: &str) -> ScheduleTimerState {
 }
 
 fn parse_in(project: &str, container: &str, instance_id: Option<u64>, line: &str) -> Option<Ended> {
-    let parts: Vec<&str> = line.split(' ').collect();
-    let [id, seconds, result, code, status, enabled, active] = parts.as_slice() else {
-        return None;
+    let (id, rest) = line.split_once(' ')?;
+    let mut parts: Vec<&str> = rest.split(' ').collect();
+    let (active, enabled) = (parts.pop()?, parts.pop()?);
+    let record = parts.join(" ");
+    let (seconds, result, code, status, start, trigger) = match parts.as_slice() {
+        [seconds, result, code, status, start, trigger] => {
+            (seconds, result, code, status, *start, *trigger)
+        }
+        // A service that no converge has given the start hook yet ([`super::converge_reporter`]).
+        [seconds, result, code, status] => (seconds, result, code, status, "-", "-"),
+        _ => return None,
     };
     let token =
         |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
@@ -76,14 +90,26 @@ fn parse_in(project: &str, container: &str, instance_id: Option<u64>, line: &str
         return None;
     }
     let finished_at = DateTime::from_timestamp(seconds.parse().ok()?, 0)?;
+    let started_at = match start {
+        "-" => None,
+        start => Some(DateTime::from_timestamp(start.parse().ok()?, 0)?),
+    };
+    let trigger = match trigger {
+        "-" => None,
+        "timer" => Some(ScheduleRunTrigger::Timer),
+        "manual" => Some(ScheduleRunTrigger::Manual),
+        _ => return None,
+    };
     Some(Ended {
         project: project.to_owned(),
         container: container.to_owned(),
-        record: format!("{seconds} {result} {code} {status}"),
+        record,
         queued_at: None,
         run: ScheduleRun {
             instance_id,
-            schedule_id: (*id).to_owned(),
+            schedule_id: id.to_owned(),
+            started_at,
+            trigger,
             finished_at,
             status: if *result == "success" {
                 ScheduleRunStatus::Success
@@ -357,11 +383,16 @@ fn enqueue(queue: &Path, ended: &Ended) -> Result<(), String> {
     fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("sync Schedule run queue parent: {error}"))?;
+    // A run by hand and one from the timer may end in the same second.
     let name = format!(
-        "{}-{}-{}.json",
+        "{}-{}-{}-{}.json",
         ended.container,
         ended.run.schedule_id,
-        ended.run.finished_at.timestamp()
+        ended.run.finished_at.timestamp(),
+        ended
+            .run
+            .trigger
+            .map_or("unknown", ScheduleRunTrigger::as_str)
     );
     let bytes = serde_json::to_vec(&ended.run).map_err(|error| error.to_string())?;
     orbit_host::file_publish(
@@ -494,6 +525,20 @@ mod tests {
         assert_eq!(failed.run.exit_code, Some(3));
         assert_eq!(failed.run.timer_state, Some(ScheduleTimerState::Disabled));
 
+        // The start and what started it.
+        assert_eq!((ok.run.started_at, ok.run.trigger), (None, None));
+        for (word, trigger) in [
+            ("timer", ScheduleRunTrigger::Timer),
+            ("manual", ScheduleRunTrigger::Manual),
+        ] {
+            let record = format!("1765000300 success exited 0 1765000000 {word}");
+            let run = parse(7, &format!("{ID} {record} enabled active")).unwrap();
+            assert_eq!(run.record, record);
+            assert_eq!(run.run.started_at.unwrap().timestamp(), 1_765_000_000);
+            assert_eq!(run.run.finished_at.timestamp(), 1_765_000_300);
+            assert_eq!(run.run.trigger, Some(trigger));
+        }
+
         // A signal or the timeout ends the run without an exit status.
         let killed = parse(
             7,
@@ -509,6 +554,8 @@ mod tests {
             "not-a-uuid 1765000000 success exited 0 enabled active".to_owned(),
             format!("{ID} soon success exited 0 enabled active"),
             format!("{ID} 1765000000 suc;cess exited 0 enabled active"),
+            format!("{ID} 1765000000 success exited 0 soon timer enabled active"),
+            format!("{ID} 1765000000 success exited 0 1765000000 cron enabled active"),
             String::new(),
         ] {
             assert_eq!(parse(7, &bad), None, "{bad}");
@@ -703,7 +750,10 @@ mod tests {
                     "1765000100 exit-code exited 2".into(),
                 ),
                 (format!("{runs}/.{OTHER}"), "partial".into()),
-                (format!("{held}/{ID}"), "1765000050 success exited 0".into()),
+                (
+                    format!("{held}/{ID}"),
+                    "1765000050 success exited 0 1765000040 timer".into(),
+                ),
             ]),
         );
         let pending = tempfile::tempdir().expect("queue directory");
@@ -730,6 +780,7 @@ mod tests {
         assert_eq!(queued[0].run.schedule_id, ID);
         assert_eq!(queued[0].run.status, ScheduleRunStatus::Success);
         assert_eq!(queued[0].run.timer_state, None);
+        assert_eq!(queued[0].run.trigger, Some(ScheduleRunTrigger::Timer));
         assert_eq!(queued[1].run.schedule_id, OTHER);
         assert_eq!(queued[1].run.instance_id, Some(7));
         assert_eq!(queued[1].run.exit_code, Some(2));

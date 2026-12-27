@@ -45,8 +45,8 @@ During `instance.create`, after the container starts:
 
 ## Run completion
 
-The service's `ExecStopPost` writes a run record under `/var/lib/<prefix>/schedule-runs`. A systemd path unit starts the reporter when records arrive or the agent recreates its socket. The reporter holds each record until the agent acknowledges it over the mounted Unix socket.
+The service's `ExecStartPre` notes when a run starts and whether its timer started it (systemd sets `TRIGGER_UNIT`), under `/run/<prefix>-schedule-starts`. Its `ExecStopPost` adds how the run ended and writes a run record under `/var/lib/<prefix>/schedule-runs`: `<end> <SERVICE_RESULT> <EXIT_CODE> <EXIT_STATUS> <start> <timer|manual>`, with times in Unix seconds and `-` for what is not known. A node converge gives services installed before that the current hooks. A systemd path unit starts the reporter when records arrive or the agent recreates its socket. The reporter holds each record until the agent acknowledges it over the mounted Unix socket.
 
-The agent identifies the Instance from the caller's cgroup and writes the record to its durable queue. It sends a `ScheduleRun` request on `<prefix>.agent.<node>.schedule_runs` and removes the queued record after the Hub commits and acknowledges it. Delivery wakes when the queue gets a record or the agent starts. A failed delivery retries with backoff.
+The agent identifies the Instance from the caller's cgroup and writes the record to its durable queue. It sends a `ScheduleRun` request, with `started_at` and `trigger` when the record has them, on `<prefix>.agent.<node>.schedule_runs` and removes the queued record after the Hub commits and acknowledges it. Delivery wakes when the queue gets a record or the agent starts. A failed delivery retries with backoff.
 
 When a release stops, the agent collects remaining records through the Incus file API. One query reads the affected timers from the live release. A report without an observation preserves the stored timer state.

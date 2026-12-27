@@ -1,6 +1,6 @@
 use laravel::db::Transaction;
 
-use crate::release_assets::AssetOrigin;
+use crate::{access::HubHosts, release_assets::AssetOrigin};
 
 /// What an earlier release does not find any more, each with the statement that puts it back and keeps every row:
 ///
@@ -69,16 +69,25 @@ async fn move_own_pins(
     urls: &'static str,
     save: &'static str,
 ) -> laravel::Result<()> {
-    let Some(origin) = AssetOrigin::configured() else {
-        return Ok(());
-    };
     for row in tx.query(urls).select().await? {
         let (id, url) = (row.try_get::<i64>(0)?, row.try_get::<String>(1)?);
-        // The first match is the URL's path when the result is one of this origin's own pins, which is checked whole.
+        // The first match is the URL's path when the result is one of this Hub's own pins, which is checked whole.
         let moved = url.replacen(FORMER_PATH, PATH, 1);
-        if moved != url && origin.owns_pin(&moved) {
+        if moved != url && origin_of(&moved).is_some_and(|origin| origin.owns_pin(&moved)) {
             tx.query(save).bind(id).bind(moved).statement().await?;
         }
     }
     Ok(())
+}
+
+/// This Hub's release origin. Without a configured one it is the HTTPS origin of `url`, when that names this Hub: a pin
+/// stays the Hub's own while the setting is missing, and nothing moves it later.
+fn origin_of(url: &str) -> Option<AssetOrigin> {
+    AssetOrigin::configured().or_else(|| {
+        let url = reqwest::Url::parse(url).ok()?;
+        let name = url.domain()?;
+        HubHosts::configured()
+            .allows(name)
+            .then(|| AssetOrigin::parse(&format!("https://{name}")).ok())?
+    })
 }
