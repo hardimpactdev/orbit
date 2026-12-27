@@ -1342,9 +1342,9 @@ async fn reconcile_standalone(
     // GitHub checks the expected head as part of the mutation, including pushes after the reads.
     repository
         .github
-        .enqueue(&pull.node_id, head.as_str())
+        .enqueue_detailed(&pull.node_id, head.as_str())
         .await
-        .map_err(github_error)?;
+        .map_err(|failure| super::mutation_error("enqueue", failure))?;
     // A new queue cycle: what GitHub said when it last dequeued the head no longer applies.
     state::release_dequeue(project, number).await?;
     tracing::info!(

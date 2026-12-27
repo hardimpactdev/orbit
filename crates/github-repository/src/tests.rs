@@ -242,6 +242,14 @@ async fn enqueue_binds_the_expected_head_and_refuses_graphql_errors() {
     assert_eq!(entry.id, "MQE_42");
     assert_eq!(client.enqueue("PR_42", STALE).await, Err(Error::GraphQl));
     assert_eq!(
+        client.enqueue_detailed("PR_42", STALE).await,
+        Err(QueueError {
+            error: Error::GraphQl,
+            kind: None,
+            message: Some("head changed".into()),
+        })
+    );
+    assert_eq!(
         client.enqueue("PR_42", "main").await,
         Err(Error::Invalid("head SHA"))
     );
