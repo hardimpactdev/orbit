@@ -20,7 +20,6 @@ use crate::hub::{BoxFuture, HubError, HubMethod, HubResponse};
 const SOON: Duration = Duration::from_secs(10);
 const QUICK: Pace = Pace {
     retry: Duration::from_millis(200),
-    denied: Duration::from_secs(1),
     refresh_early: Duration::from_millis(500),
 };
 
@@ -365,30 +364,34 @@ async fn a_gap_waits_until_the_hub_answers() {
     app.stays_quiet().await;
 }
 
-/// An app that lost its access leaves the bus and asks seldom, wherever it hears of it: in a gap, or when the bus cuts it off. It
-/// comes back by itself once it has access again.
+/// An app without access leaves the bus and asks no more, wherever it hears of it: at the start, in a gap, or when the bus
+/// cuts it off. It comes back once somebody refreshes its access.
 #[tokio::test]
-async fn an_app_without_access_stops_until_it_has_some() {
+async fn an_app_without_access_asks_no_more_until_it_is_refreshed() {
     let fleet = Fleet::new();
     let bus = fleet.bus();
     let hub = Hub::new(config(&fleet, &bus), LONG);
+    hub.denies.store(true, Ordering::SeqCst);
     let mut app = App::start(Arc::clone(&hub));
-    for lost in [Order::Hub(online(2)), Order::Close(code::REVOKED)] {
+    let revoked = Order::Close(code::REVOKED);
+    for lost in [None, Some(Order::Hub(online(2))), Some(revoked)] {
+        if let Some(lost) = lost {
+            hub.denies.store(true, Ordering::SeqCst);
+            bus.order(lost);
+        }
+        app.becomes(TasksLiveStatus::Polling).await;
+        // What was asked before the refusal came may still be on its way.
+        sleep(QUICK.retry * 2).await;
+        let asked = hub.asked.load(Ordering::SeqCst);
+        sleep(QUICK.retry * 8).await;
+        assert_eq!(hub.asked.load(Ordering::SeqCst), asked);
+        assert_eq!(*app.follower.status().borrow(), TasksLiveStatus::Polling);
+
+        hub.denies.store(false, Ordering::SeqCst);
+        app.follower.reconnect();
         app.becomes(TasksLiveStatus::Live).await;
         app.reads_everything().await;
-        hub.denies.store(true, Ordering::SeqCst);
-        bus.order(lost);
-        app.becomes(TasksLiveStatus::Polling).await;
-        // The first pause may be the short one. From then on it asks about once in each long one.
-        sleep(QUICK.retry * 2).await;
-        let before = hub.asked.load(Ordering::SeqCst);
-        sleep(QUICK.denied * 2).await;
-        let asked = hub.asked.load(Ordering::SeqCst) - before;
-        assert!((1..=3).contains(&asked), "{asked}");
-        assert_eq!(*app.follower.status().borrow(), TasksLiveStatus::Polling);
-        hub.denies.store(false, Ordering::SeqCst);
     }
-    app.becomes(TasksLiveStatus::Live).await;
 }
 
 /// The machine got another identity: the bus knows the app's ticket no more, and the Hub gives it the next one.

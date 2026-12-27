@@ -175,6 +175,7 @@ impl ConnMacApp {
                     app.set_persist_composer_context_strip(*enabled, cx);
                 }
                 SettingsEvent::OrbitSyncNow => {
+                    app.orbit_tasks.reconnect();
                     app.sync_orbit_profile(true, ProfileTrigger::Settings, cx);
                 }
                 SettingsEvent::OrbitBindProfile(profile_id) => {

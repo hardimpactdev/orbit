@@ -72,6 +72,13 @@ impl OrbitTasksRuntime {
         self.follower.as_ref().map(TasksFollower::subscribe_events)
     }
 
+    /// Has a follower that the Hub refused ask it again.
+    pub fn reconnect(&self) {
+        if let Some(follower) = &self.follower {
+            follower.reconnect();
+        }
+    }
+
     /// Subscribes to task list/detail invalidation events emitted by the shared follower.
     #[must_use]
     pub fn subscribe_task_invalidations(&self) -> Option<broadcast::Receiver<TasksInvalidation>> {

@@ -17,7 +17,7 @@ use orbit_bus_client::{Client, Config, Credentials, Error};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
@@ -37,8 +37,6 @@ const HEARD: usize = 64;
 struct Pace {
     /// The pause between two looks at a bus that is away.
     retry: Duration,
-    /// The pause after the Hub refused the app. It has no access until somebody gives it some.
-    denied: Duration,
     /// How long before its end a ticket is replaced.
     refresh_early: Duration,
 }
@@ -47,7 +45,6 @@ impl Default for Pace {
     fn default() -> Self {
         Self {
             retry: Duration::from_secs(5),
-            denied: ORBIT_TASKS_REFRESH,
             refresh_early: Duration::from_secs(30),
         }
     }
@@ -136,6 +133,7 @@ impl Notice {
 pub struct TasksFollower {
     status: watch::Receiver<TasksLiveStatus>,
     events: broadcast::Sender<OrbitRealtimeEvent>,
+    reconnect: Arc<Notify>,
     task: JoinHandle<()>,
 }
 
@@ -148,6 +146,12 @@ impl TasksFollower {
     /// Subscribes to the app-wide notices, such as `FleetChanged` and `ProfileChanged`.
     pub fn subscribe_events(&self) -> broadcast::Receiver<OrbitRealtimeEvent> {
         self.events.subscribe()
+    }
+
+    /// Asks a Hub that refused the app again. Without this the follower never does: call it when the app's access or
+    /// identity was refreshed.
+    pub fn reconnect(&self) {
+        self.reconnect.notify_waiters();
     }
 }
 
@@ -173,11 +177,13 @@ fn follow_at(
     let (sender, status) = watch::channel(TasksLiveStatus::Connecting);
     let (events, _) = broadcast::channel(64);
     let (heard, inbox) = mpsc::channel(HEARD);
+    let reconnect = Arc::new(Notify::new());
     let listener = Listener {
         transport: client.transport(),
         status: sender,
         heard,
         pace,
+        reconnect: Arc::clone(&reconnect),
     };
     let deliver = deliver(client, events.clone(), status.clone(), inbox);
     let task = runtime.spawn(async move {
@@ -186,6 +192,7 @@ fn follow_at(
     TasksFollower {
         status,
         events,
+        reconnect,
         task,
     }
 }
@@ -249,7 +256,7 @@ fn refuses_ticket(status: &Status) -> bool {
 /// Why the Hub gave nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NoAnswer {
-    /// The app has no access. Asking again at once does not change that.
+    /// The app has no access. Asking again does not change that.
     Denied,
     /// The Hub is away, starts, or answers something else.
     NotNow,
@@ -261,18 +268,19 @@ struct Listener {
     status: watch::Sender<TasksLiveStatus>,
     heard: mpsc::Sender<Heard>,
     pace: Pace,
+    reconnect: Arc<Notify>,
 }
 
 impl Listener {
     async fn run(self) {
         loop {
             let listened = self.listen().await;
+            let reconnect = self.reconnect.notified();
             self.set_status(TasksLiveStatus::Polling);
-            sleep(match listened {
-                Err(NoAnswer::Denied) => self.pace.denied,
-                _ => self.pace.retry,
-            })
-            .await;
+            match listened {
+                Err(NoAnswer::Denied) => reconnect.await,
+                _ => sleep(self.pace.retry).await,
+            }
         }
     }
 
@@ -281,7 +289,7 @@ impl Listener {
         let bus = self.get_config().await?;
         if !bus.endpoints.is_empty() {
             let (ticket, refresh_at) = self.get_grant().await?;
-            self.follow(&bus, ticket, refresh_at).await;
+            self.follow(&bus, ticket, refresh_at).await?;
         }
         Ok(())
     }
@@ -332,7 +340,12 @@ impl Listener {
 
     /// Follows `bus` until it moved, refuses the subscription, or the Hub refuses the app. The client connects again on its
     /// own.
-    async fn follow(&self, bus: &Bus, ticket: Vec<u8>, refresh_at: Instant) {
+    async fn follow(
+        &self,
+        bus: &Bus,
+        ticket: Vec<u8>,
+        refresh_at: Instant,
+    ) -> Result<(), NoAnswer> {
         let started = Client::start(Config {
             endpoints: bus.endpoints.clone(),
             root: bus.root.clone(),
@@ -343,13 +356,13 @@ impl Listener {
             Ok(client) => client,
             Err(error) => {
                 log::warn!("Orbit's bus cannot be used: {error}");
-                return;
+                return Ok(());
             }
         };
         tokio::select! {
-            _ = self.hear(&client, &bus.subject) => {}
-            () = self.watch_connection(&client) => {}
-            _ = self.keep(&client, bus, refresh_at) => {}
+            heard = self.hear(&client, &bus.subject) => heard,
+            () = self.watch_connection(&client) => Ok(()),
+            kept = self.keep(&client, bus, refresh_at) => kept,
         }
     }
 
@@ -665,6 +678,7 @@ mod tests {
             status: watch::Sender::new(TasksLiveStatus::Connecting),
             heard,
             pace: Pace::default(),
+            reconnect: Arc::default(),
         };
         (listener, inbox)
     }

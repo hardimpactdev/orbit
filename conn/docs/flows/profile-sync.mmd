@@ -34,7 +34,7 @@ sequenceDiagram
     Bus-->>ClientB: Deliver invalidation notice<br/>coalesced over 250 ms
     %%> Fallback safety:
     %%> - While the bus is away, `conn-orbit::realtime` polls every 30s; once it is back, and the Hub answers over HTTP, it reads everything again, because the bus keeps nothing
-    %%> - A Hub that refuses the device (`401`, `403`) is asked again every 30s only, and failed fleet reads are not repeated then; access that comes back brings everything again
+    %%> - A Hub that refuses the device (`401`, `403`) is not asked for notices again, and failed fleet reads are not repeated then; "Sync now", another Hub identity, or a new start of the follower asks again, and access that came back brings everything
     ClientB->>Orbit: Fetch authoritative settings<br/>GET /api/v1/conn/profiles/{id}/settings
     Orbit-->>ClientB: Updated settings & themes<br/>200 OK
     Note over ClientB: Apply new theme, workspaces, or panels<br/>live UI update without restart

@@ -508,6 +508,7 @@ impl ConnMacApp {
                     self.adopt_confirmed_account(&who, cx);
                 }
                 if replaced {
+                    self.orbit_tasks.reconnect();
                     self.orbit.fleet_generation += 1;
                     self.orbit.fleet_client = None;
                     if result.fleet.is_none() {
