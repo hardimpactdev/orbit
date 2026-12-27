@@ -1584,6 +1584,7 @@ async fn task_teardown_safety_only_the_published_commit_skips_the_work_read(_app
         handoff: 1,
         commit: commit(sha),
         operation: None,
+        corrected: false,
     };
     let reviewing = |sha: &str| Step::Agent(super::super::tests::active(Some(commit(sha))));
     for (step, published) in [

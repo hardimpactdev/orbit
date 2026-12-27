@@ -231,6 +231,7 @@ async fn recovers_verified_commit_into_normal_check_and_independent_review_witho
             handoff: 1..,
             ref commit,
             operation: Some(op),
+            corrected: false,
         } if commit.as_str() == HEAD && op == check_op
     ));
     assert_eq!(
@@ -1044,6 +1045,7 @@ async fn a_started_check_clears_a_stale_check_failed_while_it_runs(_app: Applica
         handoff: 1,
         commit: Commit::parse(HEAD).unwrap(),
         operation: None,
+        corrected: false,
     };
     store::save(task.id, &workflow).await.unwrap();
     let reason = |task: i64| async move {
@@ -1101,6 +1103,7 @@ async fn a_started_check_clears_a_stale_check_failed_while_it_runs(_app: Applica
         handoff: 1,
         commit: Commit::parse(HEAD).unwrap(),
         operation: None,
+        corrected: false,
     };
     store::save(task.id, &workflow).await.unwrap();
     tasks_store::flag(task.id, AttentionReason::NodeOffline, None, Utc::now())

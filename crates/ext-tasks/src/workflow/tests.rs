@@ -461,6 +461,13 @@ fn settled_without_a_receipt_nudges_once_then_flags_missing_receipt() {
         end(&mut unreadable, "run-1", ReceiptFile::Unreadable),
         Transition::Nudge(_)
     ));
+    // A turn that starts with the correction spent, as the repair of a failed objective does, gets none.
+    let mut repairing = active(None);
+    repairing.nudged = true;
+    assert!(matches!(
+        end(&mut repairing, "run-1", ReceiptFile::Missing),
+        Transition::MissingReceipt(_)
+    ));
 }
 
 /// A settle repeated for a result run already decided on (a replay, a reconnect, a relay
@@ -901,9 +908,31 @@ async fn handoff_single_correction_is_shared_by_both_defects_and_kept_by_a_start
     assert_eq!(flag_of(task).await, None);
 }
 
-/// An accepted handoff ends the budget: the repair of its failed check may be corrected once again.
+/// Everything known about an unusable receipt goes into the one correction: each evidence defect with its objective and
+/// a commit other than HEAD.
 #[laravel::test(app = wake_tests::app)]
-async fn handoff_single_correction_is_fresh_after_an_accepted_handoff(_app: Application) {
+async fn handoff_single_correction_names_every_receipt_defect(_app: Application) {
+    let (_, fake, thread, first) = started().await;
+    leaves(&fake, left(HEAD, &["wip.rs"]));
+    let mut bad = super::review_guard_tests::delivery_of(&Commit::parse(OTHER).unwrap());
+    bad["objective_evidence"] = json!([{"id": "other", "evidence": "Looked."}]);
+    let files = [(first.as_str(), present(&bad))];
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-1", &files)).await;
+    let sent = prompts(&fake);
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent[1].contains(&format!(
+            "receipt {first}: objective_evidence has no entry for test; objective_evidence names unknown objectives: other; it names commit {OTHER}, but HEAD is {HEAD}"
+        )) && sent[1].contains("\n- \"wip.rs\"\n"),
+        "{}",
+        sent[1]
+    );
+}
+
+/// The correction is spent for the work, not for one receipt: a failed Project check has its own repairs and gives none
+/// back, whatever the repair leaves.
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_stays_spent_through_a_project_repair(_app: Application) {
     let (task, fake, thread, _) = started().await;
     leaves(&fake, left(HEAD, &[]));
     Box::pin(wake_tests::end_turn(&fake, &thread, "run-1", &[])).await;
@@ -925,13 +954,81 @@ async fn handoff_single_correction_is_fresh_after_an_accepted_handoff(_app: Appl
     Box::pin(wake_tests::end_turn(&fake, &thread, "run-2", &done)).await;
     fake.settle(fake.check_operations()[0]).await;
     assert_eq!(prompts(&fake).len(), 3, "the repair turn");
-    assert!(!implementer(task).await.nudged);
+    assert!(implementer(task).await.nudged);
+    assert_eq!(
+        store::workflow(task).await.unwrap().unwrap().check_failures,
+        1
+    );
 
     leaves(&fake, left(OTHER, &["wip.rs"]));
     Box::pin(wake_tests::end_turn(&fake, &thread, "run-3", &[])).await;
+    assert_eq!(prompts(&fake).len(), 3, "no second correction");
+    assert_eq!(flag_of(task).await.unwrap().0, AttentionReason::UnsavedWork);
+}
+
+/// A bad receipt spent the correction, so the objective that then fails stops the task with its work kept. Neither a
+/// replay, a Hub restart nor `task:start` gives another correction, and a commit that passes goes on once.
+#[laravel::test(app = wake_tests::app)]
+async fn handoff_single_correction_is_shared_with_a_failed_objective(_app: Application) {
+    let (task, fake, thread, _) = started().await;
+    let mut group = tasks::find(task).await.unwrap();
+    let mut item = crate::objective::review("test", "Check checkout");
+    item.verify_command = Some("true".into());
+    group.objectives = Some(vec![item]);
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    let answer = |code: i64| {
+        let status = if code == 0 { "passed" } else { "failed" };
+        Ok(serde_json::from_value::<Checked>(json!({
+            "exit_code": code, "output": "",
+            "objective_results": [{"id": "test", "status": status, "exit_code": code, "output": "", "seconds": 0.1}],
+        }))
+        .unwrap())
+    };
+    fake.check_results
+        .lock()
+        .unwrap()
+        .extend([answer(7), answer(0)]);
+    leaves(&fake, left(HEAD, &[]));
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-1", &[])).await;
+    let second = wake_tests::handoff_in(&prompts(&fake)[1]);
+    let done = [(second.as_str(), delivers(HEAD))];
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-2", &done)).await;
+    fake.settle(fake.check_operations()[0]).await;
+    let (reason, message) = flag_of(task).await.unwrap();
+    assert_eq!(reason, AttentionReason::CheckFailed);
+    assert!(
+        message.contains("after the one correction of its handoff: the command of objective test exited with code 7"),
+        "{message}"
+    );
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-2", &done)).await;
+    asleep(&fake).await;
+    reconcile(&fake.host()).await.unwrap();
+    assert_eq!(prompts(&fake).len(), 2);
+    assert_eq!(fake.check_operations().len(), 1);
+    assert!(!fake.calls().contains(&"instance_destroy"));
+
+    start_claimed(&fake.host(), task).await.unwrap();
+    wake_tests::woken(&fake).await;
     let sent = prompts(&fake);
-    assert_eq!(sent.len(), 4);
-    assert!(sent[3].contains("\n- \"wip.rs\"\n"), "{}", sent[3]);
+    assert_eq!(sent.len(), 3);
+    assert!(
+        sent[2].contains("objective test exited with code 7"),
+        "{}",
+        sent[2]
+    );
+    assert_eq!(wake_tests::thread_of(task).await, thread, "the same worker");
+    assert!(implementer(task).await.nudged);
+    let third = wake_tests::handoff_in(&sent[2]);
+    leaves(&fake, left(OTHER, &[]));
+    let fixed = [(third.as_str(), delivers(OTHER))];
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-3", &fixed)).await;
+    Box::pin(wake_tests::end_turn(&fake, &thread, "run-3", &fixed)).await;
+    assert_eq!(fake.check_operations().len(), 2, "it goes on once");
+    fake.settle(fake.check_operations()[1]).await;
+    assert_eq!(
+        tasks::status_of(&tasks::find(task).await.unwrap()).unwrap(),
+        TaskStatus::Reviewing
+    );
 }
 
 /// Conn never acknowledged the correction: nothing sends it again on its own, and `task:start` repeats that very
@@ -2703,7 +2800,7 @@ fn an_unusable_receipt_is_diagnosed_in_the_nudge_and_the_attention() {
     let Transition::Nudge(reason) = settle(&mut reviewer, &[("h-1", present(&long))]) else {
         panic!("expected a nudge")
     };
-    assert!(reason.len() <= receipt::MAX_DIAGNOSIS, "{}", reason.len());
+    assert!(reason.len() <= receipt::MAX_DEFECTS, "{}", reason.len());
     assert!(!reason.chars().any(char::is_control), "{reason}");
 
     // After the nudge, the same diagnosis goes to `missing_receipt`.

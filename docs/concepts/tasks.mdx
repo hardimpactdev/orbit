@@ -44,10 +44,10 @@ Read `needs_attention` alongside `status`. When the flag is set, `attention.reas
 | Reason | Meaning and next step |
 | --- | --- |
 | `agent_question`, `approval` | An agent asks a question or asks for approval. Answer it in Conn. |
-| `missing_receipt` | The agent's work settled again after its [one correction](#one-correction-per-handoff), and still no valid receipt names the current commit. The message gives the receipt ID and the reason. Retry with `task:start`. |
+| `missing_receipt` | The [one correction](#one-correction-per-handoff) was spent, and still no valid receipt names the current commit. The message gives the receipt ID and the reason. Retry with `task:start`. |
 | `turn_failed` | Check the message for a failed dispatch, model refusal or failed turn. `attention.failure` gives the [reason a run failed](#when-an-agent-run-fails). Outside a merge or fixup, delivering the recorded starting commit also fails the turn before checking. Retry a saved turn with [task:start](/api/task/start). For interactive follow-ups use [task:turn](/api/task/turn) and for undelivered conflict work use [task:resolve-conflicts](/api/task/resolve-conflicts). |
 | `node_offline` | The node’s Conn agent stopped answering repeated probes. Resume with `task:start` once the node is back. |
-| `check_failed` | Inspect [check evidence](/api/task/show). Repeated failures on the same commit, exhausted repairs, or invalid results can stop progress. A rejected commit delivered again counts as a failed check. |
+| `check_failed` | Inspect [check evidence](/api/task/show). Repeated failures on the same commit, exhausted Project repairs, an objective that fails after the [one correction](#one-correction-per-handoff), or invalid results can stop progress. A rejected commit delivered again counts as a failed check. |
 | `start_failed` | The automatic start of a task that entered `todo`, or an automatic resume of a waiting start, failed. Start the task again with `task:start`. |
 | `publish_failed` | The checked commit is still available. Orbit retries transient failures outside conflict rounds. Use [task:start](/api/task/start) or, for an approved conflict repair, [task:resolve-conflicts](/api/task/resolve-conflicts). |
 | `wake_failed` | The task instance was asleep and could not be woken for the step that needed it (the message has the wake's error). The step waits; `task:start` requests the wake again, and the wake's end resumes the step. |
@@ -217,7 +217,16 @@ The implementer keeps the conversation through checks, repairs and corrections. 
 
 Orbit verifies the delivered commit, branch and clean checkout in the task Instance. It runs the configured [Project check](/api/project/update) and [objective commands](#ordered-objectives) within the check deadline. Keep objective commands focused and avoid repeating the Project check.
 
-A failing command returns its ID, exit code and redacted output to the implementer. Review waits for a passing delivery. Two consecutive failures on the same commit or three unsuccessful repair attempts flag `check_failed`. Missing, duplicate or unknown objective results prevent a pass.
+A delivery advances only when the Project check and every objective command pass on its commit, whatever the receipt reports. An objective without a command needs its evidence alone. Missing, duplicate or unknown objective results prevent a pass.
+
+A failure returns to the implementer with its exit code and redacted output:
+
+| What failed | What the implementer gets |
+| --- | --- |
+| The Project check | A repair turn, at most three in a row. |
+| An objective command | The [one correction](#one-correction-per-handoff) of the handoff. It names the failed objective and those that did not run after it. |
+
+The two budgets are separate: neither spends or resets the other. Once the budget of a failure is spent, or when two consecutive failures name the same commit, the task flags `check_failed` and keeps its work.
 
 The reviewer sees verified results by ID beside the Project result. [Task evidence](/api/task/show) keeps up to 2 KiB of redacted output per objective. A repeat review of the same commit uses the held prompt without another check.
 
@@ -231,7 +240,11 @@ Each implementer prompt ends with its **handoff ID**, the Conn request ID the Hu
 
 The helper refuses a handoff ID that cannot be one file name (`/`, `\`, `..`, spaces or control characters); the Hub, not the helper, matches it against the handoff IDs it dispatched. The helper checks the receipt as the Hub reads it: valid JSON, one object with no unknown field and every required field, nonblank text, a full commit SHA, an `approved` review with no blocking findings and a `title` and `body`, a `changes_requested` review with at least one finding. A missing or blank commit is filled from the checkout's `HEAD`: `candidate_commit` for a delivery, `commit` for a review. A refused receipt prints each field's error and writes nothing. An accepted one is written atomically to `<git-common-dir>/orbit/receipts/<handoff-id>.json`, so a receipt written from a linked `git worktree` lands in the main checkout's `.git`, where the node reads it.
 
-When the work settles, the Hub asks the task instance's node for the receipt under each handoff ID of the step's dispatches, newest first, one exact file per call (`task.receipt`). It takes the newest usable one. An automated delivery is usable only if it names the current `HEAD`. The call carries only the Instance and the handoff ID, a UUID, so it names one file in the receipts folder and never a path. It runs before the Hub's database transaction; a workflow that moved on meanwhile is left as it is. A node that does not answer fails the settle's observation, which comes back later; it never reads as a missing receipt. Without a usable receipt it sends one reminder, a new dispatch with its own handoff ID, saying why: no receipt under the handoff ID, invalid JSON or the field that failed, a file over 128 KiB, or a receipt that names another commit, with both SHAs. A second settle without one flags `missing_receipt` with the same diagnosis. An interactive turn may end without a receipt.
+When the work settles, the Hub asks the task instance's node for the receipt under each handoff ID of the step's dispatches, newest first, one exact file per call (`task.receipt`). It takes the newest usable one. An automated delivery is usable only if it names the current `HEAD`. The call carries only the Instance and the handoff ID, a UUID, so it names one file in the receipts folder and never a path. It runs before the Hub's database transaction; a workflow that moved on meanwhile is left as it is. A node that does not answer fails the settle's observation, which comes back later; it never reads as a missing receipt. Without a usable receipt it sends one reminder, a new dispatch with its own handoff ID, saying why: no receipt under the handoff ID, invalid JSON or the field that failed, each objective whose evidence is missing, blank, repeated or unknown, a file over 128 KiB, or a receipt that names another commit, with both SHAs. A second settle without one flags `missing_receipt` with the same diagnosis. An interactive turn may end without a receipt.
+
+#### Assumptions
+
+When a brief leaves a minor, reversible choice open, the implementer picks a sensible default, continues and lists it in the receipt's optional `assumptions`, such as `["Sorted the list by name."]`. It asks a question only for a real product decision or a choice that cannot be undone. The reviewer's prompt and the pull request text show the assumptions of the delivery they are about.
 
 #### One correction per handoff
 
@@ -246,7 +259,7 @@ If uncommitted paths or the receipt are all that is wrong, the same agent gets o
 | Only the receipt is missing | The task flags `missing_receipt` and parks. |
 | Conn did not acknowledge the correction | The task flags `turn_failed` and stays awake. `task:start` sends the same request again. |
 
-Both kinds of defect share that one correction. A restart, a wake, `task:start` or a retry does not allow another. If the correction turn stalls or fails, a retry resumes that handoff only and does not ask for the task's work again. The next handoff after an accepted one, or a new round, has its own.
+All defects of a handoff share that one correction: uncommitted paths, the receipt and an [objective command](#checks-before-review) that fails on the delivered commit. For a failed objective, the same agent fixes the work and delivers a new commit. If the correction was already spent, the task flags `check_failed` instead. A restart, a wake, `task:start`, a retry or the repair of a failed Project check does not allow another. If a correction of paths or the receipt stalls or fails, a retry resumes that handoff only and does not ask for the task's work again. A retry of an objective's correction continues the work. The handoff after a passed check, or a new round, has its own.
 
 Orbit sends no correction when it cannot safely ask for one, and flags `unsaved_work` at once. This happens when another branch or a detached `HEAD` is checked out, when a merge has unresolved conflicts or the Instance's Conn Server cannot rule that out yet, when a checkout cannot be read, when another repository inside the checkout, such as a submodule, holds work, when there are more than 100 paths or 16 KiB of names, or when a name looks like a credential. Interactive edits before Finish are exempt.
 

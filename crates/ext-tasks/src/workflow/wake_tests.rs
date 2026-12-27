@@ -2200,6 +2200,7 @@ async fn the_project_check_wakes_first(_app: Application) {
         handoff: 1,
         commit: commit(HEAD),
         operation: None,
+        corrected: false,
     };
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("asleep").await;
@@ -4942,7 +4943,7 @@ async fn dispatch_policy_prompts_name_their_handoff_id_and_unusable_receipts_are
     let message = flagged.message.unwrap();
     assert!(
         message.starts_with(&format!(
-            "The agent ended its turn without a valid receipt after one nudge: receipt {second}: invalid receipt: expected nonblank text"
+            "The agent ended its turn without a valid receipt after one nudge: receipt {second}: objective_evidence has no entry for test; invalid receipt: expected nonblank text"
         )),
         "{message}"
     );
@@ -6261,6 +6262,7 @@ async fn check_failing_objectives(group: &Row, last: Value) {
         handoff: 1,
         commit: commit(HEAD),
         operation: None,
+        corrected: false,
     };
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("awake").await;

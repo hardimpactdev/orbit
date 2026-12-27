@@ -161,7 +161,7 @@ sequenceDiagram
       G->>I: tasks.check · verify both ancestors<br/>configured Project check · objectives
       %%> Checks:
       %%> - the candidate has both the pinned head and the pinned base as ancestors; a candidate without both, or equal to either pin, fails the check and goes back to the implementer
-      %%> - three failed repairs in a row stop the round with `needs_attention` `check_failed`; nothing is pushed and the pull request keeps its head
+      %%> - three failed Project repairs in a row, or an objective that fails after its handoff's one correction, stop the round with `needs_attention` `check_failed`; nothing is pushed and the pull request keeps its head
       G->>GH: Update the draft with the checked commit only over the pinned head
       alt branch moved or push refused
         G->>D: Flag publish_failed · keep candidate for publication retry

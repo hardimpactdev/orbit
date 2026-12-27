@@ -23,6 +23,12 @@ to use the checkout's `HEAD`. The optional `check_results` field defaults to
 `[]`. Each entry needs a nonblank `command` and a `status` of `passed`,
 `failed` or `skipped`. Never claim an unrun command passed.
 
+When the brief leaves a minor, reversible choice open, pick a sensible default,
+continue and add it to the optional `assumptions` field, a list of nonblank
+texts such as `["Sorted the list by name."]`. The reviewer and the pull request
+show them. Ask a question only for a real product decision or a choice that
+cannot be undone.
+
 The helper validates the receipt before writing it. Correct any errors and
 run the command again. On success it prints the path
 `<git-common-dir>/orbit/receipts/<handoff-id>.json` and the commit.
@@ -31,6 +37,9 @@ run the command again. On success it prints the path
 
 Include `objective_evidence` in deliveries and approved reviews, including
 repairs. Give each saved objective ID exactly once with nonblank evidence.
+Orbit refuses a delivery with a missing, blank, repeated or unknown ID, then
+runs the configured objective commands itself. Uncommitted work, an unusable
+receipt and a failed objective command share one correction before review.
 Reviewers assess each criterion independently on the checked commit. A request
 for changes may omit this list or report only the criteria assessed.
 
