@@ -526,7 +526,7 @@ const IMAGE_PACKAGES: [&str; 8] = [
     "binutils",
 ];
 
-/// The small command-line tools a development Instance image adds for the people and agents working in it. `pkgconf`
+/// The development tools include `gh` so checkout can skip apt on a new Instance. `pkgconf`
 /// provides `pkg-config`; `fd-find` names its command `fdfind`, which [`FD_LINK`] also makes `fd`. `python3` runs the
 /// task instance's `orbit-receipt`, which needs only Python 3.9's standard library: the image names it rather than
 /// relying on the stock Ubuntu image to carry it. `musl-tools` provides `musl-gcc`, which Conn Server's x86_64 musl
@@ -534,7 +534,8 @@ const IMAGE_PACKAGES: [&str; 8] = [
 /// folder's pinned `chrome-headless-shell` (`CONN_OVERLAY_TEST_CHROME`) needs for the annotation overlay browser tests:
 /// the libraries it links that a stock image lacks, and `fonts-liberation`, without which it has no font and aborts as
 /// soon as a page lays out a form field.
-const DEV_PACKAGES: [&str; 21] = [
+const DEV_PACKAGES: [&str; 22] = [
+    "gh",
     "jq",
     "ripgrep",
     "fd-find",
@@ -658,6 +659,7 @@ fn image_recipe(inputs: &RecipeInputs<'_>) -> Vec<GuestStep> {
     }
     let mut steps = vec![apt(&install)];
     if development {
+        steps.push(GuestStep::run(&["/usr/bin/gh", "--version"]));
         steps.push(GuestStep::Link {
             path: FD_LINK.0.into(),
             target: FD_LINK.1.into(),
@@ -4074,6 +4076,39 @@ mod tests {
             ),
             "{profile}"
         );
+    }
+
+    #[test]
+    fn development_bakes_and_runs_gh_and_changes_the_recipe_identity() {
+        let build = ImageBuild::from_settings(&settings("orbit"), Flavor::Development);
+        let mut old = build.recipe(PLAN_PROXY, true);
+        let GuestStep::Run { argv, .. } = &mut old[0] else {
+            panic!("apt install")
+        };
+        assert!(argv.iter().any(|arg| arg == "gh"));
+        argv.retain(|arg| arg != "gh");
+        assert_eq!(old.remove(1), GuestStep::run(&["/usr/bin/gh", "--version"]));
+        assert_ne!(
+            build.recipe_digest,
+            instance_image::recipe_identity(&build.stock, &old)
+        );
+    }
+
+    #[test]
+    fn both_app_roles_install_zstd_before_the_host_and_image() {
+        for flavor in [Flavor::Development, Flavor::Production] {
+            let steps = install(&settings("orbit"), flavor);
+            let [before @ .., Step::InstanceHost(_), Step::InstanceImage(_)] = steps.as_slice()
+            else {
+                panic!("expected host then image");
+            };
+            assert!(
+                before
+                    .iter()
+                    .any(|step| matches!(step, Step::Packages(packages)
+                if packages.iter().any(|name| name == "zstd")))
+            );
+        }
     }
 
     #[test]

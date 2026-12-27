@@ -398,7 +398,7 @@ impl<'a> Guest<'a> {
         Ok(())
     }
 
-    fn install_clients(&self, files: &Local, prefix: &str) -> Result<(), String> {
+    fn ensure_client_packages(&self) -> Result<(), String> {
         let root = Session::default();
         let packages = self.run(
             &root,
@@ -443,6 +443,12 @@ impl<'a> Guest<'a> {
                 );
             }
         }
+        Ok(())
+    }
+
+    fn install_clients(&self, files: &Local, prefix: &str) -> Result<(), String> {
+        self.ensure_client_packages()?;
+        let root = Session::default();
         let helper_path = write_helpers(files, prefix, self.project, self.name)?;
         for args in [
             ["--replace-all", GIT_HELPER, ""],

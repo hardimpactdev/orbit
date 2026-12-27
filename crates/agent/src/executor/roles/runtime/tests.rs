@@ -623,6 +623,65 @@ fn assert_isolated_setup(record: &Path, home: &Path, node_version: &str) {
 /// malformed download and of a failing or wrong setup that stop the run before the links flip and leave the live
 /// tools as they were, a retry once the failure clears, and an upgrade beside the live tools.
 #[test]
+fn fresh_node_seeds_vite_without_a_second_unpack_and_setup_cannot_write_through() {
+    let _serial = stub_runs();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let root = dir.join("runtime");
+    let node = node_archive(dir, "node.tar.xz", "24.24.0", "v24.24.0", &|_| {});
+    let vp = vp_archive(
+        dir,
+        "vp.tgz",
+        "1.10.0",
+        &dir.join("record"),
+        &dir.join("fail"),
+        &dir.join("pkg"),
+    );
+    let steps = tool_steps(
+        &root,
+        ("unused", dir),
+        ("24.24.0", &node),
+        ("1.10.0", &vp),
+        "aaaaaaaaaaaa",
+        dir,
+    );
+    let mut fresh = None;
+    for step in &steps[1..4] {
+        let Step::RuntimeTool(tool) = step else {
+            unreachable!()
+        };
+        assert_eq!(install_in_batch(tool, &mut fresh), Ok(true));
+        if matches!(tool, Tool::Node { .. }) {
+            fs::remove_file(&node).unwrap();
+        }
+        if matches!(tool, Tool::Vp { .. }) {
+            let vp = root.join("vp/1.10.0/vp");
+            let script = fs::read_to_string(&vp).unwrap().replace(
+                "    env >",
+                r#"    echo private >> "$VP_HOME/js_runtime/node/24.24.0/bin/npm"
+    env >"#,
+            );
+            write_exec(&vp, &script);
+        }
+    }
+    let npm = "bin/npm";
+    let shared = root.join("node/24.24.0").join(npm);
+    let bundled = root
+        .join("vite-plus/aaaaaaaaaaaa/js_runtime/node/24.24.0")
+        .join(npm);
+    assert!(fs::read_to_string(bundled).unwrap().ends_with("private\n"));
+    assert!(!fs::read_to_string(shared).unwrap().contains("private"));
+    let mut repeat = None;
+    for step in &steps[1..4] {
+        let Step::RuntimeTool(tool) = step else {
+            unreachable!()
+        };
+        assert_eq!(install_in_batch(tool, &mut repeat), Ok(false));
+    }
+    assert!(repeat.is_none());
+}
+
+#[test]
 fn shared_tools_build_once_keep_one_node_and_leave_the_live_tools_on_failure() {
     let _serial = stub_runs();
     let dir = tempfile::tempdir().unwrap();
