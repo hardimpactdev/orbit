@@ -271,6 +271,24 @@ pub(crate) fn wake(
     )
 }
 
+/// Runs a macOS `instance.wake_task` order ([`lifecycle::wake_task`]).
+pub(crate) fn wake_task(
+    run_as: Option<u32>,
+    state_dir: &Path,
+    routes: &Routes,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    let _exclusive = exclusive();
+    #[cfg(target_os = "macos")]
+    template::allow_task(state_dir)?;
+    lifecycle::wake_task(
+        &SystemHost::new(run_as),
+        &Ports::new(state_dir),
+        routes,
+        params,
+    )
+}
+
 /// Runs a macOS `instance.destroy` order: the Instance is durably marked as tearing down, its private route and
 /// connections close, then the clone goes, and with it the reservation and the mark. A destroy that fails keeps both,
 /// so no reconciliation or restart publishes the clone again and the destroy can be retried. The state link's listener,
@@ -1129,6 +1147,251 @@ mod tests {
             }
             assert_eq!(status(conn.at, "/api/threads", Some(HELD)), 200);
             assert_eq!(status(rc.at, "/api/threads", Some(HELD)), 200);
+        }
+    }
+
+    /// Submits `receipt` through the guest's installed helper in `checkout`: the stored receipt, or the refusal.
+    fn submit(helper: &Path, checkout: &Path, receipt: &Value) -> Result<Value, String> {
+        use std::io::Write;
+        let mut child = std::process::Command::new(helper)
+            .arg("round")
+            .current_dir(checkout)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(receipt.to_string().as_bytes()).unwrap();
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        if !output.status.success() {
+            return Err(String::from_utf8(output.stderr).unwrap());
+        }
+        let stored = std::fs::read(checkout.join(".git/orbit/receipts/round.json")).unwrap();
+        Ok(serde_json::from_slice(&stored).unwrap())
+    }
+
+    /// A clone from before finding outcomes sleeps with F1 open. Its next task wake replaces the stale tools, whichever
+    /// they are, and nothing else. A wake that cannot opens no route, stops the clone and leaves it to the next one.
+    #[test]
+    fn mac_task_wake_refreshes_review_tools() {
+        use std::os::unix::fs::PermissionsExt;
+        let current = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../ext-tasks/src/receipt/orbit-receipt"),
+        )
+        .unwrap();
+        // The helper as it was before the verdict had `finding_outcomes`.
+        let stale = current.replace(
+            r#""blocking_findings", "finding_outcomes""#,
+            r#""blocking_findings""#,
+        );
+        assert_ne!(stale, current);
+        let order = json!({"instance_id": 7, "agent_home_files": [
+            {"path": ".orbit/receipt/SKILL.md", "content": "Report outcomes.\n", "executable": false},
+            {"path": ".orbit/orbit-receipt", "content": current, "executable": true},
+        ]});
+
+        let checkout = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .current_dir(checkout.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "candidate"]);
+        let candidate = git(&["rev-parse", "HEAD"]);
+        let verdict = json!({
+            "verdict": "changes_requested",
+            "commit": candidate,
+            "blocking_findings": [],
+            "finding_outcomes": [
+                {"id": "F1", "outcome": "still_blocking", "evidence": "The second caller skips the lock."},
+            ],
+        });
+
+        let (_, listen) = stand_in().expect("private IPv4 address for the Mac route test");
+        let (_guest, conn) = claimed_guest(listen, "env-1", &[HELD]);
+        for (old_helper, old_conn, failure) in [
+            (true, true, None),
+            (true, false, None),
+            (false, true, None),
+            (
+                true,
+                false,
+                Some(("helper", "the receipt helper is out of date")),
+            ),
+            (
+                false,
+                true,
+                Some(("archive-failure", "cannot archive the host Conn Server")),
+            ),
+            (
+                false,
+                true,
+                Some(("verify-failure", "signature verification failed")),
+            ),
+            (
+                true,
+                true,
+                Some(("second-move", "cannot replace Conn Server")),
+            ),
+            (
+                false,
+                false,
+                Some(("other-process", "running Conn Server does not match")),
+            ),
+        ] {
+            let case = format!("helper {old_helper}, conn {old_conn}, {failure:?}");
+            let home = tempfile::tempdir().unwrap();
+            let write = |path: &str, content: &str, mode: u32| {
+                let path = home.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, content).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+                path
+            };
+            write(".orbit/receipt/SKILL.md", "Report outcomes.\n", 0o600);
+            let model = write(
+                ".config/orbit/model.env",
+                "ROUTER_TOKEN=placeholder-7\n",
+                0o600,
+            );
+            let server = if old_conn { "template" } else { "released" };
+            let server = write(guest::GUEST_CONN_USER_BINARY, server, 0o755);
+            let helper = home.path().join(".orbit/orbit-receipt");
+            let install_helper = || {
+                let content = if old_helper { &stale } else { &current };
+                write(".orbit/orbit-receipt", content, 0o700);
+            };
+            install_helper();
+            if old_helper {
+                let refused = submit(&helper, checkout.path(), &verdict).unwrap_err();
+                assert!(
+                    refused.contains("finding_outcomes: unknown field"),
+                    "{refused}"
+                );
+            }
+
+            let mut mac = Mac::new(listen);
+            mac.host.guest_home = Some(home.path().into());
+            mac.host.conn_home = Some(home.path().into());
+            let reservation = Reservation {
+                port: conn.at.port(),
+                listen,
+                environment: "env-1".into(),
+                remote_control: None,
+            };
+            mac.ports.reserve(7, &reservation).unwrap();
+            let wake = || {
+                mac.host.runs.borrow_mut().clear();
+                mac.host.copies.borrow_mut().clear();
+                lifecycle::wake_task(&mac.host, &mac.ports, &mac.routes, &order)
+            };
+
+            if let Some((failure, reason)) = failure {
+                let broken = home.path().join(failure);
+                if failure == "helper" {
+                    std::fs::remove_file(&helper).unwrap();
+                    std::fs::create_dir(&helper).unwrap();
+                } else {
+                    std::fs::write(&broken, "").unwrap();
+                }
+                let error = wake().unwrap_err();
+                assert_eq!(error.code(), "conn.unready", "{case}");
+                assert!(error.message().contains(reason), "{case}: {error:?}");
+                assert!(!error.message().contains("secret"), "{case}: {error:?}");
+                assert_eq!(mac.host.words().last().unwrap(), "stop", "{case}");
+                assert!(mac.routes.instances().is_empty(), "{case}");
+                assert_eq!(mac.ports.reservation(7).unwrap(), reservation, "{case}");
+                // A failed replacement leaves the old bundle, and no archive or staging folder beside it.
+                let apps = std::fs::read_dir(home.path().join("Applications")).unwrap();
+                assert_eq!(apps.count(), 1, "{case}");
+                assert!(server.is_file(), "{case}");
+                assert!(
+                    !std::fs::read_dir(home.path()).unwrap().any(|entry| {
+                        entry
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("orbit-")
+                    }),
+                    "{case}"
+                );
+                if failure == "helper" {
+                    std::fs::remove_dir(&helper).unwrap();
+                    install_helper();
+                } else {
+                    std::fs::remove_file(&broken).unwrap();
+                }
+            }
+
+            let output = wake().unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            assert_eq!(output["running"], true);
+            assert_eq!(std::fs::read_to_string(&helper).unwrap(), current, "{case}");
+            assert_eq!(
+                std::fs::read_to_string(&server).unwrap(),
+                "released",
+                "{case}"
+            );
+            assert_eq!(status(conn.at, "/api/threads", Some(HELD)), 200, "{case}");
+            // The guest and Conn identity, the model credential and the checkout are the ones it slept with.
+            assert_eq!(mac.ports.reservation(7).unwrap(), reservation);
+            assert_eq!(
+                std::fs::read_to_string(&model).unwrap(),
+                "ROUTER_TOKEN=placeholder-7\n"
+            );
+            assert_eq!(git(&["rev-parse", "HEAD"]), candidate);
+            if failure.is_none() {
+                assert_eq!(
+                    mac.host.copies.borrow().len(),
+                    usize::from(old_helper),
+                    "{case}"
+                );
+                let runs = mac.host.runs.borrow();
+                let restarts: Vec<_> = runs
+                    .iter()
+                    .map(VmpalCommand::args)
+                    .filter(|args| args.iter().any(|arg| arg.contains("kickstart")))
+                    .collect();
+                assert_eq!(restarts.len(), usize::from(old_conn), "{case}");
+                assert!(restarts.iter().all(|args| args.last().unwrap() == "keep"));
+                assert!(runs.iter().all(|run| !matches!(
+                    run,
+                    VmpalCommand::Clone { .. } | VmpalCommand::Exec { cwd: Some(_), .. }
+                )));
+            }
+            assert_eq!(
+                submit(&helper, checkout.path(), &verdict).unwrap()["finding_outcomes"],
+                verdict["finding_outcomes"]
+            );
+            let mut silent = verdict.clone();
+            silent.as_object_mut().unwrap().remove("finding_outcomes");
+            submit(&helper, checkout.path(), &silent).unwrap_err();
+
+            // An order that names no file proves nothing about the tools, so it starts nothing.
+            mac.host.runs.borrow_mut().clear();
+            let empty = json!({"instance_id": 7, "agent_home_files": []});
+            let error =
+                lifecycle::wake_task(&mac.host, &mac.ports, &mac.routes, &empty).unwrap_err();
+            assert_eq!(error.code(), "validation.failed");
+            assert!(mac.host.runs.borrow().is_empty());
+
+            // The next wake finds a current pair: it compares the files, the bundle and the running server only.
+            lifecycle::sleep(&mac.host, &mac.routes, &json!({"instance_id": 7})).unwrap();
+            wake().unwrap();
+            assert_eq!(
+                mac.host.words(),
+                ["start", "status", "exec", "exec", "exec", "exec"],
+                "{case}"
+            );
+            assert!(mac.host.copies.borrow().is_empty());
+            mac.routes.close(7);
         }
     }
 

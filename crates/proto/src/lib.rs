@@ -629,6 +629,11 @@ pub mod action {
     /// "dev_servers"}`, as [`INSTANCE_DEV_ENV`] takes it) and restarts the running dev servers when the file changed,
     /// waits for its web port, then swaps its sites' upstream back to the container.
     pub const INSTANCE_WAKE: &str = "instance.wake";
+    /// Params `{"instance_id", "agent_home_files"}`. The wake of a macOS task VM before a turn: succeeds only once the
+    /// guest holds exactly those files ([`crate::instance::AgentHomeFile`], at least one) and runs the host's released
+    /// Conn Server, on its own state. A separate kind, so an agent that cannot bring the review tools up to date refuses
+    /// it (`node.unsupported_platform`) before it starts the VM, instead of waking it with the tools it slept with.
+    pub const INSTANCE_WAKE_TASK: &str = "instance.wake_task";
     /// Params `{"instance_id", "domain"?, "dev_servers": [{"process_id", "name"}]}`. Writes a development container's
     /// `/etc/<prefix>/instance.env` (`APP_URL`, `ORBIT_DEV_SERVER_ORIGIN`) for `domain`; when the file changed and the
     /// container runs, restarts each running dev server named. A sleeping Instance keeps the file for its next wake.
@@ -918,6 +923,7 @@ pub mod action {
         INSTANCE_SLEEP,
         INSTANCE_SLEEP_FROZEN,
         INSTANCE_WAKE,
+        INSTANCE_WAKE_TASK,
         INSTANCE_DEV_ENV,
         INSTANCE_LOGS,
         INSTANCE_TRANSFER_EXPORT,

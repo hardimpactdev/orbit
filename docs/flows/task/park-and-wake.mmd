@@ -115,7 +115,12 @@ sequenceDiagram
       %%> What it does:
       %%> - an Operation that holds the task instance (a deploy, another wake, a sleep) ends first: the wake waits for it on the lock map, up to two hours, instead of refusing `instance.lifecycle_busy`; then it wakes the task instance only if it sleeps, so a step that comes while an operator's `instance.sleep` still runs (the power reads awake until the sleep ends) waits for the sleep and then wakes it
       alt parked macOS VM
-        I->>T: vmpal start on the pinned host<br/>same VM and disk
+        I->>T: vmpal start on the pinned host<br/>same VM and disk · review tools brought up to date
+        %%> What it does:
+        %%> - a VM keeps the receipt helper and Conn Server it slept with, so the wake replaces whichever is out of date before any turn is sent (see `instance/wake`). The candidate, its checks, the open findings and the review count stay as they are
+        %%> - when a part cannot be updated the wake fails and stops the VM. No reviewer is dispatched, and the `wake_failed` flag names the part
+        %%> - the order is `instance.wake_task`. The Hub is upgraded before a Mac's agent, and an agent from before this order refuses it without starting the VM. The flag then says to update the node's `orbit-agent` Tool, and the slot the wake claimed goes back to the Mac pool. The wake is retried when the agent comes back, within its budget, or with `task:start`
+        %%> - the safety wake of a teardown sends no turn, updates nothing and stays an ordinary `instance.wake`
       else sleeping Linux container
         I->>T: Thaw or boot the container
       end
@@ -138,7 +143,7 @@ sequenceDiagram
         I--xG: 503 instance.wake_failed<br/>the wake's error
         G->>D: Clear the wake request and flag needs_attention<br/>wake_failed · the wake's error · step kept
         %%> What it does:
-        %%> - if the Mac may have started the VM before the failure, the slot stays held
+        %%> - if the Mac may have started the VM before the failure, the slot stays held. A later refusal by an outdated agent proves nothing about that earlier start, so it does not release the slot
         %%> - the step does not start, so no turn is sent to a sleeping task instance and the task never ends a round as an unexplained `turn_failed`
         %%> - the step stays recorded; `task:start` on the flagged task requests the wake again and the wake's end resumes the step; a Hub restart leaves a flagged task for `task:start`
       end

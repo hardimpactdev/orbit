@@ -1194,6 +1194,11 @@ fn dispatch_order_with(
                 vmpal::wake(uid, state_dir, &ctx.routes, params)
             })
         }
+        action::INSTANCE_WAKE_TASK => {
+            vmpal_result(run_id, ctx, kind, params, |uid, state_dir, params| {
+                vmpal::wake_task(uid, state_dir, &ctx.routes, params)
+            })
+        }
         action::INSTANCE_DESTROY => {
             vmpal_result(run_id, ctx, kind, params, |uid, state_dir, params| {
                 vmpal::destroy(uid, state_dir, &ctx.routes, &ctx.links, params)

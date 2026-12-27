@@ -191,9 +191,9 @@ impl Review {
         self
     }
 
-    /// Whether the reviewer used numbered findings or outcomes. Each turn refreshes the task Instance's
-    /// `orbit-receipt`, but an Orbit Agent from before that refresh leaves the one it was provisioned with, and an older
-    /// one can only hand in findings without IDs.
+    /// Whether the reviewer used numbered findings or outcomes. Each turn, and the wake of a macOS task Instance, refreshes
+    /// its `orbit-receipt`, but an Orbit Agent from before that refresh leaves the one it was provisioned with, and an
+    /// older one can only hand in findings without IDs.
     fn numbered(&self) -> bool {
         !self.outcomes().is_empty()
             || self

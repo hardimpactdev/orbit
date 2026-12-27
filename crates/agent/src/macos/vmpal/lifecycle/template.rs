@@ -29,11 +29,11 @@ use super::super::{
     parse::{parse_list, unique_identity},
 };
 use super::{
-    CONN_READY_SECS, CONN_RESTART_SCRIPT, CmdOutput, DELIVERY_TIMEOUT, GUEST_CONN_LAUNCH_AGENT,
-    GUEST_CONN_LEGACY_LAUNCH_AGENT, GUEST_CONN_STATE, GUEST_MODEL_ENV, GuestFile, Host,
-    INSTALL_FILES, VmEntry, VmpalCommand, checked, guest_command, guest_environment, isolate, list,
-    proxy_environment, restart_conn, start_vm, stop_vm, stopped_identity, validate_template_name,
-    verified,
+    CONN_READY_SECS, CONN_RESTART_SCRIPT, CmdOutput, ConnState, DELIVERY_TIMEOUT,
+    GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_LEGACY_LAUNCH_AGENT, GUEST_CONN_STATE, GUEST_MODEL_ENV,
+    GuestFile, Host, INSTALL_FILES, VmEntry, VmpalCommand, checked, guest_command,
+    guest_environment, isolate, list, proxy_environment, restart_conn, start_vm, stop_vm,
+    stopped_identity, validate_template_name, verified,
 };
 use crate::cli::{ProviderFailure, ProviderPhase};
 use crate::journal::Journal;
@@ -501,7 +501,8 @@ impl Worker<'_> {
         self.live()?;
         if phase == ProviderPhase::Install {
             install_proxy(&guest, name)?;
-            restart_conn(&guest, name).map_err(|_| "template Conn restart failed")?;
+            restart_conn(&guest, name, ConnState::Fresh)
+                .map_err(|_| "template Conn restart failed")?;
         }
         let environment = guest_environment(&guest, name, CONN_READY_SECS)
             .map_err(|_| "template Conn unready")?;

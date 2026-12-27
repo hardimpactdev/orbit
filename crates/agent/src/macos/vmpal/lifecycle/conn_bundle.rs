@@ -1,4 +1,4 @@
-//! Match the new clone to one host release across installation, restart and readiness.
+//! Match a new or woken clone to one host release across installation, restart and readiness.
 
 use super::super::guest::{GUEST_CONN_USER_BINARY, GuestFile, GuestVm};
 use super::{DELIVERY_TIMEOUT, GUEST_CONN_PORT, Host, guest_command};
@@ -32,23 +32,23 @@ printf '%s\n' "${hash%% *}"
 "#;
 
 // The private staging folder and the target are on the same filesystem. A failed first
-// rename leaves the original in place. Never discard the backup if restoring it fails.
+// rename leaves the original in place. Never discard the backup if restoring it fails. A woken clone
+// outlives a failure, so any other one leaves neither the archive nor the staging folder behind.
 pub(super) const INSTALL: &str = r#"set -eu
 home=${HOME:-$(cd ~ && pwd)}
 archive="$home/$1"
 app="$home/Applications/Conn Server.app"
 stage=$(/usr/bin/mktemp -d "$home/Applications/.orbit-conn.XXXXXXXX")
+trap 'status=$?; /bin/rm -f "$archive"; [ "$status" -eq 22 ] || /bin/rm -rf "$stage"; exit "$status"' EXIT
 new="$stage/Conn Server.app"
 old="$stage/previous"
 /usr/bin/ditto -x -k "$archive" "$stage"
-/bin/rm -f "$archive"
 /usr/bin/codesign --verify --deep --strict "$new" || exit 20
 /bin/mv "$app" "$old" || exit 21
 if ! /bin/mv "$new" "$app"; then
     /bin/mv "$old" "$app" || exit 22
     exit 21
 fi
-/bin/rm -rf "$stage"
 "#;
 
 fn guest_hash(host: &dyn Host, name: &str, port: &str) -> Option<String> {
@@ -82,9 +82,11 @@ pub(super) fn sync(host: &dyn Host, instance: u64) -> Result<Release, &'static s
             .conn_archive()
             .map_err(|_| "cannot archive the host Conn Server")?;
         let archive = GuestFile::new("conn");
-        GuestVm::new(host, instance)
-            .put(&path, &archive)
-            .map_err(|_| "cannot copy Conn Server")?;
+        let guest = GuestVm::new(host, instance);
+        guest.put(&path, &archive).map_err(|_| {
+            guest.discard(&archive);
+            "cannot copy Conn Server"
+        })?;
         let command = guest_command(
             &name,
             DELIVERY_TIMEOUT,

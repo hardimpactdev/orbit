@@ -462,7 +462,7 @@ pub(crate) fn settle(
             }
             Ok(output)
         }
-        (action::INSTANCE_WAKE, Ok(output)) => {
+        (action::INSTANCE_WAKE | action::INSTANCE_WAKE_TASK, Ok(output)) => {
             let address = output["address"].as_str().and_then(|ip| ip.parse().ok());
             clones.register(id, address);
             Ok(output)
@@ -472,7 +472,7 @@ pub(crate) fn settle(
             clones.retire(id);
             Ok(output)
         }
-        (action::INSTANCE_WAKE, Err(error)) => {
+        (action::INSTANCE_WAKE | action::INSTANCE_WAKE_TASK, Err(error)) => {
             clones.retire(id);
             Err(error)
         }
@@ -1131,7 +1131,7 @@ mod tests {
         );
         settle(
             &clones,
-            action::INSTANCE_WAKE,
+            action::INSTANCE_WAKE_TASK,
             &params,
             Ok(json!({"running":true,"address":null})),
         )
@@ -1142,7 +1142,7 @@ mod tests {
             PeerIdentity::Container(identity(7))
         );
         request_from(&clones, new_ip, KEY, verified, 503, "authenticated").await;
-        settle(&clones, action::INSTANCE_WAKE, &params, failed()).unwrap_err();
+        settle(&clones, action::INSTANCE_WAKE_TASK, &params, failed()).unwrap_err();
         assert_eq!(clones.peer(new_ip, |_| None).await, PeerIdentity::Unknown);
     }
 
