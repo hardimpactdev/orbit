@@ -1,4 +1,4 @@
-//! Installs extension-managed files in a seed clone, under the agent user's home.
+//! Installs extension-managed files under the agent user's home: in a seed clone, and in a task Instance before a turn.
 
 use std::time::{Duration, Instant};
 
@@ -27,10 +27,31 @@ pub(super) fn validate(files: &[AgentHomeFile]) -> Result<(), ActionError> {
     }
 }
 
-pub(super) fn install(project: &str, name: &str, files: &[AgentHomeFile]) -> Result<(), String> {
+pub(super) fn install(
+    project: &str,
+    name: &str,
+    files: &[AgentHomeFile],
+    deadline: Instant,
+) -> Result<(), String> {
     let client = Local::default();
-    let run = |uid: u32, argv: &[&str]| guest_command(&client, project, name, uid, argv);
-    install_with(&client, project, name, files, &run)
+    let run = |uid: u32, argv: &[&str]| guest_command(&client, project, name, uid, argv, deadline);
+    install_with(&client, project, name, files, &run, deadline)
+}
+
+/// Makes `files` current in an existing task Instance before a turn. Any other Instance is left alone.
+pub(crate) fn sync(
+    project: &str,
+    name: &str,
+    files: &[AgentHomeFile],
+    deadline: Instant,
+) -> Result<(), String> {
+    validate(files).map_err(|error| error.to_string())?;
+    let restricted =
+        incus::read(project, name)?.is_some_and(|read| super::github::restricted(&read));
+    if !restricted {
+        return Err("no restricted Instance on this node".into());
+    }
+    install(project, name, files, deadline)
 }
 
 /// Runs `argv` in the guest as `uid` (its group too). A command that exits other than 0 fails with its program's name.
@@ -40,6 +61,7 @@ fn guest_command(
     name: &str,
     uid: u32,
     argv: &[&str],
+    deadline: Instant,
 ) -> Result<(), String> {
     let label = argv.first().copied().unwrap_or("exec");
     let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
@@ -55,7 +77,7 @@ fn guest_command(
                 stdin: None,
                 max_output: 16 * 1024,
             },
-            Instant::now() + Duration::from_secs(30),
+            deadline.min(Instant::now() + Duration::from_secs(30)),
         )
         .map_err(|error| format!("{label}: {}", error.code))?;
     if done.code == 0 {
@@ -74,8 +96,8 @@ fn install_with(
     name: &str,
     files: &[AgentHomeFile],
     run: &Run<'_>,
+    deadline: Instant,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(300);
     for file in files {
         // The file push makes a missing parent folder root's; make the ones under `~` the agent user's first.
         for (end, _) in file.path.match_indices('/') {
@@ -83,15 +105,15 @@ fn install_with(
             agent_folder(client, project, name, &folder, run, deadline)?;
         }
         let path = format!("{HOME}/{}", file.path);
-        incus::push_file_changed_with(
+        let owner = incus::file_owner(AGENT_UID, AGENT_UID, file.mode())?;
+        incus::ensure_guest_file(
             client,
             project,
             name,
             &path,
-            AGENT_UID,
-            AGENT_UID,
-            file.mode(),
+            owner,
             file.content.as_bytes(),
+            deadline,
         )?;
     }
     Ok(())
@@ -209,9 +231,9 @@ mod tests {
     #[test]
     fn the_orbit_folders_and_files_belong_to_the_agent_user() {
         let (fake, local) = guest();
-        install_with(&local, "p", "task-1", &files(), &no_command).unwrap();
+        install_with(&local, "p", "task-1", &files(), &no_command, deadline()).unwrap();
         // Run again, as a retried create does: nothing changes.
-        install_with(&local, "p", "task-1", &files(), &no_command).unwrap();
+        install_with(&local, "p", "task-1", &files(), &no_command, deadline()).unwrap();
 
         for folder in [".orbit", ".orbit/receipt"] {
             assert_eq!(owner(&fake, folder), agent(0o700), "{folder}");
@@ -221,6 +243,76 @@ mod tests {
             Some((agent(0o600), b"skill".to_vec()))
         );
         assert_eq!(owner(&fake, ".orbit/orbit-receipt"), agent(0o700));
+    }
+
+    /// A later turn replaces the file whose bytes or mode changed and writes nothing else.
+    #[test]
+    fn a_sync_replaces_only_the_file_that_differs() {
+        let (fake, local) = guest();
+        // The paths this sync wrote or deleted.
+        let sync = |files: &[AgentHomeFile]| {
+            let before = fake.calls().len();
+            install_with(&local, "p", "task-1", files, &no_command, deadline()).unwrap();
+            fake.calls()[before..]
+                .iter()
+                .filter(|call| !matches!(call.method.as_str(), "GET" | "HEAD"))
+                .map(|call| call.target.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let [skill, helper] = [".orbit/receipt/SKILL.md", ".orbit/orbit-receipt"]
+            .map(|path| url(&format!("{HOME}/{path}")));
+        let mut files = files();
+        assert!(sync(&files).is_superset(&[skill.clone(), helper.clone()].into()));
+        assert_eq!(sync(&files), [].into());
+
+        files[1].content = "#!/usr/bin/env python3\n# finding_outcomes\n".into();
+        assert_eq!(sync(&files), [helper.clone()].into());
+        assert_eq!(
+            fake.guest_file(&helper),
+            Some((agent(0o700), files[1].content.clone().into_bytes()))
+        );
+
+        files[0].executable = true;
+        assert_eq!(sync(&files), [skill].into());
+        assert_eq!(owner(&fake, ".orbit/receipt/SKILL.md"), agent(0o700));
+    }
+
+    /// A link in the place of a file is refused, and its target keeps its bytes.
+    #[test]
+    fn a_linked_file_is_refused() {
+        let (fake, local) = guest();
+        install_with(
+            &local,
+            "p",
+            "task-1",
+            &files()[..1],
+            &no_command,
+            deadline(),
+        )
+        .unwrap();
+        local
+            .make_symlink(
+                at("/home/agent/.orbit/orbit-receipt"),
+                "/etc/target",
+                deadline(),
+            )
+            .unwrap();
+        let error =
+            install_with(&local, "p", "task-1", &files(), &no_command, deadline()).unwrap_err();
+        assert_eq!(
+            error,
+            "file.ensure_failed: destination is not a regular file"
+        );
+        assert!(fake.guest_file(&url("/etc/target")).is_none());
+    }
+
+    #[test]
+    fn a_sync_refuses_a_path_outside_orbit_before_it_reaches_incus() {
+        let mut files = files();
+        files[1].path = ".ssh/authorized_keys".into();
+        files[1].content = "synthetic-canary".into();
+        let error = sync("p", "task-1", &files, deadline()).unwrap_err();
+        assert_eq!(error, "agent bootstrap paths must be relative to ~/.orbit");
     }
 
     /// An existing root-owned `~/.orbit` becomes the agent user's: `chown -h` as root, then `chmod` as the agent user.
@@ -247,7 +339,7 @@ mod tests {
             }
             Ok(())
         };
-        install_with(&local, "p", "task-1", &files(), &run).unwrap();
+        install_with(&local, "p", "task-1", &files(), &run, deadline()).unwrap();
 
         let folder = "/home/agent/.orbit".to_owned();
         let owner_arg = format!("{AGENT_UID}:{AGENT_UID}");
@@ -281,7 +373,8 @@ mod tests {
         local
             .make_symlink(at("/home/agent/.orbit"), "/etc", deadline())
             .unwrap();
-        let error = install_with(&local, "p", "task-1", &files(), &no_command).unwrap_err();
+        let error =
+            install_with(&local, "p", "task-1", &files(), &no_command, deadline()).unwrap_err();
         assert_eq!(error, "file.ensure_failed: /home/agent/.orbit is a link");
         assert!(fake.guest_file(&url("/etc/receipt")).is_none());
         assert!(fake.guest_file(&url("/etc/orbit-receipt")).is_none());

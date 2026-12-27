@@ -1422,7 +1422,12 @@ impl Machine for Container<'_> {
             tracing::info!(udp_and_systemd_ms, "boot ready");
             if let Some(files) = &self.agent_home_files {
                 // Boot establishes the clone's UID map. Install before checkout, project steps, or Conn.
-                super::bootstrap::install(&self.project, &self.name, files)?;
+                super::bootstrap::install(
+                    &self.project,
+                    &self.name,
+                    files,
+                    Instant::now() + std::time::Duration::from_secs(300),
+                )?;
             }
             if self.seed_archive.is_some() {
                 own_seed_workspace(|argv| incus::exec(&self.project, &self.name, 120, argv))?;

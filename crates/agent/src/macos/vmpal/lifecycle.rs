@@ -97,6 +97,20 @@ pub(crate) trait Host {
     /// Copies `contents` to `guest_path` (relative to the guest account's home) in the running clone `name`, with
     /// `vmpal cp`. The host stages the bytes in a private file that exists only for the copy.
     fn copy_in(&self, name: &str, guest_path: &str, contents: &[u8]) -> Result<CmdOutput, String>;
+
+    /// [`Self::copy_in`], ended at `deadline`.
+    fn copy_in_until(
+        &self,
+        name: &str,
+        guest_path: &str,
+        contents: &[u8],
+        deadline: Instant,
+    ) -> Result<CmdOutput, String> {
+        if Instant::now() >= deadline {
+            return Err("timed out".into());
+        }
+        self.copy_in(name, guest_path, contents)
+    }
 }
 
 /// Outside its app bundle the agent's signature is invalid, and macOS kills it.
@@ -104,6 +118,8 @@ pub(super) const NOT_SIGNED_APP: &str = "the running agent is not part of a comp
 
 /// How long one guest command or file copy of the home files or the model delivery may run.
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long removing the payload of a failed turn-time file sync may run.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the guest's readiness loop waits for Conn Server, and the `vmpal exec` that runs it.
 const CONN_READY_SECS: u32 = 45;
 const CONN_READY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -836,6 +852,141 @@ EOF
 done
 status=0
 "#;
+
+/// Prints the path of each `<path> <mode> <SHA-256>` triple whose file or folders under the guest account's home differ,
+/// and changes nothing. Exit 70 refuses a link, or anything but a file or folder, in the place of one.
+const STALE_FILES: &str = r#"set -eu
+PATH=/usr/bin:/bin
+user=$(id -u)
+# `find` follows no link and compares the exact mode, on macOS and Linux alike.
+held() { [ -n "$(find "$1" -prune -type "$2" -perm "$3" -user "$user" 2>/dev/null)" ]; }
+while [ "$#" -gt 0 ]; do
+  current=1
+  rest=$1
+  dir=.
+  while [ "${rest#*/}" != "$rest" ]; do
+    dir=$dir/${rest%%/*}
+    rest=${rest#*/}
+    [ ! -L "$dir" ] || exit 70
+    [ ! -e "$dir" ] || [ -d "$dir" ] || exit 70
+    held "$dir" d 0700 || current=
+  done
+  [ ! -L "$1" ] || exit 70
+  [ ! -e "$1" ] || [ -f "$1" ] || exit 70
+  if [ -n "$current" ] && held "$1" f "$2"; then
+    sum=$(shasum -a 256 < "$1" 2>/dev/null)
+    [ "${sum%% *}" = "$3" ] || current=
+  else
+    current=
+  fi
+  [ -n "$current" ] || printf '%s\n' "$1"
+  shift 3
+done
+"#;
+
+/// Makes `files` current under the home of the guest account of a running clone, before a turn. A read-only check comes
+/// first, so files that already match cost one guest command and no copy. Each other file is replaced whole
+/// ([`INSTALL_FILES`]). Conn Server is not restarted.
+///
+/// # Errors
+/// Fixed text only, never the guest's output or a file's content.
+pub(super) fn sync_home_files(
+    host: &dyn Host,
+    instance: u64,
+    files: &[AgentHomeFile],
+    deadline: Instant,
+) -> Result<(), String> {
+    use sha2::{Digest as _, Sha256};
+
+    if !files
+        .iter()
+        .all(|file| AgentHomeFile::valid_path(&file.path))
+    {
+        return Err("agent home paths must be relative to ~/.orbit".into());
+    }
+    let name = clone_name(instance);
+    let run = |script: &str, args: Vec<String>| {
+        let mut command = ["/bin/sh", "-c", script, "orbit-guest"]
+            .map(String::from)
+            .to_vec();
+        command.extend(args);
+        // VMPal counts whole seconds. `deadline` still ends the host's side.
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .clamp(Duration::from_secs(1), DELIVERY_TIMEOUT);
+        host.run_until(
+            &VmpalCommand::Exec {
+                name: name.clone(),
+                cwd: None,
+                timeout,
+                command,
+            },
+            deadline,
+        )
+    };
+
+    let wanted = files
+        .iter()
+        .flat_map(|file| {
+            [
+                file.path.clone(),
+                file.mode().to_owned(),
+                format!("{:x}", Sha256::digest(file.content.as_bytes())),
+            ]
+        })
+        .collect();
+    let listed = match run(STALE_FILES, wanted) {
+        Ok(out) if out.success => out.stdout,
+        Ok(out) if out.code == Some(70) => {
+            return Err("a link or special file is in the place of a file under ~/.orbit".into());
+        }
+        _ => return Err("cannot check the files under ~/.orbit in the guest".into()),
+    };
+    let stale: Vec<_> = files
+        .iter()
+        .filter(|file| listed.lines().any(|path| path == file.path))
+        .collect();
+    if stale.is_empty() {
+        return Ok(());
+    }
+
+    let payload = GuestFile::new("install");
+    let mut args = vec![
+        payload.name().to_owned(),
+        GUEST_MODEL_ENV.to_owned(),
+        String::new(),
+    ];
+    let mut bytes = Vec::new();
+    for file in stale {
+        args.extend([
+            file.path.clone(),
+            file.mode().to_owned(),
+            file.content.len().to_string(),
+        ]);
+        bytes.extend_from_slice(file.content.as_bytes());
+    }
+    let error = if host
+        .copy_in_until(&name, payload.name(), &bytes, deadline)
+        .is_ok_and(|out| out.success)
+    {
+        match run(INSTALL_FILES, args) {
+            Ok(out) if out.success => return Ok(()),
+            _ => "cannot install the files under ~/.orbit in the guest",
+        }
+    } else {
+        "cannot copy the files for ~/.orbit to the guest"
+    };
+    // The installer removes the payload itself, unless it never ran.
+    let _ = host.run_until(
+        &guest_command(
+            &name,
+            CLEANUP_TIMEOUT,
+            &["/bin/rm", "-f", "--", payload.name()],
+        ),
+        Instant::now() + CLEANUP_TIMEOUT,
+    );
+    Err(error.into())
+}
 
 fn install_guest_files(
     host: &dyn Host,
@@ -1732,7 +1883,10 @@ pub(crate) mod fake {
                 && let VmpalCommand::Exec {
                     command, cwd: None, ..
                 } = command
-                && (command.get(2).is_some_and(|s| s == INSTALL_FILES) || command[0] == "/bin/rm")
+                && (command
+                    .get(2)
+                    .is_some_and(|s| s == INSTALL_FILES || s == STALE_FILES)
+                    || command[0] == "/bin/rm")
             {
                 let mut command = command.clone();
                 if command[0] == "/bin/sh" {
@@ -1746,10 +1900,11 @@ pub(crate) mod fake {
                     .env("HOME", home)
                     .output()
                     .unwrap();
-                assert!(out.stdout.is_empty() && out.stderr.is_empty());
+                assert!(out.stderr.is_empty());
                 return Ok(CmdOutput {
                     success: out.status.success(),
                     code: out.status.code(),
+                    stdout: String::from_utf8(out.stdout).unwrap(),
                     ..Default::default()
                 });
             }
@@ -3171,6 +3326,174 @@ fi"#,
             })
             .unwrap();
         assert_eq!(clone, "nick-vm");
+    }
+
+    fn receipt_files(helper: &str) -> [AgentHomeFile; 2] {
+        [
+            (".orbit/receipt/SKILL.md", "skill", false),
+            (".orbit/orbit-receipt", helper, true),
+        ]
+        .map(|(path, content, executable)| AgentHomeFile {
+            path: path.into(),
+            content: content.into(),
+            executable,
+        })
+    }
+
+    fn sync(host: &FakeHost, files: &[AgentHomeFile]) -> Result<(), String> {
+        sync_home_files(host, 7, files, Instant::now() + Duration::from_secs(45))
+    }
+
+    fn home_host() -> (tempfile::TempDir, FakeHost) {
+        let home = tempfile::tempdir().unwrap();
+        let host = FakeHost {
+            guest_home: Some(home.path().into()),
+            ..FakeHost::default()
+        };
+        (home, host)
+    }
+
+    #[test]
+    fn a_turn_sync_replaces_only_stale_files_and_leaves_conn_server_running() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let (home, host) = home_host();
+        let meta = |path: &str| home.path().join(path).metadata().unwrap();
+        let mode = |path: &str| meta(path).mode() & 0o7777;
+        let chmod = |path: &str, mode| {
+            std::fs::set_permissions(
+                home.path().join(path),
+                std::fs::Permissions::from_mode(mode),
+            )
+            .unwrap();
+        };
+        let copied = || {
+            let copies = std::mem::take(&mut *host.copies.borrow_mut());
+            copies
+                .into_iter()
+                .map(|(_, _, bytes)| String::from_utf8(bytes).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        sync(&host, &receipt_files("old")).unwrap();
+        assert_eq!(copied(), ["skillold"]);
+        for (path, wanted) in [
+            (".orbit", 0o700),
+            (".orbit/receipt", 0o700),
+            (".orbit/receipt/SKILL.md", 0o600),
+            (".orbit/orbit-receipt", 0o700),
+        ] {
+            assert_eq!(mode(path), wanted, "{path}");
+        }
+
+        // Current files cost the one read-only check.
+        let before = (
+            meta(".orbit/receipt/SKILL.md").ino(),
+            host.runs.borrow().len(),
+        );
+        sync(&host, &receipt_files("old")).unwrap();
+        assert!(copied().is_empty());
+        assert_eq!(host.runs.borrow().len(), before.1 + 1);
+
+        // Only the changed helper is sent and replaced, as a new file.
+        let old = std::fs::File::open(home.path().join(".orbit/orbit-receipt")).unwrap();
+        sync(&host, &receipt_files("finding_outcomes")).unwrap();
+        assert_eq!(copied(), ["finding_outcomes"]);
+        assert_eq!(read(&home, ".orbit/orbit-receipt"), "finding_outcomes");
+        assert_eq!(std::io::read_to_string(old).unwrap(), "old");
+        assert_eq!(meta(".orbit/receipt/SKILL.md").ino(), before.0);
+
+        // A changed mode of a file or a folder counts as stale.
+        chmod(".orbit/orbit-receipt", 0o600);
+        sync(&host, &receipt_files("finding_outcomes")).unwrap();
+        assert_eq!(copied(), ["finding_outcomes"]);
+        assert_eq!(mode(".orbit/orbit-receipt"), 0o700);
+        chmod(".orbit/receipt", 0o755);
+        sync(&host, &receipt_files("finding_outcomes")).unwrap();
+        assert_eq!(copied(), ["skill"]);
+        assert_eq!(mode(".orbit/receipt"), 0o700);
+
+        let names: Vec<_> = std::fs::read_dir(home.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [".orbit"], "no payload stays behind");
+        for command in guest_commands(&host) {
+            assert!(command[2] == STALE_FILES || command[2] == INSTALL_FILES);
+            assert!(
+                !command[3..]
+                    .iter()
+                    .any(|arg| arg.contains("finding_outcomes"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_turn_sync_refuses_bad_paths_and_links_before_it_writes() {
+        let (home, host) = home_host();
+        for bad in [
+            ".ssh/authorized_keys",
+            ".orbit/../x",
+            "/etc/x",
+            ".orbit/$(id)",
+        ] {
+            let mut files = receipt_files("new");
+            files[1].path = bad.into();
+            let error = sync(&host, &files).unwrap_err();
+            assert_eq!(error, "agent home paths must be relative to ~/.orbit");
+        }
+        assert!(host.runs.borrow().is_empty());
+
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("orbit-receipt");
+        std::fs::write(&target, "kept").unwrap();
+        let link = |to: &Path, at: &str| {
+            std::os::unix::fs::symlink(to, home.path().join(at)).unwrap();
+        };
+        let refused = || {
+            assert_eq!(
+                sync(&host, &receipt_files("new")).unwrap_err(),
+                "a link or special file is in the place of a file under ~/.orbit"
+            );
+            assert!(host.copies.borrow().is_empty());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+        };
+        link(outside.path(), ".orbit");
+        refused();
+        std::fs::remove_file(home.path().join(".orbit")).unwrap();
+        std::fs::create_dir(home.path().join(".orbit")).unwrap();
+        link(&target, ".orbit/orbit-receipt");
+        refused();
+    }
+
+    #[test]
+    fn a_failed_turn_sync_shows_no_content_and_removes_its_payload() {
+        let secret = "synthetic-canary";
+        for (step, error) in [
+            (
+                "find \"$1\"",
+                "cannot check the files under ~/.orbit in the guest",
+            ),
+            (
+                ":orbit-install-",
+                "cannot copy the files for ~/.orbit to the guest",
+            ),
+            (
+                "mktemp ./orbit-install",
+                "cannot install the files under ~/.orbit in the guest",
+            ),
+        ] {
+            let (home, host) = home_host();
+            host.fail_when.borrow_mut().push((step, exit_error(secret)));
+            assert_eq!(sync(&host, &receipt_files(secret)).unwrap_err(), error);
+            assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0, "{step}");
+        }
+        let (_home, host) = home_host();
+        assert!(sync_home_files(&host, 7, &receipt_files(secret), Instant::now()).is_err());
+        assert!(
+            host.runs.borrow().is_empty(),
+            "nothing runs past the deadline"
+        );
     }
 
     #[test]

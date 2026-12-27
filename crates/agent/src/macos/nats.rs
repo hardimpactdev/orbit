@@ -2999,6 +2999,15 @@ pub(super) mod tests {
     struct ConnAt(String);
 
     impl orbit_agent::conn_relay::Instances for ConnAt {
+        async fn sync_home_files(
+            &self,
+            _: u64,
+            _: Vec<orbit_proto::instance::AgentHomeFile>,
+            _: std::time::Instant,
+        ) -> Result<(), String> {
+            unreachable!("the turn carries no files")
+        }
+
         async fn session(
             &self,
             _: u64,
@@ -3039,6 +3048,7 @@ pub(super) mod tests {
                 },
             },
             prompt: "Do it".into(),
+            agent_home_files: Vec::new(),
         };
 
         let mac = Relay::new(conn, vmpal::GUEST_CONN_WORKSPACE_ROOT).unwrap();

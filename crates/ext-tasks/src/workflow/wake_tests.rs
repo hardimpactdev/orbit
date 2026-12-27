@@ -185,6 +185,8 @@ pub(crate) struct Fake {
     pub(super) prompts: Mutex<Vec<String>>,
     /// The client request ID of each `task_turn`, in order.
     pub(super) request_ids: Mutex<Vec<Uuid>>,
+    /// The home files of each agent turn sent, in order.
+    pub(super) home_files: Mutex<Vec<Vec<orbit_proto::instance::AgentHomeFile>>>,
     /// How the Conn Server refuses the next agent turns, while set.
     pub(super) turn_refusal: Mutex<Option<Refusal>>,
     /// The target of each agent turn sent, in order.
@@ -836,6 +838,7 @@ impl Host for Fake {
             self.awake("conn.instance_unavailable")?;
             self.prompts.lock().unwrap().push(call.prompt.clone());
             self.request_ids.lock().unwrap().push(call.request_id);
+            self.home_files.lock().unwrap().push(call.agent_home_files);
             let review = matches!(call.target, rpc::TaskTurnTarget::Review { .. });
             let target = match call.target {
                 rpc::TaskTurnTarget::Review {
@@ -5817,6 +5820,30 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
         let prompts = std::mem::take(&mut *fake.prompts.lock().unwrap());
         assert_eq!(prompts.len(), 2);
         assert_eq!(prompts[0], prompts[1]);
+        // Each send of either role carries the Hub's own receipt skill and helper.
+        let home_files = std::mem::take(&mut *fake.home_files.lock().unwrap());
+        assert_eq!(home_files.len(), 2);
+        for files in home_files {
+            let files: Vec<_> = files
+                .iter()
+                .map(|file| (file.path.as_str(), file.content.as_str(), file.executable))
+                .collect();
+            assert_eq!(
+                files,
+                [
+                    (
+                        ".orbit/receipt/SKILL.md",
+                        include_str!("../receipt/SKILL.md"),
+                        false
+                    ),
+                    (
+                        ".orbit/orbit-receipt",
+                        include_str!("../receipt/orbit-receipt"),
+                        true
+                    ),
+                ]
+            );
+        }
         let sent = &prompts[0];
         assert_eq!(sent.matches("Project policy v1").count(), 1);
         assert!(!sent.contains(marker));

@@ -8,7 +8,7 @@ mod http;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use async_nats::jetstream;
@@ -17,10 +17,11 @@ use futures::StreamExt as _;
 use orbit_proto::conn::{
     self, Event, Inventory, Observation, ReceiptFile, TurnFailureReason, Work,
 };
+use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::rpc::{
-    AnnotationDeliver, AnnotationDeliverReply, ModelCatalogDeliver, ModelCatalogReply, TaskHistory,
-    TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply,
-    TaskWork,
+    AnnotationDeliver, AnnotationDeliverReply, ModelCatalogDeliver, ModelCatalogReply,
+    TASK_RECEIPT_FILES_FAILED, TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply,
+    TaskReceipt, TaskTurn, TaskTurnReply, TaskWork,
 };
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -80,6 +81,14 @@ pub trait Instances: Send + Sync + 'static {
         instance: u64,
         access: Access,
     ) -> impl Future<Output = Result<Session, String>> + Send;
+    /// Makes `files` current under the task agent user's home by `deadline`, writing only what differs in bytes, mode or
+    /// owner. Every path was checked with [`AgentHomeFile::valid_path`].
+    fn sync_home_files(
+        &self,
+        instance: u64,
+        files: Vec<AgentHomeFile>,
+        deadline: Instant,
+    ) -> impl Future<Output = Result<(), String>> + Send;
     /// Reads the receipt file named `handoff` in the task checkout's receipts folder.
     fn receipt(&self, instance: u64, handoff: &str) -> impl Future<Output = ReceiptFile> + Send;
 }
@@ -202,10 +211,16 @@ impl<I> Relay<I> {
 }
 
 impl<I: Instances> Relay<I> {
-    /// Sends the prompt and returns when Conn accepts it.
-    pub async fn task_turn(&self, call: TaskTurn) -> Result<TaskTurnReply, String> {
+    /// Makes the turn's home files current, then sends the prompt and returns when Conn accepts it. A turn whose files
+    /// cannot be made current sends nothing.
+    pub async fn task_turn(&self, mut call: TaskTurn) -> Result<TaskTurnReply, String> {
         // The Hub call expires before the NATS reply permission does.
-        tokio::time::timeout(PROMPT_DEADLINE, async {
+        let deadline = Instant::now() + PROMPT_DEADLINE;
+        let files = std::mem::take(&mut call.agent_home_files);
+        self.sync_home_files(call.instance_id, files, deadline)
+            .await
+            .map_err(|error| format!("{TASK_RECEIPT_FILES_FAILED}: {error}"))?;
+        tokio::time::timeout_at(deadline.into(), async {
             let session = self
                 .instances
                 .session(call.instance_id, Access::Prompt)
@@ -214,6 +229,29 @@ impl<I: Instances> Relay<I> {
         })
         .await
         .map_err(|_| "conn.timed_out: Conn did not acknowledge the prompt")?
+    }
+
+    async fn sync_home_files(
+        &self,
+        instance: u64,
+        files: Vec<AgentHomeFile>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        if !files
+            .iter()
+            .all(|file| AgentHomeFile::valid_path(&file.path))
+        {
+            return Err("a path is not a plain path under ~/.orbit".into());
+        }
+        tokio::time::timeout_at(
+            deadline.into(),
+            self.instances.sync_home_files(instance, files, deadline),
+        )
+        .await
+        .map_err(|_| "timed out")?
     }
 
     /// Pulls thread metrics with a read-only sidecar session.
@@ -1220,6 +1258,15 @@ mod tests {
         }
 
         impl Instances for Guest {
+            async fn sync_home_files(
+                &self,
+                _: u64,
+                _: Vec<orbit_proto::instance::AgentHomeFile>,
+                _: std::time::Instant,
+            ) -> Result<(), String> {
+                unreachable!("no turn is sent")
+            }
+
             async fn session(&self, _: u64, access: Access) -> Result<Session, String> {
                 assert!(matches!(access, Access::Observe));
                 let mut n = self.sessions.lock().unwrap();
@@ -1895,6 +1942,15 @@ mod tests {
     struct OneReceipt(&'static str);
 
     impl Instances for OneReceipt {
+        async fn sync_home_files(
+            &self,
+            _: u64,
+            _: Vec<orbit_proto::instance::AgentHomeFile>,
+            _: std::time::Instant,
+        ) -> Result<(), String> {
+            unreachable!("no turn is sent")
+        }
+
         async fn session(&self, _: u64, _: Access) -> Result<Session, String> {
             unreachable!("reading a receipt opens no Conn session")
         }
@@ -1935,6 +1991,15 @@ mod tests {
     struct Observing(String);
 
     impl Instances for Observing {
+        async fn sync_home_files(
+            &self,
+            _: u64,
+            _: Vec<orbit_proto::instance::AgentHomeFile>,
+            _: std::time::Instant,
+        ) -> Result<(), String> {
+            unreachable!("no turn is sent")
+        }
+
         async fn session(&self, _: u64, access: Access) -> Result<Session, String> {
             assert!(matches!(access, Access::Observe));
             Ok(Session::new(
@@ -2337,6 +2402,15 @@ mod tests {
 
         struct Parked;
         impl Instances for Parked {
+            async fn sync_home_files(
+                &self,
+                _: u64,
+                _: Vec<orbit_proto::instance::AgentHomeFile>,
+                _: std::time::Instant,
+            ) -> Result<(), String> {
+                unreachable!("no turn is sent")
+            }
+
             async fn session(&self, _: u64, _: Access) -> Result<Session, String> {
                 Err("conn.unavailable: the Instance is not running".into())
             }

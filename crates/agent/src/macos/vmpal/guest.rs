@@ -42,13 +42,14 @@ use orbit_agent::conn_guest::{self, Guest, RevokeParams};
 use orbit_agent::conn_relay::{MAX_RECEIPT_BYTES, file_id};
 use orbit_git::HardenedGit;
 use orbit_proto::conn::ReceiptFile;
+use orbit_proto::instance::AgentHomeFile;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use serde_json::Value;
 
 use super::cli::VmpalCommand;
-use super::lifecycle::{CmdOutput, Host, describe};
+use super::lifecycle::{CmdOutput, Host, describe, sync_home_files};
 use super::names::clone_name;
 use super::parse::parse_list;
 use super::ports::Ports;
@@ -389,6 +390,19 @@ impl<S: HostSource> Guest for VmGuest<S> {
 
     fn cli(&self, instance: u64, args: &[&str]) -> Result<Zeroizing<String>, String> {
         self.cli_until(instance, args, conn_guest::session_deadline())
+    }
+
+    fn sync_home_files(
+        &self,
+        instance: u64,
+        files: &[AgentHomeFile],
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let host = self
+            .source
+            .host()
+            .map_err(|_| "the account that owns the VMs is unavailable")?;
+        sync_home_files(host.as_ref(), instance, files, deadline)
     }
 
     fn receipt(&self, instance: u64, handoff: &str) -> ReceiptFile {
@@ -989,6 +1003,12 @@ mod tests {
         let guest = VmGuest::new(NoAccount, Ports::new(dir.path()));
         assert!(guest.cli(7, &["auth"]).is_err());
         assert_eq!(guest.receipt(7, "run:t:1"), ReceiptFile::Unreadable);
+        assert_eq!(
+            guest
+                .sync_home_files(7, &[], conn_guest::session_deadline())
+                .unwrap_err(),
+            "the account that owns the VMs is unavailable"
+        );
     }
 }
 

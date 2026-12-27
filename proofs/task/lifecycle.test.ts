@@ -101,7 +101,13 @@ test(
 
         const id = "6d1f6c2e-4b7a-4c51-9a35-2f0e8b1d7c42", prompt = "PROOF-EDIT-B: add marker B beside marker A on the proof page.";
         refuse([[422, "validation_failed", "POST", at + "/turns", { prompt: "  " }], [422, "validation_failed", "POST", at + "/turns", { prompt, request_id: "not-a-uuid" }]]);
+        // The next turn replaces a receipt helper that is not the Hub's, before its prompt, and leaves the current skill file alone.
+        const helper = () => inside(w, node, copy.container, "cd /home/agent/.orbit && sha256sum orbit-receipt receipt/SKILL.md && stat -c '%n %U %a' orbit-receipt receipt/SKILL.md && stat -c %i receipt/SKILL.md");
+        const current = helper();
+        inside(w, node, copy.container, "cd /home/agent/.orbit && echo '# stale' >> orbit-receipt && chmod 0600 orbit-receipt");
+        expect(helper()).not.toBe(current);
         const second = await turn(web, prompt, id);
+        expect(helper()).toBe(current);
         expect(second.result).toMatchObject({ deduplicated: false, thread_id: first.agent.thread_id, run_id: `run:${first.agent.thread_id}:2` });
         await idle(2);
         expect(task(web).interactive.candidate_commit).not.toBe(first.candidate_commit);

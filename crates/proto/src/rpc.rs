@@ -505,7 +505,14 @@ pub struct TaskTurn {
     pub request_id: uuid::Uuid,
     pub target: TaskTurnTarget,
     pub prompt: String,
+    /// The files the Agent makes current under the agent user's `~/.orbit` before it sends the prompt. An older Agent
+    /// ignores them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_home_files: Vec<crate::instance::AgentHomeFile>,
 }
+
+/// [`TaskTurn`] error code: the Agent could not make [`TaskTurn::agent_home_files`] current, so it sent no prompt.
+pub const TASK_RECEIPT_FILES_FAILED: &str = "tasks.receipt_files_failed";
 
 /// [`TaskTurn`] error code: the task Instance's Conn Server refused the task's model, as it
 /// launched the thread or accepted the first prompt. The text after `code: ` is the Conn Server's
@@ -1276,6 +1283,38 @@ mod tests {
             json!({"type": "configure", "thread_id": "t1",
                 "model": {"instance_id": "codex-work", "model": "gpt-5.5", "effort": "low"}})
         );
+    }
+
+    #[test]
+    fn a_task_turn_carries_home_files_only_when_it_has_some() {
+        let old = json!({
+            "instance_id": 7, "request_id": "019b2000-0009-7000-8000-000000000001",
+            "target": {"type": "existing", "thread_id": "t1"}, "prompt": "Go"});
+        let mut turn: TaskTurn = serde_json::from_value(old.clone()).unwrap();
+        assert!(turn.agent_home_files.is_empty());
+        assert_eq!(serde_json::to_value(&turn).unwrap(), old);
+
+        turn.agent_home_files = vec![crate::instance::AgentHomeFile {
+            path: ".orbit/orbit-receipt".into(),
+            content: "#!".into(),
+            executable: true,
+        }];
+        let wire = serde_json::to_value(&turn).unwrap();
+        assert_eq!(
+            wire["agent_home_files"],
+            json!([{"path": ".orbit/orbit-receipt", "content": "#!", "executable": true}])
+        );
+        let back: TaskTurn = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(back.agent_home_files, turn.agent_home_files);
+
+        // The call as an Agent from before the field reads it.
+        #[derive(Deserialize)]
+        struct OldTaskTurn {
+            instance_id: u64,
+            prompt: String,
+        }
+        let read: OldTaskTurn = serde_json::from_value(wire).unwrap();
+        assert_eq!((read.instance_id, read.prompt.as_str()), (7, "Go"));
     }
 
     #[test]

@@ -3172,7 +3172,8 @@ async fn wait(host: &dyn Host, operation: OperationFacts) -> HostResult<()> {
     Err(failed(operation))
 }
 
-fn receipt_files() -> Vec<AgentHomeFile> {
+/// The receipt skill and helper: installed when a task Instance is created and made current before each agent turn.
+pub(crate) fn receipt_files() -> Vec<AgentHomeFile> {
     [
         (
             ".orbit/receipt/SKILL.md",

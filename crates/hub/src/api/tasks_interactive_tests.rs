@@ -66,6 +66,15 @@ struct ConnMcpState {
 struct LocalConn(String);
 
 impl Instances for LocalConn {
+    async fn sync_home_files(
+        &self,
+        _: u64,
+        _: Vec<orbit_proto::instance::AgentHomeFile>,
+        _: std::time::Instant,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     async fn session(&self, id: u64, _access: Access) -> Result<Session, String> {
         Ok(Session::new(
             self.0.clone(),
