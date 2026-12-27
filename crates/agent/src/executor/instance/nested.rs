@@ -14,8 +14,7 @@
 //! - The fleet phase ([`super::fleet`]) brings the inner fleet onto the Instance's commit and proves it before any seed.
 
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, Weak},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -47,24 +46,12 @@ pub(super) fn pool_driver(
     .driver)
 }
 
-static ZFS_POOLS: Mutex<BTreeMap<String, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+// Linux assigns /dev/zdN numbers across all ZFS pools on the host.
+static ZFS_VOLUME: Mutex<()> = Mutex::new(());
 
-fn pool_lock(pool: &str) -> Arc<Mutex<()>> {
-    let mut locks = ZFS_POOLS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    locks.retain(|_, lock| lock.strong_count() != 0);
-    let entry = locks.entry(pool.to_owned()).or_default();
-    entry.upgrade().unwrap_or_else(|| {
-        let lock = Arc::new(Mutex::new(()));
-        *entry = Arc::downgrade(&lock);
-        lock
-    })
-}
-
-/// Incus can stall deactivating a btrfstune zvol while another zvol activates.
-/// Strict leaf: take after any instance, power or role lock. Run only the Incus
-/// operation here, never another Orbit lock or a guest readiness wait.
+/// Serialize local zvol activation with Incus deactivation after btrfstune.
+/// Strict leaf: take after any instance, power or role lock. Never hold it
+/// across a guest readiness wait or a relayed transfer.
 pub(super) fn zfs_volume_lock<T>(
     driver: &str,
     pool: &str,
@@ -75,8 +62,7 @@ pub(super) fn zfs_volume_lock<T>(
         return run();
     }
     let start = Instant::now();
-    let lock = pool_lock(pool);
-    let guard = lock
+    let guard = ZFS_VOLUME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let zfs_lock_wait_ms = start.elapsed().as_millis();
@@ -86,7 +72,7 @@ pub(super) fn zfs_volume_lock<T>(
     result
 }
 
-/// Keep the wait-online mask and the caller's systemd wait outside the pool lock.
+/// Keep the wait-online mask and the caller's systemd wait outside the host-wide ZFS lock.
 pub(super) fn unshift_start(
     project: &str,
     name: &str,
@@ -948,30 +934,36 @@ mod tests {
     }
 
     #[test]
-    fn zfs_volume_lock_is_exclusive_per_pool_and_bypassed_for_other_drivers() {
-        let pool = "lock-test";
-        let (entered, active) = std::sync::mpsc::channel();
+    fn zfs_volume_lock_serializes_different_pools_and_bypasses_other_drivers() {
+        let (events, observed) = std::sync::mpsc::channel();
         let (release, done) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
+        std::thread::scope(move |scope| {
+            let first = events.clone();
             scope.spawn(move || {
-                zfs_volume_lock("zfs", pool, "migrate", || {
-                    entered.send(()).unwrap();
+                zfs_volume_lock("zfs", "pool-a", "migrate", || {
+                    first.send("entered").unwrap();
                     done.recv().unwrap();
+                    first.send("pool-a").unwrap();
                 });
             });
-            active.recv().unwrap();
-            let busy = pool_lock(pool).try_lock().is_err();
-            let independent = pool_lock("other-test").try_lock().is_ok();
+            assert_eq!(observed.recv().unwrap(), "entered");
+            assert!(ZFS_VOLUME.try_lock().is_err());
+            scope.spawn(move || {
+                events.send("waiting").unwrap();
+                zfs_volume_lock("zfs", "pool-b", "restore", || {
+                    events.send("pool-b").unwrap();
+                });
+            });
+            assert_eq!(observed.recv().unwrap(), "waiting");
+            for driver in ["btrfs", "dir"] {
+                zfs_volume_lock(driver, "pool-b", "copy", || {
+                    assert!(ZFS_VOLUME.try_lock().is_err());
+                });
+            }
             release.send(()).unwrap();
-            assert!(busy && independent);
+            assert_eq!(observed.recv().unwrap(), "pool-a");
+            assert_eq!(observed.recv().unwrap(), "pool-b");
         });
-        let lock = pool_lock(pool);
-        for driver in ["btrfs", "dir"] {
-            zfs_volume_lock(driver, pool, "copy", || assert!(lock.try_lock().is_ok()));
-        }
-        drop(lock);
-        let _other = pool_lock("other-test");
-        assert!(!ZFS_POOLS.lock().unwrap().contains_key(pool));
     }
 
     #[test]

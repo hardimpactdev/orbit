@@ -325,7 +325,7 @@ impl<'a> Stage<'a> {
         if digest(&snapshot, &self.plan.snapshot)? != expected {
             return Err(invalid());
         }
-        // Only ZFS reaches here. The pool lock also serializes freezes of the same live volume.
+        // Only ZFS reaches here. The host-wide lock also serializes freezes of the same live volume.
         self.copy_local(base_snapshot, |body| migrate(&live, body))?;
         Ok(true)
     }
@@ -378,7 +378,7 @@ impl<'a> Stage<'a> {
             self.store.pool, self.store.project
         );
         let start = Instant::now();
-        let result = zfs_volume_lock("zfs", &self.store.pool, "receive", || receive(&path, &body));
+        let result = receive(&path, &body);
         tracing::info!(stage = %self.name, stage_receive_ms = start.elapsed().as_millis(), "receive inner stage");
         result?;
         self.finish()?;

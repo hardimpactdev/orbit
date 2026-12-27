@@ -419,16 +419,12 @@ impl Store {
 
     fn pull(&self, ctx: &Context, p: &Plan, part: Part, offer: Offer) -> Result<(), ActionError> {
         let ticket = Ticket::open(ctx, &offer)?;
-        let driver = self.driver()?;
-        let (url, body) = self.pull_request(p, part, &ticket, &offer.operation, &driver)?;
+        let (url, body) = self.pull_request(p, part, &ticket, &offer.operation, &self.driver()?)?;
         route(p.source_ip, p.destination_ip)?;
-        let receive = || self.receive(&ticket, &url, &body, deadline(7000));
-        match part {
-            Part::Inner => zfs_volume_lock(&driver, &self.pool, "pull_inner", receive),
-            Part::Container => receive(),
-        }
+        self.receive(&ticket, &url, &body, deadline(7000))
     }
 
+    // Connect before the Incus offer expires. A slow relay must leave local ZFS starts free.
     fn receive(
         &self,
         ticket: &Ticket,
