@@ -41,6 +41,9 @@ pub struct JobFailure {
     pub signature: FailureSignature,
     /// The source files the log names for it.
     pub files: Vec<String>,
+    /// The external service whose failure its own output shows, as `<host> answered 503` or `<host> did not resolve`.
+    /// `None` for a local address, a reserved test name and a bare network word.
+    pub outage: Option<String>,
 }
 
 /// A failed check run to look up in its workflow run attempt.

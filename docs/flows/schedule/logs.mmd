@@ -30,7 +30,7 @@ sequenceDiagram
     %%> - seals the request to the node's key and waits up to 30 seconds for the Core NATS reply
     A->>N: Read newest journal entries<br/>journalctl --reverse · 1 MiB cap
     %%> What it does:
-    %%> - checks the container exists (`schedule.target_unavailable`) and runs (`schedule.target_inactive`, answered as `409`) and the service unit carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found` or `schedule.artifact_conflict`)
+    %%> - checks the container exists (`schedule.target_unavailable`) and runs (`schedule.target_inactive`, answered as `409`) and the service unit carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found`, answered as `409` in production, where a release may have left the Schedule out, or `schedule.artifact_conflict`)
     %%> - reads the newest `lines` entries in reverse order, cutting any entry at 256 KiB and stopping at 1 MiB
     alt log read succeeds
       N-->>A: Journal entries

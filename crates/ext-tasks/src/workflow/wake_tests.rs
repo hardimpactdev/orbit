@@ -188,6 +188,8 @@ pub(crate) struct Fake {
     pub(super) prompts: Mutex<Vec<String>>,
     /// The client request ID of each `task_turn`, in order.
     pub(super) request_ids: Mutex<Vec<Uuid>>,
+    /// The home files of each agent turn sent, in order.
+    pub(super) home_files: Mutex<Vec<Vec<orbit_proto::instance::AgentHomeFile>>>,
     /// How the Conn Server refuses the next agent turns, while set.
     pub(super) turn_refusal: Mutex<Option<Refusal>>,
     /// The target of each agent turn sent, in order.
@@ -201,6 +203,8 @@ pub(crate) struct Fake {
     operations: Mutex<Vec<Run>>,
     /// The expected remote ref for each push.
     push_heads: Mutex<Vec<Option<Commit>>>,
+    /// The text of the task's pull request on GitHub.
+    pull_text: Mutex<String>,
     /// What the Git proof of a pull request update answers, while set, and each update it was asked for, in order.
     pub(super) base_update: Mutex<Option<BaseUpdateVerdict>>,
     pub(super) base_updates: Mutex<Vec<BaseUpdate>>,
@@ -864,6 +868,7 @@ impl Host for Fake {
             self.awake("conn.instance_unavailable")?;
             self.prompts.lock().unwrap().push(call.prompt.clone());
             self.request_ids.lock().unwrap().push(call.request_id);
+            self.home_files.lock().unwrap().push(call.agent_home_files);
             let review = matches!(call.target, rpc::TaskTurnTarget::Review { .. });
             let target = match call.target {
                 rpc::TaskTurnTarget::Review {
@@ -1153,6 +1158,7 @@ impl Host for Fake {
             if let Some(refusal) = self.publish_refusal.lock().unwrap().clone() {
                 return Err(refusal);
             }
+            *self.pull_text.lock().unwrap() = review.body;
             Ok(PublishedPullRequest {
                 pull_request: TaskPullRequest {
                     number: 7,
@@ -2209,6 +2215,7 @@ async fn the_project_check_wakes_first(_app: Application) {
         handoff: 1,
         commit: commit(HEAD),
         operation: None,
+        corrected: false,
     };
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("asleep").await;
@@ -4951,7 +4958,7 @@ async fn dispatch_policy_prompts_name_their_handoff_id_and_unusable_receipts_are
     let message = flagged.message.unwrap();
     assert!(
         message.starts_with(&format!(
-            "The agent ended its turn without a valid receipt after one nudge: receipt {second}: invalid receipt: expected nonblank text"
+            "The agent ended its turn without a valid receipt after one nudge: receipt {second}: objective_evidence has no entry for test; invalid receipt: expected nonblank text"
         )),
         "{message}"
     );
@@ -5887,6 +5894,30 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
         let prompts = std::mem::take(&mut *fake.prompts.lock().unwrap());
         assert_eq!(prompts.len(), 2);
         assert_eq!(prompts[0], prompts[1]);
+        // Each send of either role carries the Hub's own receipt skill and helper.
+        let home_files = std::mem::take(&mut *fake.home_files.lock().unwrap());
+        assert_eq!(home_files.len(), 2);
+        for files in home_files {
+            let files: Vec<_> = files
+                .iter()
+                .map(|file| (file.path.as_str(), file.content.as_str(), file.executable))
+                .collect();
+            assert_eq!(
+                files,
+                [
+                    (
+                        ".orbit/receipt/SKILL.md",
+                        include_str!("../receipt/SKILL.md"),
+                        false
+                    ),
+                    (
+                        ".orbit/orbit-receipt",
+                        include_str!("../receipt/orbit-receipt"),
+                        true
+                    ),
+                ]
+            );
+        }
         let sent = &prompts[0];
         assert_eq!(sent.matches("Project policy v1").count(), 1);
         assert!(!sent.contains(marker));
@@ -6270,6 +6301,7 @@ async fn check_failing_objectives(group: &Row, last: Value) {
         handoff: 1,
         commit: commit(HEAD),
         operation: None,
+        corrected: false,
     };
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("awake").await;

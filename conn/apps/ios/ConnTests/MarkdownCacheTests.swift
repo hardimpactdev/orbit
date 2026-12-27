@@ -42,4 +42,20 @@ final class MarkdownCacheTests: XCTestCase {
         let edited = MarkdownCache.blocks("Para\n\n- two", id: id)
         XCTAssertEqual(String(describing: edited), String(describing: parseBlocks("Para\n\n- two").map(\.block)))
     }
+
+    /// Another spelling of equal text is other text: its blocks are its own, and as its bytes sit
+    /// elsewhere, nothing is reused from the first at the wrong place.
+    @MainActor
+    func testAnotherSpellingOfTheSameTextParsesAgain() {
+        for (first, second) in [("\u{212b}", "A\u{30a}"), ("\u{e9}", "e\u{301}")] {
+            let id = "spelling-" + UUID().uuidString
+            func text(_ letter: String) -> String { "\(letter)\(letter)\n\n- \(letter)\n\n> \(letter)\n\nlast \(letter)" }
+            XCTAssertEqual(text(first), text(second), "equal as String")
+            for source in [text(first), text(second), text(first) + " more", text(second) + " more\n\nand more"] {
+                XCTAssertEqual(MarkdownCache.blocks(source, id: id), parseBlocks(source).map(\.block), source)
+                XCTAssertEqual(MarkdownCache.blocks(source, id: nil), parseBlocks(source).map(\.block), source)
+            }
+            XCTAssertNotEqual(parseBlocks(text(first)).map(\.block), parseBlocks(text(second)).map(\.block))
+        }
+    }
 }

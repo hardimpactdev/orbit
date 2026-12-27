@@ -1,0 +1,33 @@
+---
+title: "project:schedule:enable"
+sidebarTitle: "project:schedule:enable"
+openapi: "/openapi.json POST /api/v1/projects/{project}/schedules/{schedule}/enable"
+description: "Enable a Project schedule and the timers recorded from it."
+---
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Execution**: Records `enabled: true` first, so new Instances and production releases receive the Schedule again. It then starts one `schedule.enable` Operation for each `active` [Schedule](/api/schedule/list) recorded from the Project schedule, also one whose timer was turned off by hand. It answers `200 OK` without waiting for those Operations. Follow each with [`operation:show`](/api/operation/show).
+- **Skipped timers**: An Instance that cannot take the change now does not fail the request. Its timer keeps its state, and its entry in `timers` names the reason in `skipped`. Repeat the request to reach it.
+- **Production**: A release made while the Project schedule was disabled or did not name `production` does not hold the Schedule. Enabling installs it in the live release with its timer on. An Instance without a live release is skipped.
+- **Response fields**: Those of [`project:schedule:show`](/api/project-schedule/show), and `timers` with `schedule_id`, `instance_id`, `operation_id` (or `null`), and `skipped` (or `null`). The MCP result omits `spec.command`.
+
+| `skipped` | Meaning |
+| --- | --- |
+| `schedule.target_inactive` | The Instance is asleep. |
+| `schedule.target_unavailable` | The Instance is not `active`, or it has no live release yet. |
+| `schedule.project_schedule_inactive` | The Project schedule does not name the Instance's environment. |
+| `operation.target_busy` | Another Operation held the Instance for more than 30 seconds. |
+
+## Flow
+
+<div className="flow-at" data-chart="project-schedule/enable"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | No Project has this slug, or no Project schedule on it has this name. |
+| `500` | `internal` | Internal database error. |

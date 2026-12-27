@@ -40,6 +40,8 @@ pub(super) struct Failure {
     pub suite: String,
     pub identity: String,
     pub files: Vec<String>,
+    /// The external service that its own output shows failing.
+    pub outage: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -72,6 +74,9 @@ struct Reader {
     before_gap: BTreeSet<String>,
     runner: Runner,
     panics: Vec<(String, String)>,
+    /// The test whose output is read now, and what each one's output says of an external service.
+    reading: Option<String>,
+    services: Vec<(Option<String>, String)>,
     /// The error a `-->` line locates, and the errors that wait for `could not compile`.
     error: Option<String>,
     errors: BTreeSet<(String, String)>,
@@ -140,7 +145,11 @@ impl Reader {
         self.outage |= names(&OUTAGES);
         self.misconfigured |= names(&MISCONFIGURED);
         let text = line.trim();
+        if let Some(service) = service_failure(text) {
+            self.services.push((self.reading.clone(), service));
+        }
         if text == GAP {
+            self.reading = None;
             self.before_gap.append(&mut self.names);
             self.before_gap.append(&mut self.unnamed);
             self.runner.results = None;
@@ -354,6 +363,7 @@ impl Reader {
                     format!("{binary} {}", test.trim())
                 };
                 self.add(package, &identity, None);
+                self.reading = Some(bounded(&identity));
                 self.nextest
                     .insert((package.to_owned(), bounded(&identity)));
             }
@@ -363,6 +373,7 @@ impl Reader {
         if text.starts_with("Summary [")
             && let Some((_, results)) = text.split_once(" run: ")
         {
+            self.reading = None;
             let failed: usize = results
                 .split(", ")
                 .filter(|result| result.contains(" failed") || result.contains(" timed out"))
@@ -393,6 +404,9 @@ impl Reader {
             })
         {
             self.in_failures = false;
+            if text.starts_with("---- ") {
+                self.reading = Some(bounded(&test_name(name)));
+            }
             self.names.insert(test_name(name));
             return true;
         }
@@ -401,6 +415,7 @@ impl Reader {
             return true;
         }
         if text.starts_with("test result: FAILED") {
+            self.reading = None;
             self.in_failures = false;
             let failed = count(text, " failed");
             self.unnamed_short |= self.names.len() < failed;
@@ -617,11 +632,27 @@ impl Reader {
                     .map(|(_, file)| file.clone()),
             );
         }
+        // In a job with one failure, whatever its log says of a service is about that failure.
+        let only = self.found.len() == 1 && !self.short;
+        let services = self.services;
+        let outage = |identity: &str| {
+            services
+                .iter()
+                .find(|(test, _)| {
+                    only || test.as_deref().is_some_and(|test| {
+                        identity
+                            .strip_suffix(test)
+                            .is_some_and(|target| target.is_empty() || target.ends_with(' '))
+                    })
+                })
+                .map(|(_, service)| service.clone())
+        };
         let found: Vec<_> = self
             .found
             .into_iter()
             .take(MAX_FAILURES)
             .map(|((suite, identity), files)| Failure {
+                outage: outage(&identity),
                 suite,
                 identity,
                 files: files.into_iter().collect(),
@@ -633,6 +664,75 @@ impl Reader {
             outage: self.outage && !self.misconfigured,
         }
     }
+}
+
+/// What `line` proves about an external service: a named public host that answered a server error or did not resolve. A
+/// network word without a host, a local address and a reserved name prove nothing.
+fn service_failure(line: &str) -> Option<String> {
+    const STATUS: [&str; 7] = [
+        "returned error",
+        "status server error",
+        "status code",
+        "HTTP status",
+        "status",
+        "HTTP/1.1",
+        "HTTP/2",
+    ];
+    if let Some((_, rest)) = line.split_once("Could not resolve host: ") {
+        let host = rest.split([' ', ',', ';', '"', '\'', ')']).next()?;
+        return public(host).map(|host| format!("{host} did not resolve"));
+    }
+    let (_, rest) = line
+        .split_once("https://")
+        .or_else(|| line.split_once("http://"))?;
+    let host = rest
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
+        .next()?;
+    let host = public(host)?;
+    // Only a status said to be one: another number of three digits is no answer.
+    let code = |text: &str| {
+        let code = text.trim_start_matches([' ', ':', '=', '(']).get(..3)?;
+        (code.starts_with('5') && code.bytes().all(|b| b.is_ascii_digit())).then(|| code.to_owned())
+    };
+    let answered = STATUS
+        .iter()
+        .find_map(|word| {
+            line.match_indices(word)
+                .find_map(|(at, _)| code(&line[at + word.len()..]))
+        })
+        .or_else(|| {
+            [
+                ("502", " Bad "),
+                ("503", " Service Unavailable"),
+                ("504", " Gate"),
+            ]
+            .iter()
+            .find(|(code, reason)| line.contains(&format!("{code}{reason}")))
+            .map(|(code, _)| (*code).to_owned())
+        })?;
+    Some(format!("{host} answered {answered}"))
+}
+
+/// `host` when it names a public host.
+fn public(host: &str) -> Option<String> {
+    const RESERVED: [&str; 7] = [
+        "test",
+        "example",
+        "invalid",
+        "localhost",
+        "local",
+        "internal",
+        "lan",
+    ];
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let (rest, last) = host.rsplit_once('.')?;
+    let documentation = rest.rsplit('.').next() == Some("example");
+    (!rest.is_empty()
+        && host.len() <= 253
+        && last.bytes().all(|b| b.is_ascii_alphabetic())
+        && !RESERVED.contains(&last)
+        && !documentation)
+        .then_some(host)
 }
 
 /// `names` without the runner's ` and <n> more`, and whether nothing was left out.

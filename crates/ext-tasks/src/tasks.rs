@@ -898,15 +898,6 @@ pub(crate) async fn create_ready(
     project_id: i64,
     draft: orbit_extension::task_groups::ReadyTaskGroup,
 ) -> Result<i64, Refusal> {
-    create_ready_on(project_id, draft, None).await
-}
-
-/// [`create_ready`] on `runner` in place of the Project's own placement.
-pub(crate) async fn create_ready_on(
-    project_id: i64,
-    draft: orbit_extension::task_groups::ReadyTaskGroup,
-    runner: Option<Runner>,
-) -> Result<i64, Refusal> {
     for (field, text, max) in [
         ("title", &draft.title, TITLE_MAX),
         ("brief", &draft.brief, BRIEF_MAX),
@@ -931,10 +922,34 @@ pub(crate) async fn create_ready_on(
         status: TaskStatus::Todo,
         mode: TaskMode::Automated,
         issue: None,
-        runner,
+        runner: None,
         objectives: vec![objective],
         blocked_by: Vec::new(),
         // The Hub authored this brief, so its own version is approved with it; a later edit invalidates that verdict.
+        approved_by: Some(brief_review::CREATE_READY),
+    })
+    .await
+}
+
+/// The todo task that repairs one repeated CI failure ([`crate::pulls`]), in the caller's transaction, with its brief
+/// approved as [`create_ready`] approves one. `runner` stands in for the Project's own placement.
+pub(crate) async fn create_repair(
+    project_id: i64,
+    title: String,
+    brief: String,
+    objective: TaskObjective,
+    runner: Option<Runner>,
+) -> Result<i64, Refusal> {
+    insert_task(NewTask {
+        project_id,
+        title,
+        brief,
+        status: TaskStatus::Todo,
+        mode: TaskMode::Automated,
+        issue: None,
+        runner,
+        objectives: vec![objective],
+        blocked_by: Vec::new(),
         approved_by: Some(brief_review::CREATE_READY),
     })
     .await

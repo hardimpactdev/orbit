@@ -487,11 +487,15 @@ async fn split_clone_creates_both_nodes_keeps_route_on_web_and_schedules_on_work
             project_id: candidate.project_id,
             name: "nightly".into(),
             environments: vec!["production".into()],
+            target_kind: Default::default(),
+            enabled: true,
+            concurrency: Default::default(),
             spec: sdb::ProjectScheduleSpec {
                 calendar: "daily".into(),
                 command: "php artisan schedule:run".into(),
                 timeout_seconds: 60,
             },
+            runs: Default::default(),
         },
         Utc::now(),
     )

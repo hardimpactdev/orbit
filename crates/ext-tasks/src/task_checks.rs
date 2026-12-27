@@ -133,6 +133,36 @@ pub(crate) fn validate(
     Ok(checked)
 }
 
+/// Why the validated answer `checked` fails an objective of `items`, with every affected ID, or `None` when its failure
+/// is not an objective's: a failed Project check, or a refusal before any objective ran. The checkout is read before each
+/// command, so one that changed after the objectives passed was changed by the last of them.
+pub(crate) fn objective_defect(
+    items: Option<&[orbit_hub_operations::task::TaskObjective]>,
+    checked: &Checked,
+) -> Option<String> {
+    let last = checked
+        .objective_results
+        .last()
+        .filter(|_| checked.exit_code != 0)?;
+    let mut defect = if last.exit_code == 0 {
+        format!("objective {} left the task checkout changed", last.id)
+    } else {
+        format!(
+            "the command of objective {} exited with code {}",
+            last.id, last.exit_code
+        )
+    };
+    let skipped: Vec<_> = crate::objective::commands(items)
+        .skip(checked.objective_results.len())
+        .map(|(item, _)| item.id.as_str())
+        .collect();
+    if !skipped.is_empty() {
+        defect.push_str("; not run after it: ");
+        defect.push_str(&skipped.join(", "));
+    }
+    Some(defect)
+}
+
 /// The valid setup-failure report of `checked`, if it has one: the node's structured report declares a setup failure
 /// that agrees with the command's status.
 pub(crate) fn setup_failure(checked: &Checked) -> Option<&CheckReport> {

@@ -3056,6 +3056,12 @@ async fn a_repair_owns_its_failure_and_opens_no_other() {
         assert_eq!(owners["tests::second"], Some(tasks[1]));
         assert_eq!(count("SELECT count(*) FROM tasks").await, tasks_before);
         assert_eq!(waiters().await, [("tests::second".to_owned(), tasks[0]), ("tests::base".to_owned(), tasks[0])]);
+        // What it took on is work of its own: a new objective, its evidence and a turn.
+        let taken = repairs(&s, tasks[0]).await;
+        assert_eq!(taken.len(), 1, "{taken:?}");
+        let request = taken[0]["brief"].as_str().unwrap();
+        assert!(request.contains("tests::nobody") && !request.contains("tests::second"), "{request}");
+        assert!(request.contains("| - lint: conn-panel-device tests::nobody"), "{request}");
 
         // The other repair now fails with the first one's failure: neither may wait for the other.
         repeated(tasks[1], 62, PENDING, &[own("tests::own")]).await;
@@ -3071,6 +3077,37 @@ async fn a_repair_owns_its_failure_and_opens_no_other() {
         assert_eq!(failure_repairs().await[0].1, Some(tasks[1]));
         assert!(question(&s, tasks[1]).await.is_empty());
         assert_eq!(count("SELECT count(*) FROM tasks").await, tasks_before);
+        let shown = task_brief(&s, tasks[1]).await;
+        let added = shown["objectives"].as_array().unwrap().last().unwrap().clone();
+        assert!(added["title"].as_str().unwrap().contains("tests::own"), "{added}");
+        assert!(shown["brief"].as_str().unwrap().contains("## Also repairs\n- CI failure \"conn-panel-device tests::own\""));
+        assert_eq!(repairs(&s, tasks[1]).await.len(), 1);
+        // Someone merges the green head approved before that: it lands its own failure, never the added one.
+        {
+            let mut github = github.lock().unwrap();
+            github.contains = vec![(GROUP.to_owned(), BASE.to_owned())];
+            let pull = github.pulls.get_mut(&62).unwrap();
+            pull["merged"] = json!(true);
+            pull["state"] = json!("closed");
+            pull["merged_at"] = json!(Utc::now());
+            pull["merge_commit_sha"] = json!(GROUP);
+        }
+        db::sql("UPDATE tasks SET merged_at = ?2, merge_commit_sha = ?3 WHERE id = ?1")
+            .unwrap().bind(tasks[1]).bind(db::ts(Utc::now())).bind(GROUP).statement().await.unwrap();
+        tick().await;
+        let settled = failure_repairs().await;
+        assert_eq!((settled[0].2.as_str(), settled[1].2.as_str()), ("open", "landed"), "{settled:?}");
+        // A review of the merged head that covers the added objective is what it takes.
+        db::sql("INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+                 VALUES (?1, ?1, ?1, 'covers', 'review', ?2, ?3, ?4)")
+            .unwrap().bind(tasks[1]).bind(HEAD)
+            .bind(json!({
+                "objective_evidence": [{"id": "tests", "evidence": "Checked"}, {"id": added["id"], "evidence": "The port is released"}],
+                "verdict": "approved", "commit": HEAD, "blocking_findings": [], "title": "Ready", "body": "Reviewed"
+            }).to_string())
+            .bind(db::ts(Utc::now())).statement().await.unwrap();
+        tick().await;
+        assert_eq!(failure_repairs().await[0].2, "landed");
 
         // A failure that shows only on macOS goes to a Mac in a Project that has used one.
         db::sql("UPDATE tasks SET runner_template = 'mac-base' WHERE id = ?1")
@@ -3086,6 +3123,218 @@ async fn a_repair_owns_its_failure_and_opens_no_other() {
         let shown = task_brief(&s, owner.unwrap()).await;
         assert_eq!(shown["runner"]["vm_template"], "mac-base", "{shown}");
         assert!(shown["brief"].as_str().unwrap().contains("The failure is on macOS"));
+    })
+    .await;
+}
+
+/// The failures each active repair of the base branch works on, with its task.
+async fn base_failures() -> Vec<(i64, String)> {
+    db::sql(
+        "SELECT task_id, signatures FROM task_main_repairs WHERE finished_at IS NULL ORDER BY id",
+    )
+    .unwrap()
+    .select()
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| (row.try_get(0).unwrap(), row.try_get(1).unwrap()))
+    .collect()
+}
+
+/// A red job of the base branch with several failures gives each of them one task, whichever got its repair first.
+#[tokio::test]
+async fn a_red_base_job_leaves_each_failure_with_its_one_owner() {
+    const ONE: &str = "tests::one";
+    const TWO: &str = "tests::two";
+    for order in ["one owned", "both owned", "base first"] {
+        let github = MockGitHub::default();
+        let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+        app.scope(async || {
+            let s = state(&app).await;
+            let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
+            let failing = |test| signature("conn-panel-device", test);
+            let owners = async || {
+                failure_repairs()
+                    .await
+                    .into_iter()
+                    .map(|(test, task, _)| (test, task.unwrap()))
+                    .collect::<HashMap<_, _>>()
+            };
+            let base_is_red = || {
+                let both = failed_all(&[("conn-panel-device", ONE), ("conn-panel-device", TWO)]);
+                let mut github = github.lock().unwrap();
+                github.actions = vec![failure("lint")];
+                github.commits.insert(BASE, vec![failure("lint")]);
+                github.ci.raw_logs = HashMap::from([("lint", both.clone())]);
+                github.ci.base_log = Some(both);
+            };
+            if order != "base first" {
+                let held: &[&str] = if order == "one owned" {
+                    &[ONE]
+                } else {
+                    &[ONE, TWO]
+                };
+                for (index, test) in held.iter().enumerate() {
+                    repeated(
+                        tasks[1 + index],
+                        62 + u64::try_from(index).unwrap(),
+                        PENDING,
+                        &[failing(test)],
+                    )
+                    .await;
+                    read_once(&app, tasks[1 + index]).await;
+                }
+            }
+            let before = owners().await;
+            base_is_red();
+            read_once(&app, tasks[0]).await;
+            assert_eq!(admission_refusal(&s, tasks[0]).await, MAIN_RED, "{order}");
+            let base = base_failures().await;
+            assert_eq!(base.len(), 1, "{order}: {base:?}");
+            let (task, failures) = &base[0];
+            match order {
+                "one owned" => {
+                    assert_ne!(*task, before[ONE]);
+                    assert!(
+                        failures.contains(TWO) && !failures.contains(ONE),
+                        "{failures}"
+                    );
+                    let brief = task_brief(&s, *task).await["brief"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    assert!(
+                        brief.contains(&format!(
+                            "leave these alone: \"conn-panel-device {ONE}\" (task {})",
+                            before[ONE]
+                        )),
+                        "{brief}"
+                    );
+                }
+                "both owned" => {
+                    assert_ne!(before[ONE], before[TWO]);
+                    assert_eq!(*task, before[ONE]);
+                    assert!(
+                        failures.contains(ONE) && !failures.contains(TWO),
+                        "{failures}"
+                    );
+                }
+                _ => {
+                    assert!(
+                        failures.contains(ONE) && failures.contains(TWO),
+                        "{failures}"
+                    );
+                    github.lock().unwrap().actions.clear();
+                    repeated(tasks[1], 62, PENDING, &[failing(ONE), failing(TWO)]).await;
+                    read_once(&app, tasks[1]).await;
+                    assert_eq!(
+                        owners().await,
+                        HashMap::from([(ONE.to_owned(), *task), (TWO.to_owned(), *task)])
+                    );
+                }
+            }
+            // The owners from before keep exactly their failure.
+            for (test, owner) in before {
+                assert_eq!(owners().await[&test], owner, "{order}");
+            }
+        })
+        .await;
+    }
+}
+
+/// An outage that the test's own output proves in both attempts asks a person after the one rerun and opens no repair,
+/// also with main red for the same reason. Without that proof in both, the repeat has its repair.
+#[tokio::test]
+async fn a_proven_service_outage_opens_no_repair() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        let with = |output: &str| {
+            failed("conn-panel-device", "tests::fetches").replacen(
+                "Summary",
+                &format!("{output}\nSummary"),
+                1,
+            )
+        };
+        let outage = with("HTTP status server error (503 Service Unavailable) for url (https://registry.npmjs.org/x)");
+        let vague = with("Connection timed out");
+        let red = |log: &str| {
+            let mut github = github.lock().unwrap();
+            github.actions = vec![failure("lint"), failure("Required checks")];
+            github.ci.raw_logs = HashMap::from([("lint", log.to_owned())]);
+        };
+        // Main fails the same way during the outage.
+        github.lock().unwrap().commits.insert(BASE, vec![failure("lint")]);
+        github.lock().unwrap().ci.base_log = Some(outage.clone());
+        red(&outage);
+        read_once(&app, task).await;
+        assert_eq!((requested(&github), shared_repairs().await.len()), (1, 0));
+        read_once(&app, task).await;
+        read_once(&app, task).await;
+        assert_eq!(requested(&github), 1);
+        assert_eq!(reruns().await, [(HEAD.to_owned(), "cleared".to_owned())]);
+        let asked = question(&s, task).await;
+        assert!(asked.contains("an external service failed") && asked.contains("Service: registry.npmjs.org answered 503"), "{asked}");
+        assert!(failure_repairs().await.is_empty() && shared_repairs().await.is_empty());
+        assert!(repairs(&s, task).await.is_empty());
+        assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_not_green");
+
+        github.lock().unwrap().commits.clear();
+        for (first, second) in [(&vague, &vague), (&vague, &outage), (&outage, &vague)] {
+            waiting_again(task, &github).await;
+            for table in ["DELETE FROM task_failure_waiters", "DELETE FROM task_failure_repairs"] {
+                db::sql(table).unwrap().statement().await.unwrap();
+            }
+            red(first);
+            read_once(&app, task).await;
+            red(second);
+            read_once(&app, task).await;
+            assert_eq!(failure_repairs().await.len(), 1, "{second}");
+            assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_repeated_failure");
+        }
+    })
+    .await;
+}
+
+/// A hold and its question from before repairs had owners decide a start as the new ones do, before any read of CI
+/// rewrote them. Feedback on the change itself still reaches the implementer.
+#[tokio::test]
+async fn an_old_hold_never_gives_its_failure_to_the_implementer() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        repeated(task, 61, HEAD, &[signature("conn-panel-device", "tests::reconnects")]).await;
+        db::sql(
+            "UPDATE tasks SET attention_reason = 'check_failed', attention_since = created_at, attention_message = ?2 WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(format!(
+            "Hosted CI needs a person: a failure this change did not cause came back after its one rerun. The pull request stays held until a newer approved head is green and a delivery documents the repair: its verification_summary names ci-repeat-aaaaaaaaaaaa with the cause and the repair. Use task:start to give the repair to this task.\nTask {task} · head {HEAD}"
+        ))
+        .statement()
+        .await
+        .unwrap();
+        let path = format!("/api/v1/tasks/{task}/start");
+        let (status, body) = call(&s, Method::POST, &path, Some(json!({"guidance": "Fix it here"}))).await;
+        assert_eq!((status, &body["error"]["code"]), (StatusCode::CONFLICT, &json!("tasks.guidance_unused")), "{body}");
+        let (status, body) = call(&s, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let op = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+        assert_eq!(op.error_code.as_deref(), Some("tasks.not_ready"));
+        assert!(repairs(&s, task).await.is_empty() && webhook::runs(&s, rpc::kind::TASK_TURN).is_empty());
+        assert_eq!(waiters().await, [("tests::reconnects".to_owned(), task)]);
+
+        let request = webhook::conversation(61, 91, "/fix Name the port in the error");
+        deliver_signed(&s, "issue_comment", &request).await;
+        rounds_settled(&app, &[task]).await;
+        let rounds = repairs(&s, task).await;
+        assert_eq!(rounds.len(), 1, "{rounds:?}");
+        assert!(rounds[0]["brief"].as_str().unwrap().contains("Name the port"));
     })
     .await;
 }

@@ -968,6 +968,7 @@ async fn task_review_boundary_agent_restart_retries_readiness_before_one_prompt(
                 supersedes: None,
             },
             prompt: format!("Independently review {MOVED}"),
+            agent_home_files: Vec::new(),
         };
         agent.fail_next_calls_with_no_responders(1);
         let accepted = crate::conn_relay::turn(&s, &call).await.unwrap();
@@ -1014,6 +1015,7 @@ async fn a_new_agent_waits_until_a_returning_node_holds_the_approved_clis() {
                 request_id: uuid::Uuid::now_v7(),
                 target,
                 prompt: REQUEST.into(),
+                agent_home_files: Vec::new(),
             };
             crate::conn_relay::turn(&s, &call).await.map(|_| ()).map_err(|e| e.message)
         };
@@ -1100,7 +1102,7 @@ pub(super) async fn awaiting_feedback(task: i64, instance: i64, number: u64) {
         .statement().await.unwrap();
 }
 
-fn conversation(number: u64, reviewer: u64, body: &str) -> Value {
+pub(super) fn conversation(number: u64, reviewer: u64, body: &str) -> Value {
     json!({
         "action": "created",
         "sender": {"id": 91},
@@ -2338,6 +2340,24 @@ async fn only_landed_repair_releases_waiters() {
         // This one comes from outside the repository. Only an approved delivery that proves it ends the wait.
         let owner = state_of().await.1.unwrap();
         let id: i64 = db::sql("SELECT max(id) FROM task_failure_repairs").unwrap().scalar().await.unwrap().unwrap();
+        let objective = format!("repair-{id}");
+        let review = async |run: &str, commit: &str, evidence: String| {
+            db::sql(
+                "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+                 VALUES (?1, ?1, ?1, ?2, 'review', ?3, ?4, ?5)",
+            )
+            .unwrap().bind(owner).bind(run).bind(commit)
+            .bind(json!({
+                "objective_evidence": [{"id": objective, "evidence": evidence}], "verdict": "approved",
+                "commit": commit, "blocking_findings": [], "title": "Ready", "body": "Reviewed"
+            }).to_string())
+            .bind(db::ts(Utc::now())).statement().await.unwrap();
+        };
+        let still_open = async |why: &str| {
+            reconcile::tick().await;
+            assert_eq!(state_of().await.2, "open", "{why}");
+            assert_eq!(red_ci::waiters().await.len(), 1, "{why}");
+        };
         let deliver = async |run: &str, summary: String| {
             db::sql(
                 "INSERT INTO task_agents (id, task_id, scope_id, role, scope, provider, model, effort, state, created_at)
@@ -2353,18 +2373,55 @@ async fn only_landed_repair_releases_waiters() {
             .bind(json!({"verification_summary": summary}).to_string())
             .bind(db::ts(Utc::now())).statement().await.unwrap();
         };
-        deliver("plain", "The registry answered 503".to_owned()).await;
-        set("UPDATE tasks SET objectives = '[{\"id\":\"tests\",\"position\":1,\"title\":\"Verify\",\"verify_note\":\"Inspect\"}]' WHERE id = ?1", owner).await;
-        approve(owner, WRONG_CHECK).await;
-        reconcile::tick().await;
-        assert_eq!(state_of().await.2, "open", "it does not claim an outside cause");
-        deliver("claim", format!("ci-outside-repository-{id}: the registry answered 503 on both attempts")).await;
-        reconcile::tick().await;
+        let confirmed = format!("ci-outside-repository-{id} confirmed: both logs show the 503");
+        deliver("negated", format!("Ruled out ci-outside-repository-{id} proven: fixed the port")).await;
+        review("routine", WRONG_CHECK, confirmed.clone()).await;
+        still_open("a sentence that only mentions the claim is none").await;
+        let claim = format!(
+            "Read both logs.\nci-outside-repository-{id} proven: registry.npmjs.org answered 503, Authorization: Bearer ghs_syntheticprivatevalue0123456789"
+        );
+        deliver("claim", claim).await;
+        still_open("the approval is older than the claim").await;
+        review("silent", WRONG_CHECK, "The change names the cause".to_owned()).await;
+        still_open("the review does not confirm the claim").await;
+        review("elsewhere", HEAD, confirmed.clone()).await;
+        still_open("the review is of another commit").await;
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        review("confirms", WRONG_CHECK, confirmed).await;
+        {
+            let writer = Arc::clone(&logs);
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(move || Captured(Arc::clone(&writer)))
+                .finish();
+            let _captured = tracing::subscriber::set_default(subscriber);
+            reconcile::tick().await;
+        }
         assert_eq!(state_of().await.2, "outside");
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("repair settled") && logs.contains("outside"), "{logs}");
+        assert!(!logs.contains("syntheticprivatevalue") && !logs.contains("registry.npmjs.org"), "{logs}");
         assert!(red_ci::waiters().await.is_empty());
         let evidence: String = db::sql("SELECT evidence FROM task_failure_repairs WHERE id = ?1")
             .unwrap().bind(id).scalar().await.unwrap().unwrap();
-        assert!(evidence.contains("the registry answered 503") && evidence.contains(WRONG_CHECK), "{evidence}");
+        for part in ["registry.npmjs.org answered 503", "both logs show the 503", WRONG_CHECK, "[REDACTED]"] {
+            assert!(evidence.contains(part), "{part}: {evidence}");
+        }
+        assert!(!evidence.contains("syntheticprivatevalue"), "{evidence}");
+
+        // The same test fails again soon after. The proof was not about this failure: it is held and has its own repair,
+        // however often it is read.
+        red_ci::repeated(task, 61, MOVED, std::slice::from_ref(&failure)).await;
+        base_updates::show(&github, updated, "success");
+        for _ in 0..2 {
+            reconcile::tick().await;
+        }
+        assert_eq!((red_ci::failure_repairs().await.len(), red_ci::waiters().await.len()), (3, 1));
+        assert_eq!(state_of().await.2, "open");
+        assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_repeated_failure");
+        db::sql("UPDATE task_failure_repairs SET state = 'landed', merge_commit_sha = ?1 WHERE state = 'open'")
+            .unwrap().bind(LANDED).statement().await.unwrap();
         // The ordinary gates are all that is left.
         base_updates::show(&github, updated, "success");
         reconcile::tick().await;
@@ -2372,6 +2429,236 @@ async fn only_landed_repair_releases_waiters() {
             settled(&app, op.id, task).await;
         }
         assert_eq!(github.lock().unwrap().merges, [(61, updated.to_owned())]);
+    })
+    .await;
+}
+
+/// What the Hub logged.
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Holds pull request 61 for a failure whose repair landed, as `refreshed` left the update of the branch: the head GitHub
+/// was asked to update, and when.
+async fn landed_repair(s: &TestState, task: i64, refreshed: Option<&str>) {
+    red_ci::repeated(
+        task,
+        61,
+        PENDING,
+        &[red_ci::signature("conn-panel-device", "tests::port")],
+    )
+    .await;
+    crate::extensions::settle_background().await;
+    let queue = s.app.resolve::<dyn TaskMergeQueue>().await;
+    queue.task_published(task).await.unwrap();
+    db::sql(
+        "UPDATE task_failure_repairs SET state = 'landed', merge_commit_sha = ?1, settled_at = ?2",
+    )
+    .unwrap()
+    .bind(LANDED)
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    db::sql("UPDATE task_failure_waiters SET refreshed_head = ?1, refreshed_at = ?2 WHERE ?1 IS NOT NULL")
+        .unwrap()
+        .bind(refreshed)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    queue.task_published(task).await.unwrap();
+}
+
+async fn start_task(app: &Application, s: &TestState, task: i64) -> db::Operation {
+    let path = format!("/api/v1/tasks/{task}/start");
+    let (status, body) = call(s, Method::POST, &path, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+    settled(app, id, task).await
+}
+
+/// Once the repair landed and Orbit cannot update the pull request, a start has the task take in the default branch and
+/// nothing else: on a ready pull request, on a draft that waits for evidence, and on a rejected draft, whose findings go
+/// along.
+#[tokio::test]
+async fn a_start_after_the_landing_only_takes_in_the_default_branch() {
+    for case in ["ready", "waits for evidence", "rejected"] {
+        let github = MockGitHub::default();
+        let app = merge_app_with(
+            Arc::clone(&github),
+            red_ci::any_round_node_order,
+            Some(TRUSTED),
+        );
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = red_ci_task(&s, &github).await;
+            if case != "ready" {
+                github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+                let rejection = if case == "rejected" {
+                    db::sql("UPDATE task_handoffs SET receipt = ?3 WHERE task_id = ?1 AND commit_sha = ?2 AND kind = 'review'")
+                        .unwrap().bind(task).bind(HEAD)
+                        .bind(json!({"commit": HEAD, "verdict": "changes_requested",
+                            "blocking_findings": [{"category": "regression", "description": "Fix checkout validation"}]}).to_string())
+                        .statement().await.unwrap();
+                    db::sql("SELECT id FROM task_handoffs WHERE task_id = ?1 AND commit_sha = ?2 AND kind = 'review'")
+                        .unwrap().bind(task).bind(HEAD).scalar::<i64>().await.unwrap()
+                } else {
+                    None
+                };
+                db::sql("UPDATE task_workflows SET state = json_set(state, '$.review.draft', json(?2)) WHERE task_id = ?1")
+                    .unwrap().bind(task)
+                    .bind(json!({"head": HEAD, "needs_evidence": case == "waits for evidence",
+                        "reviewed": case == "rejected", "ci": null, "rejection": rejection}).to_string())
+                    .statement().await.unwrap();
+            }
+            // A failed job keeps the draft from its reviewer.
+            github.lock().unwrap().failing_ci = case != "ready";
+            red_ci::repeated(task, 61, PENDING, &[red_ci::signature("conn-panel-device", "tests::port")]).await;
+            db::sql("INSERT INTO task_failure_repairs (project_id, signature, state, merge_commit_sha, created_at)
+                     SELECT project_id, ?2, 'landed', ?3, ?4 FROM tasks WHERE id = ?1")
+                .unwrap().bind(task)
+                .bind(r#"{"workflow":2,"job":"lint","platform":"linux","suite":"conn-panel-device","identity":"tests::port"}"#)
+                .bind(LANDED).bind(db::ts(Utc::now())).statement().await.unwrap();
+            db::sql("INSERT INTO task_failure_waiters (repair_id, task_id, pull_request, refreshed_head, created_at)
+                     SELECT max(id), ?1, 61, ?2, ?3 FROM task_failure_repairs")
+                .unwrap().bind(task).bind(HEAD).bind(db::ts(Utc::now())).statement().await.unwrap();
+            db::sql("UPDATE tasks SET attention_reason = 'check_failed', attention_since = created_at,
+                         attention_message = 'Hosted CI needs a person: held' WHERE id = ?1")
+                .unwrap().bind(task).statement().await.unwrap();
+
+            assert_eq!(start_task(&app, &s, task).await.status, db::Status::Succeeded, "{case}");
+            let turns = runs(&s, rpc::kind::TASK_TURN);
+            assert_eq!(turns.len(), 1, "{case}");
+            let prompt = turns[0]["prompt"].as_str().unwrap();
+            for part in ["Only bring this task branch up to date with main", "Fetch origin/main and merge it", LANDED, "They need no repair or diagnosis here"] {
+                assert!(prompt.contains(part), "{case}: {part}: {prompt}");
+            }
+            for part in ["Repair its cause", "Another task repairs them"] {
+                assert!(!prompt.contains(part), "{case}: {part}: {prompt}");
+            }
+            assert_eq!(prompt.contains("Fix checkout validation"), case == "rejected", "{case}");
+            assert_eq!(red_ci::waiters().await.len(), 1, "the hold stands until a head has the repair");
+        })
+        .await;
+    }
+}
+
+/// GitHub updated the branch, but the approval cannot follow the new head. That asks a person instead of waiting forever,
+/// and their start takes over exactly that update for a new review. Nobody else's commit is taken over.
+#[tokio::test]
+async fn an_update_the_approval_cannot_follow_is_reviewed_again() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(
+        Arc::clone(&github),
+        red_ci::any_round_node_order,
+        Some(TRUSTED),
+    );
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        landed_repair(&s, task, Some(HEAD)).await;
+        {
+            let mut github = github.lock().unwrap();
+            github.pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+            github.moved_green = true;
+            github.contains = vec![(LANDED.to_owned(), MOVED.to_owned()), (BASE.to_owned(), BASE.to_owned())];
+            github.parents.insert(MOVED, vec![PENDING, BASE]);
+        }
+        db::sql("UPDATE task_failure_waiters SET refreshed_head = ?1, refreshed_at = ?2")
+            .unwrap().bind(HEAD).bind(db::ts(Utc::now() - TimeDelta::hours(2))).statement().await.unwrap();
+        for _ in 0..2 {
+            reconcile::tick().await;
+            let shown = red_ci::task_brief(&s, task).await;
+            assert_eq!(shown["problem"]["cause"], "Unrelated check still fails", "{shown}");
+            assert!(red_ci::question(&s, task).await.contains("could not bring this pull request up to date"));
+        }
+        // The head has the repair and is green, yet no review.
+        assert!(github.lock().unwrap().enqueues.is_empty());
+        assert_eq!(red_ci::waiters().await.len(), 1);
+
+        // Its first parent is not what Orbit published.
+        let refused = start_task(&app, &s, task).await;
+        assert_eq!(refused.error_code.as_deref(), Some("tasks.pull_request_head_mismatch"));
+        assert!(runs(&s, rpc::kind::TASK_TURN).is_empty());
+        github.lock().unwrap().parents.insert(MOVED, vec![HEAD, BASE]);
+        assert_eq!(start_task(&app, &s, task).await.status, db::Status::Succeeded);
+        let turns = runs(&s, rpc::kind::TASK_TURN);
+        let prompt = turns.last().unwrap()["prompt"].as_str().unwrap();
+        assert!(prompt.contains(&format!("fast-forward the task branch to exactly {MOVED}")), "{prompt}");
+        let published: String = db::sql("SELECT json_extract(pull_request, '$.commit') FROM task_publications WHERE task_id = ?1")
+            .unwrap().bind(task).scalar().await.unwrap().unwrap();
+        assert_eq!(published, MOVED);
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
+        assert_eq!(patch_project(&s, json!({"auto_merge": "on"})).await.0, StatusCode::OK);
+        let op = run(&app, &*queue, task, 61).await;
+        assert_eq!(op.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
+    })
+    .await;
+}
+
+/// A clean merge whose context lines changed is one the approval does not follow. The compared head asks at once.
+#[tokio::test]
+async fn a_refused_carry_after_an_update_asks_at_once() {
+    let remote = base_updates::Remote::new();
+    let github = MockGitHub::default();
+    let app = merge_app_on(
+        Arc::clone(&github),
+        red_ci::any_round_node_order,
+        None,
+        Some(remote.path().to_owned()),
+    );
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = base_updates::approved(&s, &github, &remote).await;
+        base_updates::show(&github, remote.approved, "success");
+        // Main changes a line next to the task's own, which merges cleanly.
+        remote.git(&["checkout", "-q", "main"]);
+        let text = std::fs::read_to_string(remote.path().join("code")).unwrap();
+        remote.commit("code", &text.replace("line 27\n", "line 27, reworded\n"));
+        remote.git(&["checkout", "-q", BRANCH]);
+        let updated = remote.merge();
+        {
+            let mut github = github.lock().unwrap();
+            github.updated = Some(updated);
+            github.known.insert(updated, "success");
+        }
+        landed_repair(&s, task, None).await;
+        assert_eq!(
+            github.lock().unwrap().updates,
+            [(61, remote.approved.to_owned())]
+        );
+        reconcile::tick().await;
+        assert_eq!(base_updates::standing(task).await.0, remote.approved);
+        assert!(
+            base_updates::carries(task).await[0]
+                .1
+                .contains("patch changed")
+        );
+        for _ in 0..2 {
+            reconcile::tick().await;
+            assert!(
+                red_ci::question(&s, task)
+                    .await
+                    .starts_with("Hosted CI needs a person")
+            );
+        }
+        let shown = red_ci::task_brief(&s, task).await;
+        assert_eq!(
+            shown["problem"]["cause"], "Unrelated check still fails",
+            "{shown}"
+        );
+        assert!(github.lock().unwrap().merges.is_empty());
+        assert_eq!(github.lock().unwrap().updates.len(), 1);
     })
     .await;
 }

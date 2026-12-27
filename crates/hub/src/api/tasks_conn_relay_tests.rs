@@ -37,6 +37,15 @@ const HANDOFF: uuid::Uuid = uuid::uuid!("019b2000-0009-7000-8000-000000000001");
 struct MockGuest(String);
 
 impl Instances for MockGuest {
+    async fn sync_home_files(
+        &self,
+        _: u64,
+        _: Vec<orbit_proto::instance::AgentHomeFile>,
+        _: std::time::Instant,
+    ) -> Result<(), String> {
+        unreachable!("the turn carries no files")
+    }
+
     async fn session(&self, id: u64, access: Access) -> Result<Session, String> {
         let scope = match access {
             Access::Observe => "observe",
@@ -447,6 +456,7 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
                 model: TaskTurnModel { instance_id: "codex".into(), model: "test-model".into(), effort: None },
             },
             prompt: "Implement the change".into(),
+            agent_home_files: Vec::new(),
         }).await.unwrap();
         assert_eq!(sent.thread_id, THREAD);
         assert_eq!(sent.run_id, RUN);

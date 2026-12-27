@@ -1361,6 +1361,13 @@ mod tests {
             "DROP TABLE project_previous_defaults".to_owned(),
             "DROP TABLE instance_nested".to_owned(),
             "DROP TABLE project_nested_fleets".to_owned(),
+            "DROP TABLE project_schedule_runs".to_owned(),
+            "ALTER TABLE project_schedules DROP COLUMN target_kind".to_owned(),
+            "ALTER TABLE project_schedules DROP COLUMN enabled".to_owned(),
+            "ALTER TABLE project_schedules DROP COLUMN concurrency".to_owned(),
+            "ALTER TABLE project_schedules DROP COLUMN next_run_at".to_owned(),
+            "ALTER TABLE project_schedules DROP COLUMN last_run_at".to_owned(),
+            "ALTER TABLE project_schedules DROP COLUMN last_run_status".to_owned(),
             "DROP TABLE github_webhook_deliveries".to_owned(),
             "DROP TABLE github_node_grants".to_owned(),
             "DROP TABLE github_oauth_states".to_owned(),
@@ -1947,6 +1954,10 @@ mod tests {
             .await;
             // As the database stood before Tasks owned the merge state, with what Tasks recorded.
             // The migration that adds to these tables comes after them, so it had not run either.
+            run("DROP TABLE task_failure_waiters").await;
+            run("DROP TABLE task_failure_repairs").await;
+            run("DELETE FROM migrations WHERE migration = '2026_12_27_960000_create_task_failure_repairs'")
+                .await;
             run("DROP TABLE task_ci_retries").await;
             run("DELETE FROM migrations WHERE migration = '2026_12_27_950000_create_task_ci_retries'")
                 .await;

@@ -1322,6 +1322,7 @@ mod tests {
         fn on_save(&self, _: Option<crate::types::FfiSavedSession>) {}
         fn on_shell_changed(&self, _: u64) {}
         fn on_thread(&self, _: u64, _: crate::types::FfiThreadSnapshot) {}
+        fn on_thread_append(&self, _: u64, _: crate::types::FfiThreadAppend) {}
         fn on_error(&self, _: String) {}
         fn on_providers_changed(&self) {}
         fn on_thread_deleted(&self, _: u64, _: String) {}

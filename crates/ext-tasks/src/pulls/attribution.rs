@@ -67,6 +67,8 @@ pub(super) struct Finding {
     pub base: BTreeSet<u64>,
     /// Whether every recent run of the base branch and other work was listed and read.
     pub compared: bool,
+    /// The external service whose failure this one's own output shows.
+    pub outage: Option<String>,
 }
 
 impl Finding {
@@ -81,6 +83,7 @@ impl Finding {
             history: "not compared".to_owned(),
             base: BTreeSet::new(),
             compared: false,
+            outage: None,
         }
     }
 
@@ -137,9 +140,19 @@ impl Attribution {
             && self.of(name).all(|finding| !finding.base.is_disjoint(jobs))
     }
 
-    /// What fails in check `name`.
+    /// Whether every failure is an outage that the logs prove: GitHub's or its runner's, or of a named external service.
+    pub(super) fn only_outages(&self) -> bool {
+        !self.findings.is_empty()
+            && self.findings.iter().all(|finding| {
+                finding.whose == Whose::Infrastructure
+                    || (finding.outage.is_some() && finding.whose != Whose::Uncertain)
+            })
+    }
+
+    /// What fails in check `name`, without what an external service failed.
     pub(super) fn signatures(&self, name: &str) -> Vec<FailureSignature> {
         self.of(name)
+            .filter(|finding| finding.outage.is_none())
             .filter_map(|finding| finding.signature.clone())
             .collect()
     }
@@ -194,6 +207,9 @@ impl Attribution {
                     .get(&run)
                     .map_or_else(String::new, |read| format!(" (attempt {})", read.attempt));
                 let _ = writeln!(text, "  Job: {}{attempt}", job_url(repository, run, job));
+            }
+            if let Some(outage) = &finding.outage {
+                let _ = writeln!(text, "  Service: {outage}");
             }
             let _ = writeln!(text, "  Change: {}", finding.scope);
             let _ = writeln!(text, "  Other work: {}", finding.history);
@@ -411,6 +427,7 @@ async fn compare(
                 history,
                 base,
                 compared: listed == Compared::InFull,
+                outage: failure.outage.clone(),
             });
         }
     }
@@ -691,6 +708,7 @@ async fn shared(
         let failure = JobFailure {
             signature: peer.signature.clone(),
             files: peer.files.clone(),
+            outage: None,
         };
         if matches!(
             relate(&change, &peer.job_name, &failure),

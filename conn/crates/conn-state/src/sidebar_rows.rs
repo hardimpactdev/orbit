@@ -299,6 +299,7 @@ impl OpenTimelineFacts {
     /// What `timeline` says about its thread.
     #[must_use]
     pub fn of(timeline: &ThreadState) -> Self {
+        crate::visits::entries(timeline.entries.len());
         Self {
             synchronized: timeline.synchronized,
             working: timeline.working,

@@ -798,6 +798,13 @@ async fn a_reviewed_fix_updates_the_same_pr_despite_the_prior_ci_hold_and_never_
                 .pull_request;
             assert_eq!(updated.number, 61);
             assert_eq!(updated.commit.as_str(), MOVED);
+            {
+                let gh = github.lock().unwrap();
+                assert_eq!(
+                    (&gh.pulls[&61]["title"], &gh.pulls[&61]["body"]),
+                    (&json!("Ready"), &json!("Reviewed"))
+                );
+            }
             assert_eq!(github.lock().unwrap().ci_reads, reads);
             publication(task, updated.number, updated.commit.as_str()).await;
             denied(

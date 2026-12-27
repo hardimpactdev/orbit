@@ -533,6 +533,11 @@ pub(super) fn changed(github: &GitHub, number: u64) -> Vec<Value> {
 
 /// `GET /git/commits/{sha}` for the tested merges.
 pub(super) async fn commit(State(github): State<MockGitHub>, Path(sha): Path<String>) -> Response {
+    if let Some(parents) = github.lock().unwrap().parents.get(sha.as_str()) {
+        let parents: Vec<_> = parents.iter().map(|sha| json!({"sha": sha})).collect();
+        return Json(json!({"sha": sha, "tree": {"sha": TREE}, "parents": parents}))
+            .into_response();
+    }
     let head = match sha.as_str() {
         MERGE => head(&github.lock().unwrap()),
         PEER_MERGE => PEER_HEAD.to_owned(),

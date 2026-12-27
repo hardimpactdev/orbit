@@ -124,6 +124,7 @@ async fn failed_job(client: &ActionsClient, workflow: i64, job: &Job) -> Result<
             .map(|failure| JobFailure {
                 signature: signature(workflow, job, failure.suite, failure.identity),
                 files: failure.files,
+                outage: failure.outage,
             })
             .collect(),
     })

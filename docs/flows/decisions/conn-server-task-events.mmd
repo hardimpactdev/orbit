@@ -20,6 +20,12 @@ sequenceDiagram
   GW->>Agent: Send task:turn<br/>plain request · not an Operation
   %%> What it does:
   %%> - `task:turn` is a plain Hub-internal request, never a Hub Operation (`tasks.copy_turn`, turn locks, settling, and `copy_turn_unended` holds are dropped)
+  %%> - carries the Hub's current receipt skill and `orbit-receipt` helper, so a task instance made before a receipt change validates receipts as the Hub does
+  Agent->>Conn: Refresh ~/.orbit receipt files<br/>only those whose bytes, mode or owner differ
+  %%> What it does:
+  %%> - accepts only plain relative paths under `.orbit/` and refuses a link in their place; any other path fails the turn before the guest is touched
+  %%> - replaces each changed file atomically, writes nothing when all are current, and never restarts Conn Server
+  %%> - a failed refresh fails the turn with `tasks.receipt_files_failed` before the prompt reaches Conn Server
   Agent->>Conn: Deliver prompt<br/>role thread
   Conn-->>Agent: Thread ID<br/>at once
   Agent-->>GW: Thread ID returned<br/>agent recorded

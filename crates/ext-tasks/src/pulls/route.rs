@@ -30,11 +30,14 @@ const RETRY: &str = "tasks.ci_retry";
 const NOTE: &str = "Hosted CI needs a person";
 /// How it starts while Orbit ends the wait by itself.
 const WAITS: &str = "Hosted CI waits for a repair";
-/// What the attention about a repeated failure says first.
+/// What the attention about a repeated failure says first. Nothing decides by this text: the hold does.
 const REPEATED: &str = "a failure this change did not cause came back after its one rerun. The pull request stays held until the repair is on the default branch and in this pull request, whatever its checks show.";
 /// The longest note.
 const MAX_NOTE_BYTES: usize = 6000;
 const OUTAGE_AGAIN: &str = "GitHub or its runner stopped the checks again after this head's one rerun. Run them again on GitHub once the outage is over.";
+const SERVICE_DOWN: &str = "an external service failed these tests again after this head's one rerun, as their own output shows. Orbit opens no repair for it. Check that service, and run the checks again on GitHub once it answers.";
+const UNDECIDED: &str = "Orbit cannot tell whether this change caused a failed check. Run it again on GitHub, or use task:start to give the failure to this task.";
+const SPENT: &str = "this head already used its one automatic rerun, and other checks fail now. Run them again on GitHub, or use task:start to give the failure to this task.";
 const NOT_FINISHED: &str = "the one rerun of a failure this change did not cause has not finished. Look at the run on GitHub.";
 const NOT_GREEN: &str = "tasks.pr_merge.ci_not_green";
 
@@ -54,9 +57,10 @@ pub(crate) fn waits_for_repair(group: &Row) -> bool {
     asked(group) && says(group, WAITS)
 }
 
-/// Whether the task's attention is about a repeated failure, not about another one Orbit could not decide.
-pub(super) fn about_repeat(group: &Row) -> bool {
-    asked(group) && says(group, REPEATED)
+/// Whether the task's attention offers another failure to its implementer. Any other wording, also of an earlier version,
+/// leaves a held pull request to the repair of its failure.
+pub(super) fn offers_failure(group: &Row) -> bool {
+    asked(group) && (says(group, UNDECIDED) || says(group, SPENT))
 }
 
 fn says(group: &Row, text: &str) -> bool {
@@ -162,7 +166,7 @@ impl<'a> Target<'a> {
     /// Takes the head out of GitHub's merge queue before its red CI holds the pull request, waits for a rerun, goes to a
     /// person or is given to the task. When GitHub refuses, or shows another head than the published one, nothing is
     /// recorded and a later read tries again. A managed draft is in no queue.
-    async fn leave_queue(&self) -> HostResult<()> {
+    pub(super) async fn leave_queue(&self) -> HostResult<()> {
         let pull = self.repository.pull(self.number).await?;
         if pull.state != "open" || pull.merged || pull.head.sha != self.head.as_str() {
             return Err(Refusal::conflict(
@@ -236,6 +240,9 @@ pub(super) async fn refresh(
     // A claim is written and answered under this lock, so one still open here has lost its answer.
     let _lock = host.lock(TASKS, &target.task.to_string()).await?;
     let held = ownership::secure(host, &target).await?;
+    if held.moved {
+        return Ok(());
+    }
     let group = tasks::find(target.task).await?;
     let row = retry::read(target.pull(), target.head).await?;
     let earlier = group
@@ -245,7 +252,7 @@ pub(super) async fn refresh(
         .is_some_and(|message| !message.contains(target.head.as_str()));
     if ci.green {
         retry::settle(target.pull(), target.head.as_str(), State::Cleared).await?;
-    } else if ci.settled() {
+    } else if ci.settled() && held.published {
         if asked(&group) && (earlier || (held.is_empty() && waits_for_repair(&group))) {
             withdraw_question(target.task).await?;
         }
@@ -316,6 +323,9 @@ pub(super) async fn route(
         return Ok(Route::Wait);
     }
     let held = ownership::secure(host, &target).await?;
+    if held.moved {
+        return Ok(Route::Wait);
+    }
     let (repeated, rest): (Vec<_>, Vec<_>) = attribution
         .findings
         .into_iter()
@@ -374,11 +384,16 @@ async fn settle(
         target.ask_if_unanswered(row, Seen::Running).await?;
         return Ok(false);
     }
+    // What the same test's own output blames on an external service in both attempts is no failure of the repository. One
+    // attempt alone does not say that the other failed for the same reason.
     let repeated: Vec<FailureSignature> = attribution
         .findings
         .iter()
-        .filter_map(|finding| finding.signature.clone())
-        .filter(|signature| row.signatures.contains(signature))
+        .filter_map(|finding| Some((finding.signature.clone()?, finding.outage.is_some())))
+        .filter(|(signature, outage)| {
+            row.signatures.contains(signature) && !(*outage && row.outages.contains(signature))
+        })
+        .map(|(signature, _)| signature)
         .collect();
     if !repeated.is_empty() {
         let mut again = Attribution {
@@ -526,9 +541,7 @@ pub(super) async fn rerun(
     let spent = row.is_some();
     let attempts: Vec<_> = attribution.attempts.values().collect();
     let refused = if attribution.any(Whose::Uncertain) {
-        Some(
-            "Orbit cannot tell whether this change caused a failed check. Run it again on GitHub, or use task:start to give the failure to this task.",
-        )
+        Some(UNDECIDED)
     } else if spent
         && attribution
             .findings
@@ -536,10 +549,10 @@ pub(super) async fn rerun(
             .all(|finding| finding.whose == Whose::Infrastructure)
     {
         Some(OUTAGE_AGAIN)
+    } else if spent && attribution.only_outages() {
+        Some(SERVICE_DOWN)
     } else if spent {
-        Some(
-            "this head already used its one automatic rerun, and other checks fail now. Run them again on GitHub, or use task:start to give the failure to this task.",
-        )
+        Some(SPENT)
     } else if attempts.len() != 1 {
         Some(
             "failures this change did not cause are in several workflow runs. Run them again on GitHub.",
@@ -579,6 +592,12 @@ pub(super) async fn rerun(
         .iter()
         .filter_map(|finding| finding.signature.clone())
         .collect();
+    let outages: Vec<_> = attribution
+        .findings
+        .iter()
+        .filter(|finding| finding.outage.is_some())
+        .filter_map(|finding| finding.signature.clone())
+        .collect();
     let Some(repository_id) = red.repository_id else {
         return Ok(());
     };
@@ -587,7 +606,7 @@ pub(super) async fn rerun(
         red.task,
         red.head,
         (attempt.run, attempt.attempt),
-        &signatures,
+        (&signatures, &outages),
         &evidence,
     )
     .await?

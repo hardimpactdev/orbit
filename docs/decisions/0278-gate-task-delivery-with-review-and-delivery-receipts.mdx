@@ -14,7 +14,7 @@ Principle: [Deterministic first](/mission#principles), [Security fits the real t
 
 ## Builds on
 
-- **ADR 0223 (Run one gate from handoff to merge):** keeps the single Gateway-run local handoff check (`tasks.check`) before review and CI on the pull request as the integration gate, and keeps the rule that Orbit never trusts an agent's self-reported check alone. Differs in that the implementer triggers the gate by writing a JSON delivery receipt inside `.git` that `orbit-agent` relays once Conn reports the agent's work settled, rather than posting to a Gateway handoff endpoint.
+- **ADR 0223 (Run one gate from handoff to merge):** keeps the single Gateway-run local handoff check (`tasks.check`) before review and CI on the pull request as the integration gate, and keeps the rule that Orbit never trusts an agent's self-reported check alone. Differs in that the implementer triggers the gate by writing a JSON delivery receipt inside `.git` that `orbit-agent` relays once Conn reports the agent's work settled, rather than posting to a Gateway handoff endpoint. Amends its repair rule for objective commands: the three consecutive repairs are for a failed Project check only, and a failed objective command gets the one correction its handoff shares with receipt and worktree defects. Neither budget spends or resets the other. A delivery refused because its commit cannot have changed still counts with the Project repairs.
 - **ADR 0257 (Open a task copy's pull request by mode, and never merge it):** keeps opening a ready-for-review pull request from the reviewer's title and body by publish mode and keeping Git tokens out of task instances. Differs in two ways: the reviewer puts the pull request title and body inside its JSON review receipt instead of calling `task-instance:pull-request` (so a task instance never calls the Gateway), and the permanent no-merge rule is replaced by a per-Project `auto_merge` setting (`on` or `off`) gated on an approved review receipt, green CI, and Orbit GitHub App authorship.
 - **ADR 0259 (Deliver a Project's agent instructions from its Documents):** keeps per-Project agent guidance separate from the repository, but moves Project instructions into a core Project field (alongside the repository's `AGENTS.md`) while the Tasks extension itself installs the receipt skill and `orbit-receipt` helper in the agent user's home directory outside the repository.
 - **ADR 0272 (Merge through a GitHub merge queue):** keeps merging through GitHub's merge queue (`tasks.pr_merge`, plus `tasks.dependency_merge` for ordered task-group pull requests) so the queue tests the exact commit that lands. Differs in that both merge kinds are Gateway-internal Operations with no public endpoint, and the merge right is Orbit's own approved review receipt on the exact head commit plus green CI—no GitHub approval review is posted or required.
@@ -58,11 +58,13 @@ A repository needs no knowledge of Orbit's task flow:
 - **What it contains:**
   - The candidate commit SHA (`candidate_commit`) for the delivered work.
   - The implementer's check results and verification summary.
+  - Nonblank evidence for every objective ID, each exactly once.
+  - Optional `assumptions`: the minor reversible choices the implementer made where the brief left them open. Only the reviewer's prompt and the pull request text show them.
 - **What the Gateway does on it:**
   1. Validates the JSON payload against the delivery receipt schema and records it in `task_handoffs`.
   2. Starts the Gateway-internal `tasks.check` Operation on the candidate commit. Orbit never trusts an implementer's self-reported check alone; `tasks.check` is the single local gate before review.
   3. If `tasks.check` passes, starts or continues the dedicated reviewer agent on that verified commit.
-  4. If `tasks.check` fails, returns the failure output to the implementer agent or marks the task `needs_attention` when check failure requires operator intervention.
+  4. If the Project check fails, returns the failure output to the implementer agent, at most three times in a row. If an objective command fails, sends the handoff's one correction. Marks the task `needs_attention` when that budget is spent.
 
 ### Review receipt
 
@@ -81,6 +83,8 @@ A repository needs no knowledge of Orbit's task flow:
 ### Missing or invalid receipts
 
 If the agent's work settles without a receipt file, or with a receipt that fails schema validation, the Gateway sends one nudge in the same thread asking the agent to write a valid receipt. If the nudge's work settles again without a valid receipt, the Gateway stops retrying and marks the task `needs_attention` (reason: missing receipt after nudge) so the operator can step in.
+
+The nudge is the one correction of the handoff. Uncommitted work, every receipt defect and a failed objective command share it, so it names all that is known to be wrong. The delivery's check, a Project repair, a restart and `task:start` keep it spent. A passed check or a new round allows the next one.
 
 ### Merge right and Orbit GitHub App boundary
 

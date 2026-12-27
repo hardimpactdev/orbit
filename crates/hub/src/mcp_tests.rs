@@ -865,6 +865,9 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         ("schedule-create", "node", "string"),
         ("schedule-create", "working_directory", "string"),
         ("schedule-create", "user", "string"),
+        ("project-schedule-create", "target_kind", "string"),
+        ("project-schedule-update", "enabled", "boolean"),
+        ("project-schedule-update", "concurrency", "string"),
         ("instance-websocket-add", "app", "string"),
         ("instance-clone", "node", "string"),
         ("firewall-rule-list", "node", "string"),
@@ -1117,6 +1120,16 @@ async fn project_schedule_and_dev_deploy_step_tools_omit_commands(app: Applicati
         ("project-schedule-list", json!({}), json!("daily")),
         (
             "project-schedule-show",
+            json!({"schedule": "daily"}),
+            json!("daily"),
+        ),
+        (
+            "project-schedule-disable",
+            json!({"schedule": "daily"}),
+            json!("daily"),
+        ),
+        (
+            "project-schedule-enable",
             json!({"schedule": "daily"}),
             json!("daily"),
         ),

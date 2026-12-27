@@ -258,11 +258,14 @@ pub(super) async fn hold(
                 }
                 _ => None,
             };
-            let details = job.and_then(|run| run.details_url.as_deref());
-            drafts.push((
+            let details = job
+                .and_then(|run| run.details_url.as_deref())
+                .map(str::to_owned);
+            drafts.push(Draft {
                 check,
-                draft(red.base_branch, &base_sha, check, details, log.as_deref()),
-            ));
+                details,
+                log,
+            });
         }
     }
     let groups = Groups;
@@ -303,6 +306,16 @@ pub(super) async fn hold(
                     .await?
                 };
                 repairs.push((check.to_owned(), task));
+                // The failures of this check that have a repair of their own.
+                if let Some(found) = attribution {
+                    for signature in found.signatures(check) {
+                        if let Some(other) = ownership::owner_of(project, &signature).await?
+                            && !repairs.contains(&(check.to_owned(), other))
+                        {
+                            repairs.push((check.to_owned(), other));
+                        }
+                    }
+                }
             }
             Ok(opened)
         }),
@@ -367,9 +380,17 @@ async fn resolve(project: i64, branch: &str, check: &str, sha: &str) -> HostResu
     Ok(())
 }
 
-/// Opens the repair of `check` from its draft, for the failures `signatures` when they are known: an active repair of
-/// exactly those repeated failures ([`ownership`]) goes on with it, and anything else gets a new task. Called in the
-/// transaction that found no active repair.
+/// What a repair of `check` is written from, read before its transaction.
+struct Draft<'a> {
+    check: &'a str,
+    details: Option<String>,
+    log: Option<String>,
+}
+
+/// Opens the repair of `check`, for the failures `signatures` when they are known. A failure that a task repairs already
+/// ([`ownership`]) stays with that task: the new one gets only the others, and there is none when each has its own. The
+/// row keeps only the failures of the task it names, so no two tasks repair the same one. Called in the transaction that
+/// found no active repair.
 async fn open(
     groups: &dyn TaskGroups,
     project: i64,
@@ -377,23 +398,45 @@ async fn open(
     sha: &str,
     check: &str,
     signatures: Option<Vec<FailureSignature>>,
-    drafts: &mut Vec<(&str, ReadyTaskGroup)>,
+    drafts: &mut Vec<Draft<'_>>,
 ) -> HostResult<i64> {
-    let Some(index) = drafts.iter().position(|(name, _)| *name == check) else {
+    let Some(index) = drafts.iter().position(|draft| draft.check == check) else {
         // A repair of this check finished after this read drafted the others.
         return Err(Refusal::conflict(
             "tasks.main_repair.changed",
             "The base branch's repairs changed. A later read retries.",
         ));
     };
-    let (_, draft) = drafts.swap_remove(index);
-    let owner = match &signatures {
-        Some(found) => ownership::active_owner(project, found).await?,
-        None => None,
-    };
-    let task = match owner {
-        Some(task) => task,
-        None => groups.create_ready(project, draft).await?,
+    let read = drafts.swap_remove(index);
+    let mut taken = Vec::new();
+    let mut free = Vec::new();
+    for signature in signatures.iter().flatten() {
+        match ownership::owner_of(project, signature).await? {
+            Some(task) => taken.push((signature.clone(), task)),
+            None => free.push(signature.clone()),
+        }
+    }
+    let (task, signatures) = match taken.first() {
+        Some(&(_, owner)) if free.is_empty() => {
+            let of_owner = taken.iter().filter(|(_, task)| *task == owner);
+            (
+                owner,
+                Some(of_owner.map(|(found, _)| found.clone()).collect()),
+            )
+        }
+        _ => {
+            let only = (!taken.is_empty()).then_some((&free[..], &taken[..]));
+            let draft = draft(
+                branch,
+                sha,
+                check,
+                (read.details.as_deref(), read.log.as_deref()),
+                only,
+            );
+            let task = groups.create_ready(project, draft).await?;
+            ownership::hand_over(project, &free, task).await?;
+            (task, signatures.map(|_| free))
+        }
     };
     let signatures = signatures
         .map(|found| serde_json::to_string(&found))
@@ -480,12 +523,16 @@ async fn active(project: i64, branch: &str, check: &str) -> HostResult<Option<i6
     .map_err(database_error)
 }
 
+/// `only` splits a check whose other failures have repairs already: the failures of this repair, and the others with
+/// their tasks.
+type Split<'a> = Option<(&'a [FailureSignature], &'a [(FailureSignature, i64)])>;
+
 fn draft(
     branch: &str,
     sha: &str,
     check: &str,
-    details: Option<&str>,
-    log: Option<&str>,
+    read: (Option<&str>, Option<&str>),
+    only: Split<'_>,
 ) -> ReadyTaskGroup {
     // Bound the inputs before formatting so even a long name cannot cut off Proof.
     let check = crate::receipt::clip(check, 256);
@@ -495,8 +542,12 @@ fn draft(
             .chars()
             .take(MAX_TITLE_CHARS)
             .collect(),
-        brief: repair_brief(&branch, sha, &check, details, log),
-        review: "Confirm the change makes the named check pass on the base branch and the Project checks pass.",
+        brief: repair_brief(&branch, sha, &check, read, only),
+        review: if only.is_some() {
+            "Confirm the change removes the failures the brief names from the base branch and the Project checks pass. The other failures of the check have their own repair tasks."
+        } else {
+            "Confirm the change makes the named check pass on the base branch and the Project checks pass."
+        },
         items: Vec::new(),
     }
 }
@@ -505,9 +556,12 @@ fn repair_brief(
     branch: &str,
     sha: &str,
     check: &str,
-    details: Option<&str>,
-    log: Option<&str>,
+    (details, log): (Option<&str>, Option<&str>),
+    only: Split<'_>,
 ) -> String {
+    const SHOWN: usize = 8;
+    let named =
+        |failure: &FailureSignature| format!("{:?}", crate::receipt::clip(&failure.name(), 256));
     let mut problem = format!("- Check {check:?} is red on branch {branch:?} at commit {sha}.\n");
     if let Some(details) = details {
         let _ = writeln!(
@@ -516,10 +570,34 @@ fn repair_brief(
             crate::receipt::clip(details, 1024)
         );
     }
+    let (outcome, limit) = match only {
+        None => (
+            format!("Check {check:?} passes on {branch:?}."),
+            format!("Limit the change to what makes the check pass on {branch:?}."),
+        ),
+        Some((failures, others)) => {
+            let list: Vec<_> = failures.iter().take(SHOWN).map(named).collect();
+            let elsewhere: Vec<_> = others
+                .iter()
+                .take(SHOWN)
+                .map(|(failure, task)| format!("{} (task {task})", named(failure)))
+                .collect();
+            (
+                format!(
+                    "These failures of check {check:?} are gone from {branch:?}: {}.",
+                    list.join(", ")
+                ),
+                format!(
+                    "Limit the change to those failures. Other tasks repair the rest of the check, so leave these alone: {}.",
+                    elsewhere.join(", ")
+                ),
+            )
+        }
+    };
     let mut brief = format!(
         "## Problem\n{problem}- Task pull requests red only on checks red on {branch:?} wait for this repair instead of each repairing it.\n\n\
-         ## Expected outcome\n- Check {check:?} passes on {branch:?}.\n\n\
-         ## Guardrails\n- Limit the change to what makes the check pass on {branch:?}.\n\n\
+         ## Expected outcome\n- {outcome}\n\n\
+         ## Guardrails\n- {limit}\n\n\
          ## Proof\n- Explain how the change addresses the failure in {check:?}."
     );
     if let Some(log) = log {
@@ -767,7 +845,7 @@ mod tests {
 
     #[test]
     fn shared_repairs_and_releases_leave_standing_rules_to_dispatch() {
-        let repair = draft("main", "abc", "lint", None, None);
+        let repair = draft("main", "abc", "lint", (None, None), None);
         let released = release("main", "abc", &["lint"], &[Base::Green]);
         assert!(
             repair
@@ -882,7 +960,7 @@ mod tests {
             "🪐\n".repeat(800)
         ));
         for name in ["lint", oversized.as_str()] {
-            let repair = draft("main", &sha, name, Some(&oversized), Some(&log));
+            let repair = draft("main", &sha, name, (Some(&oversized), Some(&log)), None);
             assert!(repair.brief.contains("| error: broken lint"));
             assert!(
                 repair

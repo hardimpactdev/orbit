@@ -568,6 +568,18 @@ pub(crate) async fn pushed(
     plan(host, &group, step).await
 }
 
+/// Whether the approval was compared with `head` and could not move to it.
+pub(crate) async fn refused(task: i64, head: &Commit) -> HostResult<bool> {
+    Ok(sql("SELECT EXISTS (SELECT 1 FROM task_approval_carries
+             WHERE task_id = ?1 AND candidate_head = ?2 AND refusal IS NOT NULL)")?
+    .bind(task)
+    .bind(head.as_str())
+    .scalar::<bool>()
+    .await
+    .map_err(crate::database_error)?
+    .unwrap_or(false))
+}
+
 /// Whether the approval would be compared with a head pushed to pull request `number` now, so Orbit may update the branch
 /// itself. An unreviewed or working task would not follow it.
 pub(crate) async fn follows_push(host: &dyn Host, task: i64, number: u64) -> HostResult<bool> {

@@ -430,7 +430,7 @@ pub fn push_node_file(
     ensure_file(&Local::default(), path, owner, &content, after(300)).map(drop)
 }
 
-fn file_owner(uid: u32, gid: u32, mode: &str) -> Result<FileOwner, String> {
+pub(super) fn file_owner(uid: u32, gid: u32, mode: &str) -> Result<FileOwner, String> {
     let mode = u32::from_str_radix(mode, 8)
         .ok()
         .filter(|bits| mode.len() <= 4 && *bits <= 0o7777)

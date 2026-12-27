@@ -29,7 +29,7 @@ sequenceDiagram
   %%> - candidate exists (`404 not_found`) and is an `active` development Instance of a web-serving Project (`409 instance.candidate_unavailable`), and no other Operation holds it (`409 instance.lifecycle_busy`); while the clone runs, it holds the candidate against other Operations
   %%> - target node exists (`422`) with active `app-prod` role (`409 instance.host_unavailable`), the Project has no production Instance on it (`409 instance.production_exists`), `name` (`409 instance.exists`) and `domain` (`409 route.domain_conflict`) are free
   %%> Records:
-  %%> - encrypted production `.env` (`APP_NAME`, `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL`, and a new `APP_KEY` for Laravel apps) and any Project schedules that name `production` (timers disabled until the first release)
+  %%> - encrypted production `.env` (`APP_NAME`, `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL`, and a new `APP_KEY` for Laravel apps) and any enabled Project schedules that name `production` (timers disabled until the first release)
   alt valid request
     G->>D: Save Instance, Route, and Operation<br/>kind: production · status: creating · instance.clone
     %%> What it does:

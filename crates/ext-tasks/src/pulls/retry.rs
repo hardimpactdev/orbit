@@ -47,6 +47,8 @@ pub(super) struct Retry {
     pub evidence: String,
     /// The evidence of the attempt that repeated the failure.
     pub repeat_evidence: Option<String>,
+    /// The claimed failures whose own output showed an external service failing.
+    pub outages: Vec<FailureSignature>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -90,10 +92,10 @@ fn sql(text: &'static str) -> HostResult<Query<'static>> {
 }
 
 const OF_HEAD: &str =
-    "SELECT head_sha, run_id, attempt, state, signatures, evidence, repeat_evidence, updated_at
+    "SELECT head_sha, run_id, attempt, state, signatures, evidence, repeat_evidence, updated_at, outages
      FROM task_ci_retries WHERE project_id = ?1 AND pull_request = ?2 AND head_sha = ?3";
 const HELD: &str =
-    "SELECT head_sha, run_id, attempt, state, COALESCE(repeated, signatures), evidence, repeat_evidence, updated_at
+    "SELECT head_sha, run_id, attempt, state, COALESCE(repeated, signatures), evidence, repeat_evidence, updated_at, outages
      FROM task_ci_retries WHERE project_id = ?1 AND pull_request = ?2 AND state = 'held'
      ORDER BY updated_at DESC, head_sha";
 
@@ -115,6 +117,10 @@ fn from_row(row: &Row) -> HostResult<Retry> {
         evidence: text(5)?,
         repeat_evidence: row.try_get(6).map_err(error)?,
         updated_at: crate::store::parse_time(&text(7)?).map_err(|_| invalid())?,
+        outages: match row.try_get::<Option<String>>(8).map_err(error)? {
+            Some(text) => serde_json::from_str(&text).map_err(|_| invalid())?,
+            None => Vec::new(),
+        },
     })
 }
 
@@ -186,15 +192,15 @@ pub(super) async fn claim(
     task: i64,
     head: &Commit,
     run: (u64, u32),
-    signatures: &[FailureSignature],
+    (signatures, outages): (&[FailureSignature], &[FailureSignature]),
     evidence: &str,
 ) -> HostResult<bool> {
     let now = ts(Utc::now());
     Ok(sql(
         "INSERT OR IGNORE INTO task_ci_retries
             (project_id, pull_request, head_sha, task_id, run_id, attempt, state, signatures, evidence,
-             claimed_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'claimed', ?7, ?8, ?9, ?9)",
+             claimed_at, updated_at, outages)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'claimed', ?7, ?8, ?9, ?9, ?10)",
     )?
     .bind(pull.project)
     .bind(id(pull.number)?)
@@ -205,6 +211,7 @@ pub(super) async fn claim(
     .bind(serde_json::to_string(signatures).map_err(|_| invalid())?)
     .bind(evidence)
     .bind(now)
+    .bind(serde_json::to_string(outages).map_err(|_| invalid())?)
     .update()
     .await
     .map_err(error)?

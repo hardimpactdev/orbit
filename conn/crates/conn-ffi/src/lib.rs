@@ -162,10 +162,10 @@ pub use crate::theme::{
 pub use crate::types::{
     FfiApprovalDecision, FfiAttachment, FfiConnectionStatus, FfiCredential, FfiError,
     FfiItemStatus, FfiOrbitErrorReason, FfiProject, FfiSavedSession, FfiSecretRequestStatus,
-    FfiSendMode, FfiShellSnapshot, FfiThreadActivity, FfiThreadSnapshot, FfiThreadSummary,
-    FfiTimelineEntry, FfiTurnAgent, FfiTurnAgents, FfiTurnCheckpointFile, FfiTurnItemStatus,
-    FfiUserInputAnswer, FfiUserInputAnswerValue, FfiUserInputOption, FfiUserInputQuestion,
-    FfiUserInputSubmission, FfiWorkGroupTiming,
+    FfiSendMode, FfiShellSnapshot, FfiThreadActivity, FfiThreadAppend, FfiThreadSnapshot,
+    FfiThreadSummary, FfiTimelineEntry, FfiTurnAgent, FfiTurnAgents, FfiTurnCheckpointFile,
+    FfiTurnItemStatus, FfiUserInputAnswer, FfiUserInputAnswerValue, FfiUserInputOption,
+    FfiUserInputQuestion, FfiUserInputSubmission, FfiWorkGroupTiming,
 };
 
 const _: () = {

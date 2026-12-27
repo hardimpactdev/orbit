@@ -1348,6 +1348,71 @@ async fn failed_job_signature_is_attempt_bound() {
     }
 }
 
+/// Only a named public host that answered a server error or did not resolve is an outage, and only of the test whose own
+/// output shows it. A bare network word, a local or reserved address and a test that expects an error prove nothing.
+#[test]
+fn a_service_outage_belongs_to_the_test_whose_output_names_it() {
+    let outages = |log: &str| {
+        let read = failure_log::read(log);
+        assert!(read.complete, "{log}");
+        read.found
+            .into_iter()
+            .map(|failure| failure.outage)
+            .collect::<Vec<_>>()
+    };
+    let one = |output: &str| {
+        let fail = "FAIL [   0.010s] probe tests::fetch\n";
+        outages(&format!(
+            "{fail}{output}\nSummary [   1.000s] 2 tests run: 1 passed, 1 failed, 0 skipped\n{fail}"
+        ))
+    };
+    for (output, wanted) in [
+        (
+            "HTTP status server error (503 Service Unavailable) for url (https://index.crates.io/config.json)",
+            Some("index.crates.io answered 503"),
+        ),
+        (
+            "curl: (22) The requested URL returned error: 502 https://registry.npmjs.org/x",
+            Some("registry.npmjs.org answered 502"),
+        ),
+        (
+            "curl: (6) Could not resolve host: ghcr.io",
+            Some("ghcr.io did not resolve"),
+        ),
+        ("Connection timed out", None),
+        ("503 Service Unavailable", None),
+        ("https://index.crates.io/config.json took 503 ms", None),
+        (
+            "HTTP status server error (503 Service Unavailable) for url (http://127.0.0.1:4000/x)",
+            None,
+        ),
+        (
+            "HTTP status server error (503 Service Unavailable) for url (https://api.github.test/x)",
+            None,
+        ),
+        (
+            "HTTP status server error (503 Service Unavailable) for url (https://api.example.com/x)",
+            None,
+        ),
+        (
+            "HTTP status client error (404 Not Found) for url (https://index.crates.io/x)",
+            None,
+        ),
+    ] {
+        assert_eq!(one(output), [wanted.map(str::to_owned)], "{output}");
+    }
+    // Two failed tests: the outage is the first one's alone.
+    let list = "FAIL [   0.010s] probe tests::fetch\n";
+    let both = format!(
+        "{list}status code: 503 from https://index.crates.io/x\nFAIL [   0.010s] probe tests::other\nassertion failed\n\
+         Summary [   1.000s] 2 tests run: 0 passed, 2 failed, 0 skipped\n{list}FAIL [   0.010s] probe tests::other\n"
+    );
+    assert_eq!(
+        outages(&both),
+        [Some("index.crates.io answered 503".to_owned()), None]
+    );
+}
+
 /// Each runner's own words give the package and test; a log that shows fewer failures than it counts is incomplete.
 #[test]
 fn failure_logs_name_the_package_and_test_of_every_runner() {

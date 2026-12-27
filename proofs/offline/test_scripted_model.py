@@ -602,6 +602,30 @@ class AgentShellTest(unittest.TestCase):
         self.assertEqual({key: value['candidate_commit'] for key, value in self.receipts().items()},
                          {SECOND: self.head()})
 
+    def test_a_failed_objective_is_fixed_only_by_its_correction(self):
+        rules = [{**rule, 'run': rule['run'].replace('/srv/workspace', str(self.repo))} for rule in rule_set('objective')]
+        task = '\n\nTask: Proof\nThe proof page lacks PROOF-OBJECTIVE.\n'
+
+        def call(text, handoff):
+            _, _, answer = model.decide({'tools': TOOLS, 'messages': [user(relayed(text, handoff=handoff))]}, rules)
+            return answer
+
+        first = call('Implement the requested work.' + task, FIRST)
+        self.assertEqual((first['rule'], self.wrapped(first['command'])), ('short', 0))
+        short = self.head()
+        self.assertNotIn('orbit-proof-marker-B', self.git('show', f'{short}:public/orbit-proof.html'))
+        correction = (f'The task check on {short} failed: the command of objective tests exited with code 1. Orbit sends '
+                      'one correction for a handoff, and this is it. Fix the failure.\n'
+                      '  - Objective tests: failed, exit code 1, 0.010 seconds.\n')
+        second = call(correction + task, SECOND)
+        self.assertEqual((second['rule'], self.wrapped(second['command'])), ('fix', 0))
+        self.assertEqual(self.git('rev-parse', 'HEAD~1'), short)
+        self.assertIn('orbit-proof-marker-B', self.git('show', 'HEAD:public/orbit-proof.html'))
+        receipts = self.receipts()
+        self.assertEqual({key: value['candidate_commit'] for key, value in receipts.items()},
+                         {FIRST: short, SECOND: self.head()})
+        self.assertEqual(receipts[SECOND]['assumptions'], ['Put marker B below marker A.'])
+
 
 class RepairReviewTest(unittest.TestCase):
     """A review rule with a `finding` drives a whole loop: a numbered blocker, then an outcome for each listed ID."""
@@ -688,7 +712,7 @@ class RuleProblemsTest(unittest.TestCase):
 
     def test_every_rule_set_of_a_proof_is_valid(self):
         sets = json.loads(RULE_SETS.read_text())
-        self.assertEqual(set(sets), {'event-path', 'finish', 'handoff', 'models', 'refused', 'forward'})
+        self.assertEqual(set(sets), {'event-path', 'finish', 'handoff', 'objective', 'models', 'refused', 'forward'})
         for name, rules in sets.items():
             self.assertEqual(model.rule_problems(rules), [], name)
 

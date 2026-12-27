@@ -237,8 +237,9 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         (None, None)
     };
     // An eviction names no check to compare with the base branch: its checks there are not read. Neither are those of a
-    // failure the task repairs.
-    let shared = if attribution.is_some() || matches!(red.checked, Checked::Evicted(_)) {
+    // failure the task repairs, nor those of a proven outage: no task repairs that, whatever the base branch shows.
+    let outage = elsewhere.as_ref().is_some_and(Attribution::only_outages);
+    let shared = if attribution.is_some() || outage || matches!(red.checked, Checked::Evicted(_)) {
         Shared::Own
     } else {
         repairs::hold(

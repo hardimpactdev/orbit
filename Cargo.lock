@@ -4281,6 +4281,7 @@ dependencies = [
  "orbit-http",
  "orbit-hub-core",
  "orbit-hub-operations",
+ "orbit-hub-schedules",
  "orbit-hub-test-support",
  "orbit-proto",
  "orbit-redact",

@@ -1151,6 +1151,7 @@ mod tests {
                         },
                     },
                     prompt: "Do it".into(),
+                    agent_home_files: Vec::new(),
                 },
             )
             .await
@@ -1207,6 +1208,7 @@ mod tests {
                 supersedes: Some("old".into()),
             },
             prompt: "Review".into(),
+            agent_home_files: Vec::new(),
         };
         let model = || TaskTurnModel {
             instance_id: "codex".into(),

@@ -201,22 +201,28 @@ fn sleep_instance(
 ) -> Result<Value, orbit_proto::ActionError> {
     let started = Instant::now();
     let mut timing = SleepTiming::default();
-    let result = sleep_inner(ctx, p, idle, &mut timing);
-    timed(&mut timing.owner, || {
-        crate::executor::roles::egress::owners::refresh(&ctx.roles)
+    let mut container = None;
+    let result = sleep_inner(ctx, p, idle, &mut timing, &mut container);
+    timed(&mut timing.owner, || match &container {
+        Some((project, name)) => {
+            crate::executor::roles::egress::owners::refresh_instance(&ctx.roles, project, name);
+        }
+        None => crate::executor::roles::egress::owners::refresh(&ctx.roles),
     });
     timing.log(p.instance_id, false, started);
     result
 }
 
+/// Sets `resolved` to the project and name of the container once it is known, whether or not the sleep then succeeds.
 fn sleep_inner(
     ctx: &Context,
     p: &SleepParams,
     idle: bool,
     timing: &mut SleepTiming,
+    resolved: &mut Option<(String, String)>,
 ) -> Result<Value, orbit_proto::ActionError> {
     if p.production {
-        return sleep_live(ctx, p.instance_id, timing);
+        return sleep_live(ctx, p.instance_id, timing, resolved);
     }
     let target = Instant::now();
     let agent_exempt = ctx.hibernation.never_sleep.contains(&p.instance_id);
@@ -264,6 +270,7 @@ fn sleep_inner(
         }
         let project = project_of(&ctx.roles, p.instance_id)?;
         let container = container_name(p.instance_id);
+        *resolved = Some((project.clone(), container.clone()));
         timing.target = target.elapsed().as_millis();
         if p.disable_autostart && !agent_exempt {
             let _ = timed(&mut timing.autostart, || {
@@ -292,9 +299,11 @@ fn sleep_live(
     ctx: &Context,
     instance_id: u64,
     timing: &mut SleepTiming,
+    resolved: &mut Option<(String, String)>,
 ) -> Result<Value, orbit_proto::ActionError> {
     let target = Instant::now();
     let live = super::live(ctx, instance_id)?.ok_or("instance has no live release")?;
+    *resolved = Some((live.project.clone(), live.name.clone()));
     let id = live_power_id(&live.name)?;
     let power = power(&ctx.roles)?;
     locked(power, id, || {
@@ -453,7 +462,7 @@ fn wake_live_with_ready(
         || resume_release(&ctx.roles, &live.name, probe, ready),
         || start_container(&live.project, &live.name, None),
     )?;
-    crate::executor::roles::egress::owners::refresh(&ctx.roles);
+    crate::executor::roles::egress::owners::refresh_instance(&ctx.roles, &live.project, &live.name);
     if let Some(cb) = on_ready {
         cb();
     }
@@ -1020,7 +1029,7 @@ fn wake_container_with_ready(
         );
         wake_ms = wake_start.elapsed().as_millis();
         let owners = Instant::now();
-        crate::executor::roles::egress::owners::refresh(&ctx.roles);
+        crate::executor::roles::egress::owners::refresh_instance(&ctx.roles, &project, &name);
         owner_ms = owners.elapsed().as_millis();
         let woke = woke.and_then(|(how, outcome)| {
             let env_start = Instant::now();

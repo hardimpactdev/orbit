@@ -20,7 +20,7 @@ use crate::orbit::{
 use crate::project_sync::FfiProjectIdentityStatus;
 use crate::types::{
     FfiConnectionStatus, FfiError, FfiOrbitErrorReason, FfiSavedSession, FfiShellSnapshot,
-    FfiThreadSnapshot,
+    FfiThreadAppend, FfiThreadSnapshot,
 };
 
 /// The cache directory's record of which server (identity) its contents belong to.
@@ -161,6 +161,8 @@ pub trait SessionListener: Send + Sync {
     fn on_save(&self, session: Option<FfiSavedSession>);
     fn on_shell_changed(&self, connection_id: u64);
     fn on_thread(&self, connection_id: u64, snapshot: FfiThreadSnapshot);
+    /// Text added to a streaming entry of the snapshot `append` names.
+    fn on_thread_append(&self, connection_id: u64, append: FfiThreadAppend);
     fn on_error(&self, message: String);
     fn on_providers_changed(&self);
     /// The thread's stream reported `thread.deleted` on this connection.
@@ -2095,6 +2097,12 @@ impl CoreListener for AttemptListener {
         }
     }
 
+    fn on_thread_append(&self, append: FfiThreadAppend) {
+        if let Some(s) = self.current() {
+            s.listener.on_thread_append(self.id, append);
+        }
+    }
+
     fn on_error(&self, message: String) {
         if let Some(s) = self.current() {
             s.listener.on_error(message);
@@ -3764,6 +3772,7 @@ mod tests {
             *self.shell_connection.lock().unwrap() = id;
             self.notify.notify_all();
         }
+        fn on_thread_append(&self, _: u64, _: FfiThreadAppend) {}
         fn on_thread(&self, _: u64, snapshot: FfiThreadSnapshot) {
             if let Some(tx) = &self.threads
                 && snapshot.synchronized

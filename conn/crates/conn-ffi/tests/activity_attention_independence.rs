@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use conn_ffi::{
     ConnCore, CoreListener, FfiConnectionStatus, FfiCredential, FfiSavedSession, FfiSendMode,
-    FfiShellSnapshot, FfiThreadSnapshot,
+    FfiShellSnapshot, FfiThreadAppend, FfiThreadSnapshot,
 };
 use conn_ws::{Exit, FromClient, FromServer, encode_server_frame};
 use futures::{SinkExt, StreamExt};
@@ -56,6 +56,7 @@ impl CoreListener for Listener {
         }
     }
     fn on_thread(&self, _: FfiThreadSnapshot) {}
+    fn on_thread_append(&self, _: FfiThreadAppend) {}
     fn on_error(&self, _: String) {}
     fn on_providers_changed(&self) {}
     fn on_thread_deleted(&self, _: String) {}

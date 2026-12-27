@@ -11,7 +11,7 @@ Operations start **only** through the HTTP API, the MCP server, or the Hub itsel
 
 Not every API call starts a background job:
 
-- **Synchronous (`200 OK` or `201 Created`).** Reads (`node:list`, `project:show`, `operation:show`, `process:logs`), Hub-only record mutations (`project:*`, `project:process:*`, `project:schedule:*`, `instance:setup-step:*`, `instance:teardown-step:*`, `instance:deploy-step:*`, `github:*`, `extension:*`), and unchanged attachment repeats finish inside the HTTP request.
+- **Synchronous (`200 OK` or `201 Created`).** Reads (`node:list`, `project:show`, `operation:show`, `process:logs`), Hub-only record mutations (`project:*`, `project:process:*`, `project:schedule:*` (enabling and disabling one also starts an Operation per timer), `instance:setup-step:*`, `instance:teardown-step:*`, `instance:deploy-step:*`, `github:*`, `extension:*`), and unchanged attachment repeats finish inside the HTTP request.
 - **Recorded synchronously (`202 Accepted`).** [Add a firewall rule](/api/firewall-rule/create) records `outcome: "rule_exists"` when the request repeats an Orbit-protected port.
 - **Asynchronous (`202 Accepted`).** A request that starts an Operation records it as `running` (or `queued` when waiting in Hub FIFO order behind earlier work on a target node), spawns its background job, and returns immediately with the Operation record. Cancellation returns the record of the existing Operation.
 

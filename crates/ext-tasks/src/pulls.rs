@@ -35,7 +35,8 @@ mod route;
 mod state;
 
 pub(crate) use ownership::{
-    elsewhere as repaired_elsewhere, note as repeat_note, restart as restart_repair,
+    BaseMerge, Start, claim_to_review, elsewhere as repaired_elsewhere, note as repeat_note,
+    restart as restart_repair, takes_base,
 };
 #[cfg(test)]
 pub(crate) use reactive::RECORDED;

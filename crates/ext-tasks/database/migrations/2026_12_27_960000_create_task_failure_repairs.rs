@@ -11,9 +11,14 @@ use laravel::db::Transaction;
 /// - `landed`: the default branch was seen to contain `merge_commit_sha`, the repair's merge.
 /// - `outside`: an independently reviewed delivery proved a cause outside the repository, kept in `evidence`.
 ///
+/// `adopted` marks a failure that another repair took over from a task that ended, or that nobody repaired: its merge
+/// counts only with a review that covered the added objective (`repair-<id>`).
+///
 /// `task_failure_waiters` links each affected task. A link ends (`released_at`) once the task's own published head
 /// contains the landed repair. `refreshed_head` is the head Orbit asked GitHub to update from the base branch, so nothing
 /// asks twice; without `refreshed_at` that head needs a person.
+///
+/// `task_ci_retries.outages` are the claimed failures whose own output showed an external service failing, as JSON.
 ///
 /// A hold from before these tables has no link. The next read of its pull request makes one.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
@@ -26,6 +31,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             state TEXT NOT NULL CHECK (state IN ('open', 'landed', 'outside')),
             merge_commit_sha TEXT,
             evidence TEXT,
+            adopted INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             settled_at TEXT
         )",
@@ -42,6 +48,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             released_at TEXT,
             PRIMARY KEY (repair_id, task_id)
         )",
+        "ALTER TABLE task_ci_retries ADD COLUMN outages TEXT",
         "CREATE INDEX task_failure_waiters_task ON task_failure_waiters (task_id) WHERE released_at IS NULL",
     ] {
         tx.query(statement).statement().await?;
