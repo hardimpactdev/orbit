@@ -155,3 +155,40 @@ async fn a_client_goes_on_after_the_bus_restarts() {
     hub.publish("orders", bytes("go")).await.unwrap();
     assert!(matches!(messages.next().await.unwrap(), Event::Item(_)));
 }
+
+/// A Hub that another one replaced can still be connected, and can still register: it gets no call and no notice for the Hub
+/// any more, not even while no other Hub is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_hub_is_asked_and_told_nothing() {
+    let fleet = Fleet::new();
+    let bus = fleet.bus(limits());
+    let first = fleet.connect(&Principal::Hub, all(&bus)).await;
+    sync(&first, &fleet.directory(1, &[node("a")])).await;
+    let a = fleet.connect(&node("a"), all(&bus)).await;
+    let answers = |name: &'static str| move |_| async move { Ok(bytes(name)) };
+    let ask = async || a.call("hub.state.a", bytes("?"), SOON).await;
+    let _old = first.serve_calls("hub.state.*", answers("first")).await;
+    let mut told = first.subscribe("hub.notice.>").await.unwrap();
+    assert_eq!(ask().await.unwrap(), bytes("first"));
+
+    let second = fleet.connect(&Principal::Hub, all(&bus)).await;
+    // Nobody serves it, rather than the Hub that was replaced.
+    assert_eq!(code_of(ask().await), code::NO_SERVICE);
+    let _new = second.serve_calls("hub.state.*", answers("second")).await;
+    // It registers again after the newer one.
+    let _late = first.serve_calls("hub.state.*", answers("first")).await;
+    assert_eq!(ask().await.unwrap(), bytes("second"));
+    let mut newer = second.subscribe("hub.notice.>").await.unwrap();
+    a.publish("hub.notice.a", bytes("changed")).await.unwrap();
+    let event = tokio::time::timeout(SOON, newer.next()).await;
+    assert!(matches!(event.unwrap(), Ok(Event::Item(_))));
+    // Both had the message by now, if the first one got any.
+    let nothing = tokio::time::timeout(Duration::from_millis(200), told.next()).await;
+    assert!(nothing.is_err(), "{nothing:?}");
+
+    second.close().await;
+    eventually("the newer Hub is gone", async || {
+        code_of(ask().await) == code::NO_SERVICE
+    })
+    .await;
+}

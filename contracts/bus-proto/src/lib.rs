@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod control;
 pub mod directory;
 pub mod endpoint;
+pub mod fleet;
 pub mod inspect;
 pub mod order;
 pub mod principal;

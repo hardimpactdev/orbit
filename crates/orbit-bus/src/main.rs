@@ -1,5 +1,6 @@
 //! `orbit-bus`: runs [`orbit_bus::Bus`]. `orbit-bus inspect <endpoint>` prints the state of the server that runs at that
 //! endpoint, such as `quic://10.6.0.1:4470`, as JSON.
+//! `orbit-bus --version` prints the build, which a node checks before it runs one.
 //!
 //! `ORBIT_BUS_CONFIG` names the private file with the [`orbit_bus::Config`]. `inspect` reads it too: it shows the server
 //! its own certificate.
@@ -14,8 +15,19 @@ use orbit_bus_client::link::Tuning;
 use orbit_bus_client::{Client, Credentials};
 use tokio::signal::unix::{SignalKind, signal};
 
+/// The build commit CI embeds (`ORBIT_BUS_BUILD_COMMIT`), else the package version.
+const VERSION: &str = match option_env!("ORBIT_BUS_BUILD_COMMIT") {
+    Some(commit) => commit,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments == ["--version"] {
+        writeln!(std::io::stdout(), "orbit-bus {VERSION}")?;
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -26,11 +38,10 @@ async fn main() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .context("ORBIT_BUS_CONFIG must name the server's config file")?;
     let config = orbit_bus::read_config(&path)?;
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => serve(config).await,
         ["inspect", endpoint] => inspect(config, endpoint).await,
-        _ => anyhow::bail!("usage: orbit-bus [inspect <endpoint>]"),
+        _ => anyhow::bail!("usage: orbit-bus [inspect <endpoint> | --version]"),
     }
 }
 

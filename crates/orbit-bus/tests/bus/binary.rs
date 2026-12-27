@@ -82,3 +82,17 @@ fn open_files(id: u32) -> Vec<String> {
     }
     written
 }
+
+/// A node asks a downloaded build for its version before it has a config for it.
+#[test]
+fn the_program_tells_its_version_without_a_config() {
+    let mut program = Command::new(env!("CARGO_BIN_EXE_orbit-bus"));
+    let told = program
+        .arg("--version")
+        .env_remove("ORBIT_BUS_CONFIG")
+        .output()
+        .unwrap();
+    assert!(told.status.success(), "{told:?}");
+    let commit = option_env!("ORBIT_BUS_BUILD_COMMIT").unwrap_or(env!("CARGO_PKG_VERSION"));
+    assert_eq!(told.stdout, format!("orbit-bus {commit}\n").as_bytes());
+}

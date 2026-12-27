@@ -93,6 +93,8 @@ impl Drop for Grant {
 pub(crate) struct Subscription {
     id: u64,
     pattern: String,
+    /// The Hub connection that reads it; none for everybody else.
+    hub: Option<Id>,
     usage: Arc<Usage>,
     queue: Mutex<Queue>,
     pub(crate) arrived: Notify,
@@ -558,6 +560,7 @@ impl Broker {
         let subscription = Arc::new(Subscription {
             id: self.number(),
             pattern: pattern.to_owned(),
+            hub: (session.principal == Principal::Hub).then_some(session.id),
             usage: Arc::clone(&session.usage),
             queue: Mutex::default(),
             arrived: Notify::new(),
@@ -576,17 +579,23 @@ impl Broker {
         });
     }
 
-    /// Queues a message for every subscriber. A subscriber that is too slow for it misses it; nobody waits.
+    /// Queues a message for every subscriber. A subscriber that is too slow for it misses it; nobody waits. A Hub that
+    /// another one replaced gets nothing any more.
     pub(crate) fn publish(
         &self,
         from: &Principal,
         subject: &str,
         payload: Bytes,
     ) -> Result<(), Refusal> {
-        Self::check(&self.state(), from, Right::Publish, subject)?;
+        let newest_hub = {
+            let state = self.state();
+            Self::check(&state, from, Right::Publish, subject)?;
+            state.newest_hub
+        };
         let all = Arc::clone(&self.subscriptions.borrow());
         let mut matching = all
             .iter()
+            .filter(|subscription| subscription.hub.is_none() || subscription.hub == newest_hub)
             .filter(|subscription| subject::covers(&subscription.pattern, subject))
             .peekable();
         if matching.peek().is_none() {
@@ -642,7 +651,8 @@ impl Broker {
         self.state().services.remove(&id);
     }
 
-    /// The newest connection that serves `subject` and still may.
+    /// The newest connection that serves `subject` and still may. Of the Hub's only its newest connection serves: one that
+    /// was replaced would answer from what it knew before, whenever it registered.
     pub(crate) fn service(
         self: &Arc<Self>,
         subject: &str,
@@ -651,6 +661,8 @@ impl Broker {
         let mut state = self.state();
         let serves = |service: &&Service| {
             service.kind == kind
+                && (service.session.principal != Principal::Hub
+                    || state.newest_hub == Some(service.session.id))
                 && subject::covers(&service.pattern, subject)
                 && state.may(&service.session.principal, Right::Subscribe, subject)
         };
