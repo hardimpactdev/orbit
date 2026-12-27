@@ -167,10 +167,6 @@ REQUIRED = (
     ("dev.hardimpact.orbit.agent", "crates/agent-tools/src/agent_install/launchd.rs",
      'DEFAULT_UNIT: &str = "dev.hardimpact.orbit.agent"'),
     ("/nodes/{node}/agent", "docs/openapi.json", '"/api/v1/nodes/{node}/agent": {'),
-    # The subject is built from two parts: the default prefix, which a Hub and its agents use unless told otherwise, and
-    # the formatter.
-    ("orbit.agent.", "crates/proto/src/lib.rs", 'DEFAULT_SUBJECT_PREFIX: &str = "orbit";'),
-    ("orbit.agent.", "crates/proto/src/lib.rs", 'format!("{prefix}.agent.{node}.orders")'),
     ("ORBIT_AGENT_", "crates/agent/src/main.rs", 'var("ORBIT_AGENT_UNIT"'),
     ("conn-server", "conn/apps/server/crates/conn-server/Cargo.toml", 'name = "conn-server"'),
     ("dev.hardimpact.conn", "crates/proto/src/macos_signing.rs", 'identifier: "dev.hardimpact.conn"'),

@@ -21,7 +21,7 @@ or worded per run: Orbit checks their form and compares every other field and ke
 
 ## Message bus
 
-[bus-proto](bus-proto/src/lib.rs) defines the frames of Orbit's message bus, over QUIC: notices, calls, live logs, presence, the directory of who may do what, and the tickets that let people's apps in. Only the Hub and the bus server build its `authority` feature, which signs and checks. [bus-client](bus-client/src/lib.rs) is the client with its TLS rules, and the connection code the server shares. No message is kept anywhere: a client that was away reads the current state from whoever owns it. The server is [`crates/orbit-bus`](../crates/orbit-bus/src/lib.rs). Nothing connects to it yet: the Hub, the agents and Conn still use NATS.
+[bus-proto](bus-proto/src/lib.rs) defines the frames of Orbit's message bus, over QUIC: notices, calls, live logs, presence, the directory of who may do what, and the tickets that let people's apps in. Only the Hub and the bus server build its `authority` feature, which signs and checks. [bus-client](bus-client/src/lib.rs) is the client with its TLS rules, and the connection code the server shares. No message is kept anywhere: a client that was away reads the current state from whoever owns it. The server is [`crates/orbit-bus`](../crates/orbit-bus/src/lib.rs). The Hub, every Orbit Agent and Conn connect to it.
 
 ## Retired names
 
@@ -373,7 +373,6 @@ Wire contracts that more than one project in this monorepo builds against. Each 
 
 | Crate | Wire | Used by |
 | --- | --- | --- |
-| `target-notices` (`orbit-target-notices`) | A managed Conn target's `TARGET_NOTICES` over Orbit NATS | None since 2D-3 removed conn-server's managed mode |
 | `hub-shared-operations` (`orbit-hub-shared-operations`) | The Hub's `conn-environment-session`, `operation-show`, `instance-wake` and `conn-me`: definitions and wire types | Orbit's Hub, and `conn-hub-api` (and through it `conn-orbit` and `conn-server`) |
 | `hub-operations` (`orbit-hub-operations`) | The Hub's `instance-resolve`, `project-destination-resolve`, `remote-control-token` and `remote-control-node-token`, the task read's Hub facts and the Node observations: definitions and wire types | Orbit's Hub and agent (through `orbit-proto`) only; no Conn workspace |
 | `hub-openapi` (`orbit-hub-openapi`) | The exporter that writes both crates' operations into `../docs/openapi.json` | No crate: run it as a binary |

@@ -36,7 +36,7 @@
 #    conn-profiles.json and conn-session.json (host and Instance Conn Servers), the routes it
 #    registers from the Rust definitions are the published ones, the document's examples are
 #    conn-session.json's answers, the shared Operation record answers the accepted view for every
-#    stored input and result, its replay provisioning answers realtime-auth.json, and
+#    stored input and result, its realtime routes answer realtime-auth.json's fields, and
 #    operation:show answers contracts/hub-shared-operations/tests/operation-show-node-action.json (a
 #    node.action's array result, a string input) byte for byte, which orbit-hub-shared-operations'
 #    definition reads back unchanged. The script first checks that fixture still holds those shapes.
@@ -213,9 +213,7 @@ orbit_tests=(
   api::conn_profiles_tests::conn_me_answers_match_the_shared_contract_fixture
   api::conn_profiles_tests::conn_me_document_requires_the_contract_fields
   api::conn_profiles_tests::conn_profile_answers_match_the_shared_contract_fixture
-  api::realtime::tests::the_shared_replay_request_is_accepted
-  api::realtime::tests::realtime_auth_documents_the_replay_cursor_and_grant
-  api::realtime::tests::realtime_replay_grants_are_scoped_to_the_bound_profile
+  api::realtime::tests::realtime_answers_are_the_documented_and_the_shared_ones
   api::conn_client_tests::openapi_describes_the_held_session_contract
   api::conn_client_tests::openapi_examples_are_the_shared_session_contract
   api::conn_client_tests::held_session_answers_match_the_shared_contract_fixture
@@ -288,12 +286,11 @@ print("   operation-show-node-action.json: teardown result an array of %d, scala
       % len(teardown["result"]))
 EOF
 core_tests=(
-  realtime::replay::tests::replay_answers_match_the_shared_contract_fixture
   api::operations::tests::the_shared_record_answers_the_accepted_view_for_every_stored_shape
   api::operations::tests::operation_show_answers_the_shared_node_action_fixtures
 )
 run_in "$repo" test --locked "${jobs[@]}" -p orbit-hub-core --lib -- --exact "${core_tests[@]}" \
-  >"$work/core.log" 2>&1 || { cat "$work/core.log"; fail "Orbit's replay and Operation record tests failed"; }
+  >"$work/core.log" 2>&1 || { cat "$work/core.log"; fail "Orbit's Operation record tests failed"; }
 expect_ran "$work/core.log" "${core_tests[@]##*::}"
 # The shared definitions read every stored shape the Hub answers, the wake's synthetic
 # answers and conn-me.json.
@@ -325,7 +322,7 @@ expect_ran "$work/hub-api.log" \
   conn_me_profile_put_decodes_the_bound_and_unbound_contract \
   conn_me_types_refuse_broken_contract_answers \
   profile_operations_decode_the_shared_contract \
-  realtime_auth_asks_for_replay_and_decodes_the_grant \
+  realtime_auth_asks_for_a_ticket_and_decodes_the_grant \
   realtime_show_decodes_the_discovery_answer \
   conn_environment_session_decodes_the_held_and_operation_contract \
   conn_environment_session_decodes_every_documented_failure \

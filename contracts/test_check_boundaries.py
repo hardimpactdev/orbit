@@ -41,11 +41,11 @@ class Boundaries(unittest.TestCase):
         server = package(
             "conn-server",
             "conn/apps/server/crates/conn-server/Cargo.toml",
-            [path_dep("orbit-target-notices", "contracts/target-notices"), path_dep("conn-ws", "conn/apps/server/crates/conn-ws")],
+            [path_dep("orbit-screen-transport", "contracts/screen-transport"), path_dep("conn-ws", "conn/apps/server/crates/conn-ws")],
         )
         contract = package(
-            "orbit-target-notices",
-            "contracts/target-notices/Cargo.toml",
+            "orbit-screen-transport",
+            "contracts/screen-transport/Cargo.toml",
             [{"name": "serde", "source": "registry+https://github.com/rust-lang/crates.io-index"}],
         )
         self.assertEqual(self.check(server, contract), [])
@@ -56,8 +56,8 @@ class Boundaries(unittest.TestCase):
 
     def test_a_contract_depends_on_no_product_or_git_crate(self):
         contract = package(
-            "orbit-target-notices",
-            "contracts/target-notices/Cargo.toml",
+            "orbit-screen-transport",
+            "contracts/screen-transport/Cargo.toml",
             [path_dep("orbit-proto", "crates/proto"), {"name": "async-nats", "source": "git+https://github.com/nats-io/nats.rs"}],
         )
         found = self.check(contract)

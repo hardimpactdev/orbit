@@ -114,7 +114,7 @@ trap '[ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
 common_paths=(
   docs/openapi.json contracts/conn-me.json contracts/conn-profiles.json contracts/conn-session.json
   contracts/realtime-auth.json contracts/Cargo.toml contracts/Cargo.lock contracts/rust-toolchain.toml
-  contracts/bus-client contracts/bus-proto contracts/github-pr contracts/hub-operations contracts/screen-transport contracts/target-notices
+  contracts/bus-client contracts/bus-proto contracts/github-pr contracts/hub-operations contracts/screen-transport
   conn/Cargo.toml conn/Cargo.lock conn/rust-toolchain.toml conn/.cargo conn/crates
   conn/apps/server/Cargo.toml conn/apps/server/rust-toolchain.toml
   conn/apps/server/crates/conn-contract conn/apps/server/crates/conn-proto conn/apps/server/crates/conn-ws

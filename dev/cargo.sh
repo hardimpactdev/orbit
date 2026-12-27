@@ -81,7 +81,7 @@ selects_contracts_only() {
       *) shift; continue ;;
     esac
     case "$package" in
-      orbit-hub-openapi | orbit-target-notices | screen-transport) selected=1 ;;
+      orbit-hub-openapi | screen-transport) selected=1 ;;
       *) return 1 ;;
     esac
     shift
