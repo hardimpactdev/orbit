@@ -5,7 +5,7 @@ use super::changes::{
     STREAMING_EVENTS_KEEP, STREAMING_PRUNE_BATCH,
 };
 use super::read_thread::sort_messages_by_turn_items;
-use super::schema::{ROW_EVENT_TYPES, collection_of};
+use super::schema::{ROW_EVENT_TYPES, collection_of, history_index};
 use super::search::{
     REFOLD_BATCH_BYTES, REFOLD_ROWS_SQL, Refold, refold_message_search, refold_message_search_once,
 };
@@ -45,6 +45,93 @@ fn a_transaction_that_reads_first_waits_for_another_writer() {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
+}
+
+thread_local! {
+    /// The connection that holds the write lock in [`commit_other_writer`]'s test.
+    static OTHER_WRITER: std::cell::RefCell<Option<Connection>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A busy handler: SQLite calls it when it can wait for the lock, and the other writer then
+/// commits. Called again, it gives up.
+fn commit_other_writer(_: i32) -> bool {
+    let other = OTHER_WRITER.with(|writer| writer.borrow_mut().take());
+    other.is_some_and(|conn| conn.execute_batch("COMMIT").is_ok())
+}
+
+/// Every schema step of an open waits for another connection's write (a dropped engine's last
+/// one) instead of failing at once with "database is locked".
+#[test]
+fn the_schema_steps_of_an_open_wait_for_another_writer() {
+    type Step = fn(&Connection) -> StoreResult<()>;
+    let refold: Step = |conn| refold_message_search_once(conn, &mut |_| {});
+    // (the step, the older store it upgrades, the step alone, what it leaves)
+    let cases: [(&str, &str, Step, &str); 5] = [
+        (
+            "receipt columns",
+            "DROP INDEX receipts_by_created;
+             ALTER TABLE receipts DROP COLUMN owner_kind;
+             PRAGMA user_version = 4;",
+            migrate,
+            "SELECT COUNT(*) FROM pragma_table_info('receipts') WHERE name = 'owner_kind'",
+        ),
+        (
+            "pre-merge search text",
+            "ALTER TABLE message_keys ADD COLUMN search_text TEXT;
+             PRAGMA user_version = 6;",
+            migrate,
+            "SELECT COUNT(*) = 0 FROM pragma_table_info('message_keys') WHERE name = 'search_text'",
+        ),
+        (
+            "history index",
+            "DROP TRIGGER history_insert; DROP TRIGGER history_update;
+             DROP TRIGGER history_delete; DROP TABLE history_rows;",
+            history_index,
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'history_rows'",
+        ),
+        (
+            "history descriptors",
+            "DELETE FROM meta WHERE key = 'history_message_descriptors_v1';",
+            history_index,
+            "SELECT COUNT(*) FROM meta WHERE key = 'history_message_descriptors_v1'",
+        ),
+        (
+            "search refold",
+            "DELETE FROM meta WHERE key = 'message_search_folded';",
+            refold,
+            "SELECT COUNT(*) FROM meta WHERE key = 'message_search_folded'",
+        ),
+    ];
+    let mut failed = vec![];
+    for (name, older, step, done) in cases {
+        let path = std::env::temp_dir().join(format!(
+            "conn-store-open-wait-{}.sqlite",
+            conn_support::uuid_v4()
+        ));
+        drop(Store::open(&path).unwrap());
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch(older).unwrap();
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO meta (key, value) VALUES ('other', 1)")
+            .unwrap();
+        OTHER_WRITER.with(|writer| *writer.borrow_mut() = Some(other));
+        conn.busy_handler(Some(commit_other_writer)).unwrap();
+        let result = step(&conn);
+        let waited = OTHER_WRITER.with(|writer| writer.borrow_mut().take().is_none());
+        let done = conn.query_row(done, [], |row| row.get::<_, i64>(0));
+        if (&result, waited, done.as_ref()) != (&Ok(()), true, Ok(&1)) {
+            failed.push(format!(
+                "{name}: {result:?}, waited: {waited}, done: {done:?}"
+            ));
+        }
+        drop(conn);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// Upstream's `sortMessagesByTurnItemOrder`: item ordinal first, so a queued message stamped

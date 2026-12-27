@@ -91,6 +91,14 @@ pub(crate) fn err(e: rusqlite::Error) -> String {
     format!("store: {e}")
 }
 
+/// A write transaction on a borrowed connection, for the open's schema steps. It takes the write
+/// lock before anything reads, as [`Store::tx`] does: a dropped engine's last write can still
+/// hold the lock then, and a transaction that has read fails at once instead of waiting for it.
+fn write_tx(conn: &Connection) -> StoreResult<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)
+}
+
 /// Runs a synchronous store closure and reports whether a failed `StoreResult` came from a
 /// transient SQLite `BUSY`/`LOCKED` error rather than a permanent store error.
 pub(crate) fn capture_sqlite_lock<T>(f: impl FnOnce() -> T) -> (T, bool) {

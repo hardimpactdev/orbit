@@ -4,7 +4,7 @@ use rusqlite::{Connection, params};
 #[cfg(test)]
 use serde_json::Value;
 
-use super::{Store, StoreResult, err};
+use super::{Store, StoreResult, err, write_tx};
 
 impl Store {
     #[cfg(test)]
@@ -164,7 +164,7 @@ pub(super) fn refold_message_search_once(
     if messages > 0 {
         report(Refold::Started { messages });
     }
-    let tx = conn.unchecked_transaction().map_err(err)?;
+    let tx = write_tx(conn)?;
     let mut reported = 0;
     refold_message_search(&tx, &mut |done| {
         if done / REFOLD_REPORT_EVERY > reported / REFOLD_REPORT_EVERY {
