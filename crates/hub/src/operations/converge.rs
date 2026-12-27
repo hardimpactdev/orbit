@@ -812,8 +812,8 @@ async fn apply(
             duration_ms = start.elapsed().as_millis() as u64,
             error_code = error.map(JobError::code),
             busy_reason = error.and_then(busy_reason),
-            host_station_error = receipt.and_then(|r| r["host_station_error"].as_str()),
-            host_station_problem = receipt.and_then(|r| r["host_station_problem"].as_str()),
+            host_conn_server_error = receipt.and_then(host_conn_server_error),
+            host_conn_server_problem = receipt.and_then(host_conn_server_problem),
             "node.converge phase"
         );
     };
@@ -1036,6 +1036,14 @@ async fn drop_retired_settings(node: &str) -> Result<(), JobError> {
     Ok(())
 }
 
+fn host_conn_server_error(receipt: &Value) -> Option<&str> {
+    receipt["host_station_error"].as_str()
+}
+
+fn host_conn_server_problem(receipt: &Value) -> Option<&str> {
+    receipt["host_station_problem"].as_str()
+}
+
 /// Provider maintenance retries from the agent's next observation. Report it
 /// alongside the roles without holding the remaining work or the fleet rollout.
 async fn record_node_outcome(
@@ -1061,14 +1069,17 @@ async fn record_node_outcome(
         }
         out["provider_clis"] = report;
     }
-    let problems: Vec<_> = ["provider_cli_problem", "host_station_problem"]
-        .into_iter()
-        .filter_map(|key| receipt[key].as_str())
-        .collect();
+    let problems: Vec<_> = [
+        receipt["provider_cli_problem"].as_str(),
+        host_conn_server_problem(receipt),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     if !problems.is_empty() {
         out["problems"] = json!(problems);
     }
-    if let Some(code) = receipt["host_station_error"].as_str() {
+    if let Some(code) = host_conn_server_error(receipt) {
         return Err(JobError::coded(code, "host Conn Server upgrade failed"));
     }
     Ok(())
