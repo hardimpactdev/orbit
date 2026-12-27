@@ -451,6 +451,12 @@ pub trait Resources: Send + Sync + 'static {
         bundle: Vec<u8>,
     ) -> BoxFuture<'_, HostResult<()>>;
 
+    fn prove_base_update(
+        &self,
+        project: i64,
+        update: orbit_extension::task_merge::BaseUpdate,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::task_merge::BaseUpdateVerdict>>;
+
     fn ready_task_pull_request(
         &self,
         id: i64,
@@ -1230,6 +1236,14 @@ impl<S: Resources> Host for HubHost<S> {
     ) -> BoxFuture<'_, HostResult<()>> {
         self.resources
             .push_task_branch(id, commit, expected_head, bundle)
+    }
+
+    fn prove_base_update(
+        &self,
+        project: i64,
+        update: orbit_extension::task_merge::BaseUpdate,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::task_merge::BaseUpdateVerdict>> {
+        self.resources.prove_base_update(project, update)
     }
 
     fn ready_task_pull_request(

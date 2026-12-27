@@ -19,7 +19,10 @@ use orbit_extension::{
     PublishedPullRequest, Refusal, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
     Secret, StartProcess, TaskPullRequest, TaskTurnStatus, Transactions,
     live::PendingEvent,
-    task_merge::{FeedbackAdmission, FeedbackSource, GitHubFeedback, TaskMergeQueue},
+    task_merge::{
+        BaseUpdate, BaseUpdateVerdict, FeedbackAdmission, FeedbackSource, GitHubFeedback,
+        TaskMergeQueue,
+    },
     testing::TestTransactions,
 };
 use orbit_proto::instance_check::{Checked, Commit, MergeRound};
@@ -115,6 +118,9 @@ pub(crate) struct Fake {
     operations: Mutex<Vec<Run>>,
     /// The expected remote ref for each push.
     push_heads: Mutex<Vec<Option<Commit>>>,
+    /// What the Git proof of a pull request update answers, while set, and each update it was asked for, in order.
+    pub(super) base_update: Mutex<Option<BaseUpdateVerdict>>,
+    pub(super) base_updates: Mutex<Vec<BaseUpdate>>,
     /// How GitHub refuses the next pull request publications, while set.
     publish_refusal: Mutex<Option<Refusal>>,
     /// How core refuses the next Instance destroys, while set.
@@ -999,6 +1005,19 @@ impl Host for Fake {
         })
     }
 
+    fn prove_base_update(
+        &self,
+        _project: i64,
+        update: BaseUpdate,
+    ) -> BoxFuture<'_, HostResult<BaseUpdateVerdict>> {
+        Box::pin(async move {
+            self.base_updates.lock().unwrap().push(update);
+            self.base_update.lock().unwrap().clone().ok_or_else(|| {
+                Refusal::conflict("tasks.base_update_unavailable", "No Git objects.")
+            })
+        })
+    }
+
     fn ready_task_pull_request(
         &self,
         _instance: i64,
@@ -1828,6 +1847,29 @@ async fn feedback_round(host: &Arc<dyn Host>, group: &Row) {
         FeedbackAdmission::Recorded
     );
     dispatch_feedback(&**host, group.id).await.unwrap();
+}
+
+/// Waits until every background park and publication follow-up has ended, then wakes the task instance if one of them
+/// put it to sleep: a test goes on from a known state, whichever of the two came first.
+pub(super) async fn rested(fake: &Fake) {
+    crate::park::settled().await;
+    let running = || {
+        let operations = fake.operations.lock().unwrap();
+        operations
+            .iter()
+            .find(|run| run.facts.status == OperationStatus::Running)
+            .map(|run| run.facts.id)
+    };
+    // The park that started a sleep may run it itself, so its Operation can have no job left here and still go on.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(id) = running() {
+            fake.settle(id).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the background Operations end");
+    *fake.power.lock().unwrap() = "awake";
 }
 
 /// Waits for the background wake a step just requested to start and end, with every Operation it started.
