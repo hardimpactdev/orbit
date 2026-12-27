@@ -373,3 +373,222 @@ async fn another_policy_close_backs_off_and_reconnects_over_quic() {
     assert_eq!(server.sessions(), 2);
     conn.close();
 }
+
+/// Quinn's Tokio receive path on real sockets, through [`QuicTransport`]. An unconnected TCP
+/// socket stands in for an iPhone socket whose interface went away: it always polls readable and
+/// every receive fails with `NotConnected`.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::expect_used,
+    reason = "test helpers panic when a step they rely on fails"
+)]
+mod receive {
+    use std::{
+        future::Future,
+        net::{Ipv4Addr, UdpSocket},
+        os::fd::OwnedFd,
+        sync::mpsc,
+        time::Duration,
+    };
+
+    use conn_client::quic::QuicTransport;
+    use conn_proto::{ClientFrame, ServerFrame, decode_frame};
+    use socket2::{Domain, Socket, Type};
+
+    use super::quic_server::QuicServer;
+
+    /// Kept by the test's own thread, so a receive loop that never yields fails the test.
+    const HARD_LIMIT: Duration = Duration::from_secs(30);
+    const REPLY_LIMIT: Duration = Duration::from_secs(10);
+    /// How long a quiet runtime is watched, and the most CPU time it may use meanwhile.
+    const QUIET: Duration = Duration::from_millis(500);
+    const QUIET_CPU: Duration = Duration::from_millis(100);
+
+    /// Runs `test` on a runtime with one thread of its own, where one spinning task starves all.
+    fn within_hard_limit<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
+        let (done, finished) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(test());
+            let _ = done.send(());
+        });
+        if finished.recv_timeout(HARD_LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            panic!("the runtime is stuck");
+        }
+        if let Err(failure) = thread.join() {
+            std::panic::resume_unwind(failure);
+        }
+    }
+
+    async fn connect(server: &QuicServer) -> QuicTransport {
+        QuicTransport::connect(
+            &server.url,
+            &server.quic,
+            "synthetic-bearer",
+            &mut None,
+            REPLY_LIMIT,
+        )
+        .await
+        .expect("connected")
+    }
+
+    async fn send_ping(transport: &QuicTransport, nonce: u64) {
+        let sender = transport.sender();
+        sender
+            .send_frame(&ClientFrame::Ping { nonce })
+            .await
+            .expect("ping queued");
+    }
+
+    async fn expect_pong(transport: &mut QuicTransport, nonce: u64) {
+        let (_, frame) = tokio::time::timeout(REPLY_LIMIT, transport.recv_raw())
+            .await
+            .expect("answered in time")
+            .expect("still connected");
+        assert_eq!(
+            decode_frame::<ServerFrame>(&frame).expect("frame"),
+            ServerFrame::Pong { nonce },
+            "the answer to this ping"
+        );
+    }
+
+    /// CPU time of the calling thread, which runs the whole runtime.
+    fn cpu_time() -> Duration {
+        let stat = std::fs::read_to_string("/proc/thread-self/schedstat").expect("schedstat");
+        let nanos = stat.split_whitespace().next().expect("run time");
+        Duration::from_nanos(nanos.parse().expect("nanoseconds"))
+    }
+
+    /// Nothing arrives for [`QUIET`], and waiting for it costs next to no CPU time.
+    async fn expect_quiet(transport: &mut QuicTransport) {
+        let before = cpu_time();
+        let received = tokio::time::timeout(QUIET, transport.recv_raw()).await;
+        let used = cpu_time() - before;
+        assert!(received.is_err(), "nothing to receive, and still connected");
+        assert!(used < QUIET_CPU, "used {used:?} of CPU in {QUIET:?}");
+    }
+
+    fn not_connected_socket() -> UdpSocket {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).expect("socket");
+        socket.set_nonblocking(true).expect("nonblocking");
+        let socket = UdpSocket::from(OwnedFd::from(socket));
+        for _ in 0..2 {
+            let error = socket.recv(&mut [0; 1]).expect_err("never receives");
+            assert_eq!(error.kind(), std::io::ErrorKind::NotConnected, "every time");
+        }
+        socket
+    }
+
+    /// The name `/proc` gives the socket, unique among open sockets.
+    fn socket_name(socket: &UdpSocket) -> std::path::PathBuf {
+        use std::os::fd::AsRawFd as _;
+        std::fs::read_link(format!("/proc/self/fd/{}", socket.as_raw_fd())).expect("fd")
+    }
+
+    fn is_open(name: &std::path::Path) -> bool {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("fds")
+            .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+            .any(|open| open == name)
+    }
+
+    #[test]
+    fn previous_socket_persistent_error() {
+        within_hard_limit(async || {
+            let server = QuicServer::start([], None).await;
+            let mut transport = connect(&server).await;
+            let connection = transport.stable_id();
+            send_ping(&transport, 1).await;
+            expect_pong(&mut transport, 1).await;
+
+            // The new socket hears only a silent peer at first. Quinn also drops the previous
+            // socket once the new one receives, so until then only the error can retire it.
+            let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+            let fresh = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+            fresh
+                .connect(silent.local_addr().expect("addr"))
+                .expect("connect");
+            let route = fresh.try_clone().expect("clone");
+            let failed = not_connected_socket();
+            let failed_name = socket_name(&failed);
+            transport.rebind(failed).expect("rebind");
+            transport.rebind(fresh).expect("rebind");
+            assert!(
+                is_open(&failed_name),
+                "the failed socket is the previous one"
+            );
+
+            expect_quiet(&mut transport).await;
+            assert!(!is_open(&failed_name), "the failed socket is retired");
+
+            route.connect(transport.remote_address()).expect("connect");
+            send_ping(&transport, 2).await;
+            expect_pong(&mut transport, 2).await;
+            assert_eq!(transport.stable_id(), connection);
+            assert_eq!(server.sessions(), 1, "the same session goes on");
+        });
+    }
+
+    #[test]
+    fn current_socket_error() {
+        within_hard_limit(async || {
+            let server = QuicServer::start([], None).await;
+            let mut transport = connect(&server).await;
+            transport.rebind(not_connected_socket()).expect("rebind");
+            let end = tokio::time::timeout(REPLY_LIMIT, transport.recv_raw())
+                .await
+                .expect("the failure surfaces");
+            assert_eq!(end, None, "the session ends");
+            let reason = transport.close_reason();
+            assert!(
+                matches!(reason, Some(quinn::ConnectionError::TransportError(_))),
+                "{reason:?}"
+            );
+
+            let mut again = connect(&server).await;
+            send_ping(&again, 1).await;
+            expect_pong(&mut again, 1).await;
+            assert_eq!(server.sessions(), 2);
+        });
+    }
+
+    #[test]
+    fn normal_migration() {
+        within_hard_limit(async || {
+            let server = QuicServer::start([], None).await;
+            let mut transport = connect(&server).await;
+            let connection = transport.stable_id();
+            let address = transport.local_addr().expect("addr");
+            expect_quiet(&mut transport).await;
+
+            // The first ping leaves from the old socket, so its answer may arrive there.
+            let sent = server.datagrams();
+            send_ping(&transport, 1).await;
+            while server.datagrams() == sent {
+                tokio::task::yield_now().await;
+            }
+            transport.rebind_ephemeral().expect("rebind");
+            send_ping(&transport, 2).await;
+            expect_pong(&mut transport, 1).await;
+            expect_pong(&mut transport, 2).await;
+
+            assert_ne!(transport.local_addr().expect("addr"), address);
+            assert_eq!(transport.stable_id(), connection);
+            assert_eq!(server.sessions(), 1, "the same session goes on");
+        });
+    }
+
+    #[test]
+    fn idle_would_block() {
+        within_hard_limit(async || {
+            let server = QuicServer::start([], None).await;
+            let mut transport = connect(&server).await;
+            expect_quiet(&mut transport).await;
+            send_ping(&transport, 1).await;
+            expect_pong(&mut transport, 1).await;
+        });
+    }
+}
