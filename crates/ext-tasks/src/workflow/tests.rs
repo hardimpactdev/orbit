@@ -837,7 +837,11 @@ async fn handoff_single_correction_of_a_missing_receipt(_app: Application) {
 
 #[laravel::test(app = wake_tests::app)]
 async fn handoff_single_correction_of_both_defects_at_once(_app: Application) {
-    Box::pin(corrected_once(&["src/cart.rs", "-A"], None)).await;
+    Box::pin(corrected_once(
+        &["src/cart.rs", "-A", "public/page.local"],
+        None,
+    ))
+    .await;
 }
 
 /// The correction fixes one defect and leaves the other: no second one goes out, also after `task:start`. The task

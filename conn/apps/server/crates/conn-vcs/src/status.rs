@@ -111,7 +111,36 @@ enum Names {
     Exact,
 }
 
+/// The status read of [`Names::Exact`], with the rules of the check Orbit runs on a delivery
+/// (`crates/git`, `ReadInput::verification`): only the repository's own ignore files hide a file,
+/// not an excludes file from the owner's or the repository's config. Submodule content needs a
+/// run of its own ([`has_changes`]).
+const EXACT_STATUS: [&str; 9] = [
+    "-c",
+    "core.excludesFile=/dev/null",
+    "status",
+    "--porcelain=2",
+    "--branch",
+    "-z",
+    "--no-ahead-behind",
+    "--untracked-files=all",
+    "--no-renames",
+];
+
 impl Names {
+    fn status_args(self) -> &'static [&'static str] {
+        match self {
+            Names::Shown => &[
+                "status",
+                "--porcelain=2",
+                "--branch",
+                "-z",
+                "--no-ahead-behind",
+            ],
+            Names::Exact => &EXACT_STATUS,
+        }
+    }
+
     fn text(self, out: GitOutput, cwd: &Path) -> VcsResult<String> {
         match self {
             Names::Shown => Ok(out.stdout_text()),
@@ -138,6 +167,20 @@ pub async fn local_status(cwd: &Path) -> VcsResult<VcsStatusLocalResult> {
 /// The flag says whether any of them is unmerged: staging one would mark its conflict resolved.
 pub(crate) async fn local_status_every_file(cwd: &Path) -> VcsResult<(VcsStatusLocalResult, bool)> {
     Box::pin(local_status_inner(cwd, Names::Exact)).await
+}
+
+/// Whether the repository at `cwd` has any change the exact read lists, without naming one. For a
+/// submodule: a status of its parent would run Git inside it with only the parent's guards, so a
+/// parent's read never looks at its content. Run here, the submodule's own config is guarded.
+pub(crate) async fn has_changes(cwd: &Path) -> VcsResult<bool> {
+    let status = git("GitVcsDriver.statusDetails.submodule", cwd, EXACT_STATUS)
+        .max_stdout(METADATA_MAX_BYTES, OnLimit::Truncate)
+        .run()
+        .await?;
+    Ok(status
+        .stdout
+        .split(|byte| *byte == 0)
+        .any(|record| !record.is_empty() && !record.starts_with(b"#")))
 }
 
 async fn local_status_inner(cwd: &Path, names: Names) -> VcsResult<(VcsStatusLocalResult, bool)> {
@@ -167,15 +210,7 @@ async fn local_status_inner(cwd: &Path, names: Names) -> VcsResult<(VcsStatusLoc
     let status = git(
         "GitVcsDriver.statusDetails.status",
         cwd,
-        [
-            "status",
-            "--porcelain=2",
-            "--branch",
-            "-z",
-            "--no-ahead-behind",
-        ]
-        .into_iter()
-        .chain((names == Names::Exact).then_some("--untracked-files=all")),
+        names.status_args().iter().copied(),
     )
     .max_stdout(METADATA_MAX_BYTES, OnLimit::Fail)
     .run();

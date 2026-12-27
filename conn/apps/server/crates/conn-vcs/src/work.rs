@@ -6,7 +6,8 @@
 //!   (`--not --remotes`), so a commit already on any remote branch is not counted. Nothing
 //!   is fetched: remote refs are as the last fetch or push left them.
 //! - The working tree comes from the read the status stream uses, but names every untracked file
-//!   in a new folder: Orbit asks an agent to commit files by name. The upstream counts come from [`crate::status::remote_status`].
+//!   in a new folder: Orbit asks an agent to commit files by name. Like Orbit's own check, it
+//!   follows no ignore rule from outside the repository and counts work inside submodules. The upstream counts come from [`crate::status::remote_status`].
 //! - Every list is capped. Text from git (paths, branch names, subjects) is passed on as is;
 //!   no file content is read.
 
@@ -15,7 +16,8 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::{
-    error::VcsResult,
+    cleanup,
+    error::{VcsError, VcsResult},
     repo::{self, git, optional_text},
     status,
 };
@@ -107,6 +109,50 @@ fn count_of(text: Option<String>) -> u64 {
 
 fn non_negative(n: i64) -> u64 {
     u64::try_from(n).unwrap_or(0)
+}
+
+/// Stash entries of the repository at `cwd`.
+async fn stashes(cwd: &Path) -> VcsResult<u64> {
+    let list = optional_text(
+        git("OrbitWork.stashes", cwd, ["stash", "list", "--format=%H"])
+            .timeout(repo::PROBE_TIMEOUT),
+    )
+    .await?;
+    Ok(list.map_or(0, |s| s.lines().filter(|l| !l.is_empty()).count() as u64))
+}
+
+/// Work inside the checked-out submodules of a repository, which its own status does not show.
+struct Submodules {
+    /// Each one with a changed or untracked file, as a folder with a trailing `/`: its files are
+    /// another repository's, so nobody can commit them here by name.
+    changed: Vec<String>,
+    stashes: u64,
+}
+
+/// Reads every checked-out submodule of the repository at `root`, nested ones included, each with
+/// a run of its own. One that cannot be read or named fails the whole read.
+async fn submodules(root: &Path) -> VcsResult<Submodules> {
+    let failed =
+        |detail: &str| VcsError::invalid("OrbitWork.submodules", &root.to_string_lossy(), detail);
+    let paths = cleanup::populated_submodules(root)
+        .await?
+        .ok_or_else(|| failed("The checkout has too many submodules to read."))?;
+    let mut found = Submodules {
+        changed: Vec::new(),
+        stashes: 0,
+    };
+    for path in paths {
+        if status::has_changes(&path).await? {
+            let name = path
+                .strip_prefix(root)
+                .ok()
+                .and_then(Path::to_str)
+                .ok_or_else(|| failed("A submodule cannot be named exactly."))?;
+            found.changed.push(format!("{name}/"));
+        }
+        found.stashes += stashes(&path).await?;
+    }
+    Ok(found)
 }
 
 /// The unpushed work of the checkout at `cwd`; `None` outside a repository.
@@ -203,23 +249,29 @@ async fn unpushed_work_inner(cwd: &Path) -> VcsResult<Option<UnpushedWork>> {
         }
     }
 
+    let root = local
+        .working_tree
+        .root_path
+        .as_deref()
+        .map_or(cwd, Path::new);
+    let submodules = submodules(root).await?;
     let tree = &local.working_tree;
+    let files = tree.files.len() + submodules.changed.len();
     let uncommitted = Uncommitted {
-        files: tree.files.len() as u64,
+        files: files as u64,
         insertions: non_negative(tree.insertions),
         deletions: non_negative(tree.deletions),
         paths: tree
             .files
             .iter()
-            .take(MAX_PATHS)
             .map(|f| f.path.clone())
+            .chain(submodules.changed)
+            .take(MAX_PATHS)
             .collect(),
-        truncated: tree.files.len() > MAX_PATHS,
+        truncated: files > MAX_PATHS,
         exact: true,
     };
-    let stashes = read("OrbitWork.stashes", &["stash", "list", "--format=%H"])
-        .await?
-        .map_or(0, |s| s.lines().filter(|l| !l.is_empty()).count() as u64);
+    let stashes = stashes(cwd).await? + submodules.stashes;
 
     let dirty = unpushed.count > 0 || uncommitted.files > 0 || stashes > 0;
     Ok(Some(UnpushedWork {

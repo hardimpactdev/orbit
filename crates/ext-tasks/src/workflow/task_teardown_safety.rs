@@ -415,9 +415,14 @@ fn handoff_snapshot_covers_dirty_and_missing() {
             "could not be read (git_failed)",
         ),
         (
-            "a folder that stands for its files",
+            "work inside a submodule",
+            uncommitted(&["libs/dep/"]),
+            "work in \"libs/dep/\", another repository",
+        ),
+        (
+            "a nested repository beside an ordinary file",
             uncommitted(&["wip.rs", "public/"]),
-            "untracked folder \"public/\"",
+            "work in \"public/\", another repository",
         ),
         (
             "more paths than listed",

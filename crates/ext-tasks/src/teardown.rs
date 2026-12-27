@@ -403,9 +403,9 @@ pub(crate) fn reconcile_handoff(work: &Work, expected: &[Vec<&str>], branch: &st
                 quoted(&format!("{}/{path}", row.path))
             };
             match name {
-                // Git names a folder only when it cannot list its files, such as another repository inside this one.
+                // A folder is another repository inside this one, such as a submodule: no commit here can hold its work.
                 Some(name) if path.ends_with('/') => unsafe_work.push(format!(
-                    "{} holds the untracked folder {name}, whose files are not listed",
+                    "{} holds work in {name}, another repository whose files cannot be committed here",
                     shown(&row.path)
                 )),
                 Some(name) => pending.push(name),
