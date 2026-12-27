@@ -725,9 +725,10 @@ pub enum Step {
         cache_dir: String,
         keep_deb: String,
     },
-    /// Incus from the pinned `.deb` files on a node without it, and on a nested node the drop-in that runs it without
-    /// AppArmor ([`instances::incus_install`]).
+    /// Install or upgrade Incus from verified pins, including the VM metapackage only on hosts
+    /// that already have it. Nested hosts also need the AppArmor drop-in ([`instances::incus_install`]).
     IncusInstall {
+        vm: String,
         base: String,
         client: String,
         nested_conf: String,

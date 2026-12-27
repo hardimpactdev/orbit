@@ -233,18 +233,22 @@ packages:
       GROK_DARWIN_ARM64:
         url: https://x.ai/cli/unified/agent-host-2.0.25-macos-aarch64
         sha256: 56a61d1d2a0636ef581fa187f9e1eaf13d707576035c8bfb06453c6737428ad6
-  # Install incus-base and incus-client for LTS 7.0. The incus metapackage adds VM tools the container host does not need.
-  # Upstream no longer serves this build. The archived PHP repository still hosts the mirror.
+  # Pin Incus stable. Zabbly retains only two builds, so mirror the verified debs on hardimpactdev/orbit.
+  # Fresh hosts need only the base and client. Fetch and upgrade INCUS_DEB only where the incus VM
+  # metapackage is already installed.
   incus:
     proofs: [app-roles]
-    version: "7.0.2"
+    version: "7.8.0"
     artifacts:
-      INCUS_BASE_DEB:
-        url: https://github.com/hardimpactdev/orbit-php/releases/download/php-build-mirror/incus-base_a64fcd5215ae336785dd762b29dbf2e49f0db8ec4023c95d772158c1403a4b2c.deb
-        sha256: a64fcd5215ae336785dd762b29dbf2e49f0db8ec4023c95d772158c1403a4b2c
+      INCUS_DEB:
+        url: https://github.com/hardimpactdev/orbit/releases/download/incus-7.8.0-202612181627/incus_7.8-ubuntu26.04-202612181627_amd64.deb
+        sha256: 29479bc8e7e92ae820491a69e1a560c407084f06486b40aa6b8f05fb974ad968
       INCUS_CLIENT_DEB:
-        url: https://github.com/hardimpactdev/orbit-php/releases/download/php-build-mirror/incus-client_4b0c96d519e443b8d782558d5100483f434c85a3712fcf46d2d00c6b5b128128.deb
-        sha256: 4b0c96d519e443b8d782558d5100483f434c85a3712fcf46d2d00c6b5b128128
+        url: https://github.com/hardimpactdev/orbit/releases/download/incus-7.8.0-202612181627/incus-client_7.8-ubuntu26.04-202612181627_amd64.deb
+        sha256: e0cff057061e689963769bd8e4e9b44f720b0d28258d0f4c2f66b012c946320f
+      INCUS_BASE_DEB:
+        url: https://github.com/hardimpactdev/orbit/releases/download/incus-7.8.0-202612181627/incus-base_7.8-ubuntu26.04-202612181627_amd64.deb
+        sha256: bbc6448928a74ec1f8f380342a7bff754b0378f825a0288633a8fe2f9c78c1b4
   # The app-dev mail catcher uses the upstream release tarball, replacing the unpinned instances.mailpit Docker Process.
   mailpit:
     proofs: [app-roles]

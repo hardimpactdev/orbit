@@ -2,7 +2,7 @@
 //! node), ZFS ARC cap, bridge, egress proxy (`orbit-agent proxy`), guard NIC ACL, project, default
 //! profile, and the Instance image, as Orbit's app-dev convergence prepares a Node.
 //!
-//! Incus comes from Orbit's pinned packages and is never upgraded in place. A node with
+//! Orbit installs pinned Incus packages and upgrades only older upstream versions. A node with
 //! `zfs_parent_dataset` configured makes `<zfs_parent_dataset>/<pool>` as a ZFS Incus pool tagged
 //! with [`pool_owner`], and caps the ZFS ARC (`zfs_arc_max`). A nested node without
 //! `zfs_parent_dataset` gets a btrfs pool in [`nested_pool_source`], which the role makes on the
@@ -976,8 +976,8 @@ fn image_definition<'a>(build: &'a ImageBuild, recipe: &'a [GuestStep]) -> Defin
     }
 }
 
-/// Best-effort pruning of stale `<dir>/*.deb` files not in `keep`.
-fn prune_stale_debs(dir: &Path, keep: &BTreeSet<String>) -> bool {
+/// Prune superseded Incus downloads, leaving other packages in the shared cache alone.
+fn prune_stale_debs(dir: &Path) -> bool {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
@@ -996,7 +996,13 @@ fn prune_stale_debs(dir: &Path, keep: &BTreeSet<String>) -> bool {
             }
         };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".deb") || keep.contains(&name) {
+        let Some((package, version)) = name.strip_suffix(".deb").and_then(|n| n.split_once('_'))
+        else {
+            continue;
+        };
+        if !matches!(package, "incus" | "incus-base" | "incus-client")
+            || version == pins::INCUS_VERSION
+        {
             continue;
         }
         let path = entry.path();
@@ -1125,6 +1131,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         fetch(&pins::INCUS_BASE_DEB, base.clone()),
         fetch(&pins::INCUS_CLIENT_DEB, client.clone()),
         Step::IncusInstall {
+            vm: incus_deb(s, "incus"),
             base,
             client,
             nested_conf: nested_conf(s),
@@ -1313,15 +1320,80 @@ pub(crate) fn dev_pkg_cache_supported(
 /// The drop-in [`nested_conf`] holds on a nested node: Incus without AppArmor, which cannot load a profile there.
 pub const NESTED_CONF: &str = "[Service]\nEnvironment=INCUS_SECURITY_APPARMOR=false\n";
 
-/// Installs Incus from the pinned `.deb` files `base` and `client` on a node without the daemon's package
-/// (`incus-base`); a node that has it keeps the Incus it runs, never upgraded or downgraded. A nested node first gets
-/// [`NESTED_CONF`] at `nested_conf`, before Incus first starts, and a running Incus restarts to take a new one. Answers
-/// whether anything changed.
+/// Compare upstream versions only. Zabbly omits a zero patch and appends the Ubuntu build.
+fn incus_version(version: &str) -> Option<(u64, u64, u64)> {
+    let upstream = version.split(['-', '+', '~']).next()?;
+    let upstream = match upstream.split_once(':') {
+        Some((epoch, rest)) => {
+            epoch.parse::<u64>().ok()?;
+            rest
+        }
+        None => upstream,
+    };
+    let mut parts = upstream.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    parts.next().is_none().then_some((major, minor, patch))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IncusPackages {
+    BaseAndClient,
+    WithVm,
+}
+
+/// Incus database changes are one-way. An unknown installed version must never trigger apt.
+fn incus_plan(installed: &BTreeMap<String, String>, pin: &str) -> Option<IncusPackages> {
+    let Some(base) = installed.get("incus-base") else {
+        return Some(IncusPackages::BaseAndClient);
+    };
+    if incus_version(base)? >= incus_version(pin)? {
+        return None;
+    }
+    Some(if installed.contains_key("incus") {
+        IncusPackages::WithVm
+    } else {
+        IncusPackages::BaseAndClient
+    })
+}
+
+/// The VM metapackage requires the exact base build, which requires the exact client build.
+/// Pass all selected files to apt together, even when dpkg marks them held.
+fn incus_apt<'a>(vm: Option<&'a str>, base: &'a str, client: &'a str) -> Vec<&'a str> {
+    let mut argv = vec![
+        "apt-get",
+        "-o",
+        "DPkg::Lock::Timeout=300",
+        "-o",
+        "Dpkg::Options::=--force-confdef",
+        "-o",
+        "Dpkg::Options::=--force-confold",
+        "install",
+        "--yes",
+        "-q",
+        "--no-install-recommends",
+        "--no-remove",
+        "--allow-change-held-packages",
+        "--",
+    ];
+    argv.extend(vm);
+    argv.extend([base, client]);
+    argv
+}
+
+/// Install or upgrade Incus and wait for its database to be ready before configuring the host.
+/// A nested node gets [`NESTED_CONF`] before first start. Restart a running daemon for a new drop-in.
 ///
 /// # Errors
 ///
-/// A write, `apt-get` or `systemctl` call that fails.
-pub fn incus_install(base: &str, client: &str, nested_conf: &str) -> Result<bool, String> {
+/// A write, verified download, package operation, restart or readiness check fails.
+pub fn incus_install(
+    vm: &str,
+    base: &str,
+    client: &str,
+    nested_conf: &str,
+) -> Result<bool, String> {
     let mut changed = false;
     let mut dropin = false;
     if in_container() && std::fs::read_to_string(nested_conf).ok().as_deref() != Some(NESTED_CONF) {
@@ -1338,7 +1410,14 @@ pub fn incus_install(base: &str, client: &str, nested_conf: &str) -> Result<bool
         dropin = true;
         changed = true;
     }
-    if !crate::observer::packages::installed().contains_key("incus-base") {
+    if let Some(plan) = incus_plan(&crate::observer::packages::installed(), pins::INCUS_VERSION) {
+        let vm = if plan == IncusPackages::WithVm {
+            let pin = pins::INCUS_DEB;
+            runner::fetch(pin.url, pin.sha256, Path::new(vm))?;
+            Some(vm)
+        } else {
+            None
+        };
         let env = [
             ("DEBIAN_FRONTEND", "noninteractive"),
             ("NEEDRESTART_MODE", "l"),
@@ -1347,35 +1426,17 @@ pub fn incus_install(base: &str, client: &str, nested_conf: &str) -> Result<bool
             &["apt-get", "-o", "DPkg::Lock::Timeout=300", "update", "-q"],
             &env,
         )?;
-        runner::command_env(
-            &[
-                "apt-get",
-                "-o",
-                "DPkg::Lock::Timeout=300",
-                "install",
-                "--yes",
-                "-q",
-                "--no-install-recommends",
-                "--no-remove",
-                "--",
-                base,
-                client,
-            ],
-            &env,
-        )?;
+        runner::command_env(&incus_apt(vm, base, client), &env)?;
         changed = true;
     } else if dropin {
         // An Incus that started before the drop-in takes it now.
         runner::command(&["systemctl", "try-restart", "incus.service"])?;
     }
+    if changed {
+        runner::command(&["incus", "admin", "waitready", "--timeout", "60"])?;
+    }
     if let Some(dir) = Path::new(base).parent() {
-        let keep: BTreeSet<String> = [base, client]
-            .into_iter()
-            .filter_map(|p| Path::new(p).file_name()?.to_str().map(str::to_owned))
-            .collect();
-        if prune_stale_debs(dir, &keep) {
-            changed = true;
-        }
+        changed |= prune_stale_debs(dir);
     }
     Ok(changed)
 }
@@ -7126,27 +7187,121 @@ mod tests {
     }
 
     #[test]
+    fn incus_versions_compare_numeric_upstream_components() {
+        for (version, expected) in [
+            ("1:7.0.2-ubuntu26.04-202610301448", (7, 0, 2)),
+            ("1:7.8-ubuntu26.04-202612181627", (7, 8, 0)),
+            ("7.8.0", (7, 8, 0)),
+            ("1:7.8.1-ubuntu26.04-202612181627", (7, 8, 1)),
+            ("7.10+build", (7, 10, 0)),
+            ("7.8~rc1", (7, 8, 0)),
+        ] {
+            assert_eq!(incus_version(version), Some(expected), "{version}");
+        }
+        for invalid in [
+            "", "7", "7.", "7.x", "7.8.", "7.8.0.1", "x:7.8", ":7.8", "1:2:7.8",
+        ] {
+            assert_eq!(incus_version(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn incus_install_and_container_upgrades_omit_the_vm_package() {
+        let mut installed = BTreeMap::new();
+        assert_eq!(
+            incus_plan(&installed, "7.8.0"),
+            Some(IncusPackages::BaseAndClient)
+        );
+        installed.insert("incus-agent".into(), "6.0.5-8".into());
+        installed.insert(
+            "incus-base".into(),
+            "1:7.0.2-ubuntu26.04-202610301448".into(),
+        );
+        assert_eq!(
+            incus_plan(&installed, "7.8.0"),
+            Some(IncusPackages::BaseAndClient)
+        );
+        assert!(incus_apt(None, "base", "client").ends_with(&["--", "base", "client"]));
+        installed.insert("incus".into(), "1:7.0.2-ubuntu26.04-202610301448".into());
+        assert_eq!(incus_plan(&installed, "7.8.0"), Some(IncusPackages::WithVm));
+    }
+
+    #[test]
+    fn incus_upgrades_held_vm_packages_together_without_removal_or_downgrade() {
+        let status = ["incus", "incus-base", "incus-client"].map(|name| {
+            format!("Package: {name}\nStatus: hold ok installed\nVersion: 1:7.0.2-ubuntu26.04-202610301448")
+        }).join("\n\n");
+        let installed = crate::observer::packages::apt_packages(&status)
+            .into_iter()
+            .map(|row| {
+                assert_eq!(row["held"], true);
+                (
+                    row["name"].as_str().unwrap().to_owned(),
+                    row["version"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(incus_plan(&installed, "7.8.0"), Some(IncusPackages::WithVm));
+        let argv = incus_apt(Some("vm"), "base", "client");
+        assert!(argv.ends_with(&["--", "vm", "base", "client"]));
+        for flag in [
+            "--allow-change-held-packages",
+            "--no-remove",
+            "--no-install-recommends",
+            "--yes",
+            "-q",
+        ] {
+            assert!(argv.contains(&flag), "{flag}");
+        }
+        for option in [
+            "Dpkg::Options::=--force-confdef",
+            "Dpkg::Options::=--force-confold",
+        ] {
+            assert!(argv.windows(2).any(|pair| pair == ["-o", option]));
+        }
+        assert!(!argv.contains(&"--allow-downgrades"));
+    }
+
+    #[test]
+    fn incus_keeps_equal_newer_and_unknown_versions() {
+        for version in [
+            "1:7.8-ubuntu26.04-202612181627",
+            "7.8.0",
+            "7.8.1",
+            "7.9",
+            "7.10",
+            "8.0",
+            "unknown",
+        ] {
+            let mut installed = BTreeMap::from([("incus-base".into(), version.into())]);
+            assert_eq!(incus_plan(&installed, "7.8.0"), None, "{version}");
+            installed.insert("incus".into(), version.into());
+            assert_eq!(incus_plan(&installed, "7.8.0"), None, "{version}");
+        }
+    }
+
+    #[test]
     fn prune_stale_debs_keeps_pinned_incus_debs_and_deletes_older_versions() {
         let dir = tempfile::tempdir().unwrap();
-        let debs = dir.path().join("debs");
-        std::fs::create_dir_all(&debs).unwrap();
-        let keep_base = format!("incus-base_{}.deb", pins::INCUS_VERSION);
-        let keep_client = format!("incus-client_{}.deb", pins::INCUS_VERSION);
-        std::fs::write(debs.join(&keep_base), b"cur").unwrap();
-        std::fs::write(debs.join(&keep_client), b"cur").unwrap();
-        std::fs::write(debs.join("incus-base_6.0.0.deb"), b"old").unwrap();
-        std::fs::write(debs.join("incus-client_6.0.0.deb"), b"old").unwrap();
-        std::fs::write(debs.join("notes.txt"), b"keep").unwrap();
-
-        let keep = BTreeSet::from([keep_base.clone(), keep_client.clone()]);
-        assert!(prune_stale_debs(&debs, &keep));
-        assert!(debs.is_dir());
-        assert!(debs.join(&keep_base).is_file());
-        assert!(debs.join(&keep_client).is_file());
-        assert!(debs.join("notes.txt").is_file());
-        assert!(!debs.join("incus-base_6.0.0.deb").exists());
-        assert!(!debs.join("incus-client_6.0.0.deb").exists());
-        assert!(!prune_stale_debs(&debs, &keep));
+        let debs = dir.path();
+        let current = ["incus", "incus-base", "incus-client"]
+            .map(|name| format!("{name}_{}.deb", pins::INCUS_VERSION));
+        let old = [
+            "incus_6.0.0.deb",
+            "incus-base_6.0.0.deb",
+            "incus-client_6.0.0.deb",
+        ];
+        let mut keep = current
+            .iter()
+            .map(String::as_str)
+            .chain(["notes.txt", "caddy_1.deb"]);
+        for name in keep.clone().chain(old) {
+            std::fs::write(debs.join(name), b"deb").unwrap();
+        }
+        assert!(prune_stale_debs(debs));
+        assert!(keep.all(|name| debs.join(name).is_file()));
+        assert!(old.iter().all(|name| !debs.join(name).exists()));
+        assert!(!prune_stale_debs(debs));
     }
 
     #[test]
