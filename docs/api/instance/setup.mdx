@@ -13,9 +13,9 @@ description: "Run a Project's current setup steps from start to finish inside an
   1. Verifies the Instance exists (`404 not_found`), is an active development Instance (`409 instance.setup_unavailable` for production or non-active Instances), and is not held by another lifecycle Operation (`409 operation.target_busy`).
   2. Records an `instance.setup` Operation (`input: {"instance_id"}`) and returns HTTP `202 Accepted` (supports `Idempotency-Key`).
   3. Checks the serving `app-dev` node is online and wakes the Instance first if it is asleep.
-  4. Loads the Project's current encrypted setup step list at dispatch and sends a sealed `instance.setup` order over NATS JetStream (`orbit.agent.<node>.orders`).
+  4. Loads the Project's current encrypted setup step list at dispatch and sends a signed `instance.setup` order.
   5. `orbit-agent` runs every step from the start of the list inside the Instance's container and stops at the first failure (`instance.setup_step_failed`).
-  6. Records the journaled receipt (`orbit.agent.<node>.receipts`) and marks the Operation `succeeded` or `failed`.
+  6. Records the journaled result and marks the Operation `succeeded` or `failed`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
 ## Flow
@@ -23,7 +23,7 @@ description: "Run a Project's current setup steps from start to finish inside an
 <div className="flow-at" data-chart="instance/setup"></div>
 
 <Accordion title="Changes from Orbit">
-- Runs inside the development Instance's container via a sealed `instance.setup` NATS JetStream order instead of on a host checkout.
+- Runs inside the development Instance's container via a signed `instance.setup` order instead of on a host checkout.
 - Wakes a sleeping development Instance automatically and loads the Project's current setup step list at dispatch.
 </Accordion>
 

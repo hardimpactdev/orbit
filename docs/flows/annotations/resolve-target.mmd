@@ -36,7 +36,7 @@ sequenceDiagram
     %%> Not included:
     %%> - no proxy chain or cycle, private or plain-HTTP proxy, other upstream port, path or address
     %%> - no suffix, wildcard, parent-domain or Instance-name guess; `instances.domain` alone never matches
-    %%> - no website contact, wake, node contact, Operation, JetStream order or RPC, and no cache
+    %%> - no website contact, wake, node contact, Operation, order or call, and no cache
     D-->>G: Route, Instance, Project, panel and grant rows
     alt the caller may read the one target
       alt it matches expected_target, or none was sent

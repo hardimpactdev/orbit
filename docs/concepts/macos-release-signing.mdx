@@ -3,7 +3,7 @@ title: "macOS release signing"
 description: "How the Hub authorizes, dispatches, verifies, retains, and recovers macOS release signing on mini."
 ---
 
-Orbit signs approved macOS release artifacts through the internal `macos.app_sign` Operation, dispatched from the Hub to the `mini` signing Node over sealed JetStream orders and temporary object channels.
+Orbit signs approved macOS release artifacts through the internal `macos.app_sign` Operation, dispatched from the Hub to the `mini` signing Node with signed orders and temporary files on the bulk lane.
 
 <div className="flow-at" data-chart="hub/macos-app-sign"></div>
 
@@ -112,7 +112,7 @@ Before downloading or spending a fresh one-use signing key, the Hub verifies `mi
 Before staging bytes, the Hub verifies caller authority, policy, idempotency state, `mini` readiness, and exclusive lock availability on `mini`.
 
 1. The Hub verifies the archive header (`PK\x03\x04` for `.app` ZIPs or `\x1f\x8b` for Darwin Agent `tar.gz`), streams the unsigned archive into `orbit-in-mini`, enforces the target size cap (512 MiB for `.app` ZIPs, 256 MiB for Darwin Agent `tar.gz`), and checks the computed SHA-256 against `expected_input_sha256` in constant time. Any failure or disconnect during staging removes the staged object and sends no order.
-2. The Hub records the `macos.app_sign` Operation and `Idempotency-Key` atomically in SQLite. Neither the sealed `SignOrder` nor SQLite ever stores raw archive bytes.
+2. The Hub records the `macos.app_sign` Operation and `Idempotency-Key` atomically in SQLite. Neither the signed `SignOrder` nor SQLite ever stores raw archive bytes.
 3. Ownership of both the exclusive `mini` claim and the `Idempotency-Key` claim transfers into the spawned Operation task. Dropping the caller future on disconnect detaches the wait without releasing either claim early, so no second caller can race `mini` or the key while `mini` is still signing.
 4. `mini` executes the order under the active logged-in unprivileged `primary_user` session, signs with hardened runtime, Library Validation enabled, and closed per-target entitlements (zero entitlements everywhere except `com.apple.security.cs.allow-jit=true` on Conn's `conn-cef-renderer`), re-extracts and verifies the signature, strict designated requirement, exact entitlements, pinned CEF `Info.plist` binding (for Conn), and bundle or Mach-O integrity, uploads the signed archive to `orbit-out-mini`, and returns a typed `AppSignReceipt`, `BinarySignReceipt`, or `ChromiumSignReceipt`.
 5. The Hub validates every field of the receipt against static policy and the sent order, reads and verifies the signed archive's node ownership, size, SHA-256, and header from `orbit-out-mini`, persists the retained output in private storage when called in retained mode before settling `succeeded`, deletes both temporary objects from `orbit-in-mini` and `orbit-out-mini`, settles the Operation in SQLite, and releases both claims.
@@ -208,4 +208,4 @@ Every failure maps to a stable machine-readable code and canonical non-2xx HTTP 
 | Cleanup delete bound per temporary object | 15 seconds (the Hub's hourly sweep removes any leftover after 24 hours) |
 | `Idempotency-Key` format | 1 to 128 ASCII chars from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-` |
 
-Because `macos.app_sign` is not a public HTTP or MCP endpoint and is not listed in `docs/openapi.json`, it has no live proof; behavior is verified through deterministic Rust unit, GitHub provenance, and Hub release-automation tests. See [Operations](/concepts/operations) for shared JetStream order sealing, journal, and timeout rules, and [Automatic releases and fleet rollouts](/concepts/fleet-releases) for Hub and Agent fleet rollouts.
+Because `macos.app_sign` is not a public HTTP or MCP endpoint and is not listed in `docs/openapi.json`, it has no live proof; behavior is verified through deterministic Rust unit, GitHub provenance, and Hub release-automation tests. See [Operations](/concepts/operations) for the shared order, journal, and timeout rules, and [Automatic releases and fleet rollouts](/concepts/fleet-releases) for Hub and Agent fleet rollouts.

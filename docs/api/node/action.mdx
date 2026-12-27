@@ -23,7 +23,7 @@ description: "Debug endpoint that sends one allow-listed action order to a node 
   1. Validates `kind` against the allow-list and checks `params` for secrets (`422 validation_failed`).
   2. Verifies the node exists in SQLite (`404 not_found`).
   3. Starts a `node.action` Operation with `input: {"kind": "<kind>", "params": <params>}` and returns HTTP `202 Accepted`.
-  4. Publishes a JetStream order on `orbit.agent.<node>.orders` (30-second timeout) and waits for its receipt on `orbit.agent.<node>.receipts`. On success, the agent output is recorded as the Operation's `result`.
+  4. Sends a signed order (30-second timeout) and waits for its result. On success, the agent output is recorded as the Operation's `result`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Flow
@@ -32,7 +32,7 @@ description: "Debug endpoint that sends one allow-listed action order to a node 
 
 <Accordion title="Changes from Orbit">
 - Added as a debugging endpoint for allow-listed agent actions that do not yet have dedicated Hub endpoints.
-- Uses strict allow-list and secret-redaction checks (`422 validation_failed`), and NATS JetStream orders (`orbit.agent.<node>.orders`) and receipts (`orbit.agent.<node>.receipts`) with `node.action` Operations.
+- Uses strict allow-list and secret-redaction checks (`422 validation_failed`), and signed orders with `node.action` Operations.
 </Accordion>
 
 ## Error codes

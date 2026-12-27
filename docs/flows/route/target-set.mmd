@@ -37,10 +37,10 @@ sequenceDiagram
       %%> Result:
       %%> - completes `route.target_set` immediately as `succeeded` with no web proxy converge
     else target changes
-      %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, cfgmgmt, and CSR signing
-      GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.forward on orbit.agent.{node}.orders
+      %% deviation: one whole-action signed route.caddy_converge order with a journaled result replaces Swamp, Ansible, cfgmgmt, and CSR signing
+      GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.forward on node.{node}.order
       %%> What it does:
-      %%> - publishes a sealed JetStream order (`route.caddy_converge`, 30 s timeout) with the Route pointed at the new Instance's container address on port 8080 (or its production live release)
+      %%> - calls the node with a signed order (`route.caddy_converge`, 30 s timeout) with the Route pointed at the new Instance's container address on port 8080 (or its production live release)
       A->>N: PATCH /id/route-&lt;id&gt;<br/>cut over traffic on admin.sock
       %%> What it does:
       %%> - only the Route's target changes, so the agent patches that Route's handlers through the admin socket without removing the domain
@@ -50,7 +50,7 @@ sequenceDiagram
       end
       alt every step succeeds
         N-->>A: Traffic cut over
-        A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · ok
+        A-->>GW: Answer the call<br/>journaled · ok
         GW->>A: Write APP_URL<br/>instance.sync_environment (development) · instance.release_environment (production live release)
         A->>N: Write APP_URL to the new Instance's .env
         %%> What it does:
@@ -64,7 +64,7 @@ sequenceDiagram
         Note over GW: Commit target and Instance changes<br/>changed: true · succeeded
       else a step fails
         N--xA: Converge failed
-        A--xGW: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
+        A--xGW: Answer with the failure<br/>or no answer in time
         Note over GW: Keep previous target<br/>status: failed
         %%> Result:
         %%> - keeps the previous Instance target serving and marks `route.target_set` as `failed`

@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane N icon=workflow pill=snapshot tone=green
   participant C as Rollout or operator<br/>HTTP
   participant G as Hub<br/>AI Router
-  participant N as NATS<br/>KV and updates
+  participant N as SQLite<br/>snapshot and catalog
   C->>G: ai-router:model:release<br/>POST /api/v1/ai-router/models/release
   %%> Send `provider`, `family` and `model`. Use the concrete ID of an offered model.
   Note over G: Check WireGuard identity, origin,<br/>Hub access and AI Router setup
@@ -48,7 +48,7 @@ sequenceDiagram
         else saved
           N-->>G: Snapshot saved
           opt the catalog changed
-            G->>N: Publish the catalog change
+            G-->>G: Hand the catalog to every Conn Server<br/>a call through its node
             %%> One update per release. It carries the catalog only, without the released versions.
           end
           G-->>C: 200 data, updated catalog and released

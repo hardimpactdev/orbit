@@ -23,10 +23,10 @@ sequenceDiagram
   alt refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted
-    %% deviation: sealed NATS request/reply call on orbit.agent.{node}.rpc; agent dials PostgreSQL or MySQL (TLS) on server private address in READ ONLY tx (25 s)
-    G->>E: Call database.tables or database.schema<br/>orbit.agent.{node}.rpc
+    %% deviation: call on orbit-bus: call on node.{node}.rpc; agent dials PostgreSQL or MySQL (TLS) on server private address in READ ONLY tx (25 s)
+    G->>E: Call database.tables or database.schema<br/>node.{node}.rpc
     %%> What it does:
-    %%> - sends a sealed NATS request (150-second timeout) with `driver`, server private `address`, `port` and owner login; nothing is stored
+    %%> - calls the node (150-second timeout) with `driver`, server private `address`, `port` and owner login; nothing is stored
     %%> - agent runs a fixed PostgreSQL or MySQL (TLS) catalog query in a `READ ONLY` transaction (25 s timeout), rolls back, caps at 500 rows / 64 KiB values / 15,000 B JSON and redacts the owner password
     alt read succeeds
       E-->>G: Reply with the catalog<br/>request's reply subject

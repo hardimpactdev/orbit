@@ -36,12 +36,12 @@ sequenceDiagram
     %%> - the Operation ID and poll hint at once; Operation input lists changed field names only, never values
     %%> Next:
     %%> - follow the Operation with `operation:show`
-    %% deviation: whole-action NATS JetStream orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace Swamp, SSH, cfgmgmt, and the Rust-engine multi-step plan
-    %% not built yet: NATS authentication, sealed environment files, and pruning old digest-named env files
+    %% deviation: whole-action signed orders with journaled results replace Swamp, SSH, cfgmgmt, and the Rust-engine multi-step plan
+    %% not built yet: pruning old digest-named env files
     alt systemd
       %% deviation: systemd update reuses whole-action process.create with the merged spec and current desired_state; Hub scheduler / Horizon release-container branch omitted
       %% not built yet: explicit stat pre-check for required_mount_paths before cycling the unit
-      GW->>A: Publish process.create order<br/>&lt;op&gt;.process.create.0 on orbit.agent.{node}.orders
+      GW->>A: Call with the process.create order<br/>&lt;op&gt;.process.create.0 on node.{node}.order
       %%> What it does:
       %%> - for a production Instance before its first release, records the merged spec without node contact (`release: "pending"`); when an `active` Process changes only Hub-side metadata (`restart_on_deploy`, `health_check`, `tool`), records it without contacting the node
       %%> - otherwise checks the node is online and sends the whole merged spec with the Process's current `desired_state` (and `instance_id` for an Instance, plus `"flavor": "production"` for a live production release)
@@ -56,21 +56,21 @@ sequenceDiagram
       A->>N: Read unit state<br/>systemctl is-active
       alt unit converged
         N-->>A: active or inactive
-        Note over A: Record in results journal<br/>ack order after receipt stored
-        A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+        Note over A: Store the result in the journal<br/>before the answer
+        A-->>GW: Answer the call<br/>ok · result
         Note over GW: Mark Process active<br/>succeeded
       else refused before any change, or previous unit restored
-        A--xGW: Publish receipt (error)<br/>process.invalid · process.candidate_invalid · process.activation_failed
+        A--xGW: Answer: error<br/>process.invalid · process.candidate_invalid · process.activation_failed
         %%> Refused before any change: `process.invalid`, `process.candidate_invalid`, `process.name_collision`, `process.target_unavailable` or `process.target_inactive`. A replaced unit that did not reach its state is put back with its previous state: `process.activation_failed`.
         Note over GW: Keep status and previous spec<br/>Operation failed
       else node offline, order fails, or timeout
         N--xA: Step failed
-        A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+        A--xGW: Answer with the error<br/>or no answer in time
         Note over GW: Mark Process failed<br/>previous spec kept · rerun converges
       end
     else docker (node only)
       %% deviation: agent parks the current container beside the new one instead of docker rm -f before docker run -d, so failed health checks roll back to the previous container (process.upgrade_rolled_back)
-      GW->>A: Publish process.update order<br/>&lt;op&gt;.process.update.0 on orbit.agent.{node}.orders
+      GW->>A: Call with the process.update order<br/>&lt;op&gt;.process.update.0 on node.{node}.order
       %%> What it does:
       %%> - when an `active` Process changes only Hub-side metadata (`restart_on_deploy` or `health_check`), records it without contacting the node
       %%> - otherwise checks the node is online and sends `image`, `environment`, `mounts`, `ports`, `restart_policy`, `health_check`, `previous_health_check`, and current `start` state (25-minute Hub order timeout)
@@ -89,21 +89,21 @@ sequenceDiagram
       %%> Waits up to 30 s for the container to run, confirms it stays running with the same start after 5 s, then checks any explicit `health_check` and observed Docker `HEALTHCHECK`. An explicit `health_check` alone uses `health_check.timeout_seconds` (default 30 s); an observed Docker `HEALTHCHECK` alone uses 30 s by default, or a bounded 75 s window after the 5 s stability check for a replacement candidate with an Orbit-provided `startup.healthcheck_command` so 30 s Docker probe intervals (t35/t65) can complete while passing immediately once `healthy`. When both an explicit `health_check` and an observed Docker `HEALTHCHECK` are present, the check uses `max(health_check.timeout_seconds, 30 s)` (30 s when unset).
       alt check passed
         N-->>A: running or stopped
-        Note over A: Remove parked container · journal receipt<br/>ack order after receipt stored
-        A-->>GW: Publish receipt (ok)<br/>applied or unchanged
+        Note over A: Remove parked container · store the result in the journal<br/>before the answer
+        A-->>GW: Answer: ok<br/>applied or unchanged
         Note over GW: Mark Process active<br/>succeeded
       else check failed and rolled back
         A->>N: Switch back to previous container<br/>previous image, settings, health_check
         %%> Rollback verification clears the candidate startup override and checks the restored container with `previous_health_check` and the standard 30 s Docker `HEALTHCHECK` floor (`max(previous_health_check.timeout_seconds, 30 s)` when both are present).
-        A--xGW: Publish receipt (process.upgrade_rolled_back)<br/>orbit.agent.{node}.receipts
+        A--xGW: Answer with the error<br/>process.upgrade_rolled_back
         %%> Report the candidate startup or verification failure separately from the verified rollback. Refuse an order that would discard an existing container policy. The confined ownership kind also makes older agents refuse the container on downgrade.
         Note over GW: Restore previous spec<br/>Process active · Operation failed
       else refused before any change
-        A--xGW: Publish receipt (process.invalid)<br/>orbit-docker refused the request
+        A--xGW: Answer: process.invalid<br/>orbit-docker refused the request
         Note over GW: Keep status and previous spec<br/>Operation failed
       else pull, swap, or rollback failed
         N--xA: Step failed
-        A--xGW: Publish receipt (error) or timeout<br/>process.rollback_failed · process.converge_failed
+        A--xGW: Answer with the error, or no answer in time<br/>process.rollback_failed · process.converge_failed
         Note over GW: Mark Process failed<br/>Operation failed
       end
     end

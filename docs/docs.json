@@ -177,6 +177,7 @@
               "api/node/doctor",
               "api/node/update",
               "api/node/credentials",
+              "api/node/bus-certificate",
               "api/node/remove",
               "api/node/converge",
               "api/node/maintenance-run",

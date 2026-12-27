@@ -9,7 +9,7 @@ sequenceDiagram
   %% lane PG icon=database pill=target tone=purple
   %% deviation: combined separate read.mmd and write.mmd into one database/query chart; HTTP / MCP caller lane replaces CLI / MCP lane — single POST /query endpoint with write flag
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: a sealed database.query request/reply call and a JetStream database.write order dialing the server private address replace docker.container.read and database.sql.*
+  %% deviation: a database.query call and a database.write order dialing the server private address replace docker.container.read and database.sql.*
   participant G as Hub<br/>orbit-hub
   participant A as Server node<br/>orbit-agent
   %% not built yet: SQLite and registered external database queries, plus write-outcome recovery fence and MySQL drain check
@@ -32,10 +32,10 @@ sequenceDiagram
     %%> Failure:
     %%> - starts no Operation
   else read (write is false)
-    G->>A: Call database.query<br/>orbit.agent.{node}.rpc
+    G->>A: Call database.query<br/>node.{node}.rpc
     %%> What it does:
     %%> - takes no server fence and starts no Operation; refused while a server Operation holds the server (`409 operation.target_busy`)
-    %%> - sends a sealed NATS request with `driver`, server private `address`, `port`, owner login, and `sql` (150-second timeout); nothing is stored
+    %%> - calls the node with `driver`, server private `address`, `port`, owner login, and `sql` (150-second timeout); nothing is stored
     Note over A: Check SQL rules<br/>1 statement · read allowlist · 16,384 bytes
     %%> Refuses before connecting:
     %%> - `validation.failed`, `database.sql_multiple_statements`, `database.write_required`, or `database.query_refused`
@@ -57,17 +57,17 @@ sequenceDiagram
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; poll `operation:show` until terminal
-    G->>A: Order database.write<br/>&lt;op&gt;.database.write.0 on orbit.agent.{node}.orders
+    G->>A: Order database.write<br/>&lt;op&gt;.database.write.0 on node.{node}.order
     %%> What it does:
-    %%> - publishes a sealed JetStream order with `driver`, server private `address`, `port`, owner login, and `sql` (5-minute timeout)
+    %%> - calls the node with a signed order with `driver`, server private `address`, `port`, owner login, and `sql` (5-minute timeout)
     Note over A: Check SQL rules<br/>1 statement · 16,384 bytes
     %%> Refuses before connecting:
     %%> - `validation.failed` or `database.sql_multiple_statements`
     A->>PG: Execute statement as owner login<br/>PG / MySQL TLS · 25 s timeout
     %%> What it does:
     %%> - executes the single statement on PostgreSQL or MySQL (TLS required) at the server's private address and returns only the affected row count
-    %% deviation: write receipt returns row_count and truncated: false without backend field — matches built handler
-    A-->>G: Receipt on orbit.agent.{node}.receipts<br/>row_count · truncated: false
+    %% deviation: the write result returns row_count and truncated: false without backend field — matches built handler
+    A-->>G: Answer the call<br/>row_count · truncated: false
     %%> Failure:
     %%> - SQL validation codes, `database.connect_failed`, `database.query_failed`, or `database.write_outcome_unknown` (write may have committed)
     %% not built yet: holding write fence and verifying session drain after database.write_outcome_unknown

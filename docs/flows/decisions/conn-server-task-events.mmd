@@ -4,12 +4,12 @@ sequenceDiagram
   %% not built yet: Hub task driver and orbit-agent Conn Server attention event relay (ADR 0279)
   autonumber
   %% lane GW icon=gateway pill=decides tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane Bus icon=workflow pill=bus tone=green
   %% lane Agent icon=server pill=relays tone=amber
   %% lane Conn icon=terminal pill=instance tone=gray
   %% deviation: removed CLI lane, Swamp operation-task-copy-turn workflow, tasks.copy_turn Operation, turn locks, settling loop, copy_turn_unended holds, and transcript archive — ADR 0279 Conn Server event-driven task driver
   participant GW as Hub<br/>orbit-gateway
-  participant NATS as NATS<br/>observations · orders
+  participant Bus as orbit-bus<br/>chat reports · orders
   participant Agent as Node agent<br/>orbit-agent
   participant Conn as Task instance<br/>Conn Server
   Note over GW: Decide next role turn<br/>parent task
@@ -29,7 +29,7 @@ sequenceDiagram
   %%> What it does:
   %%> - Conn Server runs the turn inside the task instance and owns the conversation transcript; `orbit-agent` pulls usage and line diff once per minute (and once at completion)
   %%> - the container holds no Hub credential and never calls the Hub (`task-instance:handoff` is dropped)
-  %% deviation: orbit-agent subscribes to Conn Server attention events (turn_finished, turn_failed, input, approval, cleared) and relays them with turn-end receipts over NATS instead of RPC question interception — ADR 0279
+  %% deviation: orbit-agent subscribes to Conn Server attention events (turn_finished, turn_failed, input, approval, cleared) and relays them with turn-end receipts instead of RPC question interception — ADR 0279
   Conn-->>Agent: Emit attention event<br/>turn_finished · turn_failed · input · approval · cleared
   %%> Events relayed:
   %%> - `turn_finished`: the turn's run ended; the agent may still be at work (a background build, a subagent), so no receipt is read yet
@@ -37,13 +37,14 @@ sequenceDiagram
   %%> - `input`: agent asked a question
   %%> - `approval`: agent requested approval
   %%> - `cleared`: pending question or approval resolved in Conn
-  Agent->>NATS: Publish observation<br/>event
+  Agent->>Bus: Report the whole chat<br/>hub.chat.{node}
   %%> What it does:
-  %%> - sends no `Nats-Msg-Id`: JetStream compares it across all nodes, so another node could suppress the observation by using its ID first
-  NATS->>GW: Consume observation<br/>Hub task driver
+  %%> - one report holds how the last turn ended and every question and approval that is open. The newest replaces the one before, so a lost one costs nothing
+  %%> - sends every chat again when the node connects and when the Hub comes back. A report the Hub refuses goes out five times at most and then waits for the chat's next change
+  Bus->>GW: Pass the report on<br/>Hub task driver
   %%> What it does:
-  %%> - delivers the observations of one node about one Instance in order; another node's observations never hold them up, and are ignored unless the Instance is on that node
-  %%> - a repeated observation changes nothing: a request, a run's end and a settle each advance the task once
+  %%> - ignores a report unless the Instance is on the node that sent it
+  %%> - a repeated report changes nothing: a request, a run's end and a settle each advance the task once
   %% deviation: after a run ends, orbit-agent asks Conn Server to report when the agent's work is settled instead of reading the receipt at turn end — ADR 0279
   Agent->>Conn: Hold conn_thread_wait<br/>untilDelegatedWorkSettled · one per thread
   %%> What it does:
@@ -53,14 +54,14 @@ sequenceDiagram
   %%> Result:
   %%> - `orbit-agent` relays the settle; it reads no receipt and keeps no receipt state
   %%> - a permanent refusal is relayed instead, and the Hub flags `turn_failed` with Conn's text
-  Agent->>NATS: Publish settled observation<br/>result run
-  NATS->>GW: Consume observation<br/>Hub task driver
+  Agent->>Bus: Report the chat as settled<br/>result run
+  Bus->>GW: Pass the report on<br/>Hub task driver
   GW->>Agent: task.receipt call<br/>Instance + handoff ID · newest first
   Agent-->>GW: Receipt file<br/>present · missing · invalid · unreadable
   %%> What it does:
   %%> - one exact file per call in `<git-common-dir>/orbit/receipts/`, named by the UUID handoff ID; stops at the first usable receipt
   %%> - runs outside the Hub's database transaction; a workflow that moved on meanwhile keeps its state
-  %%> - a node that does not answer fails the observation, which comes back later, never a missing receipt
+  %%> - a node that does not answer fails the report, which comes back later, never a missing receipt
   alt work settled with valid receipt
     Note over GW: Advance task flow<br/>check · review · publish
     %%> Result:

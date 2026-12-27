@@ -3,7 +3,7 @@ sequenceDiagram
   %% command: instance:destroy
   %% kind: instance.destroy
   %% deviation: HTTP/MCP replaces CLI
-  %% deviation: NATS JetStream orders (route.caddy_converge, instance.destroy) and journaled receipts replace Swamp, Ansible, and ssh steps
+  %% deviation: signed orders (route.caddy_converge, instance.destroy) with journaled results replace Swamp, Ansible, and ssh steps
   %% deviation: covers both development (teardown steps + container/ACL/mirror/sleep cleanup) and production (flavor=production release containers + shared volume + release dir) in one chart
   %% deviation: failed destroy marks Instance failed for retry; admission uses operation.target_busy, instance.default_has_copies, and Idempotency-Key safe retries
   %% deviation: a macOS Instance (a VMPal clone) is stopped and its clone bundle deleted by the macOS host's agent; the Linux path is unchanged
@@ -19,12 +19,12 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Hub<br/>orbit-hub
   participant D as Database<br/>Hub records
-  participant N as NATS JetStream<br/>orders · receipts
+  participant N as orbit-bus<br/>orders · results
   participant A as Node agent<br/>orbit-agent · Incus
   participant H as macOS host<br/>orbit-agent · VMPal
   opt Mac agent startup before orders, independent of destroy
     Note over H: Lock VM operations and snapshot local task clones
-    H->>G: Core NATS · orbit.agent.{node}.instance_inventory<br/>fresh request ID · Node-owned inbox
+    H->>G: Ask for the Instance inventory<br/>hub.instances.{node} · fresh request ID
     G->>D: Read every Instance ID on the authenticated Node in one query
     alt Complete read for this Node
       G-->>H: Node · request ID · complete · count · IDs
@@ -70,17 +70,17 @@ sequenceDiagram
     %%> - HTTP `202 Accepted` with the running `instance.destroy` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
     opt Instance has Routes
       G->>D: Mark Routes removing
-      G->>N: Publish route.caddy_converge order<br/>orbit.agent.{node}.orders
+      G->>N: Call with the route.caddy_converge order<br/>node.{node}.order
       %%> What it does:
       %%> - confirms the node is online and withdraws the Instance's Routes (`<op>.route.caddy-converge.0`) from the node's web server before removing the container
       N->>A: Converge web server sites
-      A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
-      N-->>G: Deliver receipt
+      A-->>N: Answer the call<br/>journaled result
+      N-->>G: Pass the answer on
       G->>D: Delete Route records
     end
-    G->>N: Publish instance.destroy order<br/>orbit.agent.{node}.orders
+    G->>N: Call with the instance.destroy order<br/>node.{node}.order
     %%> What it does:
-    %%> - confirms the node is online and publishes a sealed `instance.destroy` order (`<op>.instance.destroy.0`) on NATS JetStream (90 min timeout)
+    %%> - confirms the node is online and calls the node with a signed `instance.destroy` order (`<op>.instance.destroy.0`) (90 min timeout)
     %%> - sends teardown steps for a development Instance (with `nested: true` and the Project's `fleet` for a nested Instance, whose container and inner volume are in the node's nested project, also after a create that failed; an asleep nested Instance is woken first, as one with teardown steps is), or `flavor: "production"` for a production Instance
     alt Linux node (Incus)
     N->>A: Deliver order<br/>journal check first
@@ -101,10 +101,10 @@ sequenceDiagram
       %%> - deletes the Instance's own network ACL, which every release container named
       %%> - deletes the custom volume `instance-{id}-shared` (and its data), the bare mirror, and `/var/lib/orbit/production/{id}/`
     end
-    A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+    A-->>N: Answer the call<br/>journaled result
     %%> What it does:
-    %%> - records the result in the agent's results journal, publishes the receipt, then acknowledges the order
-    N-->>G: Deliver receipt
+    %%> - stores the result in the agent's journal before it answers
+    N-->>G: Pass the answer on
     else macOS node (VMPal)
       N->>H: Deliver order<br/>journal check first
       Note over H: Stop the VM, then delete its clone<br/>stop --force · delete --force --permanently
@@ -114,11 +114,11 @@ sequenceDiagram
       %%> - each host command runs as a fixed argv vector, `launchctl asuser <uid> sudo -n -H -u #<uid> -- /Applications/VMPal.app/Contents/Helpers/VMPalMachine.app/Contents/MacOS/VMPalMachine --cli ...`, never through `sh -c` or an interpolated shell string, and the clone name is the validated name
       %%> - a VM already stopped, or a bundle already gone, is a retry that goes on from where it stopped
       alt VM and clone removed
-        H-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+        H-->>N: Answer the call<br/>journaled result
       else stop or delete fails
-        H-->>N: Publish failed receipt<br/>VM or clone bundle still there
+        H-->>N: Answer with the failure<br/>VM or clone bundle still there
       end
-      N-->>G: Deliver receipt
+      N-->>G: Pass the answer on
     end
     alt destroy succeeds
       G->>D: Delete Instance and finish<br/>cascades Processes · Schedules · .env · attachments

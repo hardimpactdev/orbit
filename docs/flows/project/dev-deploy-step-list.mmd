@@ -24,7 +24,7 @@ sequenceDiagram
   %%> - looks up the Project by `slug` (`404 not_found` if absent)
   %%> - reads the ordered dev deploy steps and decrypts each step's `command`
   %%> Not included:
-  %%> - no node contact, no Operation, no JetStream order
+  %%> - no node contact, no Operation, no order
   alt allowed
     D-->>G: Ordered dev deploy steps
     %% deviation: returns data[] without meta wrapper — standard list API envelope for bounded step lists

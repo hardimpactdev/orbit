@@ -2,7 +2,7 @@ sequenceDiagram
   %% command: database:server:transfer
   %% kind: database_server.transfer
   %% deviation: cold Docker volume export/import over the bulk lane (staged on the source, read by the destination with a signed ticket) moves PostgreSQL, MySQL, and Valkey servers in one path; no per-engine SQL dump
-  %% deviation: whole-action orders over NATS JetStream (database_server.transfer_export, database_server.transfer_import, instance.connection_environment, database_server.transfer_retire, database_server.transfer_restore) with journaled receipts
+  %% deviation: whole-action signed orders (database_server.transfer_export, database_server.transfer_import, instance.connection_environment, database_server.transfer_retire, database_server.transfer_restore) with journaled results
   %% not built yet: hot replication transfer and whole database role relocation
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -30,47 +30,47 @@ sequenceDiagram
     Note over GW: One transaction<br/>claim the server · mark it transferring · record its previous status
     %%> While the server is `transferring`, `instance:transfer` refuses every Instance attached to it (`409 database.server_busy`), and other Operations on the server get `409 operation.target_busy`.
     GW-->>C: 202 Accepted<br/>database_server.transfer Operation · poll_after_seconds
-    GW->>S: database_server.transfer_export order<br/>orbit.agent.{source}.orders · <op>.database-server.transfer-export.0
+    GW->>S: database_server.transfer_export order<br/>node.{source}.order · <op>.database-server.transfer-export.0
     %%> What it does:
     %%> - drops the slug from the node's active servers file, so a reboot does not start the server again
     %%> - stops the server's container: the cold stop is the write boundary for PostgreSQL, MySQL, and Valkey alike (downtime starts)
     %%> - archives the stopped data volume `<prefix>-<slug>-data` into its transfer staging folder, at most 64 GiB (`database.server_transfer_too_large`), immutable until `bulk.release` or the ticket's end; the volume itself stays untouched
-    S-->>GW: Receipt · sha256 · bytes
+    S-->>GW: Result · sha256 · bytes
     Note over GW: Sign a transfer ticket<br/>this archive only · source to destination · size and digest · record it
     %%> An archive the source reports as larger than 64 GiB gets no ticket (`database.server_transfer_too_large`).
-    GW->>S: bulk.offer order<br/>orbit.agent.{source}.orders · <op>.bulk.offer.0
+    GW->>S: bulk.offer order<br/>node.{source}.order · <op>.bulk.offer.0
     %%> What it does:
     %%> - checks the ticket with the pinned Hub key, and admits the destination's addresses to the bulk port
-    S-->>GW: Receipt
-    GW->>D: bulk.fetch order<br/>orbit.agent.{dest}.orders · <op>.bulk.fetch.0
+    S-->>GW: Result
+    GW->>D: bulk.fetch order<br/>node.{dest}.order · <op>.bulk.fetch.0
     %%> What it does:
     %%> - reads the archive from the source over mutual TLS (LAN, then WireGuard) with the ticket
     %%> - syncs each 4 MiB block before its BLAKE3 checkpoint, and resumes there after a lost connection or an agent restart
     %%> - checks SHA-256 and byte length and holds the archive
-    D-->>GW: Receipt
+    D-->>GW: Result
     GW->>S: bulk.release order<br/><op>.bulk.release.0
-    S-->>GW: Receipt · staged archive removed
-    GW->>D: database_server.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.database-server.transfer-import.0
+    S-->>GW: Result · staged archive removed
+    GW->>D: database_server.transfer_import order<br/>node.{dest}.order · <op>.database-server.transfer-import.0
     %%> What it does:
     %%> - refuses when a container or volume for the slug already exists on the destination (`database.server_transfer_destination_exists`)
     %%> - checks the archive it holds again (`database.server_transfer_archive_mismatch`)
     %%> - restores `<prefix>-<slug>-data`, pulls the pinned image, starts the permanent container on the destination's private address and Instance bridge, and verifies the admin login and engine version
     %%> - adds the slug to the destination's active servers file
     %%> - when a step fails, removes the container and the volume this import made
-    D-->>GW: Receipt · address · bridge address · version
+    D-->>GW: Result · address · bridge address · version
     Note over GW: Ownership switch<br/>one transaction: server node and addresses to destination · previous status back · record forward.switch
     %%> From the switch on, the destination serves the server and takes writes: the transfer never removes it and never goes back to the source.
     %%> Each step after the switch records itself and is tried again with fresh order ids.
     loop each attached Instance
-      GW->>I: instance.connection_environment order<br/>orbit.agent.{node}.orders · <op>.instance.connection-environment.instance-<id>
+      GW->>I: instance.connection_environment order<br/>node.{node}.order · <op>.instance.connection-environment.instance-<id>
       %%> What it does:
       %%> - re-renders the Instance's `.env` keys and its container network ACL for the server's new address, clears the config cache, and reloads active units
-      I-->>GW: Receipt
+      I-->>GW: Result
     end
     GW->>S: database_server.transfer_retire order<br/><op>.database-server.transfer-retire.0
     %%> What it does:
     %%> - removes the stopped container by its inspected Docker ID and the source volume `<prefix>-<slug>-data`, so a later server with the same slug on the source starts empty
-    S-->>GW: Receipt
+    S-->>GW: Result
     alt every step succeeded
       Note over GW: Operation succeeded
     else a step before the switch failed
@@ -81,7 +81,7 @@ sequenceDiagram
       GW->>S: database_server.transfer_restore order<br/><op>.database-server.transfer-restore.0
       %%> What it does:
       %%> - starts the source container on its untouched volume, verifies the admin login and engine version, and adds the slug back to the active servers file
-      S-->>GW: Receipt
+      S-->>GW: Result
       Note over GW: Operation failed<br/>server back to its previous status on source
     else a step after the switch kept failing
       Note over GW: Operation failed<br/>database.server_transfer_incomplete · runs on destination · source stays stopped

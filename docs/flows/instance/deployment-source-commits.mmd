@@ -32,7 +32,7 @@ sequenceDiagram
     %%> - checks each candidate's ancestry with GitHub's compare API (`descends` is `true` for `ahead` or `identical`)
     %%> - uses a GitHub App installation token (`contents: read`) when installed, or an anonymous request otherwise (public repositories only; 60 requests an hour)
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     alt GitHub answered 200
       GH-->>G: Commits and compare statuses
       G-->>C: 200 Commits<br/>data: head · commits · reached_base · truncated

@@ -1,153 +1,95 @@
 ---
 title: "Live events"
-description: "How Orbit streams committed record changes over NATS to authenticated panels and clients, with subjects, envelopes, event types, and reconnect rules."
+description: "How Orbit tells people's apps that a fleet record changed: where to connect, the ticket, what a notice holds, and what to do after a gap."
 ---
 
-The Hub publishes a live event whenever a fleet record commits a change so panels and clients stay current without polling. HTTP and MCP remain the only ways to mutate state; live events only notify subscribers that data they loaded has changed.
+When a fleet record changes, the Hub tells every connected app what kind of record changed and which one. The app then reads that record over HTTP, so it stays current without polling. A notice holds no record data: the HTTP API decides what each app may read.
 
-## Discovery
+HTTP and MCP remain the only ways to change anything.
 
-Call [`realtime:show`](/api/realtime/show) (`GET /api/v1/realtime`) from an authorized node to learn where to connect and what to subscribe to:
+## Find the message bus
+
+Call [`realtime:show`](/api/realtime/show) (`GET /api/v1/realtime`) from a node with a grant to the Hub:
 
 ```json
 {
   "data": {
-    "url": "wss://hub.orbit:4223",
-    "subject": "orbit.events.>",
-    "events": [
-      "node.created",
-      "node.updated",
-      "node.deleted",
-      "instance.created",
-      "instance.updated",
-      "instance.deleted",
-      "route.created",
-      "route.updated",
-      "route.deleted",
-      "cluster.created",
-      "cluster.updated",
-      "cluster.deleted",
-      "process.created",
-      "process.updated",
-      "process.deleted",
-      "schedule.created",
-      "schedule.updated",
-      "schedule.deleted",
-      "tool.created",
-      "tool.updated",
-      "tool.deleted",
-      "operation.created",
-      "operation.updated",
-      "activity.created"
-    ]
+    "endpoints": ["quic://10.6.0.1:4470"],
+    "root": "-----BEGIN CERTIFICATE-----\n...",
+    "subject": "conn.events",
+    "auth_endpoint": "/api/v1/realtime/auth",
+    "events": ["node.updated", "instance.updated", "operation.updated"]
   }
 }
 ```
 
-`url` comes from `ORBIT_REALTIME_URL` on the Hub and is `null` until configured. `subject` is `<prefix>.events.>` (default `orbit.events.>`). The response holds no secrets.
-
-## Connecting and authenticating
-
-Every NATS WebSocket client—including Conn and its Orbit Panel—mints a short-lived grant before connecting or reconnecting by calling [`realtime:auth`](/api/realtime/auth) (`POST /api/v1/realtime/auth`). Browser WebSockets are never admitted by WireGuard IP alone.
-
-```js
-import { connect } from "nats.ws";
-
-const auth = await fetch("/api/v1/realtime/auth", { method: "POST" }).then((r) => r.json());
-const nc = await connect({ servers: url, token: auth.data.token });
-for await (const msg of nc.subscribe(subject)) {
-  const event = JSON.parse(new TextDecoder().decode(msg.data));
-  apply(event);
-}
-```
-
-The Hub's NATS auth callout verifies the signed grant's signature, expiry, subject prefix, and WireGuard peer address, and issues a user credential valid until `expires_at` (15 minutes from mint) with least-privilege permissions:
-
-- **Subscribe only:** allowed only on `<prefix>.events.>` (default `orbit.events.>`).
-- **No publish:** publishing to any subject is denied.
-- **Peer-bound:** a grant is valid only from the WireGuard address that minted it.
-- **Invalid or expired grant:** refused immediately.
-- **Renewal:** before or when the 15-minute grant expires, call `POST /api/v1/realtime/auth` for a new grant and reconnect.
-
-Browser clients require a WebSocket listener on the Hub's NATS server alongside `ORBIT_REALTIME_URL`.
-
-## Subjects and envelope
-
-Each committed change publishes to `<prefix>.events.<type>` (for example `orbit.events.process.updated`) using one JSON envelope:
-
-```json
-{
-  "type": "process.updated",
-  "id": 42,
-  "at": "2026-12-07T15:00:00.123Z",
-  "data": {
-    "id": 42,
-    "node": "app-dev",
-    "name": "web",
-    "status": "failed"
-  }
-}
-```
-
-| Field | Contract |
+| Field | Meaning |
 | --- | --- |
-| `type` | `<family>.<change>`, matching the subject suffix (such as `process.updated`). |
-| `id` | Record ID: an integer for Instances, Routes, Processes, and Activity; a node name string for nodes; a UUID string for Operations. |
-| `at` | UTC timestamp when the change committed. |
-| `data` | A fixed, secret-free snapshot of the record captured at commit time, or a short identifying snapshot for `*.deleted` events. |
+| `endpoints` | Where the fleet's [message bus](/architecture#message-bus) is now. It can move to another node, so ask again when you cannot reach it. |
+| `root` | The Fleet Root CA certificate. The bus proves itself with a certificate under it. |
+| `subject` | What to subscribe to. |
+| `auth_endpoint` | Where to get a ticket. |
+| `events` | Every type you can receive, those of enabled [extensions](/concepts/extensions) included. |
 
-The Hub reads each change's fixed JSON snapshot in the same database transaction as the write and publishes it only after that transaction commits. Rolled-back changes send nothing, and committed changes go out in commit order even if a later write updates or deletes the record before delivery. A transaction never waits on NATS. Snapshots never include Operation `input` or `result`, Process `spec` or runtime configuration, Instance `.env` values, or Activity `properties`. Every string value in `data` also runs through secret redaction before publish.
+The answer holds no secrets.
+
+## Connect
+
+The bus speaks QUIC only, inside the WireGuard network. A web page cannot connect to it. Conn uses the Rust client in `contracts/bus-client`.
+
+1. Get a ticket from [`realtime:auth`](/api/realtime/auth). It lasts 15 minutes and is for the calling node.
+2. Connect to an endpoint with the ticket, trusting `root` alone.
+3. Subscribe to `subject`. An app may do nothing else on the bus: it cannot publish, call or read another subject.
+4. Get the next ticket before this one ends and renew the connection with it. Without one, the bus ends the connection.
+
+The bus also ends the connection as soon as the node loses its grant to the Hub or is removed, however long the ticket still counts.
+
+## Notices
+
+```json
+{ "type": "process.updated", "id": 42 }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `type` | `<family>.<change>`, one of `events`. |
+| `id` | Which record: a number, a name or a UUID. It is `null` for an event that only one Conn profile may know: read your own profile again. |
+| `task_id` | The task the event belongs to, when it names one. |
+
+The Hub sends a notice only after the database transaction commits, in commit order. A change that was rolled back sends nothing. Several changes of one record at the same moment can arrive as one notice.
 
 ## Event types
 
-| Type | `id` | Fires when | `data` (fixed commit-time snapshot) |
+| Type | `id` | Fires when | Read |
 | --- | --- | --- | --- |
-| `node.created` | Node name | A node is registered. | `{ name, host, roles[] { role, status, created_at }, online, health, kernel, reboot_required, agent { state, since }, wireguard_ip, lan_ip, last_seen, version, created_at, platform }` |
-| `node.updated` | Node name | A node changes its metadata, keys, roles, liveness, kernel facts, reboot flag, settings or device platforms, or reports state after maintenance. | `{ name, host, roles[] { role, status, created_at }, online, health, kernel, reboot_required, agent { state, since }, wireguard_ip, lan_ip, last_seen, version, created_at, platform, devices? { ios?, android? } }` |
-| `node.deleted` | Node name | A node is removed. | `{ name }` |
-| `instance.created` | Instance ID | An Instance is created. | `{ id, project, project_id, node, name, status, branch, domain, url, container, kind, power, starting_commit, created_at, updated_at }` (no `.env` values) |
-| `instance.updated` | Instance ID | An Instance changes state or metadata. | `{ id, project, project_id, node, name, status, branch, domain, url, container, kind, power, starting_commit, created_at, updated_at }` (no `.env` values) |
-| `instance.deleted` | Instance ID | An Instance is removed. | `{ id, name, project_id, node }` |
-| `route.created` | Route ID | A Route is created. | `{ id, domain, publication, node, instance_id, upstream, web_root, status, targets, updated_at }` |
-| `route.updated` | Route ID | A Route changes target or status. | `{ id, domain, publication, node, instance_id, upstream, web_root, status, targets, updated_at }` |
-| `route.deleted` | Route ID | A Route is removed. | `{ id, domain, node }` |
-| `process.created` | Process ID | A Process is created. | `{ id, node, instance_id, name, runtime, desired_state, status, runtime_status, updated_at }` (no `spec` or runtime configuration) |
-| `process.updated` | Process ID | A Process changes state or status. | `{ id, node, instance_id, name, runtime, desired_state, status, runtime_status, updated_at }` (no `spec` or runtime configuration) |
-| `process.deleted` | Process ID | A Process is removed. | `{ id, name, node, instance_id }` |
-| `tool.created` | Tool ID | A Tool is installed or adopted. | `{ id, node, manager, package, display_name, status, installed_version, available_version, needs_quit, updates_checked_at, failed_operation, error_code, repository, desired_version, version_constraint, owned, core, pinned, created_at, updated_at }` |
-| `tool.updated` | Tool ID | A Tool changes intent, pin, status, observed version, display name, or update availability. | `{ id, node, manager, package, display_name, status, installed_version, available_version, needs_quit, updates_checked_at, failed_operation, error_code, repository, desired_version, version_constraint, owned, core, pinned, created_at, updated_at }` |
-| `tool.deleted` | Tool ID | A Tool is removed. | `{ id, node, manager, package }` |
-| `operation.created` | Operation UUID | An Operation starts. | `{ id, node, kind, status, error, created_at, finished_at, progress[] { phase, state, seconds } }` (no `input` or `result`) |
-| `operation.updated` | Operation UUID | An Operation updates status, finishes, or reports a phase. | `{ id, node, kind, status, error, created_at, finished_at, progress[] { phase, state, seconds } }` (no `input` or `result`) |
-| `activity.created` | Activity ID | A change or failure outside Activity lookups is recorded. | `{ id, request_id, command, status, error_code, message, caller_node, target_node, target_type, target_id, operation_id, duration_ms, created_at }` (no `properties`) |
+| `node.created`, `node.updated`, `node.deleted` | Node name | A node is registered, changes its metadata, keys, roles, liveness or reported state, or is removed. | [`node:show`](/api/node/show) |
+| `instance.created`, `instance.updated`, `instance.deleted` | Instance ID | An Instance is created, changes, or is removed. | [`instance:show`](/api/instance/show) |
+| `route.created`, `route.updated`, `route.deleted` | Route ID | A Route is created, changes target or status, or is removed. | [`route:show`](/api/route/show) |
+| `cluster.created`, `cluster.updated`, `cluster.deleted` | Cluster ID | A Cluster is created, changes, or is removed. | [`cluster:show`](/api/cluster/show) |
+| `process.created`, `process.updated`, `process.deleted` | Process ID | A Process is created, changes state, or is removed. | [`process:show`](/api/process/show) |
+| `schedule.created`, `schedule.updated`, `schedule.deleted` | Schedule ID | A Schedule is created, changes or ends a run, or is removed. | [`schedule:show`](/api/schedule/show) |
+| `tool.created`, `tool.updated`, `tool.deleted` | Tool ID | A Tool is installed or adopted, changes, or is removed. | [`tool:show`](/api/tool/show) |
+| `operation.created`, `operation.updated` | Operation UUID | An Operation starts, reports a phase, or changes status. | [`operation:show`](/api/operation/show) |
+| `activity.created` | Activity ID | A change or failure outside Activity lookups is recorded. | [`activity:show`](/api/activity/show) |
+| `pull_request.invalidated` | `pull-requests` | The Hub's view of the pull requests changed. | The pull request list |
+| `annotation.invalidated` | `annotations` | An annotation was added, changed or removed. | [`annotation:list`](/api/annotations/list) |
 
-Notes on specific families:
+Extensions add their own types, such as `task.updated`.
 
-- **Kernel status.** A change to the running release, installed image or security result triggers `node.updated`. A new sampling time alone sends no event. Treat missing or `null` [kernel status](/concepts/node-maintenance#kernel-status) as unknown. Read [`node:show`](/api/node/show) for current evidence because an event snapshot can go stale.
-- **Node rename.** After commit, the Hub sends `node.deleted` for the old name and then `node.updated` for the new name. Remove the old entry before applying the new snapshot.
-- **Node liveness:** Operator nodes report `agent.state: "agentless"`, `agent.since: null`, and `health: "agentless"` in node snapshots. A routine heartbeat sends no event. `node.updated` fires once when a node comes online (a presence put) and once when it goes offline (15 seconds after its last put), and when its metadata, keys, or roles change. `last_seen` in the snapshot is the node's last presence put when the event was made; later heartbeats do not update it, so read [`node:show`](/api/node/show) for the current value.
-- **Tool observation:** Updating `updates_checked_at` on a no-op periodic check does not emit `tool.updated`. The event fires when `installed_version`, `display_name`, `available_version`, `needs_quit`, status, pin, intent, or the first-ever `updates_checked_at` changes.
-- **Activity:** Successful read calls are excluded from `activity.created`, matching the default [`activity:list`](/api/activity/list) view, and `properties` is never included in live events.
+- **Node rename.** The Hub sends `node.deleted` for the old name and then `node.updated` for the new name.
+- **Node liveness.** `node.updated` fires once when a node comes online and once when it goes offline, 10 seconds after its connection ended.
+- **Kernel status.** A change to the running release, installed image or security result triggers `node.updated`. A new sampling time alone sends nothing.
+- **Tool observation.** A periodic check that finds nothing new sends no `tool.updated`.
+- **Activity.** Successful read calls send no `activity.created`, matching the default [`activity:list`](/api/activity/list) view.
 
-## No replay
+## After a gap
 
-Live events are ephemeral notices with no replay stream. An event the Hub could not publish (NATS was unreachable, or the Hub stopped first) is not sent again. Follow this sequence in clients:
+Nothing keeps a notice. What the Hub sends while an app or the Hub itself is away from the bus is lost, so read everything again:
 
-1. Connect and subscribe to `<prefix>.events.>`.
-2. Load current lists over HTTP ([`node:list`](/api/node/list), [`instance:list`](/api/instance/list), [`route:list`](/api/route/list), [`process:list`](/api/process/list), [`operation:list`](/api/operation/list), [`activity:list`](/api/activity/list)).
-3. Apply incoming events by replacing or removing the record with that `id`.
-4. After any disconnect and reconnect, reload the lists over HTTP before applying subsequent events.
+- after each connect, once you subscribed
+- when the bus says that you missed notices
+- when the bus says that the Hub came back
 
-## Live events vs. managed Websockets
+## Live events and managed websockets
 
-Orbit's own live record events stream directly over NATS from the Hub. Managed [Websockets](/concepts/websockets) (Reverb on `websocket` nodes) provide realtime channels for your Projects' applications and are not used for Orbit's own fleet updates.
-
-## Next steps
-
-- Inspect the discovery and grant endpoints in [`realtime:show`](/api/realtime/show) and [`realtime:auth`](/api/realtime/auth).
-- Read how the Hub drives state changes in [Operations](/concepts/operations).
-- See how NATS connects the Hub, agents, and live-event clients in [Architecture](/architecture).
-
----
-
-*Based on Orbit's reference page: Realtime events.*
+Live events tell people's apps about Orbit's own records. Managed [Websockets](/concepts/websockets) (Reverb on `websocket` nodes) provide realtime channels for your Projects' applications.

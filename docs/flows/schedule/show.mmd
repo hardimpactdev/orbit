@@ -20,7 +20,7 @@ sequenceDiagram
   %%> What it does:
   %%> - looks up the Schedule by UUID (`404 not_found` if absent) and decrypts `command`
   %%> Not included:
-  %%> - no node contact, no Operation, no JetStream order
+  %%> - no node contact, no Operation, no order
   alt found
     D-->>G: Schedule row
     G-->>C: 200 OK<br/>Schedule and latest run

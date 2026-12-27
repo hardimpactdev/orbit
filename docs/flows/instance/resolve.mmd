@@ -29,7 +29,7 @@ sequenceDiagram
     %%> - checks the caller's access to that Instance now, with the rule `instance:show` uses (grants to its node and to its worker node when it has one, or Hub authority)
     %%> Not included:
     %%> - no suffix, wildcard, parent-domain or Instance-name guess; `instances.domain` alone never matches
-    %%> - no wake, node contact, Operation, JetStream order or RPC, and no cache: each read uses the records as they are now
+    %%> - no wake, node contact, Operation, order or call, and no cache: each read uses the records as they are now
     D-->>G: Route and Instance rows
     alt one active Instance the caller may read
       G-->>C: 200 Instance ID<br/>data.instance_id

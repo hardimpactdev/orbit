@@ -14,7 +14,7 @@ curl -X DELETE https://hub.example/api/v1/apt-repositories/3
 ## What happens
 
 1. The Hub checks the repository, holds the node, marks the repository `removing`, records a `tool.apt_repository_remove` Operation with input `{repository_id, name}`, and answers `202 Accepted`.
-2. It checks that the node is online and publishes a `tool.apt_repository_remove` order (`orbit.agent.{node}.orders`) with the repository name.
+2. It checks that the node is online and sends a `tool.apt_repository_remove` order with the repository name.
 3. The agent deletes the repository's files. A file that is already gone counts as removed.
 4. On success the Hub deletes the record. On failure the repository becomes `failed` with its `error_code`; remove it again to retry.
 
@@ -26,7 +26,7 @@ On success, `result` is `{name, status: "removed", removed}`, where `removed` li
 
 <Accordion title="Changes from Orbit">
 - The login file, when the repository has one, is removed with the other files.
-- Replaced Swamp and SSH steps with one whole-action `tool.apt_repository_remove` order over NATS JetStream and a journaled receipt.
+- Replaced Swamp and SSH steps with one whole-action `tool.apt_repository_remove` order and a journaled result.
 </Accordion>
 
 ## Error codes

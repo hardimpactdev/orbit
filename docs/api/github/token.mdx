@@ -15,7 +15,7 @@ description: "Return a short-lived read-only GitHub App installation token for o
   3. Confirms the GitHub App's current installation on the repository and returns a short-lived installation token from the Hub's 45-minute in-RAM cache (or mints one if absent or within 5 minutes of expiry).
   4. Returns HTTP `200 OK` with `Cache-Control: no-store` and `{"data": {"token", "expires_at", "repository", "permissions"}}`. Makes no node contact and starts no Operation.
 - **Permissions**: Read-only (`contents: read` and `pull_requests: read`, alongside GitHub's implicit `metadata: read`). Used by clients such as Conn to list branches and open pull requests. Tokens are never written to Activity or logs.
-- **Development Instances**: Dev containers do not call `github:token` and hold no standing credentials on disk. They use an on-demand `git` credential helper and a `gh` wrapper that request a write token (`contents: write`, `pull_requests: write`, plus `workflows: write` when granted) through the local `orbit-agent` over Core NATS request/reply, served from the same 45-minute in-RAM Hub cache and sealed to the node's seal key.
+- **Development Instances**: Dev containers do not call `github:token` and hold no standing credentials on disk. They use an on-demand `git` credential helper and a `gh` wrapper that request a write token (`contents: write`, `pull_requests: write`, plus `workflows: write` when granted) through the local `orbit-agent` over the message bus, served from the same 45-minute in-RAM Hub cache and sealed to the node's seal key.
 
 ## Flow
 
@@ -23,7 +23,7 @@ description: "Return a short-lived read-only GitHub App installation token for o
 
 <Accordion title="Changes from Orbit">
 - Scoped to one `github_app` Project's repository (`project` query parameter) with `contents: read` and `pull_requests: read`, backed by a 45-minute in-RAM installation-token cache in `orbit-hub`.
-- Development Instances use an on-demand `git` credential helper and `gh` wrapper over Core NATS request/reply through `orbit-agent` instead of a background refresh or container credential file.
+- Development Instances use an on-demand `git` credential helper and `gh` wrapper over the message bus through `orbit-agent` instead of a background refresh or container credential file.
 </Accordion>
 
 ## Error codes

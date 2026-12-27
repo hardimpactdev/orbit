@@ -12,8 +12,8 @@ sequenceDiagram
   participant C as HTTP<br/>calling node
   %% deviation: plain orbit-hub and Conn Server naming instead of Laravel API and upstream server — plain Orbit naming
   participant GW as Hub<br/>orbit-hub
-  %% deviation: NATS JetStream whole-action orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace Swamp runs, vault copies, mktemp private directories, and curl on serve — whole-action JetStream orders (ADR 0271)
-  participant B as NATS JetStream<br/>orders · receipts
+  %% deviation: whole-action signed orders with journaled results replace Swamp runs, vault copies, mktemp private directories, and curl on serve — whole-action orders (ADR 0271)
+  participant B as orbit-bus<br/>orders · results
   participant A as Node agent<br/>orbit-agent
   participant S as Conn Server<br/>host or Instance container
   C->>GW: Read the held session<br/>GET /api/v1/conn/environments/{environment}/session
@@ -40,18 +40,18 @@ sequenceDiagram
     Note over GW: Record the issue<br/>serving:consumer lock · subject · label
     %%> What it does:
     %%> - holds the `(serving, consumer)` lock; the serving node's Orbit Agent must be online, else `409 conn.environment_unavailable` before anything is recorded or sent
-    %%> - an `issuing` row an earlier read left (its order got no receipt) is issued again under its subject
+    %%> - an `issuing` row an earlier read left (its order got no answer) is issued again under its subject
     %%> - any other open row is marked for revocation, and a new row is recorded under a fresh subject `orbit-held-<32 hex>` and label `<consumer> via Orbit <suffix>`
     %%> - revokes the consumer's earlier failed sessions on that server first
     GW->>S: Check the admin session can revoke<br/>GET /api/auth/clients
     %%> Refuses:
     %%> - `409 conn.admin_session_expired` when the server refuses the Hub's admin session (`401` or `403`): a session the Hub could not revoke is never issued
     %%> - `409 conn.environment_unavailable` when the server cannot be reached
-    GW->>B: Publish sealed order conn.host_session_issue<br/>orbit.agent.{node}.orders
+    GW->>B: Call with the signed order conn.host_session_issue<br/>node.{node}.order
     %%> Inputs:
-    %%> - `environment_id`, `subject`, `label`, `seal_to`; no Instance; the order is sealed to the node's key
+    %%> - `environment_id`, `subject`, `label`, `seal_to`; no Instance
     %%> - the seal key lives only in this request, so each attempt is a new order
-    B->>A: Pull order<br/>durable consumer node-{node}
+    B->>A: Pass the order on
     Note over A: Find the host Conn Server<br/>systemd unit or launchd job · state folder
     %%> Refuses:
     %%> - `conn.host_station_missing` or `conn.host_station_unavailable` when no installed server can be used
@@ -62,24 +62,24 @@ sequenceDiagram
     %%> - never a pairing link or a token exchange
     alt the server issued the session
       S-->>A: sessionId · token
-      A-->>B: Publish journaled receipt<br/>session_id · sealed token
+      A-->>B: Answer the call<br/>session_id · sealed token
       %%> How:
       %%> - the token leaves the node only sealed to `seal_to`; it never enters a command line, a file, or an error
-      B-->>GW: Deliver receipt
+      B-->>GW: Pass the answer on
       Note over GW: Open seal, store token encrypted<br/>status: held
       GW-->>C: 200 OK · Cache-Control: no-store<br/>environment_id · url · token_type · access_token
       %%> When access ended meanwhile:
       %%> - the new session is revoked on the server and the caller gets `403 node_access.required`
     else the Orbit Agent refuses or fails
-      A--xB: Failure receipt<br/>conn.* error_code
-      B--xGW: Deliver failure
+      A--xB: Answer with the failure<br/>conn.* error_code
+      B--xGW: Pass the failure on
       GW--xC: 409 or 502 refusal
       %%> Refusals:
       %%> - `409 conn.environment_unavailable`: no Conn Server on the node can issue for the environment
       %%> - `502 conn.session_failed`: any other failure to issue
       %%> - the failed row is marked for revocation and revoked on the server by its subject
-    else no receipt
-      B--xGW: No receipt before the order times out
+    else no answer
+      B--xGW: No answer before the order times out
       GW--xC: 409 conn.environment_unavailable
       %%> Recovery:
       %%> - the row stays `issuing` under its subject, so whatever the lost order issued stays tracked
@@ -98,10 +98,10 @@ sequenceDiagram
     %%> What it does:
     %%> - waits for the Instance lock, then revokes this consumer's earlier failed subjects on the Instance's server
     %%> - a Hub restart loses the key and fails the hold
-    GW->>B: Publish sealed order conn.session_issue<br/>orbit.agent.{node}.orders
+    GW->>B: Call with the signed order conn.session_issue<br/>node.{node}.order
     %%> Inputs:
-    %%> - `instance_id`, `subject`, `label: "<consumer> via Orbit"`, `seal_to`; the order is sealed to the node's key
-    B->>A: Pull order<br/>durable consumer node-{node}
+    %%> - `instance_id`, `subject`, `label: "<consumer> via Orbit"`, `seal_to`; the order is signed for the node
+    B->>A: Pass the order on
     Note over A: Check params and container<br/>subject · label · seal_to · Running
     %%> Refuses:
     %%> - invalid `subject`, `label`, or `seal_to`
@@ -112,18 +112,18 @@ sequenceDiagram
     %%> - runs the server's own CLI in the container, first revoking any session an earlier run left under the same subject
     alt the server issued the session
       S-->>A: sessionId · token
-      A-->>B: Publish journaled receipt<br/>session_id · sealed token
+      A-->>B: Answer the call<br/>session_id · sealed token
       %%> How:
       %%> - the token leaves the node only sealed to `seal_to`; it never enters a command line, a file, or an error
-      B-->>GW: Deliver receipt
+      B-->>GW: Pass the answer on
       Note over GW: Open seal, store token encrypted<br/>status: succeeded
       %%> Result:
       %%> - `instance_id`, `consumer`, `session_id`; never the token
       %%> - access that ended meanwhile fails it with `node_access.required`
     else the check, the CLI, or the seal fails
       S--xA: Error
-      A--xB: Failure receipt<br/>conn.* error_code
-      B--xGW: Deliver failure
+      A--xB: Answer with the failure<br/>conn.* error_code
+      B--xGW: Pass the failure on
       Note over GW: Mark for revocation<br/>status: failed
       %%> Result:
       %%> - `error_code` such as `conn.environment_asleep`, `conn.environment_missing`, or `conn.session_failed`

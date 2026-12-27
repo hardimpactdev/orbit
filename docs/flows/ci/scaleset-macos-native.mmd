@@ -62,16 +62,16 @@ sequenceDiagram
     end
     alt correlated job acquired or direct-assigned
       G->>GH: Acquire positive-ID JobAvailable (skip on direct JobAssigned), ack message & generate one-use JIT config
-      %%> Sealed macos_native dispatch:
+      %%> Signed macos_native dispatch:
       %%> - for positive-ID `JobAvailable`, persists `AcquiringJob` (`runner_request_id`, `queue_job_id`) and acquires exact positive `runnerRequestId`; for direct `JobAssigned` (including `0 + UUID`), skips `acquirejobs` and leaves nullable `runner_request_id` `NULL`
       %%> - deletes the processed queue message ONLY after verification (and acquisition when required), advancing `lastMessageId` and `seen_message_ids` only after acknowledgement succeeds
-      %%> - persists `GeneratingJit` + `runner_name`, verifies returned `runner.runnerScaleSetId`, builds `RunAssignment::MacosNative` (explicit `"target": "macos_native"`, distinct internal `run_id`, zero Incus metadata), persists `runner_id` and deterministic `order_id` (`DispatchingOrder`), wraps one-use `encodedJITConfig` in a libsodium-sealed `ci.scaleset_run` order bound to `nick`'s X25519 key, and zeroizes transient JSON copies before awaiting completion
-      G->>A: Send sealed ci.scaleset_run order (target: macos_native, at-most-once journal)
-      A-->>G: Secret-free macos_native receipt or proven CancelOrderReply::Fenced pre-start
+      %%> - persists `GeneratingJit` + `runner_name`, verifies returned `runner.runnerScaleSetId`, builds `RunAssignment::MacosNative` (explicit `"target": "macos_native"`, distinct internal `run_id`, zero Incus metadata), persists `runner_id` and deterministic `order_id` (`DispatchingOrder`), wraps one-use `encodedJITConfig` in a signed `ci.scaleset_run` order for `nick`, and zeroizes transient JSON copies before awaiting completion
+      G->>A: Send signed ci.scaleset_run order (target: macos_native, at-most-once journal)
+      A-->>G: Secret-free macos_native result or proven CancelOrderReply::Fenced pre-start
       %%> Independent cancellation & verified cleanup:
       %%> - cancelling one Operation sends `CancelOrder` for its `order_id` only; sibling concurrent assignments continue unaffected
       %%> - proven `CancelOrderReply::Fenced` pre-start means no worker was created on `nick` and the agent journal fences future delivery, so Hub marks Orbit Agent cleanup verified without quarantining the slot; order timeouts (`operation.timed_out`) or RPC errors are NEVER misreported as fenced
-      %%> - Hub NEVER infers cleanup from error codes alone; failed or cancelled receipts clear Orbit Agent quarantine ONLY when `CleanupAttestation::MacosNative` carries `cleanup_verified == true` matching `(run_id, runner_name)` verbatim
+      %%> - Hub NEVER infers cleanup from error codes alone; failed or cancelled results clear Orbit Agent quarantine ONLY when `CleanupAttestation::MacosNative` carries `cleanup_verified == true` matching `(run_id, runner_name)` verbatim
       %%> - lost/timed-out replies, missing/mismatched evidence, or `cleanup_verified == false` quarantine that host slot across restarts without blocking healthy slots unless both slots are quarantined
       G->>GH: Wait bounded for authoritative JobStarted/JobCompleted ("succeeded") & REST job completion
       %%> Authoritative completion:

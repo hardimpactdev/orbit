@@ -25,7 +25,7 @@ sequenceDiagram
     GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
   else admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    GW->>A: Publish tool.remove order<br/>orbit.agent.{node}.orders
+    GW->>A: Call with the tool.remove order<br/>node.{node}.order
     %%> What it does:
     %%> - checks the node is online (`tool.node_offline`), then sends the Tool and the repository's other owned packages
     alt Orbit owns the package
@@ -36,12 +36,12 @@ sequenceDiagram
       A->>N: Repin the repository only<br/>outcome: record_only
     end
     alt removal succeeds
-      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
-      Note over GW: Delete the record & publish events<br/>orbit.events.tool.deleted · managed.changed
+      A-->>GW: Answer the call<br/>ok · result
+      Note over GW: Delete the record & send notices<br/>tool.deleted · managed
       %%> Result:
-      %%> - deletes the Tool row, publishes `tool.deleted` on `orbit.events.tool.deleted`, and notifies `orbit.agent.{node}.managed.changed` so the node drops it from its cached policy list
+      %%> - deletes the Tool row, tells the apps `tool.deleted`, and tells the node with `node.{node}.notice.managed` so the node drops it from its cached policy list
     else node offline, agent error, or timeout
-      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      A--xGW: Answer with the error<br/>or no answer in time
       Note over GW: Keep the record<br/>Tool: failed · remove · tool.updated
       %%> Result:
       %%> - publishes `tool.updated`; converge leaves the Tool out and `tool:install` refuses it until `tool:remove` succeeds

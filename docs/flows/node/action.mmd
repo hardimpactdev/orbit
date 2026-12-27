@@ -9,9 +9,9 @@ sequenceDiagram
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Hub<br/>orbit-hub
-  participant B as NATS<br/>message bus
+  participant B as orbit-bus<br/>message bus
   participant N as Target node<br/>orbit-agent
-  %% deviation: debugging endpoint for allow-listed agent actions with WireGuard peer identity, redaction check, and JetStream orders/receipts — no Orbit predecessor
+  %% deviation: debugging endpoint for allow-listed agent actions with WireGuard peer identity, redaction check, and signed orders on orbit-bus — no Orbit predecessor
   C->>GW: node:action<br/>POST /api/v1/nodes/{node}/actions
   %%> Request:
   %%> - `POST /api/v1/nodes/{node}/actions` with `kind` (one of the 18 allow-listed debug actions) and optional `params`
@@ -31,20 +31,20 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> Next:
     %%> - poll `operation:show` after `poll_after_seconds` (2 seconds)
-    GW->>B: Publish action order<br/>orbit.agent.{node}.orders
+    GW->>B: Call with the action order<br/>node.{node}.order
     %%> What it does:
-    %%> - publishes a JetStream `Order` (30-second timeout) with deterministic order ID `<operation-id>.<kind>.0`
+    %%> - calls the node with a signed order (30-second timeout) with deterministic order ID `<operation-id>.<kind>.0`
     B->>N: Pull order
     Note over N: Execute allow-listed action<br/>journal result
     %%> What it does:
     %%> - runs the requested action on the node, sends progress acks while running, and journals the result
     alt action succeeds
-      N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
-      B-->>GW: Deliver receipt
+      N-->>B: Answer the call<br/>journaled result
+      B-->>GW: Pass the answer on
       Note over GW: Finish Operation<br/>status: succeeded · result
     else action fails or times out
-      N--xB: Error receipt or timeout
-      B--xGW: Deliver failure
+      N--xB: Error, or no answer in time
+      B--xGW: Pass the failure on
       Note over GW: Finish Operation<br/>status: failed · error
     end
     loop every 2 s until terminal

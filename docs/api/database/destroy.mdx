@@ -16,7 +16,7 @@ description: "Drop a managed PostgreSQL or MySQL database and its logins, or rem
   - Requires the hosting node to be online with an active `database` role (`409 database.node_offline` when offline).
 - **Execution**:
   1. Claims the database connection and its server, marks the database `removing` in the same transaction, starts a `database.destroy` Operation, and returns HTTP `202 Accepted`.
-  2. Publishes a sealed `database.destroy` order (order ID `<operation>.database.destroy.0`) to NATS JetStream (`orbit.agent.<node>.orders`, a budget of 15 minutes plus 5 minutes for each database and login it touches) and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
+  2. Sends a signed `database.destroy` order (order ID `<operation>.database.destroy.0`) (a budget of 15 minutes plus 5 minutes for each database and login it touches) and waits for the journaled result.
   3. The Node verifies that the recorded owner holds each SQL database. It refuses to remove a database or test pool held by another owner.
   4. The Node removes the recorded databases and logins. A shared Instance owner stays available to its other connections.
      - **PostgreSQL.** Checks for active sessions, replication slots, prepared transactions, subscriptions and login dependencies outside the databases being removed. PostgreSQL also refuses a drop if a new connection opens before the drop runs.
@@ -31,7 +31,7 @@ description: "Drop a managed PostgreSQL or MySQL database and its logins, or rem
 
 <Accordion title="Changes from Orbit">
 - Removed the CLI lane and interactive `--force` confirmation step; added an active test-pool lease guard (`409 database.test_pool_leased`), and an explicit admission refusal branch (`403`, `404`, `409`, `422`) including `Idempotency-Key` safe retries.
-- Replaced separate `docker.container.read`, `database.removal.read`, and `database.removal.drop` actions with a whole-action sealed `database.destroy` order (`<operation>.database.destroy.0`) over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`), dropping the primary database plus any Instance-owned test pool (`<database>_test` and `<database>_test_test_1..N`) while preserving a shared Instance owner login (`drop_owner: false`) when another connection on the server still uses it.
+- Replaced separate `docker.container.read`, `database.removal.read`, and `database.removal.drop` actions with a whole-action signed `database.destroy` order (`<operation>.database.destroy.0`) answered with a journaled result, dropping the primary database plus any Instance-owned test pool (`<database>_test` and `<database>_test_test_1..N`) while preserving a shared Instance owner login (`drop_owner: false`) when another connection on the server still uses it.
 - Kept Orbit's synchronous external/SQLite record-only deletion (`200 OK`) in the chart as not built yet.
 </Accordion>
 

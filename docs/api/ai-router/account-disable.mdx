@@ -15,7 +15,7 @@ curl -s -X POST "$HUB/api/v1/ai-router/accounts/account-1/disable"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `ai-router` extension to be enabled (`409 extension.disabled` when off).
-- **Immediate update**: Sends the disable request to CLIProxyAPI using the stored encrypted management key, then notifies the collector over `tokio::sync::Notify` so the NATS KV snapshot reflects the change without waiting for the next cadence interval.
+- **Immediate update**: Sends the disable request to CLIProxyAPI using the stored encrypted management key, then notifies the collector over `tokio::sync::Notify` so the stored snapshot reflects the change without waiting for the next cadence interval.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ai-router-account-disable` when `ai-router` is enabled.
 
 ## Error codes
@@ -26,4 +26,4 @@ curl -s -X POST "$HUB/api/v1/ai-router/accounts/account-1/disable"
 | `404` | `not_found` | No CLIProxyAPI account matches `{account}`. |
 | `409` | `extension.disabled` | The `ai-router` extension switch is off. |
 | `502` | `bad_gateway` | CLIProxyAPI rejected or failed the request. |
-| `503` | `service_unavailable` | AI Router is not configured or NATS is unreachable. |
+| `503` | `service_unavailable` | AI Router is not configured or the snapshot is unavailable. |

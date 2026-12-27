@@ -2,7 +2,7 @@
 title: "node:role:relocate"
 sidebarTitle: "node:role:relocate"
 openapi: "/openapi.json POST /api/v1/nodes/{node}/roles/{role}/relocate"
-description: "Move a websocket, ingress, app-dev, app-prod, database, vpn or dns role to another Node."
+description: "Move a websocket, ingress, app-dev, app-prod, database, vpn, dns or bus role to another Node."
 ---
 
 Move a role to another Node. Orbit activates the destination before it retires the source.
@@ -23,6 +23,7 @@ The MCP tool is `node-role-relocate`. Set `force` to `true`. Give the source Nod
 | `database` | Every database server on the source, PostgreSQL, MySQL and Valkey alike, one at a time with its data. |
 | `vpn` | The WireGuard hub. The destination becomes the hub at its own WireGuard address, and every managed peer moves to it. The source keeps its `dns` role and resolver. |
 | `dns` | The private DNS server, `orbit-dns.service`, and the zone it answers. Every managed peer resolves private names at the destination. The VPN hub stays where it is. |
+| `bus` | The fleet's [message bus](/architecture#message-bus). A new bus starts on the destination, and the Hub, every Node and every app follow. Nothing is copied: the bus keeps nothing. |
 
 `hub` stays on its serving host. A request to relocate it returns `422 validation.failed`, even with `force: true`, the same refusal as any other role that cannot move. Orbit creates no Operation for it, and Hub keeps its address, grants, DNS, roles, and workloads.
 
@@ -89,7 +90,7 @@ A request admitted while another Operation holds either Node waits `queued`. Whe
 
 Two hubs are never active at the same time:
 
-1. The destination stages the new hub passively. The source and every managed peer then stage a switch to it under one deadline, each keeping its NATS broker. If any Node can't stage, the Operation fails before anything changes.
+1. The destination stages the new hub passively. The source and every managed peer then stage a switch to it under one deadline. If any Node can't stage, the Operation fails before anything changes.
 2. Orbit fences the old hub's listener. Its private DNS keeps serving.
 3. The destination becomes the hub, then the source and every peer switch to it. Orbit checks that a new order reaches each Node. It also checks that the new hub reports a fresh handshake, with traffic, from every peer (`vpn.handshake_missing`).
 4. One transaction moves the hub settings to the destination and marks the source `removing` as the destination becomes `active`.
@@ -97,7 +98,7 @@ Two hubs are never active at the same time:
 
 If a step before the transaction fails, Orbit rolls every staged switch back and never removes a role. Each Node also rolls back on its own when the deadline passes. A fenced hub never runs again, so send the request again to move the hub. If a step after the transaction fails, the destination stays the hub, and the source stays `removing` and can't be removed. Send the same request again: Orbit confirms the switches and retires the old hub.
 
-The source keeps its WireGuard address as a peer, and its `dns` role keeps answering there. `gateway.orbit`, the serving host and the NATS broker don't change. A peer whose switch rolled back before it was confirmed moves to the new hub on the next VPN converge.
+The source keeps its WireGuard address as a peer, and its `dns` role keeps answering there. `gateway.orbit`, the serving host and the message bus don't change. A peer whose switch rolled back before it was confirmed moves to the new hub on the next VPN converge.
 
 ## Move private DNS
 
@@ -121,7 +122,21 @@ The source keeps answering every query until the destination proves it serves th
 
 If a step before the transaction fails (such as `dns.handover_incomplete`), Orbit removes `dns` from the destination and the source keeps serving. If a step after it fails (`dns.resolver_unconverged`, or a failed removal on the source), the destination stays the `dns` Node and the source stays `removing` or `failed`. It never serves private DNS again. Send the same request again: Orbit converges the peers again and retires the source.
 
-The VPN hub, `gateway.orbit`, the serving host and the NATS broker don't change.
+The VPN hub, `gateway.orbit`, the serving host and the message bus don't change.
+
+## Move the message bus
+
+`bus` is protected from `node:role:add` and `node:role:remove`. Relocation is the only way to move it. Orbit refuses the move with no Operation when no Node holds the role yet or the destination has no WireGuard address (`422 validation.failed`), or when the source runs no Orbit Agent and isn't the Hub's own Node (`422 role.relocate_agentless_remote`).
+
+1. The destination installs `orbit-bus.service` with a certificate for its own WireGuard address. That bus lets in only the Hub.
+2. The Hub connects to it, which proves that it runs and that the network reaches it (`bus.target_unreachable` otherwise).
+3. One transaction makes the destination the one `active` `bus` Node and the source `removing`.
+4. The Hub leaves the old bus, connects to the new one and gives it the list of who may connect. Nodes and apps see the Hub go, ask it over HTTP where the bus is, and follow. No agent restarts, and a Mac's tunnel stays up.
+5. The source stops its `orbit-bus.service`.
+
+An order that runs during the move goes on at its Node, and the Hub asks for its result again over the new bus.
+
+If a step before the transaction fails, Orbit removes `bus` from the destination and nothing changed. If one after it fails (`bus.not_followed` when the destination and the source did not both connect within 120 seconds), the destination keeps the bus. Send the same request again to go on.
 
 ## Track the Operation
 

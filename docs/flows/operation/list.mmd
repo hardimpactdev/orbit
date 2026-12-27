@@ -28,7 +28,7 @@ sequenceDiagram
     %%> Errors:
     %%> - returns `500` (`internal`) on a database error
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS action
+    %%> - no node contact, no Operation, no order
     G-->>C: 200 Operations<br/>data[] · meta.next_cursor
     %%> Returns:
     %%> - `data[]` summary rows (`id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, `poll_after_seconds`, omitting `input`, `result`, and `progress`); `poll_after_seconds` backs off from `2` to `15` seconds while `running` (`2`, growing by `1` every `10` s after the first `10` s, capped at `15`) and is `null` once finished; `meta.next_cursor` is `null` on the last page

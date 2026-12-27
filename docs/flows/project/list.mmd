@@ -27,7 +27,7 @@ sequenceDiagram
     %%> - reads Projects ordered by `name`, then `id`
     %%> - when `node` is passed, returns only the generic Project associated with that node name
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     D-->>G: Project rows
     G-->>C: 200 Projects<br/>data[] · meta.next_cursor
     %%> Result:

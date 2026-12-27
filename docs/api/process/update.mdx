@@ -31,7 +31,7 @@ Send `egress` to replace the outbound grants of an ordinary Docker Process. See 
 <Accordion title="Changes from Orbit">
 - Split Project process template edits onto [`project:process:update`](/api/project-process/update) instead of sharing `process:update`; replaced CLI / MCP with `HTTP / MCP`.
 - Refused in-place runtime changes (`422 process.target_unsupported`; destroy and create with the other runtime instead), so Orbit's remove-retired-unit step is omitted; added `tool` updates for `systemd` Processes.
-- Replaced Swamp, ssh, `cfgmgmt`, and multi-step engine plans with whole-action NATS JetStream orders (`process.create` for `systemd`, `process.update` for `docker`) on `orbit.agent.{node}.orders` and journaled receipts on `orbit.agent.{node}.receipts`.
+- Replaced Swamp, ssh, `cfgmgmt`, and multi-step engine plans with signed whole-action orders (`process.create` for `systemd`, `process.update` for `docker`) with journaled results.
 - Stores the merged spec only after the node confirms the update (keeping replaced environment values in `retired_secrets` for log redaction) and replaced Docker's `docker rm -f` + `docker run -d` with parking the current container beside the new one so failed checks roll back (`process.upgrade_rolled_back`) and restore the previous spec; omitted the Hub scheduler / Horizon release-container branch.
 - Kept Orbit's Vite dev Process preset steps, Route dependency check, live executor capability check (`409 process.executor_unavailable`), explicit `required_mount_paths` `stat` pre-check, and old env-file pruning in the chart as not built yet.
 </Accordion>

@@ -3,9 +3,8 @@ sequenceDiagram
   %% command: instance:logs
   %% kind: instance.logs
   %% deviation: HTTP/MCP replaces CLI
-  %% deviation: Bounded snapshot reads laravel.log over NATS JetStream instance.logs order and receipt, redacts secrets, and returns id, name, lines, and logs without a request ID
-  %% deviation: Streaming HTTP response (application/x-ndjson) over NATS JetStream log.streams_apply and orbit.logs.{node}.{stream} replaces Reverb WebSocket channels and three viewer-lease endpoints — the open HTTP response is the lease, renewed by the Hub every 15 s
-  %% not built yet: signed orders
+  %% deviation: Bounded snapshot reads laravel.log with one instance.logs order, redacts secrets, and returns id, name, lines, and logs without a request ID
+  %% deviation: Streaming HTTP response (application/x-ndjson) from one live log on orbit-bus replaces Reverb WebSocket channels and three viewer-lease endpoints — the open HTTP response is the lease
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
@@ -25,26 +24,32 @@ sequenceDiagram
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
   else bounded snapshot (follow=false)
-    GW->>A: instance.logs order<br/>orbit.agent.{node}.orders · application · flavor · lines
+    GW->>A: instance.logs order<br/>node.{node}.order · application · flavor · lines
     A->>N: Tail laravel.log (last 256 KiB, 8 KiB/line)
     %%> What it does:
     %%> - `flavor: development` reads the Instance's container; `flavor: production` reads the live release, and follows its `storage` link into the shared volume (`/srv/shared`) where the node keeps it
-    A-->>GW: Journaled receipt<br/>orbit.agent.{node}.receipts
+    A-->>GW: Answer the call<br/>journaled result
     Note over GW: Redact stored .env values<br/>and shared secret patterns
     GW-->>C: 200 OK<br/>id · name · lines · logs
   else follow=true
-    Note over GW: Subscribe to orbit.logs.{node}.{stream}<br/>add stream to node's open list
-    GW->>A: log.streams_apply order<br/>whole open stream list for the node
-    A-->>GW: Receipt (or refused reason)
-    GW-->>C: 200 OK<br/>application/x-ndjson
-    loop new lines until client closes or log.ended
-      A->>N: Read-only tail of laravel.log
-      A-->>GW: log.lines / log.ended frames<br/>orbit.logs.{node}.{stream}
-      Note over GW: Redact log lines<br/>keep dropped and skipped counts
-      GW-->>C: One JSON frame per line
-      opt every 15 s (agent expires after 60 s)
-        GW->>A: log.streams_apply order<br/>renew open stream list
+    GW->>A: Open the live log<br/>node.{node}.log · source · lines
+    %%> What it does:
+    %%> - one log on the message bus per viewer, at most 16 on one node at once
+    alt the node refuses the log or is away
+      A--xGW: Refusal
+      GW--xC: 409 process.target_inactive · 502 · 503 node.unavailable
+    else opened
+      A-->>GW: One empty frame<br/>the log is open
+      GW-->>C: 200 OK<br/>application/x-ndjson
+      loop new lines until the client closes or log.ended
+        A->>N: Read-only tail of laravel.log
+        A-->>GW: log.lines / log.ended frames
+        Note over GW: Redact log lines<br/>keep dropped and skipped counts
+        GW-->>C: One JSON frame per line
+        %%> What it does:
+        %%> - a client that reads slowly slows the source down
+        %%> - a log that breaks off ends with `log.ended` and `reason` `source_unavailable`
       end
+      Note over GW,A: A client that leaves closes the log<br/>and the node stops reading
     end
-    GW->>A: log.streams_apply order<br/>list without closed stream
   end

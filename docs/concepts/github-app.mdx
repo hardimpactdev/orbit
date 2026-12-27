@@ -149,7 +149,7 @@ Disqualifying runs from any App other than `github-actions` prevents another App
 When an Instance action fetches a `github_app` Project's github.com repository, the Hub mints a token for it:
 
 - `instance:create`, the development deploy and a production deploy each mint a new token every time their Operation's job runs, so a resumed Operation sends a new one. No token is stored. A rollback fetches nothing and mints nothing, so it works while GitHub is down.
-- The token travels in the order's sealed params. The agent gives it to Git only through askpass answers in the process environment. It never goes into an argument, a remote URL on disk, a log or an error. The branch lookup (`ls-remote`) and the fetch use the same path, including the node's egress relay.
+- The token travels in the signed order. The agent gives it to Git only through askpass answers in the process environment. It never goes into an argument, a remote URL on disk, a log or an error. The branch lookup (`ls-remote`) and the fetch use the same path, including the node's egress relay.
 - Without a stored App, the fetch goes without a token. If the App is not installed on the repository, the fetch goes without a token only when GitHub confirms that the repository is public. A private repository the App cannot read fails the action with `source.github_app_denied`, which names the App and the repository.
 
 ## On-demand tokens and dev container credentials
@@ -157,7 +157,7 @@ When an Instance action fetches a `github_app` Project's github.com repository, 
 The Hub keeps a 45-minute in-RAM installation-token cache keyed by installation, repository, and permissions (leaving at least a 5-minute margin before GitHub expiry and confirming the current installation before reusing a cached entry):
 
 - **HTTP read tokens ([`github:token`](/api/github/token)):** Returns a short-lived `contents: read` and `pull_requests: read` token for one `github_app` Project's repository (rate-limited to 12 calls per Project per hour, `Cache-Control: no-store`).
-- **Development Instances:** Dev containers do not store standing GitHub credentials on disk. Each container uses an on-demand `git` credential helper and a `gh` wrapper that request a write token (`contents: write`, `pull_requests: write`, plus `workflows: write` when granted) from the local `orbit-agent`, which asks the Hub over Core NATS request/reply and receives the token sealed to the node's seal key. The Hub verifies the Instance's node placement and Project repository before answering.
+- **Development Instances:** Dev containers do not store standing GitHub credentials on disk. Each container uses an on-demand `git` credential helper and a `gh` wrapper that request a write token (`contents: write`, `pull_requests: write`, plus `workflows: write` when granted) from the local `orbit-agent`, which asks the Hub over the message bus and receives the token sealed to the node's seal key. The Hub verifies the Instance's node placement and Project repository before answering.
 
 ## Key storage and rotation
 

@@ -4,17 +4,17 @@ sequenceDiagram
   autonumber
   participant C as Caller
   participant G as Hub
-  participant K as App registry
   participant A as Node agent
   participant R as Reverb
   C->>G: POST /api/v1/websocket-apps
   alt Request admitted
     Note over G: Reserve a registry revision
     G-->>C: 202 Accepted · Operation
-    G->>K: Publish the sealed app
-    K-->>G: Publication acknowledged
     Note over G: Save the app
-    K-->>A: Live update
+    G-->>A: Notice that the apps changed<br/>node.{node}.notice.websocket-apps
+    A->>G: Ask for all apps<br/>hub.websocket-apps.{node}
+    G-->>A: Every app with its key and secret
+    %%> The Hub answers only a node that holds the `websocket` role. A node that missed the notice asks when it connects.
     A->>R: Atomically replace apps.json
     R->>R: Load the updated file
     C->>G: GET /api/v1/operations/{id}

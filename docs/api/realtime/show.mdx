@@ -2,26 +2,28 @@
 title: "realtime:show"
 sidebarTitle: "realtime:show"
 openapi: "/openapi.json GET /api/v1/realtime"
-description: "Show the NATS WebSocket URL, subject, and event types for subscribing to live record events."
+description: "Show where the fleet's message bus is and what an app subscribes to."
 ---
+
+Call this before an app connects for [live events](/concepts/live-events), and again when it cannot reach the message bus: the bus can move to another node.
 
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Returns the Hub's live-event subscription details from configuration without contacting any node or starting an Operation. The response contains no secrets.
+- **Execution**: Reads the Hub's records without contacting any node or starting an Operation. The response contains no secrets.
 - **Response fields**:
-  - `url`: NATS WebSocket URL for clients from `ORBIT_REALTIME_URL` (for example `wss://hub.orbit:4223`), or `null` when `ORBIT_REALTIME_URL` is not configured on the Hub.
-  - `subject`: NATS wildcard subject to subscribe to (`<prefix>.events.>`, default `orbit.events.>`).
-  - `events`: list of event types the Hub publishes (`node.created`, `node.updated`, `node.deleted`, `instance.created`, `instance.updated`, `instance.deleted`, `route.created`, `route.updated`, `route.deleted`, `process.created`, `process.updated`, `process.deleted`, `schedule.created`, `schedule.updated`, `schedule.deleted`, `operation.created`, `operation.updated`, `activity.created`). Each event arrives on `<prefix>.events.<type>`.
-- **Subscribing**: Before connecting or reconnecting over WebSocket, call [`realtime:auth`](/api/realtime/auth) (`POST /api/v1/realtime/auth`) to mint a 15-minute peer-bound scoped NATS WebSocket grant, pass that token as the NATS `token`, and subscribe to `subject`. Browser WebSocket clients are never admitted by WireGuard IP alone. There is no replay: reload lists over HTTP after a reconnect. See [Live events](/concepts/live-events).
+  - `endpoints`: the address of the node with the `bus` role, or the Hub's own when no node holds it, such as `quic://10.6.0.1:4470`.
+  - `root`: the Fleet Root CA certificate (PEM), which the bus's certificate must be under.
+  - `subject`: what to subscribe to, `conn.events`.
+  - `auth_endpoint`: where to get a ticket, [`realtime:auth`](/api/realtime/auth).
+  - `events`: the event types, those of enabled extensions included. The types for one Conn profile are listed only for a caller that is bound to a profile.
 
 ## Flow
 
 <div className="flow-at" data-chart="realtime/show"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced Reverb discovery (`url`, `key`, `channel: "orbit"`) with NATS live-event discovery (`url` from `ORBIT_REALTIME_URL`, `subject`, and `events`).
-- Clients mint a 15-minute peer-bound NATS WebSocket grant via [`realtime:auth`](/api/realtime/auth) rather than calling a Reverb broadcasting auth endpoint.
+- Replaced Reverb discovery (`url`, `key`, `channel: "orbit"`) with the address of the message bus, the certificate to trust, the subject and the event types.
 - HTTP API only; no CLI command or MCP tool is wired for `realtime:show`.
 </Accordion>
 

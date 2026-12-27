@@ -22,7 +22,7 @@ sequenceDiagram
     %%> - reads the Instance's 50 newest finished deploys and rollbacks plus every running one, newest first
     %%> - holds no command output and no secret; omits the per-phase `events` list
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     D-->>G: Deployment rows
     G-->>C: 200 Deployments<br/>data[]
   else refused

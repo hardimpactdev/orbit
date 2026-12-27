@@ -22,7 +22,7 @@ sequenceDiagram
   %%> - looks up the Project by `slug` (`404 not_found` if absent)
   %%> - lists the Project's schedules ordered by `name`, omitting `spec.command`
   %%> Not included:
-  %%> - no node contact, no Operation, no JetStream order
+  %%> - no node contact, no Operation, no order
   alt allowed
     D-->>G: Project schedule rows
     G-->>C: 200 OK<br/>data[] · meta.next_cursor

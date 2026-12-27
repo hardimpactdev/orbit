@@ -38,7 +38,7 @@ sequenceDiagram
       %%> What it does:
       %%> - inserts the new Project row, with its `external_domains` and `app_bundle_ids` rows, in one transaction
       %%> Not included:
-      %%> - no node contact, no Operation, no JetStream order
+      %%> - no node contact, no Operation, no order
       D-->>G: Saved Project
       %% deviation: returns data without meta wrapper and adds 200 OK idempotent retry branch — standard API envelope and idempotent create
       G-->>C: 201 Created<br/>data

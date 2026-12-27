@@ -22,7 +22,7 @@ sequenceDiagram
   %%> What it does:
   %%> - reads the verified `live` and `old` commits recorded by the last `instance.release_read` readback
   %%> Not included:
-  %%> - no node contact, no Operation, no JetStream order
+  %%> - no node contact, no Operation, no order
   D-->>G: Instance row
   alt active production Instance
     G-->>C: 200 Releases<br/>releases[] (live first, then old) · selected_release

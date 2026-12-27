@@ -11,8 +11,8 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   %% deviation: plain orbit-hub label and single Rust admission instead of PHP/Rust split — plain Orbit naming
   participant GW as Hub<br/>orbit-hub
-  %% deviation: NATS JetStream whole-action orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace per-primitive planner steps — whole-action JetStream orders (ADR 0271)
-  participant B as NATS JetStream<br/>orders · receipts
+  %% deviation: whole-action signed orders with journaled results replace per-primitive planner steps — whole-action orders (ADR 0271)
+  participant B as orbit-bus<br/>orders · results
   participant N as Instance node<br/>orbit-agent
   alt Serving production release container
     C->>GW: env:update or env:sync<br/>POST /api/v1/instances/{instance}/environment/sync
@@ -20,9 +20,9 @@ sequenceDiagram
     %%> - started by `PUT /api/v1/instances/{instance}/environment/{key}` or `POST /api/v1/instances/{instance}/environment/sync`
     %%> - requires WireGuard peer identity and node access (`403`), active Instance with a live release (`409 process.target_inactive`), and no busy lifecycle Operation (`409 instance.lifecycle_busy`)
     GW-->>C: 202 Accepted<br/>env.sync Operation ID · poll_after_seconds: 2
-    GW->>B: Publish order<br/>instance.release_environment · orbit.agent.{node}.orders
+    GW->>B: Call with the order<br/>instance.release_environment · node.{node}.order
     %%> What it does:
-    %%> - sends the rendered `.env` and list of running `restart_on_deploy` Processes (NATS authentication and sealed credentials are being built)
+    %%> - sends the rendered `.env` and list of running `restart_on_deploy` Processes
     %%> - values never appear in Operation inputs, results, logs, or Activity
     B->>N: Pull order<br/>durable consumer node-{node}
     %% not built yet: production pre-write check for foreign .env keys (env.keys_not_observed / env.sync_would_drop_keys), untracked .env.testing, and database endpoint drift (deployment.database_endpoint_changed)
@@ -39,8 +39,8 @@ sequenceDiagram
     Note over N: Check the release again<br/>same live release still serves
     %%> On failure:
     %%> - nothing is rolled back; a rerun converges
-    N-->>B: Publish journaled receipt<br/>orbit.agent.{node}.receipts
-    B-->>GW: Deliver receipt
+    N-->>B: Answer the call<br/>journaled result
+    B-->>GW: Pass the answer on
     Note over GW: Record result<br/>status: succeeded or failed
   else Development Instance
     C->>GW: env:update or env:sync<br/>PUT …/environment/{key} · POST …/environment/sync
@@ -61,9 +61,9 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> What you get:
     %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds`
-    GW->>B: Publish sealed order<br/>instance.sync_environment · orbit.agent.{node}.orders
+    GW->>B: Call with the signed order<br/>instance.sync_environment · node.{node}.order
     %%> What it does:
-    %%> - sends a sealed whole-action order with `set` (named keys and rendered values) and `replace: force`
+    %%> - sends a signed whole-action order with `set` (named keys and rendered values) and `replace: force`
     B->>N: Pull order<br/>durable consumer node-{node}
     %% not built yet: orbit-env group (0640) creation and readback SHA-256 verification on dev .env
     Note over N: Ensure group & update .env<br/>in-place merge or replace (force)
@@ -72,14 +72,14 @@ sequenceDiagram
     %%> - leaves other lines, file permissions, and owner unchanged on non-force updates
     %%> - `orbit-env` group `0640` setup, `.env.testing` write, and SHA-256 readback check are being built
     alt order succeeds
-      N-->>B: Publish journaled receipt<br/>orbit.agent.{node}.receipts · changed · key_count
-      B-->>GW: Deliver receipt
+      N-->>B: Answer the call<br/>journaled result · changed · key_count
+      B-->>GW: Pass the answer on
       Note over GW: Record result<br/>status: succeeded · no values
       %%> Result:
       %%> - marks `instance.sync_environment` as `succeeded` with `changed`, `key_count`, `keys`, `environment`, and Process outcomes; never includes values
     else order fails
-      N--xB: Failure receipt<br/>orbit.agent.{node}.receipts
-      B--xGW: Deliver failure
+      N--xB: Answer with the failure
+      B--xGW: Pass the failure on
       Note over GW: Keep stored values<br/>status: failed · rerun is safe
       %%> Result:
       %%> - marks `instance.sync_environment` as `failed` with the error message

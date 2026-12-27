@@ -10,9 +10,9 @@ sequenceDiagram
   %% lane PG icon=database pill=target tone=purple
   %% deviation: HTTP / MCP caller uploads dump in HTTP body streamed to the Hub's artifact store instead of --file=PATH owned by node SSH user — eliminates host-file path checks and SSH file staging
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-hub and one long JetStream database.import order dialing server private address replace docker.container.read and database.dump.load.* (ADR 0271)
+  %% deviation: plain orbit-hub and one long database.import order dialing server private address replace docker.container.read and database.dump.load.* (ADR 0271)
   participant G as Hub<br/>orbit-hub
-  participant O as Object store<br/>{prefix}-in-{node}
+  participant O as Hub artifact store<br/>bulk lane
   participant A as Server node<br/>orbit-agent
   participant PG as Database server<br/>PostgreSQL · MySQL
   C->>G: database:import<br/>POST /api/v1/database-connections/{database}/import
@@ -45,9 +45,9 @@ sequenceDiagram
       G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
       %%> Returns:
       %%> - HTTP `202 Accepted` with the Operation record; poll `operation:show` until terminal
-      G->>A: Order database.import<br/>&lt;op&gt;.database.import.0 on orbit.agent.{node}.orders
+      G->>A: Order database.import<br/>&lt;op&gt;.database.import.0 on node.{node}.order
       %%> What it does:
-      %%> - publishes one sealed JetStream order with `driver`, `import`, server private `address`, `port`, owner login, and `dump` metadata (`name`, `size`, `sha256`) (62-minute budget)
+      %%> - calls the node with one signed order with `driver`, `import`, server private `address`, `port`, owner login, and `dump` metadata (`name`, `size`, `sha256`) (62-minute budget)
       %%> - the agent runs it on its own order task and sends a progress acknowledgement every 10 s, so the order is never sent again while it loads and other orders on the node keep running
       A->>PG: Verify login, identity and emptiness<br/>PG: owner & OID · MySQL TLS: UUID & sql_mode
       %%> Checks:
@@ -59,14 +59,14 @@ sequenceDiagram
       %%> Rules:
       %%> - 3,600 s hard limit including rollback/recount; never shells out to `psql` or `mysql`
       %%> - a dump stream that sends nothing for 60 s, or past the load's deadline, fails the load
-      %%> - the server fence, database hold and dump object stay until the receipt arrives or the 62-minute budget is spent
+      %%> - the server fence, database hold and dump object stay until the answer arrives or the 62-minute budget is spent
       %%> - PostgreSQL: runs the whole dump in one transaction, accepts `COPY ... FROM stdin` and `\restrict`/`\unrestrict`, refuses other meta-commands and explicit transaction control, rechecks OID/postmaster binding before commit, and rolls back and recounts on error
       %%> - MySQL: runs statements on the session (supporting `DELIMITER`, conditional comments, and `SQL_MODE` escape tracking; refusing client commands and `USE` of another database) and recounts tables on error
-      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>result · or refusal before the load
+      A-->>G: Answer the call<br/>result · or refusal before the load
       G->>O: Delete dump object and release hold
       alt outcome is ok
         Note over G: Record result and finish<br/>succeeded · exit_code 0 · bytes_read · tables
-      else refused, SQL error, or no receipt in time
+      else refused, SQL error, or no answer in time
         Note over G: Record failure<br/>code and database_state
         %%> Failure codes:
         %%> - `database.not_empty`, `database.import_login_failed`, `database.import_file_refused` (`database_state: unchanged`)

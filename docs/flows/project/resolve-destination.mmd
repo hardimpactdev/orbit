@@ -31,7 +31,7 @@ sequenceDiagram
     %%> Not included:
     %%> - only Orbit Instance environments: a Conn environment on a linked Node or host checkout never matches, and no table maps host paths
     %%> - no Project or record is created, and no prefix of another environment is tried: the same `/srv/workspace/...` path on two environments resolves to each environment's own Project
-    %%> - no wake, node contact, file system read, Operation, JetStream order or RPC, and no cache
+    %%> - no wake, node contact, file system read, Operation, order or call, and no cache
     D-->>G: Environment, Instance and Project rows
     alt one active Instance the caller may read owns the path
       G-->>C: 200 Project and Instance<br/>data.project_id · project_slug · instance_id · effective_root

@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=amber
   %% lane PG icon=database pill=target tone=purple
-  %% deviation: Orbit had no HTTP test-pool cleanup endpoint — built in orbit-hub and orbit-agent using sealed whole-action JetStream database.test_clean orders (ADR 0271)
+  %% deviation: Orbit had no HTTP test-pool cleanup endpoint — built in orbit-hub and orbit-agent using signed whole-action database.test_clean orders (ADR 0271)
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Hub<br/>orbit-hub
   participant A as Target node<br/>orbit-agent
@@ -40,9 +40,9 @@ sequenceDiagram
       %%> Result:
       %%> - makes no node contact and marks `database.test_pool_cleanup` as `succeeded` with `reclaimed: 0` and `cleaned: []`
     else one or more matching leases
-      G->>A: Order database.test_clean<br/>&lt;op&gt;.database.test-clean.0 on orbit.agent.{node}.orders
+      G->>A: Order database.test_clean<br/>&lt;op&gt;.database.test-clean.0 on node.{node}.order
       %%> What it does:
-      %%> - publishes a sealed JetStream order on `orbit.agent.{node}.orders` (15 minutes plus 5 per database and login) with `driver`, private `address`, `port`, `root_password`, `primary_database`, `owner`, all matching worker `databases` (up to 33), `attempt`, and `adopt_owner`
+      %%> - calls the node with a signed order on `node.{node}.order` (15 minutes plus 5 per database and login) with `driver`, private `address`, `port`, `root_password`, `primary_database`, `owner`, all matching worker `databases` (up to 33), `attempt`, and `adopt_owner`
       %%> - agent refuses the primary database (`database.test_clean_refused`) and system databases (`database.system_database`)
       alt PostgreSQL (pgsql)
         A->>PG: Verify owner, every worker DB and sessions<br/>sqlx · pg_authid · pg_stat_activity
@@ -61,14 +61,14 @@ sequenceDiagram
       end
       alt all databases reset
         PG-->>A: Test databases clean
-        A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · cleaned
+        A-->>G: Answer the call<br/>journaled · cleaned
         %%> Returns:
         %%> - `cleaned` database names and `owner`
         Note over G: Delete cleaned lease rows and finish<br/>slots reclaimed · succeeded
         %%> Result:
         %%> - deletes the cleaned rows from `database_test_leases` and marks `database.test_pool_cleanup` as `succeeded` with `reclaimed` count and `cleaned` list
       else error or timeout
-        A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
+        A--xG: Answer with the failure<br/>or no answer in time
         %%> When:
         %%> - active sessions (`database.in_use`), missing DB (`database.not_found`), unproven ownership (`database.ownership_unproven`), refused target (`database.test_clean_refused`), tables remaining (`database.test_clean_incomplete`), SQL error (`database.query_failed`), or 15 minutes plus 5 per database and login
         Note over G: Keep lease rows and fail<br/>slots stay reserved

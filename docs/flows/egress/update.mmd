@@ -25,23 +25,17 @@ sequenceDiagram
     G--xC: 403 peer.identity_unknown, peer.origin_forbidden or node_access.required · 500 internal
   end
   Note over G: Each Instance uses the union of Hub and Project lists even with AI Router disabled<br/>An empty union allows all public IPv4
-  opt List or Instance membership changes, Hub starts or reconnects
+  opt List or Instance membership changes
     G->>D: Read placement including incoming transfers and both lists
-    opt Policy exceeds one NATS frame
-      Note over G: Store all parts before committing the revision and digest
-    end
-    G->>N: Publish full node snapshot at a higher durable KV revision
-    Note over G: Retry publication failures
+    G->>N: Notice to each node whose policy changed<br/>node.{node}.notice.egress
+    %%> A notice says only that the policy changed. A node that missed it asks when it connects.
   end
-  opt Node starts or reconnects
-    N->>G: Subscribe to own key then request snapshot
-    G-->>N: Full policy with Hub origin
+  opt Node connects, hears the notice, or the Hub comes back
+    N->>G: Ask for its policy<br/>hub.egress.{node}
+    G-->>N: The whole policy with the Hub origin
+    Note over N: Store it under the node's own next revision, unless it is the same<br/>Keep the last one and ask again when that fails
   end
-  opt Multipart update or bootstrap
-    N->>G: Fetch each part for this node and revision
-    Note over N: Check digest and revision, retry incomplete snapshots
-  end
-  Note over N: Persist only complete higher revisions and load before serving after reboot<br/>Allow public IPv4 before first snapshot
+  Note over N: Load the stored policy before serving after a reboot<br/>Allow public IPv4 before the first policy
   alt Identity unavailable under a restriction or Instance missing from a received snapshot
     N--xC: 403 egress.identity_unavailable
   else Linux host outside nonempty union

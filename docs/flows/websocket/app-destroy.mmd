@@ -4,17 +4,16 @@ sequenceDiagram
   autonumber
   participant C as Caller
   participant G as Hub
-  participant K as App registry
   participant A as Node agent
   participant R as Reverb
   C->>G: DELETE /api/v1/websocket-apps/{app}
   alt Request admitted
     Note over G: Reserve a registry revision
     G-->>C: 202 Accepted · Operation
-    G->>K: Purge the app credentials
-    K-->>G: Purge acknowledged
     Note over G: Delete the app record
-    K-->>A: Live update
+    G-->>A: Notice that the apps changed<br/>node.{node}.notice.websocket-apps
+    A->>G: Ask for all apps<br/>hub.websocket-apps.{node}
+    G-->>A: Every app that is left
     A->>R: Atomically replace apps.json
     R->>R: Load the updated file
     C->>G: GET /api/v1/operations/{id}

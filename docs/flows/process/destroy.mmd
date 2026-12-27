@@ -33,11 +33,11 @@ sequenceDiagram
     %%> - the Operation ID and poll hint at once
     %%> Next:
     %%> - follow the Operation with `operation:show`
-    %% deviation: single NATS JetStream whole-action order (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Orbit's separate Rust-worker signed-order branch and Swamp/SSH/cfgmgmt branch
+    %% deviation: one whole-action signed order with a journaled result replaces Orbit's separate Rust-worker signed-order branch and Swamp/SSH/cfgmgmt branch
     %% not built yet: scratch environment-file pruning with process.env_entry_invalid
-    GW->>A: Publish process.destroy order<br/>&lt;op&gt;.process.destroy.0 on orbit.agent.{node}.orders
+    GW->>A: Call with the process.destroy order<br/>&lt;op&gt;.process.destroy.0 on node.{node}.order
     %%> What it does:
-    %%> - checks the node is online and publishes a sealed `process.destroy` order on NATS JetStream (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
+    %%> - checks the node is online and calls the node with a signed `process.destroy` order (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
     %%> - agent checks its results journal first so a resent order never runs twice
     alt systemd on node
       A->>N: Stop, disable, remove unit<br/>reload · reset-failed · remove env file
@@ -54,8 +54,8 @@ sequenceDiagram
     end
     alt removal succeeds
       N-->>A: runtime and env file gone
-      Note over A: Record in results journal<br/>ack order after receipt stored
-      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      Note over A: Store the result in the journal<br/>before the answer
+      A-->>GW: Answer the call<br/>ok · result
       %% not built yet: emit process.deleted event after deletion
       Note over GW: Delete the record<br/>Process removed · succeeded
       %%> Result:
@@ -65,7 +65,7 @@ sequenceDiagram
       N--xA: Step failed
       %%> When:
       %%> - container missing (`process.target_unavailable`), unmarked unit/container (`process.name_collision`), or removal fails (`process.remove_failed`)
-      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      A--xGW: Answer with the error<br/>or no answer in time
       Note over GW: Keep the record<br/>Operation failed · repeat destroy
       %%> Result:
       %%> - keeps the Process record unchanged and marks `process.destroy` as `failed`

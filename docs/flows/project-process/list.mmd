@@ -24,7 +24,7 @@ sequenceDiagram
     %%> - loads the Project by slug (`404 not_found` if missing)
     %%> - reads the Project's process templates ordered by `name`, with `spec.command` omitted and `spec.environment` redacted
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS order
+    %%> - no node contact, no Operation, no order
     G-->>C: 200 Project processes<br/>data[] · meta.next_cursor
   else refused
     G--xC: Error reply<br/>403 · 404 · 422 · 500

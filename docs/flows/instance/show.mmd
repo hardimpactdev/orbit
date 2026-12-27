@@ -23,7 +23,7 @@ sequenceDiagram
     %%> - looks up the Instance by numeric `id` (`404 not_found` when absent or non-numeric) and its owning Project
     %%> - never returns stored `.env` secret values
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     D-->>G: Instance and Project rows
     G-->>C: 200 Instance<br/>data
     %%> Result:

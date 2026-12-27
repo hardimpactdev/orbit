@@ -46,10 +46,10 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID and poll hint at once; follow with `operation:show`
-    GW->>A: Publish schedule.create order<br/>orbit.agent.{node}.orders
+    GW->>A: Call with the schedule.create order<br/>node.{node}.order
     %%> What it does:
     %%> - checks the node is online and resolves `working_directory`: an Instance Schedule runs in the application folder for Laravel Projects, else `/srv/workspace`; a Node Schedule runs in the directory it names
-    %%> - seals order params to the node's key, and publishes one `schedule.create` order on NATS JetStream (5-minute timeout); a production Instance's order names its live release container
+    %%> - and calls the node with the signed one `schedule.create` order order (5-minute timeout); a production Instance's order names its live release container
     %%> - agent checks its results journal first so a resent order never runs twice
     Note over A: Check target, directory, calendar<br/>container or host account · systemd-analyze calendar
     %%> Checks, Instance Schedule:
@@ -67,8 +67,8 @@ sequenceDiagram
     %%> - renames candidates into `/etc/systemd/system`, runs `systemctl daemon-reload`, and sets the timer to `desired_timer_state`; on failure restores previous files and timer state (`schedule.rollback_failed` if restore fails)
     alt install succeeds
       N-->>A: Timer state<br/>service · timer · enabled · active
-      Note over A: Record in results journal<br/>ack order after receipt stored
-      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      Note over A: Store the result in the journal<br/>before the answer
+      A-->>GW: Answer the call<br/>ok · result
       Note over GW: Record active Schedule<br/>status: active · operation succeeded
       %%> Result:
       %%> - marks the Schedule `active`, clears `failed_step` and `error_code`, and finishes `schedule.create` as `succeeded`
@@ -77,7 +77,7 @@ sequenceDiagram
       N--xA: Step failed
       %%> When:
       %%> - container, account, or directory unavailable (`schedule.target_unavailable`), invalid calendar (`schedule.calendar_invalid`), foreign file (`schedule.artifact_conflict`), rollback error (`schedule.rollback_failed`), or container step failure (`schedule.failed`)
-      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      A--xGW: Answer with the error<br/>or no answer in time
       Note over GW: Mark Schedule failed<br/>status: failed · failed_step · error_code
       %%> Result:
       %%> - marks the Schedule `failed` with `failed_step` and `error_code` (fallback `schedule.install_failed`), and marks `schedule.create` as `failed`

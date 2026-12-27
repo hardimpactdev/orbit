@@ -9,28 +9,28 @@ sequenceDiagram
   %% lane N icon=server pill=target tone=amber
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane and adds parallel multi-node POST /api/v1/nodes/converge (replacing fleet:converge and fleet:rollout) — Orbit has no CLI and converges fleets directly
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-hub and NATS JetStream orders/receipts replace Swamp, Ansible phases, CI seed listener, CLI plan, base phase, and run-folder cleanup — whole-action JetStream orders (ADR 0271)
+  %% deviation: plain orbit-hub and signed orders on orbit-bus replace Swamp, Ansible phases, CI seed listener, CLI plan, base phase, and run-folder cleanup — whole-action orders (ADR 0271)
   participant GW as Hub<br/>orbit-hub
-  participant B as NATS<br/>message bus
+  participant B as orbit-bus<br/>message bus
   participant N as Target nodes<br/>orbit-agent on each
-  %% deviation: agent-reported state (orbit_node_state bucket) with role marks and drift replaces Hub-stored phase digests — drift triggers re-apply instead of end-check failure
-  N-->>B: Put node state<br/>$KV.orbit_node_state.{node}
+  %% deviation: agent-reported state with role marks and drift replaces Hub-stored phase digests — drift triggers re-apply instead of end-check failure
+  N-->>B: Report the whole node state<br/>hub.state.{node}
   %%> What it carries:
   %%> - for each installed role: the keyed digest of the steps it would run now, the keyed digest of its last successful apply, and the steps that drifted
   %%> - the installed packages per Tool Manager (`apt`, `release`, `agent`) with their versions, and a keyed digest of the agent settings
   %%> - the SHA-256 of the Fleet Root CA PEM on Linux, or `missing` if its file is absent
   %%> When:
-  %%> - on every NATS connect, after each action, and when dpkg's status or a role mark changes (checked every 5 s)
-  B-->>GW: Record node state<br/>KV watch · kept in memory
+  %%> - whenever the node connects or the Hub comes back, after each action, and when dpkg's status or a role mark changes (checked every 5 s)
+  B-->>GW: Pass the report on<br/>kept in memory
   %%> What it does:
-  %%> - the Hub seeds its view from the `orbit_node_state` bucket (no max age) at start and follows it with a KV watch; the last state stays current while the node is online
+  %%> - the newest report replaces the one before and stays current while the node is online; a Hub that starts knows a node's state once the node reported it
   C->>GW: node:converge<br/>POST /api/v1/nodes/{node}/converge
   %%> Request:
   %%> - one node: optional `roles` (assigned roles only, no Tools) and `full`
   %%> - a single managed Mac with an explicit `remote_control`, `devices` or `devices_allow_agents` setting accepts an unscoped request. Hub also starts one by itself when a switch changes, when the Mac returns and when Hub restarts, if anything below differs. Hub skips a matching settings digest unless full is true. Missing identity prevents activation.
   %%> - Screen (`remote_control`) and Simulators (`devices`, `devices_allow_agents`) converge apart, so neither's change or failure reaches the other. Screen gets `settings` in `node.converge`, only once `remote_control` was set and when the reported settings digest differs; that digest leaves the device switches out. An enabling order carries `host_identity`: the Hub public key, node WireGuard address and network. Every order with `settings` sets Screen up again and ends its viewer, so no device change sends one. The approved provider CLIs travel in the same order, or in one without `settings` when only they differ, which leaves Screen as it is.
   %%> - Simulators get `devices.converge` with `settings` (`enabled`, `allow_agents`) and, when enabled, the same `identity`. Hub sends it only to an agent that reports the `devices.converge` capability, and until the Mac reports that order's digest as `device_settings`. The digest covers the identity too, so a new WireGuard address, network or Hub key asks for the order again. An agent without it gets the device Tools alone.
-  %%> - with Simulators on, Hub records the device Tools: Homebrew's `node` at any version, then `expo-device-hub` and `agent-device` from npm at the exact versions in `orbit_proto::tool_pins::DEVICE_TOOLS`. After any `devices.converge` receipt it reads the switch again and sends the ones the Mac lacks as one `tool.converge` with `devices: true` on each, in that order. The Mac writes those only while its `primary_user` owns the console and answers `waiting` for the others. That is no failure: Hub takes back the records it made pending, and adopts the Tools once the Mac reports its device platforms past starting. Every other write of a Tool that Hub recorded only for Simulators carries `devices: true` too, such as maintenance's update of Node, and leaves the record as it was when the Mac answers `waiting`. A Tool a caller installed, updated or adopted carries none and never waits for the console. If Simulators went off meanwhile it sends and records none, and the off order follows at once. A converge that a Hub restart interrupted takes back only the Tool records it made pending itself. A device Tool that another caller's open Operation writes is left alone: that Operation sends exactly what its caller asked for, under the same Tool ID. The npm Tools also wait while that Tool is a missing Node. Once it ended, Hub converges the Mac again and restores the pins. That also happens when the other caller's install already returned the wanted version: Hub adopts it at the exact version and pins it without another install. An installed Node is adopted, not upgraded. Hub pins the npm Tools, so nightly maintenance leaves them alone. A Mac with Simulators off gets no device Tool, and turning them off removes none. A Tool that Hub recorded only for Simulators then rests: no converge, drift check or nightly maintenance touches it until they are on again or a caller installs, updates or adopts it, which makes it that caller's own.
+  %%> - with Simulators on, Hub records the device Tools: Homebrew's `node` at any version, then `expo-device-hub` and `agent-device` from npm at the exact versions in `orbit_proto::tool_pins::DEVICE_TOOLS`. After any `devices.converge` result it reads the switch again and sends the ones the Mac lacks as one `tool.converge` with `devices: true` on each, in that order. The Mac writes those only while its `primary_user` owns the console and answers `waiting` for the others. That is no failure: Hub takes back the records it made pending, and adopts the Tools once the Mac reports its device platforms past starting. Every other write of a Tool that Hub recorded only for Simulators carries `devices: true` too, such as maintenance's update of Node, and leaves the record as it was when the Mac answers `waiting`. A Tool a caller installed, updated or adopted carries none and never waits for the console. If Simulators went off meanwhile it sends and records none, and the off order follows at once. A converge that a Hub restart interrupted takes back only the Tool records it made pending itself. A device Tool that another caller's open Operation writes is left alone: that Operation sends exactly what its caller asked for, under the same Tool ID. The npm Tools also wait while that Tool is a missing Node. Once it ended, Hub converges the Mac again and restores the pins. That also happens when the other caller's install already returned the wanted version: Hub adopts it at the exact version and pins it without another install. An installed Node is adopted, not upgraded. Hub pins the npm Tools, so nightly maintenance leaves them alone. A Mac with Simulators off gets no device Tool, and turning them off removes none. A Tool that Hub recorded only for Simulators then rests: no converge, drift check or nightly maintenance touches it until they are on again or a caller installs, updates or adopts it, which makes it that caller's own.
   %%> - The Orbit Agent saves a `devices.converge` order, stops what it turned off and answers. An order it cannot apply ends with `devices.setup_failed`, or `validation.failed` when it is not for this Mac. From then on the Orbit Agent keeps the device Tools running by itself, also after a restart, a lost Hub connection or a failed install. It installs a missing one through the same path as `tool.converge`, one write at a time: Homebrew's Node first, then the npm packages. It saves the version that Hub's Tool orders name for each package, before the write for a device order and after a successful one for a caller's own, and installs that one from then on. Its own build's pins count only until then, so a Mac whose Orbit Agent is older than Hub keeps Hub's version. A Node update that had to wait runs once after the login. Right before it, the Orbit Agent asks Hub for its current policy, because the cached one may predate a pin. Without an answer the services run on the installed Node and it asks again every 30 seconds. While another package write runs, the update waits too. Supervision never does: a console change still stops the services at once. It drops the update when Node is pinned or no longer managed, or when Simulators went off. If the update fails, the services start on the old Node and the next maintenance tries again. The receipt of a failed device write names its error code, manager and package only, because a package manager's output can hold a registry credential. A failed install or start is tried again after 30 seconds, then after twice as long each time, up to 10 minutes.
   %%> - It runs the engine (`expo-device-hub`) and the driver (`agent-device`) as LaunchAgents in `gui/<uid>` of the Mac's `primary_user`, only while that account owns the console. Logout, another console user or the switch going off stops both. Both listen on free loopback ports only. Their definitions and state are in the user's `~/.orbit/devices` (0700), not in `~/Library/LaunchAgents`, so a login alone never starts them. The driver writes its port and bearer to `daemon.json` (0600) there. The Orbit Agent reads them for its device relay, the only way to either from another node (see `devices/node-token`), and never reports, logs or copies them. A new version or Node restarts both, and so do 60 seconds without a healthy answer.
   %%> - Each report carries `devices.ios` and `devices.android` while Simulators are on. Both are starting until the engine and the driver answer. Then each depends on its own SDK: ready, or xcode_missing without a working `simctl`, or android_sdk_missing unless `~/Library/Android/sdk` holds adb, the emulator and the command-line tools. An SDK installed later is found within 30 seconds, without a restart. The reason for starting stays on the Mac, in the Orbit Agent's log and its local status.
@@ -61,7 +61,7 @@ sequenceDiagram
     %% path: singleton-conflict
     GW--xC: Refused<br/>422 node.role_conflict
     %%> Result:
-    %%> - converging would activate `hub` (also when one of the nodes recorded it as `gateway`), `vpn`, `dns`, `websocket` or `nats` on a second node; checked at admission, in planning, before applying and when a role is activated; no node is converged
+    %%> - converging would activate `hub` (also when one of the nodes recorded it as `gateway`), `vpn`, `dns`, `websocket` or `bus` on a second node; checked at admission, in planning, before applying and when a role is activated; no node is converged
   else node busy or key conflict
     %% path: target-busy
     GW--xC: Refused<br/>409 operation.target_busy · node.busy · operation.idempotency_conflict
@@ -113,7 +113,7 @@ sequenceDiagram
     %%> - Hub retains the last confirmed host release through unreadable reports until a replacement or removal is observed. If a Hub restart leaves the running release unknown, suspend Linux Conn Server archive deletion under both keys until the host is identified or removed. Retention never authorizes a restart.
     %%> - When an online node first reports an actionable host or a change that needs attention, Hub stores the report and wakes Conn Server reconciliation. Each automatic admission schedules a follow-up even in webhook mode. Hub retries deferred or failed work with backoff. Identical healthy reports stay quiet.
     %%> - An identified host with pending provider work can receive a provider repair order while its health is unknown. A failed systemd reload stays pending. Only a fresh healthy observation can authorize host adoption.
-    %%> - Automatic agent fleet orders and their retries leave standalone adoption to Conn Server reconciliation. Provider problems remain visible in the receipt and do not hold agent Tool delivery. A failed Conn Server restart fails the Conn Server operation even after verified recovery.
+    %%> - Automatic agent fleet orders and their retries leave standalone adoption to Conn Server reconciliation. Provider problems remain visible in the result and do not hold agent Tool delivery. A failed Conn Server restart fails the Conn Server operation even after verified recovery.
     %%> - A Linux Conn host reports pending provider work while it has disposable runtime downloads, even when its four CLIs are current. Without a host Conn service, the agent reports those downloads as drift on installed app roles. A Conn Server seed awaiting installation does not trigger cleanup.
     %%> - The Hub holds one approved set of provider CLIs (Claude Code, Codex, Antigravity, Grok): version, download URL and SHA-256 per CLI and platform. For now it follows the Hub's compiled `core.yaml`. Orders to a node with an app role, a host Conn service, or a Mac that reports provider CLIs carry it as `provider_clis`. A node that reports holding another set needs it: its app roles are applied again and a host Conn service gets provider work. An Agent that reports no provider CLIs predates the set, or its machine serves none, and is not compared.
     %%> - Every minute the Hub converges each free online machine that reports holding another set, Macs included: its app roles, or host work only. A Linux node that holds the set but could not activate it gets another order. The wait between orders to one machine grows from 2 minutes to 1 hour until it runs the set. A Mac retries its own activation on every state tick.
@@ -129,17 +129,18 @@ sequenceDiagram
       %%> - a swap refused only for `active_orders` fails that node but leaves the new agent untested. Hub tries the next candidate alone. A successful canary releases the remaining changes together. Any other canary failure holds them with `node.converge_held`
       %%> - each held node's `result.nodes.<node>` records `held_by` with the first node's name, `error_code` and `busy_reason`, read from that node's outcome in this Operation; a hold carries no other cause
     end
-    opt a node's plan converges nats
-      Note over GW: Converge each broker host alone<br/>after every other node
+    opt a node's plan converges bus
+      Note over GW: Converge the bus node alone<br/>after every other node
       %%> What it does:
-      %%> - a node whose plan includes `nats` reloads or restarts the broker the other nodes' orders travel through, so it starts only after every other node finished, one broker host at a time, keeping the agent canary hold
-      %%> - a running broker restarts only when the Hub's own NATS users it admits change, which it cannot reload; every other change reloads it
-      %%> - a broker host whose `nats` role is in sync gets no `nats` work, no broker config and no reload. An agent that would write another `nats.conf` from the same broker config reports the role out of sync, so the next converge reloads the broker
+      %%> - a node whose plan includes `bus` may restart the message bus the other nodes' orders travel through, so it starts only after every other node finished, keeping the agent canary hold
+      %%> - the order carries the verified `orbit-bus` build and a new server certificate. The node restarts the bus only when the build, the unit or the config changed, and keeps the certificate it has while that one is under the same root, for the same address and good for 30 more days
+      %%> - a restart cuts everybody off for a moment. The Hub calls with the same order again, and the node's journal answers it
+      %%> - a node whose `bus` role is in sync gets no `bus` work and no restart
     end
     opt the batch includes the serving host
       Note over GW: Converge the serving host alone last<br/>after every other node finishes
       %%> What it does:
-      %%> - a swap refused only for `active_orders` on another node holds neither the broker hosts nor the serving host
+      %%> - a swap refused only for `active_orders` on another node holds neither the bus node nor the serving host
       %%> - if another node fails for any other reason, the serving host is not converged and fails with `node.converge_held`, with `held_by` naming the failing node
     end
     alt everything matches and the listener is configured
@@ -150,8 +151,8 @@ sequenceDiagram
       %%> - an online node still gets the VPN step below
     else items differ or listener needs configuration, each other node in parallel
       %% path: converge
-      GW->>B: Publish node.converge order<br/>&lt;op&gt;.node.converge.node-&lt;i&gt; on orbit.agent.{node}.orders
-      B->>N: Pull node.converge order
+      GW->>B: Call with the node.converge order<br/>&lt;op&gt;.node.converge.node-&lt;i&gt; on node.{node}.order
+      B->>N: Pass the node.converge order on
       Note over N: Turn unattended apt upgrades off<br/>host maintenance
       %%> What it does:
       %%> - runs first on every `node.converge` order, also on a node with no roles, so a background upgrade never changes a package under a role
@@ -183,7 +184,7 @@ sequenceDiagram
       end
       Note over N: Activate the approved provider CLIs
       %%> - App roles and a host Conn service install exactly the held set. Each download is checked against its SHA-256 before unpacking. A release already on disk, such as the previous one when the set goes back, is activated without a download, and the earlier release stays on disk as `previous`. Running processes keep their binary.
-      %%> - A CLI that does not install keeps its earlier release active and never fails the role's other steps or later roles: the receipt carries `provider_cli_problem` (`conn.provider_install_failed`), the role lists the CLI in `problems`, its step drifts so the next converge retries, and the node reports the failure until the set is installed, also when a busy Conn Server stops the refresh after it.
+      %%> - A CLI that does not install keeps its earlier release active and never fails the role's other steps or later roles: the result carries `provider_cli_problem` (`conn.provider_install_failed`), the role lists the CLI in `problems`, its step drifts so the next converge retries, and the node reports the failure until the set is installed, also when a busy Conn Server stops the refresh after it.
       %%> - A machine with its own Conn Server reports `host`: `managed` once that server runs with the managed CLIs and has read them, else `pending`. A busy server keeps its earlier environment after the releases are published, so while it is `pending` the machine claims no active version and is not `current`. A download that failed does not make it `pending`: the report names the failure beside the versions that still serve. Any user or system service that provider maintenance finds counts, including one outside the Conn Server release tree that the Hub cannot replace.
       %%> - The first task turn on a node that lacks its provider's approved CLI waits for the install (see `task/start`).
       %%> - Explicit provider binary paths and disabled providers in Conn Server settings are left as they are.
@@ -231,13 +232,13 @@ sequenceDiagram
         %%> - the node reports the target in its state only after the last step, and stops reporting it when an Instance is made without a holder or a woken container could not be brought up to date, so a converge runs the switch again
         %%> - without a holder the order names none, and neither does the converge an Instance triggers for a missing PHP or Bun minor: the node keeps the Mailpit and the targets it has
       end
-      N-->>B: Publish receipt<br/>outcomes · current state
-      B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
+      N-->>B: Answer the call<br/>outcomes · current state
+      B-->>GW: Pass the answer on
       opt websocket listener needs configuration
-        GW->>B: Publish websocket.listener order<br/>&lt;op&gt;.websocket.listener.node-&lt;i&gt; on orbit.agent.{node}.orders
-        B->>N: Pull websocket.listener order
-        N-->>B: Publish receipt<br/>listener addresses
-        B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
+        GW->>B: Call with the websocket.listener order<br/>&lt;op&gt;.websocket.listener.node-&lt;i&gt; on node.{node}.order
+        B->>N: Pass the websocket.listener order on
+        N-->>B: Answer the call<br/>listener addresses
+        B-->>GW: Pass the answer on
         %%> What it does:
         %%> - configures the private websocket listener and includes `registry` in `result.nodes.<node>`
       end
@@ -258,12 +259,12 @@ sequenceDiagram
         %%> - withdraws `mailpit.<node>.<suffix>`, whatever port it used, and drops the stored `mailpit_smtp_port` and `mailpit_ui_port`; a node that has not switched keeps both
       end
       opt Tools differ
-        GW->>B: Publish tool.converge order<br/>&lt;op&gt;.tool.converge.node-&lt;i&gt; on orbit.agent.{node}.orders
-        B->>N: Pull tool.converge order
-        N-->>B: Publish receipt<br/>Tool outcomes
-        B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
+        GW->>B: Call with the tool.converge order<br/>&lt;op&gt;.tool.converge.node-&lt;i&gt; on node.{node}.order
+        B->>N: Pass the tool.converge order on
+        N-->>B: Answer the call<br/>Tool outcomes
+        B-->>GW: Pass the answer on
         %%> What it does:
-        %%> - records each Tool's result. For an agent swap, waits for the presence put that reports it
+        %%> - records each Tool's result. For an agent swap, waits for the state report that names it
         alt agent swap refused while busy
           Note over N: Keep the running agent<br/>tool.agent_update_busy · no restart
           %%> What it does:
@@ -276,13 +277,13 @@ sequenceDiagram
     end
     opt VPN hub is converged
       %% path: vpn
-      GW->>B: Publish node.wireguard_converge order<br/>orbit.agent.{node}.orders
-      B->>N: Pull node.wireguard_converge order
+      GW->>B: Call with the node.wireguard_converge order<br/>node.{node}.order
+      B->>N: Pass the node.wireguard_converge order on
       %%> What it does:
       %%> - sends the node its WireGuard peer configuration: address, hub endpoint, and split DNS
       %%> - sent when the node's reported peer input or public key differs from the recorded one; `full` always sends it
-      N-->>B: Publish receipt<br/>public key
-      B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
+      N-->>B: Answer the call<br/>public key
+      B-->>GW: Pass the answer on
       Note over GW,B: Update the hub's peer list and private DNS<br/>vpn.converge
       %%> What it does:
       %%> - records a new public key and publishes the hub's peer list and private DNS records with `vpn.converge`
@@ -294,8 +295,8 @@ sequenceDiagram
     opt Each successful Linux node with WireGuard and either an enabled host selection or a ready Metrics stack with no selection
       GW->>B: Metrics post-converge hook · metrics.exporter_converge
       B->>N: Converge the native exporter
-      N-->>B: Journaled exporter receipt
-      B-->>GW: Deliver receipt
+      N-->>B: Answer: exporter result
+      B-->>GW: Pass the answer on
       %%> - reconciles or enrolls host exporters, preserves external, Docker, and disabled selections, and logs failures without changing node convergence results
       %%> - when Docker is reachable, creates or repairs a missing, stopped, or failed cAdvisor Process with the private WireGuard `/healthz` Docker `HEALTHCHECK`, while leaving an already active running cAdvisor Process and its stored spec unchanged (use `metrics:exporter:enable` to reconcile a running cAdvisor whose spec differs)
     end

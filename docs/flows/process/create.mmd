@@ -39,10 +39,10 @@ sequenceDiagram
     %%> - the Operation ID and poll hint at once
     %%> Next:
     %%> - follow the Operation with `operation:show`
-    %% deviation: one NATS JetStream whole-action order (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, SSH, and cfgmgmt steps
-    GW->>A: Publish process.create order<br/>&lt;op&gt;.process.create.0 on orbit.agent.{node}.orders
+    %% deviation: one whole-action signed order with a journaled result replaces Swamp, SSH, and cfgmgmt steps
+    GW->>A: Call with the process.create order<br/>&lt;op&gt;.process.create.0 on node.{node}.order
     %%> What it does:
-    %%> - checks the target node is online, then publishes one sealed whole-action order on NATS JetStream (with `instance_id` for an Instance)
+    %%> - checks the target node is online, then calls the node with one signed whole-action order (with `instance_id` for an Instance)
     %%> - agent checks its results journal first so a resent order never runs twice
     alt systemd
       %% deviation: dropped Hub scheduler / Horizon release-container branch — Hub is not managed as a release-container unit here
@@ -78,8 +78,8 @@ sequenceDiagram
     end
     alt desired state reached
       N-->>A: active or inactive
-      Note over A: Record in results journal<br/>ack order after receipt stored
-      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      Note over A: Store the result in the journal<br/>before the answer
+      A-->>GW: Answer the call<br/>ok · result
       Note over GW: Record result<br/>Process: active · succeeded
       %%> Result:
       %%> - marks the Process `active` with `desired_state` and observed `runtime_status`
@@ -88,7 +88,7 @@ sequenceDiagram
       N--xA: Step failed
       %%> When:
       %%> - container missing (`process.target_unavailable`), invalid account (`process.invalid`), candidate fails verify (`process.candidate_invalid`), unmarked unit/container (`process.name_collision`), or pull/start/health check fails
-      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      A--xGW: Answer with the error<br/>or no answer in time
       Note over GW: Mark Process failed<br/>status: failed · operation failed
       %%> Result:
       %%> - marks the Process and `process.create` as `failed`; use `process:destroy` to clean up

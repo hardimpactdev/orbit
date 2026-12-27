@@ -22,7 +22,7 @@ sequenceDiagram
     %%> What it does:
     %%> - reads the Instance's deploy steps in run order (`before_activation` first, then `after_activation`)
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     D-->>G: Ordered deploy steps
     G-->>C: 200 Steps<br/>data[]
   else refused

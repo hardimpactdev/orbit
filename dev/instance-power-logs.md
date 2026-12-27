@@ -17,7 +17,7 @@ Errors the Hub acts on: `instance.container_sleep_incomplete` (the container is 
 
 Before sleep, the agent patches the development Route with the upstream `unix//run/<prefix>/wake.sock` through Caddy's admin socket. The wake server looks up the Instance by `Host`, shares one wake per Instance, runs the same power path as `instance.wake` under the Instance's hold, patches the upstream back to the container, and proxies the held visits. A development visit waits until the wake ends. The production hook has a 10 s hold and returns `503` with `Retry-After: 30` on timeout.
 
-Idle sleep runs on each app-dev agent (`wake::idle`, `ORBIT_HIBERNATION_*`). The default idle window is 1 hour, the default check interval is 10 minutes, and automatic sleep is off by default. The agent reports local sleeps and wakes with `PowerNotice`. The Hub also reconciles power from the node-state KV watch.
+Idle sleep runs on each app-dev agent (`wake::idle`, `ORBIT_HIBERNATION_*`). The default idle window is 1 hour, the default check interval is 10 minutes, and automatic sleep is off by default. The agent reports local sleeps and wakes with `PowerNotice`. The Hub also reconciles power from the node's state reports.
 
 The agent stores sleep state under `/var/lib/<prefix>/agent/power/<id>`. A sleeping Instance's staged Route environment goes in `/var/lib/<prefix>/agent/dev-env/<id>.json` until wake applies it. `instance.destroy` clears both.
 
@@ -33,7 +33,7 @@ The archive is an instance-only Incus backup compressed with zstd and exported o
 
 `transfer` is 8 to 64 letters, digits, `-` or `_` (use the Operation id). Export stops the container (a frozen one is started first) and drops its sleep state; it stays on the source, stopped. Import refuses an existing container (`instance.transfer_destination_exists`), checks SHA-256 and size (`instance.transfer_archive_mismatch`), imports into the destination's pool, writes this node's bridge gateway and stored mail target into the container (egress runtime and apt files, FrankenPHP with `web`, mail proxy services) while it is stopped (every boot of a development container writes the egress and mail files for its node too), starts it, deletes the object, and deletes only its own container when the start fails. Restore starts the source container and deletes the object; it answers once the container has an address, before its units finish starting.
 
-Hub flow, as Orbit's `instance:transfer` chart with Swamp replaced by NATS:
+Hub flow, as Orbit's `instance:transfer` chart with Swamp replaced by orders:
 
 1. Admission as Orbit's (both nodes `app-dev`, distinct, Instance active and development, no other lifecycle work).
 2. `instance.transfer_export` on the source. Downtime starts.
@@ -49,18 +49,17 @@ A failure in steps 3 to 5 runs `instance.transfer_restore` on the source (and `i
 | Kind | Params | Output |
 | --- | --- | --- |
 | `instance.logs` | `{"instance_id", "application", "flavor": "development"\|"production", "lines": 1..1000}` (production: the live release, `storage` through the shared volume) | `{"lines", "logs"}`: newest lines of `storage/logs/laravel.log` (or the newest `laravel-*.log`) from at most the last 256 KiB, each cut to 8 KiB and redacted, newline-joined |
-| `log.streams_apply` | `{"streams": [{"id", "lines", "source"}]}` | `{"streams": [{"id", "state": "running"\|"ending"\|"ended", "reason"?}], "refused": [{"id", "reason"}]}` |
 
-`process.logs` stays as it is. Stream sources: `{"type": "instance", "instance_id", "application", "flavor"}` (the agent reads the container's root folder; links resolve inside the container) and `{"type": "process", "process_id", "name"}` (the unit must carry the Process marker). Stream ids are 32 lowercase hex characters. At most 16 streams; invalid entries are refused one by one.
+`process.logs` stays as it is. Live log sources: `{"type": "instance", "instance_id", "application", "flavor"}` (the agent reads the container's root folder; links resolve inside the container) and `{"type": "process", "process_id", "name"}` (the unit must carry the Process marker). A node serves at most 16 live logs at once and refuses another with `log.limit`.
 
-`log.streams_apply` carries the whole list the node should serve. The Hub sends it when a viewer opens, renews or closes a stream, and at least every 15 seconds while any stream is open; after 60 seconds without a list the agent ends every stream with `list_unavailable`. A stream the list still names after it ended is not read again; its end is sent again.
+A live log is one subscription on the message bus. The Hub opens `node.<node>.log` with the stream's `id`, `lines` and `source` when a viewer opens it, and drops the subscription when the viewer leaves, which ends the source. An empty frame comes first and says that the log is open.
 
-Events go to `<prefix>.logs.<node>.<stream>` (`orbit_proto::subject::log_stream`), each a JSON frame of at most 10,000 bytes (Reverb's cap, so the Hub can relay a frame as it is):
+Each frame after it is JSON of at most 10,000 bytes (Reverb's cap, so the Hub can relay a frame as it is):
 
 - `{"event": "log.lines", "data": {"stream", "sequence", "lines", "dropped", "skipped", "first_done"?}}`: `sequence` starts at 1; `first_done: true` marks the end of the first lines.
-- `{"event": "log.ended", "data": {"stream", "reason"}}`: `source_unavailable` or `list_unavailable`.
+- `{"event": "log.ended", "data": {"stream", "reason"}}`: `source_unavailable`.
 
-The Hub subscribes to the stream's subject, redacts stored environment values, and relays frames on the HTTP NDJSON response. The Process journal uses Incus exec websockets for an Instance unit and stops the guest reader when the stream closes.
+The Hub redacts stored environment values, and relays frames on the HTTP NDJSON response. The Process journal uses Incus exec websockets for an Instance unit and stops the guest reader when the stream closes.
 
 ## Ported from old Orbit
 
@@ -71,7 +70,7 @@ The Hub subscribes to the stream's subject, redacts stored environment values, a
 | `apps/agent/src/logs/journalctl.rs` (follow part) | `crates/agent/src/executor/logs/journal.rs` (cut rule shared with `processes/journal.rs`) |
 | `apps/agent/src/logs/laravel.rs` | `crates/agent/src/executor/logs/laravel.rs` (opens inside the container root) |
 | `apps/agent/src/logs/limits.rs`, `events.rs` | `crates/agent/src/executor/logs/{limits,events}.rs` |
-| `apps/agent/src/logs/controller.rs`, `mod.rs` | `crates/agent/src/executor/logs/{controller,mod}.rs` (list by action, events on NATS) |
+| `apps/agent/src/logs/controller.rs`, `mod.rs` | `crates/agent/src/executor/logs/{controller,mod}.rs` (one live log on the message bus per viewer) |
 | `apps/agent/src/commands/application_log.rs` | folded into `instance.logs` through the Laravel tail |
 | `apps/agent/src/commands/hibernation.rs` (`times`, marker) | `crates/agent/src/caddy/metrics.rs` and `crates/agent/src/wake/idle.rs` |
 | `gw:route_publication/caddy/routes.rs` (`container_wake`, `activation`) | `crates/agent/src/wake` (`wake.sock`) |

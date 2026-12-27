@@ -12,14 +12,14 @@ The chain has three levels:
 | Certificate | Held by | Key | Validity |
 | --- | --- | --- | --- |
 | **Fleet Root CA** | The Hub, one per fleet | Encrypted with `APP_KEY` in the Hub's database; never sent to a node | 10 years when the Hub generates it; an imported root keeps its own |
-| **Node CA** (intermediate) | Each node that serves sites (`app-dev`, `app-prod`, `ingress` or `websocket`) | Sent sealed to that node only | 365 days, never past the root's end |
+| **Node CA** (intermediate) | Each node that serves sites (`app-dev`, `app-prod`, `ingress` or `websocket`) | Sent to that node only | 365 days, never past the root's end |
 | **Site certificate** | The node's web proxy, per private domain | Made on the node | Short-lived; the web proxy renews it with the node CA |
 
 Each node CA is an ECDSA P-256 certificate authority with path length 0, so it can sign site certificates but no further authority. Its name constraint permits only names under the fleet's private suffix: a node CA cannot sign a certificate that a client would accept for any other domain.
 
 ## Delivery to nodes
 
-The Hub issues a node's CA the first time the node takes a serving role, and sends the root certificate, the node CA certificate and its private key with [`node:role:add`](/api/node/role-add) and [`node:converge`](/api/node/converge). Like every order, the params are sealed to the node's own key, so the CA key is never plain text on the message bus and never appears in an Operation's record.
+The Hub issues a node's CA the first time the node takes a serving role, and sends the root certificate, the node CA certificate and its private key with [`node:role:add`](/api/node/role-add) and [`node:converge`](/api/node/converge). Like every order, it travels encrypted, and the message bus keeps nothing, so the CA key never appears in an Operation's record.
 
 The agent keeps them in a file only root reads, writes them into the web proxy's own storage (the key readable by the web proxy's user only) and configures the web proxy's certificate authority with the root and the node CA. Each node reports a digest of the certificates it holds; a converge sends a node the current certificates when its digest differs.
 
@@ -27,7 +27,7 @@ A node without a serving role gets no node CA. When such a node next receives ro
 
 ## Renewal and rotation
 
-The Hub renews each node CA on its own when fewer than 90 days of it are left. It keeps the nearest such deadline across all nodes and wakes when it passes, so no converge is needed. At that point it issues a new node CA under the same root and sends it to the node in one sealed `pki.renew` order. The node writes the new CA into its web proxy's storage and has the web proxy read it again; nothing else on the node changes. The Hub stores the new CA only after the node took it.
+The Hub renews each node CA on its own when fewer than 90 days of it are left. It keeps the nearest such deadline across all nodes and wakes when it passes, so no converge is needed. At that point it issues a new node CA under the same root and sends it to the node in one signed `pki.renew` order. The node writes the new CA into its web proxy's storage and has the web proxy read it again; nothing else on the node changes. The Hub stores the new CA only after the node took it.
 
 - A node that is offline when its CA falls due gets the new one as soon as it is back online.
 - A renewal that fails on an online node is tried again an hour later.

@@ -19,7 +19,7 @@ Check `docs/docs.json` for navigation and `docs/openapi.json` for the HTTP API c
 These pages are Orbit's documentation, and Orbit is the only product they describe. Use the repository root as the working directory for Orbit. Conn docs and Conn diagrams have their own guides under `conn/`.
 
 - Use Orbit terminology for Orbit features. Name Conn when linking to the client or its own documentation. Never mention a rebuild, a port, a migration, slices, move steps, legacy behavior, or an old or new Orbit. Never compare the current behavior with an earlier Orbit in page text.
-- Use plain Orbit names: `orbit-agent`, `orbit-hub`, `orbit.>` subjects, `.orbit` domains, `/opt/orbit-runtime`. Name prefixes that config adds for shared nodes never appear in docs.
+- Use plain Orbit names: `orbit-agent`, `orbit-hub`, `orbit-bus`, `.orbit` domains, `/opt/orbit-runtime`. Name prefixes that config adds for shared nodes never appear in docs.
 - A flow chart copied from an earlier Orbit chart may carry an `<Accordion title="Changes from Orbit">` under it that lists what changed. That note is the only place for such a comparison, and it uses only Orbit names.
 - Describe a planned endpoint with `<Note>This endpoint is being built.</Note>`, not by naming the project or plan that builds it.
 - Before finishing, this prints nothing (from the repository root): `grep -rniE "legacy|migrat|old orbit|slice|rebuil" docs --include='*.mdx' --include='*.mmd' --include='*.json' --exclude-dir=design | grep -viE "migrations"`.
@@ -39,7 +39,7 @@ Write clear, direct, natural prose in the present tense: warm, specific, easy to
 
 - **Use plain language.** Choose everyday words over jargon. Introduce a technical or Orbit-specific term only when accuracy requires it and it helps the reader understand. Use the terms in `docs/concepts.mdx` and explain or link unfamiliar ones on first use.
 - **Stay concrete.** Describe what a feature actually does, not what it resembles. Be specific enough that the sentence could not describe any other product. Let real facts speak for themselves.
-- **Keep user docs free of internal machinery.** Name Orbit and the Node, not internal structs, NATS internals, or storage mechanics unless the reader must know them to use or debug the feature.
+- **Keep user docs free of internal machinery.** Name Orbit and the Node, not internal structs, message bus internals, or storage mechanics unless the reader must know them to use or debug the feature.
 - **Be accurate, never speculative.** Never state behavior nobody has decided. Resolve edge cases first. Verify that every example matches the API or MCP contract. Keep required conditions, defaults, limits, and failure behavior intact; never shorten a sentence if it hides a condition or changes the meaning.
 - **Keep docs timeless.** Do not name people or approval dates. Write the decision as a rule and give the reason where it helps.
 

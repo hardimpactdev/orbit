@@ -43,7 +43,7 @@ The Hub logs `hub backup promoted` with the backup ID after each success, and `h
 
 A backup holds the Hub's SQLite database and nothing else. A restore does not bring back:
 
-- **The NATS JetStream store.** Orders, receipts, node presence and node state live in the broker's own file-backed store, outside the Hub database. Nodes put their presence and state again within seconds of reconnecting. The Hub resumes its Operations from the database, but orders and receipts that only JetStream held are gone.
+- **What only lives in memory.** The message bus keeps nothing on disk, and the Hub keeps who is online and each node's reported state in memory. Nodes report both again within seconds of reconnecting. The Hub resumes its Operations from the database, and the nodes answer the orders that ran from their own journals.
 - **Changes made after the backup.** Everything the Hub recorded after the restored backup is lost, including access changes. See [Changes after the backup](#changes-after-the-backup).
 - **Secrets in the Hub's environment.** `APP_KEY`, `ORBIT_NATS_SEED`, `ORBIT_HUB_BACKUP_KEY` and the S3 credentials are not in the backup. See [Keys to keep off the Hub](#keys-to-keep-off-the-hub).
 
@@ -62,7 +62,7 @@ A backup is useless without the keys that decrypt it and the secrets the restore
 | `ORBIT_HUB_BACKUP_KEY` | Decrypts the backup. Without it, no backup can be restored. |
 | Read-only S3 recovery credentials | Read the backup objects. Create an access key that can only read `hub-backups/`, separate from the read-write key the Hub uses. |
 | `APP_KEY` | Decrypts every secret stored in the database, such as database passwords and Instance `.env` values. When it starts, the Hub decrypts every stored secret with `APP_KEY`, then with each key in `APP_PREVIOUS_KEYS`. When no key reads a value, it refuses to start with `could not decrypt <table>.<column>`. A restored database always holds such values, at least the encrypted S3 credentials backups need, so a Hub with the wrong `APP_KEY` does not start. |
-| `ORBIT_NATS_SEED` | Derives the Hub's NATS keys, which the broker's authorization names. A different seed gives the Hub keys the broker does not accept. |
+| `ORBIT_NATS_SEED` | Derives the Hub's signing keys, such as the one for Remote Control tokens. Guests check those with the public key they got, so a different seed makes them refuse every token. |
 
 ## After a restore
 
@@ -71,6 +71,6 @@ A restored Hub needs a few checks before it serves normal traffic. The [restore 
 1. **Serving identity.** The Hub takes its serving node from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS`. At start it refuses only when that address belongs to a different node in the database, or when that node exists with a different WireGuard address. A new node name with a new address is not refused: the Hub adds the new node and leaves the old Hub's node at its old address with its grants. `orbit-hub hub-restore` rewrites the restored record only when you pass `--serving-node` and `--serving-address`.
 2. **`APP_KEY`.** A start that fails with `could not decrypt <table>.<column>` means the Hub does not have the `APP_KEY` the database was written with.
 3. **`hub.orbit`.** The [VPN hub](/concepts/vpn#private-dns-answers) answers `hub.orbit` with the serving host's address. Check that it points at the new host.
-4. **NATS.** Check that nodes reconnect and report online.
+4. **Message bus.** Check that nodes reconnect and report online.
 5. **Access changes.** Reapply [changes made after the backup](#changes-after-the-backup).
 6. **Backups.** Wait for `hub backup promoted` on the new host, so the next failure has a fresh backup to restore.

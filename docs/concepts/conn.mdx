@@ -1,6 +1,6 @@
 ---
 title: "Conn"
-description: "Hub extension for Conn profiles, per-section versioned settings, unified 15-minute NATS WebSocket grants, Fleet Root CA WSS, and JetStream live event replay."
+description: "Hub extension for Conn profiles, per-section versioned settings, and the notices that tell its apps what changed."
 ---
 
 The **Conn integration** (`conn`) is an Orbit [extension](/concepts/extensions) that stores shared Conn profiles and per-section versioned settings on the Hub, while core [`conn:environment:session`](/api/conn/environment-session) handles held sessions into each Instance's Conn Server. Conn, the Mac and iPhone client, uses both.
@@ -14,13 +14,13 @@ For Conn's side of profile sync, see [Conn’s profile guide](https://github.com
 - **Profiles and sections:** Create and list profiles with [`conn:profile:create`](/api/conn/profile-create) and [`conn:profile:list`](/api/conn/profile-list). Read the full settings document with [`conn:profile:settings:show`](/api/conn/profile-settings-show) and update sections with [`conn:profile:settings:patch`](/api/conn/profile-settings-patch).
 - **Per-section optimistic concurrency:** Each settings section carries its own version. Patching with a stale section version returns `409 conn.settings_version_conflict` without overwriting concurrent changes. Panels live as a section of the settings document, and attached threads are validated against `conn_environments`. Settings patch bodies are redacted in Activity records.
 
-## Unified realtime WebSocket auth and JetStream replay
+## Live events
 
-Conn, including its Orbit panel, connects to the Hub's NATS TLS WebSocket listener using one unified authentication and event delivery model:
+Conn hears the Hub's [live events](/concepts/live-events) over the fleet's message bus and reads what changed over HTTP:
 
-- **Unified 15-minute WS grant:** Call [`realtime:auth`](/api/realtime/auth) (`POST /api/v1/realtime/auth`) to mint a 15-minute signed NATS WebSocket grant bound to the calling node's WireGuard address (and, for Conn grants, verified against the caller's bound profile). WebSocket connections are admitted strictly by valid grant tokens—never by WireGuard IP alone.
-- **Fleet Root CA WSS:** The Hub auto-issues the NATS WebSocket TLS leaf certificate from the Fleet Root CA and writes the TLS WebSocket stanza into `nats-config`. Discover the WSS URL and subjects via [`realtime:show`](/api/realtime/show).
-- **Direct post-commit JetStream `EVENTS` stream and replay:** Committed Instance, task, and profile-change mutations publish directly post-commit (after the SQLite transaction commits, with secret redaction) to the JetStream `EVENTS` stream (`<prefix>_events` / `<prefix>.events.>`). Hub-managed pull consumers scoped to the grant's profile let Conn replay missed events cleanly after a disconnect, without leaking another profile's events.
+- **Ticket:** [`realtime:show`](/api/realtime/show) names the bus and [`realtime:auth`](/api/realtime/auth) signs a 15-minute ticket for the calling node. The connection stays up while Conn renews it, and ends as soon as the node loses its grant to the Hub.
+- **Profile changes:** a change of one profile sends every app a notice without an ID, such as `conn.profile.updated`, so nobody learns whose profile changed. Each app reads its own profile again.
+- **After a gap:** nothing keeps a notice. Conn reads everything again when it connects and when the Hub comes back.
 
 ## Scope notes
 
@@ -37,5 +37,5 @@ Conn, including its Orbit panel, connects to the Hub's NATS TLS WebSocket listen
 | [`conn:profile:create`](/api/conn/profile-create) | `conn-profile-create` | Create a Conn profile. |
 | [`conn:profile:settings:show`](/api/conn/profile-settings-show) | `conn-profile-settings-show` | Show a Conn profile's versioned settings document. |
 | [`conn:profile:settings:patch`](/api/conn/profile-settings-patch) | `conn-profile-settings-patch` | Patch settings sections with per-section version checks. |
-| [`realtime:show`](/api/realtime/show) | `realtime-show` | Show the NATS WSS URL, subjects, and auth endpoint. |
-| [`realtime:auth`](/api/realtime/auth) | — (HTTP only) | Mint a 15-minute peer- and profile-scoped NATS WS grant. |
+| [`realtime:show`](/api/realtime/show) | `realtime-show` | Show where the message bus is, what to subscribe to, and the ticket endpoint. |
+| [`realtime:auth`](/api/realtime/auth) | — (HTTP only) | Get a 15-minute ticket for the message bus. |

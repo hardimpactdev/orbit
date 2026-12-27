@@ -25,16 +25,16 @@ sequenceDiagram
     %%> - records nothing and changes no node
   else admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    GW->>A: Publish tool.apt_repository_remove order<br/>orbit.agent.{node}.orders
+    GW->>A: Call with the tool.apt_repository_remove order<br/>node.{node}.order
     %%> What it does:
     %%> - checks the node is online (`tool.node_offline`), then sends the repository name
     A->>N: Delete the repository files<br/>sources · keyring · preference · login
     %%> Files already gone count as removed.
     alt removed
-      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      A-->>GW: Answer the call<br/>ok · result
       Note over GW: Delete the record<br/>succeeded
     else node offline, agent error, or timeout
-      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      A--xGW: Answer with the error<br/>or no answer in time
       Note over GW: Record failure<br/>repository: failed · error_code
     end
     loop until terminal

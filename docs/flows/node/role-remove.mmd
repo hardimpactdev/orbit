@@ -10,9 +10,9 @@ sequenceDiagram
   %% lane P icon=server pill=target tone=purple
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no --offline CLI flag; force and purge_data are JSON body fields) — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-hub and sealed whole-action JetStream role.remove order/receipt replace per-primitive planner steps, never-touched shortcut, and Swamp/Router/CI-runner/PHP-pools/Metrics phases — whole-action JetStream orders (ADR 0271)
+  %% deviation: plain orbit-hub and one signed whole-action role.remove order replace per-primitive planner steps, never-touched shortcut, and Swamp/Router/CI-runner/PHP-pools/Metrics phases — whole-action orders (ADR 0271)
   participant GW as Hub<br/>orbit-hub
-  participant B as NATS<br/>message bus
+  participant B as orbit-bus<br/>message bus
   participant N as Target node<br/>orbit-agent
   participant P as Fleet nodes<br/>Caddy · DNS
   C->>GW: node:role:remove<br/>DELETE /api/v1/nodes/{node}/roles/{role}
@@ -25,7 +25,7 @@ sequenceDiagram
   %%> - the body must hold `force: true` and may hold `purge_data`; it holds only `force` and `purge_data`, as JSON booleans (`422 validation.failed` with message `The request data is invalid.` and per-field `details`); `purge_data: true` without `force: true` is refused with `details.force`: `The force field must be true when purge data is requested.`
   %%> - removing any role needs `force: true` (`422 validation.failed`, `Use --force to remove this node role.`, `details.reason: destructive_consent_required`)
   %%> - role work runs only on managed Linux nodes (`422 operation.kind_unavailable` for macOS or iPadOS)
-  %%> - validates `role` (`422 validation.failed` if unknown) and refuses protected roles `vpn` and `nats` (`422 validation.failed`, `details.role`: `Role [<role>] is protected from generic mutation.`)
+  %%> - validates `role` (`422 validation.failed` if unknown) and refuses protected roles `vpn`, `dns` and `bus` (`422 validation.failed`, `details.role`: `Role [<role>] is protected from generic mutation.`)
   %%> - checks that the node exists and holds the role (`404 not_found`), that the role is not `pending` or `removing` (`409 node_role.claim_busy`), and claims the node lock while verifying no running node lifecycle, role or converge Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.converge`) holds the node (`409 operation.target_busy`)
   %%> - both `active` and `failed` roles (including roles marked `failed` by `node:add` or `node:role:add`) can be removed; database errors return `500` (`internal`)
   %%> - refuses while the role serves records, checked again inside the transaction and before the order: app-dev with development Instances and app-prod with production Instances (`409 instance.host_busy`), database with its server recorded (`409 node.has_database_servers`), the node's last Caddy role (app-dev, app-prod, websocket, mail-dev, ingress) while it serves Routes other than Mailpit's, and the last of app-dev, app-prod, websocket and ingress while it serves public Routes, since mail-dev opens no public web port (`409 node.has_routes`)
@@ -41,9 +41,9 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds` (starts at `2` s, backs off to `15` s while `running`, `null` once finished)
-    Note over GW: Check node online<br/>15 s presence window
+    Note over GW: Check node online<br/>connected to orbit-bus
     %%> What it does:
-    %%> - requires the node to be online (a presence put within the last 15 seconds)
+    %%> - requires the node to be online (connected to the message bus)
     alt node is offline
       Note over GW: Refused before any change<br/>keep previous status
       %%> Result:
@@ -60,28 +60,28 @@ sequenceDiagram
         %%> Status:
         %%> - being built: withdrawing the role's Caddy sites and private DNS records from participating fleet nodes
       end
-      GW->>B: Publish role.remove order<br/>orbit.agent.{node}.orders
+      GW->>B: Call with the role.remove order<br/>node.{node}.order
       %%> What it does:
-      %%> - publishes a sealed JetStream `Order` (`role.remove` with `{"role", "purge"}`, `purge` being `purge_data`; order ID `<operation>.role.remove.0`, 30-minute timeout)
-      B->>N: Pull role.remove order
+      %%> - calls the node with a signed order (`role.remove` with `{"role", "purge"}`, `purge` being `purge_data`; order ID `<operation>.role.remove.0`, 30-minute timeout)
+      B->>N: Pass the role.remove order on
       Note over N: Remove the role<br/>keep shared parts · clear mark
       %%> What it does:
       %%> - runs under the node's role lock, checks which other roles remain on the node, and keeps shared software (Caddy, runtimes, egress proxy, container hosts) still used by another role
       %%> - stops and removes the role's services and software in idempotent steps, clears the role mark, and journals the result
-      %%> - `hub` and `gateway` name one role: the order clears its mark under whichever name the node recorded, so an interrupted rename leaves no mark or broker port behind
+      %%> - `hub` and `gateway` name one role: the order clears its mark under whichever name the node recorded, so an interrupted rename leaves no mark behind
       %%> - for `mail-dev`: removes the fleet's Mailpit with its mail; the Hub then withdraws the Route `mailpit.<suffix>`; existing Instances keep their last target
       %%> - for `app-dev`: removes a Mailpit the node still runs itself, removes the egress proxy (`orbit-proxy.service`, user `orbit-proxy`) when unused, removes `/etc/modprobe.d/orbit-instances-zfs.conf`, deletes the configured `instance_project`, guard ACL, and bridge once unused, and deletes the ZFS or nested btrfs `instance_pool` only when tagged `user.orbit.instance-host=true` (refusing before any change with `instance.host_busy` if still in use); for nested btrfs pools removes `/var/lib/orbit/instance-pool/pool` and non-mount `/var/lib/orbit/instance-pool` even on retries; an operator pool stays
       %%> Retained:
       %%> - database data and credentials stay unless `purge_data`; system packages and the agent user stay on the node
       alt every step passes
-        N-->>B: Publish receipt<br/>removed: true · purged · kept_for
-        B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
+        N-->>B: Answer the call<br/>removed: true · purged · kept_for
+        B-->>GW: Pass the answer on
         Note over GW: Delete the role<br/>status: succeeded
         %%> Result:
         %%> - deletes the role assignment from SQLite (for websocket, with its applied registry and Reverb listener record), releases the node lock, and marks `node.role_remove` as `succeeded`
       else a step fails or times out
-        N--xB: Error receipt or timeout
-        B--xGW: Deliver failure
+        N--xB: Error, or no answer in time
+        B--xGW: Pass the failure on
         Note over GW: Mark role failed<br/>or keep it on an early refusal
         %%> Result:
         %%> - an agent refusal before any host change keeps the role's previous status; a failure after the agent changed the host, or a timeout, marks the role `failed` and drops a `websocket` role from the websocket node list

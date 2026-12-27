@@ -7,10 +7,10 @@ sequenceDiagram
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Hub<br/>orbit-hub
-  participant B as NATS<br/>Node state
+  participant B as orbit-bus<br/>node state
   participant N as Linux node<br/>orbit-agent
   opt Independent agent observation
-    Note over N: Read kernel, time sync, public DNS,<br/>WireGuard, broker, and DNS probe state
+    Note over N: Read kernel, time sync, public DNS,<br/>WireGuard and DNS probe state
     %%> - Select the newest applicable installed image and record its release and package version. Keep unknown fields null.
     %%> - Observe host time synchronization (active service, sync status, offset where reliable, fixed vs rotating sources, active public NTP IPs, local UDP ports, and warnings) and active public DNS upstreams (IPv4/IPv6, excluding stub, LAN, tunnel, and split-DNS links) read-only.
     alt Ubuntu security evidence available
@@ -19,13 +19,13 @@ sequenceDiagram
     else Inconclusive check
       Note over N: Keep availability and target unknown
     end
-    %%> - Read each WireGuard peer's latest handshake and traffic, and the agent's own NATS connection state with its broker servers as scheme://host:port, never credentials.
+    %%> - Read each WireGuard peer's latest handshake and traffic.
     %%> - Every 30 seconds, ask hub.orbit of the private resolver and a fixed public name of the host resolver, one bounded query each. Read-only: resolver configuration is never changed.
-    N->>B: Publish node state<br/>kernel · time · dns · wireguard · broker · dns_resolution · reboot flag
+    N->>B: Report the whole node state<br/>kernel · time · dns · wireguard · dns_resolution · reboot flag
     %%> - Observation and security check times can differ. The check installs nothing, writes no host time or DNS config, and never reboots the node.
-    B-->>G: Update the recorded state
+    B-->>G: Pass the report on<br/>kept in memory
     opt Observed facts or reboot flag changed
-      G->>B: Publish node.updated
+      G->>B: Tell the apps node.updated
       %%> - Changes to sampling times, handshake times, byte counters or sub-threshold clock offset jitter alone do not trigger this event. A changed DNS probe outcome, resolver or answer does.
     end
   end
@@ -51,13 +51,13 @@ sequenceDiagram
     end
     alt Online agent with a reported network or DNS probe observation
       Note over G: Read status ok or failing from each observation
-      %%> - Failing only when measured on an online node: expired handshakes, a disconnected or still-connecting broker, a DNS probe that got no address, or a private route that resolved to another destination. A broker target other than the configured one shows in target_matches only.
-      %%> - Each signal reads on its own, so a broker outage, a private DNS outage and a public DNS outage stay apart.
+      %%> - Failing only when measured on an online node: expired handshakes, a DNS probe that got no address, or a private route that resolved to another destination.
+      %%> - Each signal reads on its own, so a private DNS outage and a public DNS outage stay apart. An agent that cannot reach the message bus is offline.
       Note over G: Compare the private answer for hub.orbit<br/>with the destination the private zone intends
       %%> - private_route.verified is true only when the online node's latest private probe answered exactly the intended address. A probe of gateway.orbit, which the zone answers alike, counts the same.
     else Agentless, offline, no report yet, not reported, or no usable evidence
       Note over G: Read status unknown with its reason
       %%> - Unknown never counts as failure, and an unknown route is never verified. No signal changes health or drift, or starts a repair.
     end
-    G-->>C: 200 Node<br/>health · possibly_outdated · drift · kernel · time · dns · wireguard · broker · dns_resolution · private_route · reboot_required
+    G-->>C: 200 Node<br/>health · possibly_outdated · drift · kernel · time · dns · wireguard · dns_resolution · private_route · reboot_required
   end

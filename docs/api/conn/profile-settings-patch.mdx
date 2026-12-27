@@ -72,7 +72,7 @@ Any other `dev.url` is refused: plain HTTP to a host other than loopback, creden
 - **Per-section version check**: If any patched section's `version` does not match the current stored version, nothing is written and the request fails with HTTP `409` (`conn.settings_version_conflict`), naming the current versions.
 - **Validation**: Every section is validated before anything is written. Project, node and Conn environment references must exist, and new `attachedThreads` entries must be on Conn Servers the caller may see.
 - **Redaction**: Patch payloads are redacted in Activity records.
-- **Live event**: After the transaction commits, publishes a `conn.profile.updated` event with the profile ID and version, without settings, to the JetStream `EVENTS` stream for that profile.
+- **Live event**: After the transaction commits, sends every connected app the notice `conn.profile.updated` without the profile's ID, so each app reads its own profile again.
 - **Answer**: `200 OK` with the caller's view of the settings, as [`conn:profile:settings:show`](/api/conn/profile-settings-show) returns it.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `conn-profile-settings-patch` when `conn` is enabled.
 

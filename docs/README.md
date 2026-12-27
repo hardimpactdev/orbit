@@ -7,7 +7,7 @@ This site covers Orbit. For Conn or a cross-product change, start at the [reposi
 - `index.mdx`: Introduction and navigation hub
 - `mission.mdx`: Why Orbit exists, goals, and design principles
 - `concepts.mdx`: Core ideas: fleet, Hub, nodes, roles, instances, and Operations
-- `architecture.mdx`: Hub, node agent, NATS, SSH node bootstrap, and roles
+- `architecture.mdx`: Hub, node agent, message bus, SSH node bootstrap, and roles
 - `tech-stack.mdx`: Rust workspace crates, runtime tools, and checks
 - `decisions.mdx`: Architecture decision record (ADR) lifecycle
 - `api/` and `openapi.json`: Versioned HTTP API reference

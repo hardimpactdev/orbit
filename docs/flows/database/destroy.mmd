@@ -16,7 +16,7 @@ sequenceDiagram
     G-->>C: Error with the reason
   else Request is accepted
     G-->>C: 202 Accepted · Operation ID
-    G->>A: Sealed database.destroy order
+    G->>A: Signed database.destroy order
     alt PostgreSQL or MySQL
       A->>D: Check ownership, active sessions and engine dependencies
       A->>D: Drop the recorded databases and unshared logins

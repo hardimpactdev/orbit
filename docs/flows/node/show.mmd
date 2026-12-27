@@ -36,7 +36,7 @@ sequenceDiagram
       %% path: node-found
       Note over GW: Compute health and drift<br/>latest state · no age cutoff
       %%> What it does:
-      %%> - compares the node's latest state (`orbit_node_state` bucket, no max age, kept in memory) with its desired roles and Tools
+      %%> - compares the node's latest state (the newest report, kept in memory) with its desired roles and Tools
       %%> - while the node is online, its last state stays current with no age cutoff; while offline, the response keeps the last reported state and marks `possibly_outdated: true` with `agent.since`
       %%> - for agent nodes, projects `agent` (`online`, `offline`, or `not_seen`), `possibly_outdated`, `health` (`offline`, `drifted`, `unverified`, or `healthy`), and `drift` (`reported_at`, `observed_at`, `items`)
       Note over GW: Read the latest kernel observation<br/>and the separate OS reboot flag
@@ -58,12 +58,12 @@ sequenceDiagram
         %% path: agent-offline
         GW-->>C: 200 Recorded node<br/>online: false · possibly_outdated: true · agent.state: offline · health: offline
         %%> Result:
-        %%> - disconnected past the 10 s NATS grace window; `agent` is `offline` with `since` set to when the node went offline (persisted across Hub restarts, or `null`), `possibly_outdated` is `true`, and the last reported `drift`, `kernel`, `time`, `dns`, and `reboot_required` stay visible
+        %%> - disconnected from the message bus for more than 10 s; `agent` is `offline` with `since` set to when the node went offline (persisted across Hub restarts, or `null`), `possibly_outdated` is `true`, and the last reported `drift`, `kernel`, `time`, `dns`, and `reboot_required` stay visible
       else agent online
         %% path: agent-online
         GW-->>C: 200 Recorded node<br/>online: true · possibly_outdated: false · agent.state: online · health · drift
         %%> Result:
-        %%> - live main NATS connection (or inside the 10 s disconnect grace window); the last state stays current with `possibly_outdated: false` and `health` is `healthy`, `drifted`, or `unverified`
+        %%> - connected to the message bus, or gone for less than 10 s; the last state stays current with `possibly_outdated: false` and `health` is `healthy`, `drifted`, or `unverified`
       end
     end
   end

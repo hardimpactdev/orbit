@@ -67,12 +67,12 @@ sequenceDiagram
     end
     alt correlated job acquired or direct-assigned
       G->>GH: Acquire positive-ID JobAvailable (skip on direct JobAssigned), delete acked message & generate one-use JIT config
-      %%> Sealed dispatch:
+      %%> Signed dispatch:
       %%> - when `JobAvailable` requires acquisition (`runnerRequestId > 0` only; never calls `acquirejobs` for zero), persists `AcquiringJob` (`runner_request_id`) and acquires via session `messageQueueAccessToken` (refreshing on `401`); direct `JobAssigned` skips acquisition and leaves nullable `ci_scaleset_proofs.runner_request_id` `NULL`
       %%> - deletes the processed queue message only after verification (and acquisition when required), persists `runner_name` and `container_name` (`GeneratingJit`), and verifies returned `runner.runnerScaleSetId`
-      %%> - wraps one-use `encodedJITConfig` in a libsodium-sealed `ci.scaleset_run` order bound to the selected Orbit Agent's X25519 key, persists `runner_id` and deterministic `order_id` (`DispatchingOrder`), and zeroizes transient JSON copies before awaiting completion
-      %%> - never writes secrets to SQLite, NATS plaintext, logs, diagnostics, or receipts
-      G->>A: Send sealed ci.scaleset_run order (at-most-once journal)
+      %%> - wraps one-use `encodedJITConfig` in a signed `ci.scaleset_run` order for the selected node, persists `runner_id` and deterministic `order_id` (`DispatchingOrder`), and zeroizes transient JSON copies before awaiting completion
+      %%> - never writes secrets to SQLite, logs, diagnostics, or results
+      G->>A: Send signed ci.scaleset_run order (at-most-once journal)
       A->>I: Verify orbit-ci ACL & profile (refuse unowned/shared/drifted without mutation), verify image fingerprint & refuse existing name
       %%> Isolation & durability:
       %%> - checks durable Orbit Agent state dir first (refuses if quarantined; startup reconciles only exact owned durable records and never sweeps foreign containers)
@@ -85,7 +85,7 @@ sequenceDiagram
       %%> - never passes JIT config in argv, Incus config, or persistent files
       I-->>A: Runner exits (or killed on timeout/cancellation)
       A->>I: Verify run identity markers & fingerprint, force-stop, delete container & confirm absent
-      A-->>G: Secret-free receipt (RunResult on success, or primary failure + explicit assignment-bound CleanupEvidence only when non-creation or read-back absence is verified)
+      A-->>G: Secret-free result (RunResult on success, or primary failure + explicit assignment-bound CleanupEvidence only when non-creation or read-back absence is verified)
       %%> Safe reconciliation boundaries (no blanket override):
       %%> - Orbit Agent emits `CleanupEvidence` bound to `(run_id, container_name, runner_name, image_alias, image_fingerprint)` ONLY when it refused before `instance_create` on a clear store OR completed identity-checked deletion with read-back absence and removed durable intent
       %%> - Hub NEVER infers container absence from error codes or classes alone; lost/uncertain replies, missing/mismatched evidence, identity mismatch, or incomplete teardown keep the proof quarantined with no blanket unlock override

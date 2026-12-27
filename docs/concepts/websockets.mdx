@@ -69,7 +69,7 @@ Exposing an app's WebSocket endpoint on its existing public app [Route](/concept
 
 ## The Reverb server
 
-The Hub stores app credentials encrypted in SQLite and publishes each app in the `orbit_websocket_apps` JetStream KV bucket. Each entry is sealed to the websocket node's key. Only nodes assigned the websocket role get the app subscription. The agent requests snapshots through Core NATS and applies live KV changes, including deletes, on top. The Hub replies only to the requesting node's inbox.
+The Hub stores app credentials encrypted in SQLite, which is the only registry. When an app changes, it tells the websocket nodes that something changed, and each asks for all apps again. It does the same when it connects and when the Hub comes back. The Hub answers only a node that holds the `websocket` role.
 
 Reverb keeps the last valid file while the Hub is unreachable or the file cannot be read. A running node reloads the file when its agent reconnects.
 

@@ -26,10 +26,10 @@ sequenceDiagram
       A-->>G: Awake
     end
     G->>D: Load current Project setup steps
-    G->>A: Sealed instance.setup order<br/>orbit.agent.{node}.orders
+    G->>A: Signed instance.setup order<br/>node.{node}.order
     %%> What it does:
     %%> - runs every setup step in order inside the container and stops at the first failure (`instance.setup_step_failed`)
-    A-->>G: Journaled receipt<br/>orbit.agent.{node}.receipts
+    A-->>G: Answer the call<br/>journaled result
     G->>D: Mark Operation succeeded or failed
   else refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500

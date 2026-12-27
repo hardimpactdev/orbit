@@ -14,7 +14,10 @@ The control plane, node agent, and system libraries live in one Cargo workspace 
 | `crates/hub` | `orbit-hub` | HTTP API, MCP server, extension registry and switches, WireGuard peer identity and node access grants, `laravel-rust` SQLite data layer, encrypted secrets, and Operation orchestration. |
 | `crates/extension` | `orbit-extension` | Extension trait, switch registry, store trait, MCP tool descriptors, and refusal types for optional `crates/ext-*` extension crates. |
 | `crates/agent` | `orbit-agent` | Node daemon containing the `observer` and `executor` modules, including self-update as a core Tool. |
-| `crates/proto` | `orbit-proto` | Shared message types, role list, and NATS subject and JetStream stream builders. |
+| `crates/proto` | `orbit-proto` | Shared message types of the Hub and the agent, and the role list. |
+| `crates/orbit-bus` | `orbit-bus` | The fleet's message bus: a small QUIC server that connects the Hub, the agents and people's apps, and keeps everything in memory. |
+| `contracts/bus-proto` | `orbit-bus-proto` | What travels over the bus: frames, subjects, signed orders, tickets and the list of who may connect. |
+| `contracts/bus-client` | `orbit-bus-client` | The bus client that the Hub, the agent and Conn share. |
 | `crates/incus` | `orbit-incus` | Slim typed Rust client over `/var/lib/incus/unix.socket` for containers, snapshots, devices, pools, projects, profiles, networks, files, and exec. |
 | `crates/host` | `orbit-host` | Host and container primitives for files, `.env` editing, systemd units, HTTP probes, apt packages, PostgreSQL helpers, and locks. |
 | `crates/git` | `orbit-git` | Slim typed Git client for fetch, bundle, checkout, and worktree inspection on the host or inside a container. |
@@ -29,7 +32,7 @@ The control plane, node agent, and system libraries live in one Cargo workspace 
 - **Async runtime:** `tokio` (multi-threaded runtime, timers, networking, and signals) and `futures`.
 - **Hub framework and data layer:** `laravel-rust` (on `axum` and `sqlx`) for the application lifecycle, routing, WireGuard peer and access middleware, service container, HTTP tests, and SQLite database access in WAL mode. Pending database schema files run automatically when the Hub starts.
 - **Encrypted secrets:** Every stored secret—database passwords, WebSocket app secrets, Instance `.env` values, and Process and Project process specs—is stored in a `laravel-rust` `Encrypted<T>` column encrypted with the Hub's `APP_KEY`. Key rotation uses `APP_PREVIOUS_KEYS`, and the Hub refuses to start without a valid `APP_KEY`.
-- **Messaging:** `async-nats` for NATS JetStream key-value buckets (`orbit_presence`, `orbit_node_state`, `orbit_websocket_apps`), Core NATS request/reply calls, direct post-commit live events, and JetStream whole-action orders, receipts, and transfer object storage.
+- **Messaging:** `quinn` and `rustls` for the message bus (`orbit-bus` and its client) with TLS 1.3 under the Fleet Root CA, `postcard` for its frames, and `ed25519-dalek` for signed orders and tickets.
 - **Containers and PKI:** `bollard` (in `orbit-docker`) for Docker Engine calls over `/var/run/docker.sock`, `hyper` (in `orbit-proxy`) for the standalone container egress proxy, and `rcgen` (in `orbit-hub`) for the Fleet Root CA and per-node intermediate certificates.
 - **Private DNS:** `hickory-server` inside the agent on `vpn` nodes for authoritative private fleet DNS.
 - **Serialization and observability:** `serde`, `serde_json`, `chrono`, `uuid`, `tracing`, `anyhow`, and `libc`.
@@ -40,7 +43,7 @@ Orbit combines its Rust binaries with proven Linux services on managed nodes.
 
 | Tool | Role in Orbit |
 | --- | --- |
-| **NATS JetStream** | Message bus carrying node presence and node state (key-value buckets), live log streams, transfer objects, and JetStream whole-action orders and receipts between the Hub and every node agent. |
+| **orbit-bus** | The fleet's message bus (`orbit-bus.service`, UDP port 4470 inside WireGuard) for signed orders, calls, notices, live logs and who is online. It never writes to disk. |
 | **SQLite** | Embedded Hub database (WAL mode) for fleet state, Operations, and encrypted secrets. No external database server is required for fleet state. |
 | **Incus** | Runs isolated Linux containers for development Instances on `app-dev` nodes and release containers on `app-prod` nodes. |
 | **FrankenPHP and static PHP** | Serves web traffic inside Instance containers (FrankenPHP) and provides the CLI PHP binary from the runtime folder (mounted read-only in development Instances, part of the image in production releases). |
@@ -48,10 +51,10 @@ Orbit combines its Rust binaries with proven Linux services on managed nodes.
 | **Docker** | Runs managed PostgreSQL, MySQL, and Valkey database servers on `database` nodes, `docker` Processes, and the `orbit-reverb` container on `websocket` nodes. |
 | **Caddy** | Managed `<prefix>-caddy` driven through its `admin.sock` JSON API for Routes, Fleet Root CA intermediates, and per-host request counters. |
 | **orbit-proxy** | Standalone Rust HTTP/CONNECT egress proxy (`orbit-proxy.service`) on `<bridge-gw>:3128` validating resolved IPs at the socket boundary for containers. |
-| **Reverb** | Upstream Laravel Reverb (`orbit-reverb`) container per `websocket` node, hot-reloading a bind-mounted `apps.json` fed from NATS KV `orbit_websocket_apps`. |
+| **Reverb** | Upstream Laravel Reverb (`orbit-reverb`) container per `websocket` node, hot-reloading a bind-mounted `apps.json` that the agent writes from the Hub's records. |
 | **WireGuard** | Connects fleet nodes in a hub-and-peer private network managed by the `vpn` role. |
 | **nftables** | Enforces per-node operator firewall rules managed directly over kernel netlink. |
-| **systemd** | Supervises `orbit-hub`, NATS, `orbit-agent`, Instance Processes, and Schedules on Linux nodes and inside containers. |
+| **systemd** | Supervises `orbit-hub`, `orbit-bus`, `orbit-agent`, Instance Processes, and Schedules on Linux nodes and inside containers. |
 | **Mintlify** | Builds and serves this documentation site from `docs/`. |
 
 ## Static PHP build

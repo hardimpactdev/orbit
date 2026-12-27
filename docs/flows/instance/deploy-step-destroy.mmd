@@ -21,7 +21,7 @@ sequenceDiagram
     %%> What it does:
     %%> - removes the step and writes the remaining ordered list in one transaction
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     D-->>G: Deleted
     G-->>C: 200 OK<br/>data (removed DeployStep)
   else refused

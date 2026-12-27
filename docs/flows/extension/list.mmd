@@ -24,7 +24,7 @@ sequenceDiagram
     %%> What it does:
     %%> - reads enabled slugs from `extension_switches` and pairs them with the Hub's extension registry in registration order
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS order
+    %%> - no node contact, no Operation, no order
     D-->>G: Enabled slugs
     %% deviation: returns data[] in registration order without meta wrapper or CLI UNKNOWN state entries — standard API envelope
     G-->>C: 200 OK<br/>data[]

@@ -3,7 +3,7 @@ title: "Restore a Hub"
 description: "Restore the Hub's database from an encrypted backup onto a new host with orbit-hub hub-restore, set its serving identity, and check the Hub before reopening access."
 ---
 
-When the Hub host is lost, `orbit-hub hub-restore` recreates the Hub's SQLite database on a new host from one of its [hourly encrypted backups](/concepts/hub-backups). The command needs no existing database, no running Hub and no NATS connection. It downloads one backup, verifies it, and installs it at the path you name.
+When the Hub host is lost, `orbit-hub hub-restore` recreates the Hub's SQLite database on a new host from one of its [hourly encrypted backups](/concepts/hub-backups). The command needs no existing database, no running Hub and no message bus. It downloads one backup, verifies it, and installs it at the path you name.
 
 ## Before you start
 
@@ -87,6 +87,6 @@ Run these checks before you reopen normal access:
 1. **The Hub starts with the right identity.** A start that fails on `ORBIT_SERVING_ADDRESS` or the node's WireGuard address means the serving identity does not match. Stop the Hub, delete the restored database and its `-wal` and `-shm` files, and restore again with `--serving-node` and `--serving-address`. A start without that error is not proof on its own: check that the database holds no second Hub node, such as the old Hub's node still at its old address with its grants.
 2. **Stored secrets decrypt.** A start that fails with `could not decrypt <table>.<column>` means the Hub's `APP_KEY` is not the key the database was written with, and no key in `APP_PREVIOUS_KEYS` matches either. Set the old Hub's `APP_KEY` from escrow and start again.
 3. **`hub.orbit` resolves to the new host.** From a WireGuard node, run `dig +short hub.orbit` and expect the new serving address. The [VPN hub](/concepts/vpn#private-dns-answers) answers it from the serving host's record.
-4. **Nodes reconnect over NATS.** Nodes report `online` again within seconds of reaching the broker. Orders and receipts that only the old broker's JetStream store held do not come back. See [What a backup leaves out](/concepts/hub-backups#what-a-backup-leaves-out).
+4. **Nodes reconnect.** Each node asks the Hub's private address it was enrolled with where the message bus is, so the new Hub must answer at that address. Nodes then report `online` again within seconds. Each keeps the results of its orders for 7 days, so an Operation that resumes gets the answer of an order that already ran. See [What a backup leaves out](/concepts/hub-backups#what-a-backup-leaves-out).
 5. **Access matches today.** Reapply every revocation, grant change and credential rotation made after the restored backup's time.
 6. **Backups run again.** Within a few minutes of start, the Hub logs `hub backup promoted` with a new backup ID. Until it does, the new Hub has no backup of its own.

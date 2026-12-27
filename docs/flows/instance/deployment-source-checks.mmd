@@ -37,7 +37,7 @@ sequenceDiagram
       %%> - mints a repository-scoped `checks: read` installation token and pages through every run matching `merge_check`
       %%> - evaluates `state`: `passed` (every run is from `github-actions` on `commit` with `completed`/`success`), `pending` (any matching run not completed), `missing` (no matching runs; automatic deploys treat this as `pending`), or `failed` (foreign app, wrong SHA, or non-success conclusion)
       %%> Not included:
-      %%> - never falls back to anonymous reads; no node contact, no Operation, no JetStream order
+      %%> - never falls back to anonymous reads; no node contact, no Operation, no order
       alt GitHub answered 200
         GH-->>G: Check runs
         G-->>C: 200 Check state<br/>data: gate · state · checks

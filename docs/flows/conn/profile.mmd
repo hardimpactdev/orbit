@@ -10,7 +10,7 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>Conn devices · API · MCP tools
   participant G as Hub<br/>orbit-hub · conn extension
   participant D as Database<br/>conn profiles · sections
-  participant E as NATS JetStream<br/>EVENTS
+  participant E as orbit-bus<br/>notices
   C->>G: conn:profile:settings:show<br/>GET /api/v1/conn/profiles/{profile}/settings
   %%> Request:
   %%> - `{profile}` is the profile's id or name
@@ -50,9 +50,9 @@ sequenceDiagram
     %%> - checks `orbitProject`, `dev.node` and `environmentId` references, and admits new `attachedThreads` entries only on Conn Servers the caller has a grant to (`422 validation.failed`)
     %%> - writes each section at its next version with `updated_by` the caller, checks the whole-document limits, and moves the document version on
     G->>D: Save the profile and commit
-    G->>E: Publish conn.profile.updated<br/>profile_id · version
+    G->>E: Tell the apps<br/>conn.profile.updated · no id
     %%> Audience:
-    %%> - the nodes bound to the profile; the event carries no settings
+    %%> - every connected app; the notice names no profile and carries no settings, so each app reads its own profile again
     G-->>C: 200 OK<br/>the caller's view, as for show
   else a section changed since it was read
     G--xC: 409 conn.settings_version_conflict<br/>current_version · sections

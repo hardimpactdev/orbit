@@ -8,8 +8,8 @@ rollout converges one node, checks it, then converges the rest; the fast converg
 ## Actions
 
 The agent Tool uses the tool actions on main (`docs/concepts/tools.mdx`) with the release Tools' pin. Every action is an
-order `{id, kind, params, expires_at}` on `<prefix>.agent.<node>.orders`; the agent answers with a receipt on
-`<prefix>.agent.<node>.receipts`. A failure answers `ok: false` with `error` = `"<code>: <detail>"`.
+order `{id, kind, params, expires_at}`: a call on `node.<node>.order` over the message bus, answered with its result. The
+Hub calls again with the same id until it has the answer. A failure answers `ok: false` with `error` = `"<code>: <detail>"`.
 
 The Tool:
 
@@ -51,11 +51,11 @@ The Tool:
    written and the answer is `unchanged`. Any other digest is `tool.agent_version_conflict`: pin a new version.
 3. Otherwise it downloads the tarball, checks the digest, unpacks it and builds the next version folder: the new agent,
    `.orbit-version` and `.orbit-sha256`. It is built under a staging name and renamed last. `current` does not move.
-4. It journals the result and sends the receipt. Only then does it start the swap in the transient unit
+4. It journals the result and answers the call. Only then does it start the swap in the transient unit
    `<prefix>-agent-install.service`, running the previous version's binary (`orbit-agent agent-install-swap <plan>`). The
    swap restarts the agent; an order that comes back after the restart gets the journal's answer, never a second swap.
 5. The swap flips `current` with one rename, restarts `<agent unit>`, and waits up to 30 s for the unit's main process to
-   run the new binary and publish a heartbeat, then 5 s more in which that process must stay active. On Linux, if the
+   run the new binary and record that it is up, then 5 s more in which that process must stay active. On Linux, if the
    managed sibling egress proxy `<prefix>-proxy.service` was already running and needs the new binary, the swap restarts
    it and waits up to 15 s for its main process to run the new binary and accept TCP connections on its `--listen`
    address, then 2 s more of active/listener stability. An inactive, missing, or unrelated proxy service is never
@@ -68,7 +68,7 @@ The Tool:
 
 ## Heartbeat fields
 
-The heartbeat the agent puts on `$KV.<prefix>_presence.<node>` carries, besides `node`, `version`, `started_at` and `sent_at`:
+The agent reports them to the Hub with its whole state (`hub.state.<node>`), when it connects and when they change:
 
 | Field | Meaning |
 | --- | --- |

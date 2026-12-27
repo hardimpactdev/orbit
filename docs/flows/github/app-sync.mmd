@@ -25,7 +25,7 @@ sequenceDiagram
   %%> What it does:
   %%> - reads up to 10 pages of 100 installations from `{ORBIT_GITHUB_API_URL}/app/installations` (15 s timeout per page, 2 MiB limit)
   %%> - validates every row belongs to this App ID with unique installation IDs and well-formed fields
-  %%> - answers within the request; no Operation, no node contact, no NATS order
+  %%> - answers within the request; no Operation, no node contact, no order
   alt GitHub answers
     GH-->>GW: Installation rows<br/>account · type · repositories · suspended
     %%> Returns:

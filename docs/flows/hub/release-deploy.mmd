@@ -66,7 +66,7 @@ sequenceDiagram
       G->>D: Verify Linux Agent pin and commit pins with fleet converge when needed
       %%> When:
       %%> - a new Hub or Agent target, an Agent behind or to repin, or an online Node the last successful converge for this target did not reach
-      %%> - a Node that was offline during the rollout, or joined since, is converged on its next presence, planned from its own report; a fleet that stays the same admits nothing
+      %%> - a Node that was offline during the rollout, or joined since, is converged when it comes back online, planned from its own report; a fleet that stays the same admits nothing
       %%> What it does:
       %%> - the automatic fleet converge is never `full`, also for a new Hub: each Node reconciles only its drifted roles and Tools, and an in-sync role gets no order
       alt A target Node is held by another Operation
@@ -125,8 +125,8 @@ sequenceDiagram
       %%> - the attempt number and the Operation are recorded in one transaction with `Idempotency-Key` `auto-release:<hub_sha>:<agent_sha>:retry-<n>`, so webhooks, periodic checks and restarts admit at most one Operation per attempt
       %%> - the retry converges only the busy and held Nodes of the deferred attempt, in canary order: a deferred canary still goes first and its wave waits behind it; Nodes that succeeded are never admitted again, and a waiting Node that already runs the target finds nothing to swap
       %%> - a waiting Node that left the fleet or lost the target pin starts a fresh attempt for the same release instead, keeping its used retries
-      %%> - if every retry target reported `active_orders` and JetStream still shows a taken, unacknowledged order on each, recheck within 60 s without opening an Operation or spending another retry. Stop this wait one check budget (60 min 30 s) after the first recorded failure, even across Hub restarts or consecutive checks.
-      %%> - queued orders alone, missing broker evidence or a ready peer leave the batch together for normal admission. The Agent still makes the final swap decision.
+      %%> - if every retry target reported `active_orders` and each node still says that it runs an order, recheck within 60 s without opening an Operation or spending another retry. Stop this wait one check budget (60 min 30 s) after the first recorded failure, even across Hub restarts or consecutive checks.
+      %%> - a node that runs none, a node that does not answer within 10 s or a ready peer leaves the batch together for normal admission. The Agent still makes the final swap decision.
       %%> - the Operation settles as above; a busy target at admission defers without using the attempt
     end
   end
@@ -135,10 +135,10 @@ sequenceDiagram
     %%> Requirements:
     %%> - a release lives in `/opt/<prefix>-hub` as `bin/orbit-hub` with `<prefix>-hub.service`, or in `/opt/<prefix>-gateway` as `bin/orbit-gateway` with `<prefix>-gateway.service`; `<prefix>` is `ORBIT_NAME_PREFIX`, `orbit` by default
     %%> - the running binary's path selects the serving layout; a staged pair or retained version selects its own, and a download installs into the serving one
-    %%> - a manual deploy or a rollback may start a Hub from before the rename, which reads receipts from the durable consumer `gateway-receipts` and cannot start while `hub-receipts` holds the work queue. The launching Hub moves the receipts back there first, and fails the release as `hub.release_prepare_failed` when it cannot
     %%> - a backup holds the database as `hub.db`. It restores from `hub.db` or `gateway.db`, and never when it holds both
     %%> - a restored backup keeps the names its release knows: `gateway_releases`, `gateway_release_automation`, `gateway_fleet_rollout` and the kind `gateway.release` in one from before the rename, the `hub_*` names and `hub.release` since. The live release history, automation settings and fleet rollout are copied into it under those names
-    %%> - a release from before the rename does not find the `hub_*` and `task_*` tables. Preparation reads from the target's binary whether it knows them, and fails before switching when it does not and `restore_database` gives it no backup from before the rename
+    %%> - a release from before the rename does not find the `hub_*` and `task_*` tables, and one from before the message bus misses the records of its broker. Preparation reads from the target's binary whether it knows the database, and fails before switching when it does not and `restore_database` gives it no backup it knows
+    %%> - the first release with the message bus is one-way: afterwards the broker's records are gone. When it fails its health checks, the previous Hub cannot start on that database, and an operator puts the snapshot from before the release back
     alt Preparation or journal failure
       %% outcome: prepare-failed | G | failed | hub.release_prepare_failed | Preparation failed before switching.
       %% outcome: invalid-journal | G | failed | hub.release_journal_invalid | The release journal is invalid.
@@ -147,24 +147,21 @@ sequenceDiagram
       G->>U: Switch atomically, restart and probe health
       %%> Requirements:
       %%> - the updater runs the launching release's binary, or the target's when a target of the other layout asks for the recovery, in the unit `<prefix>-hub-release-<operation>` or `<prefix>-gateway-release-<operation>`, after its layout, with `-recover` appended for its one recovery attempt
-      %%> - a deploy first renders, validates and reloads the Hub's own local NATS broker config: only when the Hub's broker is not external and the live config already admits this Hub's keys. Another fleet's broker on the host is never written or reloaded
       %%> - either service resumes an interrupted switch from the launching layout's journal
       %%> - when the switch changes layout, the unit of the layout that ends up serving also replaces the other as the one that starts at boot: the target's once it is healthy, the previous one's after a switch back. A target that cannot take that place is switched back
       %%> - a retained launching release may verify the target without handing that place over. The target then takes it before the release settles as verified; when it cannot, it withdraws the result and recovers the previous Hub
       %%> - after a database restore, the target holds the exact database the previous Hub stopped on before it answers `/health`, and refuses to start when it cannot. It drops that database only once the release settles, so every switch back keeps the writes from after the backup
       %%> - a Hub refuses to start when `gateway.db` and `hub.db` compete in the folder of `ORBIT_DB`, also when the configured one does not exist yet
-      %%> - a target that renames records its predecessor reads (`hub_*`, `task_*`) leaves the live database alone while the updater decides. It stands by: it does the whole upgrade on a copy beside the database and undoes it there, reaches NATS JetStream, answers `/health` and refuses every other request with `503 hub.starting`. It ends without having answered when the rehearsal or the broker fails
+      %%> - a target that renames records its predecessor reads (`hub_*`, `task_*`) leaves the live database alone while the updater decides. It stands by: it does the whole upgrade on a copy beside the database and undoes it there, checks its own settings, answers `/health` and refuses every other request with `503 hub.starting`. It ends without having answered when the rehearsal or that check fails
       %%> - the installed binary tells such a target that the open release is its own. One whose build stamp is not the release's commit, or any other binary, ends before it changes the database
       %%> - for such a target the updater's verdict is provisional. It then upgrades the database and starts in full, and the release settles as verified only once it serves `/health` for 3 s. When the start fails or takes longer than 90 s, `/health` does not follow within 30 s, or it stops before that, it undoes the upgrade, withdraws the verdict and recovers the previous Hub, also when it only finds this out on its next start
-      %%> - every switch back therefore leaves the previous Hub a database it knows, with its own release records, IDs, pause, last check and audit commands, and with every write since. It settles the release as switched back and pauses
-      %%> - rendering the broker config makes a missing Fleet Root CA without upgrading the database
+      %%> - every such switch back therefore leaves the previous Hub a database it knows, with its own release records, IDs, pause, last check and audit commands, and with every write since. It settles the release as switched back and pauses
       alt Healthy
         %% outcome: manual-deploy | U | succeeded | verified | The requested commit serves after restart.
         %% outcome: explicit-rollback | U | succeeded | verified | The retained Hub serves after rollback.
         %% outcome: automatic-deploy | U | succeeded | verified | The automatically selected Hub serves after restart.
         U-->>G: Verified
         G->>D: Settle and keep the previous version
-        %%> - the Hub that serves once the release ended, the target or the one it switched back to, moves the receipts from `gateway-receipts` to `hub-receipts` when it finds them there. When the broker does not answer in time, it goes on with the one consumer that exists, and its next start or release tries again
       else Unhealthy or switch failed
         %% outcome: unhealthy-switch-back | U | failed | hub.release_switched_back | The previous Hub serves again after the candidate fails health checks.
         %% outcome: swap-failed | U | failed | hub.release_swap_failed | The updater cannot complete the switch.

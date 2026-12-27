@@ -4,27 +4,21 @@ Orbit gives each app a public connection key and a private signing secret. Insta
 
 ## Live registry
 
-The Hub writes a KV entry per app in `orbit_websocket_apps`, sealed separately for each websocket node. A mutation succeeds after JetStream acknowledges it. The Hub purges the value when destroying an app and includes the epoch and revision in the delete marker. It rebuilds the KV projection from SQLite at startup or on `websocket:sync`.
-
-Only websocket agents can subscribe to `$KV.orbit_websocket_apps.>`. They get Core NATS access to their own `orbit.agent.<node>.websocket_apps` snapshot subject. The Hub checks the role at request time, replies only to the same node’s inbox, and seals the reply to its key. Agents use no JetStream registry APIs.
+The Hub's records are the only registry. After it commits a change of an app, it sends each websocket node a notice. The node then asks for all apps. It also asks when it connects and when the Hub comes back, so a missed notice costs nothing. The Hub answers only a node that holds the `websocket` role at that moment.
 
 ```mermaid
 sequenceDiagram
     participant G as Hub
-    participant K as JetStream KV
     participant A as Node agent
     participant R as Reverb
-    A->>K: Subscribe to app updates
-    A->>G: Request snapshot on startup or reconnect
-    G-->>A: Sealed pages to the node's inbox
-    A->>R: Atomically replace apps.json
-    G->>K: Put a sealed app or purge the key
-    K-->>A: Publish the new revision
+    G-->>A: Notice that the apps changed
+    A->>G: Ask for all apps
+    G-->>A: Every app with the registry revision
     A->>R: Atomically replace apps.json
     R->>R: Load the new file in the server loop
 ```
 
-The agent discards live revisions covered by the snapshot. It requests a fresh snapshot after a revision gap or epoch change. It writes the file in a root-only directory and renames the temporary file over `apps.json`. The container mounts the directory read-only.
+The agent writes the file in a root-only directory and renames the temporary file over `apps.json`. The container mounts the directory read-only.
 
 ## Instance listener and credentials
 

@@ -32,9 +32,9 @@ sequenceDiagram
     %%> - records nothing and changes no node
   else admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    GW->>A: Publish tool.install order<br/>orbit.agent.{node}.orders
+    GW->>A: Call with the tool.install order<br/>node.{node}.order
     %%> What it does:
-    %%> - checks the node is online (`tool.node_offline`), then sends the sealed order with the Tool, its repository and login, the repository's owned packages, and any Processes that run the Tool
+    %%> - checks the node is online (`tool.node_offline`), then sends the signed order with the Tool, its repository and login, the repository's owned packages, and any Processes that run the Tool
     alt apt Tool
       A->>N: Read candidate, simulate, install<br/>apt-get install package=version
       %%> Refuses a reserved package (`tool.package_role_owned`, `tool.package_protected`), a candidate or installed version outside the constraint (`tool.version_constraint_blocked`, `tool.installed_version_constraint_violated`), a package Orbit does not own (`tool.package_already_installed`), a held package at another version (`tool.package_held`), and a transaction that upgrades or removes another package (`tool.transaction_unsafe`). After a change, cycles and checks dependent Processes and rolls back on failure (`tool.upgrade_rolled_back`).
@@ -50,20 +50,20 @@ sequenceDiagram
       %%> On macOS, a write to another developer's app that App Management blocks fails with `tool.app_management_denied`, which names the app, the permission and where to turn it on. The agent reports it only when macOS refused a change that ownership and file flags allow; any other manager failure stays `tool.manager_failed`.
     end
     alt install succeeds
-      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      A-->>GW: Answer the call<br/>ok · result
       Note over GW: Record result & publish events<br/>Tool: installed · owned · tool.updated
       %%> Result:
-      %%> - records `installed_version`, marks the package owned, clears any earlier failure, publishes `tool.updated`, and notifies `orbit.agent.{node}.managed.changed`
+      %%> - records `installed_version`, marks the package owned, clears any earlier failure, tells the apps `tool.updated`, and tells the node with `node.{node}.notice.managed`
     else Process check rolled back
-      A--xGW: Publish receipt (tool.upgrade_rolled_back)<br/>orbit.agent.{node}.receipts
+      A--xGW: Answer with the error<br/>tool.upgrade_rolled_back
       Note over GW: Restore previous intent<br/>Tool: installed · error_code · tool.updated
       %%> Result:
-      %%> - when installing over an installed owned Tool, puts back the previous version and pin with `error_code: tool.upgrade_rolled_back` and publishes `tool.updated`
+      %%> - when installing over an installed owned Tool, puts back the previous version and pin with `error_code: tool.upgrade_rolled_back` and tells the apps `tool.updated`
     else node offline, agent error, or timeout
-      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      A--xGW: Answer with the error<br/>or no answer in time
       Note over GW: Record failure<br/>Tool: failed · install · tool.updated
       %%> Result:
-      %%> - sets `failed_operation: install`, records `error_code`, and publishes `tool.updated`; run `tool:install` again to retry
+      %%> - sets `failed_operation: install`, records `error_code`, and tells the apps `tool.updated`; run `tool:install` again to retry
     end
     loop until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

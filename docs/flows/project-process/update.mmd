@@ -25,7 +25,7 @@ sequenceDiagram
     %%> - checks the Project and the Project process by `id` exist (`404 not_found`) and any new `name` is free (`409 project_process.name_taken`)
     %%> - saves the updated `name`, `environments`, and encrypted `spec`
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS order
+    %%> - no node contact, no Operation, no order
     %% deviation: single-record response returns data without meta, with spec.environment values replaced by [REDACTED]
     G-->>C: 200 Project process<br/>data (environment redacted)
   else refused

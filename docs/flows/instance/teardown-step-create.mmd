@@ -31,7 +31,7 @@ sequenceDiagram
     %%> What it does:
     %%> - encrypts commands with `APP_KEY` and saves the updated ordered list in one transaction
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     D-->>G: Saved
     G-->>C: 201 Created<br/>data
   else refused

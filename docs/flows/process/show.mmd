@@ -24,7 +24,7 @@ sequenceDiagram
     %%> - reads the Process record (`systemd` or `docker`) with `desired_state`, lifecycle `status`, observed `runtime_status`, `runtime_config`, `created_at`, and `updated_at`
     %%> - redacts every value inside `runtime_config.environment` as `[REDACTED]`
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS order
+    %%> - no node contact, no Operation, no order
     %% deviation: single-record response returns data without meta
     G-->>C: 200 Process<br/>data
   else refused or missing

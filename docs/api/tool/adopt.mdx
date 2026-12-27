@@ -43,10 +43,10 @@ The node's agent reports its installed packages on connect and after package cha
 | Field | Description |
 | --- | --- |
 | `tool` | The Tool, with the fields of [`tool:list`](/api/tool/list#response), `installed_version` set to the reported version, and `outcome`: `applied` when ownership changed, or `unchanged` when Orbit already owned the installed package. |
-| `agent.online` | Whether the node holds a live main NATS connection (or is inside its 10-second disconnect grace window). |
-| `agent.last_seen` | The latest main NATS connection or state report this Hub saw for the node, or `null`. |
+| `agent.online` | Whether the node is connected to the message bus (or is was gone for less than 10 seconds). |
+| `agent.last_seen` | The latest connection or state report this Hub saw for the node, or `null`. |
 
-When the node already has a Tool for this package, adopt updates that record and keeps its ID. On commit, the Hub publishes `tool.created` or `tool.updated` to [live events](/concepts/live-events) and notifies the node over `orbit.agent.<node>.managed.changed`.
+When the node already has a Tool for this package, adopt updates that record and keeps its ID. On commit, the Hub publishes `tool.created` or `tool.updated` to [live events](/concepts/live-events) and tells the node.
 
 ## Flow
 

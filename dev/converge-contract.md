@@ -4,7 +4,7 @@ How node, role and Tool convergence decide what to run. The Hub records intent a
 
 ## 1. Node state (agent → Hub)
 
-JetStream KV bucket `<prefix>_node_state` (max age 75 s), key `<node>`, put on `$KV.<prefix>_node_state.<node>`; payload `orbit_proto::state::NodeState` (`crates/proto/src/state.rs`). The Hub seeds its view from the bucket at start and follows it with a KV watch:
+A call on `hub.state.<node>` over the message bus; payload `orbit_proto::state::NodeState` (`crates/proto/src/state.rs`). The newest report replaces the one before, and the Hub keeps it in memory:
 
 ```json
 {
@@ -31,9 +31,9 @@ JetStream KV bucket `<prefix>_node_state` (max age 75 s), key `<node>`, put on `
 - `tools.agent` is `orbit-agent` at the agent folder version the agent runs from (`/opt/<prefix>-agent/<version>`), or empty outside the agent folder.
 - **In sync:** `applied == planned` and `drift` is empty (`RoleState::in_sync`).
 
-When it is sent: after every action the executor answers, when dpkg's status or a role mark changes (stat every 5 s), and at least every `STATE_INTERVAL_SECS` (30 s). The observer publishes when the content (all but `observed_at`) changed or was not sent for 30 s. This is the change-or-resync rule of `FactSender` in old `apps/agent/src/facts.rs`.
+When it is sent: when the node connects and when the Hub comes back, after every action the executor answers, when dpkg's status or a role mark changes (stat every 5 s), and at least every `STATE_INTERVAL_SECS` (30 s).
 
-The Hub keeps the newest state per known node in memory (`converge::NodeStates`) and trusts one younger than `STATE_FRESH_SECS` (75 s). The subject names the node; a payload naming another node is dropped. After a Hub restart the states return within 30 s; until then every node gets work.
+The Hub keeps the newest state per known node in memory (`converge::NodeStates`) and trusts it while the node is online. The subject names the node, and a payload naming another node is dropped. After a Hub restart the nodes report within seconds; until a node did, it gets work.
 
 ## 2. Skip rule (Hub)
 

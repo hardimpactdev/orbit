@@ -4,7 +4,7 @@ sequenceDiagram
   %% kind: instance.sleep
   %% deviation: HTTP/MCP WireGuard peer identity replaces CLI and Conn callers — Conn callers are not built yet; idle sweep runs locally on the agent and sleeps active authoritative development defaults (routed and headless) even when global ORBIT_HIBERNATION_CONTAINER_SLEEP is disabled
   %% deviation: No pre-admission signed live-guest read or 409 instance.executor_unavailable — admission checks Hub records only, and the Operation verifies node online and container presence on execution
-  %% deviation: Whole-action instance.sleep over NATS JetStream orders and receipts replaces signed executor attempts and explicit journal-read RPC — resent orders are answered from the agent's journal
+  %% deviation: Whole-action instance.sleep over signed orders on orbit-bus replaces signed executor attempts and explicit journal-read RPC — resent orders are answered from the agent's journal
   %% deviation: On instance.container_sleep_incomplete, the Hub sends instance.wake so the container is not left unavailable
   %% deviation: The node points the Instance's Routes at its agent's wake.sock before the freeze instead of an asleep marker; no wake-handler check or Route render precedes the sleep
   %% deviation: The agent reads Caddy's per-host request counters on its admin socket once per sleep interval
@@ -47,7 +47,7 @@ sequenceDiagram
     opt Container schedules (not built yet)
       GW->>A: Quiesce container timers
     end
-    GW->>A: Publish instance.sleep order<br/>orbit.agent.{node}.orders · <op>.instance.sleep.0 · address
+    GW->>A: Call with the instance.sleep order<br/>node.{node}.order · <op>.instance.sleep.0 · address
     A->>I: Lock target · Routes to wake.sock<br/>freeze or stop · reclaim memory
     %%> What it does:
     %%> - On macOS both sleep orders stop the VM and release its model and annotation address binding. The clone keeps its credential and any first-start placeholder eligibility.
@@ -57,12 +57,12 @@ sequenceDiagram
     %%> - patches each Route's upstream to the agent's `wake.sock` through Caddy's admin socket (also recording headless defaults in `state.sleeping`; a freeze that fails with the container still running points them back), opens swap limits, freezes via Incus (or stops when memory does not fit in swap), records memory plan and reclaims into swap
     %%> - a freeze-only `instance.sleep_frozen` thaws a container whose memory does not fit in swap instead of stopping it, points its Routes back and fails `instance.sleep_would_stop`; an agent without that action refuses it `action.unknown` and does nothing
     I-->>A: Report state and counters
-    A-->>GW: Journal and send receipt<br/>orbit.agent.{node}.receipts
+    A-->>GW: Store the result, then answer<br/>journaled result
     alt slept
       GW->>DB: Record power: asleep<br/>Operation succeeded
     else instance.container_sleep_incomplete
       GW->>A: instance.wake order<br/><op>.instance.wake.0 · do not leave unavailable
-      A-->>GW: Receipt
+      A-->>GW: Result
       GW->>DB: Operation failed<br/>power stays awake
     else other failure or offline
       GW->>DB: Operation failed<br/>power stays awake

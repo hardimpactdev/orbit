@@ -16,7 +16,7 @@ sequenceDiagram
     G-->>C: Error with the reason
   else Request is accepted
     G-->>C: 202 Accepted · Operation ID
-    G->>A: Sealed database_server.close order
+    G->>A: Signed database_server.close order
     A->>D: Authenticate as the Valkey default user
     A->>D: Set the admin password hash and persist the ACL
     A->>D: Verify authentication is required

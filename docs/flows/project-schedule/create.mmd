@@ -25,7 +25,7 @@ sequenceDiagram
     %%> What it does:
     %%> - generates a UUID, encrypts `spec` at rest with `APP_KEY`, and inserts the row
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order; `instance:create` installs matching `development` Project schedules with timers disabled
+    %%> - no node contact, no Operation, no order; `instance:create` installs matching `development` Project schedules with timers disabled
     D-->>G: Saved Project schedule
     G-->>C: 201 Created<br/>data (includes spec.command)
   else refused

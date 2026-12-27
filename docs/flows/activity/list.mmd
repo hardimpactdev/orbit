@@ -33,7 +33,7 @@ sequenceDiagram
     %%> - successful reads (sampled once per 60 s per command, caller, and path) are left out unless `include_reads=true`
     %%> - returns lean columns; `request_id`, `caller_ip`, `exit_code`, and `properties` are omitted
     %%> Not included:
-    %%> - no node contact, no NATS action, and no Operation started
+    %%> - no node contact, no order, and no Operation started
     G-->>C: 200 Rows<br/>data[] · meta.next_cursor
     %%> Result:
     %%> - lean rows, newest first; an empty `data[]` when nothing matches

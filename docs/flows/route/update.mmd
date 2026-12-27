@@ -38,10 +38,10 @@ sequenceDiagram
     Note over GW: Reserve the requested domain
     %%> What it does:
     %%> - the Route keeps its current domain while the Operation reserves the requested name
-    %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, cfgmgmt, per-site CSR signing (operation:direct:certificate-sign), and separate old-site withdrawal (one load of the whole configuration drops the old domain)
-      GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.forward on orbit.agent.{node}.orders
+    %% deviation: one whole-action signed route.caddy_converge order with a journaled result replaces Swamp, Ansible, cfgmgmt, per-site CSR signing (operation:direct:certificate-sign), and separate old-site withdrawal (one load of the whole configuration drops the old domain)
+      GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.forward on node.{node}.order
     %%> What it does:
-    %%> - publishes the node's full Route set over NATS JetStream (`route.caddy_converge`, 30 s timeout)
+    %%> - publishes the node's full Route set in one signed order (`route.caddy_converge`, 30 s timeout)
     A->>N: POST /load<br/>whole configuration on admin.sock
     %%> What it does:
     %%> - loads the node's whole Caddy configuration with the new domain and publication through the admin socket; the old domain goes in the same step
@@ -51,7 +51,7 @@ sequenceDiagram
     end
     alt converge succeeds
       N-->>A: Configuration applied
-      A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · route · caddy
+      A-->>GW: Answer the call<br/>journaled · route · caddy
       opt a new domain on a Route that serves an Instance
         GW->>A: Write APP_URL<br/>instance.sync_environment (development) · instance.release_environment (production live release)
         A->>N: Write APP_URL to the Instance's .env
@@ -69,7 +69,7 @@ sequenceDiagram
       Note over GW: Commit Route and Instance changes<br/>Operation succeeded
     else converge fails or times out
       N--xA: Caddy refused the configuration
-      A--xGW: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
+      A--xGW: Answer with the failure<br/>or no answer in time
       Note over GW: Keep previous Route and Instance values<br/>Operation failed
       %%> Result:
       %%> - keeps the previous recorded Route and Instance values. If Caddy refuses the new configuration, it keeps serving the previous one

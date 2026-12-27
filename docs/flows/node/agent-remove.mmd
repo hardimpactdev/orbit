@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Hub<br/>orbit-hub
-  participant B as NATS<br/>message bus
+  participant B as orbit-bus<br/>message bus
   participant N as Serving host<br/>orbit-agent
   C->>GW: node:agent:remove<br/>DELETE /api/v1/nodes/{node}/agent
   %%> Request:
@@ -33,19 +33,19 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Next:
     %%> - poll `operation:show` after `poll_after_seconds` (starts at `2` s, backs off to `15` s while `running`, `null` once finished)
-    Note over GW: Check node liveness<br/>15 s presence window
+    Note over GW: Check node liveness<br/>connected to orbit-bus
     %%> What it does:
     %%> - fails with `node.unreachable` when the serving host's agent is no longer online
-    GW->>B: Publish node.remove order<br/>orbit.agent.{node}.orders · remove_firewall: true
+    GW->>B: Call with the node.remove order<br/>node.{node}.order · remove_firewall: true
     %%> What it does:
-    %%> - publishes a sealed JetStream `Order` (`node.remove`, params `{"remove_firewall": true}`, 30-second timeout) with order ID `<operation>.node.remove.0`
-    B->>N: Pull node.remove order
+    %%> - calls the node with a signed order (`node.remove`, params `{"remove_firewall": true}`, 30-second timeout) with order ID `<operation>.node.remove.0`
+    B->>N: Pass the node.remove order on
     Note over N: Validate & answer first<br/>keep state intact
     %%> What it does:
     %%> - checks preconditions without deleting any agent state (refuses with `node.busy` if an agent update is running under systemd)
-    %%> - journals the result (`unit`, `systemd`, `stopping`, `remove_firewall`), publishes the receipt, acknowledges the order, and flushes NATS before stopping itself
-    N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
-    B-->>GW: Deliver receipt
+    %%> - journals the result (`unit`, `systemd`, `stopping`, `remove_firewall`), answers the call, and gives the answer time to leave before stopping itself
+    N-->>B: Answer the call<br/>journaled result
+    B-->>GW: Pass the answer on
     Note over N: Short-lived removal unit<br/>stop · delete orbit_firewall · clean agent files
     %%> What it does:
     %%> - under systemd, launches a short-lived unit (`orbit-agent-remove`) outside the agent's cgroup to stop `orbit-agent.service` and verify its state is `inactive` or `failed`
@@ -54,15 +54,15 @@ sequenceDiagram
     %%> Kept on the host:
     %%> - Hub files (`/etc/orbit/gateway.env`, `/var/lib/orbit/gateway.db`), `/opt/orbit-agent`, WireGuard configuration, `ufw`, login user, sudoers rule, and SSH config stay
     alt contact succeeded
-      Note over GW: Return record to agentless<br/>agent: false · clear NATS key & Tools
+      Note over GW: Return record to agentless<br/>agent: false · clear node key & Tools
       %%> Result:
-      %%> - sets `agent = 0`, clears `nats_key`, `seal_key`, and `version`, deletes the node's Tool rows, and keeps the node's WireGuard address, WireGuard public key, roles, and access grants
-      %%> - forgets in-memory presence and node state and disconnects the node's NATS connections
+      %%> - sets `agent = 0`, clears `node_key`, `seal_key`, and `version`, deletes the node's Tool rows, and keeps the node's WireGuard address, WireGuard public key, roles, and access grants
+      %%> - forgets in-memory presence and node state and has the message bus cut the node off
       %%> - marks `node.agent_remove` as `succeeded` with `agent` output
     else agent fails or times out
-      B--xGW: Receipt error or timeout
+      B--xGW: Error, or no answer in time
       %%> When:
-      %%> - the agent returns an error receipt or does not answer within 30 seconds
+      %%> - the agent answers with an error or does not answer within 30 seconds
       Note over GW: Keep agent record intact<br/>status: failed
       %%> Result:
       %%> - leaves the serving host's record and credentials unchanged so `node:agent:remove` can be retried

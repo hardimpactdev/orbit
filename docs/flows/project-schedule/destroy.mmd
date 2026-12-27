@@ -24,7 +24,7 @@ sequenceDiagram
     %%> What it does:
     %%> - deletes the Project schedule row; existing Instance Schedules stay with `project_schedule_id` set to `null`
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     D-->>G: Deleted
     G-->>C: 200 OK<br/>data (deleted record)
   else refused

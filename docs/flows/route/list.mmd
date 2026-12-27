@@ -24,7 +24,7 @@ sequenceDiagram
     %%> What it does:
     %%> - reads Route records from SQLite ordered by `id` descending and includes `targets` (`[instance_id]` for an Instance Route, or `[]` for a custom proxy)
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     G-->>C: 200 Routes<br/>data[] · meta.next_cursor
     %%> Result:
     %%> - the Route rows with `targets` and cursor pagination metadata (`null` on the last page)

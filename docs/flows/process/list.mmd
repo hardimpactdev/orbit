@@ -25,7 +25,7 @@ sequenceDiagram
     %%> - reads each Process (`systemd` or `docker`) ordered by ID with `desired_state`, lifecycle `status`, observed `runtime_status`, `runtime_config`, `created_at`, and `updated_at` (including units installed by `process.install_instance_definitions`)
     %%> - redacts every value inside `runtime_config.environment` as `[REDACTED]`
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS order
+    %%> - no node contact, no Operation, no order
     %% deviation: adds cursor pagination (meta.next_cursor) and omits live cpu and memory_bytes counters
     G-->>C: 200 Processes<br/>data[] · meta.next_cursor
   else refused

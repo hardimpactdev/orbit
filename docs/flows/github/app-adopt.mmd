@@ -41,7 +41,7 @@ sequenceDiagram
       %%> - encrypts `private_key` and optional `webhook_secret` with `APP_KEY`, inserts the App row, and clears any pending registration (`409 github.app_exists` on concurrent insert)
       %%> - records `github:app:adopt` in Activity with `private_key` and `webhook_secret` redacted
       %%> Not included:
-      %%> - no key rotation, no node contact, no Operation, no NATS order
+      %%> - no key rotation, no node contact, no Operation, no order
       %% deviation: returns { "data": ... } without meta wrapper — standard single-record API envelope
       G-->>C: 200 Adopted App<br/>webhook_configured · no secrets
       %%> Result:

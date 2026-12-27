@@ -20,7 +20,7 @@ sequenceDiagram
   %%> - the WireGuard peer identity and node access (`403`) and the node (`404 not_found`); the node runs Linux (`422 firewall_rule.platform_unsupported`)
   %%> - the port and source are valid (`422 validation.failed`); the Hub sends them in one form: `80:80` is `80`, host bits masked, an omitted protocol is `any`
   %%> - no other firewall change runs on the node; the Hub holds one per node (`409 operation.target_busy`)
-  %%> - a deny includes no protected port, whatever its source and protocol: ports derived from Hub config, node settings, and the node's reported local WireGuard listen port (SSH, WireGuard including any local `ListenPort`, `gateway` and serving-host ports including Caddy HTTP/HTTPS, NATS transport ports on `nats`, role ports, database server ports) (`422 firewall_rule.protected_port`), so a deny never cuts the node off
+  %%> - a deny includes no protected port, whatever its source and protocol: ports derived from Hub config, node settings, and the node's reported local WireGuard listen port (SSH, WireGuard including any local `ListenPort`, `gateway` and serving-host ports including Caddy HTTP/HTTPS, the message bus port on `bus`, role ports, database server ports) (`422 firewall_rule.protected_port`), so a deny never cuts the node off
   %%> - an opposite action for the same port, protocol and source is refused (`409 firewall_rule.conflict`); a both-protocol rule beside a single-protocol rule on the same port and source is refused, for either action (`409 firewall_rule.overlap`)
   %%> Allowed:
   %%> - overlapping rules with a different scope, such as a broad deny with an allow for one source
@@ -56,11 +56,11 @@ sequenceDiagram
     and Operation
       Note over GW: Load the rule and check the Node is online
       opt online
-        GW->>N: Send the order<br/>firewall.allow or firewall.deny · NATS
+        GW->>N: Send the order<br/>firewall.allow or firewall.deny · orbit-bus
         %%> Inputs:
         %%> - `id`, `port`, `protocol`, `source`; the label stays in the Hub
         %%> How:
-        %%> - one order on the node's JetStream consumer, its params sealed to the node's key
+        %%> - one signed order for this node
         Note over N: Lock the firewall and plan the table<br/>host policy · rules file · narrow-first order
         %%> What it does:
         %%> - on a shared host in coexistence mode, refuses operator `allow` rules (`firewall.allow_unavailable`)
@@ -105,19 +105,19 @@ sequenceDiagram
         %%> - an offline Node gets no order (`node.offline`)
         %%> - the Hub maps Node firewall errors to `firewall_rule.*`
         %%> - create the same rule again after fixing the cause to start a new Operation
-      else successful receipt
+      else successful result
         alt operator rule
           %% path: applied
           %% outcome: applied-allow | N | succeeded | applied | The Node applies the allow rule.
           %% outcome: applied-deny | N | succeeded | applied | The Node applies the deny rule.
           %% outcome: unchanged-repeat | N | succeeded | rule_exists | The repeated rule stays active with changed=false.
-          N-->>GW: Receipt: applied<br/>changed
+          N-->>GW: Result: applied<br/>changed
           Note over GW: Mark the rule active
           %%> - the outcome is `applied` for a replacement or `rule_exists` for `changed: false`
         else host policy already allows access
           %% path: protected
           %% outcome: protected-allow | N | succeeded | rule_exists | Host policy already allows access. The Hub returns protected=true and rule_id=null.
-          N-->>GW: Receipt: protected<br/>protected: true
+          N-->>GW: Result: protected<br/>protected: true
           Note over GW: Delete the provisioning record
           %%> - the result has `rule_id: null`, `outcome: rule_exists` and `protected: true`
         end

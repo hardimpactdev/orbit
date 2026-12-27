@@ -70,7 +70,7 @@ sequenceDiagram
             G--xO: Error<br/>422 archive_invalid · 422 input_mismatch · 502 input_unavailable · 504 operation.timed_out
           else Input staged and verified
             Note over G: Record Operation + Idempotency-Key atomically in SQLite<br/>Spawn job holding mini and key claims across disconnects
-            G->>M: Sealed order macos.app_sign (990 s order budget)<br/>AppSignOrder, BinarySignOrder, or ChromiumSignOrder · input ref · output key
+            G->>M: Signed order macos.app_sign (990 s order budget)<br/>AppSignOrder, BinarySignOrder, or ChromiumSignOrder · input ref · output key
             M->>S: Download unsigned archive (180 s) · sign and verify · upload signed archive (180 s)
             %%> Signing rules on mini:
             %%> - Runs as active logged-in `primary_user` with Developer ID Application for team `9SVJ4SYB9B`, hardened runtime, secure timestamp, and Library Validation kept enabled (zero entitlements for Conn Server, Agent, Chromium, Conn main app, `conn-browser-panel`, `conn-database-helper`, the optional `conn-panel-service`, `conn-cef-helper`, and, in the nested layout, `conn-cef-host` and the `Conn CEF Host.app` bundle; `com.apple.security.cs.allow-jit=true` only on Conn's `conn-cef-renderer` helper)

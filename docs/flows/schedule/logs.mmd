@@ -25,9 +25,9 @@ sequenceDiagram
     %%> Failure:
     %%> - contacts no node and starts no Operation
   else node online
-    GW->>A: Request schedule.logs<br/>orbit.agent.{node}.rpc
+    GW->>A: Request schedule.logs<br/>node.{node}.rpc
     %%> What it does:
-    %%> - seals the request to the node's key and waits up to 30 seconds for the Core NATS reply
+    %%> - calls the node and waits up to 30 seconds for the answer
     A->>N: Read newest journal entries<br/>journalctl --reverse · 1 MiB cap
     %%> What it does:
     %%> - checks the container exists (`schedule.target_unavailable`) and runs (`schedule.target_inactive`, answered as `409`) and the service unit carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found` or `schedule.artifact_conflict`)

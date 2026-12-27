@@ -24,7 +24,7 @@ sequenceDiagram
   else screenshot: "none"
     Note over G: Ready at once
   end
-  G->>T: annotation.deliver after commit<br/>NATS call to the node that serves the owning environment
+  G->>T: annotation.deliver after commit<br/>call to the node that serves the owning environment
   %%> Request:
   %%> - only `annotation_id`, `revision`, `environment_id`, `thread_id` and, for an Instance owner, `instance_id`
   alt node offline or Instance asleep

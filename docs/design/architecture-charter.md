@@ -4,7 +4,7 @@ Locked in on 2026-12-08. This charter governs every implementation and review in
 
 ## Core Principle
 
-**Preserve user-facing operations, HTTP API endpoints, and MCP tools — keep every implementation native to Orbit's Rust + NATS + SQLite + Incus stack.**
+**Preserve user-facing operations, HTTP API endpoints, and MCP tools — keep every implementation native to Orbit's Rust + `orbit-bus` + SQLite + Incus stack.**
 
 Historical PHP/Ansible/Swamp prototypes are never a blueprint for implementation mechanics. Never introduce PHP stateless-request hacks, Ansible/Swamp workarounds, UFW plumbing, or legacy compatibility layers.
 
@@ -31,24 +31,28 @@ Historical PHP/Ansible/Swamp prototypes are never a blueprint for implementation
 - Each dev container uses one `/etc/orbit/instance.env` (`APP_URL`, `ORBIT_DEV_SERVER_ORIGIN`). Delete `vite_upstream`, `published_vite*`, `DevProjection`, `rendered_projection`, `dev_server_stale`, `wake_rendered`, `BridgeBand (5173..5199)`, and `UnsetEnvironment=VITE_DEV_SERVER_CERT VITE_DEV_SERVER_KEY`.
 
 ### 3. WebSockets & Live Events
-- **Hub → Orbit Panel in Conn (control plane live events):** Stays on **NATS WebSockets (`<prefix>.events.>`)** via `nats.ws` authenticated by the API bearer token through the NATS auth callout — zero dependency on the `websocket` / Reverb role.
+- **Hub → people's apps (control plane live events):** The Hub sends a notice without record data on `orbit-bus` after each commit, and the app reads the record over HTTP. Independent of the `websocket` / Reverb role.
 - **Hosted user apps (`websocket` role):** Runs **upstream Laravel Reverb (`orbit-reverb`) in a Docker container** (no PHP/Composer/git installed on the host).
-- **Dynamic app registration:** Hub writes/rotates/deletes Project websocket apps into a **NATS KV bucket** (`orbit_websocket_apps`). `orbit-agent` watches that KV bucket (`kv.watch_all()`) and atomically updates a read-only bind-mounted `apps.json` in the Reverb container. Reverb hot-reloads on `mtime` in `<10ms` with zero restarts and zero dropped connections.
+- **Dynamic app registration:** The Hub's SQLite records are the only registry. On a change the Hub sends a notice; `orbit-agent` asks for all apps and atomically updates a read-only bind-mounted `apps.json` in the Reverb container. Reverb hot-reloads on `mtime` in `<10ms` with zero restarts and zero dropped connections.
 - Delete `reverb_release.rs`, `registry-cert.sh`, loopback Caddy HTTPS+Bearer site, `websocket_runtime.rs`, and multi-node `owing/confirmed/registry_pending/catch_up` consensus.
 
 ### 4. Host Firewall & Container Proxy (`orbit-proxy`)
 - **Pure netlink nftables (`crates/firewall`):** Stop installing `ufw`, delete per-service/per-DB UFW code across the codebase, and enforce real **default-drop `input`/`forward`** on pure Omega nodes in `crates/firewall`. Keep **only one isolated ~40-LOC coexistence shim** (2 static bridge rules: `allow in` + `route allow` on `<bridge>`) when an external active `ufw` is detected on a shared host (e.g. Beast).
 - **Static `NO_PROXY`:** Bake static `NO_PROXY` into containers (`localhost,127.0.0.1,::1,<bridge-gw>,.orbit,.omega,.test,.prod`). Delete dynamic 4-way `NO_PROXY` rewriting and `conn-server` deferral probes.
-- **Standalone Rust `orbit-proxy` (`hyper` + `tokio`, ~250 LOC):** Replaces `squid`, `egress.nft`, the `nftables` CLI package, `squid-mask.sh`, and `-egress-table.service`. Listens on `<bridge-gw>:3128` as its own systemd unit (so `orbit-agent` restarts don't drop in-flight downloads), validates resolved IPs before dialing (blocks loopback/RFC1918/CGNAT/WireGuard/IPv6/private TLDs at the socket boundary), and is structured for future per-project NATS-KV domain allowlists and exfiltration audit events.
+- **Standalone Rust `orbit-proxy` (`hyper` + `tokio`, ~250 LOC):** Replaces `squid`, `egress.nft`, the `nftables` CLI package, `squid-mask.sh`, and `-egress-table.service`. Listens on `<bridge-gw>:3128` as its own systemd unit (so `orbit-agent` restarts don't drop in-flight downloads), validates resolved IPs before dialing (blocks loopback/RFC1918/CGNAT/WireGuard/IPv6/private TLDs at the socket boundary), and is structured for per-project domain allowlists and exfiltration audit events.
 
-### 5. Hub Core & NATS Utilization
+### 5. Hub Core & Message Bus
 - **Keep `laravel-rust`** for HTTP routing, migrations, and `Encrypted<T>` secrets at rest.
-- **Singleton independent `nats` broker role:** The fleet's NATS/JetStream broker belongs to its own fleet-wide singleton role, `nats`. No other role owns it, including `gateway`. At most one Node holds `nats`, and it may share a Node with `gateway` or run on its own Node. `nats` is immutable: generic `node:role:add`, `node:role:remove` and `node:role:relocate` refuse it, the same way they refuse `vpn`. Only the dedicated broker adoption and relocation flow may move it. `nats` owns only broker transport: client NATS, agent NATS and the control-plane NATS WebSocket listener (`nats`, `nats-agent`, `nats-ws`). It never owns `gateway-api` or application HTTP/HTTPS. Decision 3 is unchanged: NATS WSS carries only Hub control-plane live events, and hosted application WebSockets (Reverb) stay on `websocket`.
-  - **Slice `3D` (role registration) delivers:** `nats` in `ROLES`, `SINGLETON_ROLES` and `IMMUTABLE_ROLES`; the singleton guards in admission and convergence; protected NATS transport ports for `nats` in both the Hub and the Orbit Agent firewalls; Doctor's generic role comparison; and risk class 2 in the fleet updater. The `gateway` role keeps its broker port allowances until cutover, so a fleet with the broker on the Hub Node never loses its connection.
-  - **Later slices (`3D-3` to `3D-5` and `3J-4`) deliver:** Orbit Agent `nats` host configuration rendering (`3D-3`), then broker installation, adoption and relocation onto the `nats` Node, endpoint switching, JetStream migration, and removal of the `gateway` broker allowances after cutover. Until those slices land, the broker keeps running where it runs today. Holding `nats` records ownership but installs and moves nothing.
-- **NATS liveness & JetStream KV for node state:** Node online/offline liveness comes from NATS connection advisories with a 10s disconnect grace window, and `orbit_node_state` has no `max_age` (the last state stays current while online, and stays visible as `possibly_outdated` with `agent.since` while offline). Zero SQLite writes on heartbeats, zero 15s `503 node.liveness_unknown` startup blind spot, zero 35s `wait_for_reports()` sleep.
-- **Core NATS Request/Reply for fast/read-only RPCs:** `GET /database-connections/{slug}/tables` returns sync `200 OK`; `process.logs`, `database.read`, and `tool.scan` use direct NATS Request/Reply without fsyncing JetStream WorkQueues; `database.import` runs as one `AckKind::Progress` order instead of 1,800 poll orders.
-- **Direct post-commit NATS events:** Publish `<prefix>.events.<type>` directly in Rust after SQLite commits — delete all 16 SQLite `record_events` triggers and all `tokio::time::sleep` poll loops.
+- **`orbit-bus`, Orbit's own message bus:** One small server per fleet on the node with the singleton, immutable `bus` role, QUIC only (UDP 4470), inside WireGuard only. It does five things and nothing else: it decides who may connect from the list the Hub gives it, passes on calls, notices and live logs, and says who is online.
+  - **It never writes to disk** and logs no contents. After a restart it lets in only the Hub until the Hub gave it the list.
+  - **Three owners of what lasts:** the Hub's SQLite holds Operations and settings, each node's journal holds the results of its orders for 7 days, and files move over the bulk lane. Nothing is queued in between.
+  - **Orders are signed** by the Hub for one node, with an ID and an expiry. The node checks them before its journal. An order that comes again is answered from the journal or joins the run.
+  - **Reports and settings are whole:** sent or asked for on connect, when the Hub comes back, and on a change. The newest replaces the older. No parts, no pages, no replay.
+  - **Revocation is immediate:** the bus cuts off a revoked node or app, with its streams and calls, before it confirms the change.
+  - **Only `node:role:relocate` moves `bus`:** start on the target, cut over, everybody follows in the process, stop the old one. No copy.
+- **Liveness and node state:** Online/offline comes from the bus with a 10s disconnect grace window. The Hub keeps the newest `NodeState` per node in memory (current while online, visible as `possibly_outdated` with `agent.since` while offline). Zero SQLite writes on heartbeats, zero `503 node.liveness_unknown` startup blind spot.
+- **Calls for fast/read-only reads:** `GET /database-connections/{slug}/tables` returns sync `200 OK`; `process.logs`, `database.read`, and `tool.scan` are bus calls that nothing stores; `database.import` runs as one order that stays open, instead of 1,800 poll orders.
+- **Notices after the commit:** Tell people's apps directly in Rust after SQLite commits — no SQLite `record_events` triggers and no `tokio::time::sleep` poll loops.
 - **Hub restart recovery.** Restore resource holds and FIFO order before dispatch. Each kind in `operations::DURABLE` must have a tested recovery job that continues from saved state or reconciles interrupted work. Preserve queued seed waits and undispatched core agent updates with saved deferred input. Mark short or unrecoverable Operations failed. Keep the [recovery rules](../concepts/operations.mdx#durable-operations) in sync with the handlers.
 - **1 unified in-process `Locks` map** replacing all 7 overlapping lock systems.
 - **Zero pre-v1 `agent_features` flags** (let serde ignore unknown additive fields instead of `deny_unknown_fields`), and **1 collapsed pre-v1 schema migration**.
@@ -56,7 +60,7 @@ Historical PHP/Ansible/Swamp prototypes are never a blueprint for implementation
 ### 6. Routing, Managed Caddy, Local Wake, & Fleet Root CA
 - **Omega always owns its own managed `<prefix>-caddy`** (with port overrides only during temporary coexistence). Drop `caddy.adopt` and dead unwired `executor/tls.rs` & `executor/cluster.rs`.
 - **Caddy Admin JSON API (`admin.sock`):** Talk JSON directly to `/run/<prefix>-caddy/admin.sock` (`POST /load` + `--resume` across reboots, surgical `PATCH /id/route-<id>` for single-route and sleep/wake updates). Delete `crates/host/src/publish/caddy.rs`, Caddyfile text rendering, file locks, and whole-node `409 route.publication_held`.
-- **Local hibernation wake (`wake.sock` + Caddy metrics):** Track idle dev containers via Caddy's `metrics { per_host }` over `admin.sock` (zero disk access-log parsing, zero 8 MiB JSON AST walks). On sleep, `PATCH` the route upstream to `unix//run/<prefix>/wake.sock` served locally by `orbit-agent`; on request, `orbit-agent` unfreezes locally, swaps the upstream back, proxies the first request cleanly, and notifies Hub over NATS. Delete `.asleep` markers and Hub's `forward_auth` hairpin SPOF.
+- **Local hibernation wake (`wake.sock` + Caddy metrics):** Track idle dev containers via Caddy's `metrics { per_host }` over `admin.sock` (zero disk access-log parsing, zero 8 MiB JSON AST walks). On sleep, `PATCH` the route upstream to `unix//run/<prefix>/wake.sock` served locally by `orbit-agent`; on request, `orbit-agent` unfreezes locally, swaps the upstream back, proxies the first request cleanly, and notifies the Hub. Delete `.asleep` markers and Hub's `forward_auth` hairpin SPOF.
 - **Fleet Root CA (`rcgen`, ~60 LOC):** Hub holds one encrypted Fleet Root CA and signs per-node intermediates pushed into Caddy PKI via `admin.sock`. Bake the Fleet Root CA once into container base images. Delete 15s `authority_root()` polling and 120s container `update-ca-certificates --fresh`.
 
 ### 7. Slim Typed Crates & Active Bug Fixes
@@ -75,15 +79,15 @@ Historical PHP/Ansible/Swamp prototypes are never a blueprint for implementation
 Locked in with Nick on 2026-12-08 after the dedicated slice-readiness audit:
 
 ### 8. Synchronous Read-Only Database Queries (Wave 2)
-- Both `GET /database-connections/{slug}/tables` AND read-only `POST /database-connections/{slug}/query` (`write: false`) return **synchronous `200 OK`** over Core NATS Request/Reply (zero SQLite Operation rows, zero polling). Mutating `POST /query` (`write: true`) keeps `202 Accepted` + audited Operation rows.
+- Both `GET /database-connections/{slug}/tables` AND read-only `POST /database-connections/{slug}/query` (`write: false`) return **synchronous `200 OK`** from one bus call (zero SQLite Operation rows, zero polling). Mutating `POST /query` (`write: true`) keeps `202 Accepted` + audited Operation rows.
 
-### 9. Unified NATS WebSocket Auth for HUD + Conn (Slices 3/4 & Ext 4)
+### 9. Tickets for People's Apps (Slices 3/4 & Ext 4)
 - HTTP API and MCP authenticate via WireGuard IP once Slice 4 switches to WireGuard (protected by browser CORS; zero static API bearer tokens).
-- **All** NATS WebSocket clients — **Conn**, including its **Orbit Panel** — call `POST /api/v1/realtime/auth` to mint a short-lived **15-minute scoped NATS WS token** before connecting/reconnecting. Never admit browser WebSockets purely by WireGuard IP (prevents Cross-Site WebSocket Hijacking).
+- A person's app gets a **15-minute ticket** for `orbit-bus` from `POST /api/v1/realtime/auth`, signed by the Hub, and may only hear notices. It is never admitted by its WireGuard IP alone, and it is cut off when its node loses the grant to the Hub.
 
 ### 10. On-Demand GitHub Tokens in Dev Containers (Slice 4)
 - Delete the 5-minute background push loop (`github/token.rs`).
-- Dev containers use an **on-demand `git` credential helper** (plus a thin `gh` wrapper setting `GH_TOKEN`) calling local `orbit-agent` → Core NATS Request/Reply → Hub (which caches installation tokens in RAM for 45 minutes). Zero polling, zero idle write tokens on container disks, always fresh on wake.
+- Dev containers use an **on-demand `git` credential helper** (plus a thin `gh` wrapper setting `GH_TOKEN`) calling local `orbit-agent` → bus call → Hub (which caches installation tokens in RAM for 45 minutes). Zero polling, zero idle write tokens on container disks, always fresh on wake.
 
 ### 11. Native Rust Hub Self-Updater — Zero Swamp in Operations (Slice 5)
 - `hub:release:deploy` and `hub:release:rollback` use a **native Rust transient-systemd-unit self-updater** (SHA-256 verify, SQLite `VACUUM INTO` backup, atomic `/opt/orbit-hub/current` symlink swap, `/up` health probe, automatic rollback on failure — matching `orbit-agent`'s `tool.release`). **Swamp is completely eliminated from production operations.**
@@ -94,8 +98,8 @@ Locked in with Nick on 2026-12-08 after the dedicated slice-readiness audit:
 ### 13. No Permanent Live-Adoption Subsystem (Slice 6 & Ext 7)
 - **Discard `wip/prod-data`'s 7,537 LOC and `/nodes/{node}/data*` endpoints.** Do not build permanent adoption APIs or `adopted` forks in core databases/processes/schedules. During the one-time cutover of `services-postgres`, `services-valkey`, PowerSync, and Plausible, simply register the resources in Omega and apply a one-time adjustment so Omega manages them normally.
 
-### 14. AI Router In-Process Collector + NATS KV (Ext 2)
-- Run the AI Router collector **in-process inside `crates/ext-ai-router`** on Hub, store the quota/model snapshot in **NATS KV** (`orbit_ai_router_snapshot`) / SQLite, and serve all external clients over HTTP (`ai-router:*` / `collector.ai-router.orbit`). Eliminates the separate `orbit-ai-router-collector` binary/Process/Route/firewall rule, temporary Valkey server, Slice 6 Valkey cutover, and `setup.rs` polling loop.
+### 14. AI Router In-Process Collector (Ext 2)
+- Run the AI Router collector **in-process inside `crates/ext-ai-router`** on Hub, store the quota/model snapshot in SQLite (`ai_router_documents`), and serve all external clients over HTTP (`ai-router:*` / `collector.ai-router.orbit`). Eliminates the separate `orbit-ai-router-collector` binary/Process/Route/firewall rule, temporary Valkey server, Slice 6 Valkey cutover, and `setup.rs` polling loop.
 
 ### 15. Vault Sync — Event-Driven + Pinned `bw` CLI Exception (Ext 5)
 - Replace the periodic Vault polling timer with **event-driven DB lifecycle hooks** (`database_user` create/rotate/destroy) + manual `vault:sync` for drift repair.
@@ -113,7 +117,7 @@ Locked in with Nick on 2026-12-08 after the dedicated slice-readiness audit:
 
 ## Hard Invariants (Enforced on Every PR, Implementation, and Review)
 
-1. **Zero `tokio::time::sleep` polling loops** where NATS KV `watch()`, NATS Request/Reply, or `tokio::sync::{watch,Notify,Mutex}` applies.
+1. **Zero `tokio::time::sleep` polling loops** where a bus notice, a bus call, or `tokio::sync::{watch,Notify,Mutex}` applies.
 2. **Zero `ufw` or `nft` CLI calls** outside the single isolated ~40-LOC Beast coexistence shim.
 3. **Zero new bash scripts** when a Rust crate exists (`orbit-incus`, `orbit-firewall`, `orbit-host`, `bollard`, `reqwest`). *(Explicit documented exception: pinned official `bw` CLI in `ext-vault` on `0700` tmpfs.)*
 4. **Zero pre-v1 rolling-upgrade feature flags** (`agent_features`).

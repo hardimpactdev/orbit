@@ -22,7 +22,7 @@ sequenceDiagram
     %%> - looks up the Project by `slug` (`404 not_found` if absent) and reads its setup steps in run order
     %%> - steps run during `instance:create` (`instance:deploy` runs dev deploy steps instead)
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     D-->>G: Ordered setup steps
     G-->>C: 200 Steps<br/>data[]
     %%> Result:

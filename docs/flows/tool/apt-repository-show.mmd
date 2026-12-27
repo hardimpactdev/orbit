@@ -22,7 +22,7 @@ sequenceDiagram
     %%> - reads the repository (`404 not_found`) and the number of Tools that use it
     %%> - leaves out the repository login
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS order
+    %%> - no node contact, no Operation, no order
     G-->>C: 200 repository<br/>definition · status · tool_count
   else refused
     G--xC: Error reply<br/>403 · 404 · 422 · 500

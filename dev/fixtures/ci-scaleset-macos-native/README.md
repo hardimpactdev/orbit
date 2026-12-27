@@ -123,7 +123,7 @@ done
 
 ## 5. Verified quarantine recovery
 
-If an assignment is quarantined because either Orbit Agent cleanup or Hub GitHub cleanup could not be verified (for example, a Hub restart mid-run, a lost NATS reply, a timed-out order, or a runner that GitHub still reported busy/online during teardown), its host slot and label stay durably blocked across restarts (`409 ci.scaleset_quarantined`).
+If an assignment is quarantined because either Orbit Agent cleanup or Hub GitHub cleanup could not be verified (for example, a Hub restart mid-run, a lost reply, a timed-out order, or a runner that GitHub still reported busy/online during teardown), its host slot and label stay durably blocked across restarts (`409 ci.scaleset_quarantined`).
 
 The Hub runs one unified verified reconciliation engine automatically on **Hub startup** and **pre-admission** (whenever quarantine would block a slot or target label):
 

@@ -28,7 +28,7 @@ sequenceDiagram
   %%> Result:
   %%> - the rule is recorded as `removing` and the `firewall.remove` Operation starts; nothing has happened on the node yet
   GW-->>C: 202 Accepted<br/>Operation ID
-  GW->>N: Send the order<br/>firewall.remove · NATS
+  GW->>N: Send the order<br/>firewall.remove · orbit-bus
   %%> Inputs:
   %%> - `port`, `protocol`, `source`: the rule's identity
   Note over N: Plan the table<br/>without the rule
@@ -39,7 +39,7 @@ sequenceDiagram
   alt removed or already gone
     %% outcome: removed | N | succeeded | removed | The Node removed the rule.
     %% outcome: rule-absent | N | succeeded | rule_absent | The Node already had no stored rule with this identity.
-    N-->>GW: Receipt: removed<br/>or rule_absent
+    N-->>GW: Result: removed<br/>or rule_absent
     Note over GW: Delete the record<br/>drift of the rest recorded
     %%> Result:
     %%> - the record is deleted and the Operation succeeds with `outcome: removed`, or `rule_absent` when the table had lost it
@@ -51,7 +51,7 @@ sequenceDiagram
     %% outcome: apply-failed | N | failed | firewall_rule.apply_failed | The kernel refuses the table replacement.
     %% outcome: verify-failed | N | failed | firewall_rule.verify_failed | The replacement table differs from the plan.
     %% outcome: store-failed | N | failed | firewall_rule.store_failed | The Node cannot load or save the rules file.
-    N--xGW: Receipt: failed
+    N--xGW: Result: failed
     Note over GW: Rule failed<br/>error_code
     %%> Result:
     %%> - the rule and its line stay; destroy it again after fixing the cause

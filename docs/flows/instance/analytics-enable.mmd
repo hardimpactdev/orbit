@@ -54,10 +54,10 @@ sequenceDiagram
         A->>N: POST /load<br/>whole configuration on admin.sock
         alt Route activates
           N-->>A: Configuration applied
-          A-->>GW: Receipt · route.create succeeded
+          A-->>GW: Result · route.create succeeded
         else Route fails
           N--xA: Converge failed
-          A--xGW: Failure receipt or timeout
+          A--xGW: Failure, or no answer in time
           Note over GW: Keep the binding<br/>instance_analytics.enable failed · analytics.child_failed
           %%> Retry:
           %%> - run `instance:analytics:enable` again; the binding keeps the same domain

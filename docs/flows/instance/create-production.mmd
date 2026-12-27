@@ -3,7 +3,7 @@ sequenceDiagram
   %% command: instance:clone
   %% kind: instance.clone
   %% deviation: HTTP/MCP replaces CLI
-  %% deviation: NATS JetStream orders (instance.source_read, instance.create with flavor=production, route.caddy_converge) and journaled receipts replace Swamp, Ansible, ssh, and CSR signing
+  %% deviation: signed orders (instance.source_read, instance.create with flavor=production, route.caddy_converge) with journaled results replace Swamp, Ansible, ssh, and CSR signing
   %% deviation: failed clone marks Instance failed and withdraws Route (keeping domain reserved until destroy) instead of reusing reserved record on retry (instance.clone_retry_conflict)
   %% not built yet: --branch override and --sqlite-source-path copy on instance:clone
   autonumber
@@ -16,7 +16,7 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Hub<br/>orbit-hub
   participant D as Database<br/>Hub records
-  participant N as NATS JetStream<br/>orders · receipts
+  participant N as orbit-bus<br/>orders · results
   participant S as app-dev agent<br/>candidate node
   participant A as app-prod agent<br/>orbit-agent · Incus
   C->>G: Clone a production Instance<br/>POST /api/v1/instances/{instance}/clone
@@ -38,21 +38,21 @@ sequenceDiagram
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the running `instance.clone` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
-    G->>N: Check candidate source<br/>instance.source_read · orbit.agent.{candidate_node}.orders
+    G->>N: Check candidate source<br/>instance.source_read · node.{candidate_node}.order
     %%> What it does:
-    %%> - confirms both candidate and target nodes are online and sends sealed `instance.source_read` (`<op>.instance.source-read.0`) to the candidate's node
+    %%> - confirms both candidate and target nodes are online and sends a signed `instance.source_read` order (`<op>.instance.source-read.0`) to the candidate's node
     N->>S: Deliver order
     Note over S: Read candidate workspace<br/>branch · commit · clean tree
     %%> What it does:
     %%> - reads the candidate container's `/srv/workspace` read-only: branch, `HEAD` commit, and working tree status
-    S-->>N: Publish receipt<br/>branch · commit · dirty
-    N-->>G: Deliver receipt
+    S-->>N: Answer the call<br/>branch · commit · dirty
+    N-->>G: Pass the answer on
     %%> Checks in Hub:
     %%> - refuses uncommitted changes (`instance.clone_source_dirty`), detached HEAD (`instance.clone_source_detached`), or no commit (`instance.clone_source_empty`)
     G->>D: Record candidate branch and commit<br/>starting_commit
-    G->>N: Create storage volume and folder<br/>instance.create (flavor: production) · orbit.agent.{node}.orders
+    G->>N: Create storage volume and folder<br/>instance.create (flavor: production) · node.{node}.order
     %%> What it does:
-    %%> - publishes `instance.create` (`<op>.instance.create.0`) with `flavor: "production"` on NATS JetStream (90 min timeout)
+    %%> - publishes `instance.create` (`<op>.instance.create.0`) with `flavor: "production"` on orbit-bus (90 min timeout)
     N->>A: Deliver order<br/>journal check first
     Note over A: Prepare release storage<br/>custom volume · Instance folder
     %%> What it does:
@@ -62,16 +62,16 @@ sequenceDiagram
       %% not built yet: --branch override and --sqlite-source-path copy on instance:clone
       Note over G,A: --branch · SQLite copy<br/>not built yet
     end
-    A-->>N: Publish receipt<br/>volume · folder
+    A-->>N: Answer the call<br/>volume · folder
     %%> What it does:
-    %%> - journals the result, publishes the receipt on `orbit.agent.{node}.receipts`, then acknowledges the order
-    N-->>G: Deliver receipt
-    G->>N: Publish the Route<br/>route.caddy_converge · orbit.agent.{node}.orders
+    %%> - stores the result in its journal before it answers
+    N-->>G: Pass the answer on
+    G->>N: Publish the Route<br/>route.caddy_converge · node.{node}.order
     %%> What it does:
     %%> - sends the node's Routes (`<op>.route.caddy-converge.0`); the agent loads Caddy's whole configuration through its admin socket, and the production Route answers 503 until the first release, with TLS per the Route rules
     N->>A: Converge the node's Caddy
-    A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
-    N-->>G: Deliver receipt
+    A-->>N: Answer the call<br/>journaled result
+    N-->>G: Pass the answer on
     alt all orders pass
       G->>D: Mark Route and Instance active<br/>status: active · no release yet
       %%> Result:
@@ -83,8 +83,8 @@ sequenceDiagram
       opt Route was reserved
         G->>N: Withdraw Route<br/>route.caddy_converge
         N->>A: Remove site from web server
-        A-->>N: Receipt
-        N-->>G: Deliver receipt
+        A-->>N: Result
+        N-->>G: Pass the answer on
         G->>D: Mark Route failed<br/>domain stays reserved for destroy
       end
       G->>D: Mark Operation failed<br/>status: failed

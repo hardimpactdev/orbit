@@ -10,9 +10,9 @@ sequenceDiagram
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no CLI flags, existing-node convergence, Orbit CLI publication, or macOS SSH branch) — Orbit has no CLI
   %% deviation: every node is registered with its WireGuard address (`wireguard_ip`); an operator device (`agent: false`) is recorded with `201 Created` and no Operation
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-hub and NATS JetStream orders/receipts replace Laravel API, Swamp runs, Ansible phases, and vault run folders — whole-action JetStream orders (ADR 0271)
+  %% deviation: plain orbit-hub and signed orders on orbit-bus replace Laravel API, Swamp runs, Ansible phases, and vault run folders — whole-action orders (ADR 0271)
   participant GW as Hub<br/>orbit-hub
-  participant B as NATS<br/>message bus
+  participant B as orbit-bus<br/>message bus
   participant N as Target node<br/>orbit-agent
   C->>GW: node:add<br/>POST /api/v1/nodes
   %%> Request:
@@ -27,7 +27,7 @@ sequenceDiagram
   %%> - requires a valid WireGuard peer identity (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - every node: `name` (1–63 ASCII letters/digits/`-`/`_`) and `wireguard_ip` (a host address inside `ORBIT_WIREGUARD_CIDR` that no other node, staged VPN peer, or hub holds, else `409 node.wireguard_ip_taken`); optional `lan_ip` (a private IPv4 host address)
   %%> - a managed Linux node: `platform` is `linux` when sent; required `host` (DNS name or IP) and `ssh_host_fingerprint` (`SHA256:<base64>`); optional: `ssh_port` (22), `ssh_user` (`root`), `ssh_key` (`gateway`; `gateway` and `hub` both name the Hub's own key), `login_user` (`orbit`, not `root`), `http_port` (80), `https_port` (443), `harden_ssh` (`true`, or `false` by default for the serving host), `instance_proxy` (`http://<host>:<port>`), `settings` (`caddy_http_port`, `caddy_https_port`, `instance_project`, `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`), `roles`; unknown fields refused (`422 validation.failed` with message `The request data is invalid.` and per-field `details`)
-  %%> - incompatible requested roles (counting the `vpn` or `dns` added next to the other, and any existing roles on the serving host) or a singleton role (`hub`, `vpn`, `dns`, `websocket`, `nats`) already held by another node (not counting a `failed` role on a node that never checked in) return `422` (`node.role_conflict`); `vpn`, `dns` and `nats` can be assigned here (all three are protected from generic mutation after enrollment; `nats` records broker ownership only, and broker installation, adoption and relocation are later work); a node that never checked in is enrolled again in place under the same `name`, and the serving host's existing agentless Linux record is adopted in place keeping its name, address, WireGuard key/IP, and existing roles; `409 node.exists` once a node of that name has checked in or already runs an agent; database errors return `500` (`internal`)
+  %%> - incompatible requested roles (counting the `vpn` or `dns` added next to the other, and any existing roles on the serving host) or a singleton role (`hub`, `vpn`, `dns`, `websocket`, `bus`) already held by another node (not counting a `failed` role on a node that never checked in) return `422` (`node.role_conflict`); `vpn`, `dns` and `bus` can be assigned here (all three are protected from generic mutation after enrollment, and only `node:role:relocate` moves them); a node that never checked in is enrolled again in place under the same `name`, and the serving host's existing agentless Linux record is adopted in place keeping its name, address, WireGuard key/IP, and existing roles; `409 node.exists` once a node of that name has checked in or already runs an agent; database errors return `500` (`internal`)
   %%> - the serving host keeps the address the Hub is configured with (`409 node.serving_host`); a node that is being removed is refused (`409 node.removing`)
   alt refused
     %% path: refused
@@ -57,17 +57,17 @@ sequenceDiagram
     %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds` (starts at `2` s, backs off to `15` s while `running`, `null` once finished)
     %% deviation: phase-based resume across Hub downtime records bootstrap and setup steps and uses <operation>.<kind>.<step> order IDs — resumable Operations without repeat SSH or key rotation
     alt bootstrap phase already recorded (resumed after Hub downtime)
-      Note over GW: Skip SSH bootstrap<br/>keep stored NATS key
+      Note over GW: Skip SSH bootstrap<br/>keep the stored node key
       %%> What it does:
-      %%> - skips SSH login (root SSH may already be closed when `harden_ssh` is `true`) and keeps the NATS key the agent already runs with
+      %%> - skips SSH login (root SSH may already be closed when `harden_ssh` is `true`) and keeps the key the agent already runs with
     else first run (or bootstrap not yet recorded)
-      GW->>N: Bootstrap over SSH<br/>pinned host key · nats.nkey · agent unit
+      GW->>N: Bootstrap over SSH<br/>pinned host key · node key · agent unit
       %%> What it does:
       %%> - resolves and caches a checked agent release, or uses the Hub's local binary when a release is unavailable
       %%> - checks `/etc/os-release` and runs a read-only host clock skew check (max 15 seconds, no clock step or time-service mutation; refuses with `node.bootstrap_clock_skew`) before creating users or writing files
       %%> - checks the SSH host key, creates or reuses the login user, and copies the binary if it differs or is missing
-      %%> - sends the NATS seed over stdin and configures WireGuard and split DNS if the VPN hub is converged (skipped for the serving host, whose WireGuard is externally managed)
-      %%> - starts the agent and saves the public NATS key, any bootstrapped WireGuard public key, and completed bootstrap phase in one transaction
+      %%> - sends the seed of the node's key over stdin, writes the Hub's private address as `ORBIT_HUB_URL`, and configures WireGuard and split DNS if the VPN hub is converged (skipped for the serving host, whose WireGuard is externally managed)
+      %%> - starts the agent and saves the public half of the key, any bootstrapped WireGuard public key, and completed bootstrap phase in one transaction
     end
     alt setup or seal key recorded
       Note over GW: Resume after check-in<br/>keep node credentials
@@ -75,15 +75,18 @@ sequenceDiagram
     else first check-in pending
       opt WireGuard peer key recorded
         GW->>B: Apply peer on VPN hub<br/>vpn.converge
-        %%> - publishes the node's public key and address to the hub before waiting for its heartbeat
+        %%> - sends the node's public key and address to the hub before waiting for its check-in
       end
       loop until first check-in or deadline
-        N->>B: Put heartbeat in presence bucket<br/>$KV.orbit_presence.{node}
+        N->>GW: Ask for a certificate for the message bus<br/>POST /api/v1/nodes/bus-certificate
+        GW-->>N: Certificate · Fleet Root CA · bus address
+        N->>B: Connect
+        B->>GW: The node is online
+        N->>B: Report the whole node state<br/>hub.state.{node}
+        B->>GW: Pass the report on
         %%> What it does:
-        %%> - once `orbit-agent` starts on the node, its observer puts its heartbeat every 5 seconds with node name, agent version, and public `seal_key` (key `<node>` in the `orbit_presence` bucket, max age 15 seconds)
-        B->>GW: Deliver put to KV watch<br/>orbit_presence
-        %%> What it does:
-        %%> - verifies the payload node name matches the key, records `seal_key` once and `version` when it changes, and marks the node online. The job wakes on each presence change and continues at the first put stored at or after `keyed_at` that carries `seal_key`. When adopting the serving host, this check-in enables `agent: true` and records the `orbit-agent` Tool.
+        %%> - the agent signs the request with the node's key (see `node/bus-certificate`) and tries again until the Hub knows that key and the VPN hub accepts the peer
+        %%> - the first report carries the agent version and its public `seal_key`. The Hub records the `seal_key` once and `version` when it changes. The job wakes on each presence change and goes on once the node is online with a `seal_key` and was seen at or after `keyed_at`. When adopting the serving host, this check-in enables `agent: true` and records the `orbit-agent` Tool.
       end
     end
     alt setup phase already recorded (resumed)
@@ -91,17 +94,17 @@ sequenceDiagram
       %%> What it does:
       %%> - uses the recorded `setup` result without sending `node.setup` again
     else setup not recorded yet
-      GW->>B: Publish node.setup order<br/>orbit.agent.{node}.orders
+      GW->>B: Call with the node.setup order<br/>node.{node}.order
       %%> What it does:
-      %%> - publishes a sealed JetStream `Order` (`node.setup`, order ID `<operation>.node.setup.0`, 30-minute timeout) with `login_user`, Hub `public_key`, `harden_ssh`, and the Fleet Root CA PEM when one is stored
-      %%> - if the Hub stopped while `node.setup` was still running (up to 30 minutes), resuming resends `<operation>.node.setup.0` and re-attaches to the running order or its journaled receipt instead of failing
-      B->>N: Pull node.setup order
+      %%> - calls the node with a signed order (`node.setup`, order ID `<operation>.node.setup.0`, 30-minute timeout) with `login_user`, Hub `public_key`, `harden_ssh`, and the Fleet Root CA PEM when one is stored
+      %%> - if the Hub stopped while `node.setup` was still running (up to 30 minutes), resuming resends `<operation>.node.setup.0` and re-attaches to the running order or its journaled result instead of failing
+      B->>N: Pass the node.setup order on
       Note over N: Run node.setup<br/>OS check · base packages · host trust · harden SSH
       %%> What it does:
       %%> - checks `/etc/os-release` (supported Ubuntu codename) and account/sudoers path safety, installs Orbit base packages (`ca-certificates`, `curl`, `gnupg`, `libnss-resolve`, `openssh-client`, `sudo`, narrowly suspending owned route-all DNS if needed), ensures `login_user`'s `.ssh`/`.orbit`/sudoers, and when `harden_ssh` is `true`, closes root SSH login with rollback checks
       %%> - after installing the base packages, installs the Fleet Root CA in the Linux system trust store when provided
-      N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
-      B-->>GW: Deliver receipt
+      N-->>B: Answer the call<br/>journaled result
+      B-->>GW: Pass the answer on
       Note over GW: Record setup phase
       %%> Result:
       %%> - stores the `setup` phase result in SQLite so any later resume skips `node.setup`
@@ -112,21 +115,21 @@ sequenceDiagram
     end
     opt roles requested
       loop each non-active role
-        Note over GW: Check node online on first run<br/>15 s presence window
+        Note over GW: Check node online on first run
         %%> What it does:
-        %%> - on first enrollment, requires a presence put within the last 15 seconds. After a restart where check-in is already recorded, the role order can resume before the live presence view catches up.
-        GW->>B: Publish role.add order<br/>orbit.agent.{node}.orders
+        %%> - on first enrollment, requires the node to be connected to the message bus. After a restart where check-in is already recorded, the role order can resume before the live presence view catches up.
+        GW->>B: Call with the role.add order<br/>node.{node}.order
         %%> What it does:
-        %%> - publishes a sealed JetStream `Order` (`role.add`, 30-minute timeout per role, carrying non-empty node `settings`) with step-keyed order ID `<operation>.role.add.<role>` (following `<operation>.<kind>.<step>`)
+        %%> - calls the node with a signed order (`role.add`, 30-minute timeout per role, carrying non-empty node `settings`) with step-keyed order ID `<operation>.role.add.<role>` (following `<operation>.<kind>.<step>`)
         %%> - on resume, already `active` roles are skipped; an in-flight role install re-attaches under its own ID and later roles receive their own IDs
-        B->>N: Pull role.add order
+        B->>N: Pass the role.add order on
         Note over N: Install role software<br/>OS check · idempotent steps · digest
         %%> What it does:
         %%> - checks `/etc/os-release` first on every host-mutating role (`role.os_unsupported` if not Ubuntu 26.04 `resolute`)
-        %%> - runs idempotent steps to install what the role needs (`app-dev`: Incus container host with ZFS child-dataset pool `<parent>/<pool>` or nested btrfs pool, ZFS ARC cap, standalone `orbit-proxy.service` egress proxy as `orbit-proxy`, IPv4/MAC NIC filtering behind default-reject guard ACL, Caddy with loopback HTTP forwarding when `caddy_http_port != 80`, shared runtime; `app-prod`: Incus container host, egress proxy, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy and the Reverb container; `mail-dev`: Caddy and the fleet's Mailpit; `vpn`: no package; `dns`: records the role and starts nothing, since enrollment sends no `orbit-dns` build, so the agent keeps serving private DNS on port 53 until `node:converge` hands the port to `orbit-dns.service`; `ingress`: Caddy; `gateway`: no extra node software)
-        %%> - sends JetStream progress acks while running, writes the step plan digest to the role mark after success, and journals the result
-        N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
-        B-->>GW: Deliver receipt
+        %%> - runs idempotent steps to install what the role needs (`app-dev`: Incus container host with ZFS child-dataset pool `<parent>/<pool>` or nested btrfs pool, ZFS ARC cap, standalone `orbit-proxy.service` egress proxy as `orbit-proxy`, IPv4/MAC NIC filtering behind default-reject guard ACL, Caddy with loopback HTTP forwarding when `caddy_http_port != 80`, shared runtime; `app-prod`: Incus container host, egress proxy, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy and the Reverb container; `mail-dev`: Caddy and the fleet's Mailpit; `vpn`: no package; `bus`: the pinned `orbit-bus` build as `orbit-bus.service`, with the certificate the Hub sends; `dns`: records the role and starts nothing, since enrollment sends no `orbit-dns` build, so the agent keeps serving private DNS on port 53 until `node:converge` hands the port to `orbit-dns.service`; `ingress`: Caddy; `gateway`: no extra node software)
+        %%> - reports its progress while running, writes the step plan digest to the role mark after success, and journals the result
+        N-->>B: Answer the call<br/>journaled result
+        B-->>GW: Pass the answer on
         Note over GW: Record role status<br/>active or failed
         %%> Result:
         %%> - for `websocket`, configures the Instance listener (`websocket.listener`) after `role.add` succeeds, before marking the role active
@@ -144,8 +147,8 @@ sequenceDiagram
       opt Linux node has WireGuard and either an enabled host selection or a ready Metrics stack with no selection
         GW->>B: Metrics post-converge hook · metrics.exporter_converge
         B->>N: Converge the native exporter
-        N-->>B: Journaled exporter receipt
-        B-->>GW: Deliver receipt
+        N-->>B: Answer: exporter result
+        B-->>GW: Pass the answer on
         %%> - enrolls or reconciles the host exporter, preserves external, Docker, and disabled selections, and logs hook failures without failing enrollment
         %%> - when Docker is reachable, creates or repairs a missing, stopped, or failed cAdvisor Process with the private WireGuard `/healthz` Docker `HEALTHCHECK`, while leaving an already active running cAdvisor Process and its stored spec unchanged (use `metrics:exporter:enable` to reconcile a running cAdvisor whose spec differs)
       end
@@ -155,10 +158,10 @@ sequenceDiagram
     else SSH, timeout, node.setup, or role fails
       Note over GW: Fail remaining roles and Operation<br/>pending -> failed · status: failed
       %%> When:
-      %%> - SSH bootstrap fails, no heartbeat arrives before the deadline, the node is removed while waiting, `node.setup` fails, the node goes offline, or any `role.add` fails
+      %%> - SSH bootstrap fails, no check-in arrives before the deadline, the node is removed while waiting, `node.setup` fails, the node goes offline, or any `role.add` fails
       %%> Result:
       %%> - marks every remaining `pending` role on the node as `failed` (already-applied roles stay `active`) and marks `node.add` as `failed` with `error` and `finished_at`
-      %%> - before first check-in, revokes the NATS key and clears the WireGuard public key (never clearing the serving host's WireGuard public key, leaving the serving host agentless and retryable), then refreshes the hub for non-serving nodes so the node can enroll again
+      %%> - before first check-in, revokes the node key and clears the WireGuard public key (never clearing the serving host's WireGuard public key, leaving the serving host agentless and retryable), then refreshes the hub for non-serving nodes so the node can enroll again
       %%> On the node:
       %%> - finished steps stay; there is no rollback
       %%> Retry or clear:

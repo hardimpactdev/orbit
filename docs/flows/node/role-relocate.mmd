@@ -23,14 +23,14 @@ sequenceDiagram
   else database server cannot move
     G-->>C: 409 or 422 with no Operation
     Note over G: Inactive or busy server, offline Node, no private destination address, port in use, or busy Instance
-  else nats from an agentless Node that is not the serving Hub
-    G-->>C: 422 role.relocate_agentless_remote with no Operation
-    Note over G: Only the local serving Hub runs its side in-process
+  else bus cannot move
+    G-->>C: 422 validation.failed or role.relocate_agentless_remote with no Operation
+    Note over G: No Node holds the role yet, the destination has no WireGuard address, or the source has no Orbit Agent and is not the serving Hub
   else other refusal
     G-->>C: 403, 404, 409, or 422
   else admitted
     G-->>C: 202 Accepted with Operation ID
-    opt app-dev, app-prod, database or nats continues a relocation that failed after its cutover
+    opt app-dev, app-prod, database or bus continues a relocation that failed after its cutover
       Note over G,T: Destination keeps the role and what moved
       G->>G: Skip to finishing a switched server and moving what is still on the source
     end
@@ -40,7 +40,7 @@ sequenceDiagram
       G->>T: Stage the new hub passively (hub_switch.prepare)
       G->>S: Stage the source as a peer of the new hub
       loop each managed peer
-        G->>G: Stage the peer, same broker and deadline
+        G->>G: Stage the peer, same deadline
       end
       G->>S: Fence the old hub listener (vpn.hub_fence), DNS untouched
       G->>T: Switch to the hub, then the source and every peer switch
@@ -71,12 +71,10 @@ sequenceDiagram
       T-->>G: Role ready, no Instance moved yet
     else database
       T-->>G: Role ready, no server moved yet
-    else nats
-      T->>T: Install the broker passively and leave it stopped
-      G->>S: Stage the source's WireGuard HTTPS listener, in-process on the local agentless Hub
-      G->>T: Stage the pull pinned to the source's certificate
-      G->>G: Prepare every agent's switch to the new broker, then switch all but a managed source
-      T-->>G: Broker staged while the old broker still serves
+    else bus
+      Note over T: orbit-bus runs with a certificate for the destination's address and lets in only the Hub
+      G->>T: Dial the destination's bus as the Hub
+      T-->>G: Reached, else bus.target_unreachable within 30 s
     end
     alt destination ready
       G->>G: Activate destination and transfer Route ownership
@@ -142,20 +140,16 @@ sequenceDiagram
           end
         end
       end
-      opt nats
-        Note over G: The cutover moves the role's one row to the destination and records a pending handoff, the stored broker stays the old one
-        G->>S: Fence the source broker, export its store and switch its agent
-        Note over S: The fenced broker never starts again
-        T->>S: Pull the archive over WireGuard HTTPS, import it and start the broker
-        G->>T: Wait until the destination broker accepts connections
-        G->>G: Store the destination as the broker, then restart through the Hub unit and resume on it
-        Note over G: A Hub that stops before that dials the old broker while it answers, else the destination
-        G->>G: Confirm every agent's switch
-        G->>G: Converge gateway firewalls without nats-agent and nats-ws
-        alt fails after the cutover
-          G-->>C: Operation fails with no rollback
-          Note over T: A new request names the source with from and continues forward
+      opt bus
+        Note over G: One transaction makes the source removing and the destination active, at most one active bus
+        G->>T: Leave the source's bus, connect here and give it the list of who may connect
+        Note over S: Nodes and apps see the Hub go, ask it over HTTP where the bus is, and follow. Nothing restarts
+        S->>T: The source's Orbit Agent connects here
+        alt destination and source do not both connect within 120 s
+          G-->>C: Operation fails bus.not_followed with no rollback
+          Note over T: The destination keeps the bus, and a new request continues forward
         end
+        Note over G,T: An order that ran meanwhile goes on at its Node, and the Hub calls it again over the new bus
       end
       alt vpn
         Note over G: One transaction moves the hub settings, makes the source removing and the target active, at most one active vpn
@@ -172,15 +166,17 @@ sequenceDiagram
         G->>S: Retire orbit-dns.service and withdraw its zone (role.remove dns), vpn untouched
         G->>G: Delete the source dns row
         Note over S: A failed resolver convergence or removal leaves the target active and the source removing or failed, never active, a new request continues
-      else nats
-        G->>S: Retire the fenced broker, whose role row the cutover already moved
+      else bus
+        G->>S: Remove role over the destination's bus, which stops the old one (role.remove bus)
+        Note over S: Beside a Hub whose Node has no Orbit Agent, the Hub stops the unit itself
+        G->>G: Delete the source bus row
       else other roles
         G->>S: Remove role
         S-->>G: Removal result
       end
     else preparation fails
       G->>T: Clean up destination preparation (vpn: roll back every staged switch, dns: role.remove dns on the target)
-      Note over S: Source role stays active, and every agent's nats switch rolls back
+      Note over S: Source role stays active
     end
     C->>G: GET /api/v1/operations/{id}
     G-->>C: Operation status and result

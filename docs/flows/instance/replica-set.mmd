@@ -5,7 +5,7 @@ sequenceDiagram
   participant C as Operator<br/>HTTP or MCP
   participant G as Hub
   participant D as SQLite
-  participant N as JetStream
+  participant N as orbit-bus
   participant S as Source agent<br/>Incus
   participant T as Destination agent<br/>Incus
   C->>G: POST /api/v1/instances/{instance}/replicas<br/>destination and enabled
@@ -59,7 +59,7 @@ sequenceDiagram
             S-->>G: Seal only the selected snapshot
           end
         else Container or snapshot-only peer
-          G->>S: Offer the exact Incus snapshot via sealed order
+          G->>S: Offer the exact Incus snapshot via signed order
         end
         S-->>G: Pinned server certificate and single-use secrets sealed to destination
         G->>T: Pull the sealed offer with the negotiated order
@@ -107,7 +107,7 @@ sequenceDiagram
       opt Disabled or source removed and no open transfer for the pair
         G->>S: Remove the owned inner source stage when tracked
         G->>T: Remove the owned root and inner destination stages independently when tracked
-        G->>D: Forget each side only after its stage removal receipt
+        G->>D: Forget each side only after its stage removal result
       end
       opt Unpublished, retired, disabled or source removed
         G->>T: After seed holds end, check ownership and recorded identities before deleting each remaining half

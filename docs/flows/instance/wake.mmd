@@ -3,7 +3,7 @@ sequenceDiagram
   %% command: instance:wake
   %% kind: instance.wake
   %% deviation: HTTP/MCP replaces CLI
-  %% deviation: Whole-action instance.wake over NATS JetStream orders and receipts replaces signed WebSocket wake plus Swamp fallback for stopped containers — the agent boots a stopped container itself
+  %% deviation: Whole-action instance.wake over signed orders on orbit-bus replaces signed WebSocket wake plus Swamp fallback for stopped containers — the agent boots a stopped container itself
   %% not built yet: container ldconfig -X update on wake
   %% not built yet: wait up to 30 s for upstream server environment endpoint (instance.upstream_unready)
   %% not built yet: post-wake Conn session renewal (conn.environment_renew), held session renewals/revokes, and dated session extension
@@ -20,7 +20,7 @@ sequenceDiagram
   C->>GW: instance:wake<br/>POST /api/v1/instances/{instance}/wake
   %%> Request:
   %%> - `POST /api/v1/instances/{instance}/wake` and optional `Idempotency-Key` header
-  %%> - a visit to a sleeping Route (including a default kept stopped across a host reboot with `boot.autostart=false` whose startup recovery keeps its Routes on `wake.sock`) never comes here: Caddy sends it to the agent's `wake.sock`, which runs the same wake on the node, proxies the visit, and tells the Hub (`orbit.agent.{node}.power`); after configured inactivity (`ORBIT_HIBERNATION_IDLE_SECONDS`) without interrupting recent visits, the idle sweep returns an authoritative default to sleep even when global `ORBIT_HIBERNATION_CONTAINER_SLEEP` is disabled
+  %%> - a visit to a sleeping Route (including a default kept stopped across a host reboot with `boot.autostart=false` whose startup recovery keeps its Routes on `wake.sock`) never comes here: Caddy sends it to the agent's `wake.sock`, which runs the same wake on the node, proxies the visit, and tells the Hub (`hub.power.{node}`); after configured inactivity (`ORBIT_HIBERNATION_IDLE_SECONDS`) without interrupting recent visits, the idle sweep returns an authoritative default to sleep even when global `ORBIT_HIBERNATION_CONTAINER_SLEEP` is disabled
   %%> - visits that arrive during a wake share it; when a production visit starts a wake that wakes the Instance, the agent counts it once in its node-local site metrics, with a bounded key for the path, the Varnish background refresh marker and the time until held visits are released. Development visits, joining visits, Schedule calendar wakes and this `instance:wake` do not count. The path is never logged or sent to the Hub
   Note over GW: Admit<br/>active · no lifecycle Operation
   %%> Guards:
@@ -31,7 +31,7 @@ sequenceDiagram
     GW--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted
     GW-->>C: 202 Accepted<br/>instance.wake Operation · poll_after_seconds
-    GW->>A: Publish instance.wake order<br/>orbit.agent.{node}.orders · <op>.instance.wake.0 · dev_env
+    GW->>A: Call with the instance.wake order<br/>node.{node}.order · <op>.instance.wake.0 · dev_env
     A->>N: Lock target · restore pages · unfreeze<br/>or boot if stopped · wait for systemd · Routes on wake.sock
     %%> What it does:
     %%> - On macOS the agent replaces the model and annotation address binding with the running VM’s VMPal status address after Conn readiness. If absent, the clone stays unresolved until a shared-network request obtains its address. A failed wake leaves no binding.
@@ -46,14 +46,14 @@ sequenceDiagram
     %%> Not built yet:
     %%> - `ldconfig -X`, and waiting up to 30 s for upstream (`instance.upstream_unready`)
     alt awake
-      A-->>GW: Journaled receipt<br/>resumed or booted · restore
+      A-->>GW: Answer the call<br/>resumed or booted · restore
       Note over GW: Record power: awake<br/>Operation succeeded
       %% not built yet: post-wake Conn session renewal, held session renewals/revokes, and dated session extension
       opt Conn session renewal and extension (not built yet)
         Note over GW: Renew Hub and held sessions<br/>extend dated sessions
       end
     else instance.web_unready or failure
-      A-->>GW: Failed receipt<br/>Routes stay on wake.sock
+      A-->>GW: Answer with the failure<br/>Routes stay on wake.sock
       Note over GW: Operation failed<br/>power stays asleep
     end
     loop poll_after_seconds (2–15 s) until terminal

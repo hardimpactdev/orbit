@@ -23,7 +23,7 @@ sequenceDiagram
     %%> What it does:
     %%> - reads the Route by numeric `id` from SQLite (`404 not_found` when absent or non-numeric) and includes `targets` (`[instance_id]` or `[]`)
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     G-->>C: 200 Route<br/>data
     %%> Result:
     %%> - one Route with its domain, publication, node, target fields, and status

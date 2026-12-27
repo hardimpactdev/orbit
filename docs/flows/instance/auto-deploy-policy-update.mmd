@@ -27,7 +27,7 @@ sequenceDiagram
     %%> What it does:
     %%> - stores the `merge_check` gate (or clears it when `null`) without changing `enabled`
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     D-->>G: Updated Instance
     G-->>C: 200 Instance<br/>data
   else refused

@@ -22,7 +22,7 @@ sequenceDiagram
     %%> What it does:
     %%> - verifies both nodes exist (`404 not_found`) and inserts the `node_access` grant if missing in one transaction
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS action
+    %%> - no node contact, no Operation, no order
     %% deviation: uses node names and returns data without meta wrapper — standard single-record API envelope
     G-->>C: 200 Grant<br/>data
     %%> Result:

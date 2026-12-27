@@ -74,7 +74,7 @@ For these changes the Hub also queues a delivery to the owning thread in the sam
 - An intake with `notify_owner: true`
 - A reassignment to a new owner
 
-After commit, the Hub sends each ready delivery to the node serving the owner's environment. The NATS call `annotation.deliver` carries only the annotation ID, revision, owner environment and thread IDs, and the Instance ID for an Instance owner. The HTTP request finishes without waiting for a reply.
+After commit, the Hub sends each ready delivery to the node serving the owner's environment. The call `annotation.deliver` carries only the annotation ID, revision, owner environment and thread IDs, and the Instance ID for an Instance owner. The HTTP request finishes without waiting for a reply.
 
 A reassignment replaces any pending delivery. Removal cancels it. The Hub ignores replies for an earlier revision or owner. Both a new post and a replay count as success. If the node reports `conn.thread_missing` or `conn.annotation_missing`, delivery fails permanently. Other errors and unanswered calls leave the delivery pending across Hub restarts.
 

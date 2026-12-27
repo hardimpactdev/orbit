@@ -8,14 +8,14 @@ sequenceDiagram
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Hub<br/>orbit-hub
-  participant B as NATS<br/>message bus
+  participant B as orbit-bus<br/>message bus
   participant N as Target node<br/>orbit-agent
-  N-->>B: Put node state<br/>$KV.orbit_node_state.{node}
+  N-->>B: Report the whole node state<br/>hub.state.{node}
   %%> What it carries:
   %%> - the installed packages per Tool Manager (`apt`, `release`, `agent`, and macOS managers `brew`, `brew-cask`, `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, `npm`) with versions, optional display names, and cached update availability
-  B-->>GW: Record node state<br/>KV watch · kept in memory
+  B-->>GW: Pass the report on<br/>kept in memory
   %%> What it does:
-  %%> - the Hub seeds its view from the `orbit_node_state` bucket (no max age) at start and follows it with a KV watch; the last state stays current while the node is online
+  %%> - the newest report replaces the one before and stays current while the node is online; a Hub that starts knows a node's state once the node reported it
   C->>GW: tool:adopt<br/>POST /api/v1/tools/adopt
   %%> Request:
   %%> - `node`, `manager` (`apt` on Linux, or `brew`, `brew-cask`, `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, `npm` on macOS), `package`, and optional `desired_version`, `version_constraint` and `repository`
@@ -38,6 +38,6 @@ sequenceDiagram
     Note over GW: Record ownership<br/>Tool: installed · owned
     %%> Result:
     %%> - creates the Tool or updates the existing one; nothing runs on the node and no Operation starts
-    GW-)B: Publish live event & policy notice<br/>orbit.events.tool.{created,updated} · orbit.agent.{node}.managed.changed
+    GW-)B: Tell the apps and the node<br/>tool.{created,updated} · node.{node}.notice.managed
     GW-->>C: 201 Created<br/>tool · outcome · agent
   end

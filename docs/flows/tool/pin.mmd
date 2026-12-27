@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane D icon=server pill=records tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Hub<br/>orbit-hub
-  participant B as NATS<br/>live events · notices
+  participant B as orbit-bus<br/>notices
   participant D as Database<br/>Hub records
   C->>GW: tool:pin<br/>PATCH /api/v1/tools/{tool}
   %%> Request:
@@ -25,6 +25,6 @@ sequenceDiagram
     GW->>D: Update pinned flag<br/>tools.pinned
     %%> Result:
     %%> - sets or clears `pinned` synchronously without starting an Operation or contacting the node
-    GW-->>B: Publish tool.updated & managed.changed<br/>orbit.events.tool.updated · orbit.agent.{node}.managed.changed
+    GW-->>B: Tell the apps and the node<br/>tool.updated · node.{node}.notice.managed
     GW-->>C: 200 Tool<br/>data
   end

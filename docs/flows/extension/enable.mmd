@@ -33,7 +33,7 @@ sequenceDiagram
       %%> What it does:
       %%> - records the switch row (`ON CONFLICT DO NOTHING`, keeping first `enabled_at`)
       %%> Not included:
-      %%> - no node contact, no Operation, no NATS order
+      %%> - no node contact, no Operation, no order
       D-->>G: Committed
       %% deviation: returns data.name and data.enabled without meta wrapper — standard single-record API envelope
       G-->>C: 200 OK<br/>data.name · data.enabled

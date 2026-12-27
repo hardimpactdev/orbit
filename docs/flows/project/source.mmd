@@ -22,10 +22,10 @@ sequenceDiagram
   alt admitted
     G->>D: Record project.detect Operation
     G-->>C: 202 Accepted<br/>Operation (running)
-    G->>A: Sealed project.source order<br/>orbit.agent.{node}.orders
+    G->>A: Signed project.source order<br/>node.{node}.order
     %%> What it does:
     %%> - fetches the default branch or `commit` through the typed Git client and reads `.env.example`, `composer.json`, `artisan`, `bin/console`, and `package.json`
-    A-->>G: Journaled receipt<br/>branch · head · files
+    A-->>G: Answer the call<br/>branch · head · files
     Note over G: Classify facts & drop file contents
     G->>D: Mark Operation succeeded<br/>result: branch · head · php_version · laravel · detected_type · template
   else refused

@@ -9,9 +9,9 @@ sequenceDiagram
   C->>GW: node:self-enroll<br/>POST /api/v1/nodes/whoami/enroll
   %%> Request:
   %%> - `POST /api/v1/nodes/whoami/enroll` from the node's WireGuard address, with an optional JSON body `{"reenroll": true}`
-  %%> - HTTP only (the answer carries a one-time NATS nkey seed); not an MCP tool
+  %%> - HTTP only (the answer carries the one-time seed of the node's key); not an MCP tool
   %%> What it does:
-  %%> - issues the calling Linux or macOS peer a NATS identity and marks it as running Orbit Agent (`orbit-agent`) in place, without deleting the node, without SSH, and without touching WireGuard, roles, access grants, Conn environments, held sessions, or metrics exporters
+  %%> - issues the calling Linux or macOS peer its own key and marks it as running Orbit Agent (`orbit-agent`) in place, without deleting the node, without SSH, and without touching WireGuard, roles, access grants, Conn environments, held sessions, or metrics exporters
   Note over GW: Identify the peer and claim the node<br/>WireGuard source · node lock
   %%> Requirements:
   %%> - requires a registered WireGuard peer (`403` `peer.identity_unknown`, `peer.origin_forbidden`); a grant is not required (`Scope::Peer`)
@@ -27,22 +27,22 @@ sequenceDiagram
     %%> - no Operation starts; WireGuard, grants, Conn environments, held sessions, roles, and exporters are unchanged
   else Linux or macOS peer admitted
     %% path: admitted
-    Note over GW: Issue a NATS nkey and enable Orbit Agent<br/>SQLite · agent = true · orbit-agent Tool
+    Note over GW: Make the node's key and enable Orbit Agent<br/>SQLite · agent = true · orbit-agent Tool
     %%> What it does:
-    %%> - a node whose `nats_key` is empty, or whose agent has never checked in (`seal_key` and `version` both empty), enrolls freely: a lost seed during setup is issued again
-    %%> - a node whose agent has already connected needs `reenroll: true` from a caller with Hub authority; the previous nkey then stops working
-    %%> - stores only the public half (`nats_key`), clears `seal_key` so the next presence put binds the running agent's seal, sets `agent = 1`, and inserts the core `orbit-agent` Tool if missing
+    %%> - a node whose `node_key` is empty, or whose agent has never checked in (`seal_key` and `version` both empty), enrolls freely: a lost seed during setup is issued again
+    %%> - a node whose agent has already connected needs `reenroll: true` from a caller with Hub authority; the previous key then stops working
+    %%> - stores only the public half (`node_key`), clears `seal_key` so the next state report binds the running agent's seal, sets `agent = 1`, and inserts the core `orbit-agent` Tool if missing
     %%> - keeps the node's name, `host`, `wireguard_ip`, WireGuard public key, `lan_ip`, roles, `node_access` grants, `conn_node_environments` (including `is_primary_agent`), held sessions, and `metrics_exporters`
     %%> - starts no Operation, does not SSH, does not run `node.setup`, and does not change WireGuard or VPN peers
-    opt previous nkey was rotated
+    opt previous key was rotated
       %% path: rotated
-      Note over GW: Drop the old NATS sessions<br/>auth callout · presence
+      Note over GW: Cut off the old key<br/>message bus · presence
       %%> What it does:
-      %%> - forgets in-memory presence and node state, disconnects NATS clients admitted with the old key, and purges the node's state key so only the agent holding the new seed reconnects
+      %%> - forgets in-memory presence and node state, revokes the certificates the old key got, and has the message bus end their connections, so only the agent holding the new seed reconnects
     end
-    GW-->>C: 200 OK<br/>node identity · credentials.nats_seed
+    GW-->>C: 200 OK<br/>node identity · credentials.node_seed
     %%> What you get:
-    %%> - `data.node`, `data.ip`, `data.platform`, `data.agent` (`true`), `data.nats_url` (the effective broker agent URL), `data.subject_prefix`, `data.hub_public_key` (the Hub's ed25519 key the agent pins), and `credentials.nats_seed` (shown this once; starts with `SU`)
+    %%> - `data.node`, `data.ip`, `data.platform`, `data.agent` (`true`), `data.hub_url` (the Hub's private HTTP address), `data.subject_prefix`, `data.hub_public_key` (the Hub's ed25519 key the agent pins), and `credentials.node_seed` (shown this once; starts with `SU`)
     %%> Next:
-    %%> - install the seed as the file `ORBIT_NATS_CREDENTIALS` names (root, mode `0600`), write `agent.env`, and start `orbit-agent`; the first presence put marks the node online so `conn.host_session_issue` can mint held sessions
+    %%> - install the seed as the file `ORBIT_NATS_CREDENTIALS` names (root, mode `0600`), write `agent.env`, and start `orbit-agent`; the agent gets its certificate from the Hub (`node/bus-certificate`), and its first state report completes the check-in so `conn.host_session_issue` can mint held sessions
   end

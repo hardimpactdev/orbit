@@ -41,7 +41,7 @@ sequenceDiagram
       %%> - encrypts `private_key` and optional `webhook_secret` with `APP_KEY` and inserts the App row in a transaction
       %%> - returns `422 github.registration_invalid` if another App was stored concurrently
       %%> Not included:
-      %%> - no node contact, no Operation, no NATS order
+      %%> - no node contact, no Operation, no order
       %% deviation: returns { "data": ... } with Cache-Control: no-store and no meta wrapper — standard single-record API envelope
       G-->>C: 200 Registered App<br/>Cache-Control: no-store
       %%> Result:

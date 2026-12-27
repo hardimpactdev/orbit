@@ -34,7 +34,7 @@ With `follow=true` the response is `application/x-ndjson`: one JSON frame per li
 {"event":"log.ended","data":{"stream":"5f0c…","reason":"source_unavailable"}}
 ```
 
-The first frames carry the newest lines; `first_done: true` marks their end. `dropped` and `skipped` count lines the node left out to keep up. The stream ends when you close the response, or with a `log.ended` frame when the log goes away (`source_unavailable`) or the Hub stops renewing it (`list_unavailable`). [`process:logs`](/api/process/logs) follows a Process's journal the same way.
+The first frames carry the newest lines; `first_done: true` marks their end. `dropped` and `skipped` count lines the node left out to keep up. The stream ends when you close the response, or with a `log.ended` frame (`source_unavailable`) when the log or its node goes away. [`process:logs`](/api/process/logs) follows a Process's journal the same way.
 
 ## Flow
 
@@ -42,8 +42,8 @@ The first frames carry the newest lines; `first_done: true` marks their end. `dr
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`.
-- Bounded snapshot reads (`follow=false`) go over NATS JetStream (`instance.logs` order and journaled receipt), redact stored `.env` values and shared secret patterns, and return `id`, `name`, `lines`, and `logs` without a request ID.
-- Replaced Reverb WebSocket channels and the three viewer-lease endpoints with one streaming HTTP response (`application/x-ndjson`) backed by NATS JetStream `log.streams_apply` orders and `orbit.logs.{node}.{stream}` frames; the open HTTP response is the lease, renewed by the Hub every 15 s. Signed orders are being built.
+- Bounded snapshot reads (`follow=false`) use one `instance.logs` order, redact stored `.env` values and shared secret patterns, and return `id`, `name`, `lines`, and `logs` without a request ID.
+- Replaced Reverb WebSocket channels and the three viewer-lease endpoints with one streaming HTTP response (`application/x-ndjson`) backed by one live log on the message bus. Closing the response ends the log on the node.
 </Accordion>
 
 ## Error codes

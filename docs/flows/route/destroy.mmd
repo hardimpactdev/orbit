@@ -39,10 +39,10 @@ sequenceDiagram
         %% not built yet: private DNS record and catalog removal on VPN node plus 31 s DNS grace wait
         GW->>N: Remove private DNS and wait 31 s<br/>not built yet
       end
-      %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, cfgmgmt, and PHP-FPM pool convergence (FrankenPHP runs inside each Instance container)
-      GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.0 on orbit.agent.{node}.orders
+      %% deviation: one whole-action signed route.caddy_converge order with a journaled result replaces Swamp, Ansible, cfgmgmt, and PHP-FPM pool convergence (FrankenPHP runs inside each Instance container)
+      GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.0 on node.{node}.order
       %%> What it does:
-      %%> - publishes a sealed JetStream order (`route.caddy_converge`, 30 s timeout) omitting `removing` Routes so the domain is withdrawn
+      %%> - calls the node with a signed order (`route.caddy_converge`, 30 s timeout) omitting `removing` Routes so the domain is withdrawn
       A->>N: POST /load<br/>whole configuration on admin.sock
       %%> What it does:
       %%> - loads the node's whole Caddy configuration without this Route through the admin socket, which withdraws the domain
@@ -52,13 +52,13 @@ sequenceDiagram
       end
       alt every step succeeds
         N-->>A: Domain withdrawn
-        A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · ok
+        A-->>GW: Answer the call<br/>journaled · ok
         Note over GW: Delete the Route record<br/>status: succeeded
         %%> Result:
         %%> - deletes the Route record from SQLite and marks `route.destroy` as `succeeded`
       else a step fails
         N--xA: Converge failed
-        A--xGW: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
+        A--xGW: Answer with the failure<br/>or no answer in time
         Note over GW: Record the failure<br/>restore previous Route status
         %%> Result:
         %%> - restores the Route's previous status in SQLite and marks `route.destroy` as `failed`

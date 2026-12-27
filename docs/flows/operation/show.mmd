@@ -20,14 +20,14 @@ sequenceDiagram
   %%> - checks WireGuard peer identity and node access (`403`)
   %%> - parses `{id}` as a UUID; a malformed UUID returns `404` (`not_found`)
   alt allowed
-    %% deviation: reads operation_progress phases reported over NATS instead of operation_steps rows — whole-action orders report phase progress
+    %% deviation: reads operation_progress phases the node reports instead of operation_steps rows — whole-action orders report phase progress
     G->>D: Read the record<br/>operations · operation_progress
     %%> What it does:
     %%> - reads the Operation record and its recorded `progress` phases from SQLite
     %%> Errors:
     %%> - returns `404` (`not_found`) if no Operation has this UUID, or `500` (`internal`) on a database error
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS action
+    %%> - no node contact, no Operation, no order
     alt found
       %% deviation: returns data with progress and poll_after_seconds without meta wrapper — standard single-record API envelope
       G-->>C: 200 Operation<br/>data · progress · poll_after_seconds

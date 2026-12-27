@@ -23,9 +23,9 @@ sequenceDiagram
     %%> Failure:
     %%> - contacts no node and starts no Operation
   else node online
-    GW->>A: Call tool.scan<br/>orbit.agent.{node}.rpc
+    GW->>A: Call tool.scan<br/>node.{node}.rpc
     %%> What it does:
-    %%> - asks the agent with a sealed NATS request; starts no Operation and stores nothing
+    %%> - calls the agent; starts no Operation and stores nothing
     A->>N: Read each manager's state files<br/>dpkg · Composer · Vite+ · Homebrew
     %%> Reads dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, and Homebrew's Cellar and Caskroom. It never runs a package manager and registers nothing.
     alt read succeeds

@@ -27,7 +27,7 @@ curl -X POST  https://hub.example/api/v1/instances/14/auto-deploy/enable
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`.
-- The Hub reads branch heads and checks from GitHub's REST API and starts `instance.deploy` over NATS JetStream.
+- The Hub reads branch heads and checks from GitHub's REST API and starts `instance.deploy`.
 - Returns an optional `warning` field in `data` when no `merge_check` is set.
 </Accordion>
 

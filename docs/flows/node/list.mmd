@@ -42,11 +42,11 @@ sequenceDiagram
       %%> - the node list is empty
     else nodes recorded
       %% path: recorded
-      %% deviation: projects NATS connection liveness (10 s grace) and health from the node's latest state in the orbit_node_state bucket (no max age) instead of Cluster and reboot/image holds
+      %% deviation: projects liveness from the message bus (10 s grace) and health from the node's newest report instead of Cluster and reboot/image holds
       Note over GW: Project recorded state<br/>roles · liveness · health · possibly_outdated
       %%> What it does:
       %%> - includes every assigned role with its recorded status (`pending`, `active`, `removing`, or `failed`)
-      %%> - for agent nodes, computes `agent` (`online`, `offline`, or `not_seen`), `possibly_outdated`, and `health` (`offline`, `drifted`, `unverified`, or `healthy`) from NATS connection liveness (10 s disconnect grace) and the node's latest state (`orbit_node_state` bucket, no max age; stays current while online)
+      %%> - for agent nodes, computes `agent` (`online`, `offline`, or `not_seen`), `possibly_outdated`, and `health` (`offline`, `drifted`, `unverified`, or `healthy`) from the node's connection to the message bus (10 s disconnect grace) and its newest state report (stays current while online)
       %%> - uses the same role and health projection as `node:show`
       %%> - includes the item-by-item drift report for nodes the caller can read with `node:show`
       Note over GW: Include the reported kernel and OS reboot flag
@@ -67,7 +67,7 @@ sequenceDiagram
         %% path: agent-offline
         Note over GW: Keep offline nodes and last state<br/>possibly_outdated: true · agent.since
         %%> Result:
-        %%> - once disconnected past the 10 s NATS grace window, `online` is `false`, `possibly_outdated` is `true`, `agent` is `offline` with `since` set to when the node went offline (persisted across Hub restarts, or `null`), `health` is `offline`, and the last reported `drift`, `kernel`, `time`, `dns`, and `reboot_required` stay visible
+        %%> - once disconnected from the message bus for more than 10 s, `online` is `false`, `possibly_outdated` is `true`, `agent` is `offline` with `since` set to when the node went offline (persisted across Hub restarts, or `null`), `health` is `offline`, and the last reported `drift`, `kernel`, `time`, `dns`, and `reboot_required` stay visible
         %%> - no live probe or reachability check runs
       end
       GW-->>C: 200 Nodes<br/>data[] · meta.next_cursor

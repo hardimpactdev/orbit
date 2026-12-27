@@ -10,23 +10,23 @@ sequenceDiagram
   %% lane M icon=server pill=target tone=purple
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no local CLI validation or --converge flag; convergence runs via node:converge) — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-hub and sealed JetStream role.add order/receipt replace Swamp, Ansible phases, Tool Managers phase, Analytics, Swamp role, PHP pools, Metrics, CI-runner, and run-folder cleanup — whole-action JetStream orders (ADR 0271) and roles.md decisions
+  %% deviation: plain orbit-hub and one signed role.add order replace Swamp, Ansible phases, Tool Managers phase, Analytics, Swamp role, PHP pools, Metrics, CI-runner, and run-folder cleanup — whole-action orders (ADR 0271) and roles.md decisions
   participant GW as Hub<br/>orbit-hub
-  participant B as NATS<br/>message bus
+  participant B as orbit-bus<br/>message bus
   participant N as Target node<br/>orbit-agent
   participant M as Fleet nodes<br/>role participants
   %% path: main
   C->>GW: node:role:add<br/>POST /api/v1/nodes/{node}/roles
   %%> Request:
-  %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`hub`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, `ingress`, or `nats`) and optional per-node `settings` patch
+  %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`hub`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, `ingress`, or `bus`) and optional per-node `settings` patch
   Note over GW: Check recorded state<br/>WireGuard peer · role · settings · lock
   %%> Requirements:
   %%> - checks WireGuard peer identity and node access (`403`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - validates `role`, optional `settings` (including platform guards for `max_concurrent_vms`, `task_instances`, and `task_slots`), and JSON body (`422 validation.failed` with message `The request data is invalid.` and per-field `details`), and confirms the node exists in SQLite (`404 not_found`)
   %%> - refuses changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` in `settings` while `app-dev` is `active`, `pending`, or `removing` (`409 node.role_active`)
-  %%> - refuses protected roles `vpn` and `nats` (`422 validation.failed`, `details.role`: `Role [<role>] is protected from generic mutation.`); both can still be given at `node:add`, and `nats` moves only through dedicated broker adoption and relocation (later work)
+  %%> - refuses protected roles `vpn`, `dns` and `bus` (`422 validation.failed`, `details.role`: `Role [<role>] is protected from generic mutation.`); all three can still be given at `node:add`, and only `node:role:relocate` moves them
   %%> - role work runs only on managed Linux nodes (`422 operation.kind_unavailable` for macOS or iPadOS)
-  %%> - checks singleton ownership (`hub`, `vpn`, `websocket`, `nats` already assigned to another node in any status, not counting a `failed` role on a node that never checked in -> `422 validation.failed`, `details.role`: `Role [<role>] is already assigned to node [<holder>].`), role compatibility (conflicting assigned roles in any status -> `422 validation.failed`), and current role state (`active` -> `409 role.exists`; `pending` or `removing` -> `409 node_role.claim_busy`; `failed` can be retried) before and inside the admission transaction
+  %%> - checks singleton ownership (`hub`, `vpn`, `dns`, `websocket`, `bus` already assigned to another node in any status, not counting a `failed` role on a node that never checked in -> `422 validation.failed`, `details.role`: `Role [<role>] is already assigned to node [<holder>].`), role compatibility (conflicting assigned roles in any status -> `422 validation.failed`), and current role state (`active` -> `409 role.exists`; `pending` or `removing` -> `409 node_role.claim_busy`; `failed` can be retried) before and inside the admission transaction
   %%> - the Hub's role is `hub` in every request and answer, and `gateway` is refused as unknown (`422 validation.failed`): adding `hub` to a node that recorded it as `gateway` renames the record, and is refused (`409 node_role.claim_busy`) while the held name is `pending` or `removing`; a rename that fails, or that a Hub restart interrupts, leaves only the name the node held
   %%> - claims the node lock and verifies no running node lifecycle, role or converge Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.converge`) holds the node (`409 operation.target_busy`)
   %%> - returns `500` (`internal`) on a database error
@@ -39,7 +39,7 @@ sequenceDiagram
     %% path: role-refused
     GW--xC: 422 validation.failed
     %%> When:
-    %%> - `validation.failed` (`The request data is invalid.`, per-field `details`) when the role name is unknown, is protected (`vpn` or `nats`), is a singleton already held by another node, conflicts with an assigned role on the node, `Idempotency-Key` is invalid, or the JSON body is invalid
+    %%> - `validation.failed` (`The request data is invalid.`, per-field `details`) when the role name is unknown, is protected (`vpn`, `dns` or `bus`), is a singleton already held by another node, conflicts with an assigned role on the node, `Idempotency-Key` is invalid, or the JSON body is invalid
   else unknown node
     %% path: node-not-found
     GW--xC: 404 not_found
@@ -61,19 +61,19 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Next:
     %%> - poll `operation:show` after `poll_after_seconds` (starts at `2` s, backs off to `15` s while `running`, `null` once finished)
-    Note over GW: Check node online<br/>15 s presence window
+    Note over GW: Check node online<br/>connected to orbit-bus
     %%> What it does:
-    %%> - requires the node to be online (a presence put within the last 15 seconds)
+    %%> - requires the node to be online (connected to the message bus)
     alt node is offline
       %% path: offline
       Note over GW: Mark role failed<br/>role: failed · status: failed
       %%> On failure:
       %%> - publishes no order, sets the role to `failed`, releases the node lock, and marks `node.role_add` as `failed`
     else node is online
-      GW->>B: Publish role.add order<br/>orbit.agent.{node}.orders
+      GW->>B: Call with the role.add order<br/>node.{node}.order
       %%> What it does:
-      %%> - publishes a sealed JetStream `Order` (`role.add`, 30-minute timeout, carrying non-empty node `settings`) with step-keyed order ID `<operation>.role.add.<role>`
-      B->>N: Pull role.add order
+      %%> - calls the node with a signed order (`role.add`, 30-minute timeout, carrying non-empty node `settings`) with step-keyed order ID `<operation>.role.add.<role>`
+      B->>N: Pass the role.add order on
       Note over N: Install the role<br/>OS check · idempotent steps · digest
       %%> What it does:
       %%> - checks `/etc/os-release` first on every host-mutating role (`role.os_unsupported` if not Ubuntu 26.04 `resolute`) before touching the host
@@ -84,7 +84,7 @@ sequenceDiagram
       %%> - For the first cutover, log possible stream loss and stop the old forwarder before starting the merged unit. Require both listeners and a local services response within 15 seconds before removing the old unit. On failure log the rollback, stop the candidate, restore the previous unit and executable and restart both old services (`instance.host_unavailable`).
       %%> - on Instance hosts, the root agent publishes the bridge owner list at converge and refreshes it on create, destroy, start and stop. Both doors require a matching revision locked by a live Incus subscriber. Reconnection requires fresh inventory. The agent retries failed reads and running Instances awaiting DHCP without waiting for another lifecycle change. The services door requires a matching credential. If any allow list is active, an unknown source or unavailable list gets `403 egress.identity_unavailable` at the internet door. Otherwise public IPv4 remains available. Plain HTTP strips Orbit, proxy authorization and forwarding headers before direct or parent forwarding.
       %%> - routes every role download (packages, release Tools, APT signing keys, runtime archives) through the node's egress proxy when configured
-      %%> - sends JetStream progress acks while running and stops at the first failing step, leaving completed changes in place
+      %%> - reports its progress while running and stops at the first failing step, leaving completed changes in place
       %%> - writes the step plan digest to the role mark after success and journals the result
       %% not built yet: role certificate signing during node:role:add
       opt role needs certificates (being built)
@@ -100,8 +100,8 @@ sequenceDiagram
       end
       alt action succeeds
         %% path: succeeded
-        N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
-        B-->>GW: Deliver receipt
+        N-->>B: Answer the call<br/>journaled result
+        B-->>GW: Pass the answer on
         Note over GW: Record role active<br/>role: active · status: succeeded
         %%> Result:
         %%> - for `websocket`, first configures the Instance listener (`websocket.listener`) and records `registry` in `result`; a failed listener setup marks the role `failed`
@@ -110,8 +110,8 @@ sequenceDiagram
         %%> - releases the node lock and marks `node.role_add` as `succeeded`
       else action fails or times out
         %% path: failed
-        N--xB: Error receipt or timeout
-        B--xGW: Deliver failure
+        N--xB: Error, or no answer in time
+        B--xGW: Pass the failure on
         Note over GW: Mark role failed<br/>role: failed · status: failed
         %%> On failure:
         %%> - sets the role to `failed` in SQLite, releases the node lock, and marks `node.role_add` as `failed`

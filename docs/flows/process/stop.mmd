@@ -34,10 +34,10 @@ sequenceDiagram
     %%> Next:
     %%> - follow the Operation with `operation:show`
     %% deviation: the container's FrankenPHP serves /__orbit/vite from the dev server on its loopback, so a dev-server stop changes no Route
-    %% deviation: whole-action process.stop order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, SSH, cfgmgmt, and Ansible
-    GW->>A: Publish process.stop order<br/>&lt;op&gt;.process.stop.0 on orbit.agent.{node}.orders
+    %% deviation: one whole-action signed process.stop order with a journaled result replaces Swamp, SSH, cfgmgmt, and Ansible
+    GW->>A: Call with the process.stop order<br/>&lt;op&gt;.process.stop.0 on node.{node}.order
     %%> What it does:
-    %%> - checks the node is online and publishes a sealed `process.stop` order on NATS JetStream (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
+    %%> - checks the node is online and calls the node with a signed `process.stop` order (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
     %%> - agent checks its results journal first so a resent order never runs twice
     alt systemd on node
       A->>N: Disable and stop unit<br/>systemctl disable --now
@@ -52,8 +52,8 @@ sequenceDiagram
     A->>N: Read runtime state<br/>systemctl is-active · Docker inspect
     alt stop succeeds
       N-->>A: inactive or exited
-      Note over A: Record in results journal<br/>ack order after receipt stored
-      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      Note over A: Store the result in the journal<br/>before the answer
+      A-->>GW: Answer the call<br/>ok · result
       Note over GW: Record result<br/>desired_state: stopped · succeeded
       %%> Result:
       %%> - sets Process `status` to `active`, `desired_state` to `stopped`, and `runtime_status` to the reported state
@@ -62,7 +62,7 @@ sequenceDiagram
       N--xA: Step failed
       %%> When:
       %%> - container missing (`process.target_unavailable`), unit/container missing (`process.not_found`), unmarked unit/container (`process.name_collision`), or stop fails (`process.stop_failed`)
-      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      A--xGW: Answer with the error<br/>or no answer in time
       Note over GW: Mark Operation failed<br/>Process record unchanged
       %%> Result:
       %%> - Process `status`, `desired_state`, and `runtime_status` stay as they were

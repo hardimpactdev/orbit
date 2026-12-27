@@ -27,7 +27,7 @@ sequenceDiagram
     %%> What it does:
     %%> - removes the step and rewrites the remaining ordered list in one transaction
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     D-->>G: Removed
     %% deviation: returns data without meta wrapper — standard single-record API envelope
     G-->>C: 200 OK<br/>data (removed step)

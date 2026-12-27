@@ -31,7 +31,7 @@ sequenceDiagram
     %%> - stores or clears the supplied `metrics` override even if the Instance is asleep or unreachable
     %%> - preserves omitted settings, including idle sleep, runtime overrides, and deployment settings
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     D-->>G: Updated Instance
     G-->>C: 200 Instance<br/>data with effective boolean metrics
   else refused

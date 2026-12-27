@@ -1,36 +1,28 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/realtime/show.mmd
   %% command: realtime:show
   %% kind: realtime.show
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% deviation: HTTP API caller only (no MCP realtime-show tool wired) — HTTP discovery endpoint
-  %% not built yet: MCP tool realtime-show
   participant C as HTTP<br/>API client
-  %% deviation: plain orbit-hub label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Hub<br/>orbit-hub
   C->>G: realtime:show<br/>GET /api/v1/realtime
-  %%> Request:
-  %%> - `GET /api/v1/realtime`
   Note over G: Check WireGuard peer and access<br/>403 on refusal
   %%> Why:
   %%> - the caller is authenticated by WireGuard peer identity and Hub access
   %%> - an unknown peer, cross-origin browser request, or missing grant is refused with `403`
   alt allowed
-    %% deviation: reads ORBIT_REALTIME_URL, prefix and event types from Hub config instead of Database Reverb/broadcast records — live events run over NATS instead of Reverb
-    Note over G: Read realtime settings<br/>ORBIT_REALTIME_URL · prefix · event types
+    Note over G: Read where the message bus is<br/>and the event types
     %%> What it does:
-    %%> - builds `url` from `ORBIT_REALTIME_URL` (`null` if unset), `subject` as `<prefix>.events.>` (default `orbit.events.>`), and the list of 24 event types (including `tool.created`, `tool.updated`, and `tool.deleted`)
-    %%> - holds no secrets
+    %%> - `endpoints` holds the address of the node with the `bus` role, or the Hub's own when no node holds it, such as `quic://10.6.0.1:4470`
+    %%> - `events` lists the core types and those of the enabled extensions. Types for one Conn profile are in it only for a caller that is bound to one
+    %%> - holds no secrets: `root` is the public Fleet Root CA certificate
     %%> Not included:
-    %%> - no database write, no node contact, no Operation, no NATS order
-    %% deviation: returns data with url, subject and events[] — clients mint a 15-minute grant via POST /api/v1/realtime/auth before connecting
-    G-->>C: 200 Realtime<br/>url · subject · events[]
-    %%> Result:
-    %%> - client calls `POST /api/v1/realtime/auth` for a 15-minute scoped NATS WebSocket grant, connects to `url` with that `token`, and subscribes to `subject`
+    %%> - no database write, no node contact, no Operation, no order
+    G-->>C: 200 Realtime<br/>endpoints · root · subject · auth_endpoint · events[]
+    %%> Next:
+    %%> - the app gets a ticket from `auth_endpoint` (see `realtime/auth`), connects to an endpoint over QUIC, checks the server's certificate against `root`, and subscribes to `subject`
   else refused
     G--xC: Error reply<br/>403 peer.identity_unknown · peer.origin_forbidden · node_access.required
-    %%> Result:
-    %%> - the standard error envelope (`peer.identity_unknown`, `peer.origin_forbidden`, or `node_access.required`)
   end

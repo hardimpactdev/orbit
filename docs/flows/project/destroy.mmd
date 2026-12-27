@@ -27,7 +27,7 @@ sequenceDiagram
     %%> What it does:
     %%> - deletes the Project and, by cascade, its Project processes, Project schedules, setup steps, and development deploy steps in one transaction
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     D-->>G: Deleted
     %% deviation: returns data without meta wrapper — standard single-record API envelope
     G-->>C: 200 Project<br/>data

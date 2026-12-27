@@ -14,7 +14,7 @@ description: "Read a Project's source on an app-dev node and classify its runtim
 - **Execution (`project.detect`)**:
   1. Verifies the Project exists (`404 not_found`) and has a repository (`409 project.repository_required` for `generic` Projects).
   2. Starts a `project.detect` Operation (`input: {"project_id", "commit"}`) and returns HTTP `202 Accepted` (supports `Idempotency-Key`).
-  3. Checks the `app-dev` node is online, mints a read-only GitHub App source token if the Project uses `github_app`, and sends a sealed `project.source` order over NATS JetStream (`orbit.agent.<node>.orders`).
+  3. Checks the `app-dev` node is online, mints a read-only GitHub App source token if the Project uses `github_app`, and sends a signed `project.source` order.
   4. `orbit-agent` fetches the branch (or `commit`) through the typed Git client and reads only the metadata paths (`.env.example`, `composer.json`, `artisan`, `bin/console`, `package.json`).
   5. The Hub classifies the files and writes the non-secret facts into the Operation's `result`: `branch`, `head`, `php_version`, `laravel`, `source_profile_error`, `detected_type`, `type_matches`, and `template` (whether `.env.example` is a regular file). File contents are never stored or returned. Nothing is persisted to the Project record.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.

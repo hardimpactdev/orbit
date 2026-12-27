@@ -31,7 +31,7 @@ sequenceDiagram
       G->>R: tool.update with the approved version and digest<br/>waits while the host is offline or busy
       %%> - the AI Router is the release Tool whose pin is a CLIProxyAPI archive. Its Agent checks the digest, restarts the linked Process, checks its health and puts the old version back on failure
       %%> - `node.maintenance` never changes this Tool (`skipped_core`)
-      R-->>G: Receipt with the active version<br/>any other version is a failure
+      R-->>G: Result with the active version<br/>any other version is a failure
     end
     Note over G,F: 2. CLIs on one Linux machine
     opt a CLI changed or a model is new
@@ -49,7 +49,7 @@ sequenceDiagram
         %%> - the list is made once. A model that becomes available later is not released here: the next rollout starts with its message
         %%> - a new model is sent through its provider's CLI. That also proves the CLI. A changed CLI without a new model sends an approved model of its provider
         %%> - the order keeps its ID, so a restarted Hub gets the journaled answer and sends nothing twice
-        F-->>G: Receipt: answered
+        F-->>G: Result: answered
         %%> - no answer, a refusal or more than 120 seconds: `provider.message_failed`
         %%> - an answer that got lost, or that a lost connection or a timeout leaves open, is a failure too: the message may have gone out, and it is never sent again
         %%> - only the Agent's own answer that nothing was sent (`conn.message_unavailable`, or an Agent without this action), or a machine that is offline before the order, says nothing about the versions. The next machine takes over. When none can send, alert `provider_rollout_no_sender` says why, and the Hub asks again up to an hour apart

@@ -26,7 +26,7 @@ sequenceDiagram
     %%> - builds the App manifest JSON with seven permissions, `redirect_url`, and optional `hook_attributes` when `webhook_url` was set
     %%> - targets `https://github.com/settings/apps/new?state=…` or `https://github.com/organizations/{owner}/settings/apps/new?state=…`
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS order
+    %%> - no node contact, no Operation, no order
     G-->>C: 200 HTML manifest form<br/>no-store · no-referrer
     %%> Result:
     %%> - `Content-Type: text/html; charset=utf-8`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`

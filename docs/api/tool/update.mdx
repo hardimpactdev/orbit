@@ -48,15 +48,15 @@ The core agent Tool accepts either install or update after a failed attempt.
 
 1. The Hub merges the body with the stored intent, validates the result, and holds the node.
 2. It stores the new intent, marks the Tool `updating`, records a `tool.update` Operation, and answers `202 Accepted`. The Operation input holds `tool_id`, `manager`, `package`, `desired_version`, and `repository`.
-3. The Hub checks that the node is online and publishes a `tool.update` order (`orbit.agent.{node}.orders`), with its params sealed to the node's key.
+3. The Hub checks that the node is online and sends a `tool.update` order, signed for that node.
 4. For apt and release Tools, the agent installs the new version as [`tool:install`](/api/tool/install#what-happens) does and answers with a receipt.
 5. On success the Tool becomes `installed` with its `installed_version`. On failure it becomes `failed` with `failed_operation: "update"`. The new intent stays recorded, so the next [`node:converge`](/api/node/converge) tries it again. The order also lists the running Processes that use the Tool (`processes`; a stopped or failed Process, or one on a sleeping or failed Instance, is left out); the agent finds each before it changes anything and cycles and checks them after a change. When one fails and the agent rolls the Tool back (`tool.upgrade_rolled_back`), the previous version runs again, so the Hub puts back the previous intent: the Tool is `installed` at its old version and pin, with `error_code: "tool.upgrade_rolled_back"`.
 
 ### Updating the agent
 
-The agent cannot replace itself while it answers, so the update takes two steps. The agent builds the next version folder and answers with `status: "swapping"` and an `install_id`. On Linux, a transient systemd unit flips `current` to the new version and cycles the agent; on macOS, a one-shot LaunchDaemon verifies the Developer ID Application signature, atomically stages `/opt/orbit-agent/live/bin/orbit-agent` with `current -> live`, and restarts the agent on a fresh PID. The new agent must publish a matching heartbeat within 30 seconds and stay active 5 seconds more; otherwise the swap restores the previous layout (`live` or versioned folder). [The agent Tool](/concepts/tools#the-agent-tool) has the full steps.
+The agent cannot replace itself while it answers, so the update takes two steps. The agent builds the next version folder and answers with `status: "swapping"` and an `install_id`. On Linux, a transient systemd unit flips `current` to the new version and cycles the agent; on macOS, a one-shot LaunchDaemon verifies the Developer ID Application signature, atomically stages `/opt/orbit-agent/live/bin/orbit-agent` with `current -> live`, and restarts the agent on a fresh PID. The new agent must report a matching state within 30 seconds and stay active 5 seconds more; otherwise the swap restores the previous layout (`live` or versioned folder). [The agent Tool](/concepts/tools#the-agent-tool) has the full steps.
 
-The Hub waits up to 80 seconds for the heartbeat that reports this swap. The update succeeds when the heartbeat reports `installed`, the desired runtime version, and the binary digest. When the swap rolls back, the Tool keeps the requested pin and reports the previous running version.
+The Hub waits up to 120 seconds for the state report that names this swap. The update succeeds when it reports `installed`, the desired runtime version, and the binary digest. When the swap rolls back, the Tool keeps the requested pin and reports the previous running version.
 
 When several nodes need to apply their stored pins, [`node:converge`](/api/node/converge#converge-several-nodes) confirms the first node's agent release before sending changes to the other nodes.
 
@@ -67,7 +67,7 @@ When several nodes need to apply their stored pins, [`node:converge`](/api/node/
 <Accordion title="Changes from Orbit">
 - Removed `tool:mode` and `tool:mode:set`. Tool versions, including the agent's, live only in the Hub database, and `tool:update` changes them.
 - The agent is a core Tool on every node. Its version is set here instead of through a fleet rollout.
-- Replaced Swamp and SSH steps with one whole-action `tool.update` order over NATS JetStream; an agent swap is confirmed by the node's heartbeat.
+- Replaced Swamp and SSH steps with one whole-action `tool.update` order; an agent swap is confirmed by the node's state report.
 </Accordion>
 
 ## Error codes
@@ -97,7 +97,7 @@ The Operation fails with the codes of [`tool:install`](/api/tool/install#error-c
 
 | Code | Meaning |
 | --- | --- |
-| `tool.agent_swap_unconfirmed` | The agent's receipt or heartbeat did not confirm the pinned release. Check the node. |
+| `tool.agent_swap_unconfirmed` | The agent's result or state report did not confirm the pinned release. Check the node. |
 | `tool.agent_health_check_failed` | The new agent did not come up; the previous version runs again. |
 | `tool.agent_rollback_failed` | The previous version did not come back either. The node needs a person. |
 | `tool.agent_runtime_drift` | The agent reports an unexpected runtime version or binary digest. |

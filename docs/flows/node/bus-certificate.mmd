@@ -1,0 +1,45 @@
+sequenceDiagram
+  %% command: node:bus-certificate
+  %% kind: node.bus-certificate
+  autonumber
+  %% lane N icon=server pill=caller tone=amber
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane B icon=workflow pill=bus tone=green
+  participant N as Node agent<br/>orbit-agent
+  participant G as Hub<br/>orbit-hub
+  participant D as SQLite<br/>nodes · certificates
+  participant B as orbit-bus<br/>message bus
+  Note over N: Make a new TLS key and sign the request<br/>with the node's own key
+  %%> When:
+  %%> - at the start without a certificate that counts, once the certificate is 12 hours old, after 3 s without the bus, and after 10 s in which the bus answers and the Hub is away
+  N->>G: node:bus-certificate<br/>POST /api/v1/nodes/bus-certificate
+  %%> Request:
+  %%> - HTTP only, over WireGuard; not an MCP tool
+  %%> - `node`, `public_key` (PEM), `issued_at` (Unix seconds) and `signature` (Ed25519 over all three, hexadecimal); unknown fields are refused
+  Note over G: Check peer, address and signature
+  %%> Requirements:
+  %%> - a registered WireGuard peer (`403` `peer.identity_unknown`, `peer.origin_forbidden`); a grant is not required (`Scope::Peer`)
+  %%> - the node exists and has a key, asks from its own WireGuard address when it has one, and signed the request with that key at most 120 s before or after the Hub's time
+  %%> - the address alone proves no node: what runs in an Instance can leave through its host's address
+  alt not the node's own request
+    G--xN: 403 node.certificate_refused
+    %%> - the answer does not say which check failed
+  else malformed body, or a key that cannot be certified
+    G--xN: 422 validation.failed
+  else no certificate can be made, or nobody runs the message bus
+    G--xN: 503 bus.unavailable
+  else certified
+    G->>D: Record the certificate's digest under the node's key
+    %%> Why:
+    %%> - it is recorded before it is handed out, so a new key, a rename or a removal of the node revokes every certificate it got
+    G-->>N: 200 Certificate (Cache-Control: no-store)<br/>certificate · root · endpoints
+    %%> What you get:
+    %%> - `certificate`: PEM under the Fleet Root CA, good for 24 hours
+    %%> - `root`: the Fleet Root CA certificate, PEM
+    %%> - `endpoints`: where the message bus is now, such as `quic://10.6.0.1:4470`
+    Note over N: Keep the answer in a private file
+    %%> - an agent that starts while the Hub is away still connects with it
+    N->>B: Connect with the certificate
+    %%> - after a move of the bus the agent switches in its own process. Its tunnel and its running orders stay
+  end

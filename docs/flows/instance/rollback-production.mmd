@@ -3,7 +3,7 @@ sequenceDiagram
   %% command: instance:rollback
   %% kind: instance.rollback
   %% deviation: HTTP/MCP replaces CLI
-  %% deviation: NATS JetStream whole-action orders (instance.rollback, instance.release_read) and journaled receipts replace Swamp workflows over ssh
+  %% deviation: whole-action signed orders (instance.rollback, instance.release_read) with journaled results replace Swamp workflows over ssh
   %% deviation: wake runs Laravel config:cache when cached config exists, checks PHP extensions (pcov/php_data_bridge), and probes exact HTTP 200
   %% deviation: pre-verification failure runs release_unused to restore live and stop old again; unconditional readback records verified state
   %% not built yet: guest-loopback SQL listeners
@@ -16,7 +16,7 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Hub<br/>orbit-hub
   participant D as Database<br/>Hub records
-  participant N as NATS JetStream<br/>orders · receipts · progress
+  participant N as orbit-bus<br/>orders · results · progress
   participant A as app-prod agent<br/>orbit-agent · Incus
   C->>G: Roll back a production Instance<br/>POST /api/v1/instances/{instance}/rollback
   %%> Request:
@@ -42,10 +42,10 @@ sequenceDiagram
     %%> Returns:
     %%> - HTTP `202 Accepted` with the running `instance.rollback` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
     G->>D: Plan production Processes<br/>only new ones recorded creating
-    G->>N: Publish instance.rollback order<br/>orbit.agent.{node}.orders
+    G->>N: Call with the instance.rollback order<br/>node.{node}.order
     %%> What it does:
     %%> - takes only the Instance's `active` Routes (`deployment.route_unavailable` when none, before the node is asked); `failed`, `pending`, and `removing` Routes are left out
-    %%> - confirms the node is online and publishes one sealed whole-action `instance.rollback` order (`<op>.instance.rollback.0`, 30 min timeout; no build steps; no capacity check; never restores database data; readback uses `<op>.instance.release-read.0`)
+    %%> - confirms the node is online and calls the node with one signed whole-action `instance.rollback` order (`<op>.instance.rollback.0`, 30 min timeout; no build steps; no capacity check; never restores database data; readback uses `<op>.instance.release-read.0`)
     N->>A: Deliver order<br/>journal check · .release/lock
     Note over A: Confirm live and old, then wake old<br/>record check · start old · .env · config:cache · units
     %%> What it does:
@@ -69,22 +69,22 @@ sequenceDiagram
       Note over A: Drain and stop rolled-away live<br/>becomes the new old · second rollback goes forward
       %%> What it does:
       %%> - `retire`: stops the rolled-away live's web server, waits up to 600 s for queued response bytes on port `8080` to clear, and stops it as the new `old`; the final records of its Schedule runs move to the node's queue
-      A-->>N: Publish receipt<br/>commit · artifact · address · phases
+      A-->>N: Answer the call<br/>commit · artifact · address · phases
     else any phase fails before verification
       Note over A: Switch back and stop old again<br/>live keeps serving · old stays retained
       %%> What it does:
       %%> - `release_unused`: restores the previous live if switch started; the woken `old` container keeps serving until Caddy points back, and only then is drained and stopped, so it remains retained and no request fails
-      A--xN: Publish failure receipt<br/>error code
+      A--xN: Answer with the failure<br/>error code
     end
-    A--)N: Progress per phase<br/>orbit.agent.{node}.progress
+    A--)N: Progress per phase<br/>hub.progress.{node}
     %%> When:
     %%> - as each phase starts and ends, while the order runs; the Operation shows the phase in `progress`
     N--)G: Record Operation progress
-    N-->>G: Deliver receipt
-    G->>N: Read live and old back (always)<br/>instance.release_read · orbit.agent.{node}.orders
+    N-->>G: Pass the answer on
+    G->>N: Read live and old back (always)<br/>instance.release_read · node.{node}.order
     N->>A: Verify inventory, live link, upstream, and artifact
-    A-->>N: Publish receipt<br/>live · old · address · artifact
-    N-->>G: Deliver receipt
+    A-->>N: Answer the call<br/>live · old · address · artifact
+    N-->>G: Pass the answer on
     G->>D: Record release state, close Deployment row, and finish Operation<br/>release_live · release_old · Processes
     %%> Result:
     %%> - records the verified `live`, `old`, `container`, `address`, `artifact`, and Process records in one transaction (`deployment.selection_unconfirmed` if readback fails): when `old` serves, planned Processes become `active` with their new specs and removed Project processes are deleted; when the previous live still serves, existing Process records stay as they were and only new `creating` rows inserted for this rollback are deleted

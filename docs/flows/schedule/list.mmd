@@ -24,7 +24,7 @@ sequenceDiagram
     %%> - lists Schedules filtered by optional `target_id`, ordered by `name`, then `id`
     %%> - omits `command` from every list item
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     D-->>G: Schedule rows
     G-->>C: 200 OK<br/>data[] · meta.next_cursor
   else refused

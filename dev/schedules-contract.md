@@ -1,6 +1,6 @@
 # Schedule transport
 
-The Hub sends sealed Schedule mutation orders to `<prefix>.agent.<node>.orders`. The agent journals the result and publishes a receipt. The order parser validates known fields and accepts additive fields.
+The Hub sends signed Schedule mutation orders. The agent journals the result and answers with it. The order parser validates known fields and accepts additive fields.
 
 ## Shared values
 
@@ -31,7 +31,7 @@ The agent fixes the run account (`www-data`, home `/var/www`, `/bin/bash` as a l
 
 ## Logs
 
-`schedule.logs` uses Core NATS request/reply on `<prefix>.agent.<node>.rpc`. The sealed request carries the Instance, Schedule, line limit, and redaction values. The agent reads through the Incus exec socket and redacts the output before replying. The Hub also redacts the response. A reply contains `unit`, `output`, and `truncated`. Entries are newest first, at most 1,000 entries and 1 MiB.
+`schedule.logs` is a call over the message bus. It carries the Instance, Schedule, line limit, and redaction values. The agent reads through the Incus exec socket and redacts the output before replying. The Hub also redacts the response. A reply contains `unit`, `output`, and `truncated`. Entries are newest first, at most 1,000 entries and 1 MiB.
 
 ## Hook in `instance.create`
 

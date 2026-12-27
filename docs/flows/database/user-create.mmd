@@ -16,7 +16,7 @@ sequenceDiagram
     G-->>C: Error with the reason
   else Request is accepted
     G-->>C: 202 Accepted · Operation ID
-    G->>A: Sealed database_user.create order
+    G->>A: Signed database_user.create order
     A->>D: Create or update the login and apply scoped grants
     A->>D: Verify login
     opt MySQL rotation fails

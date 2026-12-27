@@ -97,7 +97,7 @@ const LANES = `sequenceDiagram
   %% lane N tone=green
   %% lane G tone=blue
   participant A as Agent
-  participant N as NATS
+  participant N as orbit-bus
   participant G as Hub
 `;
 
@@ -121,14 +121,14 @@ test('every supported arrow draws one step', () => {
 
 test('an async arrow has an open head and keeps its number', () => {
   const { svg } = render(`${LANES}  N->>A: Deliver order
-  A--)N: Progress per phase<br/>orbit.agent.{node}.progress
+  A--)N: Progress per phase<br/>hub.progress.{node}
   N--)G: Record Operation progress
   A-->>N: Publish receipt
 `);
   assert.equal(count(svg, '<g class="step"'), 4);
   assert.equal(count(svg, 'class="open"'), 2);
   assert.ok(svg.includes('>Progress per phase</text>'));
-  assert.ok(svg.includes('>orbit.agent.{node}.progress</text>'));
+  assert.ok(svg.includes('>hub.progress.{node}</text>'));
   // The receipt is step 4: the two progress steps before it were counted.
   assert.match(svg, /class="num"[^>]*>4<\/text>/);
 });

@@ -21,7 +21,7 @@ sequenceDiagram
     %%> What it does:
     %%> - reads the Tool (`404 not_found`) and the IDs of the Processes that run it
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS order
+    %%> - no node contact, no Operation, no order
     G-->>C: 200 Tool<br/>Tool fields · processes
   else refused
     G--xC: Error reply<br/>403 · 404 · 422 · 500

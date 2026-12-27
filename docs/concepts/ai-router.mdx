@@ -42,29 +42,29 @@ Search also includes models outside the curated families, such as Hydrogen, Argo
 
 ### Catalog updates
 
-The Hub publishes a NATS update when the catalog changes. Authorized NATS consumers watch the `catalog` key in `orbit_ai_router_snapshot` with history to receive the latest catalog on reconnect followed by changes. Each value matches the GET response’s `catalog` object. Use its revision to recognize updates already seen. The released versions are not part of this value. An unchanged collection, a repeated pin or release, and a release under a pin keep the same revision. A failed refresh leaves the last good snapshot in place. The catalog, updates and related diagnostics exclude account data and credentials.
+When the catalog changes, the Hub hands it to every Conn Server through the Server's node. A Conn Server that becomes reachable later gets the newest one then. What it gets matches the GET response’s `catalog` object. Use its revision to recognize a catalog already seen. The released versions are not part of it. An unchanged collection, a repeated pin or release, and a release under a pin keep the same revision. A failed refresh leaves the last good snapshot in place. The catalog and related diagnostics exclude account data and credentials.
 
 ## Switch vs. setup and teardown
 
 Like every Orbit extension, AI Router separates its runtime switch from its configuration:
 
 1. **Enable the switch:** Call [`extension:enable`](/api/extension/enable) for `ai-router`. While the switch is off, every `ai-router:*` HTTP route returns `409 extension.disabled` and its MCP tools are omitted from `tools/list`.
-2. **Configure with `ai-router:setup`:** Call [`ai-router:setup`](/api/ai-router/setup) (`POST /api/v1/ai-router`) with the CLIProxyAPI base URL and management key. The Hub stores the credentials encrypted in `ai_router_setups`, gives each node that runs Instances [its own client key](#one-router-key-per-node), ensures the NATS KV bucket `orbit_ai_router_snapshot` exists, and signals the in-process collector to collect immediately.
+2. **Configure with `ai-router:setup`:** Call [`ai-router:setup`](/api/ai-router/setup) (`POST /api/v1/ai-router`) with the CLIProxyAPI base URL and management key. The Hub stores the credentials encrypted in `ai_router_setups`, gives each node that runs Instances [its own client key](#one-router-key-per-node), and signals the in-process collector to collect immediately.
 3. **Disable without losing data:** Calling [`extension:disable`](/api/extension/disable) stops the collector and removes the node forwarder configuration, while keeping `ai_router_setups` intact. `APP_KEY` rotation continues to re-encrypt stored CLIProxyAPI credentials while the extension is off.
-4. **Teardown with `ai-router:destroy`:** Call [`ai-router:destroy`](/api/ai-router/destroy) (`DELETE /api/v1/ai-router`) to delete the setup record and the nodes' router keys, stop the collector, and remove the `orbit_ai_router_snapshot` KV bucket with its pins and released versions.
+4. **Teardown with `ai-router:destroy`:** Call [`ai-router:destroy`](/api/ai-router/destroy) (`DELETE /api/v1/ai-router`) to delete the setup record and the nodes' router keys, stop the collector, and remove the stored snapshot with its pins and released versions.
 
-## In-process collector and NATS KV snapshot
+## In-process collector and stored snapshot
 
 When `ai-router` is enabled and configured, the Hub runs the CLIProxyAPI collector in-process inside `crates/ext-ai-router`:
 
-- **Collection:** Fetches provider accounts, quota, and models from CLIProxyAPI, normalizes model aliases, and writes a typed snapshot to the Hub-owned NATS KV bucket `orbit_ai_router_snapshot`. Each collection also reads `/v8/management/routing/model-definitions/<channel>` once per provider, never once per account, for effort levels and context size. If any of these reads fails, the collection fails and the last good snapshot and revision stay in place.
+- **Collection:** Fetches provider accounts, quota, and models from CLIProxyAPI, normalizes model aliases, and stores a typed snapshot in the Hub's database (`ai_router_documents`). Each collection also reads `/v8/management/routing/model-definitions/<channel>` once per provider, never once per account, for effort levels and context size. If any of these reads fails, the collection fails and the last good snapshot and revision stay in place.
 - **On-demand refresh:** Setup and account-switch calls signal the collector immediately over an in-process notification channel (`tokio::sync::Notify`) so snapshots update without waiting for the next cadence interval.
 - **Clean shutdown:** Disabling or destroying the extension, or stopping the Hub, cancels the collector loop cleanly.
-- **No secrets in snapshots:** CLIProxyAPI management keys, client keys, and account tokens are never written to NATS KV, HTTP responses, or Activity records.
+- **No secrets in snapshots:** CLIProxyAPI management keys, client keys, and account tokens are never written to the snapshot, HTTP responses, or Activity records.
 
 ## Reading status, providers, models, and switching accounts
 
-All read endpoints read the typed snapshot from `orbit_ai_router_snapshot` without contacting CLIProxyAPI on the request path:
+All read endpoints read the stored snapshot without contacting CLIProxyAPI on the request path:
 
 | Endpoint | MCP tool | Purpose |
 | --- | --- | --- |
@@ -91,7 +91,7 @@ Each `app-dev` node, and each Mac that runs task VMs, serves model requests on t
 
 ### One router key per node
 
-The Hub creates one CLIProxyAPI client key for each node that runs Instances, through CLIProxyAPI's management API. It stores the key encrypted and sends it to that node only, sealed to the node's own key. The node keeps it in memory. The key never enters a container, a log, an error message or an API response.
+The Hub creates one CLIProxyAPI client key for each node that runs Instances, through CLIProxyAPI's management API. It stores the key encrypted and sends it to that node only. The node keeps it in memory. The key never enters a container, a log, an error message or an API response.
 
 Removing a node, or deleting its key in CLIProxyAPI, stops that node and no other. If CLIProxyAPI does not answer while you remove a node, the removal still succeeds, and the Hub deletes the key when the router is back, even if you disabled `ai-router` meanwhile. While `ai-router` is enabled, the Hub also checks every five minutes for a node key that is missing from the router and puts it back. Node keys start with `orbit-node-`.
 
@@ -103,7 +103,7 @@ A node calls the router itself, so it must be able to resolve and reach the `cli
 
 Each node keeps the active credentials of its own Instances in memory and checks every request against them. The Hub sends each new, replaced or revoked credential to the node at once, and the complete list when the node connects.
 
-- Running Instances keep their models while the Hub or the message broker is away.
+- Running Instances keep their models while the Hub or the message bus is away.
 - A new Instance gets its first credential when the Hub is back.
 - A destroyed Instance is refused as soon as its node starts the destroy, even if the Hub is away. If the destroy fails, the Instance stays refused until the node's agent restarts.
 - An agent that restarts while the Hub is away answers `503` until the Hub is back.

@@ -39,9 +39,9 @@ sequenceDiagram
   else new domain (with optional branch)
     Note over GW: Start route.update<br/>record branch when provided
     GW-->>C: 202 Accepted<br/>route.update Operation · poll_after_seconds
-    GW->>A: route.caddy_converge order<br/>orbit.agent.{node}.orders · <op>.route.caddy-converge.0
+    GW->>A: route.caddy_converge order<br/>node.{node}.order · <op>.route.caddy-converge.0
     A->>N: Validate and swap Caddy's configuration
-    A-->>GW: Journaled receipt<br/>orbit.agent.{node}.receipts
+    A-->>GW: Answer the call<br/>journaled result
     alt rendered
       Note over GW: Route and Instance keep the new domain<br/>Operation succeeded
     else failed

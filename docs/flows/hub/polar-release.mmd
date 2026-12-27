@@ -37,7 +37,7 @@ sequenceDiagram
             alt nick offline, outdated, or busy (fleet update or another Polar phase)
               Note over G: Release any claim and back off (30 s..15 m)<br/>Unrelated fleet work and mini signing proceed unimpeded
             else nick ready and claimed
-              G->>N: Sealed PolarOrder::Prepare (123 m 30 s budget)<br/>Step <operation>.macos.polar-release.prepare-<n> · release_id, source_commit, ci_run_id, ci_run_attempt
+              G->>N: Signed PolarOrder::Prepare (123 m 30 s budget)<br/>Step <operation>.macos.polar-release.prepare-<n> · release_id, source_commit, ci_run_id, ci_run_attempt
               Note over N: Verify physical host nick and active primary_user Aqua session<br/>Allocate build > max(Polar, 144, ledger) · build unsigned Conn.app in disposable nick-vm clone · delete clone · verify bundle + assemble evidence.json · retain privately on nick
               N-->>G: Typed PolarReceipt::Prepared or coded ActionError
               Note over G: Drop MacosSigning:nick and Node:nick immediately before backoff or next phase
@@ -65,7 +65,7 @@ sequenceDiagram
           alt nick offline, outdated, or busy
             Note over G: Release any claim and back off (30 s..15 m)<br/>mini signing and Linux fleet rollouts proceed unimpeded
           else nick ready and claimed
-            G->>N: Sealed PolarOrder::Deliver (18 m 30 s budget)<br/>Step <operation>.macos.polar-release.deliver-<n> · CI fields + build_number + unsigned_sha256 + evidence_sha256
+            G->>N: Signed PolarOrder::Deliver (18 m 30 s budget)<br/>Step <operation>.macos.polar-release.deliver-<n> · CI fields + build_number + unsigned_sha256 + evidence_sha256
             Note over N: Revalidate retained artifact and evidence SHA-256 against Polar worker ledger<br/>Completed -> replay installed or already_installed as already_installed with signed_sha256 · replay skipped_equal without signed_sha256 · reject inconsistent records with polar.deliver_failed<br/>InProgress -> read-only Polar status or fail closed polar.deliver_failed · NotStarted -> embedded ios_release.py (Conn-Release.xcent, strictly newer build, app_launched: false)
             N-->>G: Typed PolarReceipt::Delivered or coded ActionError
             Note over G: Drop MacosSigning:nick and Node:nick immediately before backoff or settlement

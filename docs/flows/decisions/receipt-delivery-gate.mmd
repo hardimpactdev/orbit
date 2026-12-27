@@ -12,7 +12,7 @@ sequenceDiagram
   participant Agent as Node agent<br/>orbit-agent
   participant GW as Hub<br/>orbit-gateway
   participant GH as GitHub<br/>App token · merge queue
-  %% deviation: JSON receipts in .git/orbit/receipts/ read by orbit-agent at turn_finished and relayed over NATS replace agent HTTP callbacks (task-instance:handoff, task-instance:pull-request) — ADR 0278 container trust boundary
+  %% deviation: JSON receipts in .git/orbit/receipts/ read by orbit-agent at turn_finished and relayed with the chat report replace agent HTTP callbacks (task-instance:handoff, task-instance:pull-request) — ADR 0278 container trust boundary
   Note over TI: Implementer ends turn<br/>writes delivery receipt
   %%> What it does:
   %%> - writes a JSON delivery receipt into `.git/orbit/receipts/<turn>.json` using the receipt skill and `orbit-receipt` helper installed outside the repository
@@ -21,13 +21,13 @@ sequenceDiagram
   Agent->>TI: Read delivery receipt<br/>on turn_finished
   %%> What it does:
   %%> - reads the implementer's receipt file from the task instance when the Conn Server emits `turn_finished`
-  %%> - attaches the receipt payload to the NATS observation; the task instance holds no Hub credential
-  Agent->>GW: Relay observation + receipt<br/>over NATS
+  %%> - attaches the receipt payload to the chat report; the task instance holds no Hub credential
+  Agent->>GW: Report the chat with the receipt<br/>hub.chat.{node}
   Note over GW: Validate & store receipt<br/>task_handoffs
   %%> What it does:
   %%> - validates the delivery receipt against the typed schema and stores it in `task_handoffs`
   %%> - missing or invalid receipt triggers one nudge in the same thread; a second miss marks the task `needs_attention`
-  GW->>Agent: Order tasks.check<br/>NATS JetStream
+  GW->>Agent: Order tasks.check<br/>node.{node}.order
   %%> What it does:
   %%> - starts the Hub-internal `tasks.check` Operation on the candidate commit; Orbit never trusts an agent's self-reported check alone
   Agent-->>GW: Check receipt<br/>passed or failed
@@ -43,7 +43,7 @@ sequenceDiagram
     %%> What it does:
     %%> - writes a JSON review receipt into `.git/orbit/receipts/<turn>.json` with verdict (`approved` or `changes_requested`), exact reviewed commit SHA, blocking findings by category, and PR title and body
     Agent->>TI: Read review receipt<br/>on turn_finished
-    Agent->>GW: Relay observation + receipt<br/>over NATS
+    Agent->>GW: Report the chat with the receipt<br/>hub.chat.{node}
     Note over GW: Validate & store receipt<br/>task_handoffs
     alt changes_requested
       Note over GW: Return blocking findings<br/>to implementer agent

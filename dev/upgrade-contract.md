@@ -153,7 +153,7 @@ otherwise, `process.not_found` when there is none).
 Failures keep the systemd codes: `process.start_failed`, `process.stop_failed`, `process.restart_failed`,
 `process.remove_failed`, `process.logs_failed`; the detail is the `docker.*` code only.
 
-A live stream of a docker Process is one `log.streams_apply` entry with a `docker` source:
+The Hub opens the live log of a docker Process with a `docker` source:
 
 ```json
 {"id": "<32 hex>", "lines": 100, "source": {"type": "docker", "process_id": 7, "name": "redis"}}
@@ -213,7 +213,7 @@ A throwaway Ubuntu 26.04 Incus container on Beast (`mvrbr0`) ran `nats-server -j
    id, a later `StartedAt`. The key is still there.
 3. `process.logs` with `lines: 4`: four redis lines, newest first, each with Docker's timestamp. Process 9:
    `process.not_found`.
-4. `log.streams_apply` with a `docker` source and `lines: 3`: the three newest lines, then a `DB saved on disk` line, the
+4. A live log with a `docker` source and `lines: 3`: the three newest lines, then a `DB saved on disk` line, the
    shutdown lines of a `process.restart`, the new run's start lines (none twice), and another save.
 5. `process.update` to an image that runs 2 s and exits, `restart_policy: always`, so Docker keeps restarting it:
    `process.upgrade_rolled_back: orbit-process-7-redis stopped or restarted within 5 s` after 14 s; the previous

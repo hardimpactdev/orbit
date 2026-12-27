@@ -85,7 +85,7 @@ Mailpit has no per-node settings. The fleet runs one, on the node with the [`mai
 <Accordion title="Changes from Orbit">
 - `node:update` also takes the WireGuard key that `node:wireguard-key` set; `node:settings` folds in here with per-node role `settings` (`caddy_http_port`, `caddy_https_port`, `instance_project`, `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`) and the `409 node.role_active` guard for `app-dev` project/pool/dataset changes.
 - Dropped with their features: `reboot_hold`, `primary_agent`, `apps`, `nested_fleet`, `instance_host` and `ci`.
-- A node whose agent has connected keeps its name, since the agent connects to NATS under it.
+- A node whose agent has connected keeps its name, since the agent connects to the message bus under it.
 </Accordion>
 
 ## Error codes

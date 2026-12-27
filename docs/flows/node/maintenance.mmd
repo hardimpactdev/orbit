@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Hub<br/>orbit-hub
-  participant B as NATS<br/>Orders and requests
+  participant B as orbit-bus<br/>orders and calls
   participant N as Managed node<br/>orbit-agent
   C->>G: node-maintenance-run<br/>POST /api/v1/nodes/{node}/maintenance/run
   Note over G: Check WireGuard identity and node access

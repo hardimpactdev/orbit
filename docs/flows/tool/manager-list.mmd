@@ -23,16 +23,16 @@ sequenceDiagram
     %%> Failure:
     %%> - contacts no node and starts no Operation
   else node online
-    GW->>A: Publish tool.manager_list order<br/>orbit.agent.{node}.orders
+    GW->>A: Call with the tool.manager_list order<br/>node.{node}.order
     %%> What it does:
     %%> - asks the agent directly; starts no Operation
     A->>N: Find each manager's folder<br/>apt · composer · vp · brew · release
     %%> A manager is `active` when its folder is on the node and `uninstalled` otherwise; `writes` says whether Orbit installs its packages.
     alt read succeeds
-      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      A-->>GW: Answer the call<br/>ok · result
       GW-->>C: 200 managers<br/>managers · node
     else agent error or timeout
-      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      A--xGW: Answer with the error<br/>or no answer in time
       GW--xC: 502 tool.manager_list_failed<br/>agent error or timeout
     end
   end

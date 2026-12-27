@@ -12,7 +12,7 @@ sequenceDiagram
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane; Swamp lane dropped because apps folder, reboot_hold, primary_agent, nested_fleet, instance_host, and ci were dropped with their features. The Target Node lane is used only by a dns_server_override change, which re-converges that one node's WireGuard peer.
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Hub<br/>orbit-hub
-  participant B as NATS<br/>message bus
+  participant B as orbit-bus<br/>message bus
   participant N as Target node<br/>orbit-agent
   participant R as Cluster Router<br/>orbit-agent · Caddy
   participant V as VPN hub<br/>WireGuard peers
@@ -87,20 +87,20 @@ sequenceDiagram
     end
     opt dns_server_override changed
       %% path: resolver
-      GW->>B: Publish node.wireguard_converge order<br/>orbit.agent.{node}.orders
-      B->>N: Pull node.wireguard_converge order
+      GW->>B: Call with the node.wireguard_converge order<br/>node.{node}.order
+      B->>N: Pass the node.wireguard_converge order on
       %%> What it does:
       %%> - sends only this node its full WireGuard peer input, as an explicit VPN converge does; its split DNS names the override, or the active `dns` node's WireGuard address after `null`
       %%> - the fleet's shared peer policy and its digest, the hub's peer list and every other peer stay as they are; the hub hears only of a public key the node reported anew
       %%> - a `lan_ip` resolver carries a check: the node resolves the `dns` node's name `<dns node>.<vpn domain>` at the new resolver on its WireGuard link, and a public name off the link
-      N-->>B: Publish receipt<br/>public key · dns.checked
-      B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
+      N-->>B: Answer the call<br/>public key · dns.checked
+      B-->>GW: Pass the answer on
       %%> - the send, the proof and any rollback run in a Hub task of their own: a caller that disconnects, or a request the route's 120 s limit ends, never leaves an unproven resolver stored
       alt lan_ip resolver unproven
         %% path: resolver-unreachable
         GW->>B: Restore the previous resolver<br/>node.wireguard_converge
         %%> What it does:
-        %%> - a `lan_ip` resolver is unproven when the node's check fails, the node does not apply it, or no receipt arrives within 60 s
+        %%> - a `lan_ip` resolver is unproven when the node's check fails, the node does not apply it, or no answer arrives within 60 s
         %%> - writes the previous `dns_server_override` back at once, unless a later change already replaced it, so no later converge resends the unproven resolver
         %%> - sends the node its previous peer input after the order already in flight finishes: that order holds the node's peer claim, so the restore always comes after it and split DNS never stays on a resolver that does not answer
         GW--xC: 502 node.dns_server_override_unreachable

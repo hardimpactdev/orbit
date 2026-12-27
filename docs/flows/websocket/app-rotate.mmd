@@ -4,17 +4,17 @@ sequenceDiagram
   autonumber
   participant C as Caller
   participant G as Hub
-  participant K as App registry
   participant A as Node agent
   participant R as Reverb
   C->>G: POST /api/v1/websocket-apps/{app}/rotate
   alt Request admitted
     Note over G: Store a new key and secret and update attached Instance environment
     G-->>C: 202 Accepted · Operation
-    G->>K: Publish the sealed app
+    G-->>A: Notice that the apps changed<br/>node.{node}.notice.websocket-apps
+    A->>G: Ask for all apps<br/>hub.websocket-apps.{node}
+    G-->>A: Every app with its key and secret
     G->>A: Roll out credentials to awake attached Instances
     Note over G,A: Asleep, inactive, or offline development Instances are skipped
-    K-->>A: Live update
     A->>R: Atomically replace apps.json
     R->>R: Load the updated file
     C->>G: GET /api/v1/operations/{id}

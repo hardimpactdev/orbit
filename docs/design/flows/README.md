@@ -2,6 +2,8 @@
 
 Internal design pages for Nick's review. They are not in the docs navigation.
 
+> **Written before `orbit-bus`.** These pages show the design as it was decided on 2026-12-07, with NATS as the message bus. Orders now travel as signed calls over Orbit's own bus, and nothing is stored in between: see [the charter](../architecture-charter.md) and [the operation chart](../../flows/architecture/operation.mmd). The steps inside each action still hold.
+
 Each page copies Orbit's own chart for the flow and keeps its steps, order and checks. Swamp, ssh and Ansible become agent
 orders over NATS. Every other change is marked `deviation:` with its reason. Each page also lists review notes (mistakes or
 gaps in Orbit's chart), the decided questions, and how Omega's built code compares.
@@ -40,7 +42,7 @@ gateway-rust already sends (branch `feat/gateway-rust-migration`). **(new)** mar
    says a step must stay separate. `AGENTS.md` stays as it is.
 
 > **Superseded on implementation mechanics by [../architecture-charter.md](../architecture-charter.md) (2026-12-08).**
-> Preserve the operations and HTTP/MCP contracts documented in these flow pages, but implement them natively per the Architectural Charter (Docker via `bollard`, Dockerized Reverb on NATS KV, container-side `/__orbit/vite`, pure netlink nftables + Rust `orbit-proxy`, NATS KV + Request/Reply Hub core, Caddy `admin.sock` JSON API + local `wake.sock` + Fleet Root CA, typed `incus`/`git` clients).
+> Preserve the operations and HTTP/MCP contracts documented in these flow pages, but implement them natively per the Architectural Charter (Docker via `bollard`, Dockerized Reverb, container-side `/__orbit/vite`, pure netlink nftables + Rust `orbit-proxy`, `orbit-bus`, Caddy `admin.sock` JSON API + local `wake.sock` + Fleet Root CA, typed `incus`/`git` clients).
 
 ## Per-flow decisions
 
@@ -78,10 +80,9 @@ Original 2026-12-07 scope notes (operations & user-facing features to include pe
   deploys, and production attachments) in release containers; see [production.md](production.md#built-code-compared) for
   remaining differences (preparation stops rather than freezing into swap; parallel capacity reservations and Schedules
   handover are not built).
-- Built: per-node X25519 order sealing (`Order::sealed`) and NATS auth callout (per-node nkeys, 1-hour scoped JWTs), so
-  no credentials travel in plain text on NATS.
-- Built: `node.converge` with digest comparison against JetStream KV node state, parallel per-node dispatch, and startup
+- Built: orders signed by the Hub for one node, on a bus that keeps nothing and lets in only certified nodes.
+- Built: `node.converge` with digest comparison against the state each node reports, parallel per-node dispatch, and startup
   resume from the Operation's plan step. The agent converges each selected role within the node action.
-- Built: JetStream orders, per-send message IDs, receipts, the agent's results journal, phase progress on
-  `<prefix>.agent.<node>.progress`, and startup resume for five durable Operation kinds.
-- Built: the Hub publishes sealed websocket app changes to JetStream KV. The agent fetches a snapshot on startup and reconnect and writes live updates to Reverb's mounted registry file.
+- Built: signed orders with stable IDs, the agent's results journal, phase progress, and startup resume for the durable
+  Operation kinds.
+- Built: the Hub tells websocket nodes when an app changed. The agent asks for all apps and writes them to Reverb's mounted registry file.

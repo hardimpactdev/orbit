@@ -55,7 +55,7 @@ An extension declares its encrypted columns through `Extension::encrypted_tables
 Every extension implements the unified `Extension` trait and talks to core through a typed `Host` interface:
 
 - **Trait hooks:** extensions declare schema `migrations()`, `Refusal.details`, enable checks, disable hooks, extension-owned `Project` settings with a `destroying_project` cleanup hook, and `encrypted_tables()` / `rotate_keys()`.
-- **Typed `Host`:** provides typed access to the Hub database, NATS, nodes, Projects, Instances, Processes, Routes, Operations, Locks, WireGuard `Caller` identity, and post-commit live event publishing (`publish_live` through the realtime outbox).
+- **Typed `Host`:** provides typed access to the Hub database, the message bus, nodes, Projects, Instances, Processes, Routes, Operations, Locks, WireGuard `Caller` identity, and post-commit live events (`publish_live` through the realtime outbox).
 - **Workloads as Docker Processes:** extension workloads run as managed Docker [Processes](/concepts/processes), never as core node roles. The Hub boundary test fails the build if core node roles list extension workload names.
 
 ## The Hub is the only gate

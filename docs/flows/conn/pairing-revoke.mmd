@@ -13,8 +13,8 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   %% deviation: plain orbit-hub and Conn Server naming instead of Laravel API and upstream server — plain Orbit naming
   participant GW as Hub<br/>orbit-hub
-  %% deviation: NATS JetStream whole-action orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace Swamp runs, vault copies, mktemp private directories, WebSocket RPC, and curl on serve — whole-action JetStream orders (ADR 0271)
-  participant B as NATS JetStream<br/>orders · receipts
+  %% deviation: whole-action signed orders with journaled results replace Swamp runs, vault copies, mktemp private directories, WebSocket RPC, and curl on serve — whole-action orders (ADR 0271)
+  participant B as orbit-bus<br/>orders · results
   participant A as Node agent<br/>orbit-agent
   participant S as Conn Server<br/>host or Instance container
   %% not built yet: explicit POST /api/v1/conn/environments/{environment}/pairings/revoke caller with optional node_id and pairing_id
@@ -39,10 +39,10 @@ sequenceDiagram
   %%> What it does:
   %%> - captures each selected pairing's ID, exact client label, held subject (`orbit-held-session`), issue window when non-held, and any unused link ID
   %%> - withdraws any open held pairing immediately (`session` cleared, `withdrawn_at` set) so `conn:environment:session` stops serving it at once; if its hold still runs, records that
-  GW->>B: Publish sealed order conn.pairing_revoke<br/>orbit.agent.{node}.orders
+  GW->>B: Call with the signed order conn.pairing_revoke<br/>node.{node}.order
   %%> Inputs:
   %%> - the Conn Server target, captured client labels, expected subject `orbit-held-session`, and unused link IDs; never a bearer secret in plain text
-  B->>A: Pull order<br/>durable consumer node-{node}
+  B->>A: Pass the order on
   GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
   A->>S: Read session inventory
   %%> How:
@@ -61,8 +61,8 @@ sequenceDiagram
     S-->>A: Sessions and links revoked
     %%> Returns:
     %%> - each session and link confirmed revoked or absent
-    A-->>B: Publish journaled receipt<br/>orbit.agent.{node}.receipts · revoked
-    B-->>GW: Deliver receipt
+    A-->>B: Answer the call<br/>journaled result · revoked
+    B-->>GW: Pass the answer on
     Note over GW: Mark pairings revoked<br/>revoked_at · status: succeeded
     %%> Result:
     %%> - sets `revoked_at` on the pairing row and clears stored links
@@ -73,8 +73,8 @@ sequenceDiagram
     S--xA: Error or no answer
     %%> When:
     %%> - the Conn Server refuses the request, cannot be reached, or answers with invalid data
-    A--xB: Failure receipt<br/>orbit.agent.{node}.receipts · conn.* error_code
-    B--xGW: Deliver failure
+    A--xB: Answer with the failure<br/>conn.* error_code
+    B--xGW: Pass the failure on
     Note over GW: Mark revoked ones only<br/>status: failed · rerun is safe
     %%> Result:
     %%> - an unmatched revoke of one held pairing by ID proves nothing of it is left, so it is settled unless its hold was still running at admission (then it stays withdrawn and the hold's end revokes it again)

@@ -32,7 +32,7 @@ sequenceDiagram
       Note over G: Sign the claims<br/>ed25519 · orbit-remote-control:grant:v1
       %%> What it does:
       %%> - claims: `v` 1, `instance_id`, the calling `node` and its `wireguard_ip`, `scope` `control`, `iat`, `exp` 60 seconds later and a random 128-bit `jti`
-      %%> - signs `base64url(claims JSON)` with the ed25519 key the Hub derives from `ORBIT_NATS_SEED` with the label `orbit-remote-control:grant:v1`; never the realtime grant key or Conn's wsTicket
+      %%> - signs `base64url(claims JSON)` with the ed25519 key the Hub derives from `ORBIT_NATS_SEED` with the label `orbit-remote-control:grant:v1`; never the key of the Hub's orders and bus tickets or Conn's wsTicket
       %%> Not included:
       %%> - no Operation, node contact, order or record; the Hub keeps no token
       G-->>C: 200 connect token<br/>data.token · data.expires_at · data.url · no-store

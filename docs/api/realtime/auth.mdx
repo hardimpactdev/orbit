@@ -2,27 +2,27 @@
 title: "realtime:auth"
 sidebarTitle: "realtime:auth"
 openapi: "/openapi.json POST /api/v1/realtime/auth"
-description: "Mint a 15-minute peer-bound scoped NATS WebSocket grant for subscribing to live record events."
+description: "Get a 15-minute ticket that lets an app connect to the message bus."
 ---
+
+An app gets a ticket before it connects to the [message bus](/concepts/live-events#connect), and the next one before that ticket ends. The connection stays up while the app renews it.
 
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access and same-origin browser checks (see [Authentication](/api/overview#authentication)).
-- **Purpose**: Every NATS WebSocket client—including Conn and its Orbit Panel—calls `POST /api/v1/realtime/auth` to obtain a short-lived token before opening or reconnecting a NATS WebSocket stream. WebSocket connections are never admitted by WireGuard IP alone.
-- **Execution**:
-  1. Verifies the caller's active WireGuard peer identity, browser origin (`403 peer.origin_forbidden` on cross-origin requests), and Hub access (`403 node_access.required`).
-  2. Signs an HMAC-SHA256 grant bound to the calling node, its canonical WireGuard peer address, the Hub's subject prefix, and a 15-minute (`900` second) expiry.
-  3. Returns HTTP `200 OK` with `Cache-Control: no-store` and `{"data": {"token", "expires_at"}}` (`expires_at` is a Unix timestamp in seconds).
-- **NATS auth callout**: When the client connects over TLS WebSocket (auto-issued under the Fleet Root CA) presenting `token`, the Hub's NATS auth callout verifies the signature, expiry, subject prefix, peer IP, and (for Conn grants) bound profile, then issues a user credential valid until `expires_at` scoped to `<prefix>.events.>` and its profile-scoped JetStream `EVENTS` pull-consumer replay (no publishing).
-- **Activity**: Audited under `realtime:auth` with `input: null`; the minted token is never written to Activity or logs.
-- **Scope**: Contacts no node and starts no Operation.
+- **Request**: No body, or a JSON object. The Hub reads nothing from it.
+- **Response**: HTTP `200 OK` with `Cache-Control: no-store` and `{"data": {"ticket", "expires_at"}}`. `expires_at` is a Unix timestamp in seconds, 15 minutes ahead.
+- **What a ticket allows**: The bus lets the app in as the calling node, and only to hear `conn.events`. The Hub signs the ticket with its Ed25519 key and the bus checks it without asking the Hub.
+- **When access ends**: The bus also checks its own list of who may connect. When the node loses its grant to the Hub or is removed, the bus ends the connection at once.
+- **Activity**: Audited under `realtime:auth` with `input: null`; the ticket is never written to Activity or logs.
+- **Scope**: Contacts no node and starts no Operation. HTTP only, since the answer is a secret.
 
 ## Flow
 
 <div className="flow-at" data-chart="realtime/auth"></div>
 
 <Accordion title="Changes from Orbit">
-- Unified 15-minute peer-bound NATS WebSocket grant used by every NATS WebSocket client (Conn and its Orbit Panel), replacing Reverb channel broadcasting auth.
+- Replaced Reverb channel broadcasting auth with a signed ticket for the message bus.
 - HTTP API only; no CLI command or MCP tool is wired for `realtime:auth`.
 </Accordion>
 
@@ -31,5 +31,5 @@ description: "Mint a 15-minute peer-bound scoped NATS WebSocket grant for subscr
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, cross-origin browser request, or missing Hub access. |
-| `422` | `validation.failed` | Invalid grant request or unknown/unbound Conn profile. |
+| `422` | `validation.failed` | The body is not a JSON object. |
 | `500` | `internal` | Internal server error. |

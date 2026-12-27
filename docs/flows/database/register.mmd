@@ -16,7 +16,7 @@ sequenceDiagram
     G-->>C: Error with the reason
   else Request is accepted
     G-->>C: 202 Accepted · Operation ID
-    G->>A: Sealed database.register order
+    G->>A: Signed database.register order
     A->>D: Check the recorded login owns the database
     A->>D: Prove authentication and verify privileges
     A-->>G: Journaled result or error

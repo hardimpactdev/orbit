@@ -16,7 +16,7 @@ sequenceDiagram
     G-->>C: Error with the reason
   else Request is accepted
     G-->>C: 202 Accepted · Operation ID
-    G->>A: Sealed database.create order
+    G->>A: Signed database.create order
     alt PostgreSQL or MySQL
       A->>D: Check database ownership and create missing databases
       A->>D: Apply owner grants and verify login

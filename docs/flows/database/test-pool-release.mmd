@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=amber
   %% lane PG icon=database pill=target tone=purple
-  %% deviation: Orbit had no HTTP test-pool release endpoint — built in orbit-hub and orbit-agent using sealed whole-action JetStream database.test_clean orders (ADR 0271)
+  %% deviation: Orbit had no HTTP test-pool release endpoint — built in orbit-hub and orbit-agent using signed whole-action database.test_clean orders (ADR 0271)
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Hub<br/>orbit-hub
   participant A as Target node<br/>orbit-agent
@@ -34,9 +34,9 @@ sequenceDiagram
     %%> - HTTP `202 Accepted` with the running Operation
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-    G->>A: Order database.test_clean<br/>&lt;op&gt;.database.test-clean.0 on orbit.agent.{node}.orders
+    G->>A: Order database.test_clean<br/>&lt;op&gt;.database.test-clean.0 on node.{node}.order
     %%> What it does:
-    %%> - publishes a sealed JetStream order on `orbit.agent.{node}.orders` (15 minutes plus 5 per database and login) with `driver`, private `address`, `port`, `root_password`, `primary_database`, `owner`, `databases: [worker_db]`, `attempt`, and `adopt_owner`
+    %%> - calls the node with a signed order on `node.{node}.order` (15 minutes plus 5 per database and login) with `driver`, private `address`, `port`, `root_password`, `primary_database`, `owner`, `databases: [worker_db]`, `attempt`, and `adopt_owner`
     %%> - agent refuses the primary database (`database.test_clean_refused`) and system databases (`database.system_database`)
     alt PostgreSQL (pgsql)
       A->>PG: Verify owner, worker DB and sessions<br/>sqlx · pg_authid · pg_stat_activity
@@ -55,14 +55,14 @@ sequenceDiagram
     end
     alt reset succeeds
       PG-->>A: Worker database clean
-      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · cleaned
+      A-->>G: Answer the call<br/>journaled · cleaned
       %%> Returns:
       %%> - `cleaned` list and `owner`
       Note over G: Delete lease row and finish<br/>slot returned · succeeded
       %%> Result:
       %%> - deletes the row from `database_test_leases` so the slot can be leased again, and marks `database.test_pool_release` as `succeeded`
     else error or timeout
-      A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
+      A--xG: Answer with the failure<br/>or no answer in time
       %%> When:
       %%> - active sessions (`database.in_use`), missing DB (`database.not_found`), unproven ownership (`database.ownership_unproven`), refused target (`database.test_clean_refused`), tables remaining (`database.test_clean_incomplete`), SQL error (`database.query_failed`), or 15 minutes plus 5 per database and login
       Note over G: Keep lease row and fail<br/>slot stays reserved

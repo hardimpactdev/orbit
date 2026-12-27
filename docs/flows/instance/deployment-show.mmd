@@ -22,7 +22,7 @@ sequenceDiagram
     %%> - reads one deploy or rollback row with its phase `events` list (`{type: "phase", phase, state, seconds}`)
     %%> - holds no command output and no secret
     %%> Not included:
-    %%> - no node contact, no Operation, no JetStream order
+    %%> - no node contact, no Operation, no order
     D-->>G: Deployment row
     G-->>C: 200 Deployment<br/>data
   else refused
