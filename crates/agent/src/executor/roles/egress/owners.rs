@@ -1,12 +1,15 @@
 //! The root agent is the only writer of bridge ownership facts.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     net::{IpAddr, Ipv4Addr},
     os::unix::fs::{PermissionsExt as _, chown},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -29,6 +32,9 @@ use crate::executor::{
 /// Allow for cold Incus reads on hosts with many Instances.
 const INCUS_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The most container states one inventory reads from Incus at once.
+const STATE_WORKERS: usize = 16;
+
 /// How long an image build waits for the subscription, a cold inventory and its container's DHCP lease.
 const ADMIT_LIMIT: Duration = Duration::from_secs(120);
 const ADMIT_PAUSE: Duration = Duration::from_secs(1);
@@ -39,7 +45,9 @@ pub(crate) fn directory(user: &str) -> PathBuf {
 
 /// The subscription is the sole authority for making a revision usable. The
 /// writer lock orders Incus reads. The separate session lock lets cancellation
-/// revoke a revision immediately, even during a blocking inventory read.
+/// revoke a revision immediately, even during a blocking inventory read. No lock
+/// but the writer's is held across an Incus read, and whoever needs both takes
+/// the build lock before the session lock.
 struct Publisher {
     writer: Mutex<()>,
     session: Mutex<Option<Session>>,
@@ -53,6 +61,23 @@ struct Publisher {
 struct Session {
     token: Arc<()>,
     current: Option<(Snapshot, RevisionLock)>,
+    /// The containers whose owners were revoked since the last committed read.
+    pending_changes: HashSet<ContainerId>,
+    /// A revocation since then that no single container accounts for.
+    pending_full_refresh: bool,
+}
+
+/// An Incus project and the name of a container in it. Several containers can belong to one Instance.
+type ContainerId = (String, String);
+
+/// Whose addresses a change makes unusable until the next read.
+enum Revocation {
+    /// The owner that one container's addresses had.
+    Container(ContainerId, Owner),
+    /// The ended image build.
+    Build,
+    /// Every owner: the change cannot be attributed.
+    All,
 }
 
 struct RevisionLock(fs::File);
@@ -68,8 +93,8 @@ impl Drop for RevisionLock {
 struct Subscription<'a>(&'a Publisher);
 
 impl Subscription<'_> {
-    fn changed(&self, owner: Option<Owner>) -> anyhow::Result<()> {
-        self.0.revoke(owner)
+    fn changed(&self, revocation: Revocation) -> anyhow::Result<()> {
+        self.0.revoke(revocation)
     }
 }
 
@@ -109,7 +134,7 @@ impl Publisher {
     }
 
     /// Drops one owner, or every owner when the change cannot be attributed, and any inventory read before now.
-    fn revoke(&self, owner: Option<Owner>) -> anyhow::Result<()> {
+    fn revoke(&self, revocation: Revocation) -> anyhow::Result<()> {
         let mut guard = self.session();
         // Without a subscription nothing is usable already.
         let Some(session) = guard.as_mut() else {
@@ -117,9 +142,20 @@ impl Publisher {
         };
         // Even a start with no previous address invalidates an in-flight read.
         session.token = Arc::new(());
-        let Some(owner) = owner else {
-            session.current = None;
-            return Ok(());
+        let owner = match revocation {
+            Revocation::Container(container, owner) => {
+                session.pending_changes.insert(container);
+                owner
+            }
+            Revocation::Build => {
+                session.pending_full_refresh = true;
+                Owner::Builder
+            }
+            Revocation::All => {
+                session.pending_full_refresh = true;
+                session.current = None;
+                return Ok(());
+            }
         };
         if let Some((snapshot, marker)) = &mut session.current {
             snapshot.list.remove(owner);
@@ -192,20 +228,37 @@ impl Publisher {
         // Serialize only the commit with event handling. The inventory can
         // outlive a lifecycle event, a disconnect or the whole subscription.
         let mut guard = self.session();
-        let result = inventory.and_then(|mut snapshot| {
+        let result = inventory.and_then(|snapshot| {
             if let Some(session) = guard.as_mut()
                 && token.is_some_and(|token| Arc::ptr_eq(&session.token, &token))
             {
-                let marker = snapshot.commit()?;
-                if snapshot.awaiting_address {
-                    self.retry.notify_one();
-                }
-                session.current = Some((snapshot, marker));
+                self.commit(session, snapshot)?;
             }
             Ok(())
         });
+        self.settle(guard.as_mut(), result)
+    }
+
+    /// Makes `snapshot` the usable revision. It accounts for every revocation so far.
+    fn commit(&self, session: &mut Session, mut snapshot: Snapshot) -> anyhow::Result<()> {
+        let marker = snapshot.commit()?;
+        if snapshot.owners.awaiting_address() {
+            self.retry.notify_one();
+        }
+        session.current = Some((snapshot, marker));
+        session.pending_changes.clear();
+        session.pending_full_refresh = false;
+        Ok(())
+    }
+
+    /// A failed read or commit leaves no owner usable until a retry succeeds.
+    fn settle(
+        &self,
+        session: Option<&mut Session>,
+        result: anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         if result.is_err() {
-            if let Some(session) = guard.as_mut() {
+            if let Some(session) = session {
                 session.current = None;
             }
             self.retry.notify_one();
@@ -213,11 +266,84 @@ impl Publisher {
         result
     }
 
+    /// Re-reads only `container` when the usable revision accounts for every other one, and runs `full` otherwise.
+    fn refresh_instance(
+        &self,
+        client: &orbit_incus::Local,
+        cfg: &Config,
+        container: &ContainerId,
+        full: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let read = |gateway, subnet| {
+            let deadline = Instant::now() + INCUS_READ_TIMEOUT;
+            let present = Container::read(client, container, deadline)?;
+            // The caller refuses this path while an image build runs, so no container is a builder.
+            Ok(present.map(|present| ContainerEntry::new(&present, cfg, None, gateway, subnet)))
+        };
+        if self.publish_instance(&cfg.bridge, container, read)? {
+            return Ok(());
+        }
+        full()
+    }
+
+    /// Publishes what `read` answers for `container`, `None` when it is stopped or gone, beside the unchanged entries
+    /// of the usable revision. Answers false, without reading, when only a full inventory can be trusted.
+    fn publish_instance(
+        &self,
+        bridge: &str,
+        container: &ContainerId,
+        read: impl FnOnce(Ipv4Addr, Ipv4Cidr) -> anyhow::Result<Option<ContainerEntry>>,
+    ) -> anyhow::Result<bool> {
+        let _writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.build().is_some() {
+            return Ok(false);
+        }
+        let base = self
+            .session()
+            .as_ref()
+            .and_then(|session| session.base(bridge, container));
+        let Some((token, gateway, subnet)) = base else {
+            return Ok(false);
+        };
+        let entry = read(gateway, subnet);
+        let build = self.build();
+        let mut guard = self.session();
+        let result = entry.and_then(|entry| {
+            // A lifecycle event or a build that began during the read makes it stale. Both are followed by a full
+            // inventory: the subscription's after the event, and the admission's after it registered the build.
+            if build.is_none()
+                && let Some(session) = guard.as_mut()
+                && Arc::ptr_eq(&session.token, &token)
+                && let Some((snapshot, _)) = &session.current
+            {
+                let next = snapshot.with(container, entry);
+                self.commit(session, next)?;
+            }
+            Ok(())
+        });
+        self.settle(guard.as_mut(), result).map(|()| true)
+    }
+
     /// One delayed re-read per failed or incomplete inventory, coalescing
     /// concurrent executor requests. A complete inventory needs no timer.
     async fn retry_due(&self) {
         self.retry.notified().await;
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+impl Session {
+    /// The token, gateway and subnet to re-read only `container` under. `None` when the usable revision is missing,
+    /// is for another bridge, or lacks a change that a read of this container does not account for.
+    fn base(&self, bridge: &str, container: &ContainerId) -> Option<(Arc<()>, Ipv4Addr, Ipv4Cidr)> {
+        let (Snapshot { owners, .. }, _) = self.current.as_ref()?;
+        let accounted = !self.pending_full_refresh
+            && self.pending_changes.iter().all(|held| held == container)
+            && owners.bridge == bridge;
+        accounted.then(|| (Arc::clone(&self.token), owners.gateway, owners.subnet))
     }
 }
 
@@ -250,7 +376,7 @@ impl Drop for BuildAccess<'_> {
         // Unregister first: no inventory that starts from here can name the builder, and the revocation discards
         // one that started before.
         self.0.build().take();
-        if let Err(error) = self.0.revoke(Some(Owner::Builder)) {
+        if let Err(error) = self.0.revoke(Revocation::Build) {
             tracing::warn!(%error, "revoked all proxy owners with the image build's");
         }
         // The discarded inventory may have carried another container's change.
@@ -280,10 +406,30 @@ struct Snapshot {
     dir: PathBuf,
     file: Publish,
     list: OwnerList,
-    awaiting_address: bool,
+    /// What `list` was made from. A revocation prunes only `list`, so this is current again after the next read.
+    owners: Owners,
 }
 
 impl Snapshot {
+    fn new(dir: PathBuf, file: Publish, revision: u64, owners: Owners) -> Self {
+        Self {
+            dir,
+            file,
+            list: OwnerList::from_claims(revision, owners.claims()),
+            owners,
+        }
+    }
+
+    /// The next snapshot, in which only the entry of `container` differs.
+    fn with(&self, container: &ContainerId, entry: Option<ContainerEntry>) -> Self {
+        let mut owners = self.owners.clone();
+        match entry {
+            Some(entry) => owners.entries.insert(container.clone(), entry),
+            None => owners.entries.remove(container),
+        };
+        Self::new(self.dir.clone(), self.file, self.list.revision, owners)
+    }
+
     /// Keep the previous lock until the replacement marker is locked. A
     /// reader that straddles the two renames will see a revision mismatch.
     fn commit(&mut self) -> anyhow::Result<RevisionLock> {
@@ -305,8 +451,18 @@ impl Snapshot {
     }
 }
 
-/// The owner a lifecycle event is about, or `None` when it could concern any address.
-fn event_owner(event: &Value, projects: &[String], image: &str) -> Option<Owner> {
+/// What a lifecycle event revokes: its container's owner, or everything when it could concern any address.
+fn event_revocation(event: &Value, projects: &[String], image: &str) -> Revocation {
+    event_container(event, projects, image).map_or(Revocation::All, |(container, owner)| {
+        Revocation::Container(container, owner)
+    })
+}
+
+fn event_container(
+    event: &Value,
+    projects: &[String],
+    image: &str,
+) -> Option<(ContainerId, Owner)> {
     let metadata = &event["metadata"];
     if metadata["action"] == "instance-renamed" {
         return None;
@@ -329,10 +485,12 @@ fn event_owner(event: &Value, projects: &[String], image: &str) -> Option<Owner>
     if name.contains('/') || !projects.iter().any(|p| p == project) {
         return None;
     }
-    if instance_image::reserved_alias(name, image).is_some() {
-        return Some(Owner::Builder);
-    }
-    instances::container_instance(name).map(Owner::Instance)
+    let owner = if instance_image::reserved_alias(name, image).is_some() {
+        Owner::Builder
+    } else {
+        Owner::Instance(instances::container_instance(name)?)
+    };
+    Some(((project.to_owned(), name.to_owned()), owner))
 }
 
 /// The first app role builds its image through the proxy before its role mark
@@ -394,7 +552,8 @@ async fn subscription(settings: &Arc<Settings>) -> anyhow::Result<()> {
                     )
                 ) {
                     let cfg = Config::from_settings(settings);
-                    match subscription.changed(event_owner(&event, &cfg.projects, &cfg.image)) {
+                    match subscription.changed(event_revocation(&event, &cfg.projects, &cfg.image))
+                    {
                         Ok(()) => changed.notify_one(),
                         Err(error) => tracing::warn!(%error, "prune proxy owners"),
                     }
@@ -437,6 +596,27 @@ pub(crate) fn refresh(settings: &Settings) {
     if let Err(error) = try_refresh(settings) {
         tracing::warn!(%error, "refresh proxy owners");
     }
+}
+
+/// Refresh after a change to the container `name` of `project` only. Reads that container alone when nothing else
+/// changed since the last inventory, and every container otherwise.
+pub(crate) fn refresh_instance(settings: &Settings, project: &str, name: &str) {
+    if let Err(error) = try_refresh_instance(settings, project, name) {
+        tracing::warn!(%error, container = %name, "refresh proxy owners");
+    }
+}
+
+fn try_refresh_instance(settings: &Settings, project: &str, name: &str) -> anyhow::Result<()> {
+    if !unit_path(settings).exists() {
+        return Ok(());
+    }
+    let cfg = Config::from_settings(settings);
+    PUBLISHER.refresh_instance(
+        &orbit_incus::Local::default(),
+        &cfg,
+        &(project.to_owned(), name.to_owned()),
+        || publish_bridge(&cfg),
+    )
 }
 
 fn unit_path(settings: &Settings) -> PathBuf {
@@ -505,12 +685,12 @@ fn prepare_snapshot(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e.into()),
     };
-    Ok(Snapshot {
-        dir: dir.to_owned(),
+    Ok(Snapshot::new(
+        dir.to_owned(),
         file,
-        list: OwnerList::from_claims(marked.max(written), owners.claims),
-        awaiting_address: owners.awaiting_address,
-    })
+        marked.max(written),
+        owners,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -523,11 +703,48 @@ struct Container {
     config: HashMap<String, String>,
     #[serde(default)]
     expanded_devices: HashMap<String, HashMap<String, String>>,
+    /// Read on its own, from the container's `/state`.
     #[serde(default)]
     state: Value,
 }
 
 impl Container {
+    /// The container and its state, or `None` when Incus holds no such container or it is stopped.
+    fn read(
+        client: &orbit_incus::Local,
+        id: &ContainerId,
+        deadline: Instant,
+    ) -> anyhow::Result<Option<Self>> {
+        let container: Option<Self> = client
+            .query_optional(&instance_path(id, ""), deadline)
+            .map_err(incus_error)?;
+        match container {
+            Some(container) if container.status != "Stopped" => {
+                container.with_state(client, deadline)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// This container with its state, or `None` when it was deleted since it was listed.
+    fn with_state(
+        mut self,
+        client: &orbit_incus::Local,
+        deadline: Instant,
+    ) -> anyhow::Result<Option<Self>> {
+        let state = client
+            .query_optional(&instance_path(&self.id(), "/state"), deadline)
+            .map_err(incus_error)?;
+        Ok(state.map(|state| {
+            self.state = state;
+            self
+        }))
+    }
+
+    fn id(&self) -> ContainerId {
+        (self.project.clone(), self.name.clone())
+    }
+
     /// The IPv4 addresses in `subnet`, without the bridge address, on the interfaces `include` accepts.
     fn addresses(
         &self,
@@ -562,10 +779,112 @@ impl Container {
     }
 }
 
-#[derive(Default)]
-struct Owners {
-    awaiting_address: bool,
+fn instance_path((project, name): &ContainerId, part: &str) -> String {
+    format!(
+        "/1.0/instances/{}{part}?project={}",
+        orbit_incus::encoded(name),
+        orbit_incus::encoded(project)
+    )
+}
+
+fn incus_error(error: orbit_incus::Failure) -> anyhow::Error {
+    anyhow::anyhow!("{}", error.detail)
+}
+
+/// Adds the state of every listed container, over at most [`STATE_WORKERS`] requests at once. Leaves out a container
+/// deleted since the listing. The first failure stops the other workers and fails the read.
+fn read_states(
+    client: &orbit_incus::Local,
+    listed: Vec<Container>,
+    deadline: Instant,
+) -> anyhow::Result<Vec<Container>> {
+    let workers = listed.len().min(STATE_WORKERS);
+    let queue = Mutex::new(listed.into_iter());
+    let failed = AtomicBool::new(false);
+    let work = || {
+        let mut present = Vec::new();
+        while !failed.load(Ordering::Relaxed) {
+            let next = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next();
+            let Some(container) = next else { break };
+            present.extend(
+                container
+                    .with_state(client, deadline)
+                    .inspect_err(|_| failed.store(true, Ordering::Relaxed))?,
+            );
+        }
+        Ok(present)
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+        let mut present = Vec::new();
+        for worker in workers {
+            let read: anyhow::Result<Vec<Container>> = worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("a container state reader panicked"))?;
+            present.extend(read?);
+        }
+        Ok(present)
+    })
+}
+
+/// What one container that is not stopped claims on the bridge.
+#[derive(Clone)]
+struct ContainerEntry {
     claims: Vec<(Ipv4Addr, Option<Owner>)>,
+    /// It runs for an owner and has no address yet.
+    awaiting_address: bool,
+}
+
+impl ContainerEntry {
+    fn new(
+        container: &Container,
+        cfg: &Config,
+        build: Option<&Build>,
+        gateway: Ipv4Addr,
+        subnet: Ipv4Cidr,
+    ) -> Self {
+        let ours = cfg.projects.contains(&container.project);
+        let mut owner = if ours && build.is_some_and(|build| build.runs_in(container)) {
+            Some(Owner::Builder)
+        } else {
+            instances::container_instance(&container.name)
+                .filter(|_| ours)
+                .map(Owner::Instance)
+        };
+        let addresses = container.addresses(gateway, subnet, |_| true);
+        let awaiting_address =
+            owner.is_some() && container.status == "Running" && addresses.is_empty();
+        // A guest can put any address on an interface of its own. A build is admitted only at the one address
+        // it has, on the NIC the host filters.
+        if owner == Some(Owner::Builder)
+            && (addresses.len() != 1
+                || addresses
+                    != container.addresses(gateway, subnet, |name| {
+                        container.on_bridge(name, &cfg.bridge)
+                    }))
+        {
+            owner = None;
+        }
+        Self {
+            claims: addresses
+                .into_iter()
+                .map(|address| (address, owner))
+                .collect(),
+            awaiting_address,
+        }
+    }
+}
+
+/// Every container that is not stopped, in every project, and the bridge its claims are for.
+#[derive(Clone)]
+struct Owners {
+    bridge: String,
+    gateway: Ipv4Addr,
+    subnet: Ipv4Cidr,
+    entries: HashMap<ContainerId, ContainerEntry>,
 }
 
 impl Owners {
@@ -588,53 +907,46 @@ impl Owners {
         gateway: Ipv4Addr,
         subnet: Ipv4Cidr,
     ) -> anyhow::Result<Self> {
+        let deadline = Instant::now() + INCUS_READ_TIMEOUT;
+        // Incus reads the state of every container before it filters a `recursion=2` listing, stopped ones included.
         // Keep frozen owners because the subscription does not refresh on thaw.
-        let listed: Vec<Container> = client
+        let listed = client
             .query(
-                "/1.0/instances?all-projects=true&recursion=2&filter=status%20ne%20Stopped",
-                Instant::now() + INCUS_READ_TIMEOUT,
+                "/1.0/instances?all-projects=true&recursion=1&filter=status%20ne%20Stopped",
+                deadline,
             )
-            .map_err(|error| anyhow::anyhow!("{}", error.detail))?;
-        Ok(Self::inventory(listed, cfg, build, gateway, subnet))
+            .map_err(incus_error)?;
+        let present = read_states(client, listed, deadline)?;
+        Ok(Self::inventory(&present, cfg, build, gateway, subnet))
     }
 
     fn inventory(
-        listed: Vec<Container>,
+        present: &[Container],
         cfg: &Config,
         build: Option<&Build>,
-        bridge_gateway: Ipv4Addr,
+        gateway: Ipv4Addr,
         subnet: Ipv4Cidr,
     ) -> Self {
-        let mut owners = Self::default();
-        for container in listed {
-            let ours = cfg.projects.contains(&container.project);
-            let mut owner = if ours && build.is_some_and(|build| build.runs_in(&container)) {
-                Some(Owner::Builder)
-            } else {
-                instances::container_instance(&container.name)
-                    .filter(|_| ours)
-                    .map(Owner::Instance)
-            };
-            let addresses = container.addresses(bridge_gateway, subnet, |_| true);
-            if owner.is_some() && container.status == "Running" && addresses.is_empty() {
-                owners.awaiting_address = true;
-            }
-            // A guest can put any address on an interface of its own. A build is admitted only at the one address
-            // it has, on the NIC the host filters.
-            if owner == Some(Owner::Builder)
-                && (addresses.len() != 1
-                    || addresses
-                        != container.addresses(bridge_gateway, subnet, |name| {
-                            container.on_bridge(name, &cfg.bridge)
-                        }))
-            {
-                owner = None;
-            }
-            owners
-                .claims
-                .extend(addresses.into_iter().map(|address| (address, owner)));
+        let entry = |container| ContainerEntry::new(container, cfg, build, gateway, subnet);
+        Self {
+            bridge: cfg.bridge.clone(),
+            gateway,
+            subnet,
+            entries: present
+                .iter()
+                .map(|container| (container.id(), entry(container)))
+                .collect(),
         }
-        owners
+    }
+
+    fn claims(&self) -> impl Iterator<Item = (Ipv4Addr, Option<Owner>)> + '_ {
+        self.entries
+            .values()
+            .flat_map(|entry| entry.claims.iter().copied())
+    }
+
+    fn awaiting_address(&self) -> bool {
+        self.entries.values().any(|entry| entry.awaiting_address)
     }
 }
 
@@ -692,8 +1004,9 @@ pub(in crate::executor::roles) mod tests {
     }
 
     fn read(listed: &[Value], build: Option<&Build>) -> Owners {
+        let listed: Vec<Container> = serde_json::from_value(json!(listed)).unwrap();
         Owners::inventory(
-            serde_json::from_value(json!(listed)).unwrap(),
+            &listed,
             &cfg(),
             build,
             "10.1.0.1".parse().unwrap(),
@@ -782,7 +1095,7 @@ pub(in crate::executor::roles) mod tests {
             .unwrap();
     }
 
-    fn lifecycle(action: &str, project: &str, name: &str) -> Option<Owner> {
+    fn lifecycle(action: &str, project: &str, name: &str) -> Revocation {
         let event = json!({
             "project": project,
             "metadata": {
@@ -790,7 +1103,7 @@ pub(in crate::executor::roles) mod tests {
                 "source": format!("/1.0/instances/{name}?project={project}"),
             }
         });
-        event_owner(&event, &["orbit-instances".into()], "orbit-instance")
+        event_revocation(&event, &["orbit-instances".into()], "orbit-instance")
     }
 
     const BOTH: &[(&str, &[&str])] = &[
@@ -833,7 +1146,7 @@ pub(in crate::executor::roles) mod tests {
                     let build = publisher.build().clone();
                     prepare_snapshot(dir.path(), test_owner(), || {
                         let owners = read(&[builder(BUILDER, ALIAS, addresses)], build.as_ref());
-                        assert_eq!(owners.awaiting_address, addresses.is_empty());
+                        assert_eq!(owners.awaiting_address(), addresses.is_empty());
                         Ok(owners)
                     })
                 })?;
@@ -1008,7 +1321,15 @@ pub(in crate::executor::roles) mod tests {
         let previous = dir.path().join("previous");
         fs::rename(&marker, &previous).unwrap();
         fs::create_dir(&marker).unwrap();
-        assert!(session.changed(Some(Owner::Instance(8))).is_err());
+        assert!(
+            session
+                .changed(lifecycle(
+                    "instance-stopped",
+                    "orbit-instances",
+                    "instance-8"
+                ))
+                .is_err()
+        );
         fs::remove_dir(&marker).unwrap();
         fs::rename(previous, &marker).unwrap();
         fs::File::open(&marker).unwrap().try_lock_shared().unwrap();
@@ -1026,43 +1347,393 @@ pub(in crate::executor::roles) mod tests {
         );
     }
 
+    const LISTING: &str =
+        "/1.0/instances?all-projects=true&recursion=1&filter=status%20ne%20Stopped";
+
+    /// A fake Incus and the proxy's view of what the agent publishes from it.
+    struct Host {
+        fake: orbit_incus::fake::Fake,
+        proxy: TestProxy,
+    }
+
+    impl Host {
+        /// Holds `containers`, and has published one full inventory of them.
+        fn published(containers: &[Value]) -> Self {
+            let host = Self {
+                fake: orbit_incus::fake::Fake::new(),
+                proxy: TestProxy::connected(),
+            };
+            host.hold(containers);
+            host.full().unwrap();
+            host
+        }
+
+        /// Makes `containers` the full listing, each with its own document and state.
+        fn hold(&self, containers: &[Value]) {
+            let mut listed = Vec::new();
+            for container in containers {
+                let metadata = self.put(container);
+                if metadata["status"] != "Stopped" {
+                    listed.push(metadata);
+                }
+            }
+            self.fake.insert(LISTING, json!(listed));
+        }
+
+        /// Changes one container without the listing. Answers its metadata, which holds no state.
+        fn put(&self, container: &Value) -> Value {
+            let mut metadata = container.clone();
+            let state = metadata.as_object_mut().unwrap().remove("state").unwrap();
+            let id = (
+                container["project"].as_str().unwrap().to_owned(),
+                container["name"].as_str().unwrap().to_owned(),
+            );
+            self.fake.insert(&instance_path(&id, "/state"), state);
+            self.fake.insert(&instance_path(&id, ""), metadata.clone());
+            metadata
+        }
+
+        fn client(&self) -> orbit_incus::Local {
+            orbit_incus::Local::at(&self.fake.socket())
+        }
+
+        fn read(&self) -> anyhow::Result<Owners> {
+            let build = self.proxy.publisher.build().clone();
+            Owners::read_from(
+                &self.client(),
+                &cfg(),
+                build.as_ref(),
+                "10.1.0.1".parse().unwrap(),
+                "10.1.0.0/24".parse().unwrap(),
+            )
+        }
+
+        fn full(&self) -> anyhow::Result<()> {
+            self.proxy
+                .publisher
+                .publish(|| prepare_snapshot(self.proxy.dir.path(), test_owner(), || self.read()))
+        }
+
+        /// Refreshes `name` and answers the paths it asked Incus for.
+        fn refresh(&self, name: &str) -> anyhow::Result<Vec<String>> {
+            let before = self.fake.calls().len();
+            self.proxy.publisher.refresh_instance(
+                &self.client(),
+                &cfg(),
+                &("orbit-instances".into(), name.into()),
+                || self.full(),
+            )?;
+            let calls = self.fake.calls().split_off(before);
+            assert!(calls.iter().all(|call| call.method == "GET"));
+            Ok(calls.into_iter().map(|call| call.target).collect())
+        }
+
+        fn event(&self, action: &str, name: &str) {
+            self.proxy
+                .publisher
+                .revoke(lifecycle(action, "orbit-instances", name))
+                .unwrap();
+        }
+
+        /// Whether a refresh was left to follow by itself.
+        fn retries(&self) -> bool {
+            use futures::FutureExt as _;
+            self.proxy
+                .publisher
+                .retry
+                .notified()
+                .now_or_never()
+                .is_some()
+        }
+
+        #[track_caller]
+        fn resolves(&self, expected: &[(&str, Identity)]) {
+            for (address, identity) in expected {
+                assert_eq!(self.proxy.identity(address), *identity, "{address}");
+            }
+        }
+    }
+
+    fn with_status(mut container: Value, status: &str) -> Value {
+        container["status"] = json!(status);
+        container
+    }
+
+    fn in_project(mut container: Value, project: &str) -> Value {
+        container["project"] = json!(project);
+        container
+    }
+
+    /// The two reads of a refresh that asks for one container only.
+    fn single(name: &str) -> Vec<String> {
+        ["", "/state"]
+            .map(|part| instance_path(&("orbit-instances".into(), name.into()), part))
+            .into()
+    }
+
     #[test]
     fn proxy_identity_queries_non_stopped_instances_and_keeps_frozen_owners() {
-        let fake = orbit_incus::fake::Fake::new();
-        let cfg = Config::from_settings(&crate::executor::roles::tests::settings("orbit-test"));
-        let target = "/1.0/instances?all-projects=true&recursion=2&filter=status%20ne%20Stopped";
-        let running = Ipv4Addr::new(10, 1, 0, 4);
-        let frozen = Ipv4Addr::new(10, 1, 0, 5);
-        let container = |name: &str, status: &str, ip: Ipv4Addr| {
-            json!({
-                "project": "orbit-test-instances", "name": name, "status": status,
-                "state": {"network": {"eth0": {"addresses": [{"family": "inet", "address": ip}]}}}
-            })
+        let host = Host {
+            fake: orbit_incus::fake::Fake::new(),
+            proxy: TestProxy::connected(),
         };
-        fake.insert(
-            target,
-            json!([
-                container("instance-7", "Running", running),
-                container("instance-8", "Frozen", frozen),
-                {"project": "orbit-test-instances", "name": "instance-9", "status": "Running"}
-            ]),
-        );
+        let mut containers = vec![
+            guest("instance-7", &["10.1.0.4"]),
+            with_status(guest("instance-8", &["10.1.0.5"]), "Frozen"),
+            guest("instance-9", &["10.1.0.6"]),
+            in_project(guest("web", &["10.1.0.6"]), "a b&c"),
+            with_status(guest("instance-10", &["10.1.0.7"]), "Stopped"),
+        ];
+        // More containers than there are workers.
+        for id in 100..140 {
+            containers.push(guest(&format!("instance-{id}"), &[&format!("10.1.0.{id}")]));
+        }
+        host.hold(&containers);
 
-        let owners = Owners::read_from(
-            &orbit_incus::Local::at(&fake.socket()),
-            &cfg,
-            None,
-            "10.1.0.1".parse().unwrap(),
-            "10.1.0.0/24".parse().unwrap(),
-        )
-        .unwrap();
-        let calls = fake.calls();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].method, "GET");
-        assert_eq!(calls[0].target, target);
-        assert!(owners.awaiting_address);
-        let list = OwnerList::from_claims(1, owners.claims);
-        assert_eq!(list.owners, [(running, 7), (frozen, 8)].into());
+        let owners = host.read().unwrap();
+        assert!(!owners.awaiting_address());
+        let mut expected: HashMap<Ipv4Addr, u64> = (100..140)
+            .map(|id: u8| (Ipv4Addr::new(10, 1, 0, id), id.into()))
+            .collect();
+        expected.insert("10.1.0.4".parse().unwrap(), 7);
+        expected.insert("10.1.0.5".parse().unwrap(), 8);
+        let list = OwnerList::from_claims(1, owners.claims());
+        assert_eq!(list.owners, expected, "a foreign claim makes .6 nobody's");
+
+        let calls = host.fake.calls();
+        assert!(calls.iter().all(|call| call.method == "GET"));
+        let targets: Vec<_> = calls.iter().map(|call| call.target.as_str()).collect();
+        assert_eq!(targets[0], LISTING);
+        assert_eq!(targets.len(), 1 + 44, "one state for each listed container");
+        assert!(targets.contains(&"/1.0/instances/web/state?project=a%20b%26c"));
+        assert!(!targets.iter().any(|target| target.contains("instance-10/")));
+
+        host.hold(&[guest("instance-9", &[])]);
+        assert!(host.read().unwrap().awaiting_address());
+        host.hold(&[]);
+        assert!(host.read().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn proxy_identity_inventory_skips_deleted_containers_and_fails_closed() {
+        use orbit_incus::fake::Fault;
+        let host = Host::published(&[
+            guest("instance-7", &["10.1.0.4"]),
+            guest("instance-8", &["10.1.0.5"]),
+        ]);
+        let state = "/1.0/instances/instance-8/state";
+        host.fake.fail_next("GET", state, Fault::Refused(404));
+        host.full().unwrap();
+        host.resolves(&[
+            ("10.1.0.4", Identity::Instance(7)),
+            ("10.1.0.5", Identity::Unknown),
+        ]);
+        assert!(!host.retries());
+        host.fake.fail_next("GET", state, Fault::Refused(500));
+        assert!(host.full().is_err());
+        assert!(host.retries());
+        host.resolves(&[("10.1.0.4", Identity::Unavailable)]);
+    }
+
+    #[test]
+    fn refresh_instance_reads_only_its_container() {
+        let host = Host::published(&[
+            guest("instance-7", &["10.1.0.4"]),
+            guest("instance-8", &["10.1.0.5"]),
+            in_project(guest("web", &["10.1.0.9"]), "foreign"),
+        ]);
+        let peer = ("10.1.0.4", Identity::Instance(7));
+        let refresh = |container: Value| {
+            host.put(&container);
+            assert_eq!(host.refresh("instance-8").unwrap(), single("instance-8"));
+        };
+
+        refresh(guest("instance-8", &["10.1.0.6"]));
+        host.resolves(&[
+            peer,
+            ("10.1.0.5", Identity::Unknown),
+            ("10.1.0.6", Identity::Instance(8)),
+        ]);
+        refresh(with_status(guest("instance-8", &["10.1.0.6"]), "Frozen"));
+        host.resolves(&[peer, ("10.1.0.6", Identity::Instance(8))]);
+
+        // An address that an unchanged container holds is nobody's, and the holder's again once it is released.
+        refresh(guest("instance-8", &["10.1.0.4"]));
+        host.resolves(&[("10.1.0.4", Identity::Unknown)]);
+        refresh(guest("instance-8", &["10.1.0.9"]));
+        host.resolves(&[peer, ("10.1.0.9", Identity::Unknown)]);
+
+        assert!(!host.retries());
+        refresh(guest("instance-8", &[]));
+        assert!(host.retries(), "its lease is still to come");
+        // Another container's refresh keeps waiting for it.
+        assert_eq!(host.refresh("instance-7").unwrap(), single("instance-7"));
+        assert!(host.retries());
+
+        refresh(guest("instance-8", &["10.1.0.6"]));
+        assert!(!host.retries());
+        host.put(&with_status(guest("instance-8", &["10.1.0.6"]), "Stopped"));
+        assert_eq!(
+            host.refresh("instance-8").unwrap(),
+            single("instance-8")[..1]
+        );
+        host.resolves(&[peer, ("10.1.0.6", Identity::Unknown)]);
+    }
+
+    #[test]
+    fn refresh_instance_drops_a_deleted_container_and_fails_closed() {
+        use orbit_incus::fake::Fault;
+        for part in ["", "/state"] {
+            let host = Host::published(&[
+                guest("instance-7", &["10.1.0.4"]),
+                guest("instance-8", &["10.1.0.5"]),
+            ]);
+            let path = format!("/1.0/instances/instance-8{part}");
+            host.fake.fail_next("GET", &path, Fault::Refused(404));
+            assert!(
+                !host
+                    .refresh("instance-8")
+                    .unwrap()
+                    .contains(&LISTING.into())
+            );
+            host.resolves(&[
+                ("10.1.0.4", Identity::Instance(7)),
+                ("10.1.0.5", Identity::Unknown),
+            ]);
+            host.fake.fail_next("GET", &path, Fault::Refused(500));
+            assert!(host.refresh("instance-8").is_err());
+            assert!(host.retries());
+            host.resolves(&[("10.1.0.4", Identity::Unavailable)]);
+            // Without a usable revision the next refresh reads everything.
+            assert_eq!(host.refresh("instance-8").unwrap()[0], LISTING);
+            host.resolves(&[
+                ("10.1.0.4", Identity::Instance(7)),
+                ("10.1.0.5", Identity::Instance(8)),
+            ]);
+        }
+    }
+
+    #[test]
+    fn refresh_instance_accounts_only_for_its_own_revocation() {
+        const RELEASE: &str = "instance-8-0123456789ab";
+        let host = Host::published(&[
+            guest("instance-7", &["10.1.0.4"]),
+            guest("instance-8", &["10.1.0.5"]),
+            guest(RELEASE, &["10.1.0.6"]),
+        ]);
+        let all = [
+            ("10.1.0.4", Identity::Instance(7)),
+            ("10.1.0.5", Identity::Instance(8)),
+        ];
+        // Its own events, however many, need no other read, and the read clears them.
+        host.event("instance-stopped", "instance-7");
+        host.event("instance-started", "instance-7");
+        host.resolves(&[("10.1.0.4", Identity::Unknown)]);
+        for name in ["instance-7", "instance-8"] {
+            assert_eq!(host.refresh(name).unwrap(), single(name));
+            host.resolves(&all);
+        }
+
+        // Another container's needs the full inventory, even when that container is of the same Instance.
+        for (changed, refreshed) in [("instance-7", "instance-8"), (RELEASE, "instance-8")] {
+            host.event("instance-stopped", changed);
+            host.event("instance-started", refreshed);
+            assert_eq!(host.refresh(refreshed).unwrap()[0], LISTING, "{changed}");
+            host.resolves(&all);
+            assert_eq!(host.refresh(refreshed).unwrap(), single(refreshed));
+        }
+
+        // So does an event that names no container of ours, and a new subscription.
+        host.proxy
+            .publisher
+            .revoke(lifecycle("instance-started", "foreign", "web"))
+            .unwrap();
+        assert_eq!(host.refresh("instance-8").unwrap()[0], LISTING);
+        host.proxy.disconnect();
+        host.proxy.connect();
+        assert_eq!(host.refresh("instance-8").unwrap()[0], LISTING);
+        host.resolves(&all);
+
+        // And a revision for another bridge.
+        let mut moved = cfg();
+        moved.bridge = "other0".into();
+        let full = std::cell::Cell::new(false);
+        host.proxy
+            .publisher
+            .refresh_instance(
+                &host.client(),
+                &moved,
+                &("orbit-instances".into(), "instance-8".into()),
+                || {
+                    full.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(full.get());
+    }
+
+    #[test]
+    fn refresh_instance_reads_everything_around_an_image_build() {
+        let host = Host::published(&[
+            guest("instance-7", &["10.1.0.4"]),
+            builder(BUILDER, ALIAS, &["10.1.0.5"]),
+        ]);
+        let access = host
+            .proxy
+            .publisher
+            .admit(build(), soon(), Duration::ZERO, || host.full())
+            .unwrap();
+        assert_eq!(host.refresh("instance-7").unwrap()[0], LISTING);
+        host.resolves(&[("10.1.0.5", Identity::Builder)]);
+        drop(access);
+        host.resolves(&[("10.1.0.5", Identity::Unknown)]);
+        assert_eq!(host.refresh("instance-7").unwrap()[0], LISTING);
+        assert_eq!(host.refresh("instance-7").unwrap(), single("instance-7"));
+        host.resolves(&[
+            ("10.1.0.4", Identity::Instance(7)),
+            ("10.1.0.5", Identity::Unknown),
+        ]);
+    }
+
+    #[test]
+    fn refresh_instance_discards_a_read_that_a_change_overtook() {
+        let host = Host::published(&[
+            guest("instance-7", &["10.1.0.4"]),
+            guest("instance-8", &["10.1.0.5"]),
+        ]);
+        let publisher = &host.proxy.publisher;
+        let target: ContainerId = ("orbit-instances".into(), "instance-8".into());
+        let overtaken = |change: &dyn Fn()| {
+            let read = |gateway, subnet| {
+                let deadline = Instant::now() + INCUS_READ_TIMEOUT;
+                let sampled = Container::read(&host.client(), &target, deadline)?.unwrap();
+                change();
+                let entry = ContainerEntry::new(&sampled, &cfg(), None, gateway, subnet);
+                Ok(Some(entry))
+            };
+            let published = publisher.publish_instance(&cfg().bridge, &target, read);
+            assert!(published.unwrap());
+        };
+
+        // The revoked owners stay revoked: the refreshed container's, and an unchanged one's.
+        for (name, address) in [("instance-8", "10.1.0.5"), ("instance-7", "10.1.0.4")] {
+            overtaken(&|| host.event("instance-stopped", name));
+            host.resolves(&[(address, Identity::Unknown)]);
+            host.full().unwrap();
+        }
+        overtaken(&|| {
+            host.proxy.disconnect();
+            host.proxy.connect();
+        });
+        host.resolves(&[("10.1.0.5", Identity::Unavailable)]);
+        host.full().unwrap();
+
+        // A build that registered meanwhile is left to its own admission.
+        let marker = host.proxy.dir.path().join("owners.revision");
+        let before = fs::read(&marker).unwrap();
+        overtaken(&|| *publisher.build() = Some(build()));
+        assert_eq!(fs::read(&marker).unwrap(), before);
     }
 
     #[test]
@@ -1164,7 +1835,13 @@ pub(in crate::executor::roles) mod tests {
         });
         tokio::pin!(updates);
         assert!(futures::poll!(&mut updates).is_pending());
-        session.changed(Some(Owner::Instance(7))).unwrap();
+        session
+            .changed(lifecycle(
+                "instance-started",
+                "orbit-instances",
+                "instance-7",
+            ))
+            .unwrap();
         changed.notify_one();
         assert_eq!(resolve(dir.path(), peer).await, Identity::Unknown);
         assert!(futures::poll!(&mut updates).is_pending());
@@ -1212,7 +1889,7 @@ pub(in crate::executor::roles) mod tests {
         let peer = guest("instance-7", &["10.1.0.7"]);
         let owners = |listed: Value, build: Option<&Build>| {
             let owners = read(&[listed, peer.clone()], build);
-            let list = OwnerList::from_claims(1, owners.claims);
+            let list = OwnerList::from_claims(1, owners.claims());
             assert_eq!(list.owners, [("10.1.0.7".parse().unwrap(), 7)].into());
             list.builder
         };
@@ -1274,7 +1951,7 @@ pub(in crate::executor::roles) mod tests {
         );
         // An address someone else claims too belongs to neither.
         let shared = read(&[live(), guest("other", &["10.1.0.4"])], Some(&build()));
-        assert_eq!(OwnerList::from_claims(1, shared.claims).builder, None);
+        assert_eq!(OwnerList::from_claims(1, shared.claims()).builder, None);
     }
 
     #[test]
@@ -1306,7 +1983,7 @@ pub(in crate::executor::roles) mod tests {
                 let build = proxy.publisher.build().clone();
                 prepare_snapshot(proxy.dir.path(), test_owner(), || {
                     let sampled = read(&live, build.as_ref());
-                    assert!(sampled.claims.iter().any(|c| c.1 == Some(Owner::Builder)));
+                    assert!(sampled.claims().any(|c| c.1 == Some(Owner::Builder)));
                     drop(access.take());
                     Ok(sampled)
                 })
