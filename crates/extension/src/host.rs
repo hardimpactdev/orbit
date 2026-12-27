@@ -281,6 +281,20 @@ pub struct InstanceFacts {
     pub vm_template: Option<String>,
 }
 
+/// A confirmed node or provisioning failure of a restricted Linux Instance's latest create, after core finished the
+/// create's rollback. No route or MCP tool has a field for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateFailure {
+    /// The failed `instance.create` Operation.
+    pub operation: Uuid,
+    /// The node it ran on.
+    pub node: String,
+    /// The typed cause, such as `incus.operation_failed`.
+    pub cause: String,
+    /// When the Operation was recorded.
+    pub started_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// The Conn conversation and run that accepted an Orbit agent prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedTaskTurn {
@@ -348,6 +362,8 @@ pub struct RestrictedClone {
     /// own private Route with the Instance and withdraws it with the Instance. Only for a Linux copy of a web-serving
     /// Project.
     pub preview: bool,
+    /// A Linux node core must not place a fresh copy on, because this start already failed there.
+    pub excluded_node: Option<String>,
 }
 
 /// A macOS node and the typed `VMPal` template its Instance clones.
@@ -896,6 +912,9 @@ pub trait Host: Transactions {
     ) -> BoxFuture<'a, HostResult<Option<InstanceFacts>>>;
     /// Whether this Instance's latest create ended in a rolled-back VM capacity refusal.
     fn vm_create_refused(&self, id: i64) -> BoxFuture<'_, HostResult<bool>>;
+    /// The confirmed node or provisioning failure of this restricted Linux Instance's latest create. `None` for any
+    /// other failure, an unknown outcome included, and once the Instance is no longer `failed`.
+    fn create_failure(&self, id: i64) -> BoxFuture<'_, HostResult<Option<CreateFailure>>>;
     /// Reads the lockfiles on the node owning an Instance through Core NATS.
     fn instance_dependencies<'a>(
         &'a self,
@@ -993,8 +1012,14 @@ pub trait Host: Transactions {
         project: i64,
         name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<i64>>>;
-    /// Read-only placement check for a fresh Linux task copy. Only the clone can claim a slot.
-    fn check_linux_task_placement(&self, project: i64) -> BoxFuture<'_, HostResult<()>>;
+    /// Read-only placement check for a fresh Linux task copy. Only the clone can claim a slot. With `excluded`, that
+    /// node is no candidate, and `instance.task_capacity_reached` means another node is healthy but full; no healthy
+    /// other node is `instance.no_eligible_task_node`.
+    fn check_linux_task_placement<'a>(
+        &'a self,
+        project: i64,
+        excluded: Option<&'a str>,
+    ) -> BoxFuture<'a, HostResult<()>>;
     /// Uses core Instance admission to clone a Project's development seed on the same node.
     fn instance_clone(
         &self,

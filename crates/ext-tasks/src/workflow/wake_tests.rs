@@ -45,6 +45,84 @@ pub(super) type HistoryAnswer = Arc<
         + Sync,
 >;
 
+/// How core's create of a Linux copy ends.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CreateEnd {
+    Active,
+    /// Failed, with the node or provisioning cause core confirms, if any.
+    Failed(Option<&'static str>),
+}
+
+/// Core's one copy under a start's reserved name, on Linux nodes `dev` and `other`. A fresh copy goes on `dev` unless
+/// the start excludes it; a failed one is created again where it is.
+#[derive(Debug, Default)]
+pub(super) struct Placed {
+    pub(super) copy: Option<InstanceFacts>,
+    pub(super) failure: Option<orbit_extension::CreateFailure>,
+    /// How the next creates end, in order.
+    pub(super) ends: std::collections::VecDeque<CreateEnd>,
+    /// The node of each create, in order.
+    pub(super) created: Vec<String>,
+    /// How core refuses a placement that excludes a node.
+    pub(super) elsewhere: Option<Refusal>,
+}
+
+impl Placed {
+    /// Creates the copy, as core does for a clone under its name.
+    fn create(&mut self, clone: &RestrictedClone) -> (i64, OperationFacts) {
+        let copies = i64::try_from(self.created.len()).unwrap();
+        let mut copy = self.copy.take().unwrap_or_else(|| InstanceFacts {
+            id: INSTANCE + copies,
+            project_id: clone.project,
+            node: if clone.excluded_node.as_deref() == Some("dev") {
+                "other".into()
+            } else {
+                "dev".into()
+            },
+            name: clone.name.clone(),
+            branch: Some(clone.name.clone()),
+            domain: None,
+            production: false,
+            restricted: true,
+            status: String::new(),
+            power: "awake".into(),
+            busy: false,
+            starting_commit: None,
+            vm_template: None,
+        });
+        self.created.push(copy.node.clone());
+        let end = self.ends.pop_front().expect("no further create");
+        let operation = Uuid::new_v4();
+        let failed = matches!(end, CreateEnd::Failed(_));
+        copy.status = if failed { "failed" } else { "active" }.into();
+        self.failure = match end {
+            CreateEnd::Failed(Some(cause)) => Some(orbit_extension::CreateFailure {
+                operation,
+                node: copy.node.clone(),
+                cause: cause.into(),
+                started_at: Utc::now(),
+            }),
+            CreateEnd::Failed(None) | CreateEnd::Active => None,
+        };
+        let facts = OperationFacts {
+            id: operation,
+            kind: "instance.create".into(),
+            node: copy.node.clone(),
+            status: if failed {
+                OperationStatus::Failed
+            } else {
+                OperationStatus::Succeeded
+            },
+            error: failed.then(|| format!("the create on {} broke", copy.node)),
+            error_code: failed.then(|| "operation.failed".into()),
+            input: Value::Null,
+        };
+        let id = copy.id;
+        self.copy = Some(copy);
+        (id, facts)
+    }
+}
+
 /// One `Host::instance_check` invocation recorded by [`Fake`].
 #[derive(Debug, Clone)]
 pub(super) struct CheckCall {
@@ -118,9 +196,11 @@ pub(crate) struct Fake {
     /// How GitHub refuses the next pull request publications, while set.
     publish_refusal: Mutex<Option<Refusal>>,
     /// How core refuses the next Instance destroys, while set.
-    destroy_refusal: Mutex<Option<Refusal>>,
+    pub(super) destroy_refusal: Mutex<Option<Refusal>>,
     /// Runs once before the next Instance destroy, while set: something that lands while a teardown runs.
-    before_destroy: Mutex<Option<BeforeDestroy>>,
+    pub(super) before_destroy: Mutex<Option<BeforeDestroy>>,
+    /// While set, core keeps the start's copy across clones, lookups and destroys.
+    pub(super) placed: Mutex<Option<Placed>>,
     /// How core refuses the next restricted clones, while set; otherwise the Project has no default Instance.
     pub(super) clone_refusal: Mutex<Option<Refusal>>,
     /// The restricted clones core was asked for.
@@ -701,7 +781,23 @@ impl Host for Fake {
         _project: i64,
         _name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<InstanceFacts>>> {
-        Box::pin(async { Ok(None) })
+        let placed = self.placed.lock().unwrap();
+        let copy = placed.as_ref().and_then(|placed| placed.copy.clone());
+        Box::pin(async move { Ok(copy) })
+    }
+
+    fn create_failure(
+        &self,
+        id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::CreateFailure>>> {
+        let failure = self.placed.lock().unwrap().as_ref().and_then(|placed| {
+            let failed = placed
+                .copy
+                .as_ref()
+                .is_some_and(|copy| copy.id == id && copy.status == "failed");
+            placed.failure.clone().filter(|_| failed)
+        });
+        Box::pin(async move { Ok(failure) })
     }
 
     fn vm_create_refused(&self, _id: i64) -> BoxFuture<'_, HostResult<bool>> {
@@ -1028,8 +1124,16 @@ impl Host for Fake {
         unreachable!("restricted_instance")
     }
 
-    fn check_linux_task_placement(&self, _project: i64) -> BoxFuture<'_, HostResult<()>> {
-        Box::pin(async { Ok(()) })
+    fn check_linux_task_placement<'a>(
+        &'a self,
+        _project: i64,
+        excluded: Option<&'a str>,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        let refusal = excluded.and_then(|_| {
+            let placed = self.placed.lock().unwrap();
+            placed.as_ref().and_then(|placed| placed.elsewhere.clone())
+        });
+        Box::pin(async move { refusal.map_or(Ok(()), Err) })
     }
 
     fn instance_clone(
@@ -1049,6 +1153,11 @@ impl Host for Fake {
             if let Some(gate) = gate {
                 entered.notify_one();
                 gate.notified().await;
+            }
+            if refusal.is_none()
+                && let Some(placed) = self.placed.lock().unwrap().as_mut()
+            {
+                return Ok(placed.create(&clone));
             }
             if succeeds && refusal.is_none() {
                 return Ok((
@@ -1082,6 +1191,9 @@ impl Host for Fake {
             }
             if let Some(refusal) = self.destroy_refusal.lock().unwrap().clone() {
                 return Err(refusal);
+            }
+            if let Some(placed) = self.placed.lock().unwrap().as_mut() {
+                placed.copy = None;
             }
             Ok(None)
         })

@@ -19,6 +19,7 @@ pub mod broker;
 pub mod capacity;
 pub mod clusters;
 pub mod conn;
+pub mod create_failures;
 pub mod databases;
 pub mod deployments;
 pub mod egress;

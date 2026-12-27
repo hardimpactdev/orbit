@@ -236,6 +236,12 @@ sequenceDiagram
         N-->>G: Deliver receipt
         G->>D: Mark Route failed<br/>domain stays reserved for destroy
       end
+      opt restricted Linux copy and a confirmed node or provisioning failure
+        G->>D: Keep the typed cause with the Instance<br/>internal · create Operation
+        %%> What it does:
+        %%> - recorded only once this rollback ended, because the Operation's steps go with its end. The tasks extension reads it to decide whether the start may leave the node (see `task/start`); the Operation's public code and message do not change
+        %%> - a Linux container a failed create left stays on its node until `instance:destroy`
+      end
       G->>D: Mark Operation failed<br/>status: failed
       %%> Result:
       %%> - marks the Instance `failed`, withdraws any published Route, and records the error on `instance.create`

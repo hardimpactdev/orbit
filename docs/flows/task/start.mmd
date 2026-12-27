@@ -214,7 +214,7 @@ sequenceDiagram
         %%> - an interactive Linux task's copy is placed exactly like any other Linux task copy: it counts against `task_slots`, needs the `task_instances` opt-in, and waits in the same FIFO queue; the start names no node
         %%> - an interactive web task also sends the private preview `domain` `{reserved name}.{private suffix}` (such as `task-42-<uuid>.orbit`): the stable reserved name under the Hub's configured private suffix, so it is the same on every retry and no other task can derive it; core reserves it as the copy's own `pending` private `app` Route on the node it placed the copy on, in the same transaction as the Instance, and publishes it in the create's `route` phase; a domain another Route holds is refused `409 route.domain_conflict` and no other name is tried
         %%> - a start first requested with no Instance under its reserved name runs atomic dynamic Linux placement inside core's write transaction across `{ default.node } U { enabled same-cluster replicas }`, counting the node's awake `creating`, `active`, and `destroying` task Instances (restricted copies the tasks extension clones; never feature Instances, defaults, staged or previous defaults, production Instances, or sleeping task Instances) against each opted-in node's `task_slots` and picking the lowest-utilization ready node (see `instance/create`); when other Linux task starts are already waiting in the FIFO queue, a fresh requested start enqueues behind them and wakes the drain worker immediately so it never jumps ahead of older waiters while still admitting without cross-project head-of-line blocking
-        %%> - a start that a restart interrupted after core created the copy (on the default node or a replica node) but before the task recorded `instance_id` sends the same request again; core finds the restricted copy under the reserved name and places it from its record, never moving it across nodes even after `instance:promote`, settings changes, or filled slots (a `failed` pinned copy still enforces its pinned node's readiness and `task_slots` ceiling, waiting `429 instance.task_capacity_reached` while keeping its pin; see `instance/create`)
+        %%> - a start that a restart interrupted after core created the copy (on the default node or a replica node) but before the task recorded `instance_id` sends the same request again; core finds the restricted copy under the reserved name and places it from its record, never moving it across nodes even after `instance:promote`, settings changes, or filled slots (a `failed` pinned copy still enforces its pinned node's readiness and `task_slots` ceiling, waiting `429 instance.task_capacity_reached` while keeping its pin; see `instance/create`). Only the failover below leaves a node, after core removed the copy there
         %%> - that retry keeps the copy's Instance ID, Project, branch, source, node, `root`, `agent_home_files` and succeeded `instance.create`: core replays that Operation, sends no second create order, and the task binds it once and starts one implementer
         %%> - a waiting start with no created copy resumes as before, and a task already bound to its Instance keeps it; the Tasks Start request is unchanged
         alt default is refreshing, failed or catching up
@@ -273,6 +273,32 @@ sequenceDiagram
           G->>I: Wait for the copy<br/>instance.create · 2 h
           alt copy fails
             I--xG: Operation failed
+            opt confirmed node or provisioning failure, first in this start request
+              G->>D: Keep the failed node<br/>node · instance.create Operation · cause
+              %%> What it does:
+              %%> - core confirms the failure from the create's typed error, once the create's rollback ended: a node or Incus code such as `incus.pool_missing`, or a failure to make, boot or address the container before the checkout. A bare `409` or `5xx`, a timeout, a configuration refusal, a setup step or any later phase confirms nothing, and the start fails as below. No route or MCP tool has a field for the cause; only the text of the wait and of the attention names it
+              %%> - a start whose copy failed while the Hub was away does the same when it resumes, without another create on that node. A failure from before this start request retries in place
+              G->>I: Look for another healthy eligible node<br/>read only · failed node excluded
+              alt no other healthy node
+                G->>D: Keep the failed copy and flag start_failed<br/>failed node · cause · Operation
+                G--xC: Operation failed<br/>tasks.instance_operation_failed
+                %%> - healthy means opted in, online and with a ready replica. The default's node alone serves a fleet that opted no node in, so nothing else is eligible there
+              else another node is healthy, also when it is full
+                G->>I: Remove the failed copy<br/>instance.destroy · wait for the node
+                alt removal not confirmed
+                  G->>D: Keep the reservation and flag start_failed
+                  G--xC: Operation failed<br/>tasks.instance_operation_failed
+                  %%> - an offline node or a failed destroy leaves the copy's state unknown, so the start never makes a second one beside it
+                else copy and its record gone
+                  G->>D: Queue the start in Linux FIFO order<br/>failed node excluded · reservation given back · one transaction
+                  G-->>C: Operation succeeded<br/>result.waiting · instance.task_capacity_reached
+                  %%> - the start joins the queue behind the starts that already wait, and the worker above admits it like any other. Core passes over the failed node in the same clone transaction that checks slots and readiness
+                  %%> - it takes its one other copy when it asks core for it. A wait for a slot or a seed gives that attempt back
+                  %%> - when that copy fails for any reason, core refuses it or no other node is healthy by then, the start ends with `start_failed`, both failures in its message and no automatic retry. The second failed copy stays
+                  %%> - every step is recorded before the next, behind the attempt's fence: a restart goes on from it, and a cancel or a newer attempt stops it. An automatic retry of a transient refusal is the same start request and gets no further copy; `task:start` after the start ended is a new one
+                end
+              end
+            end
             G->>D: Clear the request and any wait<br/>reservation kept for a retried start or cancel
             %%> What it does:
             %%> - After the agent removes a fresh replica copy that failed its initial fleet check, a retried start keeps the Instance ID, node and source default. It checks capacity again and uses the current verified generation. An existing copy from another generation still fails with `instance.replica_conflict`.

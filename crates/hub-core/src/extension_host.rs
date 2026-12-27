@@ -452,7 +452,11 @@ pub trait Resources: Send + Sync + 'static {
         review: orbit_extension::ReviewedPullRequest,
     ) -> BoxFuture<'_, HostResult<orbit_extension::PublishedPullRequest>>;
 
-    fn check_linux_task_placement(&self, project: i64) -> BoxFuture<'_, HostResult<()>>;
+    fn check_linux_task_placement<'a>(
+        &'a self,
+        project: i64,
+        excluded: Option<&'a str>,
+    ) -> BoxFuture<'a, HostResult<()>>;
 
     fn instance_clone(
         &self,
@@ -910,6 +914,21 @@ impl<S: Resources> Host for HubHost<S> {
         Box::pin(async move { instances::vm_create_refused(id).await.map_err(db_error) })
     }
 
+    fn create_failure(
+        &self,
+        id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::CreateFailure>>> {
+        Box::pin(async move {
+            let failure = db::create_failures::latest(id).await.map_err(db_error)?;
+            Ok(failure.map(|failure| orbit_extension::CreateFailure {
+                operation: failure.operation.id,
+                node: failure.operation.node,
+                cause: failure.cause,
+                started_at: failure.operation.created_at,
+            }))
+        })
+    }
+
     fn instance_dependencies<'a>(
         &'a self,
         instance: &'a InstanceFacts,
@@ -1250,8 +1269,12 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
-    fn check_linux_task_placement(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {
-        self.resources.check_linux_task_placement(project)
+    fn check_linux_task_placement<'a>(
+        &'a self,
+        project: i64,
+        excluded: Option<&'a str>,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        self.resources.check_linux_task_placement(project, excluded)
     }
 
     fn instance_clone(

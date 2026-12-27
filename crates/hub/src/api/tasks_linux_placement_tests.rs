@@ -23,52 +23,46 @@ use crate::db::{self, clusters, instances as idb};
 
 fn linux_agent(fail_first_create: bool, fail_destroy: bool) -> Arc<Agent> {
     let fail_flag = AtomicBool::new(fail_first_create);
-    Agent::new(move |kind, params| {
-        let identity = json!({"container": "c".repeat(64), "inner": null});
-        match kind {
-            action::INSTANCE_REPLICA => match params["action"]["step"].as_str().unwrap() {
-                "probe" => Ok(json!("192.168.42.11")),
-                "inspect" => Ok(identity),
-                "offer" => Ok(json!({"sealed": "fixture", "operation": "fixture"})),
-                "verify" => {
-                    Ok(json!({"generation": params["plan"]["generation"], "identity": identity}))
-                }
-                "cleanup" => Ok(json!({"generation": params["plan"]["generation"]})),
-                _ => Ok(json!({})),
-            },
-            action::INSTANCE_CREATE => {
-                if fail_flag.swap(false, Ordering::SeqCst) {
-                    return Err(ActionError::coded(
-                        "instance.create_failed",
-                        "simulated create failure",
-                    ));
-                }
-                let id = params["instance_id"].as_i64().unwrap();
-                Ok(json!({
-                    "container": format!("instance-{id}"),
-                    "address": "10.253.0.41",
-                    "branch": params["branch"],
-                    "commit": C1,
-                    "conn": {"environment_id": format!("env-{id}")},
-                    "started": [],
-                    "phases": {},
-                }))
-            }
-            action::INSTANCE_DESTROY => {
-                if fail_destroy {
-                    return Err(ActionError::coded(
-                        "instance.destroy_failed",
-                        "simulated destroy failure",
-                    ));
-                }
-                Ok(json!({}))
-            }
-            action::INSTANCE_SLEEP => Ok(json!({})),
-            action::INSTANCE_SLEEP_FROZEN => Ok(json!({"sleep": "frozen"})),
-            action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => Ok(json!({"installed": []})),
-            _ => Ok(json!({})),
-        }
+    Agent::new(move |kind, params| match kind {
+        action::INSTANCE_CREATE if fail_flag.swap(false, Ordering::SeqCst) => Err(
+            ActionError::coded("instance.create_failed", "simulated create failure"),
+        ),
+        action::INSTANCE_DESTROY if fail_destroy => Err(ActionError::coded(
+            "instance.destroy_failed",
+            "simulated destroy failure",
+        )),
+        _ => Ok(linux_answer(kind, params)),
     })
+}
+
+/// What a healthy Linux node answers.
+fn linux_answer(kind: &str, params: &Value) -> Value {
+    let identity = json!({"container": "c".repeat(64), "inner": null});
+    match kind {
+        action::INSTANCE_REPLICA => match params["action"]["step"].as_str().unwrap() {
+            "probe" => json!("192.168.42.11"),
+            "inspect" => identity,
+            "offer" => json!({"sealed": "fixture", "operation": "fixture"}),
+            "verify" => json!({"generation": params["plan"]["generation"], "identity": identity}),
+            "cleanup" => json!({"generation": params["plan"]["generation"]}),
+            _ => json!({}),
+        },
+        action::INSTANCE_CREATE => {
+            let id = params["instance_id"].as_i64().unwrap();
+            json!({
+                "container": format!("instance-{id}"),
+                "address": "10.253.0.41",
+                "branch": params["branch"],
+                "commit": C1,
+                "conn": {"environment_id": format!("env-{id}")},
+                "started": [],
+                "phases": {},
+            })
+        }
+        action::INSTANCE_SLEEP_FROZEN => json!({"sleep": "frozen"}),
+        action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => json!({"installed": []}),
+        _ => json!({}),
+    }
 }
 
 pub(super) fn linux_app() -> Application {
@@ -2186,4 +2180,325 @@ async fn queued_task_edit_capacity_wait_keeps_position_until_release(app: Applic
     assert!(task_copy(project, &ids[1]).await.is_some());
     assert_eq!(show(&s, &ids[1]).await["title"], "Updated");
     assert_eq!(reserved(&ids[0]).await, None);
+}
+
+/// A Linux start leaves the node its copy failed on once, only for a confirmed node or provisioning failure, and takes
+/// its other copy through the same queue, slots and eligibility as any start.
+mod start_failover_respects_placement {
+    use super::{super::runner as mac, *};
+    use crate::bus::fake::Run;
+
+    /// How the create of a copy of Project `slug` fails on `node`, if it does.
+    fn broken(node: &str, slug: &str, vm: bool) -> Option<ActionError> {
+        let phase = |phase: &str, text: &str| ActionError::from(text).in_phase(phase);
+        Some(match slug {
+            "pool-gone" if node == "beast" => ActionError::coded("incus.pool_missing", "no pool"),
+            "no-boot" if node == "beast" => phase(
+                "container",
+                "systemd in c did not come up within 90s: offline",
+            ),
+            "everywhere" => phase("container", "incus.operation_failed: no space left"),
+            "generic" => "the node said no".into(),
+            "timeout" => ActionError::coded("operation.timed_out", "the node did not answer"),
+            "config" => ActionError::coded("params.steps", "a step is not valid"),
+            "setup" => ActionError::coded("instance.setup_step_failed", "exit 1").in_phase("steps"),
+            _ if vm => ActionError::coded("instance.host_unavailable", "no VM host"),
+            _ => return None,
+        })
+    }
+
+    fn failing_app() -> Application {
+        crate::app::testing_with(|state| {
+            state.hooks.refresh_replicas = Some(crate::api::instances::replicas::refresh);
+            let agent = Agent::new_with_node(|node, kind, params| {
+                if kind == action::INSTANCE_CREATE {
+                    let url = params["repository_url"].as_str().unwrap_or_default();
+                    let slug = url.rsplit('/').next().unwrap().trim_end_matches(".git");
+                    if let Some(error) = broken(node, slug, !params["vm_template"].is_null()) {
+                        return Err(error);
+                    }
+                }
+                Ok(linux_answer(kind, params))
+            });
+            state.bus =
+                Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+        })
+    }
+
+    /// Nodes `beast` and `shark` in one Cluster, each with `slots` task slots.
+    async fn pool(app: &Application, slots: u16) -> TestState {
+        let (s, _) = ready(app).await;
+        add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+        add_linux_node(&s, "shark", "10.44.0.6", None, true).await;
+        let fields = clusters::Fields {
+            name: "lan".into(),
+            tld: None,
+        };
+        let cluster = clusters::insert(&fields, Utc::now()).await.unwrap();
+        for node in ["beast", "shark"] {
+            clusters::add_member(cluster, node, Utc::now())
+                .await
+                .unwrap();
+            patch_task_settings(&s, node, json!(true), json!(slots)).await;
+        }
+        s
+    }
+
+    /// Project `slug` with its default on `beast` and a ready replica on `shark`.
+    async fn project(s: &TestState, slug: &str) -> (i64, i64) {
+        let project = create_project(s, slug).await;
+        let default = add_default(project, "beast").await;
+        enable_replica(s, default, "shark").await;
+        (project, default)
+    }
+
+    /// The nodes that got orders of `kind`, in order, after the first `skip`.
+    fn orders(s: &TestState, kind: &str, skip: usize) -> Vec<String> {
+        let runs: Vec<Run> = s.bus.agent().unwrap().runs();
+        let runs = runs.into_iter().filter(|run| run.kind == kind);
+        runs.skip(skip).map(|run| run.node).collect()
+    }
+
+    async fn awake() -> (usize, usize) {
+        (
+            idb::awake_task_copy_count("beast").await.unwrap(),
+            idb::awake_task_copy_count("shark").await.unwrap(),
+        )
+    }
+
+    async fn needs_attention(s: &TestState, task: &Value, evidence: &[&str]) {
+        let shown = show(s, task).await;
+        assert_eq!(shown["status"], "todo", "{shown}");
+        assert_eq!(shown["attention"]["reason"], "start_failed", "{shown}");
+        assert_eq!(shown["start_waiting"], Value::Null, "{shown}");
+        let message = shown["attention"]["message"].as_str().unwrap();
+        for part in evidence {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+    }
+
+    #[laravel::test(app = failing_app)]
+    async fn a_confirmed_failure_takes_the_other_healthy_node(app: Application) {
+        let s = pool(&app, 2).await;
+        for (round, slug) in ["pool-gone", "no-boot"].into_iter().enumerate() {
+            let (project, _) = project(&s, slug).await;
+            let task = todo_task(&s, project).await;
+            let first = begin_start(&app, &s, &task).await;
+            assert_eq!(first.status, db::Status::Succeeded, "{first:?}");
+            let waiting = &first.result.as_ref().unwrap()["waiting"];
+            assert_eq!(waiting["code"], INSTANCE_TASK_CAPACITY_REACHED);
+            assert!(waiting["message"].as_str().unwrap().contains("node beast"));
+
+            settle_linux_wakeups(&app).await;
+            let copy = wait_task_copy(project, &task).await;
+            assert_eq!(wait_create_for(&s, copy.id).await["status"], "succeeded");
+            assert_eq!(copy.node, "shark");
+            assert_eq!(
+                orders(&s, action::INSTANCE_CREATE, round * 2),
+                ["beast", "shark"]
+            );
+            assert_eq!(orders(&s, action::INSTANCE_DESTROY, round), ["beast"]);
+            // The failed copy left neither a record nor a slot behind.
+            assert_eq!(awake().await, (0, round + 1));
+            let copies = db::sql(
+                "SELECT COUNT(*) FROM instances WHERE project_id = ?1 AND name != 'default'",
+            )
+            .unwrap()
+            .bind(project)
+            .scalar::<i64>()
+            .await
+            .unwrap();
+            assert_eq!(copies, Some(1));
+        }
+    }
+
+    #[laravel::test(app = failing_app)]
+    async fn a_full_other_node_is_waited_for_in_fifo_order(app: Application) {
+        let s = pool(&app, 1).await;
+        let (failing, _) = project(&s, "pool-gone").await;
+        let (healthy, default) = project(&s, "healthy").await;
+        let held = add_active_task_copy(healthy, default, "shark", "held-shark").await;
+
+        // The older waiter queues while the failing copy still holds beast's only slot.
+        let agent = Arc::clone(s.bus.agent().unwrap());
+        agent.hold_kind(action::INSTANCE_CREATE);
+        let task = todo_task(&s, failing).await;
+        let (st, body) = call(&s, Method::POST, &format!("{T}/{task}/start"), None).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+        agent.wait_for_held_receipt().await;
+        let older = todo_task(&s, healthy).await;
+        begin_start(&app, &s, &older).await;
+        s.bus.release_held();
+        lifecycle_done(&app, &body["data"], "tasks.provision").await;
+        settle_linux_wakeups(&app).await;
+        let first = wait_task_copy(healthy, &older).await;
+        assert_eq!(first.node, "beast", "the older start took the freed slot");
+        wait_create_for(&s, first.id).await;
+        assert_eq!(show(&s, &task).await["start_waiting"]["position"], 1);
+
+        // A free slot on the node it left is none for it, and starts no Operation.
+        let provisions = || async {
+            db::sql("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.provision'")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap()
+        };
+        let before = provisions().await;
+        idb::set_power(first.id, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        settle_linux_wakeups(&app).await;
+        assert_eq!(awake().await, (0, 1));
+        assert!(task_copy(failing, &task).await.is_none());
+        let shown = show(&s, &task).await;
+        assert_eq!(
+            shown["start_waiting"]["code"],
+            INSTANCE_TASK_CAPACITY_REACHED
+        );
+        assert_eq!(provisions().await, before);
+
+        idb::set_power(held, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        settle_linux_wakeups(&app).await;
+        let copy = wait_task_copy(failing, &task).await;
+        assert_eq!(copy.node, "shark");
+        assert_eq!(wait_create_for(&s, copy.id).await["status"], "succeeded");
+        assert_eq!(awake().await, (0, 1));
+    }
+
+    #[laravel::test(app = failing_app)]
+    async fn no_healthy_other_node_needs_attention_and_keeps_the_copy(app: Application) {
+        let s = pool(&app, 1).await;
+        let (project, default) = project(&s, "pool-gone").await;
+        let stops = async |task: &Value| {
+            let op = begin_start(&app, &s, task).await;
+            assert_eq!(op.status, db::Status::Failed, "{op:?}");
+            assert_eq!(
+                op.error_code.as_deref(),
+                Some("tasks.instance_operation_failed")
+            );
+            settle_linux_wakeups(&app).await;
+            let evidence = [
+                "node beast (incus.pool_missing",
+                "No other healthy Linux task node",
+            ];
+            needs_attention(&s, task, &evidence).await;
+            let copy = task_copy(project, task).await.unwrap();
+            assert_eq!(
+                (copy.node.as_str(), copy.status.as_str()),
+                ("beast", "failed")
+            );
+        };
+        patch_task_settings(&s, "shark", json!(false), json!(null)).await;
+        stops(&todo_task(&s, project).await).await;
+        patch_task_settings(&s, "shark", json!(true), json!(1)).await;
+        s.presence.forget("shark");
+        stops(&todo_task(&s, project).await).await;
+        crate::presence::test_seen("shark", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        let held = add_active_task_copy(project, default, "shark", "held-shark").await;
+
+        // A full node is healthy. It stops being one while the start waits: eligibility counts again at dispatch.
+        let task = todo_task(&s, project).await;
+        assert_eq!(
+            begin_start(&app, &s, &task).await.status,
+            db::Status::Succeeded
+        );
+        settle_linux_wakeups(&app).await;
+        assert_eq!(show(&s, &task).await["start_waiting"]["position"], 1);
+        patch_task_settings(&s, "shark", json!(false), json!(null)).await;
+        settle_linux_wakeups(&app).await;
+        needs_attention(&s, &task, &["node beast", "No other Linux task node took"]).await;
+        assert!(task_copy(project, &task).await.is_none());
+
+        // A replica that missed a deployment is not ready.
+        patch_task_settings(&s, "shark", json!(true), json!(1)).await;
+        idb::set_power(held, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        let next = "2".repeat(40);
+        idb::set_seed(default, &format!("seed-{next}"), &next, Utc::now())
+            .await
+            .unwrap();
+        stops(&todo_task(&s, project).await).await;
+        assert_eq!(orders(&s, action::INSTANCE_CREATE, 0), ["beast"; 4]);
+        assert_eq!(orders(&s, action::INSTANCE_DESTROY, 0), ["beast"]);
+    }
+
+    #[laravel::test(app = failing_app)]
+    async fn any_other_failure_keeps_the_copy_on_its_node(app: Application) {
+        let s = pool(&app, 1).await;
+        for slug in ["generic", "timeout", "config", "setup"] {
+            let (project, _) = project(&s, slug).await;
+            let task = todo_task(&s, project).await;
+            let op = begin_start(&app, &s, &task).await;
+            assert_eq!(op.status, db::Status::Failed, "{slug}: {op:?}");
+            assert_eq!(
+                op.error_code.as_deref(),
+                Some("tasks.instance_operation_failed")
+            );
+            settle_linux_wakeups(&app).await;
+            let shown = show(&s, &task).await;
+            assert_eq!(shown["needs_attention"], false, "{slug}: {shown}");
+            let copy = task_copy(project, &task).await.unwrap();
+            assert_eq!(
+                (copy.node.as_str(), copy.status.as_str()),
+                ("beast", "failed"),
+                "{slug}"
+            );
+        }
+        assert_eq!(orders(&s, action::INSTANCE_CREATE, 0), ["beast"; 4]);
+        assert_eq!(orders(&s, action::INSTANCE_DESTROY, 0), [""; 0]);
+    }
+
+    #[laravel::test(app = failing_app)]
+    async fn a_second_failure_ends_the_start(app: Application) {
+        let s = pool(&app, 1).await;
+        let (project, _) = project(&s, "everywhere").await;
+        let task = todo_task(&s, project).await;
+        begin_start(&app, &s, &task).await;
+        settle_linux_wakeups(&app).await;
+        let copy = wait_task_copy(project, &task).await;
+        wait_create_for(&s, copy.id).await;
+        settle_linux_wakeups(&app).await;
+        let evidence = [
+            "node beast (incus.operation_failed",
+            "on node shark, failed too",
+        ];
+        for _ in 0..200 {
+            if show(&s, &task).await["needs_attention"] == true {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        needs_attention(&s, &task, &evidence).await;
+        crate::extensions::reconcile_runtime("tasks").await;
+        settle_linux_wakeups(&app).await;
+        assert_eq!(orders(&s, action::INSTANCE_CREATE, 0), ["beast", "shark"]);
+        assert_eq!(orders(&s, action::INSTANCE_DESTROY, 0), ["beast"]);
+        assert_eq!(awake().await, (0, 0));
+    }
+
+    #[laravel::test(app = failing_app)]
+    async fn a_pinned_mac_runner_never_moves(app: Application) {
+        let s = pool(&app, 1).await;
+        mac::branch_from_main().await;
+        mac::node(&s, mac::MAC, "macos", true).await;
+        let (st, body) = mac::set_project_runner(&s, mac::runner(mac::MAC, "mac-base")).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let shop = body["data"]["id"].as_i64().unwrap();
+        let task = todo_task(&s, shop).await;
+        let op = begin_start(&app, &s, &task).await;
+        assert_eq!(op.status, db::Status::Failed, "{op:?}");
+        settle_linux_wakeups(&app).await;
+        assert_eq!(orders(&s, action::INSTANCE_CREATE, 0), [mac::MAC]);
+        assert_eq!(task_copy(shop, &task).await.unwrap().node, mac::MAC);
+        assert_eq!(
+            mac::count("SELECT COUNT(*) FROM task_start_failovers").await,
+            0
+        );
+    }
 }

@@ -233,6 +233,8 @@ struct Create {
     stage_default: bool,
     /// A macOS runner: the Instance is a `VMPal` clone of the typed template on that node, not a copy of the default.
     runner: Option<orbit_extension::MacRunner>,
+    /// The Linux node a restricted clone's start already failed on: placement passes over it.
+    excluded_node: Option<String>,
 }
 
 /// Validates optional `databases` on `instance:create`: a list of at most 16 entries, each either
@@ -428,6 +430,7 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
         bun_version,
         stage_default,
         runner: None,
+        excluded_node: None,
     })
 }
 
@@ -586,7 +589,11 @@ struct ReadyTaskCandidate {
 }
 
 /// A capacity signal can concern a different Project. This snapshot reserves nothing.
-pub async fn check_linux_task_placement(state: &AppState, project: i64) -> ApiResult<()> {
+pub async fn check_linux_task_placement(
+    state: &AppState,
+    project: i64,
+    excluded: Option<&str>,
+) -> ApiResult<()> {
     let p = pdb::get_project_by_id(project)
         .await?
         .ok_or_else(|| ApiError::not_found("Project"))?;
@@ -594,7 +601,7 @@ pub async fn check_linux_task_placement(state: &AppState, project: i64) -> ApiRe
         .kind
         .parse()
         .map_err(|error| ApiError::validation("type", error))?;
-    linux_task_node(state, &p, kind).await.map(|_| ())
+    linux_task_node(state, &p, kind, excluded).await.map(|_| ())
 }
 
 /// Atomically derives eligible Linux task nodes for a fresh restricted clone inside
@@ -606,7 +613,8 @@ async fn select_linux_task_placement(
     kind: ProjectType,
     c: &Create,
 ) -> ApiResult<(Create, db::Node, Instance, bool)> {
-    let (selected, seed, nested) = linux_task_node(state, p, kind).await?;
+    let (selected, seed, nested) =
+        linux_task_node(state, p, kind, c.excluded_node.as_deref()).await?;
     let placed = Create {
         node: selected.name.clone(),
         root: seed.root.clone(),
@@ -617,10 +625,13 @@ async fn select_linux_task_placement(
     Ok((placed, selected, seed, nested))
 }
 
+/// With `excluded`, a start already failed on that node: it is no candidate, but it still counts for the fleet's opt-in.
+/// The start then waits only for a healthy other node to free a slot. When none is healthy, it is refused.
 async fn linux_task_node(
     state: &AppState,
     p: &Project,
     kind: ProjectType,
+    excluded: Option<&str>,
 ) -> ApiResult<(db::Node, Instance, bool)> {
     let seed = idb::by_name(p.id, DEFAULT).await?.ok_or_else(|| {
         ApiError::conflict(
@@ -657,7 +668,9 @@ async fn linux_task_node(
     let selected = if !explicit_opt_in {
         // Legacy unconfigured fallback: treat `seed.node` alone as opted in (respecting its
         // `task_slots` if set, otherwise uncapped). Never send tasks to unconfigured replicas.
-        let Some(node) = seed_node.filter(is_linux_app_dev) else {
+        let Some(node) =
+            seed_node.filter(|n| is_linux_app_dev(n) && Some(n.name.as_str()) != excluded)
+        else {
             return Err(ApiError::conflict(
                 orbit_proto::instance::INSTANCE_NO_ELIGIBLE_TASK_NODE,
                 format!(
@@ -709,7 +722,7 @@ async fn linux_task_node(
         // and `task_slots >= 1` are eligible.
         let mut opted_in = Vec::new();
         for node in seed_node.into_iter().chain(replica_nodes) {
-            if !is_linux_app_dev(&node) {
+            if !is_linux_app_dev(&node) || Some(node.name.as_str()) == excluded {
                 continue;
             }
             if node.settings.task_instances == Some(true)
@@ -729,6 +742,7 @@ async fn linux_task_node(
         }
 
         let mut ready = Vec::new();
+        let mut healthy = false;
         for (node, cap) in opted_in {
             if !state.presence.is_online(&node.name)
                 || state.node_states.provider_clis_failed(&node.name)
@@ -746,6 +760,8 @@ async fn linux_task_node(
             {
                 continue;
             }
+            // Only its slots or ports can still hold the copy up.
+            healthy = true;
             if cdb::free_port(&node.name, state.conn_ports)
                 .await?
                 .is_none()
@@ -762,6 +778,18 @@ async fn linux_task_node(
                 occupied,
                 cap,
             });
+        }
+        if ready.is_empty()
+            && !healthy
+            && let Some(excluded) = excluded
+        {
+            return Err(ApiError::conflict(
+                orbit_proto::instance::INSTANCE_NO_ELIGIBLE_TASK_NODE,
+                format!(
+                    "No Linux task node for project {} other than {excluded} is online with a ready replica.",
+                    p.slug
+                ),
+            ));
         }
         if ready.is_empty() {
             return Err(ApiError::new(
@@ -1170,6 +1198,7 @@ pub async fn clone_restricted(
             bun_version: None,
             stage_default: false,
             runner: Some(runner),
+            excluded_node: None,
         };
         return create_instance(state, request, Some(clone.files)).await;
     }
@@ -1192,6 +1221,7 @@ pub async fn clone_restricted(
         bun_version: None,
         stage_default: false,
         runner: None,
+        excluded_node: clone.excluded_node,
     };
     create_instance(state, request, Some(clone.files)).await
 }
@@ -1226,6 +1256,15 @@ async fn create_instance(
             ));
         }
         let recorded = recorded_placement(&p, &c, files.is_some()).await?;
+        // Core removes the copy on the node a start leaves before the start asks again; one found there is never replayed.
+        if let Some(recorded) = &recorded
+            && c.excluded_node.as_ref() == Some(&recorded.node)
+        {
+            return Err(ApiError::conflict(
+                "instance.placement_conflict",
+                "Instance placement is immutable.",
+            ));
+        }
         let linux_restricted = files.is_some() && c.runner.is_none();
         let mut existing = idb::by_name(p.id, &name).await?;
         // A rolled-back capacity refusal can relinquish its name and ports for

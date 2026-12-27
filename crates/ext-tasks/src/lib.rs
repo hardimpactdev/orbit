@@ -58,6 +58,7 @@ mod correction;
 mod correction_approval_migration;
 mod dependencies;
 mod evidence;
+mod failover;
 mod feedback;
 /// The migration that makes a fix-up's subtask nullable, for the test that it keeps every fix-up.
 #[cfg(test)]
