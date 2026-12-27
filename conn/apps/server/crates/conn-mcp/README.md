@@ -1,7 +1,7 @@
 # conn-mcp
 
 `/mcp` for the Conn Server: the upstream tool server that agents inside a thread, and outside callers
-such as Orbit's Swamp, call over MCP. The upstream server (`apps/server/src/mcp/McpHttpServer.ts`) is
+such as the Orbit Agent, call over MCP. The upstream server (`apps/server/src/mcp/McpHttpServer.ts`) is
 the reference; this crate is our own implementation on the `Engine` trait.
 
 | Path                              | Holds                                                             |
@@ -25,7 +25,7 @@ The route is `crates/conn-server/src/routes/mcp.rs`; `serve.rs` builds the servi
 
 ## Transport
 
-Measured on a live upstream server at the pinned commit (`tools/mcp-client.mjs` drives both servers).
+Measured on a live upstream server at the pinned commit.
 
 - One endpoint, `POST /mcp`, protocol **2025-06-18**. Any `initialize` version gets 2025-06-18,
   as the upstream server answers. The upstream server also serves sessionless 2026-07-28; no upstream caller uses it.
@@ -47,7 +47,7 @@ Measured on a live upstream server at the pinned commit (`tools/mcp-client.mjs` 
   such as `conn_queue`'s `beforeRunId`). Type, length, range and literal failures use Effect's
   words: `Expected string` (`| null` for an optional field), `Expected a value with a length of
   at most 4000`, `Expected a value between 1 and 100`, `Expected an integer`, `Expected "a" |
-  "b"`; parity checks each against the upstream server. String lengths count UTF-16 units.
+  "b"`, as the upstream server does. String lengths count UTF-16 units.
   `environmentId` naming another environment runs the tool there (see "Linked
   environments"); with linked environments off it is `capability_denied`, as in upstream.
 
@@ -68,8 +68,8 @@ Measured on a live upstream server at the pinned commit (`tools/mcp-client.mjs` 
   `pairing-code` decision, the token; no browser approval page), but refuses the session of a
   stored peer link on `/mcp` with 401 (plan 227). It still takes an environment session from
   the desktop, the CLI or the Orbit Hub, and refuses one an ordinary pairing code granted.
-  Orbit's Swamp driver authenticates with an `Orbit Swamp`
-  session from `t3 auth session issue`. A session that may already drive threads over `/ws`
+  The Orbit Agent issues its own short sessions with `conn-server auth session issue` (`relay_args`
+  in `crates/agent/src/conn_guest.rs`). A session that may already drive threads over `/ws`
   gains nothing new on `/mcp`. `Conn-Sender-Thread` is read, not stored (no `linkedSender`).
 - Write tools check the caller as `McpToolAccess.ts` does (`tools/mod.rs`, `writing_caller` and
   `writes_threads`). A read-only client is refused. A thread caller must still be live: its
@@ -140,8 +140,7 @@ Where they differ, because the engine does not do it yet:
   message hits from the engine's index (one per thread, outside the title hits), with a fifth of
   the slots kept for messages. Not ported: typos and joined words ("vscode" for "VS Code"),
   upstream's title scoring and message ranking (`rankMessageMatches`, `compareHits`). Ours orders titles by activity and takes each thread's newest message hit;
-  upstream takes the best match, then the user's words. Parity compares titles and sources in order
-  for three queries on one thread, so this gap is not covered there.
+  upstream takes the best match, then the user's words.
 - `conn_thread_organize`: the own agent's settle mid-turn waits in the background for the run
   (`settleAfterRun`, 24 h, at most one wait per thread). It does not check upstream's "a watch
   started after the request keeps the thread active".
@@ -339,29 +338,18 @@ To serve one: add its name to `tools.implemented`, its definition to `src/catalo
 
 ## What Orbit needs
 
-From Orbit `origin/main` at `77f6bf5c22` (read by ref; the local checkout is older).
+Paths here start at the repository root.
 
-- **MCP (planned Swamp `t3` driver)** — `docs/reference/development-containers.md`, "Swamp drives
-  upstream": `POST <url>/mcp`, `Authorization: Bearer <Orbit Swamp session>`; `conn_project_list` (the
-  project at `/srv/workspace`); `conn_thread_launch` (`projectId, title, message, modelSelection
-  {instanceId, model, options:{effort}}, runtimeMode: full-access, interactionMode: default,
-  workspaceStrategy:{type: root}, clientRequestId: operation-<id>`); `conn_thread_send`
-  (`threadId, message, mode: queue, clientRequestId`); `conn_thread_wait` (`threadId, runId,
-  timeoutMs`); `conn_pending_request` (`action: read`); `conn_thread_read` (`view: activity`,
-  `afterPosition`); `conn_thread_interrupt` (`threadId, runId`). A retried launch or send with the
-  same `clientRequestId` and session must return the same run. No code calls `/mcp` yet.
-- **WebSocket** — `swamp/extensions/behaviors/operations/conn-revocation/read_sessions.ts:22-76`:
-  `/ws?orchestrationProtocol=2` with a bearer header, `subscribeAuthAccess`, first snapshot only.
-  Planned (doc): `/api/auth/websocket-ticket`, `orchestration.getThreadProjection`,
-  `orchestration.forceStopThread`.
-- **HTTP** — `GET /.well-known/conn/environment` (readiness, 30 × 1 s, `instance-container-phase.yml:866`;
-  `HttpT3ServerClient.php:56`); `GET /api/auth/session` (`:72`, `instance-container-phase.yml:922`);
-  `POST /api/auth/clients/revoke` and `/api/auth/pairing-links/revoke` (`workflow-operation-conn-pairing-revoke.yaml:148,197`).
-- **CLI** — `t3 auth session issue --label "Orbit Hub"|"Orbit Swamp"
-  --token-only` (stdout: the token only, `:917`).
-- **Start** — `t3 serve --host=0.0.0.0 --port=3773 --no-browser` as `agent`, state in
-  `~/.t3/userdata`, `settings.json` merged with `linkedEnvironmentsEnabled: true`
-  (`apps/gateway/app/Domain/Instances/InstanceImage.php`, `InstanceContainer.php:291,304`).
+- **Task turns:** the Orbit Agent's relay (`crates/agent/src/conn_relay/http.rs`) calls `/mcp` with a
+  bearer session. It uses `conn_thread_launch` (`existing_folder`, no project row needed),
+  `conn_thread_configure`, `conn_thread_send`, `conn_thread_read` and `conn_thread_wait`, and the
+  `orbit_review_*` tools for read-only reviews. A retried launch or send with the same
+  `clientRequestId` and session must return the same run.
+- **Not on `/mcp`:** events, open work, annotations and the model catalog go over `/api/orbit/*`,
+  readiness over `/.well-known/conn/environment`, and session checks and revocation over `/api/auth/*`.
+- **Live proofs:** `proofs/task/lifecycle.test.ts` runs task turns and a review, and
+  `proofs/conn/session-events.test.ts` covers sessions and events. [proofs/README.md](../../../../../proofs/README.md)
+  says how to run them.
 
 ## The SDK or our own
 
@@ -378,15 +366,15 @@ build is commit `35cfdba72b`). macOS arm64, release profile, `ps` RSS and `footp
 
 `rmcp` brings 29 crates of its own (futures, schemars, chrono, tracing, tokio-util, uuid, ...), 0.94 MB, and
 about 0.12 MB per open session: each session runs a worker task with its own channels until 5
-idle minutes pass. Agents keep a session per CLI process and Swamp may open one per step, so that
+idle minutes pass. Agents keep a session per CLI process, so that
 is the cost that grows. It also always answers over SSE. Ours is about 300 lines (`transport.rs`,
 `sessions.rs`). We keep ours. Revisit when upstream moves to a protocol revision we do not serve;
 `35cfdba72b` shows the SDK wiring.
 
 ## Checks and drift
 
-- `cargo test -p conn-mcp` (offline, the engine's fake provider): the transport statuses; Swamp's
-  flow including idempotent launch and send; read-only clients; an agent's credential, its
+- `cargo test -p conn-mcp` (offline, the engine's fake provider): the transport statuses; an outside
+  caller's flow including idempotent launch and send; read-only clients; an agent's credential, its
   delegated task and its wake; every result checked against the tool's TS `outputSchema`; the
   catalog equal to `fixtures/ts-tools-list.json`; bounded credentials and sessions.
 - Edit the tool catalog by hand and test each changed schema and handler.
@@ -421,7 +409,7 @@ tools are hidden from delegated children (`src/subagent-hidden.txt`).
 checks out the repository (`locateProject`), and the stored guide comes from the panel's
 `reviewGuide`. `write_pull_request_guides` locates each target the same way and asks the
 panel's `generateReviewGuide`, four at a time; each target fails alone. The watch loop that wakes the thread is the
-server's (`conn-server/src/methods/pull_requests/watches.rs`).
+server's (`conn-pull-requests/src/watches.rs`).
 
 Nested array elements are type-checked field by field (`catalog::check_arguments`), as
 Effect decodes `create_threads`' `threads`.

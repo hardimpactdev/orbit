@@ -9,7 +9,8 @@ Every statement carries its source:
 - **[code]**: read in code. A path is given. `M/` is the Conn monorepo at the pin
   (`b12470dcad`). `O/` is a shallow clone of `hardimpactdev/orbit`, taken on 2026-11-14.
   `R/` is this repository.
-- **[docs]**: read in a document. A path is given.
+- **[docs]**: read in a document. A path is given. `docs/status.md` was a log that is now only in
+  Git history.
 - **[brief]**: a fact from the orchestrator's brief. I did not check it.
 - **[estimate]**: my estimate. The basis is given.
 
@@ -710,7 +711,8 @@ Every stage is built and proven in isolation first:
 | 3. The Mac with the desktop app | (b) for the desktop: previews and the agent browser, devices, PR panels, provider sign-in. A native spawn path (no `ELECTRON_RUN_AS_NODE`, `--bootstrap-fd 3`). A replacement for fds 4 to 7 (updates, telemetry, the in-app browser), or an explicit drop. Signed binaries. | As stage 2, from a copy of the Mac's upstream home | The binary in the isolated desktop copy's bundle. The desktop updates the server by updating itself. The SDK host could run on Electron's own Node (`ELECTRON_RUN_AS_NODE`) instead of a 152 MB single executable [estimate]. | The isolated desktop copy, with its own data folder and home; Conn's desktop keeps its upstream server | Nick uses the isolated desktop for one project | Use the normal Conn app |
 | 4. The upstream server leaves Conn | Stages 1 to 3 have run for an agreed time. The loose fork's merge gate (section 10) works. | None new | Conn's desktop and mobile take the client copy's changes | Only now does `nckrtl/conn` change | A Conn release with the Conn Server | The previous Conn release, which still bundles the upstream server |
 
-**The converter.** Built for threads and projects (2026-11-21): `conn-engine/src/upstream_import.rs`,
+**The converter.** Removed on 2026-12-21; the server now ignores upstream's state. As built for
+threads and projects (2026-11-21): `conn-engine/src/upstream_import.rs`,
 run by `serve` at the first start in an upstream state folder (`docs/status.md`, "upstream state import").
 Scheduled tasks, peer links and sessions are not converted.
 

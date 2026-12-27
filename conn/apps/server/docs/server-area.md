@@ -173,7 +173,7 @@ that list.
 3. **Sign-in and install.** The upstream server holds tokens only for managed ChatGPT (its own
    OAuth) and Cursor (what the SDK returns). `provider.auth.*` is served as upstream serves it for
    Claude, Codex and Grok: a `ProviderSetupError`, and users run `codex login` and the
-   `claude` CLI (status.md, "Provider sign-in"). Open: run the Cursor sign-in in the SDK
+   `claude` CLI. Open: run the Cursor sign-in in the SDK
    host, where only the SDK touches the credential.
 4. **Updates and restart.** All of them change software or need a supervisor that Orbit
    containers do not have. Options: leave them unserved and unadvertised (now); or let Orbit
@@ -250,8 +250,7 @@ that list.
   lists and limits, a runtime-mode ceiling, update rules and `limits.webhookTasks`. It applies
   in a container when the image has that file. Not built: it is not small, and whether Orbit
   images will carry one is Nick's call.
-- **Stricter than the upstream server, on purpose** (security faults upstream also has; see
-  `docs/status.md`, "Faults found in the upstream server"):
+- **Stricter than the upstream server, on purpose** (security faults upstream also has):
   - *The saved key and the marker.* An unsaved config whose key is the redaction marker gets
     the saved key only when the caller holds `providers:manage`; otherwise no key is sent
     (`methods/text_generation.rs`). Upstream fills it in for any `settings:write` caller, to any

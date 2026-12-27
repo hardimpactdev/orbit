@@ -1302,28 +1302,36 @@ mod tests {
         (PeerLinks::new(environment, engine), thread)
     }
 
-    /// A loopback port that accepts connections and never answers; counts those open at once.
+    /// A loopback peer that never answers; counts the probes of its own origin open at once. The
+    /// origin carries `marker`: a port another test freed may be reused here while that test still
+    /// dials it, and its requests do not count.
     async fn silent_peer(
+        marker: &str,
         open: Arc<std::sync::atomic::AtomicUsize>,
         most: Arc<std::sync::atomic::AtomicUsize>,
     ) -> String {
         use std::sync::atomic::Ordering;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let ours = format!("GET /{marker}/");
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                let now = open.fetch_add(1, Ordering::SeqCst) + 1;
-                most.fetch_max(now, Ordering::SeqCst);
-                let open = open.clone();
+                let (open, most, ours) = (open.clone(), most.clone(), ours.clone());
                 tokio::spawn(async move {
                     use tokio::io::AsyncReadExt;
+                    let mut start = vec![0u8; ours.len()];
+                    if socket.read_exact(&mut start).await.is_err() || start != ours.as_bytes() {
+                        return;
+                    }
+                    let now = open.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
                     let mut buf = [0u8; 1024];
                     while matches!(socket.read(&mut buf).await, Ok(n) if n > 0) {}
                     open.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
-        format!("http://{addr}")
+        format!("http://{addr}/{marker}")
     }
 
     /// A good `ExecutionEnvironmentDescriptor` for `environmentId` `environment:peer`.
@@ -1563,23 +1571,38 @@ mod tests {
     /// Descriptor probes in flight at once are bounded.
     #[tokio::test(flavor = "current_thread")]
     async fn probes_in_flight_are_bounded() {
+        use std::sync::atomic::Ordering;
+        use tokio::io::AsyncWriteExt;
         let (peers, _) = links_with_a_running_thread("caps").await;
         let (open, most) = (
             Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         );
         let mut set = JoinSet::new();
+        let mut strays = Vec::new();
         for _ in 0..40 {
-            let url = silent_peer(open.clone(), most.clone()).await;
+            let url = silent_peer("caps", open.clone(), most.clone()).await;
+            // Another test's probe of a port it freed.
+            let authority = url["http://".len()..].trim_end_matches("/caps");
+            let mut stray = tokio::net::TcpStream::connect(authority).await.unwrap();
+            stray
+                .write_all(b"GET /.well-known/conn/environment HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+            strays.push(stray);
             let peers = peers.clone();
             set.spawn(async move { peers.probe(&url).await.is_err() });
         }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while most.load(Ordering::SeqCst) < MAX_PROBES {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the probes fill the bound");
+        // Room for one too many to arrive.
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(
-            most.load(std::sync::atomic::Ordering::SeqCst) <= MAX_PROBES,
-            "{} probes at once",
-            most.load(std::sync::atomic::Ordering::SeqCst)
-        );
+        assert_eq!(most.load(Ordering::SeqCst), MAX_PROBES, "probes at once");
         set.abort_all();
     }
 
