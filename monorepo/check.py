@@ -9,7 +9,8 @@
     python3 monorepo/check.py verify-import   # the Conn snapshot, its Orbit parent and the history's roots, offline
     python3 monorepo/check.py api-drift [--catalogue F]   # conn-hub-api's operations and pin against Orbit's
                                               # docs/openapi.json, then the Hub inventory's counts (F: the router export)
-    python3 monorepo/check.py prose P...      # links in exempt standalone prose (what a prose-only change runs)
+    python3 monorepo/check.py prose P...      # links in exempt standalone prose and AGENTS.md files, and the latter's size
+                                              # (what a prose-only change runs)
     python3 monorepo/check.py typescript      # contracts/typescript/check.sh with its pinned Bun and Node 24
 
 With no selector, `plan` and `run` use the commits since `main` plus uncommitted changes.
@@ -1291,15 +1292,31 @@ def prose_only(paths: list[str]) -> bool:
     return bool(paths) and all(link_checked(p) for p in paths)
 
 
+AGENT_INSTRUCTION_BYTES = 8 * 1024  # per file: agents read these on every task
+
+
+def oversized_instructions(paths: list[str]) -> list[str]:
+    """A problem for each present AGENTS.md, at any depth, over the size limit. A symlink is another file's bytes."""
+    problems = []
+    for path in sorted(set(paths)):
+        file = ROOT / path
+        if file.name != "AGENTS.md" or file.is_symlink() or not file.is_file():
+            continue
+        size = file.stat().st_size
+        if size > AGENT_INSTRUCTION_BYTES:
+            problems.append(f"{path}: {size} bytes, over the {AGENT_INSTRUCTION_BYTES}-byte limit for agent instructions")
+    return problems
+
+
 def cmd_prose(paths: list[str]) -> int:
     """The check of the exempt prose and the AGENTS.md files: a present file's relative links resolve
-    and it has no conflict markers; a deleted file is linked from no tracked Markdown. Refuses any
-    other path."""
+    and it has no conflict markers; an AGENTS.md is within its size limit; a deleted file is linked from
+    no tracked Markdown. Refuses any other path."""
     if not prose_only(paths):
         other = [p for p in paths if not link_checked(p)]
         print(f"FAIL  not exempt prose: {', '.join(other) or '(no path)'}")
         return 2
-    problems = []
+    problems = oversized_instructions(paths)
     markdown = None
     for path in sorted(set(paths)):
         file = ROOT / path
@@ -1363,7 +1380,8 @@ def main() -> int:
     ad = sub.add_parser("api-drift")
     ad.add_argument("--catalogue", type=Path,
                     help="the route catalogue the Hub's export test wrote ($ORBIT_ROUTE_EXPORT), to join the real router")
-    pr = sub.add_parser("prose", help="links in exempt standalone prose and AGENTS.md files (a prose-only change's check)")
+    pr = sub.add_parser("prose", help="links in exempt standalone prose and AGENTS.md files, and the latter's size "
+                                      "(a prose-only change's check)")
     pr.add_argument("paths", nargs="*")
     bv = sub.add_parser("bun-version")
     bv.add_argument("pin", nargs="+", help="every pin must be the same version, and bun --version that one")
@@ -1411,6 +1429,13 @@ def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
         return early_failure(report, "range", f"cannot read the changed paths: {detail.strip() or error}")
     if getattr(args, "strict", False) and not paths:
         return early_failure(report, "range", "the range changes no path: nothing to check")
+    # A prose-only change checks this in its prose step. Beside anything else it can only fail the run: as a passing
+    # step it would count as the executed check that a strict run needs.
+    if args.cmd == "run" and not prose_only(paths) and (problems := oversized_instructions(paths)):
+        for problem in problems:
+            print(f"FAIL  {problem}")
+        return write_report(report, [{"group": "prose", "step": "agent instruction sizes", "result": "failed",
+                                      "failure": "check", "message": "; ".join(problems)}])
     task_check = getattr(args, "task_check", False)
     start = time.monotonic()
     try:

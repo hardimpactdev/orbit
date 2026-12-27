@@ -142,8 +142,8 @@ Deviations:
 - The error's `cause` is not sent; clients read `detail`.
 - **A clone needs `filesystem:write` too** (a deliberate difference, `STRICTER` in
   `crates/conn-server/src/scopes.rs`). A clone creates its folder and the missing parents at
-  any path the caller names, which is a filesystem write. Upstream asks only `source-control:write`
-  (see `docs/status.md`, "Faults found in the upstream server"). A client paired with
+  any path the caller names, which is a filesystem write. Upstream asks only `source-control:write`.
+  A client paired with
   `source-control:write` but without `filesystem:write` can no longer clone; the owner's
   clients hold both.
 
@@ -200,8 +200,7 @@ and a watch wake is delivered either way. Proof: unit tests.
 `resolveTarget`, `resolveThreadPullRequestChains`, upstream's paging). Proof: `conn-mcp` tests; until
 the TypeScript checks were removed, 26 `parity.mjs` steps showed no differences. It also serves the watch and guide
 tools; the engine decides `thread.pull-request.watch` and `thread.pull-request-watch.sync`,
-and `conn-server/src/methods/pull_requests/watches.rs` is the watch loop (`docs/status.md`,
-"PR watching and review guides").
+and `conn-server/src/methods/pull_requests/watches.rs` is the watch loop.
 
 ## Pull request link sync
 

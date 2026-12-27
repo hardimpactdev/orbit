@@ -222,7 +222,7 @@ error line, so only a stderr with more than 4 KiB after that line differs).
 
 Nick decided on 2026-11-15: when a Stop abandons a start whose `turn/start` was already
 written, and Codex started the turn anyway, that turn is stopped. The upstream server leaves it
-running unobserved (see `docs/status.md`, "Faults found in the upstream server").
+running unobserved.
 
 - Before `turn/start` is written: as upstream, the start stops at the request it waits on and sends
   nothing more.
