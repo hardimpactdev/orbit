@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use orbit_bus_client::Credentials;
 use orbit_bus_client::client::{Delivery, Event, Presence};
 use orbit_bus_proto::control::HubPresence;
 use orbit_bus_proto::{Principal, code};
@@ -68,6 +69,46 @@ async fn no_node_disconnects_when_the_hub_restarts() {
     let report = hub.inspect().await.unwrap();
     assert_eq!(report.nodes_online, ["a", "b", "c", "d"]);
     assert_eq!(report.connections.len(), 5);
+}
+
+/// A client's last copy ends its session, also while somebody still holds its feeds: they end, and the Hub is offline for
+/// the nodes and for the apps that want in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_hub_is_gone_while_its_feeds_are_held() {
+    let fleet = Fleet::new();
+    let limits = limits();
+    let bus = fleet.bus(limits);
+    let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
+    sync(&hub, &fleet.directory(1, &[user("7"), node("a")])).await;
+    let a = fleet.connect(&node("a"), all(&bus)).await;
+    let before = connected(&a).await;
+    let mut signal = a.hub();
+    let online = signal.wait_for(|hub| *hub != HubPresence::Offline);
+    tokio::time::timeout(SOON, online).await.unwrap().unwrap();
+    let mut presence = hub.watch_presence().await.unwrap();
+    let there = Presence {
+        node: "a".into(),
+        connection_id: Some(before.connection_id),
+    };
+    assert_eq!(presence.next().await.unwrap(), Event::Item(there));
+    assert_eq!(presence.next().await.unwrap(), Event::Current);
+    let mut orders = hub.subscribe("orders").await.unwrap();
+    let status = hub.status();
+
+    drop(hub);
+    let ended = tokio::time::timeout(SOON, presence.next()).await;
+    assert!(ended.expect("the watch ends").is_err());
+    let ended = tokio::time::timeout(SOON, orders.next()).await;
+    assert!(ended.expect("the subscription ends").is_err());
+    assert_eq!(status.borrow().connected, None);
+    let offline = signal.wait_for(|hub| *hub == HubPresence::Offline);
+    tokio::time::timeout(SOON, offline).await.unwrap().unwrap();
+    tokio::time::sleep(limits.conn_offline_grace + Duration::from_millis(100)).await;
+    let app = fleet.client(Credentials::Ticket(fleet.ticket("7", 600)), all(&bus));
+    refused(&app, code::HUB_OFFLINE).await;
+    assert_eq!(a.status().borrow().connected, Some(before));
+    // Held until here.
+    drop((presence, orders));
 }
 
 /// A node that comes back within the grace time was never offline.

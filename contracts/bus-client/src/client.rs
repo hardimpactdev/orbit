@@ -383,8 +383,12 @@ impl Client {
             services: Mutex::default(),
             stop: stop.clone(),
         });
-        let driver = Arc::clone(&shared).drive(config.endpoints, tls, config.tuning);
-        tokio::spawn(stop.clone().run_until_cancelled_owned(driver));
+        let driven = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let driver = Arc::clone(&driven).drive(config.endpoints, tls, config.tuning);
+            driven.stop.run_until_cancelled(driver).await;
+            driven.end();
+        });
         Ok(Self {
             shared,
             _stop: Arc::new(stop.drop_guard()),
@@ -396,8 +400,7 @@ impl Client {
         let session = self.shared.session.borrow().clone();
         self.shared.stop.cancel();
         if let Some(session) = session {
-            let left = Refusal::new(code::SHUTDOWN, "the client stops");
-            session.link.close(&left);
+            session.link.close(&stopped());
             session.link.flush().await;
         }
     }
@@ -758,6 +761,20 @@ impl Shared {
         }
     }
 
+    /// Ends the session of a client that stopped. Feeds and logs may still hold its connection, so it is closed here and
+    /// not only with its last copy.
+    fn end(&self) {
+        let Some(session) = self.session.send_replace(None) else {
+            return;
+        };
+        self.hub.send_replace(HubPresence::Offline);
+        self.status.send_modify(|status| {
+            status.connected = None;
+            status.last_error = Some(stopped().into());
+        });
+        session.link.close(&stopped());
+    }
+
     /// Says hello on `link`. Answers the session, the bus's welcome and the control stream.
     async fn join(&self, link: Link) -> Result<(Session, Welcome, Receiver), Error> {
         let (mut sender, mut receiver) = link.open().await?;
@@ -948,6 +965,11 @@ impl Shared {
             }
         }
     }
+}
+
+/// Why a client that stops leaves the bus.
+fn stopped() -> Refusal {
+    Refusal::new(code::SHUTDOWN, "the client stops")
 }
 
 /// Half of `pause` to all of it, so that clients a restarted bus lost do not come back at one moment.
