@@ -32,11 +32,13 @@ When one or more packages in `core.yaml` change, Orbit resolves the deduplicated
 | `vp` | `vite-store`, `js-deploy` | Checked (`voidzero-dev/vite-plus` GitHub releases) |
 | `mailpit` | `app-roles` | Checked (`axllent/mailpit` GitHub releases) |
 | `php` | `app-roles`, `php-runtime` | Inventory-only (built by the static-PHP pipeline) |
-| `incus` | `app-roles` | Inventory-only (pinned to `7.0.2` from Orbit's artifact mirror) |
+| `incus` | `app-roles` | Inventory-only (stable `7.8.0` from Orbit's verified Zabbly mirror) |
 | `pnpm` | `vite-store`, `js-deploy` | Inventory-only (bundled with `vp`) |
 | `wireguard` | `vpn-peers`, `agent-execution` | Inventory-only (node-managed) |
 | `orbit-agent` | `vpn-peers`, `agent-execution` | Inventory-only (managed as the core agent Tool) |
 | `reverb` | `websocket` | Inventory-only (digest-pinned OCI image) |
+
+When an app role runs its installation steps, a fresh Node gets `incus-base` and `incus-client`. If the installed base is older than the pin, Orbit upgrades both packages together, including the `incus` VM package only when already installed. Orbit explicitly permits apt to upgrade held packages in this transaction. Orbit leaves equal, newer and unrecognized upstream versions alone because Incus database changes are one-way.
 
 ### Nightly workflow
 
@@ -62,7 +64,7 @@ To run maintenance immediately for one node, including the serving host when you
 Orbit owns Linux `apt` updates on managed nodes so background system timers never contend for dpkg locks or mutate packages outside Orbit's audit trail.
 
 - **Unattended upgrades disabled.** Linux node convergence and the OS upgrade step stop and disable `apt-daily-upgrade.timer`, `apt-daily.timer`, and `unattended-upgrades.service` (skipping any unit that is not installed). Node state reports whether these units are disabled.
-- **Core and Tool pins protected.** During `apt-get update && apt-get upgrade -y`, `orbit-agent` generates a temporary scoped apt preferences file that pins Core `.deb` packages (`caddy`, `incus-base`, `incus-client`) and every Hub-tracked `apt` Tool on that node to `Pin-Priority: -1`. Those packages are upgraded only through their owning Core YAML or Tool path, never by the OS pass.
+- **Core and Tool pins protected.** During `apt-get update && apt-get upgrade -y`, `orbit-agent` generates a temporary scoped apt preferences file that pins Core `.deb` packages (`caddy`, `incus`, `incus-base`, `incus-client`) and every Hub-tracked `apt` Tool on that node to `Pin-Priority: -1`. Those packages are upgraded only through their owning Core YAML or Tool path, never by the OS pass.
 - **Lock draining and non-interactive defaults.** The agent wraps `apt-get` with `flock -w 60 /var/lib/apt/daily_lock`, sets `DEBIAN_FRONTEND=noninteractive` and `NEEDRESTART_MODE=l`, and passes `DPkg::Lock::Timeout=60`, `--force-confdef`, and `--force-confold`.
 
 macOS nodes skip the OS `apt` phase (`os_status: "skipped"`).

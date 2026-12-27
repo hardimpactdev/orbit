@@ -251,7 +251,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         let packages = core_deb_packages();
         #[cfg(not(target_os = "linux"))]
-        let packages = ["caddy", "incus-base", "incus-client"];
+        let packages = ["caddy", "incus", "incus-base", "incus-client"];
         let mut verified = false;
         run_upgrade("linux", &input, packages, &preferences, |_, argv| {
             if argv[8] == "upgrade" {
@@ -260,7 +260,7 @@ mod tests {
                     .find_map(|s| s.strip_prefix("Dir::Etc::preferences="))
                     .expect("OS upgrade must pass the scoped preferences");
                 let content = fs::read_to_string(path).unwrap();
-                for package in ["caddy", "incus-base", "incus-client"] {
+                for package in ["caddy", "incus", "incus-base", "incus-client"] {
                     assert!(content.contains(&format!(
                         "Package: {package}:any\nPin: version /.+/\nPin-Priority: -1\n"
                     )));
