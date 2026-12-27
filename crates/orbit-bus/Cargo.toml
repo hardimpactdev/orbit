@@ -1,0 +1,30 @@
+[package]
+name = "orbit-bus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# No dependency on `orbit-proto`: the bus carries payloads it cannot read. Nothing here writes a file.
+[dependencies]
+anyhow.workspace = true
+bytes = "1"
+orbit-bus-client.workspace = true
+orbit-bus-proto = { workspace = true, features = ["authority"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls-pki-types = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

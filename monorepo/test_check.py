@@ -970,13 +970,14 @@ class SelectorOnRealGraphs(unittest.TestCase):
                     shared.add(folder)
         self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/github-pr", "contracts/screen-transport"})
         # Orbit reaches contracts/ only for the operations its Hub answers from (the shared ones
-        # and the Hub's own) and the shared pure PR helpers. The crates sit below the root, so the root
-        # workspace resolves them as members: plan.py plans and releases them like Orbit crates. The
-        # exporter (hub-openapi) is in no product's graph.
+        # and the Hub's own), the message bus's wire format and client, and the shared pure PR helpers.
+        # The crates sit below the root, so the root workspace resolves them as members: plan.py plans
+        # and releases them like Orbit crates. The exporter (hub-openapi) is in no product's graph.
         orbit = WORKSPACE
         self.assertTrue(all(not path.startswith("conn") for path in orbit.paths.values()))
         self.assertEqual({p for p in orbit.paths.values() if p.startswith("contracts")},
-                         {SHARED_OPERATIONS, HUB_OPERATIONS, "contracts/github-pr"})
+                         {SHARED_OPERATIONS, HUB_OPERATIONS, "contracts/bus-client", "contracts/bus-proto",
+                          "contracts/github-pr"})
         self.assertEqual(orbit.paths["orbit-hub-shared-operations"], SHARED_OPERATIONS)
         self.assertTrue({"orbit-hub", "orbit-hub-core", "orbit-extension"}
                         <= check.ci_plan.closure({"orbit-hub-shared-operations"}, orbit.normal))

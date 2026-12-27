@@ -1,0 +1,171 @@
+//! The directory: who may connect and what each may do. The Hub owns it and gives the bus every version. The bus keeps
+//! the last one in memory and decides with it alone, also while the Hub is away. A bus that starts has none and lets
+//! only the Hub in.
+//!
+//! A [`Stamp`] names one version. On its first connection the Hub sends the whole directory, which replaces whatever the
+//! bus holds. From then on it sends the [`Changes`], and its versions only go up ([`Update`], in postcard, as the payload
+//! of [`Open::SyncDirectory`](crate::stream::Open::SyncDirectory)). A bus that misses a version asks for the whole one.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::principal::Principal;
+use crate::subject;
+
+/// Which credentials of a principal count: the certificates and tickets that carry the same one. The Hub derives it from
+/// what makes the principal who it is, such as a node's key, so another identity ends all that the one before got.
+pub type Generation = [u8; 16];
+/// An Ed25519 public key.
+pub type PublicKey = [u8; 32];
+
+/// One version of the directory. The digest tells whether two are the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamp {
+    /// Grows with every change that one run of the Hub makes.
+    pub version: u64,
+    /// SHA-256 of the directory's content.
+    pub sha256: [u8; 32],
+}
+
+/// What a principal may do, as patterns of subjects.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Acl {
+    /// Which of its credentials count. A connection with another one ends.
+    pub generation: Generation,
+    /// The subjects it may publish to, call and open logs on.
+    pub publish: Vec<String>,
+    /// The subjects it may subscribe to and serve. [`PRESENCE`] lets it watch the nodes.
+    pub subscribe: Vec<String>,
+}
+
+/// The subject whose subscription right allows watching which nodes are online.
+pub const PRESENCE: &str = "bus.presence";
+
+impl Acl {
+    /// Whether it may write to `subject`.
+    #[must_use]
+    pub fn may_publish(&self, subject: &str) -> bool {
+        self.publish.iter().any(|own| subject::covers(own, subject))
+    }
+
+    /// Whether it may read everything `pattern` matches.
+    #[must_use]
+    pub fn may_subscribe(&self, pattern: &str) -> bool {
+        self.subscribe
+            .iter()
+            .any(|own| subject::covers(own, pattern))
+    }
+}
+
+/// Everybody the bus knows, besides the Hub.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Directory {
+    /// See [`Stamp::version`].
+    pub version: u64,
+    /// Who may connect. Who is not here is revoked.
+    pub principals: BTreeMap<Principal, Acl>,
+    /// The Hub's public keys that sign tickets.
+    pub hub_keys: BTreeSet<PublicKey>,
+}
+
+/// What changed from one version to the next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Changes {
+    /// The version the changes apply to.
+    pub base: Stamp,
+    /// New principals, and those with new rights or another generation.
+    pub set: BTreeMap<Principal, Acl>,
+    /// Principals that are revoked.
+    pub remove: BTreeSet<Principal>,
+    /// The Hub's keys, when they changed.
+    pub hub_keys: Option<BTreeSet<PublicKey>>,
+}
+
+/// A new version of the directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Update {
+    /// All of it.
+    Snapshot(Directory),
+    /// The difference from the version before.
+    Changes(Changes),
+}
+
+impl Directory {
+    /// The next version, with `changes`.
+    #[must_use]
+    pub fn with(&self, changes: Changes) -> Self {
+        let mut next = self.clone();
+        next.version += 1;
+        next.principals.extend(changes.set);
+        next.principals
+            .retain(|principal, _| !changes.remove.contains(principal));
+        next.hub_keys = changes.hub_keys.unwrap_or(next.hub_keys);
+        next
+    }
+
+    /// The version's stamp.
+    #[cfg(feature = "authority")]
+    #[must_use]
+    pub fn stamp(&self) -> Stamp {
+        use sha2::{Digest as _, Sha256};
+        // The maps are sorted, so one content has one encoding. Encoding into memory cannot fail.
+        let content = postcard::to_allocvec(self).unwrap_or_default();
+        Stamp {
+            version: self.version,
+            sha256: Sha256::new()
+                .chain_update(b"orbit-bus-directory:v1\0")
+                .chain_update(content)
+                .finalize()
+                .into(),
+        }
+    }
+}
+
+/// Reads a value of this crate that travels in a payload.
+///
+/// # Errors
+/// [`FrameError::Malformed`](crate::FrameError::Malformed).
+pub fn from_bytes<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, crate::FrameError> {
+    postcard::from_bytes(bytes).map_err(|_| crate::FrameError::Malformed)
+}
+
+/// Writes a value of this crate that travels in a payload.
+///
+/// # Errors
+/// [`FrameError::Malformed`](crate::FrameError::Malformed).
+pub fn to_bytes(value: &impl Serialize) -> Result<Vec<u8>, crate::FrameError> {
+    postcard::to_allocvec(value).map_err(|_| crate::FrameError::Malformed)
+}
+
+#[cfg(all(test, feature = "authority"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_make_the_next_version_and_every_part_counts_in_the_digest() {
+        let node = |name: &str| Principal::Node(name.into());
+        let first = Directory {
+            version: 4,
+            principals: BTreeMap::from([(node("a"), Acl::default()), (node("b"), Acl::default())]),
+            hub_keys: BTreeSet::from([[1; 32]]),
+        };
+        let changes = Changes {
+            base: first.stamp(),
+            set: BTreeMap::from([(node("c"), Acl::default())]),
+            remove: BTreeSet::from([node("a")]),
+            hub_keys: None,
+        };
+        let next = first.with(changes);
+        assert_eq!(next.stamp().version, 5);
+        assert!(next.principals.keys().eq([&node("b"), &node("c")]));
+        assert_eq!(next.hub_keys, first.hub_keys);
+        let other = Directory {
+            hub_keys: BTreeSet::new(),
+            ..next.clone()
+        };
+        assert_ne!(other.stamp().sha256, next.stamp().sha256);
+        let read: Directory = from_bytes(&to_bytes(&next).unwrap()).unwrap();
+        assert_eq!(read.stamp(), next.stamp());
+    }
+}
