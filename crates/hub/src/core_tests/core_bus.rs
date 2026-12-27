@@ -365,35 +365,44 @@ async fn a_ticket_is_only_for_the_machine_that_asked(app: Application) {
     assert_eq!(ask().await.0, StatusCode::OK);
 }
 
-/// Every live log the Hub may follow stands still but one. Calls go on meanwhile, one log more is refused, and the logs that
-/// nobody reads end at their source.
+/// Every live log the Hub may follow stands still. Calls go on meanwhile, and one log more is refused. The logs that nobody
+/// reads any more end at their source, and the one that is read goes on.
 #[laravel::test(app = crate::app::testing)]
 async fn logs_nobody_reads_end_and_hold_nothing_up(app: Application) {
     use futures::StreamExt as _;
+    use orbit_bus_client::link::STREAM_WINDOW;
     use orbit_hub_core::logs::{MAX_FOLLOWS, follow};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let s: AppState = (*state(&app).await).clone();
     let live = LiveBus::start(&s).await;
     let running = Arc::new(());
+    let sent: Arc<[AtomicUsize; MAX_FOLLOWS]> = Arc::default();
     let mut agents = Vec::new();
     for node in ["a", "b", "c"] {
         db::insert_node(node, "10.44.0.5", &[], Utc::now())
             .await
             .unwrap();
         let agent = live.enroll(&s, node, &NodeKey::generate().unwrap()).await;
-        let alive = Arc::clone(&running);
+        let (alive, sent) = (Arc::clone(&running), Arc::clone(&sent));
         let logs = agent
-            .serve_logs(&fleet::to_node(node, fleet::LOG), move |_, log| {
-                let alive = Arc::clone(&alive);
+            .serve_logs(&fleet::to_node(node, fleet::LOG), move |request, log| {
+                let (alive, sent) = (Arc::clone(&alive), Arc::clone(&sent));
                 async move {
                     let _alive = alive;
+                    let request: Value = serde_json::from_slice(&request.payload).unwrap();
+                    let n = usize::try_from(request["source"].as_u64().unwrap()).unwrap();
                     let lines = [&*"x".repeat(60_000)];
                     let frame = json!({"event": "log.lines", "data": {"lines": lines}});
                     let mut next = axum::body::Bytes::new();
-                    while log.send(next).await.is_ok() {
+                    loop {
+                        let size = next.len();
+                        if log.send(next).await.is_err() {
+                            return Ok(());
+                        }
+                        sent[n].fetch_add(size, Ordering::SeqCst);
                         next = frame.to_string().into();
                     }
-                    Ok(())
                 }
             })
             .await
@@ -408,33 +417,56 @@ async fn logs_nobody_reads_end_and_hold_nothing_up(app: Application) {
     }
     // One for the test and one for each service.
     let idle = Arc::strong_count(&running);
-    let open = async |n: usize| {
+    let open = async |s: &AppState, n: usize| {
         let node = ["a", "b", "c"][n % 3];
-        follow(&s, node, json!({}), 5, Vec::new(), "logs_failed").await
+        follow(s, node, json!(n), 5, Vec::new(), "logs_failed").await
     };
-    let mut read = open(0).await.unwrap().into_body().into_data_stream();
-    let unread = futures::future::join_all((1..MAX_FOLLOWS).map(&open)).await;
-    assert!(unread.iter().all(Result::is_ok));
-    let refused = open(0).await.unwrap_err();
+    // A line now and then is far less than a log has. It stands still, and is not lost however long the calls take.
+    let leave = Arc::new(AtomicBool::new(false));
+    let slow = (0..MAX_FOLLOWS).map(|n| {
+        let (s, leave) = (s.clone(), Arc::clone(&leave));
+        laravel::task::spawn(async move {
+            let mut log = open(&s, n).await.unwrap().into_body().into_data_stream();
+            while !leave.load(Ordering::SeqCst) {
+                assert!(log.next().await.unwrap().is_ok());
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            log
+        })
+    });
+    let slow: Vec<_> = slow.collect();
+    // What a log has on its way to the bus and from there to the Hub.
+    let full = async {
+        while sent
+            .iter()
+            .any(|sent| sent.load(Ordering::SeqCst) < 2 * STREAM_WINDOW)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT * 6, full).await.unwrap();
+    let refused = open(&s, 0).await.unwrap_err();
     assert_eq!(refused.code, "log.limit");
-    // Long enough for all of them to fill what waits for the Hub.
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let client = s.bus.client().unwrap();
     for node in ["a", "b", "c"] {
         let subject = fleet::to_node(node, fleet::RPC);
-        let limit = Duration::from_secs(1);
-        let answer = client.call(&subject, "on".into(), limit).await;
+        let answer = client.call(&subject, "on".into(), LIMIT).await;
         assert_eq!(answer.unwrap(), "on", "{node}");
     }
+    assert_eq!(Arc::strong_count(&running), idle + MAX_FOLLOWS);
 
+    leave.store(true, Ordering::SeqCst);
+    let mut logs = futures::future::try_join_all(slow).await.unwrap();
+    let (read, _unread) = logs.split_first_mut().unwrap();
     let ended = async {
         while Arc::strong_count(&running) > idle + 1 {
             assert!(read.next().await.unwrap().is_ok());
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    tokio::time::timeout(LIMIT * 2, ended).await.unwrap();
+    tokio::time::timeout(LIMIT * 6, ended).await.unwrap();
     assert!(read.next().await.unwrap().is_ok(), "the one that is read");
-    assert!(open(1).await.is_ok(), "there is room again");
+    assert!(open(&s, 1).await.is_ok(), "there is room again");
 }
 
 /// The first lines of a quiet log fit into what waits for the client. One that never takes them loses the log all the same,
