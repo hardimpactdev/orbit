@@ -720,7 +720,7 @@ async fn an_abandoned_start_aborts_the_booting_query() {
         vec![conn_provider::McpServer {
             desktop: Default::default(),
             device_tools: false,
-            name: "t3".into(),
+            name: "third".into(),
             url: "http://127.0.0.1:9/mcp".into(),
             headers: vec![],
         }],
@@ -2884,7 +2884,7 @@ async fn a_conversation_missing_during_the_mcp_boot_is_recoverable_and_remembere
                 vec![conn_provider::McpServer {
                     desktop: Default::default(),
                     device_tools: false,
-                    name: "t3".into(),
+                    name: "third".into(),
                     url: "http://127.0.0.1:9/mcp".into(),
                     headers: vec![],
                 }],

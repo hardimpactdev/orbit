@@ -44,7 +44,7 @@ pub(super) fn builder_names(alias: &str) -> Vec<String> {
 
 /// The image alias whose reserved build container name `name` is, when `name` is exactly
 /// `<stable>-<12 lowercase hex><suffix>` with one of [`BUILDER_SUFFIXES`].
-fn reserved_alias<'n>(name: &'n str, stable: &str) -> Option<&'n str> {
+pub(super) fn reserved_alias<'n>(name: &'n str, stable: &str) -> Option<&'n str> {
     BUILDER_SUFFIXES.iter().find_map(|suffix| {
         let alias = name.strip_suffix(suffix)?;
         alias
@@ -285,7 +285,15 @@ fn failed(failure: &Failure) -> String {
 
 /// Builds the image unless its versioned alias exists, then points the stable alias at it. Answers whether anything
 /// changed.
-pub(super) fn converge(local: &Local, def: &Definition<'_>, pace: &Pace) -> Result<bool, String> {
+///
+/// `admit` takes the started build container's name and its image alias, and answers once the container can fetch through
+/// the proxy. The access ends when the answer is dropped, which happens before the container is stopped or removed.
+pub(super) fn converge<A>(
+    local: &Local,
+    def: &Definition<'_>,
+    pace: &Pace,
+    admit: impl FnOnce(&str, &str) -> Result<A, String>,
+) -> Result<bool, String> {
     let alias = def.versioned_alias();
     let deadline = pace.deadline;
     sweep(local, def, &alias, deadline);
@@ -304,7 +312,7 @@ pub(super) fn converge(local: &Local, def: &Definition<'_>, pace: &Pace) -> Resu
         }
         None => {
             let builder = claim(local, def.project, &alias, deadline)?;
-            build(local, def, &alias, &builder, pace)?;
+            build(local, def, &alias, &builder, pace, admit)?;
             true
         }
     };
@@ -383,12 +391,13 @@ fn remove_owned(
 }
 
 /// Builds and publishes the image in the free reserved container `builder`, which goes whatever happens.
-fn build(
+fn build<A>(
     local: &Local,
     def: &Definition<'_>,
     alias: &str,
     builder: &str,
     pace: &Pace,
+    admit: impl FnOnce(&str, &str) -> Result<A, String>,
 ) -> Result<(), String> {
     let source = RemoteImage::parse(def.stock).map_err(|f| failed(&f))?;
     let config = BTreeMap::from([
@@ -398,7 +407,13 @@ fn build(
     let result = local
         .launch(def.project, builder, &source, &config, pace.deadline)
         .map_err(|f| failed(&f))
-        .and_then(|()| prepare(local, def, builder, pace))
+        .and_then(|()| {
+            // Held only while the recipe runs. Whatever ends the recipe also ends the access, while the container
+            // still has its address.
+            let _access = admit(builder, alias)?;
+            provision(local, def, builder, pace)
+        })
+        .and_then(|()| seal(local, def.project, builder, pace.deadline))
         .and_then(|()| publish(local, def.project, builder, alias, pace.deadline));
     // The container goes whatever happened; a failure to remove it after a good publish fails the step, and the next
     // run removes it.
@@ -452,8 +467,13 @@ pub(super) fn index_argv() -> Vec<String> {
     ])
 }
 
-/// Reads the package index, runs the recipe, stops the container and empties its machine-id.
-fn prepare(local: &Local, def: &Definition<'_>, builder: &str, pace: &Pace) -> Result<(), String> {
+/// Reads the package index and runs the recipe.
+fn provision(
+    local: &Local,
+    def: &Definition<'_>,
+    builder: &str,
+    pace: &Pace,
+) -> Result<(), String> {
     let project = def.project;
     // The stock image starts its network a moment after the container: read the package index until the proxy answers.
     let mut attempt = 0;
@@ -496,10 +516,15 @@ fn prepare(local: &Local, def: &Definition<'_>, builder: &str, pace: &Pace) -> R
             )
         })?;
     }
+    Ok(())
+}
+
+/// Stops the container and empties its machine-id.
+fn seal(local: &Local, project: &str, builder: &str, deadline: Instant) -> Result<(), String> {
     local
-        .power(project, builder, Power::Stop, pace.deadline)
+        .power(project, builder, Power::Stop, deadline)
         .map_err(|f| failed(&f))?;
-    stopped(local, project, builder, pace.deadline)?;
+    stopped(local, project, builder, deadline)?;
     // The build container has booted, so it holds a machine-id, and every container of the image would share it. systemd
     // mounts that id read-only over /etc/machine-id until systemd-machine-id-commit.service writes it to disk, and on a busy
     // node the commit can time out, so the file is emptied on the stopped container's disk, never from inside. An empty
@@ -507,7 +532,7 @@ fn prepare(local: &Local, def: &Definition<'_>, builder: &str, pace: &Pace) -> R
     // boot, which resets the units to their presets.
     let path = FilePath::new(project, builder, MACHINE_ID).map_err(|f| failed(&f))?;
     let emptied = local
-        .publish_file(path, MACHINE_ID_OWNER, b"", pace.deadline)
+        .publish_file(path, MACHINE_ID_OWNER, b"", deadline)
         .map_err(|f| failed(&f));
     if let Err(error) = emptied {
         return Err(format!(
@@ -516,7 +541,7 @@ fn prepare(local: &Local, def: &Definition<'_>, builder: &str, pace: &Pace) -> R
     }
     let mut content = Vec::new();
     let held = local
-        .get_file(path, &mut content, pace.deadline)
+        .get_file(path, &mut content, deadline)
         .map_err(|f| failed(&f))?;
     if held != Some(MACHINE_ID_OWNER) || !content.is_empty() {
         return Err(format!(
@@ -524,7 +549,7 @@ fn prepare(local: &Local, def: &Definition<'_>, builder: &str, pace: &Pace) -> R
             content.len()
         ));
     }
-    stopped(local, project, builder, pace.deadline)
+    stopped(local, project, builder, deadline)
 }
 
 /// The build container a recipe runs in, within the build's deadline.
@@ -760,6 +785,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    /// A build whose container the proxy already admits.
+    fn converge(local: &Local, def: &Definition<'_>, pace: &Pace) -> Result<bool, String> {
+        super::converge(local, def, pace, |_, _| Ok(()))
+    }
 
     const PROJECT: &str = "orbit-instances";
     const STABLE: &str = "orbit-instance";
@@ -1558,5 +1588,121 @@ mod tests {
         assert!(fake.doc(&leftover).is_none());
         assert_eq!(ran.lock().expect("ran").len(), execs);
         assert_eq!(stable_target(&fake), Some(current));
+    }
+
+    /// Every fetch of a build runs as the builder. The access ends while the container still runs, however the build
+    /// ends, and nothing that is left or published regains it.
+    #[test]
+    fn builder_authority_ends_with_build() {
+        use crate::executor::roles::egress::owners::{BuildAccess, tests as owners};
+        use orbit_proxy::identity::Identity;
+
+        const ADDRESS: &str = "10.1.0.4";
+        const PEER: &str = "10.1.0.7";
+
+        /// Ends the access, then notes whether the container still held its address.
+        struct Watched<'a>(Option<BuildAccess<'a>>, &'a Fake, &'a Mutex<Vec<Value>>);
+        impl Drop for Watched<'_> {
+            fn drop(&mut self) {
+                self.0.take();
+                let doc = self.1.doc(&instance_doc(&builder())).expect("a container");
+                self.2.lock().expect("ends").push(doc["status"].clone());
+            }
+        }
+
+        let peer = || owners::guest("instance-7", &[PEER]);
+        for case in ["success", "setup", "recipe", "interruption", "disconnect"] {
+            let (fake, _) = node(0, 0);
+            let proxy = Arc::new(owners::TestProxy::connected());
+            let seen: Arc<Mutex<Vec<Identity>>> = Arc::default();
+            let (door, log) = (Arc::clone(&proxy), Arc::clone(&seen));
+            let mut pace = pace();
+            if case == "interruption" {
+                pace.deadline = Instant::now() + Duration::from_secs(3);
+            }
+            let cut = pace.deadline;
+            fake.on_exec(move |_, argv| {
+                log.lock().expect("seen").push(door.identity(ADDRESS));
+                match argv[0].as_str() {
+                    "apt-get" if case == "recipe" => ExecReply {
+                        code: 100,
+                        stdout: Vec::new(),
+                        stderr: b"E: Unable to fetch\nproxy password=hunter2\n".to_vec(),
+                    },
+                    "apt-get" if case == "disconnect" => {
+                        door.disconnect();
+                        ExecReply::default()
+                    }
+                    "apt-get" if case == "interruption" => {
+                        // The build's deadline passes inside this step.
+                        std::thread::sleep(cut.saturating_duration_since(Instant::now()));
+                        ExecReply::default()
+                    }
+                    "stat" => ExecReply {
+                        stdout: b"2770\n".to_vec(),
+                        ..Default::default()
+                    },
+                    _ => ExecReply::default(),
+                }
+            });
+            let ends = Mutex::default();
+            let local = Local::at(&fake.socket());
+            let result = super::converge(&local, &def(), &pace, |name, alias| {
+                let (addresses, deadline): (&[&str], _) = if case == "setup" {
+                    (&[], Instant::now())
+                } else {
+                    (&[ADDRESS], pace.deadline)
+                };
+                let access = proxy.admit(name, alias, deadline, || {
+                    vec![owners::builder(name, alias, addresses), peer()]
+                })?;
+                Ok(Watched(Some(access), &fake, &ends))
+            });
+
+            let seen = seen.lock().expect("seen").clone();
+            let ends = ends.into_inner().expect("ends");
+            match case {
+                "setup" => {
+                    let error = result.unwrap_err();
+                    assert!(error.starts_with("image.builder_unadmitted"), "{error}");
+                    assert!(seen.is_empty(), "nothing is fetched without an owner");
+                }
+                "success" | "disconnect" => assert_eq!(result, Ok(true), "{case}"),
+                _ => {
+                    let error = result.unwrap_err();
+                    assert!(error.starts_with("image.step_failed: "), "{error}");
+                    assert!(!error.contains("hunter2"), "{error}");
+                }
+            }
+            if case != "setup" {
+                assert_eq!(seen[0], Identity::Builder, "{case}: the first fetch");
+                assert_eq!(ends, [json!("Running")], "{case}");
+            }
+            if case == "success" {
+                assert!(seen.iter().all(|id| *id == Identity::Builder), "{seen:?}");
+                let calls = writes(&fake);
+                let publish = calls
+                    .iter()
+                    .find(|c| c.target.starts_with("/1.0/images?"))
+                    .expect("a publish");
+                assert!(!publish.body.to_string().contains(BUILDER_KEY));
+            }
+            assert!(fake.doc(&instance_doc(&builder())).is_none(), "{case}");
+
+            if case == "disconnect" {
+                assert_eq!(proxy.identity(ADDRESS), Identity::Unavailable);
+                proxy.connect();
+            }
+            // A late refresh that still lists the container, then the next guest at its address.
+            let alias = def().versioned_alias();
+            for next in [
+                owners::builder(&builder(), &alias, &[ADDRESS]),
+                owners::guest("other", &[ADDRESS]),
+            ] {
+                proxy.refresh(&[next, peer()]).expect("a refresh");
+                assert_eq!(proxy.identity(ADDRESS), Identity::Unknown, "{case}");
+                assert_eq!(proxy.identity(PEER), Identity::Instance(7), "{case}");
+            }
+        }
     }
 }

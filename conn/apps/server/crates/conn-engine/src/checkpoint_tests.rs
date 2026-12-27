@@ -2040,7 +2040,7 @@ async fn closing_a_side_chat_keeps_it_once_used() {
     )
     .await;
     dispatch(&engine, side_chat("f", "t2")).await;
-    dispatch(&engine, side_chat("f2", "t3")).await;
+    dispatch(&engine, side_chat("f2", "third")).await;
     let mut stream = engine
         .subscribe_thread(from_json(json!({"threadId":"t2"})).unwrap())
         .await
@@ -2048,7 +2048,7 @@ async fn closing_a_side_chat_keeps_it_once_used() {
     next(&mut stream).await;
     dispatch(&engine, message("t2", "m", "a real side conversation")).await;
     until_run_ends(&mut stream).await;
-    for (id, target) in [("close", "t2"), ("close-unused", "t3")] {
+    for (id, target) in [("close", "t2"), ("close-unused", "third")] {
         dispatch(
             &engine,
             json!({"type":"thread.delete","commandId":id,"threadId":target,"onlyIfUnused":true}),
@@ -2056,7 +2056,7 @@ async fn closing_a_side_chat_keeps_it_once_used() {
         .await;
     }
     assert!(projection(&engine, "t2").await["thread"]["deletedAt"].is_null());
-    assert!(engine.get_thread_projection("t3".into()).await.is_err());
+    assert!(engine.get_thread_projection("third".into()).await.is_err());
 
     // A first send racing the close: whichever commits first decides, and an accepted send
     // always keeps its chat.
@@ -2094,7 +2094,7 @@ async fn side_chats_follow_their_parent() {
     .await;
     let tick = || clock.advance(std::time::Duration::from_secs(1));
     dispatch(&engine, side_chat("f", "t2")).await;
-    dispatch(&engine, side_chat("f2", "t3")).await;
+    dispatch(&engine, side_chat("f2", "third")).await;
     dispatch(&engine, fork_to("f3", "t4")).await;
     // A side chat whose own turn waits on a running delegated task.
     dispatch(&engine, side_chat("f5", "t5")).await;
@@ -2119,7 +2119,7 @@ async fn side_chats_follow_their_parent() {
         .unwrap();
     next(&mut view).await;
     let archive = |id: &str, thread: &str, kind: &str| json!({"type": kind, "commandId": id, "threadId": thread});
-    dispatch(&engine, archive("early", "t3", "thread.archive")).await;
+    dispatch(&engine, archive("early", "third", "thread.archive")).await;
     tick();
     dispatch(&engine, archive("archive", "t1", "thread.archive")).await;
     let archived = |p: Value| p["thread"]["archivedAt"].is_string();
@@ -2142,12 +2142,12 @@ async fn side_chats_follow_their_parent() {
     assert!(!archived(projection(&engine, "t2").await));
     until_event(&mut view, "thread.unarchived").await;
     assert!(
-        archived(projection(&engine, "t3").await),
+        archived(projection(&engine, "third").await),
         "archived before its parent"
     );
     tick();
     dispatch(&engine, archive("delete", "t1", "thread.delete")).await;
-    for gone in ["t1", "t2", "t3", "t5"] {
+    for gone in ["t1", "t2", "third", "t5"] {
         assert!(
             engine.get_thread_projection(gone.into()).await.is_err(),
             "{gone}"
@@ -2386,12 +2386,12 @@ async fn a_fork_on_another_provider_carries_its_history() {
     dispatch(
         &engine,
         json!({"type": "thread.fork", "commandId": "f-native", "sourceThreadId": "t1",
-            "targetThreadId": "t3", "sourcePoint": {"type": "run", "runId": "run:t1:2"},
+            "targetThreadId": "third", "sourcePoint": {"type": "run", "runId": "run:t1:2"},
             "createdBy": "user", "creationSource": "web"}),
     )
     .await;
-    dispatch(&engine, message("t3", "go", "native")).await;
-    let p = run_to_end(&engine, "t3", "run:t3:1").await;
+    dispatch(&engine, message("third", "go", "native")).await;
+    let p = run_to_end(&engine, "third", "run:third:1").await;
     assert_eq!(p["runs"][0]["contextHandoffId"], Value::Null);
     assert_eq!(crate::lock(&claude.forks).len(), 1);
 
@@ -2606,177 +2606,4 @@ async fn an_imported_scope_still_refuses_a_file_rewind_across_a_move() {
     .await;
     let p = until(&engine, |p| p["runs"][2]["status"] == "rolled_back").await;
     assert!(p["thread"]["rollbackFailure"].is_null(), "{}", p["thread"]);
-}
-
-/// A server with nothing saved outside its store.
-struct Unsaved;
-
-impl crate::BranchReferences for Unsaved {
-    fn rename(&self, _: crate::BranchRename) -> crate::BoxFuture<'_, Result<(), String>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
-/// Puts upstream's names back into a closed store and its repository, as an older server left them.
-fn as_an_older_server_left_it(db: &TempDb, repo: &Repo) {
-    for line in repo
-        .git(&[
-            "for-each-ref",
-            "--format=%(refname) %(objectname)",
-            "refs/conn",
-        ])
-        .lines()
-    {
-        let (name, object) = line.split_once(' ').unwrap();
-        repo.git(&[
-            "update-ref",
-            &name.replace("refs/conn/", "refs/t3/"),
-            object,
-        ]);
-        repo.git(&["update-ref", "-d", name]);
-    }
-    let conn = rusqlite::Connection::open(db.path()).unwrap();
-    for (table, column) in [
-        ("events", "event"),
-        ("entities", "body"),
-        ("threads", "thread"),
-        ("threads", "shell"),
-    ] {
-        conn.execute_batch(&format!(
-            "UPDATE {table} SET {column} = replace(replace(replace({column},
-               'conn-context://', 't3-context://'), '\"refs/conn/', '\"refs/t3/'),
-               '\"branch\":\"conn/', '\"branch\":\"t3/')"
-        ))
-        .unwrap();
-    }
-    conn.execute_batch("DROP TABLE former_repositories; PRAGMA user_version = 6;")
-        .unwrap();
-}
-
-async fn second_turn_diff(engine: &SqliteEngine) -> Result<Value, Value> {
-    call(
-        engine,
-        "orchestration.getTurnDiff",
-        json!({"threadId": "t1", "fromTurnCount": 1, "toTurnCount": 2}),
-    )
-    .await
-}
-
-/// A store and repository an older server wrote under upstream's names keep their history: the links
-/// read as Conn's, and a turn from before still has its checkpoint and diff.
-#[tokio::test(flavor = "current_thread")]
-async fn a_store_from_before_version_7_keeps_its_links_checkpoints_and_diffs() {
-    let db = TempDb::new("former-names");
-    let repo = Repo::new("former-names");
-    let texts = [
-        "write a.txt one",
-        "write b.txt [Old](conn-context://v1/thread/thread_x)",
-    ];
-    let fake = FakeProvider::new("claudeAgent");
-    let (engine, _) = with_turns(&db, &repo, fake, create_in(&repo, "t1", "c1"), &texts).await;
-    drop(engine);
-    as_an_older_server_left_it(&db, &repo);
-
-    let (engine, _) = open_repo(&db, &repo);
-    assert!(!engine.rename_repositories(&Unsaved).await, "all done");
-    assert_eq!(repo.git(&["for-each-ref", "refs/t3"]), "");
-    let stored = projection(&engine, "t1").await.to_string();
-    assert!(
-        stored.contains("](conn-context://v1/thread/thread_x)"),
-        "{stored}"
-    );
-    assert!(!stored.contains("t3-context") && !stored.contains("refs/t3"));
-    let diff = second_turn_diff(&engine).await.unwrap();
-    assert!(diff["diff"].as_str().unwrap().contains("b/b.txt"), "{diff}");
-}
-
-/// The volume of a repository is away at the first start of the new version. The folder stays
-/// listed through further starts, and its refs, branch and thread are renamed once it is back.
-#[tokio::test(flavor = "current_thread")]
-async fn a_repository_away_at_the_upgrade_is_renamed_when_it_is_back() {
-    let db = TempDb::new("former-away");
-    let repo = Repo::new("former-away");
-    repo.git(&["checkout", "-q", "-b", "conn/0a1b2c3d"]);
-    let mut thread = create_in(&repo, "t1", "c1");
-    thread["branch"] = json!("conn/0a1b2c3d");
-    let fake = FakeProvider::new("claudeAgent");
-    let texts = ["write a.txt one", "write b.txt two"];
-    let (engine, _) = with_turns(&db, &repo, fake, thread, &texts).await;
-    drop(engine);
-    as_an_older_server_left_it(&db, &repo);
-    repo.git(&["branch", "-m", "t3/0a1b2c3d"]);
-    let away = repo.0.with_extension("away");
-
-    // Unmounted: the folder is gone, or its empty mount point is left.
-    std::fs::rename(&repo.0, &away).unwrap();
-    for mount_point in [false, true] {
-        if mount_point {
-            std::fs::create_dir(&repo.0).unwrap();
-        }
-        let (engine, _) = open_repo(&db, &repo);
-        let left = engine.rename_repositories(&Unsaved).await;
-        assert!(left, "goes on until the folder is back");
-        assert_eq!(
-            projection(&engine, "t1").await["thread"]["branch"],
-            "t3/0a1b2c3d"
-        );
-        assert!(second_turn_diff(&engine).await.is_err());
-    }
-    std::fs::remove_dir(&repo.0).unwrap();
-    std::fs::rename(&away, &repo.0).unwrap();
-
-    let (engine, _) = open_repo(&db, &repo);
-    assert!(!engine.rename_repositories(&Unsaved).await, "all done");
-    let diff = second_turn_diff(&engine).await.unwrap();
-    assert!(diff["diff"].as_str().unwrap().contains("b/b.txt"), "{diff}");
-    assert_eq!(
-        projection(&engine, "t1").await["thread"]["branch"],
-        "conn/0a1b2c3d"
-    );
-    assert_eq!(
-        repo.git(&["branch", "--show-current"]).trim(),
-        "conn/0a1b2c3d"
-    );
-    assert_eq!(repo.git(&["for-each-ref", "refs/t3", "refs/heads/t3"]), "");
-}
-
-/// A worktree made from another generated branch that was never pushed: once both have their new
-/// names, its Changes still leave out the commit of the branch it was made from.
-#[tokio::test(flavor = "current_thread")]
-async fn a_stacked_worktree_keeps_its_base_when_the_base_branch_is_renamed() {
-    let db = TempDb::new("former-stacked");
-    let repo = Repo::new("former-stacked");
-    let commit = |dir: &Path, file: &str| {
-        std::fs::write(dir.join(file), "one\ntwo\n").unwrap();
-        git_at(dir, &["add", "."]);
-        git_at(dir, &["commit", "-qm", file]);
-    };
-    let main = repo.git(&["branch", "--show-current"]).trim().to_owned();
-    repo.git(&["checkout", "-q", "-b", "t3/0a1b2c3d"]);
-    commit(&repo.0, "parent.txt");
-    repo.git(&["checkout", "-q", &main]);
-    let child = db.0.join("child");
-    let path = child.to_str().unwrap();
-    repo.git(&[
-        "worktree",
-        "add",
-        "-q",
-        "-b",
-        "t3/11111111",
-        path,
-        "t3/0a1b2c3d",
-    ]);
-    repo.git(&["config", "branch.t3/11111111.t3-merge-base", "t3/0a1b2c3d"]);
-    commit(&child, "child.txt");
-    let (engine, _) = open_repo(&db, &repo);
-    drop(engine);
-    as_an_older_server_left_it(&db, &repo);
-
-    let (engine, _) = open_repo(&db, &repo);
-    assert!(!engine.rename_repositories(&Unsaved).await, "all done");
-    let status = conn_vcs::status::local_status(&child).await.unwrap();
-    assert_eq!(status.ref_name.as_deref(), Some("conn/11111111"));
-    let changes = to_json(&status.branch_changes);
-    assert_eq!(changes["baseRef"], "conn/0a1b2c3d", "{changes}");
-    assert_eq!(changes["insertions"], 2, "the child's own lines: {changes}");
 }

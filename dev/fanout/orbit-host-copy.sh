@@ -404,7 +404,6 @@ fi
 say "starting $NAME; rebinding $BEAST_BRIDGE to $bridge_ip inside"
 start_destination_base
 for _ in $(seq 1 60); do inc_on "$HOST" exec "$NAME" -- systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded' && break; sleep 2; done
-inc_on "$HOST" exec "$NAME" -- systemctl is-active --quiet t3.service && die "t3.service is active in $HOST's $NAME"
 rebind_outer
 inc_on "$HOST" exec "$NAME" -- runuser -u agent -- bash -lc 'git ls-remote https://github.com/hardimpactdev/orbit.git HEAD >/dev/null' || die "$HOST's $NAME has no egress through $bridge_ip:3128"
 

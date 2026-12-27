@@ -1,4 +1,4 @@
-//! `task_refusal`: the optional object a launch's or first queued send's typed model or effort
+//! `task_refusal`: the optional object a launch's or first queued send's typed model, effort or repair scope
 //! refusal adds beside `code` and `message` in its `OrchestratorMcpFailure`, so a task can show
 //! why the Conn Server refused its first turn (`docs/api/task/start.mdx`, "When the Conn Server
 //! refuses the model"). Its text is fixed Conn Server wording for the refusal kind: it never holds
@@ -17,6 +17,8 @@ pub(crate) enum TaskRefusal {
     Model,
     /// The selected model does not offer the requested reasoning effort.
     Effort,
+    /// The repair diff of a review cannot be told from the base branch's own changes.
+    RepairScope,
 }
 
 impl TaskRefusal {
@@ -24,6 +26,7 @@ impl TaskRefusal {
         match self {
             Self::Model => "model_refused",
             Self::Effort => "effort_refused",
+            Self::RepairScope => "repair_scope_refused",
         }
     }
 
@@ -35,6 +38,9 @@ impl TaskRefusal {
             }
             Self::Effort => {
                 "The Conn Server does not accept the task's reasoning effort for its model. Choose an effort the model lists as available."
+            }
+            Self::RepairScope => {
+                "The repair since the last reviewed commit cannot be told from changes of the base branch: a commit is missing, or a merged commit is not on origin's base branch. No review was started or counted. Fetch the base branch in the task instance, then use task:start."
             }
         }
     }
@@ -63,7 +69,11 @@ mod tests {
 
     #[test]
     fn task_safe_refusal_fixed_texts_qualify() {
-        for kind in [TaskRefusal::Model, TaskRefusal::Effort] {
+        for kind in [
+            TaskRefusal::Model,
+            TaskRefusal::Effort,
+            TaskRefusal::RepairScope,
+        ] {
             assert_eq!(
                 kind.to_json(),
                 Some(json!({"code": kind.code(), "message": kind.message()}))
@@ -71,6 +81,7 @@ mod tests {
         }
         assert_eq!(TaskRefusal::Model.code(), "model_refused");
         assert_eq!(TaskRefusal::Effort.code(), "effort_refused");
+        assert_eq!(TaskRefusal::RepairScope.code(), "repair_scope_refused");
     }
 
     #[test]

@@ -56,7 +56,7 @@ Write `drivers/<name>.mjs` exporting `createDriver({describeError})`, which retu
 The `claude` driver's `call` also takes `renameSession` (`[title]`): upstream's `rename_session`
 control request (`source: "host"`), sent through the Query's `request`.
 - `spawnClaudeCodeProcess`, unless `wrap` is `false`: the upstream server's spawn. The CLI runs as
-  `/bin/sh -c <watch script> t3-claude <claude> <args...>` in its own process group, with a
+  `/bin/sh -c <watch script> conn-claude <claude> <args...>` in its own process group, with a
   fourth pipe (fd 3) that only the host holds: when it closes (also when the host dies), the
   watcher sends SIGTERM to the group and SIGKILL 5 s later. When the CLI exits, its group gets
   SIGKILL. While the CLI runs, its process tree is recorded every second, and what is still

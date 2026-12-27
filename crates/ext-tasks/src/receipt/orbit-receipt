@@ -19,6 +19,7 @@ USAGE = "Usage: orbit-receipt <handoff-id> <<'EOF' (the receipt JSON, then a lin
 # One file name component, as Orbit reads it: Orbit's handoff IDs and Conn's run IDs.
 ID = re.compile(r"[A-Za-z0-9_:-]{1,192}")
 COMMIT = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
+FINDING = re.compile(r"F[1-9][0-9]{0,3}")
 MAX_BYTES = 128 * 1024
 STATUSES = ("passed", "failed", "skipped")
 VERDICTS = ("approved", "changes_requested")
@@ -33,6 +34,8 @@ CATEGORIES = (
     "docs",
     "other",
 )
+REGRESSIONS = ("introduced", "exposed")
+OUTCOMES = ("resolved", "still_blocking")
 
 
 class Invalid(Exception):
@@ -128,6 +131,65 @@ def commit_field(errors, receipt, field):
     return True
 
 
+def finding_id(errors, item, where, seen):
+    """The finding ID of one entry, or None when it is unusable or named before."""
+    value = item.get("id")
+    if not isinstance(value, str) or not FINDING.fullmatch(value):
+        errors.append(where + "id: must be a finding ID such as F1")
+        return None
+    if value in seen:
+        errors.append(where + "id: repeats " + value)
+        return None
+    seen.add(value)
+    return value
+
+
+def validate_findings(errors, receipt, verdict):
+    """Findings and outcomes on their own. Orbit also checks them against the earlier reviews."""
+    outcomes = {}
+    seen = set()
+    if "finding_outcomes" in receipt:
+        for index, item in list_of_objects(errors, receipt, "finding_outcomes"):
+            where = "finding_outcomes[{}].".format(index)
+            unknown(errors, item, ("id", "outcome", "evidence"), where)
+            nonblank(errors, item, "evidence", where)
+            if item.get("outcome") not in OUTCOMES:
+                errors.append(where + "outcome: must be one of " + ", ".join(OUTCOMES))
+            key = finding_id(errors, item, where, seen)
+            if key:
+                outcomes[key] = item.get("outcome")
+    seen = set()
+    new = []
+    for index, finding in list_of_objects(errors, receipt, "blocking_findings"):
+        where = "blocking_findings[{}].".format(index)
+        unknown(errors, finding, ("id", "category", "description", "resolution_condition", "repair_regression"), where)
+        if finding.get("category") not in CATEGORIES:
+            errors.append(where + "category: must be one of " + ", ".join(CATEGORIES))
+        nonblank(errors, finding, "description", where)
+        if "repair_regression" in finding and finding["repair_regression"] not in REGRESSIONS:
+            errors.append(where + "repair_regression: must be one of " + ", ".join(REGRESSIONS))
+        key = finding_id(errors, finding, where, seen)
+        if outcomes.get(key) == "resolved":
+            errors.append(where + "id: " + key + " is resolved in finding_outcomes")
+        if outcomes.get(key) != "still_blocking" or "resolution_condition" in finding:
+            nonblank(errors, finding, "resolution_condition", where)
+        if key and key not in outcomes:
+            new.append(int(key[1:]))
+    new.sort()
+    if new and (new != list(range(new[0], new[0] + len(new))) or (not outcomes and new[0] != 1)):
+        errors.append(
+            "blocking_findings: number new findings consecutively, from F1 on a first review "
+            "and from the next free ID after that"
+        )
+    items = receipt.get("blocking_findings")
+    blocking = "still_blocking" in outcomes.values()
+    if verdict == "approved":
+        if (isinstance(items, list) and items) or blocking:
+            errors.append("blocking_findings: an approved receipt has no blocking findings")
+    elif isinstance(items, list) and not items and not blocking:
+        errors.append("blocking_findings: changes_requested needs at least one blocking finding")
+
+
 def validate(receipt):
     """Checks the receipt as Orbit reads it. Returns its commit field and the errors found."""
     if not isinstance(receipt, dict):
@@ -164,9 +226,9 @@ def validate(receipt):
             errors.append("verdict: must be one of " + ", ".join(VERDICTS))
             return commit, errors
         if verdict == "approved":
-            allowed = ("verdict", "commit", "blocking_findings", "title", "body")
+            allowed = ("verdict", "commit", "blocking_findings", "finding_outcomes", "title", "body")
         else:
-            allowed = ("verdict", "commit", "blocking_findings")
+            allowed = ("verdict", "commit", "blocking_findings", "finding_outcomes")
         allowed += ("objective_evidence",)
         for field in receipt:
             if field in allowed:
@@ -175,21 +237,10 @@ def validate(receipt):
                 errors.append(field + ": only an approved receipt has it")
             else:
                 errors.append(field + ": unknown field; allowed: " + ", ".join(allowed))
-        findings = list_of_objects(errors, receipt, "blocking_findings")
-        for index, finding in findings:
-            where = "blocking_findings[{}].".format(index)
-            unknown(errors, finding, ("category", "description"), where)
-            if finding.get("category") not in CATEGORIES:
-                errors.append(where + "category: must be one of " + ", ".join(CATEGORIES))
-            nonblank(errors, finding, "description", where)
-        items = receipt.get("blocking_findings")
+        validate_findings(errors, receipt, verdict)
         if verdict == "approved":
-            if isinstance(items, list) and items:
-                errors.append("blocking_findings: an approved receipt has no blocking findings")
             nonblank(errors, receipt, "title")
             nonblank(errors, receipt, "body")
-        elif isinstance(items, list) and not items:
-            errors.append("blocking_findings: changes_requested needs at least one blocking finding")
     return commit, errors
 
 

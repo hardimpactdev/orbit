@@ -90,7 +90,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     return;
   }
   let result = {};
-  if (msg.method === "initialize") result = { userAgent: "t3code_desktop/0.167.0 (x)" };
+  if (msg.method === "initialize") result = { userAgent: "Conn/0.167.0 (x)" };
   else if (msg.method === "model/list") result = { data: [], nextCursor: null };
   else if (msg.method === "mcpServerStatus/list") result = { data: [] };
   else if (msg.method === "config/read") result = { config: {} };

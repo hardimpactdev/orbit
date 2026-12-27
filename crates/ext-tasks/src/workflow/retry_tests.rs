@@ -1061,3 +1061,146 @@ async fn a_failed_publication_is_a_problem_once_its_last_retry_failed(_app: Appl
     publish::release(&host, group.id).await.unwrap();
     assert_eq!(problem().await, Value::Null);
 }
+
+/// `turn_failure_budget_survives_restart`: four consecutive passing failures, each for another cause, give three retries
+/// after 15, 60 and 180 seconds, then `turn_failed`. No repeat, race, restart, start or accepted dispatch adds one.
+#[laravel::test(app = app)]
+async fn turn_failure_budget_survives_restart(_app: Application) {
+    use TurnFailureReason::{RateLimited, ServerError, TransportLost};
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, task).await.unwrap();
+    // Budgets of other steps that are already spent say nothing about this one.
+    retries::record(task, RetryKind::StalledTurn, "stalled", None)
+        .await
+        .unwrap();
+    let mut now = Utc::now();
+    for (spent, (reason, wait)) in [(ServerError, 15), (RateLimited, 60), (TransportLost, 180)]
+        .into_iter()
+        .enumerate()
+    {
+        let (run, _) = active_run(task).await;
+        assert!(!run_fails(&fake, task, reason, now).await);
+        // A repeated event and a later look at the same run change nothing.
+        let event = failed_event(task, &run, Some(reason)).await;
+        observe(Arc::clone(&host), &event).await.unwrap();
+        reconcile_active_turn(&host, task, now + TimeDelta::seconds(5))
+            .await
+            .unwrap();
+        let due = now + TimeDelta::seconds(wait);
+        let waiting = streak(task).await.unwrap();
+        assert_eq!(waiting, (i64::try_from(spent).unwrap(), Some(run), due));
+        assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+
+        // Not due yet, also across a Hub restart.
+        retries::tick_at(&host, due - TimeDelta::seconds(1))
+            .await
+            .unwrap();
+        reconcile(&host).await.unwrap();
+        assert_eq!(streak(task).await.unwrap(), waiting);
+        assert_eq!(prompts(&fake).len(), spent + 1);
+
+        // Two ticks race for the due row: one prompt goes out, and its acceptance keeps the count.
+        let (one, two) = futures::join!(retries::tick_at(&host, due), retries::tick_at(&host, due));
+        one.unwrap();
+        two.unwrap();
+        assert_eq!(prompts(&fake).len(), spent + 2);
+        let (attempts, run, _) = streak(task).await.unwrap();
+        assert_eq!((attempts, run), (i64::try_from(spent + 1).unwrap(), None));
+        retries::tick_at(&host, due + TimeDelta::seconds(1))
+            .await
+            .unwrap();
+        assert_eq!(prompts(&fake).len(), spent + 2);
+        now = due + TimeDelta::minutes(2);
+    }
+
+    assert!(run_fails(&fake, task, ServerError, now).await);
+    let shown = tasks::show(task).await.unwrap();
+    assert_eq!(shown["attention"]["reason"], "turn_failed");
+    assert_eq!(shown["attention"]["failure"]["retries"], 3);
+    assert_eq!(shown["attention"]["failure"]["reason"], "server_error");
+    assert!(
+        shown["attention"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(retries::EXHAUSTED)
+    );
+    assert!(!shown["problem"].is_null(), "a person must act");
+    retries::tick_at(&host, now + TimeDelta::days(1))
+        .await
+        .unwrap();
+    reconcile(&host).await.unwrap();
+    assert_eq!(prompts(&fake).len(), 4);
+    crate::park::settled().await;
+
+    // The manual start sends the turn, but its next passing failure stops at once.
+    start_claimed(&host, task).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(prompts(&fake).len(), 5);
+    assert!(run_fails(&fake, task, RateLimited, now).await);
+    crate::park::settled().await;
+    start_claimed(&host, task).await.unwrap();
+    woken(&fake).await;
+
+    // A turn that ends well ends the streak: the next failure has the whole budget again.
+    let (run, _) = active_run(task).await;
+    let handoff = handoff_in(prompts(&fake).last().unwrap());
+    let thread = thread_of(task).await;
+    Box::pin(end_turn(
+        &fake,
+        &thread,
+        &run,
+        &[(&handoff, valid_delivery())],
+    ))
+    .await;
+    assert_eq!(streak(task).await, None);
+    assert_eq!(
+        retries::schedule_failed_turn(task, "run-next", "failed", now)
+            .await
+            .unwrap(),
+        Some(0)
+    );
+}
+
+/// A task held by a failed turn from before failures were typed stays held: no row appears and nothing is sent.
+#[laravel::test(app = app)]
+async fn turn_failure_budget_leaves_an_older_hold_alone(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, task).await.unwrap();
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(active) = &mut workflow.step else {
+        panic!("expected the first turn")
+    };
+    let agent = active.id;
+    if let Turn::Accepted { terminal, .. } = &mut active.turn {
+        *terminal = true;
+    }
+    store::save(task, &workflow).await.unwrap();
+    flag_agent(
+        task,
+        agent,
+        AgentState::Failed,
+        AttentionReason::TurnFailed,
+        "The agent turn failed in Conn (provider_error: api_error_529).",
+    )
+    .await
+    .unwrap();
+    conn_answers(
+        &fake,
+        Some(run_answer(
+            "run-1",
+            "failed",
+            Some(TurnFailureReason::ServerError),
+        )),
+    );
+    reconcile(&host).await.unwrap();
+    retries::tick_at(&host, later()).await.unwrap();
+    assert_eq!(rows(task).await, 0);
+    assert_eq!(prompts(&fake).len(), 1);
+    let shown = tasks::show(task).await.unwrap();
+    assert_eq!(shown["attention"]["reason"], "turn_failed");
+    assert_eq!(shown["attention"]["failure"], Value::Null);
+}

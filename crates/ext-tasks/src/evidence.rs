@@ -63,6 +63,9 @@ pub(crate) async fn of(group: i64, work: Option<i64>) -> HostResult<Value> {
                 }
                 for finding in receipt.iter().flat_map(Review::findings) {
                     findings.push(json!({
+                        "id": finding.id,
+                        "resolution_condition": finding.resolution_condition,
+                        "repair_regression": finding.repair_regression,
                         "handoff_id": handoff.id,
                         "subtask_id": subtask,
                         "commit": handoff.commit,

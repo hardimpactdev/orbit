@@ -2,11 +2,11 @@ use chrono::Utc;
 use orbit_extension::{AcceptedTaskTurn, HostResult, Refusal};
 use orbit_proto::{
     conn::{LineDiff, Usage},
-    instance_check::Commit,
+    instance_check::{Commit, MergeRound},
 };
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{Agent, AgentState, Role, Workflow};
+use super::{Agent, AgentState, Role, Step, Workflow};
 use crate::{
     model::{AttentionReason, TaskStatus},
     receipt::{Delivery, Review},
@@ -35,13 +35,86 @@ pub(super) async fn active_workflows() -> HostResult<Vec<i64>> {
 }
 
 pub(super) async fn workflow(task: i64) -> HostResult<Option<Workflow>> {
-    sql("SELECT state FROM task_workflows WHERE task_id = ?1")?
+    let workflow = sql("SELECT state FROM task_workflows WHERE task_id = ?1")?
         .bind(task)
         .scalar::<String>()
         .await
         .map_err(crate::database_error)?
         .map(|text| Workflow::decode(&text).map_err(invalid_record))
-        .transpose()
+        .transpose()?;
+    let Some(mut workflow) = workflow else {
+        return Ok(None);
+    };
+    // Rarely needed, and every step of the workflow holds this future.
+    Box::pin(recover_history(task, &mut workflow)).await?;
+    Ok(Some(workflow))
+}
+
+/// Builds the review history of a workflow saved before it was kept, from the review handoffs since the task's last
+/// approval. The saved count proves nothing about the open loop once an approval bounds it: it left out reviews that red
+/// CI or a conflict took along, and it went on past an approval that red CI sent back. Without an approval it still says
+/// how many handoffs are gone. A receipt that is gone or unreadable leaves its findings unknown, never empty.
+async fn recover_history(task: i64, workflow: &mut Workflow) -> HostResult<()> {
+    if std::mem::replace(&mut workflow.keeps_history, true) {
+        return Ok(());
+    }
+    let counted = usize::from(std::mem::take(&mut workflow.review.legacy_count));
+    if matches!(workflow.step, Step::Approved(_)) {
+        return Ok(());
+    }
+    let rows = sql(
+        "SELECT h.id, h.commit_sha, h.receipt FROM task_handoffs h
+         WHERE h.task_id = ?1 AND h.kind = 'review'
+           AND CASE WHEN json_valid(h.receipt) THEN coalesce(json_extract(h.receipt, '$.verdict'), '') ELSE '' END <> 'blocked'
+         ORDER BY h.id",
+    )?
+    .bind(task)
+    .select()
+    .await
+    .map_err(crate::database_error)?;
+    // One review runs at a time, also when an earlier version kept a fix-up on a subtask, so the order is the loop's.
+    let mut open = Vec::new();
+    let mut bounded = false;
+    for row in &rows {
+        let handoff: i64 = row.try_get(0).map_err(crate::database_error)?;
+        let commit: String = row.try_get(1).map_err(crate::database_error)?;
+        let text: String = row.try_get(2).map_err(crate::database_error)?;
+        let review = serde_json::from_str::<Review>(&text).ok();
+        if matches!(review, Some(Review::Approved { .. })) {
+            open.clear();
+            bounded = true;
+        } else {
+            open.push((handoff, Commit::parse(&commit), review));
+        }
+    }
+    // The last rejected commit has a review of its own, unless an approval of it went back for red CI.
+    if let Some(rejected) = &workflow.review.rejected
+        && !open
+            .iter()
+            .any(|(_, commit, _)| commit.as_ref() == Some(rejected))
+    {
+        let approved = match find_review(task, rejected, None).await? {
+            Some((_, review)) => Some(review),
+            None => super::carry::verdict(task, rejected).await?,
+        }
+        .is_some_and(|review| matches!(review, Review::Approved { .. }));
+        if approved {
+            bounded = true;
+        } else {
+            open.push((0, Some(rejected.clone()), None));
+        }
+    }
+    let history = &mut workflow.review.history;
+    if !bounded {
+        history.spend(counted.saturating_sub(open.len()));
+    }
+    for (handoff, commit, review) in open {
+        match review {
+            Some(review) => history.reconcile(handoff, &review),
+            None => history.lose(handoff, commit),
+        }
+    }
+    Ok(())
 }
 
 /// The readable workflows of `tasks`, in one query, for read views only. A state that no longer decodes, such as
@@ -363,8 +436,19 @@ pub(super) async fn handoff(
     }
     .map_err(invalid_record)?;
     let (kind, commit, json) = receipt.encoded()?;
-    let id = sql("INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id")?
+    // What a review assessed, so its approval is never carried past other objectives or another base.
+    let (assessed, base) = match receipt {
+        Receipt::Review(_) => {
+            let round = workflow(task).await?.and_then(|saved| saved.merge_round);
+            (
+                Some(super::carry::digest(items)?),
+                review_base(task, round.as_ref()).await?,
+            )
+        }
+        Receipt::Delivery(_) => (None, None),
+    };
+    let id = sql("INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at, objectives_sha256, assessed_base)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id")?
         .bind(task)
         .bind(work)
         .bind(agent)
@@ -373,6 +457,8 @@ pub(super) async fn handoff(
         .bind(commit.as_str())
         .bind(json)
         .bind(ts(Utc::now()))
+        .bind(assessed)
+        .bind(base.as_ref().map(Commit::as_str))
         .scalar::<i64>()
         .await.map_err(crate::database_error)?
         .ok_or_else(|| invalid_record("missing handoff ID"))?;
@@ -392,7 +478,7 @@ pub(super) async fn handoff(
 }
 
 /// The latest verdict on `commit` in this piece of work: an approval or a change request. A blocked review is no
-/// verdict on the commit, so it is skipped.
+/// verdict on the commit, so it is skipped. A head without its own review answers the approval carried to it, if any.
 pub(super) async fn review(task: i64, commit: &Commit) -> HostResult<Review> {
     review_at(task, commit, None).await
 }
@@ -403,7 +489,34 @@ pub(super) async fn review_at(
     commit: &Commit,
     handoff: Option<i64>,
 ) -> HostResult<Review> {
-    let text = sql("SELECT h.receipt FROM task_handoffs h
+    verdict_at(task, commit, handoff)
+        .await
+        .map(|(_, review)| review)
+}
+
+/// [`review_at`] with the handoff of the review itself. A carried approval has none on this commit.
+pub(super) async fn verdict_at(
+    task: i64,
+    commit: &Commit,
+    handoff: Option<i64>,
+) -> HostResult<(Option<i64>, Review)> {
+    if let Some((id, review)) = find_review(task, commit, handoff).await? {
+        return Ok((Some(id), review));
+    }
+    if handoff.is_none()
+        && let Some(review) = super::carry::verdict(task, commit).await?
+    {
+        return Ok((None, review));
+    }
+    Err(missing_review())
+}
+
+async fn find_review(
+    task: i64,
+    commit: &Commit,
+    handoff: Option<i64>,
+) -> HostResult<Option<(i64, Review)>> {
+    sql("SELECT h.id, h.receipt FROM task_handoffs h
                     LEFT JOIN task_workflows w ON w.task_id=h.task_id
                     WHERE h.task_id=?1 AND h.kind='review' AND h.commit_sha=?2 AND (?3 IS NULL OR h.id=?3)
                       AND coalesce(json_extract(w.state,'$.review.migrated')=json_array(h.work_id,h.id), h.work_id=h.task_id)
@@ -412,16 +525,33 @@ pub(super) async fn review_at(
     .bind(task)
     .bind(commit.as_str())
     .bind(handoff)
-    .scalar::<String>()
+    .select_one()
     .await
     .map_err(crate::database_error)?
-    .ok_or_else(|| invalid_record("missing review receipt for the checked commit"))?;
-    serde_json::from_str(&text).map_err(invalid_record)
+    .map(|row| {
+        let text: String = row.try_get(1).map_err(crate::database_error)?;
+        Ok((
+            row.try_get(0).map_err(crate::database_error)?,
+            serde_json::from_str(&text).map_err(invalid_record)?,
+        ))
+    })
+    .transpose()
 }
 
 /// A bound task keeps its actual runner even if its Project changes placement.
 pub(crate) async fn provisioned_runner(task: i64) -> HostResult<Option<crate::runner::Runner>> {
     Ok(checkout(task).await?.and_then(|copy| copy.runner))
+}
+
+/// The base a reviewer compares the whole task with: the pinned one of a conflict round, otherwise the starting commit.
+pub(super) async fn review_base(
+    task: i64,
+    round: Option<&MergeRound>,
+) -> HostResult<Option<Commit>> {
+    match round {
+        Some(round) => Ok(Some(round.base.clone())),
+        None => Ok(checkout(task).await?.and_then(|copy| copy.base)),
+    }
 }
 
 /// The task Instance's checkout as the Hub records it: its branch, the commit it started from, its effective
@@ -456,6 +586,10 @@ pub(super) async fn checkout(task: i64) -> HostResult<Option<super::context::Che
 
 pub(crate) fn invalid_record(error: impl std::fmt::Display) -> Refusal {
     crate::database_error(laravel::Error::msg(error.to_string()))
+}
+
+fn missing_review() -> Refusal {
+    invalid_record("missing review receipt for the checked commit")
 }
 
 fn missing_agent() -> Refusal {

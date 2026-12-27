@@ -685,7 +685,7 @@ async fn a_partial_receipt_upgrade_finishes_on_open() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     let columns: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('receipts')
@@ -1113,19 +1113,19 @@ async fn auto_settle_rechecks_the_thread_against_its_snapshot() {
         "{refused}"
     );
     // Archived with auto-settle off: the settle's archive guard answers.
-    dispatch(&engine, create("t3", "c5")).await;
+    dispatch(&engine, create("third", "c5")).await;
     dispatch(
         &engine,
-        json!({"type": "thread.auto-settle.set", "commandId": "c6", "threadId": "t3", "enabled": false}),
+        json!({"type": "thread.auto-settle.set", "commandId": "c6", "threadId": "third", "enabled": false}),
     )
     .await;
     dispatch(
         &engine,
-        json!({"type": "thread.archive", "commandId": "c7", "threadId": "t3"}),
+        json!({"type": "thread.archive", "commandId": "c7", "threadId": "third"}),
     )
     .await;
-    let refused = rejection(&engine, auto("a3", "t3", later)).await;
-    assert!(refused.contains("Thread t3 is archived."), "{refused}");
+    let refused = rejection(&engine, auto("a3", "third", later)).await;
+    assert!(refused.contains("Thread third is archived."), "{refused}");
     // Unchanged since the snapshot: settled.
     dispatch(&engine, create("t4", "c8")).await;
     dispatch(&engine, auto("a4", "t4", later)).await;
@@ -1637,16 +1637,16 @@ async fn streams_resume_after_a_sequence() {
     );
 
     // A replay over 1 MiB stored gets a snapshot (`THREAD_RESUME_MAX_RAW_PAYLOAD_BYTES`).
-    dispatch(&engine, create("t3", "b1")).await;
+    dispatch(&engine, create("third", "b1")).await;
     let before = dispatch(
         &engine,
-        json!({"type": "thread.visit", "commandId": "b2", "threadId": "t3",
+        json!({"type": "thread.visit", "commandId": "b2", "threadId": "third",
         "visitedAt": "2026-11-13T09:04:00.000Z"}),
     )
     .await;
     let large = dispatch(
         &engine,
-        json!({"type": "thread.visit", "commandId": "b3", "threadId": "t3",
+        json!({"type": "thread.visit", "commandId": "b3", "threadId": "third",
         "visitedAt": "2026-11-13T09:05:00.000Z"}),
     )
     .await;
@@ -1658,7 +1658,7 @@ async fn streams_resume_after_a_sequence() {
         )
         .unwrap();
     let mut resumed = engine
-        .subscribe_thread(from_json(json!({"threadId": "t3", "afterSequence": before})).unwrap())
+        .subscribe_thread(from_json(json!({"threadId": "third", "afterSequence": before})).unwrap())
         .await
         .unwrap();
     assert_eq!(next(&mut resumed).await["kind"], "snapshot");
@@ -2089,7 +2089,7 @@ fn a_thread_wake_rises_only_for_its_own_thread() {
     assert_eq!(*one.rx.borrow_and_update(), 7);
     drop((one, one_again, two));
     assert_eq!(wakes.len_for_test(), 2);
-    let _three = wakes.subscribe("t3");
+    let _three = wakes.subscribe("third");
     assert_eq!(
         wakes.len_for_test(),
         1,
@@ -2639,7 +2639,7 @@ async fn a_shutdown_drain_still_delivers_live_controls_without_starting_new_turn
     let (engine, provider) = open(&db);
     dispatch(&engine, create("t1", "c1")).await;
     dispatch(&engine, create("t2", "c2")).await;
-    dispatch(&engine, create("t3", "c3")).await;
+    dispatch(&engine, create("third", "c3")).await;
     let mut t1 = engine
         .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
         .await
@@ -2686,8 +2686,8 @@ async fn a_shutdown_drain_still_delivers_live_controls_without_starting_new_turn
     // Begin shutdown (connection drain): live sessions remain open until `engine.shutdown()`.
     engine.begin_shutdown();
 
-    // A new turn on t3 must not be claimed once shutdown began.
-    dispatch(&engine, message("t3", "c6", "do not start")).await;
+    // A new turn on third must not be claimed once shutdown began.
+    dispatch(&engine, message("third", "c6", "do not start")).await;
     // A steer admitted during connection drain on t2 must still be claimed and delivered.
     dispatch(
         &engine,
@@ -2737,13 +2737,13 @@ async fn a_shutdown_drain_still_delivers_live_controls_without_starting_new_turn
     assert_eq!(
         outbox_statuses(&db, "provider-turn.start"),
         ["succeeded", "succeeded", "pending"],
-        "t3's start stays pending while t1's answer and t2's steer both delivered"
+        "third's start stays pending while t1's answer and t2's steer both delivered"
     );
     let conn = rusqlite::Connection::open(db.path()).unwrap();
     let upstream_attempts: i64 = conn
         .query_row(
             "SELECT attempt_count FROM effect_outbox
-             WHERE thread_id = 't3' AND effect_type = 'provider-turn.start'",
+             WHERE thread_id = 'third' AND effect_type = 'provider-turn.start'",
             [],
             |row| row.get(0),
         )
@@ -4394,7 +4394,7 @@ async fn a_version_6_store_without_receipt_owners_gets_them() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     let search_text: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('message_keys') WHERE name = 'search_text'",
@@ -13292,7 +13292,7 @@ async fn an_older_search_index_is_read_again_on_upgrade() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7, "from {from}");
+        assert_eq!(version, 8, "from {from}");
         let column: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('message_keys') WHERE name = 'search_text'",
@@ -13305,7 +13305,7 @@ async fn an_older_search_index_is_read_again_on_upgrade() {
 }
 
 /// `t1`: a quote with hidden context and a comment, then plain words; `t2`: a quote with
-/// accented, CJK and Cyrillic words; `t3`: a quote of accented words with hidden context, then
+/// accented, CJK and Cyrillic words; `third`: a quote of accented words with hidden context, then
 /// an accented word of its own. Written as upstream's tests apply them, without a turn: the
 /// fake provider would echo the provider's expansion, whose JSON carries the hidden context.
 async fn write_citations(engine: &SqliteEngine) {
@@ -13325,7 +13325,7 @@ async fn write_citations(engine: &SqliteEngine) {
     for (thread, text) in [
         ("t1", format!("{quote} quiet silver lantern")),
         ("t2", accented),
-        ("t3", format!("{accented_quote} Déjà vu")),
+        ("third", format!("{accented_quote} Déjà vu")),
     ] {
         dispatch(engine, create(thread, &format!("{thread}:c1"))).await;
         let thread = thread.to_owned();
@@ -13386,7 +13386,7 @@ async fn assert_citation_search(engine: &SqliteEngine) {
     // The index holds the readable text folded: a quote's accented words and the message's
     // own are found without accents, its hidden context is not.
     for query in ["cafe lumiere", "deja vu"] {
-        assert_eq!(search(engine, query).await, ["t3"], "{query}");
+        assert_eq!(search(engine, query).await, ["third"], "{query}");
     }
     for hidden in ["beacon02", "quai"] {
         assert_eq!(
@@ -13676,7 +13676,7 @@ async fn search_matches_words_and_skips_hidden_threads() {
     for (thread, text) in [
         ("t1", "rate is 100% for snake_case names"),
         ("t2", "rate is 100 for snakeXcase names"),
-        ("t3", "東京 weather report"),
+        ("third", "東京 weather report"),
         ("t4", "deleted thread mentions zebra"),
         ("t5", "archived thread mentions zebra"),
     ] {
@@ -13692,7 +13692,7 @@ async fn search_matches_words_and_skips_hidden_threads() {
     // A short word only narrows the hits of the long ones.
     assert_eq!(search(&engine, "names is").await.len(), 2);
     assert_eq!(search(&engine, "names zz").await, Vec::<String>::new());
-    assert_eq!(search(&engine, "東京").await, ["t3"]);
+    assert_eq!(search(&engine, "東京").await, ["third"]);
     assert_eq!(search(&engine, "zebra").await.len(), 2);
     // The server's own options: a project scope and threads to leave out, before the limit.
     let scoped = |input: Value| async {
@@ -13896,30 +13896,30 @@ async fn snooze_follows_the_upstream_rules() {
 
     // A busy parent with a queued delegated-completion wake can snooze; a queued user message
     // blocks it.
-    dispatch(&engine, create("t3", "c4")).await;
+    dispatch(&engine, create("third", "c4")).await;
     let mut parent = engine
-        .subscribe_thread(from_json(json!({"threadId": "t3"})).unwrap())
+        .subscribe_thread(from_json(json!({"threadId": "third"})).unwrap())
         .await
         .unwrap();
     next(&mut parent).await;
-    dispatch(&engine, message("t3", "c5", "hang")).await;
+    dispatch(&engine, message("third", "c5", "hang")).await;
     until_provider_turn(&mut parent).await;
     let mut task = delegate("d1", "look", Some("always"));
-    task["parentThreadId"] = json!("t3");
-    task["parentRunId"] = json!("run:t3:1");
-    task["parentNodeId"] = json!("node:run:t3:1:root");
+    task["parentThreadId"] = json!("third");
+    task["parentRunId"] = json!("run:third:1");
+    task["parentNodeId"] = json!("node:run:third:1:root");
     dispatch(&engine, task).await;
     let child = "thread:delegated-task:d1";
     run_to_end(&engine, child, &format!("run:{child}:1")).await;
     assert_eq!(
-        projection(&engine, "t3").await["runs"][1]["status"],
+        projection(&engine, "third").await["runs"][1]["status"],
         "queued"
     );
-    dispatch(&engine, snooze("s5", "t3", "2030-01-01T00:00:00Z")).await;
+    dispatch(&engine, snooze("s5", "third", "2030-01-01T00:00:00Z")).await;
     dispatch(
         &engine,
         message_with(
-            "t3",
+            "third",
             "c6",
             "later",
             json!({"type": "queue_after_active"}),
@@ -13927,7 +13927,7 @@ async fn snooze_follows_the_upstream_rules() {
         ),
     )
     .await;
-    let queued = refused(&engine, snooze("s6", "t3", "2031-01-01T00:00:00Z")).await;
+    let queued = refused(&engine, snooze("s6", "third", "2031-01-01T00:00:00Z")).await;
     assert!(queued.contains("queued run"), "{queued}");
 }
 
@@ -13940,7 +13940,7 @@ async fn shutdown_closes_sessions_together_and_opens_no_more() {
         &db,
         FakeProvider::new("claudeAgent").with_close_delay(Duration::from_millis(300)),
     );
-    for thread in ["t1", "t2", "t3"] {
+    for thread in ["t1", "t2", "third"] {
         dispatch(&engine, create(thread, &format!("{thread}:c1"))).await;
         dispatch(&engine, message(thread, &format!("{thread}:c2"), "hi")).await;
         run_to_end(&engine, thread, &format!("run:{thread}:1")).await;
@@ -15777,9 +15777,18 @@ async fn mcp_apps_calls_only_the_source_session_and_stores_context_without_a_ses
         "Upstream's failed, deferred tool retains its App and isError result"
     );
     let claude: Value = serde_json::from_str(
-        // The recording keeps the key of its day; a forgery uses today's.
+        // The recording keeps the app key of its day; a forgery uses today's.
         &include_str!("../../conn-provider-claude/testdata/mcp-app-forged.json")
-            .replace("t3McpApp", "connMcpApp"),
+            .split('"')
+            .map(|part| {
+                if part.ends_with("McpApp") {
+                    "connMcpApp"
+                } else {
+                    part
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\""),
     )
     .unwrap();
     let forged_output = claude["frames"]
@@ -16103,7 +16112,7 @@ async fn a_fork_transcript_inherits_the_source_history_through_the_fork_run() {
         })
     };
     dispatch(&engine, fork("t2", "f1", false)).await;
-    dispatch(&engine, fork("t3", "f2", true)).await;
+    dispatch(&engine, fork("third", "f2", true)).await;
     let read = |thread: &str| engine.thread_transcript(thread.into(), "env".into(), u64::MAX);
     let body = |transcript| match transcript {
         crate::ThreadTranscript::Body(body) => serde_json::from_slice::<Value>(&body).unwrap(),
@@ -16140,7 +16149,7 @@ async fn a_fork_transcript_inherits_the_source_history_through_the_fork_run() {
         row["position"] = json!(position);
     }
     assert_eq!(body(read("t2").await.unwrap())["items"], json!(expected));
-    assert_eq!(body(read("t3").await.unwrap())["items"], json!([]));
+    assert_eq!(body(read("third").await.unwrap())["items"], json!([]));
     // The thread view shows the same rows: the snapshot route, the projection read and the
     // first item of `subscribeThread`, with or without compact turn items.
     let view = |thread: &'static str, compact: bool| {
@@ -16169,7 +16178,7 @@ async fn a_fork_transcript_inherits_the_source_history_through_the_fork_run() {
     };
     for compact in [false, true] {
         assert_eq!(view("t2", compact).await, json!(expected));
-        assert_eq!(view("t3", compact).await, json!([]));
+        assert_eq!(view("third", compact).await, json!([]));
     }
 
     // A fork of the fork, after a turn of its own: the first fork's history, its marker and
@@ -16244,7 +16253,10 @@ async fn a_fork_transcript_inherits_the_source_history_through_the_fork_run() {
         json!({"type": "thread.delete", "commandId": "d1", "threadId": "t1"}),
     )
     .await;
-    assert_eq!(read("t3").await.unwrap(), crate::ThreadTranscript::NotFound);
+    assert_eq!(
+        read("third").await.unwrap(),
+        crate::ThreadTranscript::NotFound
+    );
     assert_eq!(view("t2", false).await, json!(t2_rows));
     let t2_transcript = body(read("t2").await.unwrap())["items"].clone();
     assert_eq!(t2_transcript, json!(t2_rows));
@@ -17993,18 +18005,22 @@ async fn find_searches_the_visible_timeline_as_rendered_on_both_rpcs() {
         &engine,
         json!({
             "type": "thread.fork", "commandId": "f1", "sourceThreadId": "t1",
-            "targetThreadId": "t3", "sourcePoint": {"type": "run", "runId": "run:t1:2"},
+            "targetThreadId": "third", "sourcePoint": {"type": "run", "runId": "run:t1:2"},
             "sideChat": false, "createdBy": "user", "creationSource": "web",
         }),
     )
     .await;
-    let outline = engine.thread_outline("t3".into()).await.unwrap().unwrap();
+    let outline = engine
+        .thread_outline("third".into())
+        .await
+        .unwrap()
+        .unwrap();
     let previews: Vec<_> = outline.markers.iter().map(|m| m.preview.as_str()).collect();
     assert_eq!(previews.len(), 2);
     assert_eq!(previews[0], "Archive lantern");
     assert!(previews[1].starts_with("Check **the build**"));
     let inherited = engine
-        .thread_window("t3".into(), outline.markers[1].entry_id.clone())
+        .thread_window("third".into(), outline.markers[1].entry_id.clone())
         .await
         .unwrap()
         .unwrap();
@@ -18018,7 +18034,7 @@ async fn find_searches_the_visible_timeline_as_rendered_on_both_rpcs() {
     let source = engine.thread_outline("t1".into()).await.unwrap().unwrap();
     assert!(
         engine
-            .thread_window("t3".into(), source.markers[2].entry_id.clone())
+            .thread_window("third".into(), source.markers[2].entry_id.clone())
             .await
             .unwrap()
             .is_none()
@@ -18055,7 +18071,7 @@ async fn find_searches_the_visible_timeline_as_rendered_on_both_rpcs() {
     let total = |result: &Value| result["totalMatches"].as_u64().unwrap();
 
     // The fork finds the parent's message it shows, under its source ids.
-    for thread in ["t1", "t3"] {
+    for thread in ["t1", "third"] {
         let found = find(thread, "archive LANTERN").await;
         assert_eq!(
             entries(&found),
@@ -18075,7 +18091,7 @@ async fn find_searches_the_visible_timeline_as_rendered_on_both_rpcs() {
     }
     // A parent message after the fork point stays out of the fork.
     assert_eq!(total(&find("t1", "After the fork beacon").await), 2);
-    assert_eq!(total(&find("t3", "After the fork beacon").await), 0);
+    assert_eq!(total(&find("third", "After the fork beacon").await), 0);
     assert_eq!(total(&find("t2", "Archive lantern").await), 0);
 
     // Rendered Markdown: a phrase across emphasis and a code span's URL show; a link target
@@ -18095,13 +18111,13 @@ async fn find_searches_the_visible_timeline_as_rendered_on_both_rpcs() {
 
     // The fork's own messages follow the inherited ones.
     let mut fork = engine
-        .subscribe_thread(from_json(json!({"threadId": "t3"})).unwrap())
+        .subscribe_thread(from_json(json!({"threadId": "third"})).unwrap())
         .await
         .unwrap();
     next(&mut fork).await;
-    dispatch(&engine, message("t3", "c4", "Child lantern")).await;
+    dispatch(&engine, message("third", "c4", "Child lantern")).await;
     until_run_ends(&mut fork).await;
-    let found = find("t3", "lantern").await;
+    let found = find("third", "lantern").await;
     let ids: Vec<String> = entries(&found).into_iter().map(|(id, _)| id).collect();
     assert_eq!(ids[..2], ["message:c1", "message:run:t1:1:a"]);
     assert_eq!(ids[2], "message:c4");
@@ -18109,7 +18125,7 @@ async fn find_searches_the_visible_timeline_as_rendered_on_both_rpcs() {
     let last = call(
         &engine,
         "orchestration.searchThread",
-        json!({"threadId": "t3", "query": "lantern", "index": 3}),
+        json!({"threadId": "third", "query": "lantern", "index": 3}),
     )
     .await
     .unwrap();
@@ -19566,7 +19582,7 @@ async fn warm_pool_closes_superseded_and_disconnected_inflight_prewarms() {
         FakeProvider::new("antigravity").with_driver("antigravity"),
     );
 
-    for (tid, cid) in [("t1", "c1"), ("t2", "c2"), ("t3", "c3")] {
+    for (tid, cid) in [("t1", "c1"), ("t2", "c2"), ("third", "c3")] {
         let mut cmd = create(tid, cid);
         cmd["modelSelection"] = json!({"instanceId": "antigravity", "model": "test"});
         dispatch(&engine, cmd).await;
@@ -19611,11 +19627,11 @@ async fn warm_pool_closes_superseded_and_disconnected_inflight_prewarms() {
         "active warm t2 standby session must remain open"
     );
 
-    // Now pause t3's open_session in flight, then disconnect all clients (connected_clients -> 0).
+    // Now pause third's open_session in flight, then disconnect all clients (connected_clients -> 0).
     let (upstream_entered_tx, upstream_entered_rx) = tokio::sync::oneshot::channel();
     let (upstream_release_tx, upstream_release_rx) = tokio::sync::oneshot::channel();
     *provider.open_session_gate.lock().unwrap() = Some((upstream_entered_tx, upstream_release_rx));
-    inner.maybe_prewarm_thread("t3".to_owned());
+    inner.maybe_prewarm_thread("third".to_owned());
     upstream_entered_rx.await.unwrap();
 
     inner
@@ -19623,13 +19639,13 @@ async fn warm_pool_closes_superseded_and_disconnected_inflight_prewarms() {
         .store(0, std::sync::atomic::Ordering::Release);
     inner.on_client_presence_changed(false);
     let _ = upstream_release_tx.send(());
-    inner.wait_for_prewarm("t3").await;
+    inner.wait_for_prewarm("third").await;
     assert!(
         inner.warm_thread.lock().unwrap().is_none(),
         "disconnected pre-warm must not install warm_thread at connected_clients == 0"
     );
     assert!(
-        inner.live_thread("t3").is_none(),
+        inner.live_thread("third").is_none(),
         "disconnected pre-warm session must be closed immediately"
     );
 }

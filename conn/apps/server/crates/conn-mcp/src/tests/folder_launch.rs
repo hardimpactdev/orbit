@@ -1299,6 +1299,15 @@ async fn task_review_boundary_launch_replay_and_tool_scope() {
     })
     .await
     .unwrap();
+    // A fresh review is told how to look past the diff.
+    let sent = p.to_string();
+    for expected in [
+        "trace changed names and files to callers and consumers outside the diff",
+        "View paths finds files by name and search finds symbols",
+        "Set at to a scope below to read its base",
+    ] {
+        assert!(sent.contains(expected), "{expected}");
+    }
     let helper = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../../../crates/ext-tasks/src/receipt/orbit-receipt");
     let args = json!({"handoff_id":key,"commit":commit,"verdict":"approved","blocking_findings":[],"title":"Title","body":"Body"});
@@ -1317,6 +1326,21 @@ async fn task_review_boundary_launch_replay_and_tool_scope() {
         repo.join(format!(".git/orbit/receipts/{key}.json"))
             .is_file()
     );
+    // A base read needs the running review too.
+    let read_base = |p: Value| {
+        let helper = helper.clone();
+        async move {
+            let args = json!({"view":"file","at":"task"});
+            let args = args.as_object().unwrap().clone();
+            crate::tools::review::reviewer(&p, "claudeAgent", helper, true, args).await
+        }
+    };
+    assert_eq!(read_base(p.clone()).await.unwrap()["commit"], base);
+    let mut ended = p.clone();
+    for run in ended["runs"].as_array_mut().unwrap() {
+        run["status"] = json!("completed");
+    }
+    assert!(read_base(ended).await.is_err());
     let mut reviewer = Client::open(&r.f.service, parent_caller(thread.as_str().unwrap())).await;
     let list = reviewer.request("tools/list", json!({})).await;
     assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 2);
@@ -1328,6 +1352,16 @@ async fn task_review_boundary_launch_replay_and_tool_scope() {
             .await["text"],
         "candidate"
     );
+    for view in ["paths", "search"] {
+        let found = reviewer
+            .ok(
+                "orbit_review_read",
+                json!({"view":view,"pattern":"work|candidate"}),
+            )
+            .await;
+        assert_eq!(found["commit"], commit);
+        assert!(found["text"].as_str().unwrap().starts_with("work"));
+    }
     let patch = reviewer
         .ok("orbit_review_read", json!({"view":"diff"}))
         .await;

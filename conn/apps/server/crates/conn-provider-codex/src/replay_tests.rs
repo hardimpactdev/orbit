@@ -2275,7 +2275,7 @@ fn a_turn_without_model_notifications_names_the_loaded_else_the_requested_model(
     assert_model(&turn, "requested");
     // A model Codex reports wins over the request, and stays for the next turn.
     mapper.root_thread_loaded("th", &json!({"thread": {"id": "th"}, "model": "loaded"}));
-    for id in ["t2", "t3"] {
+    for id in ["t2", "third"] {
         let turn = completed_turn(&mut mapper, id, "requested", &[]);
         assert_model(&turn, "loaded");
     }
@@ -2301,8 +2301,184 @@ fn a_rerouted_model_stays_until_codex_reports_another() {
     assert_model(&turn, "routed");
     let turn = completed_turn(&mut mapper, "t2", "asked", &[]);
     assert_model(&turn, "routed");
-    let turn = completed_turn(&mut mapper, "t3", "asked", &[settings("set")]);
+    let turn = completed_turn(&mut mapper, "third", "asked", &[settings("set")]);
     assert_model(&turn, "set");
     let turn = completed_turn(&mut mapper, "t4", "asked", &[]);
     assert_model(&turn, "set");
+}
+
+/// `turn_failure_roundtrip`, Codex's half, through the whole mapper: Codex's error info and the account's own window
+/// report decide the reason. A message, also one that names a reset time, a limit or an overload, changes nothing.
+#[test]
+fn turn_failure_roundtrip_keeps_codexs_structured_reason() {
+    let status = |code: &str, status: Value| json!({code: {"httpStatusCode": status}});
+    let messages = [
+        "at capacity",
+        "Limit reached. Try again at 3:00 PM.",
+        "This user has reached their Subscription Sharing usage limit",
+        "503 overloaded, please retry",
+    ];
+    for (info, spent, class, want) in [
+        (
+            json!("rateLimitExceeded"),
+            false,
+            Some("usage_limit"),
+            "rate_limited",
+        ),
+        (
+            json!("rateLimitExceeded"),
+            true,
+            Some("usage_limit"),
+            "quota_exhausted",
+        ),
+        (
+            json!("usageLimitExceeded"),
+            false,
+            Some("usage_limit"),
+            "quota_exhausted",
+        ),
+        (json!("serverOverloaded"), true, None, "server_error"),
+        (
+            json!("contextWindowExceeded"),
+            false,
+            None,
+            "context_exhausted",
+        ),
+        (json!("unauthorized"), false, None, "auth_failed"),
+        (json!("badRequest"), false, None, "fatal"),
+        (json!("other"), false, None, "unknown"),
+        (Value::Null, false, None, "unknown"),
+        (
+            status("httpConnectionFailed", json!(503)),
+            false,
+            None,
+            "server_error",
+        ),
+        (
+            status("httpConnectionFailed", json!(401)),
+            false,
+            None,
+            "auth_failed",
+        ),
+        (
+            status("httpConnectionFailed", json!(400)),
+            false,
+            None,
+            "fatal",
+        ),
+        (
+            status("httpConnectionFailed", Value::Null),
+            false,
+            None,
+            "transport_lost",
+        ),
+        (
+            status("responseStreamDisconnected", Value::Null),
+            false,
+            None,
+            "transport_lost",
+        ),
+        (
+            status("responseStreamDisconnected", json!(429)),
+            false,
+            Some("usage_limit"),
+            "rate_limited",
+        ),
+        (
+            status("responseStreamDisconnected", json!(429)),
+            true,
+            Some("usage_limit"),
+            "quota_exhausted",
+        ),
+        (
+            status("responseTooManyFailedAttempts", json!(500)),
+            false,
+            None,
+            "server_error",
+        ),
+        (
+            status("responseTooManyFailedAttempts", Value::Null),
+            false,
+            None,
+            "unknown",
+        ),
+    ] {
+        for message in messages {
+            for reported in [true, false] {
+                let mut mapper = Mapper::new(FixedEnv::default());
+                turn_with_command(&mut mapper);
+                if spent {
+                    // An allowance can be spent without a reset time.
+                    mapper.update_limit(crate::status::account_limit(
+                        &json!({"limitId": "codex", "individualLimit": {"remainingPercent": 0}}),
+                    ));
+                }
+                let error = json!({"message": message, "codexErrorInfo": info});
+                let mut frames = vec![
+                    json!({"method": "turn/completed", "params": {"threadId": "th",
+                    "turn": {"id": "tu", "status": "failed", "error": error.clone()}}}),
+                ];
+                if reported {
+                    frames.insert(
+                        0,
+                        json!({"method": "error", "params": {"threadId": "th", "turnId": "tu",
+                        "willRetry": false, "error": error}}),
+                    );
+                }
+                let end = json_events(&feed(&mut mapper, &frames))
+                    .into_iter()
+                    .find(|event| event["type"] == "turn.terminal")
+                    .unwrap();
+                assert_eq!(
+                    end["failure"]["reason"], want,
+                    "{info} {message} {reported}"
+                );
+                if let Some(class) = class {
+                    assert_eq!(end["failure"]["class"], class, "{info}");
+                }
+            }
+        }
+    }
+}
+
+/// `turn_failure_roundtrip`: the account's own report, with or without a reset time, says whether a window is spent.
+#[test]
+fn turn_failure_roundtrip_reads_a_spent_window_without_a_reset_time() {
+    let of = |snapshot: Value| crate::status::account_limit(&snapshot);
+    let at = 2_000_000_000_i64;
+    let window = |used: i64, reset: Value| json!({"usedPercent": used, "resetsAt": reset});
+    for (snapshot, spent, reset) in [
+        (json!({}), false, false),
+        (json!({"primary": window(99, json!(at))}), false, false),
+        (json!({"primary": window(100, json!(at))}), true, true),
+        (json!({"primary": window(100, Value::Null)}), true, false),
+        (json!({"secondary": window(100, Value::Null)}), true, false),
+        (
+            json!({"primary": window(100, json!(at)), "secondary": window(100, Value::Null)}),
+            true,
+            false,
+        ),
+        (
+            json!({"individualLimit": {"remainingPercent": 0}}),
+            true,
+            false,
+        ),
+        (
+            json!({"individualLimit": {"remainingPercent": 1}}),
+            false,
+            false,
+        ),
+        (
+            json!({"limitId": "other", "primary": window(100, Value::Null)}),
+            false,
+            false,
+        ),
+    ] {
+        let limit = of(snapshot.clone());
+        assert_eq!(
+            (limit.spent, limit.reset.is_some()),
+            (spent, reset),
+            "{snapshot}"
+        );
+    }
 }

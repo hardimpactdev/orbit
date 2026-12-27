@@ -270,8 +270,7 @@ try {
       sameModelsWarm: JSON.stringify(models) === JSON.stringify(slugs(warm, provider)),
       modelCache,
       identityOk:
-        Object.entries(expected).every(([kind, name]) => names[kind]?.includes(name)) &&
-        !JSON.stringify(names).toLowerCase().includes("t3") &&
+        Object.entries(expected).every(([kind, name]) => names[kind]?.includes(name) && names[kind].every((n) => /^conn\b/i.test(n))) &&
         answered.length > 0 &&
         !answered.includes("error"),
       cacheOk,

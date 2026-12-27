@@ -1431,6 +1431,8 @@ mod tests {
             "DROP TABLE task_project_role_models".to_owned(),
             "DROP TABLE task_default_role_models".to_owned(),
             "DROP TABLE task_retries".to_owned(),
+            "DROP TABLE task_start_failovers".to_owned(),
+            "DROP TABLE task_turn_failures".to_owned(),
             "DROP TABLE task_attention_events".to_owned(),
             "DROP TABLE task_wake_requests".to_owned(),
             "DROP TABLE task_conflict_rounds".to_owned(),
@@ -1438,6 +1440,7 @@ mod tests {
             "DROP TABLE task_published_revisions".to_owned(),
             "DROP TABLE task_publications".to_owned(),
             "DROP TABLE task_workflows".to_owned(),
+            "DROP TABLE task_approval_carries".to_owned(),
             "DROP TABLE task_handoffs".to_owned(),
             "DROP TABLE model_prices".to_owned(),
             "DROP TABLE task_agents".to_owned(),
@@ -1446,6 +1449,7 @@ mod tests {
             "DROP TABLE task_instances".to_owned(),
             "DROP TABLE instance_vm_templates".to_owned(),
             "DROP TABLE instance_restricted_guests".to_owned(),
+            "DROP TABLE instance_create_failures".to_owned(),
             "DROP TABLE task_feedback_fixups".to_owned(),
             "DROP TABLE task_submissions".to_owned(),
             "DROP TABLE task_provenance".to_owned(),
@@ -1919,7 +1923,7 @@ mod tests {
             .await;
             run(&format!(
                 "INSERT INTO factory_main_repairs ({REPAIRS}) VALUES
-                    (3, 1, 'main', '{e}', 'lint', 41, 't3', NULL, NULL),
+                    (3, 1, 'main', '{e}', 'lint', 41, 't2b', NULL, NULL),
                     (4, 1, 'main', '{e}', 'test', 42, 't4', 't5', '{f}')",
                 e = "e".repeat(40),
                 f = "f".repeat(40),
@@ -2154,7 +2158,7 @@ mod tests {
                         ('r2', 'hub:status', 'GET', '/p', 'succeeded', '{}', 't'),
                         ('r3', 'node:list', 'GET', '/p', 'succeeded', '{}', 't');
                      INSERT INTO task_project_settings VALUES
-                        (1, 'claude', 'codex', 't1'), (3, 'codex', 'claude', 't3');
+                        (1, 'claude', 'codex', 't1'), (3, 'codex', 'claude', 't2b');
                      INSERT INTO factory_project_settings VALUES (1, 'on', 'off'), (2, 'off', 'on');
                      INSERT INTO factory_dependency_merges VALUES (1, 11, 10, 0);
                      INSERT INTO factory_project_observations VALUES (2, 'acme/policy', 'main', 'sha', '{}', '[]', '[]');

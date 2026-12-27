@@ -132,7 +132,7 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
             blocking(move || crate::trace_diagnostics::read(&state_dir, &read_at)).await
         }
     });
-    // Upstream publishes a status only when its offline `t3 doctor` repairs this database, and
+    // Upstream publishes a status only when its offline `doctor` command repairs this database, and
     // `null` otherwise. This server has no such command, so the status stays `null` and the
     // client shows no database notice.
     table.stream("server.getDatabaseStorage", |_, _: Value| async {

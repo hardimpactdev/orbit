@@ -37,6 +37,7 @@ async fn pull(host: &dyn Host, instance: u64, agent: &Agent) -> HostResult<()> {
             TaskMetrics {
                 instance_id: instance,
                 thread_id: thread.clone(),
+                run_id: None,
             },
         )
         .await;

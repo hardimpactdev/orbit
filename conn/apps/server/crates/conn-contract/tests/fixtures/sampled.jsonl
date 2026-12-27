@@ -358,7 +358,7 @@
 {"key":"OrchestrationV2Command","value":{"type":"prepared-run.fail","commandId":"zp}","threadId":"]","runId":"#R%L","failure":{"class":"permission_error","message":"\u0000","code":null,"retryable":false}}}
 {"key":"OrchestrationV2Command","value":{"type":"prepared-run.fail","commandId":"s","threadId":"t","runId":"w","failure":{"class":"transport_error","message":"�","code":null,"retryable":null}}}
 {"key":"OrchestrationV2Command","value":{"type":"prepared-run.fail","commandId":"�","threadId":"|","runId":"r)","failure":{"class":"usage_limit","message":"2F3H","code":null,"retryable":true}}}
-{"key":"OrchestrationV2Command","value":{"type":"prepared-run.retry","commandId":"\u0000","threadId":"😀","runId":"x=T3"}}
+{"key":"OrchestrationV2Command","value":{"type":"prepared-run.retry","commandId":"\u0000","threadId":"😀","runId":"x=R3"}}
 {"key":"OrchestrationV2Command","value":{"type":"prepared-run.retry","commandId":"B","threadId":"|W*0","runId":"G3dY"}}
 {"key":"OrchestrationV2Command","value":{"type":"prepared-run.retry","commandId":"Q","threadId":"f","runId":"\u0000"}}
 {"key":"OrchestrationV2Command","value":{"type":"subagent.stop","commandId":"W","threadId":"�","runId":"-1","subagentId":"{"}}

@@ -11,8 +11,8 @@ merged: nckrtl/website PR #26 (`ea79804`).
   its recipe pins `conn-server-v0.2.0`. Beast's agent folder `2d3759fd7ef7` holds it.
 - Task group 5919, "Update dependencies", subtask 5920. Copy Instance 3729 (container
   `instance-3729`, Incus project `orbit-instances`), cloned from default Instance 53 in about
-  20 s. Its `t3.service` runs `conn-server serve --host=0.0.0.0 --port=3773 --no-browser`;
-  `intent.turn.t3` is `/opt/orbit-agent/current/agent/bin/conn-server`.
+  20 s. Its `conn-server.service` runs `conn-server serve --host=0.0.0.0 --port=3773 --no-browser`;
+  The turn intent's server path is `/opt/orbit-agent/current/agent/bin/conn-server`.
 - Implementer: Claude Opus 5.5, effort medium (provider instance `claudeMedium`). Reviewer:
   Codex `gpt-6.2-astra`, effort high (`codexHigh`). Startup log: 163 of 237 methods, 14
   provider instances (Claude and Codex at every effort, plus `grok`).
@@ -42,7 +42,7 @@ Orbit's sleep uses.
 ## RPCs Orbit used
 
 Commands run as Orbit's `copy_exec` (`runuser -u agent`, `env -i HOME=/home/agent`). The upstream
-column comes from the same commands in a Project 78 task copy (Instance 3715, stock `t3`
+column comes from the same commands in a Project 78 task copy (Instance 3715, stock upstream server
 v0.1.7), compared by key path with null and typed values treated alike.
 
 | RPC | Exit | Fields Orbit reads | Conn vs upstream |
@@ -63,7 +63,7 @@ Sampled every 15 s (118 samples, RSS):
 
 | Process | Conn Server copy | Stock upstream copy (Instance 3715, during a turn) |
 | --- | --- | --- |
-| Agent server | `conn-server` 12 to 25 MiB | `t3 serve` 445 MiB |
+| Agent server | `conn-server` 12 to 25 MiB | upstream server 445 MiB |
 | `thread send --wait` CLI | not sampled | 254 MiB |
 | Claude SDK host (only while a Claude session lives) | up to 93 MiB | in the server |
 | `claude` CLI | up to 262 MiB | same CLI |
@@ -78,7 +78,7 @@ None is a Conn Server defect.
    `thread send --wait` followed it, and Orbit read the continuation's reply. Not compared
    with upstream here.
 2. **Project 20: Pest browser tests leak Playwright servers.** Each full Pest run leaves about
-   36 `playwright run-server` processes (11 tasks each). In `t3.service` they reached systemd's
+   36 `playwright run-server` processes (11 tasks each). In `conn-server.service` they reached systemd's
    default `TasksMax` (614 = 15% of the container's 4096), and fork failed: step 6. Stock upstream
    has the same unit and limit. This needs a fix in the Project's browser tests.
 3. **Project 20's seed lacks `node_modules/satori`.** 44 of 148 tests fail on `main` in a fresh
@@ -91,7 +91,7 @@ None is a Conn Server defect.
 5. **Orbit: a task copy cannot sleep.** `instance:sleep` answers `instance.lifecycle_busy`
    while the task is open.
 
-6. **Orbit: the Conn launch path will refuse a Conn Server.** `t3_copy_rpc.mjs`
+6. **Orbit: the Conn launch path will refuse a Conn Server.** `orbit-copy-rpc.mjs`
    `launchIdentity` accepts only `serverVersion === "0.1.7"`; the Conn Server reports its
    contract version, `0.1.10` (`conn_contract::CONTRACT_SERVER_VERSION`). Conn's launch through
    Orbit (`inspect-launch`, `launch`) would answer `conn.launch_server_changed` on Project 20.

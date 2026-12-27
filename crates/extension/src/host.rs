@@ -281,6 +281,20 @@ pub struct InstanceFacts {
     pub vm_template: Option<String>,
 }
 
+/// A confirmed node or provisioning failure of a restricted Linux Instance's latest create, after core finished the
+/// create's rollback. No route or MCP tool has a field for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateFailure {
+    /// The failed `instance.create` Operation.
+    pub operation: Uuid,
+    /// The node it ran on.
+    pub node: String,
+    /// The typed cause, such as `incus.operation_failed`.
+    pub cause: String,
+    /// When the Operation was recorded.
+    pub started_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// The Conn conversation and run that accepted an Orbit agent prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedTaskTurn {
@@ -316,20 +330,13 @@ pub enum TaskTurnStatus {
     Unknown,
 }
 
-/// Live Linux task-slot capacity snapshot for one managed Linux `app-dev` node.
+/// The task placement setting of one managed Linux `app-dev` node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxTaskNode {
     /// The node's name.
     pub name: String,
-    /// Whether its presence is current.
-    pub online: bool,
-    /// Whether this macOS or Linux `app-dev` node is opted into running Orbit task Instances.
+    /// Whether this Linux `app-dev` node is opted into running Orbit task Instances.
     pub task_instances: Option<bool>,
-    /// Maximum number of awake or waking task Instances on this node (`None` = uncapped).
-    pub task_slots: Option<u16>,
-    /// Awake Linux task Instances plus sleeping Linux task Instances with an open
-    /// (`queued`/`running`) `instance.wake` Operation.
-    pub occupied_slots: usize,
 }
 
 /// A development Instance cloned from its Project's default seed, with guest GitHub credentials disabled.
@@ -348,6 +355,30 @@ pub struct RestrictedClone {
     /// own private Route with the Instance and withdraws it with the Instance. Only for a Linux copy of a web-serving
     /// Project.
     pub preview: bool,
+    /// Set for the one other copy of a start that failed on a Linux node.
+    pub elsewhere: Option<Elsewhere>,
+}
+
+/// Commits, inside the transaction that records a fresh copy, what the caller spends on it. A refusal rolls the copy
+/// back: core then never admitted it.
+pub type AdmitCopy =
+    std::sync::Arc<dyn Fn() -> BoxFuture<'static, HostResult<()>> + Send + Sync + 'static>;
+
+/// A fresh copy that must not go back to the Linux node its start failed on.
+#[derive(Clone)]
+pub struct Elsewhere {
+    /// The node placement passes over.
+    pub node: String,
+    /// Runs once, as core admits the copy. A replay of an admitted copy does not run it.
+    pub admitted: AdmitCopy,
+}
+
+impl fmt::Debug for Elsewhere {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Elsewhere")
+            .field("node", &self.node)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A macOS node and the typed `VMPal` template its Instance clones.
@@ -896,6 +927,9 @@ pub trait Host: Transactions {
     ) -> BoxFuture<'a, HostResult<Option<InstanceFacts>>>;
     /// Whether this Instance's latest create ended in a rolled-back VM capacity refusal.
     fn vm_create_refused(&self, id: i64) -> BoxFuture<'_, HostResult<bool>>;
+    /// The confirmed node or provisioning failure of this restricted Linux Instance's latest create. `None` for any
+    /// other failure, an unknown outcome included, and once the Instance is no longer `failed`.
+    fn create_failure(&self, id: i64) -> BoxFuture<'_, HostResult<Option<CreateFailure>>>;
     /// Reads the lockfiles on the node owning an Instance through Core NATS.
     fn instance_dependencies<'a>(
         &'a self,
@@ -965,7 +999,7 @@ pub trait Host: Transactions {
     /// Number of awake Linux task Instances plus sleeping Linux task Instances with an open
     /// (`queued`/`running`) `instance.wake` Operation currently occupying `task_slots` on `node`.
     fn awake_task_copy_count<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<usize>>;
-    /// Live slot capacity snapshot of every managed Linux `app-dev` node.
+    /// The task placement setting of every managed Linux `app-dev` node.
     fn linux_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<LinuxTaskNode>>>;
     /// Exports a restricted Instance's reviewed branch without GitHub credentials.
     fn export_task_branch(
@@ -981,6 +1015,21 @@ pub trait Host: Transactions {
         expected_head: Option<orbit_proto::instance_check::Commit>,
         bundle: Vec<u8>,
     ) -> BoxFuture<'_, HostResult<()>>;
+    /// Proves from Git objects the Hub fetches from the Project's GitHub App repository whether a pull request head
+    /// differs from its approved one only by a clean update from its target branch. An error means the objects could not
+    /// be read, which proves nothing.
+    fn prove_base_update(
+        &self,
+        _project: i64,
+        _update: crate::task_merge::BaseUpdate,
+    ) -> BoxFuture<'_, HostResult<crate::task_merge::BaseUpdateVerdict>> {
+        Box::pin(async {
+            Err(Refusal::conflict(
+                "tasks.base_update_unavailable",
+                "The Hub cannot read the pull request update.",
+            ))
+        })
+    }
     /// Opens a ready pull request or updates its text without changing draft status.
     fn ready_task_pull_request(
         &self,
@@ -993,8 +1042,24 @@ pub trait Host: Transactions {
         project: i64,
         name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<i64>>>;
-    /// Read-only placement check for a fresh Linux task copy. Only the clone can claim a slot.
-    fn check_linux_task_placement(&self, project: i64) -> BoxFuture<'_, HostResult<()>>;
+    /// Read-only placement check for the Linux task start that reserved `name`. Only the clone can claim a slot. A failed
+    /// copy under that name is checked on its own node, any other start against its Project's nodes. With `excluded`, that
+    /// node is no candidate, and a fleet without another node that can still take the copy is
+    /// `instance.no_eligible_task_node`, also while the default's seed is in flight. A full node can, and so can one
+    /// whose replica is being refreshed: `instance.task_capacity_reached` waits for either.
+    fn check_linux_task_placement<'a>(
+        &'a self,
+        project: i64,
+        name: &'a str,
+        excluded: Option<&'a str>,
+    ) -> BoxFuture<'a, HostResult<()>>;
+    /// Whether an opted-in Linux task node other than `node` is healthy now and holds the Project's current seed,
+    /// whatever its free slots and whether a deployment of the default waits or runs.
+    fn other_linux_task_node<'a>(
+        &'a self,
+        project: i64,
+        node: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>>;
     /// Uses core Instance admission to clone a Project's development seed on the same node.
     fn instance_clone(
         &self,

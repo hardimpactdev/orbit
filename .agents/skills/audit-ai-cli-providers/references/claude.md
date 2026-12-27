@@ -63,7 +63,7 @@ The launcher creates a loopback-only network (`ENETUNREACH` on external connect)
 Each pair runs in its own fresh temporary `HOME`, `--state-dir`, git repository, unmodified `helpers/sdk-host` stage (asserting no bundled optional CLI packages or parent `node_modules`) and Conn Server:
 
 - **First-query SDK identity** — A Node `module.registerHooks` trace injected only into `sdk-host/index.mjs` captures the actual import of `@anthropic-ai/claude-agent-sdk` from `drivers/claude.mjs`, checking parent URL, resolved path, package version and loaded source SHA-256 against the verified SDK tarball for both Session 1 and cold-resume Session 2.
-- **CLI mapped executable identity** — Live `/proc` inspection during `/v1/messages` verifies Conn Server’s `sdk-host` and `claude` descendants, `/proc/<pid>/exe` path and SHA-256 against the verified CLI archive, `CLAUDE_AGENT_SDK_VERSION`, `CLAUDE_CODE_ENTRYPOINT=t3-code`, UID 60001, `NoNewPrivs=1` and zero capabilities.
+- **CLI mapped executable identity** — Live `/proc` inspection during `/v1/messages` verifies Conn Server’s `sdk-host` and `claude` descendants, `/proc/<pid>/exe` path and SHA-256 against the verified CLI archive, `CLAUDE_AGENT_SDK_VERSION`, `CLAUDE_CODE_ENTRYPOINT=conn`, UID 60001, `NoNewPrivs=1` and zero capabilities.
 - **End-to-end Conn Server flow** — Streaming (`streaming=1` paragraph snapshot followed by final `streaming=0` answer in `engine.sqlite`), denied and approved Bash tool side effects (`canUseTool`), field-less MCP consent elicitation (`mcp-elicitation` approval card accepted through Conn Server and verified at a loopback stdio MCP server), follow-up effort change (`high` to `low`) and history on the same live processes, mid-stream `conn_thread_interrupt`, cold resume after Conn Server restart (`--resume`, fresh processes, preserved history), single terminal outcomes in `engine.sqlite` and zero leftover processes on shutdown.
 - **Negative controls** — `--self-test` verifies isolation, cross-digest deduplication (SHA-256 control vs npm SHA-512 candidate producing 2 pairs for one change and 4 for both), rejection of changed bytes at the same version, unchanged pairs, a `latest` version, archive integrity mismatches, non-executable or directory binaries, archive symlink escapes, bundled optional CLI shadowing, mismatched first-query SDK version/digest/importer, mismatched CLI path/digest/SDK env (`exit 2` class), and sanitized behavioral findings (`exit 1` class) across tool, MCP, model, effort, history, interruption/resume, streaming and completion. Live runs also assert mismatched CLI/SDK identities fail in flight.
 
@@ -83,5 +83,4 @@ From `conn/apps/server/` run the native replay first.
 cargo test --locked -p conn-provider-claude replay_tests
 node tools/sdk-pin.mjs
 crates/conn-provider-claude/tools/conformance/run.sh
-node crates/conn-provider-claude/tools/t3-replay/check.mjs
 ```

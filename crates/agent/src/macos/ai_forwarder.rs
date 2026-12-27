@@ -110,7 +110,7 @@ impl Owners {
             Err(e) => return Err(e.into()),
         };
         let claims = live.iter().filter_map(|(&id, slot)| match slot.get()? {
-            IpAddr::V4(ip) => Some((*ip, Some(id))),
+            IpAddr::V4(ip) => Some((*ip, Some(orbit_proxy::identity::Owner::Instance(id)))),
             IpAddr::V6(_) => None,
         });
         let owners = orbit_proxy::identity::OwnerList::from_claims(revision, claims);

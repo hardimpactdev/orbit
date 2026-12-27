@@ -708,19 +708,16 @@ async fn transport_answers_as_the_typescript_server() {
     assert_eq!(code, "capability_denied");
     c.ok("conn_project_list", json!({"environmentId": "env-test"}))
         .await;
-    // The retired `t3_*` names reach no tool.
-    assert!(!names.iter().any(|name| name.starts_with("t3_")));
-    let retired = c
+    // A name the catalog does not have reaches no tool.
+    assert!(!names.contains(&"project_list"));
+    let unknown = c
         .request(
             "tools/call",
-            json!({"name": "t3_project_list", "arguments": {"environmentId": "env-test"}}),
+            json!({"name": "project_list", "arguments": {"environmentId": "env-test"}}),
         )
         .await;
-    assert_eq!(retired["error"]["code"], -32602);
-    assert_eq!(
-        retired["error"]["message"],
-        "Tool 't3_project_list' not found"
-    );
+    assert_eq!(unknown["error"]["code"], -32602);
+    assert_eq!(unknown["error"]["message"], "Tool 'project_list' not found");
 
     // A session answers only the credential that opened it.
     let other = Client {
@@ -2670,8 +2667,8 @@ fn agent_texts_do_not_name_the_removed_link_tool() {
 
 #[test]
 fn agent_texts_name_only_known_unserved_tools() {
-    // Every tool apps/server registers, whoever may see it (`fixtures/t3-tool-names.txt`).
-    let all: Vec<String> = include_str!("../fixtures/t3-tool-names.txt")
+    // Every tool apps/server registers, whoever may see it (`fixtures/tool-names.txt`).
+    let all: Vec<String> = include_str!("../fixtures/tool-names.txt")
         .lines()
         .map(str::to_owned)
         .collect();

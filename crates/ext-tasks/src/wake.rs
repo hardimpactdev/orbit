@@ -171,16 +171,8 @@ pub(crate) async fn detach(work: impl std::future::Future<Output = ()> + Send + 
 /// marked `busy` (i.e. claimed by `wake` before `instance.wake` is recorded in SQLite `operations`,
 /// avoiding both under-counting races and double-counting once `operations` records `instance.wake`).
 pub(crate) async fn unrecorded_in_flight_on(host: &dyn Host, node: &str) -> HostResult<usize> {
-    let state = state().await;
-    let ids = state
-        .in_flight
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(node)
-        .cloned()
-        .unwrap_or_default();
     let mut unrecorded = 0;
-    for id in ids {
+    for id in claimed_on(node).await {
         if host
             .instance(id)
             .await?
@@ -190,6 +182,18 @@ pub(crate) async fn unrecorded_in_flight_on(host: &dyn Host, node: &str) -> Host
         }
     }
     Ok(unrecorded)
+}
+
+/// The task instances on `node` whose wake holds a slot until it settles, recorded in core or not.
+pub(crate) async fn claimed_on(node: &str) -> Vec<i64> {
+    state()
+        .await
+        .in_flight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(node)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Retries every deferred task instance wake after Linux task capacity changed.
@@ -579,9 +583,15 @@ async fn wake(
     slot: Option<WakeSlotGuard>,
 ) -> HostResult<OperationOutput> {
     let mut completion_handled = false;
+    let had_slot = slot.is_some();
     let woken = wake_and_resume(host, task, request, slot, &mut completion_handled).await;
     if !completion_handled {
         crate::merged::after_hold(task).await?;
+    }
+    if had_slot && woken.is_err() {
+        // The slot this wake claimed is free. Deferred wakes come first; then a queued start may use it.
+        settled_claims().await;
+        crate::queue::wake_linux(host).await;
     }
     woken
 }
