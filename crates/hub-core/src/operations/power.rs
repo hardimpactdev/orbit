@@ -8,7 +8,10 @@
 use std::time::Instant;
 
 use chrono::Utc;
-use orbit_proto::{PowerState, action};
+use orbit_proto::{
+    PowerState, action,
+    instance::{AgentHomeFile, INSTANCE_AGENT_UPGRADE_REQUIRED},
+};
 use serde_json::{Map, Value, json};
 
 use super::{JobResult, db_err, load_step, record_step, require_online, send_action, send_step};
@@ -412,10 +415,13 @@ async fn sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> JobResul
     Err(error)
 }
 
-/// instance.wake: resumes or boots the container, writes its `instance.env`, and waits for the web. With `conn`, for a
+/// instance.wake: resumes or boots the container, writes its `instance.env`, and waits for the web. With `task`, for a
 /// task step that talks to the Instance's Conn Server next, the wake also waits until that server answers
-/// (`conn.unready` when it does not). The Hub records it awake after pending Conn revocations have completed.
-pub async fn wake(state: AppState, id: i64, conn: bool) -> JobResult {
+/// (`conn.unready` when it does not). `task` holds the current agent home files: a macOS VM keeps those it was created
+/// with, so it is woken with [`action::INSTANCE_WAKE_TASK`], which brings them and Conn Server up to date. An agent
+/// without that action refuses before it starts the VM (`instance.agent_upgrade_required`), and the VM stays recorded
+/// asleep, so the next wake asks again. The Hub records it awake after pending Conn revocations have completed.
+pub async fn wake(state: AppState, id: i64, task: Option<Vec<AgentHomeFile>>) -> JobResult {
     let started = Instant::now();
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
@@ -426,19 +432,38 @@ pub async fn wake(state: AppState, id: i64, conn: bool) -> JobResult {
         i.address.as_deref(),
     )
     .await?;
-    if conn {
+    let mut kind = action::INSTANCE_WAKE;
+    if let Some(files) = task {
         params["conn"] = json!(true);
+        if !files.is_empty() && idb::vm_template(id).await.map_err(db_err)?.is_some() {
+            kind = action::INSTANCE_WAKE_TASK;
+            params["agent_home_files"] = json!(files);
+        }
     }
     let sent = Instant::now();
-    let out = send_action(&state, &i.node, action::INSTANCE_WAKE, params).await;
+    let out = send_action(&state, &i.node, kind, params).await;
     let _timing = PowerTiming {
         instance_id: id,
-        kind: action::INSTANCE_WAKE,
+        kind,
         started,
         sent,
         received: Instant::now(),
     };
-    let out = out?;
+    let out = out.map_err(|error| {
+        let outdated = kind == action::INSTANCE_WAKE_TASK
+            && matches!(error.code(), "action.unknown" | "node.unsupported_platform");
+        if !outdated {
+            return error;
+        }
+        super::JobError::coded(
+            INSTANCE_AGENT_UPGRADE_REQUIRED,
+            format!(
+                "Orbit Agent on {} is too old to bring this task VM's review tools up to date, so \
+                 the VM was not started. Update the node's orbit-agent Tool first.",
+                i.node
+            ),
+        )
+    })?;
     record_awake(&state, &i).await?;
     Ok(json!({"instance_id": id, "power": power::AWAKE, "wake": out}))
 }

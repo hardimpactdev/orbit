@@ -19,6 +19,10 @@
 //!    once through the host forward, which must name the same id: the forward reaches this clone and no other service.
 //!    The listener must run the user bundle's executable with the host's SHA-256. Bundle failures use phase `conn`.
 //!
+//! A wake keeps the clone's disk, so the tools a create installed can be older than the Hub that dispatches the next
+//! turn. A task's `instance.wake_task` carries the current receipt files and brings them and the Conn Server bundle up to date
+//! through the same installers, on Conn Server's kept state ([`refresh_review_tools`]).
+//!
 //! Conn Server needs no project row for the workspace: the Conn relay launches task threads on the folder itself.
 //!
 //! All decisions live here against the [`Host`] trait, so Linux CI runs them with a fake host. VMPal addresses VMs by
@@ -138,6 +142,8 @@ fi
 /// `$4` = `scrub` seals a template instead: the server stays unloaded, and its state, the Instance files and the
 /// managed proxy block that [`INSTALL_FILES`] wrote to `.zshenv` are removed. Remote Control keeps `config.json`, the
 /// template's own switch, and the socket launchd listens on.
+///
+/// `$4` = `keep` restarts a woken clone's server on the state it has, so its environment id, keys and threads survive.
 const CONN_RESTART_SCRIPT: &str = concat!(
     "set -eu\n",
     select_conn_label!(),
@@ -177,7 +183,7 @@ if [ -f "$plist" ]; then
         unload "$label" 100 || true
     fi
 fi
-/bin/rm -rf -- "$state"
+[ "${4:-}" = keep ] || /bin/rm -rf -- "$state"
 if [ "${4:-}" = scrub ]; then
     [ -f "$plist" ] && ! loaded "$label" && ! loaded "$reload_label" || exit 1
     /bin/rm -f -- "$home/.config/orbit/instance" "$home/.config/orbit/model.env" "$home/.codex/config.toml"
@@ -375,6 +381,14 @@ impl CreateParams {
     }
 }
 
+/// The params of a macOS `instance.wake_task`.
+#[derive(Debug, Deserialize)]
+struct WakeTaskParams {
+    instance_id: u64,
+    /// The current files of the task's [`CreateParams::agent_home_files`].
+    agent_home_files: Vec<AgentHomeFile>,
+}
+
 #[derive(Debug, Deserialize)]
 struct DestroyParams {
     instance_id: u64,
@@ -386,6 +400,19 @@ fn invalid(detail: impl std::fmt::Display) -> ActionError {
 
 fn failed(phase: &str, detail: impl std::fmt::Display) -> ActionError {
     ActionError::from_parts(detail.to_string(), None, Some(phase.to_owned()))
+}
+
+fn check_home_files(files: &[AgentHomeFile]) -> Result<(), ActionError> {
+    if files
+        .iter()
+        .all(|file| AgentHomeFile::valid_path(&file.path))
+    {
+        Ok(())
+    } else {
+        Err(invalid(
+            "agent bootstrap paths must be relative to ~/.orbit",
+        ))
+    }
 }
 
 /// What a failed run says, for an error message.
@@ -459,15 +486,7 @@ pub(crate) fn create(
             ));
         }
     }
-    if !params
-        .agent_home_files
-        .iter()
-        .all(|file| AgentHomeFile::valid_path(&file.path))
-    {
-        return Err(invalid(
-            "agent bootstrap paths must be relative to ~/.orbit",
-        ));
-    }
+    check_home_files(&params.agent_home_files)?;
     let checkout = params.checkout()?;
     let name = clone_name(params.instance_id);
 
@@ -718,7 +737,7 @@ fn start_guest(
     phases["conn_bundle"] = done(started.elapsed());
     phases["conn_bundle"]["copied"] = json!(release.copied);
     let started = Instant::now();
-    restart_conn(host, name).map_err(|e| failed("conn", e))?;
+    restart_conn(host, name, ConnState::Fresh).map_err(|e| failed("conn", e))?;
     Ok((address, started.elapsed(), release))
 }
 
@@ -837,6 +856,81 @@ done
 status=0
 "#;
 
+/// Succeeds when every file, given as its path, mode and SHA-256, is installed as named.
+const FILES_CURRENT: &str = r#"set -eu
+while [ "$#" -gt 0 ]; do
+  [ -f "$1" ] && [ ! -L "$1" ] || exit 1
+  [ -n "$(/usr/bin/find "$1" -prune -perm "$2")" ] || exit 1
+  hash=$(/usr/bin/shasum -a 256 < "$1")
+  [ "${hash%% *}" = "$3" ] || exit 1
+  shift 3
+done
+"#;
+
+/// The files one [`INSTALL_FILES`] run installs: their paths, modes and sizes, and their concatenated bytes.
+struct Transfer {
+    file: GuestFile,
+    command: Vec<String>,
+    payload: Zeroizing<Vec<u8>>,
+}
+
+impl Transfer {
+    /// `bytes` is the size of all contents, so a payload that holds a secret never moves. `instance_path` is empty
+    /// without an Instance facts file.
+    fn new(instance_path: &str, bytes: usize) -> Self {
+        let file = GuestFile::new("install");
+        let command = [
+            "/bin/sh",
+            "-c",
+            INSTALL_FILES,
+            "orbit-guest",
+            file.name(),
+            GUEST_MODEL_ENV,
+            instance_path,
+        ]
+        .map(String::from)
+        .into();
+        Self {
+            file,
+            command,
+            payload: Zeroizing::new(Vec::with_capacity(bytes)),
+        }
+    }
+
+    fn append(&mut self, path: &str, mode: &str, content: &str) {
+        self.command
+            .extend([path.to_owned(), mode.to_owned(), content.len().to_string()]);
+        self.payload.extend_from_slice(content.as_bytes());
+    }
+
+    /// Copies the payload into the clone of `instance` and installs it. A failed transfer is reported as `phase`.
+    fn install(self, host: &dyn Host, instance: u64, phase: &str) -> Result<(), ActionError> {
+        let name = clone_name(instance);
+        let delivery_failed = |message| {
+            // A partial copy or failed spawn may never reach the trap.
+            let _ = host.run(&guest_command(
+                &name,
+                DELIVERY_TIMEOUT,
+                &["/bin/rm", "-f", "--", self.file.name()],
+            ));
+            failed(phase, message)
+        };
+        if !host
+            .copy_in(&name, self.file.name(), &self.payload)
+            .is_ok_and(|out| out.success)
+        {
+            return Err(delivery_failed("cannot copy guest files"));
+        }
+        drop(self.payload);
+        match GuestVm::new(host, instance).exec_in_home(self.command, DELIVERY_TIMEOUT) {
+            Ok(out) if out.success => Ok(()),
+            Ok(out) if out.code == Some(70) => Err(failed("home", "cannot install home files")),
+            Ok(out) if out.code == Some(71) => Err(failed("model", "cannot install model files")),
+            _ => Err(delivery_failed("cannot run guest file installer")),
+        }
+    }
+}
+
 fn install_guest_files(
     host: &dyn Host,
     services: &Services<'_>,
@@ -846,7 +940,6 @@ fn install_guest_files(
 ) -> Result<(), ActionError> {
     let started = Instant::now();
     let model = (services.model)(params.instance_id, address).map_err(|e| failed("model", e))?;
-    let file = GuestFile::new("install");
     let instance_file = params.conn.orbit_instance_file();
     let has_model = !model.env.is_empty() || !model.codex_config.is_empty();
     let instance_path = if instance_file.is_some() {
@@ -856,18 +949,6 @@ fn install_guest_files(
     };
     let proxy = proxy_environment();
     let model_env = Zeroizing::new(format!("{}{}", *model.env, conn_quic_environment()));
-    let mut command = Vec::from(
-        [
-            "/bin/sh",
-            "-c",
-            INSTALL_FILES,
-            "orbit-guest",
-            file.name(),
-            GUEST_MODEL_ENV,
-            instance_path,
-        ]
-        .map(String::from),
-    );
     let home = Instant::now();
     let remote_control = remote_control_files(params);
     let bytes = params
@@ -876,63 +957,36 @@ fn install_guest_files(
         .map(|f| f.content.len())
         .chain(remote_control.iter().map(|(_, content)| content.len()))
         .sum::<usize>();
-    let mut payload = Zeroizing::new(Vec::with_capacity(
+    let mut transfer = Transfer::new(
+        instance_path,
         bytes
             + proxy.len()
             + model_env.len()
             + model.codex_config.len()
             + instance_file.as_ref().map_or(0, String::len),
-    ));
-    let mut append = |path: &str, mode: &str, content: &str| {
-        command.extend([path.to_owned(), mode.to_owned(), content.len().to_string()]);
-        payload.extend_from_slice(content.as_bytes());
-    };
+    );
     for entry in &params.agent_home_files {
-        append(&entry.path, entry.mode(), &entry.content);
+        transfer.append(&entry.path, entry.mode(), &entry.content);
     }
     for (path, content) in &remote_control {
-        append(path, "0600", content);
+        transfer.append(path, "0600", content);
     }
     let home = home.elapsed();
     let has_home = !params.agent_home_files.is_empty() || !remote_control.is_empty();
     if has_model {
         // Before the environment that names it, so the file exists once `ORBIT_INSTANCE_FILE` does.
         if let Some(content) = &instance_file {
-            append(GUEST_INSTANCE_FILE, "0644", content);
+            transfer.append(GUEST_INSTANCE_FILE, "0644", content);
         }
-        append(".zshenv", "0600", &proxy);
-        append(GUEST_MODEL_ENV, "0600", &model_env);
-        append(".codex/config.toml", "0644", &model.codex_config);
+        transfer.append(".zshenv", "0600", &proxy);
+        transfer.append(GUEST_MODEL_ENV, "0600", &model_env);
+        transfer.append(".codex/config.toml", "0644", &model.codex_config);
     } else if !has_home {
         return Ok(());
     }
 
-    let name = clone_name(params.instance_id);
-    let delivery_failed = |message| {
-        // A partial copy or failed spawn may never reach the trap. Clone rollback follows.
-        let _ = host.run(&guest_command(
-            &name,
-            DELIVERY_TIMEOUT,
-            &["/bin/rm", "-f", "--", file.name()],
-        ));
-        let phase = if has_home { "home" } else { "model" };
-        failed(phase, message)
-    };
-    if !host
-        .copy_in(&name, file.name(), &payload)
-        .is_ok_and(|out| out.success)
-    {
-        return Err(delivery_failed("cannot copy guest files"));
-    }
-    drop(payload);
-    match GuestVm::new(host, params.instance_id).exec_in_home(command, DELIVERY_TIMEOUT) {
-        Ok(out) if out.success => {}
-        Ok(out) if out.code == Some(70) => return Err(failed("home", "cannot install home files")),
-        Ok(out) if out.code == Some(71) => {
-            return Err(failed("model", "cannot install model files"));
-        }
-        _ => return Err(delivery_failed("cannot run guest file installer")),
-    }
+    let phase = if has_home { "home" } else { "model" };
+    transfer.install(host, params.instance_id, phase)?;
     // Count the shared transfer once, with model admission when present.
     if has_home {
         phases["home"] = done(if has_model { home } else { started.elapsed() });
@@ -966,25 +1020,31 @@ fn remote_control_files(params: &CreateParams) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Start Conn Server on fresh state so it reads the model environment and generates its own ID.
-fn restart_conn(host: &dyn Host, name: &str) -> Result<(), String> {
-    checked(
-        host,
-        &guest_command(
-            name,
-            DELIVERY_TIMEOUT,
-            &[
-                "/bin/sh",
-                "-c",
-                CONN_RESTART_SCRIPT,
-                "orbit-guest",
-                GUEST_CONN_LAUNCH_AGENT,
-                GUEST_CONN_LEGACY_LAUNCH_AGENT,
-                GUEST_CONN_STATE,
-            ],
-        ),
-    )
-    .map_err(|e| format!("cannot restart Conn Server: {e}"))?;
+/// The state a restarted Conn Server finds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnState {
+    /// A new clone's: empty, so the server generates its own environment id.
+    Fresh,
+    /// A woken clone's own.
+    Kept,
+}
+
+/// Restart Conn Server so it reads the model environment and runs the installed bundle.
+fn restart_conn(host: &dyn Host, name: &str, state: ConnState) -> Result<(), String> {
+    let mut command = vec![
+        "/bin/sh",
+        "-c",
+        CONN_RESTART_SCRIPT,
+        "orbit-guest",
+        GUEST_CONN_LAUNCH_AGENT,
+        GUEST_CONN_LEGACY_LAUNCH_AGENT,
+        GUEST_CONN_STATE,
+    ];
+    if state == ConnState::Kept {
+        command.push("keep");
+    }
+    checked(host, &guest_command(name, DELIVERY_TIMEOUT, &command))
+        .map_err(|e| format!("cannot restart Conn Server: {e}"))?;
     Ok(())
 }
 
@@ -1072,13 +1132,47 @@ pub(super) fn sleep(
     Ok(json!({"platform": "macos", "clone": name, "stopped": true}))
 }
 
+/// `instance.wake`: starts the clone on the disk it slept with, and publishes its private routes once its own Conn
+/// Server answers.
 pub(super) fn wake(
     host: &dyn Host,
     ports: &super::Ports,
     routes: &super::Routes,
     params: &Value,
 ) -> Result<Value, ActionError> {
-    let instance = power_instance(params)?;
+    wake_with(host, ports, routes, power_instance(params)?, None)
+}
+
+/// `instance.wake_task`: [`wake`] that also brings the review tools up to date ([`refresh_review_tools`]) before it
+/// answers. Its success tells the Hub that a reviewer can be dispatched.
+///
+/// # Errors
+/// `validation.failed` for bad params or no files, and those of [`wake_with`].
+pub(super) fn wake_task(
+    host: &dyn Host,
+    ports: &super::Ports,
+    routes: &super::Routes,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    let params: WakeTaskParams = super::git::parse("instance.wake_task", params)?;
+    check_home_files(&params.agent_home_files)?;
+    if params.agent_home_files.is_empty() {
+        return Err(invalid("agent_home_files names no file"));
+    }
+    let files = Some(params.agent_home_files.as_slice());
+    wake_with(host, ports, routes, params.instance_id, files)
+}
+
+/// # Errors
+/// [`INSTANCE_VM_LIMIT_REACHED`] at the host's VM limit, and `conn.unready` when the
+/// clone cannot take a turn, after it was stopped again.
+fn wake_with(
+    host: &dyn Host,
+    ports: &super::Ports,
+    routes: &super::Routes,
+    instance: u64,
+    files: Option<&[AgentHomeFile]>,
+) -> Result<Value, ActionError> {
     let name = clone_name(instance);
     let reservation = ports
         .reservation(instance)
@@ -1089,9 +1183,15 @@ pub(super) fn wake(
 
     // Immediately after a graceful stop, VMPal can still be releasing the VM.
     start_vm(host, &name, &[250, 500, 1000])?;
-    let ready = wake_environment(host, &name).and_then(|(inside, address)| {
-        if inside.id != reservation.environment {
+    let ready = woken_address(host, &name).and_then(|address| {
+        let release = files
+            .map(|files| refresh_review_tools(host, instance, files))
+            .transpose()?;
+        if wake_environment(host, &name)?.id != reservation.environment {
             return Err("the guest names a different Conn environment".into());
+        }
+        if let Some(release) = release {
+            release.verify_running(host, &name).map_err(conn_outdated)?;
         }
         super::open_private_routes(routes, instance, &reservation)?;
         Ok(address)
@@ -1107,10 +1207,8 @@ pub(super) fn wake(
     Ok(json!({"platform": "macos", "clone": name, "running": true, "address": address}))
 }
 
-fn wake_environment(
-    host: &dyn Host,
-    name: &str,
-) -> Result<(conn_guest::Environment, Option<String>), String> {
+/// The address of the clone, which runs.
+fn woken_address(host: &dyn Host, name: &str) -> Result<Option<String>, String> {
     let status = checked(
         host,
         &VmpalCommand::Status {
@@ -1121,7 +1219,70 @@ fn wake_environment(
     if !status.running {
         return Err("the VM is not running after vmpal start".into());
     }
-    let environment = guest_environment(host, name, 5).or_else(|_| {
+    Ok(status.address)
+}
+
+/// Brings the woken clone's receipt helper and Conn Server, which offers the review tool, up to date with `files` and
+/// the host's release. What is current stays as it is. A replaced server restarts on its own state.
+fn refresh_review_tools(
+    host: &dyn Host,
+    instance: u64,
+    files: &[AgentHomeFile],
+) -> Result<conn_bundle::Release, String> {
+    let helper = !files_current(host, instance, files);
+    if helper {
+        let mut transfer = Transfer::new("", files.iter().map(|file| file.content.len()).sum());
+        for file in files {
+            transfer.append(&file.path, file.mode(), &file.content);
+        }
+        transfer.install(host, instance, "home").map_err(|e| {
+            format!(
+                "the receipt helper is out of date: {}. Check ~/.orbit in the task VM.",
+                e.message()
+            )
+        })?;
+    }
+    let release = conn_bundle::sync(host, instance).map_err(conn_outdated)?;
+    if release.copied {
+        restart_conn(host, &clone_name(instance), ConnState::Kept)?;
+    }
+    if helper || release.copied {
+        tracing::info!(
+            instance,
+            helper,
+            conn_server = release.copied,
+            "Review tools brought up to date"
+        );
+    }
+    Ok(release)
+}
+
+fn conn_outdated(reason: &str) -> String {
+    format!(
+        "the review tool is out of date: {reason}. Check the released Conn Server on this Mac and in the task VM."
+    )
+}
+
+/// Whether the guest holds exactly `files`. An unreadable guest counts as outdated: the install then reports why.
+fn files_current(host: &dyn Host, instance: u64, files: &[AgentHomeFile]) -> bool {
+    use sha2::{Digest, Sha256};
+    let mut command = ["/bin/sh", "-c", FILES_CURRENT, "orbit-guest"]
+        .map(String::from)
+        .to_vec();
+    for file in files {
+        command.extend([
+            file.path.clone(),
+            file.mode().to_owned(),
+            format!("{:x}", Sha256::digest(&file.content)),
+        ]);
+    }
+    GuestVm::new(host, instance)
+        .exec_in_home(command, DELIVERY_TIMEOUT)
+        .is_ok_and(|output| output.success)
+}
+
+fn wake_environment(host: &dyn Host, name: &str) -> Result<conn_guest::Environment, String> {
+    guest_environment(host, name, 5).or_else(|_| {
         // Unlike create, wake must preserve Conn's state and signing keys. Without -k a running job is left alone.
         let kickstart = guest_command(
             name,
@@ -1137,8 +1298,7 @@ fn wake_environment(
         );
         let _ = host.run(&kickstart);
         guest_environment(host, name, CONN_READY_SECS)
-    })?;
-    Ok((environment, status.address))
+    })
 }
 
 /// `instance.destroy`: turns the VM off and deletes it, then deletes the Instance's host mirror. A VM already gone is
@@ -1452,7 +1612,7 @@ pub(crate) mod fake {
         /// When set, exercise real host staging and the guest file installer in a temporary home.
         pub(crate) guest_home: Option<std::path::PathBuf>,
         /// When set, exercise the bundle scripts against a synthetic guest home.
-        pub(super) conn_home: Option<std::path::PathBuf>,
+        pub(crate) conn_home: Option<std::path::PathBuf>,
         pub(super) missing_release: bool,
         /// The VMs VMPal holds: templates and clones.
         pub(crate) vms: RefCell<BTreeSet<String>>,
@@ -1732,7 +1892,10 @@ pub(crate) mod fake {
                 && let VmpalCommand::Exec {
                     command, cwd: None, ..
                 } = command
-                && (command.get(2).is_some_and(|s| s == INSTALL_FILES) || command[0] == "/bin/rm")
+                && (command
+                    .get(2)
+                    .is_some_and(|s| s == INSTALL_FILES || s == FILES_CURRENT)
+                    || command[0] == "/bin/rm")
             {
                 let mut command = command.clone();
                 if command[0] == "/bin/sh" {
@@ -2757,6 +2920,10 @@ mod tests {
     }
 
     fn restart_trace(plists: &[&str], fail_once: bool) -> String {
+        restart_trace_on(plists, fail_once, false)
+    }
+
+    fn restart_trace_on(plists: &[&str], fail_once: bool, keep: bool) -> String {
         use std::{fs, os::unix::fs::PermissionsExt};
 
         let home = tempfile::tempdir().unwrap();
@@ -2822,13 +2989,15 @@ fi"#,
             .env("STATE", &state)
             .args(["-c", &script, "orbit-guest", "server", "old"])
             .arg(&state)
+            .args(keep.then_some("keep"))
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(
-            fs::metadata(state).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        assert_eq!(state.join("old").exists(), keep);
+        if !keep {
+            let mode = fs::metadata(state).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
         fs::read_to_string(root.join("trace")).unwrap()
     }
 
@@ -2839,6 +3008,17 @@ fi"#,
             "bootout gui/501/server-reload\nunload server-reload\nsleep\n\
              bootout gui/501/server\nunload server\nsleep\n\
              bootstrap server.plist\nkickstart gui/501/server\nbootstrap server-reload.plist\n"
+        );
+    }
+
+    #[test]
+    fn a_woken_clones_restart_keeps_the_server_state() {
+        // The fixture writes "late reset" at each start that still finds the old state.
+        let kept = restart_trace_on(&["server", "server-reload"], false, true);
+        assert_eq!(kept.matches("late reset").count(), 3);
+        assert_eq!(
+            kept.replace("late reset\n", ""),
+            restart_trace(&["server", "server-reload"], false)
         );
     }
 

@@ -10,6 +10,12 @@ use serde::{Deserialize, Serialize};
 /// task as needing attention and runs no retry timer.
 pub const INSTANCE_VM_LIMIT_REACHED: &str = "instance.vm_limit_reached";
 
+/// Code of a macOS task VM's `instance.wake` that the node's agent is too old to run
+/// ([`crate::action::INSTANCE_WAKE_TASK`]).
+///
+/// The agent refuses the order before it touches the VM, so the wake leaves the VM as the last order before it did.
+pub const INSTANCE_AGENT_UPGRADE_REQUIRED: &str = "instance.agent_upgrade_required";
+
 /// Retryable refusal code of a macOS `instance.create` whose template is not verified for the approved provider CLIs
 /// the order names ([`VmTemplate::provider_clis`]).
 ///

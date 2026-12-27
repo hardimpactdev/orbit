@@ -15,6 +15,7 @@ use orbit_extension::{
 use orbit_hub_core::extension_host::{
     HubHost, Resources, db_error, operation_facts, outside_transaction,
 };
+use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::instance_check::Commit;
 use std::sync::Arc;
 #[cfg(test)]
@@ -518,10 +519,10 @@ impl Resources for HubResources {
         })
     }
 
-    fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>> {
+    fn instance_wake(&self, id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             outside_transaction()?;
-            Ok(api::instances::wake_for_task(&self.state, id).await?)
+            Ok(api::instances::wake_for_task(&self.state, id, files).await?)
         })
     }
 

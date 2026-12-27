@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use axum::http::{Method, StatusCode};
@@ -136,9 +136,22 @@ impl FakeConn {
 }
 
 fn app(conn: Arc<FakeConn>) -> Application {
+    app_on(conn, Arc::default())
+}
+
+/// [`app`] whose node runs a Mac agent from before `instance.wake_task` while `old_agent` is set: it refuses the kind it
+/// does not know and touches nothing, and its `instance.wake` succeeds whatever files the order names.
+fn app_on(conn: Arc<FakeConn>, old_agent: Arc<AtomicBool>) -> Application {
     crate::app::testing_mcp_with(move |state| {
         let conn = Arc::clone(&conn);
+        let old_agent = Arc::clone(&old_agent);
         let agent = Agent::new(move |kind, params| match kind {
+            action::INSTANCE_WAKE_TASK if old_agent.load(Ordering::SeqCst) => {
+                Err(ActionError::coded(
+                    "node.unsupported_platform",
+                    format!("action {kind} is not supported on macos"),
+                ))
+            }
             rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
             rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
             rpc::kind::TASK_TURN => conn.turn(params),
@@ -567,3 +580,111 @@ async fn a_published_approval_is_offered_while_asleep_and_refused_while_ineligib
 
 #[path = "tasks_merged_held_tests.rs"]
 mod tasks_merged_held_tests;
+
+/// Starts `task` again while its task instance sleeps, and returns the `tasks.wake` Operation that ended.
+async fn start_asleep(app: &Application, s: &TestState, task: &Value) -> db::Operation {
+    const WAKES: &str = "SELECT COUNT(*) FROM operations WHERE kind = 'tasks.wake'";
+    let before = count(WAKES).await;
+    let (status, body) = call(s, Method::POST, &format!("{T}/{task}/start"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while count(WAKES).await == before {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the start asks for a wake");
+    let id =
+        db::sql("SELECT id FROM operations WHERE kind = 'tasks.wake' ORDER BY rowid DESC LIMIT 1")
+            .unwrap()
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .unwrap();
+    let wake = settle_check(app, id.parse().unwrap()).await;
+    crate::api::tests::task_settled(app, task).await;
+    wake
+}
+
+/// The Hub is upgraded before the Mac's agent. A parked Mac task waits for the review of its repair, with F1 open. The
+/// old agent never wakes the VM for it: no reviewer is dispatched, and the VM stays asleep, so every start asks for the
+/// refresh again. Once the agent is current, the same checked commit is reviewed and F1 is decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_mac_agent_never_wakes_a_task_for_a_review_on_unrefreshed_tools() {
+    let conn = Arc::new(FakeConn::default());
+    let old_agent = Arc::new(AtomicBool::new(true));
+    let app = app_on(Arc::clone(&conn), Arc::clone(&old_agent));
+    app.scope(async || {
+        let (s, project) = hub(&app).await;
+        let task = create_unqueued(
+            &s,
+            json!({"project_id": project, "title": "Fix", "status": "todo", "brief": READY, "objectives": command()}),
+        )
+        .await["id"]
+            .clone();
+        let instance = started(&app, &s, project, &task).await;
+        assert_eq!(deliver(&app, &conn, instance, C1).await.status, db::Status::Succeeded);
+        let finding = json!({
+            "id": "F1", "category": "regression", "description": "The 404 body lost its message.",
+            "resolution_condition": "The 404 body has its message.",
+        });
+        conn.finish(
+            instance,
+            &conn.last(),
+            json!({"verdict": "changes_requested", "commit": C1, "blocking_findings": [finding]}),
+        )
+        .await;
+        assert_eq!(deliver(&app, &conn, instance, C2).await.status, db::Status::Succeeded);
+        // The stale tools cannot report outcomes, so the review and its reminder leave F1 undecided.
+        for _ in 0..2 {
+            conn.finish(instance, &conn.last(), approval(C2)).await;
+        }
+        assert_eq!(show(&s, &task).await["attention"]["reason"], "missing_receipt");
+        let copy = i64::try_from(instance).unwrap();
+        super::settle_refused_park(&app, copy).await;
+        db::node_settings::set_platform(NODE, "macos").await.unwrap();
+        db::instances::set_vm_template(copy, "base").await.unwrap();
+        db::instances::set_power(copy, "asleep", Utc::now()).await.unwrap();
+        set("UPDATE task_instances SET host = 'correction-node', slot_taken_at = NULL WHERE task_id = ?1", &task).await;
+
+        let sent = conn.deliveries().len();
+        let checks = show(&s, &task).await["evidence"]["checks"].clone();
+        for attempt in 1..=2 {
+            let wake = start_asleep(&app, &s, &task).await;
+            assert_eq!(wake.error_code.as_deref(), Some("instance.wake_failed"), "{attempt}: {wake:?}");
+            let shown = show(&s, &task).await;
+            assert_eq!(shown["attention"]["reason"], "wake_failed", "{shown}");
+            let message = shown["attention"]["message"].as_str().unwrap();
+            for part in ["Orbit Agent on correction-node is too old", "orbit-agent Tool", "task:start"] {
+                assert!(message.contains(part), "{part}: {message}");
+            }
+            assert_eq!(shown["hub"]["instance_state"], "asleep", "{shown}");
+            assert_eq!(shown["evidence"]["checks"], checks);
+            assert_eq!(shown["evidence"]["reviews"].as_array().unwrap().len(), 1, "{shown}");
+            assert_eq!(conn.deliveries().len(), sent, "no reviewer is dispatched");
+        }
+
+        old_agent.store(false, Ordering::SeqCst);
+        let wake = start_asleep(&app, &s, &task).await;
+        assert_eq!(wake.status, db::Status::Succeeded, "{wake:?}");
+        assert_eq!(conn.deliveries().len(), sent + 1);
+        let runs = s.bus.agent().unwrap().runs();
+        let review = runs.iter().rfind(|run| run.kind == rpc::kind::TASK_TURN).unwrap();
+        assert_eq!(review.params["target"]["type"], "review");
+        assert_eq!(review.params["target"]["commit"], C2);
+        assert!(review.params["prompt"].as_str().unwrap().contains("F1 [regression]"));
+        let wakes = |kind| runs.iter().filter(|run| run.kind == kind).count();
+        assert_eq!((wakes(action::INSTANCE_WAKE_TASK), wakes(action::INSTANCE_WAKE)), (3, 0));
+
+        let mut decided = approval(C2);
+        decided["finding_outcomes"] =
+            json!([{"id": "F1", "outcome": "resolved", "evidence": "The message is back."}]);
+        conn.finish(instance, &conn.last(), decided).await;
+        let shown = show(&s, &task).await;
+        assert_eq!(shown["evidence"]["checks"], checks);
+        let reviews = shown["evidence"]["reviews"].as_array().unwrap();
+        assert_eq!(reviews.len(), 2, "{shown}");
+        assert_eq!(reviews[1]["verdict"], "approved");
+    })
+    .await;
+}
