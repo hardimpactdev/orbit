@@ -1003,24 +1003,34 @@ fn wake_container_with_ready(
         crate::executor::roles::egress::owners::refresh(&ctx.roles);
         owner_ms = owners.elapsed().as_millis();
         let woke = woke.and_then(|(how, outcome)| {
-            if how != "booted" && (env.is_some() || websocket_env.is_some()) {
-                timed(&mut systemd_ms, || wait_systemd(&project, &name))?;
-            }
             let env_start = Instant::now();
-            if let Some(websocket_env) = websocket_env {
-                super::environment::apply_websocket(ctx, instance_id, websocket_env)?;
+            {
+                let mut ready = lazy_systemd(how, || {
+                    timed(&mut systemd_ms, || wait_systemd(&project, &name))
+                });
+                if let Some(websocket_env) = websocket_env {
+                    super::environment::apply_websocket(
+                        ctx,
+                        instance_id,
+                        websocket_env,
+                        &mut ready,
+                    )?;
+                }
+                if let Some(env) = &env {
+                    // The file and the dev servers follow the domain before any visitor reaches the app.
+                    apply_dev_env(ctx, instance_id, &project, &name, env, &mut ready)?;
+                }
             }
-            if let Some(env) = &env {
-                // The file and the dev servers follow the domain before any visitor reaches the app.
-                apply_dev_env(ctx, instance_id, &project, &name, env)?;
-            }
-            env_ms = env_start.elapsed().as_millis();
+            env_ms = env_start.elapsed().as_millis().saturating_sub(systemd_ms);
             // A frozen Instance was skipped by app-dev. Reconcile before releasing held visits.
             let bridge_changed = wake.probe != WebProbe::NotConfigured
                 && timed(&mut php_bridge_ms, || {
                     super::php_bridge::existing(&ctx.roles.prefix, &project, &name, true)
                 })?;
-            if env.is_some() || websocket_env.is_some() || bridge_changed {
+            if needs_second_resume(
+                strict_probe,
+                env.is_some() || websocket_env.is_some() || bridge_changed,
+            ) {
                 timed(&mut second_resume_ms, || resume(strict_probe))?;
             }
             Ok((how, outcome.receipt))
@@ -1059,13 +1069,6 @@ fn wake_container_with_ready(
                     && let Err(error) = timed(&mut model_sync_ms, || {
                         super::rebind::sync_running_model_env_changed(ctx, &project, &name)
                     })
-                    .map(|restarted| {
-                        if !restarted {
-                            timed(&mut provider_refresh_ms, || {
-                                refresh_providers(ctx, &project, &name, instance_id)
-                            });
-                        }
-                    })
                 {
                     if released_early {
                         // Visits are already serving and Caddy is swapped; do not suppress the Awake notice.
@@ -1092,32 +1095,33 @@ fn wake_container_with_ready(
     {
         tracing::warn!(instance_id, %error, "converge GitHub credentials after wake");
     }
-    if let Ok((how, _)) = &result {
-        let conn_start = Instant::now();
-        wake.reconcile_conn(how, instance_id, || {
-            super::conn::reconcile_resumed(
-                &ctx.roles.effective(),
-                &project,
-                &name,
-                instance_id,
-                &ctx.deferred_conn_servers,
-            )
-        });
-        if wake.ensure_conn {
-            result = result.and_then(|out| {
-                let project = project_of(&ctx.roles, instance_id)?;
+    result = result.and_then(|(how, receipt)| {
+        let identity = timed(&mut conn_ms, || {
+            if wake.ensure_conn {
                 super::conn::ensure_ready(
                     &ctx.roles.effective(),
                     &project,
                     &name,
                     instance_id,
                     &ctx.deferred_conn_servers,
-                )?;
-                Ok(out)
-            });
-        }
-        conn_ms = conn_start.elapsed().as_millis();
-    }
+                )
+            } else {
+                Ok(wake.reconcile_conn(how, instance_id, || {
+                    super::conn::reconcile_resumed(
+                        &ctx.roles.effective(),
+                        &project,
+                        &name,
+                        instance_id,
+                        &ctx.deferred_conn_servers,
+                    )
+                }))
+            }
+        })?;
+        timed(&mut provider_refresh_ms, || {
+            super::rebind::refresh_providers(ctx, &project, &name, instance_id, identity);
+        });
+        Ok((how, receipt))
+    });
     let (how, restore) = result
         .as_ref()
         .map(|(how, receipt)| (*how, receipt.restore.as_str()))
@@ -1141,17 +1145,6 @@ fn wake_container_with_ready(
         "wake refreshed"
     );
     result
-}
-
-fn refresh_providers(ctx: &Context, project: &str, name: &str, id: u64) {
-    let s = ctx.roles.effective();
-    let available = super::super::roles::runtime::installed_agent_drivers(&s);
-    if !available.is_empty()
-        && let Err(error) =
-            super::conn::refresh_providers_if_needed(&s, project, name, id, &available, false)
-    {
-        tracing::warn!(instance = id, %error, "Conn provider discovery refresh failed during model sync");
-    }
 }
 
 /// Releases the visits a wake held, after `mail` brought the container's mail path up to date: a switch may have removed
@@ -1192,21 +1185,42 @@ fn wake_env(current: Option<&DevEnv>, staged: Option<DevEnv>) -> Option<DevEnv> 
     }
 }
 
+fn needs_second_resume(strict_probe: WebProbe, recheck: bool) -> bool {
+    strict_probe != WebProbe::NotConfigured && recheck
+}
+
+/// A boot has already waited. Share one readiness check across every service change on resume.
+fn lazy_systemd<F: FnOnce() -> Result<(), String>>(
+    how: &str,
+    wait: F,
+) -> impl FnMut() -> Result<(), String> + use<F> {
+    let mut wait = (how != "booted").then_some(wait);
+    move || wait.take().map_or(Ok(()), |wait| wait())
+}
+
 fn apply_dev_env(
     ctx: &Context,
     instance_id: u64,
     project: &str,
     name: &str,
     env: &DevEnv,
+    ready: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<Value, String> {
-    let result = super::dev_env::apply(
+    let result = super::dev_env::apply_with_ready(
         &ctx.roles.prefix,
         &mut super::dev_env::Incus { project, name },
         env,
+        ready,
     )?;
     if let Some(url) = &env.app_url {
         super::dev_env::render(Some(&url.domain))?;
-        super::environment::set_route_app_url(ctx, instance_id, &url.application, &url.domain)?;
+        super::environment::set_route_app_url(
+            ctx,
+            instance_id,
+            &url.application,
+            &url.domain,
+            ready,
+        )?;
     }
     Ok(result)
 }
@@ -1245,14 +1259,15 @@ impl Wake<'_> {
         &self,
         how: &str,
         instance_id: u64,
-        reconcile: impl FnOnce() -> Result<(), String>,
-    ) {
-        if self.conn
-            && how == "resumed"
-            && let Err(error) = reconcile()
-        {
-            tracing::warn!(instance_id, %error, "reconcile Conn Server after wake failed");
+        reconcile: impl FnOnce() -> Result<Option<super::conn::RunningConnIdentity>, String>,
+    ) -> Option<super::conn::RunningConnIdentity> {
+        if !self.conn || how != "resumed" {
+            return None;
         }
+        reconcile().unwrap_or_else(|error| {
+            tracing::warn!(instance_id, %error, "reconcile Conn Server after wake failed");
+            None
+        })
     }
 
     /// Runs `converge` when this wake converges the mail path.
@@ -1519,7 +1534,7 @@ pub fn dev_env(ctx: &Context, instance_id: u64, env: &DevEnv) -> Result<Value, S
             project_of(&ctx.roles, instance_id)?,
             container_name(instance_id),
         );
-        apply_dev_env(ctx, instance_id, &project, &name, env)
+        apply_dev_env(ctx, instance_id, &project, &name, env, &mut || Ok(()))
     })
 }
 
@@ -1576,6 +1591,10 @@ pub fn power_discard(ctx: &Context, id: u64) -> Result<(), String> {
     let key = checked_id(id)?;
     let power = power(&ctx.roles)?;
     locked(power, &key, || {
+        // A removed nested guest can no longer be located with project_of.
+        for project in super::dev_projects(&ctx.roles) {
+            super::conn::invalidate_providers(&project, &container_name(id));
+        }
         power.discard_stopped(&key).map_err(|e| e.to_string())?;
         swap(&ctx.roles, id, false)
     })
@@ -1607,6 +1626,24 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
+
+    #[test]
+    fn service_changes_share_one_wait_and_headless_wakes_never_resume_twice() {
+        for (how, expected) in [("booted", 0), ("resumed", 1)] {
+            let calls = Cell::new(0);
+            let mut ready = lazy_systemd(how, || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            });
+            assert_eq!(calls.get(), 0);
+            ready().unwrap();
+            ready().unwrap();
+            assert_eq!(calls.get(), expected);
+        }
+        assert!(!needs_second_resume(WebProbe::NotConfigured, true));
+        assert!(!needs_second_resume(WebProbe::Required, false));
+        assert!(needs_second_resume(WebProbe::Required, true));
+    }
 
     #[test]
     fn wake_params_are_checked() {
@@ -1821,8 +1858,12 @@ mod tests {
                         decided.set(Some(decision));
                         let target = "active".to_owned();
                         let outcome = match decision {
-                            ReconcileDecision::RestartNow => Outcome::Restarted { target },
+                            ReconcileDecision::RestartNow => Outcome::Restarted {
+                                target,
+                                identity: None,
+                            },
                             ReconcileDecision::DeferBusy(_) => Outcome::Deferred {
+                                identity: None,
                                 target,
                                 reason: DeferReason::Busy,
                             },
@@ -1830,7 +1871,7 @@ mod tests {
                         };
                         (Ok(outcome), None)
                     })
-                    .map(drop)
+                    .map(Outcome::into_identity)
                 });
                 let wanted = if deferred {
                     ReconcileDecision::DeferBusy(1)

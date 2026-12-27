@@ -121,7 +121,11 @@ impl Target for Incus<'_> {
 /// Points `ORBIT_URL` in the container's `/etc/orbit/instance` at `domain`, when the file exists (Conn's create, copy and
 /// transfer write it). It stays apart from `instance.env`. A running Conn Server is told to re-read it. Answers whether
 /// it changed.
-fn apply_orbit_url(target: &mut impl Target, domain: Option<&str>) -> Result<bool, String> {
+fn apply_orbit_url(
+    target: &mut impl Target,
+    domain: Option<&str>,
+    ready: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<bool, String> {
     let path = super::conn::ORBIT_INSTANCE_PATH;
     let Some(file) = target.read(path)? else {
         return Ok(false);
@@ -132,6 +136,7 @@ fn apply_orbit_url(target: &mut impl Target, domain: Option<&str>) -> Result<boo
         return Ok(false);
     }
     if target.running()? {
+        ready()?;
         target.reload_conn();
     }
     Ok(true)
@@ -141,6 +146,15 @@ fn apply_orbit_url(target: &mut impl Target, domain: Option<&str>) -> Result<boo
 /// `env.dev_servers` that is running (`systemctl try-restart` leaves a stopped unit stopped). Answers whether the file
 /// changed and the units it asked to restart.
 pub fn apply(prefix: &str, target: &mut impl Target, env: &DevEnv) -> Result<Value, String> {
+    apply_with_ready(prefix, target, env, &mut || Ok(()))
+}
+
+pub(super) fn apply_with_ready(
+    prefix: &str,
+    target: &mut impl Target,
+    env: &DevEnv,
+    ready: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Value, String> {
     let content = render(env.domain.as_deref())?;
     let units = env
         .dev_servers
@@ -148,10 +162,11 @@ pub fn apply(prefix: &str, target: &mut impl Target, env: &DevEnv) -> Result<Val
         .map(|p| unit_name(prefix, p.process_id, &p.name).map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
     let changed = target.write(&path(prefix), &content)?;
-    apply_orbit_url(target, env.domain.as_deref())?;
+    apply_orbit_url(target, env.domain.as_deref(), ready)?;
     let restarted = if changed && !units.is_empty() && target.running()? {
         let mut argv = vec!["systemctl", "try-restart", "--"];
         argv.extend(units.iter().map(String::as_str));
+        ready()?;
         target.run(&argv)?;
         units
     } else {
@@ -280,6 +295,35 @@ mod tests {
         let again = apply("orbit-alt", &mut c, &env("new.orbit")).unwrap();
         assert_eq!(again["changed"], false);
         assert_eq!(c.ran.len(), 1);
+    }
+
+    #[test]
+    fn wake_waits_only_before_a_live_service_change() {
+        let mut target = Fake {
+            file: Some(render(Some("old.orbit")).unwrap()),
+            running: true,
+            ran: vec![],
+        };
+        let mut unavailable = || Err("systemd unavailable".to_owned());
+        apply_with_ready(
+            "orbit-alt",
+            &mut target,
+            &env("old.orbit"),
+            &mut unavailable,
+        )
+        .unwrap();
+        let mut no_units = env("other.orbit");
+        no_units.dev_servers.clear();
+        apply_with_ready("orbit-alt", &mut target, &no_units, &mut unavailable).unwrap();
+        let error = apply_with_ready(
+            "orbit-alt",
+            &mut target,
+            &env("new.orbit"),
+            &mut unavailable,
+        )
+        .unwrap_err();
+        assert_eq!(error, "systemd unavailable");
+        assert!(target.ran.is_empty());
     }
 
     /// A container that does not run only gets the file: its units read it when it boots.
