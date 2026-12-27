@@ -3832,7 +3832,7 @@ exit 0
 /// The slot's verdict depends on the pipe, not on when the drainer thread got to run.
 #[test]
 fn a_drainer_stopped_before_it_ran_still_tells_a_closed_pipe_from_a_held_one() {
-    for held in [false, true] {
+    let reports_closed = |held: bool| {
         let (read, mut write) = io::pipe().unwrap();
         write.write_all(b"last words").unwrap();
         let holder = held.then_some(write);
@@ -3842,12 +3842,20 @@ fn a_drainer_stopped_before_it_ran_still_tells_a_closed_pipe_from_a_held_one() {
         spawn_bounded_pipe_drainer(read, Arc::clone(&tail), tx, stop)
             .join()
             .unwrap();
-        assert_eq!(
-            matches!(events.try_recv(), Ok(WaitEvent::PipeClosed)),
-            !held
-        );
         assert_eq!(tail.lock().unwrap().take_lossy(), "last words");
         drop(holder);
+        matches!(events.try_recv(), Ok(WaitEvent::PipeClosed))
+    };
+    assert!(!reports_closed(true));
+    // A concurrent `fork()` child in another test can inherit the write end, and then holds the pipe open after it
+    // is closed here. Only a new pipe tells that apart from a drainer that misses the end.
+    let until = Instant::now() + Duration::from_secs(15);
+    while !reports_closed(false) {
+        assert!(
+            Instant::now() < until,
+            "a stopped drainer never reports a closed pipe"
+        );
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
