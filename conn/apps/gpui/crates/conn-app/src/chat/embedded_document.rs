@@ -979,7 +979,11 @@ impl EmbeddedDocumentCard {
                 self.state = DocState::Ready;
                 self.handoff = None;
                 self.deadline = None;
-                self.content_height = Some(height);
+                // A page drawn out of its flow (a fixed chart) reports 0, which proves it is
+                // there but measures nothing: the frame keeps the height it has.
+                if height > 0.0 {
+                    self.content_height = Some(height);
+                }
                 cx.notify();
             }
             // A page can ask at any time; only a reader's recent click or key opens a link.

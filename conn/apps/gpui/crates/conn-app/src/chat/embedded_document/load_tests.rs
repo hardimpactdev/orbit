@@ -117,10 +117,14 @@ fn frame_load() -> SurfaceEvent {
 
 /// The document's own script reports its laid out height.
 fn document_height() -> SurfaceEvent {
+    document_height_of(640)
+}
+
+fn document_height_of(height: u32) -> SurfaceEvent {
     SurfaceEvent::Message(json!({ "t": "msg", "d": {
         "jsonrpc": "2.0",
         "method": "ui/notifications/size-changed",
-        "params": { "height": 640 },
+        "params": { "height": height },
     } }))
 }
 
@@ -220,6 +224,32 @@ fn embedded_html_displays_after_host_commit_and_remount(cx: &mut TestAppContext)
             .expect("a window");
         cx.run_until_parked();
     }
+}
+
+#[gpui_kit::test]
+fn embedded_html_drawn_out_of_its_flow_shows_at_its_published_height(cx: &mut TestAppContext) {
+    let host = scripted_host(cx);
+    let (window, card) = mount(cx);
+    let (url, origin) = host_page(cx, &card);
+    host.borrow_mut().commit(&url, &origin);
+    host.borrow_mut().load(&url, 200);
+    mint(cx, &card);
+    hand_over(&host, &origin);
+    let surface = surface(cx, &card);
+    let frame_height = |cx: &mut TestAppContext| cx.read(|cx| card.read(cx).frame_height());
+    emit(cx, &surface, frame_load());
+    assert_eq!(state(cx, &card), DocState::Loading, "a bare frame load");
+    // A fixed chart in a page without padding: the root element is 0 tall.
+    emit(cx, &surface, document_height_of(0));
+    assert_eq!(state(cx, &card), DocState::Ready);
+    assert_eq!(frame_height(cx), 635.0, "the published height");
+    cx.executor().advance_clock(LOAD_LIMIT * 2);
+    assert_eq!(state(cx, &card), DocState::Ready);
+    assert!(!offers_retry(cx, window));
+    // A real measurement still fits the frame, and a later 0 does not undo it.
+    emit(cx, &surface, document_height_of(700));
+    emit(cx, &surface, document_height_of(0));
+    assert_eq!(frame_height(cx), 700.0);
 }
 
 #[gpui_kit::test]
