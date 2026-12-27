@@ -136,6 +136,14 @@ struct GitHub {
     enqueue_error: Option<Value>,
     /// The published head's workflow run and those of other work.
     ci: actions::Actions,
+    /// Commits that GitHub says contain another, as `(ancestor, descendant)`; any other pair diverged.
+    contains: Vec<(String, String)>,
+    /// GitHub compares no commits while set.
+    compare_fails: bool,
+    /// Every "Update branch" request, as `(number, expected head)`.
+    updates: Vec<(u64, String)>,
+    /// The head an accepted update leaves; GitHub refuses the update without one.
+    updated: Option<&'static str>,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -177,6 +185,11 @@ fn merge_app_on(
         .route("/git/commits/{sha}", get(actions::commit))
         .route("/pulls/{number}/reviews", get(pull_reviews))
         .route("/pulls/{number}/merge", axum::routing::put(merge_pull))
+        .route(
+            "/pulls/{number}/update-branch",
+            axum::routing::put(update_branch),
+        )
+        .route("/compare/{range}", get(compare))
         .route(
             "/branches/{branch}",
             get(|State(github): State<MockGitHub>| async move {
@@ -618,6 +631,46 @@ async fn merge_pull(
         pull["state"] = json!("closed");
     }
     github.merge_status.into_response()
+}
+
+/// GitHub's "Update branch", which pushes the merge after it answered.
+async fn update_branch(
+    State(github): State<MockGitHub>,
+    Path(number): Path<u64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    token_auth(&headers);
+    let mut github = github.lock().unwrap();
+    let expected = body["expected_head_sha"].as_str().unwrap().to_owned();
+    assert_eq!(body, json!({"expected_head_sha": expected}));
+    github.updates.push((number, expected.clone()));
+    let Some(updated) = github.updated else {
+        return StatusCode::UNPROCESSABLE_ENTITY;
+    };
+    let pull = github.pulls.get_mut(&number).unwrap();
+    assert_eq!(pull["head"]["sha"], expected);
+    pull["head"]["sha"] = json!(updated);
+    StatusCode::ACCEPTED
+}
+
+async fn compare(
+    State(github): State<MockGitHub>,
+    Path(range): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
+    let github = github.lock().unwrap();
+    if github.compare_fails {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let (base, head) = range.split_once("...").unwrap();
+    let contains = github
+        .contains
+        .iter()
+        .any(|(ancestor, descendant)| ancestor == base && descendant == head);
+    let status = if contains { "ahead" } else { "diverged" };
+    Ok(Json(
+        json!({"status": status, "base_commit": {"sha": base}}),
+    ))
 }
 
 async fn graphql(

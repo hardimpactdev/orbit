@@ -2202,3 +2202,176 @@ async fn conflicted_draft_preserves_fix_comment_and_queued_successor() {
 async fn conflicted_draft_records_correction_only_at_repaired_join() {
     conflicted_fixup(true).await;
 }
+
+/// The merge commit of a repair on `main`.
+const LANDED: &str = GROUP;
+
+/// Ends a hold only once the repair's merge is proven on the default branch and in the pull request's own head: never by
+/// a cancelled, unmerged or elsewhere merged repair, nor by green CI. A lost webhook is made up by the next pass, the
+/// branch is updated once, and a later failure of the same test is a new one.
+#[tokio::test]
+async fn only_landed_repair_releases_waiters() {
+    let remote = base_updates::Remote::new();
+    let github = MockGitHub::default();
+    let app = merge_app_on(
+        Arc::clone(&github),
+        red_ci::any_round_node_order,
+        None,
+        Some(remote.path().to_owned()),
+    );
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = base_updates::approved(&s, &github, &remote).await;
+        let failure = red_ci::signature("probe", "tests::port");
+        red_ci::repeated(task, 61, PENDING, std::slice::from_ref(&failure)).await;
+        base_updates::show(&github, remote.approved, "success");
+        let set = async |query: &'static str, task: i64| {
+            db::sql(query).unwrap().bind(task).statement().await.unwrap();
+        };
+        let state_of = async || red_ci::failure_repairs().await.pop().unwrap();
+        let start = async || {
+            let path = format!("/api/v1/tasks/{task}/start");
+            let (status, body) = call(&s, Method::POST, &path, None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+            settled(&app, id, task).await
+        };
+        let held = async |why: &str| {
+            reconcile::tick().await;
+            assert_eq!(state_of().await.2, "open", "{why}");
+            assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_repeated_failure", "{why}");
+            let github = github.lock().unwrap();
+            assert!(github.merges.is_empty() && github.updates.is_empty(), "{why}");
+        };
+        held("the repair is at work").await;
+        let first = state_of().await.1.unwrap();
+        assert_eq!(start().await.error_code.as_deref(), Some("tasks.not_ready"));
+
+        // It is cancelled: a person is asked, and their start opens one replacement without waking this implementer.
+        set("UPDATE tasks SET status = 'cancelled', ended_at = updated_at WHERE id = ?1", first).await;
+        held("the repair was cancelled").await;
+        let asked = red_ci::question(&s, task).await;
+        assert!(asked.starts_with("Hosted CI needs a person") && asked.contains("ended without landing"), "{asked}");
+        assert_eq!(start().await.status, db::Status::Succeeded);
+        let owner = state_of().await.1.unwrap();
+        assert_ne!(owner, first);
+        assert_eq!(red_ci::failure_repairs().await.len(), 1);
+        assert!(repairs(&s, task).await.is_empty() && runs(&s, rpc::kind::TASK_TURN).is_empty());
+        let brief = red_ci::task_brief(&s, owner).await["brief"].clone();
+        assert!(brief.as_str().unwrap().contains(&format!("Task {first} ended without landing")));
+        assert_eq!(start().await.error_code.as_deref(), Some("tasks.not_ready"));
+        assert_eq!(state_of().await.1, Some(owner));
+        held("the replacement is at work").await;
+
+        // It completes without a merge, then with one into another branch.
+        publication(owner, 70, HEAD).await;
+        github.lock().unwrap().pulls.insert(70, pull_json(70, "repair"));
+        set("UPDATE tasks SET status = 'completed', ended_at = updated_at WHERE id = ?1", owner).await;
+        held("the repair never merged").await;
+        assert!(red_ci::question(&s, task).await.contains("its merge was not found"));
+        {
+            let mut github = github.lock().unwrap();
+            github.contains = vec![(LANDED.to_owned(), BASE.to_owned())];
+            let pull = github.pulls.get_mut(&70).unwrap();
+            pull["state"] = json!("closed");
+            pull["merged"] = json!(true);
+            pull["merged_at"] = json!(Utc::now());
+            pull["merge_commit_sha"] = json!(LANDED);
+            pull["base"]["ref"] = json!("release");
+        }
+        held("it merged into another branch").await;
+        // Into main, but main does not contain it, or GitHub does not say.
+        {
+            let mut github = github.lock().unwrap();
+            github.pulls.get_mut(&70).unwrap()["base"]["ref"] = json!("main");
+            github.contains.clear();
+        }
+        held("main does not contain it").await;
+        github.lock().unwrap().contains = vec![(LANDED.to_owned(), BASE.to_owned())];
+        github.lock().unwrap().compare_fails = true;
+        held("GitHub compares nothing").await;
+        github.lock().unwrap().compare_fails = false;
+
+        // Main contains it. The webhook was lost, so the pass finds it: the branch is updated once and only from the
+        // head Orbit read, and green CI on the old head still admits nothing.
+        let updated = remote.merge();
+        {
+            let mut github = github.lock().unwrap();
+            github.updated = Some(updated);
+            github.known.insert(updated, "pending");
+        }
+        reconcile::tick().await;
+        assert_eq!(state_of().await.2, "landed");
+        assert_eq!(github.lock().unwrap().updates, [(61, remote.approved.to_owned())]);
+        assert!(github.lock().unwrap().merges.is_empty());
+        // The new head has the approval, but GitHub does not show yet that it contains the repair.
+        reconcile::tick().await;
+        assert_eq!(base_updates::standing(task).await, (updated.to_owned(), updated.to_owned()));
+        assert_eq!(red_ci::waiters().await.len(), 1);
+        github.lock().unwrap().contains.push((LANDED.to_owned(), updated.to_owned()));
+        for _ in 0..2 {
+            crate::extensions::reconcile_runtime("tasks").await;
+            reconcile::tick().await;
+        }
+        assert!(red_ci::waiters().await.is_empty());
+        assert!(red_ci::question(&s, task).await.is_empty());
+        // Its own CI still runs, so nothing merges before that is green.
+        assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_not_green");
+        assert!(github.lock().unwrap().merges.is_empty());
+        assert_eq!(github.lock().unwrap().updates.len(), 2, "one for each head without the repair");
+
+        // The same failure on a head without the repair only waits for the update. On one that has it, it is new.
+        red_ci::repeated(task, 61, WRONG_CHECK, std::slice::from_ref(&failure)).await;
+        github.lock().unwrap().updated = None;
+        github.lock().unwrap().contains.pop();
+        reconcile::tick().await;
+        assert_eq!((red_ci::failure_repairs().await.len(), red_ci::waiters().await.len()), (1, 1));
+        let asked = red_ci::question(&s, task).await;
+        assert!(asked.contains("could not bring this pull request up to date"), "{asked}");
+        github.lock().unwrap().contains.push((LANDED.to_owned(), updated.to_owned()));
+        reconcile::tick().await;
+        assert!(red_ci::waiters().await.is_empty());
+        red_ci::repeated(task, 61, HEAD, std::slice::from_ref(&failure)).await;
+        reconcile::tick().await;
+        assert_eq!((red_ci::failure_repairs().await.len(), red_ci::waiters().await.len()), (2, 1));
+
+        // This one comes from outside the repository. Only an approved delivery that proves it ends the wait.
+        let owner = state_of().await.1.unwrap();
+        let id: i64 = db::sql("SELECT max(id) FROM task_failure_repairs").unwrap().scalar().await.unwrap().unwrap();
+        let deliver = async |run: &str, summary: String| {
+            db::sql(
+                "INSERT INTO task_agents (id, task_id, scope_id, role, scope, provider, model, effort, state, created_at)
+                 SELECT ?1, ?1, ?1, 'reviewer', 'per_task_group', 'codex', 'test', 'high', 'idle', ?2
+                 WHERE NOT EXISTS (SELECT 1 FROM task_agents WHERE id = ?1)",
+            )
+            .unwrap().bind(owner).bind(db::ts(Utc::now())).statement().await.unwrap();
+            db::sql(
+                "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+                 VALUES (?1, ?1, ?1, ?2, 'delivery', ?3, ?4, ?5)",
+            )
+            .unwrap().bind(owner).bind(run).bind(WRONG_CHECK)
+            .bind(json!({"verification_summary": summary}).to_string())
+            .bind(db::ts(Utc::now())).statement().await.unwrap();
+        };
+        deliver("plain", "The registry answered 503".to_owned()).await;
+        set("UPDATE tasks SET objectives = '[{\"id\":\"tests\",\"position\":1,\"title\":\"Verify\",\"verify_note\":\"Inspect\"}]' WHERE id = ?1", owner).await;
+        approve(owner, WRONG_CHECK).await;
+        reconcile::tick().await;
+        assert_eq!(state_of().await.2, "open", "it does not claim an outside cause");
+        deliver("claim", format!("ci-outside-repository-{id}: the registry answered 503 on both attempts")).await;
+        reconcile::tick().await;
+        assert_eq!(state_of().await.2, "outside");
+        assert!(red_ci::waiters().await.is_empty());
+        let evidence: String = db::sql("SELECT evidence FROM task_failure_repairs WHERE id = ?1")
+            .unwrap().bind(id).scalar().await.unwrap().unwrap();
+        assert!(evidence.contains("the registry answered 503") && evidence.contains(WRONG_CHECK), "{evidence}");
+        // The ordinary gates are all that is left.
+        base_updates::show(&github, updated, "success");
+        reconcile::tick().await;
+        for op in operations("tasks.pr_merge").await {
+            settled(&app, op.id, task).await;
+        }
+        assert_eq!(github.lock().unwrap().merges, [(61, updated.to_owned())]);
+    })
+    .await;
+}

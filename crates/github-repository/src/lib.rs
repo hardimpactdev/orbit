@@ -287,6 +287,31 @@ impl RepositoryClient {
         Ok(())
     }
 
+    /// Merges the base branch into the pull request's branch, as GitHub's "Update branch" does, only while its head is
+    /// still `head`. GitHub answers before it pushes. Requires Contents and Pull requests write.
+    ///
+    /// # Errors
+    ///
+    /// Preserves HTTP refusals, including `422` when the head moved or the merge conflicts.
+    pub async fn update_branch(&self, number: u64, head: &str) -> Result<()> {
+        ensure_sha(head)?;
+        let url = path(
+            &self.repository,
+            &["pulls", &pull_number(number)?, "update-branch"],
+        )?;
+        let request = self
+            .request(Method::PUT, &url)
+            .json_body(&BranchUpdate {
+                expected_head_sha: head,
+            })
+            .map_err(|_| Error::Invalid("pull request update"))?;
+        let response = self.send(request).await?;
+        if !response.status().is_success() {
+            return Err(Error::Http(response.status()));
+        }
+        Ok(())
+    }
+
     /// Lists the repository's open pull requests, most recently updated first. Requires Pull requests read.
     ///
     /// # Errors
@@ -1251,6 +1276,11 @@ struct QueueNode {
 struct SquashMerge<'a> {
     sha: &'a str,
     merge_method: &'static str,
+}
+
+#[derive(Serialize)]
+struct BranchUpdate<'a> {
+    expected_head_sha: &'a str,
 }
 
 #[derive(Serialize)]

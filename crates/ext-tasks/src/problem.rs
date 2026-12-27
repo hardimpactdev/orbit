@@ -14,7 +14,10 @@ use crate::{
     model::{AttentionReason, HoldReason, TaskStatus},
     pulls::MAIN_RED,
     retries,
-    store::{self, Row, summary::Summary},
+    store::{
+        self, Row,
+        summary::{FailureRepairs, Summary},
+    },
     tasks,
     workflow::{self, FailedPublication},
 };
@@ -58,6 +61,18 @@ pub(crate) fn of(task: &Row, data: &Summary, now: DateTime<Utc>) -> Option<Probl
     let ended = task.ended_at.is_some() || status.ended();
     if let Some(attention) = &task.attention {
         let reason = attention.reason;
+        if !ended && crate::pulls::asked(task) {
+            // Read now, because the message can be older than the end of a repair.
+            match data.failure_repairs {
+                Some(FailureRepairs::Stalled) => {
+                    return Some(REPAIR_STALLED.since(attention.since));
+                }
+                Some(FailureRepairs::InHand) if crate::pulls::waits_for_repair(task) => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
         let moves_on = if ended {
             // Only what ending the task itself raised outlives its end.
             !matches!(
@@ -283,6 +298,11 @@ enum Refused {
     Stale(Text),
 }
 
+const REPAIR_STALLED: Text = text(
+    "Unrelated check still fails",
+    "A check that this change did not break keeps failing, and its repair did not reach this pull request. Read the task's attention message, then start this task again.",
+);
+
 const CANNOT_MERGE: Text = text(
     "Pull request does not merge",
     "Something holds the pull request, and Orbit cannot continue by itself. Open the pull request to see what it waits for.",
@@ -341,7 +361,7 @@ fn refusal_text(code: &str) -> Refused {
         )),
         "tasks.pr_merge.ci_repeated_failure" => Refused::AtOnce(text(
             "Unrelated check fails again",
-            "A check that this change did not break failed again after Orbit had it run once more. Read the task's attention message, then have the cause repaired in a newer commit.",
+            "A check that this change did not break failed again after Orbit had it run once more. Read the task's attention message to see which task repairs it.",
         )),
         "tasks.pr_merge.merge_queue_unavailable" => Refused::Stale(text(
             "No merge queue",

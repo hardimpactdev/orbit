@@ -1485,6 +1485,8 @@ mod tests {
             "DROP TABLE instance_vm_templates".to_owned(),
             "DROP TABLE instance_restricted_guests".to_owned(),
             "DROP TABLE task_ci_retries".to_owned(),
+            "DROP TABLE task_failure_waiters".to_owned(),
+            "DROP TABLE task_failure_repairs".to_owned(),
             "DROP TABLE instance_create_failures".to_owned(),
             "DROP TABLE task_feedback_fixups".to_owned(),
             "DROP TABLE task_submissions".to_owned(),

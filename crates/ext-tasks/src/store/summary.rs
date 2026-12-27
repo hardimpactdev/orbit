@@ -31,6 +31,15 @@ pub(crate) struct Repairs {
     pub last_finished_at: Option<DateTime<Utc>>,
 }
 
+/// The repairs of repeated CI failures that hold a task's pull request, as linked now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureRepairs {
+    /// Each is at work, or landed and on its way into the pull request.
+    InHand,
+    /// One ended without landing, or cannot reach the pull request.
+    Stalled,
+}
+
 #[derive(Default)]
 pub(crate) struct Summary {
     pub start: Option<TaskInstance>,
@@ -49,6 +58,8 @@ pub(crate) struct Summary {
     pub work: workflow::Work,
     /// The shared repairs of the checks it waits for while its base branch is red.
     pub repairs: Repairs,
+    /// The repairs of other tasks that its held pull request waits for.
+    pub failure_repairs: Option<FailureRepairs>,
     /// The automatic retries it still waits for.
     pub retries: Vec<RetryKind>,
     /// The failed run behind a `turn_failed` flag; `None` when no Conn run is known to have raised it.
@@ -137,6 +148,29 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
             active: row.try_get(1)?,
             last_finished_at: opt_time(&row, 2)?,
         };
+    }
+    let rows = sql(
+        "SELECT w.task_id, max(CASE r.state
+             WHEN 'open' THEN t.id IS NULL OR t.ended_at IS NOT NULL
+             WHEN 'landed' THEN w.refreshed_head IS NOT NULL AND w.refreshed_at IS NULL
+             ELSE 0 END)
+         FROM task_failure_waiters w JOIN task_failure_repairs r ON r.id = w.repair_id
+         LEFT JOIN tasks t ON t.id = r.task_id
+         WHERE w.released_at IS NULL AND w.task_id IN (SELECT value FROM json_each(?1)) GROUP BY w.task_id",
+    )?
+    .bind(&ids)
+    .select()
+    .await?;
+    for row in rows {
+        let stalled: bool = row.try_get(1)?;
+        page.tasks
+            .entry(row.try_get(0)?)
+            .or_default()
+            .failure_repairs = Some(if stalled {
+            FailureRepairs::Stalled
+        } else {
+            FailureRepairs::InHand
+        });
     }
     if depth == Depth::Full {
         load_details(&ids, &mut page).await?;

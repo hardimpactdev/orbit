@@ -568,6 +568,14 @@ pub(crate) async fn pushed(
     plan(host, &group, step).await
 }
 
+/// Whether the approval would be compared with a head pushed to pull request `number` now, so Orbit may update the branch
+/// itself. An unreviewed or working task would not follow it.
+pub(crate) async fn follows_push(host: &dyn Host, task: i64, number: u64) -> HostResult<bool> {
+    // Any head but the published one: nothing is recorded, and the proof is not made here.
+    let any = Commit::parse(&"0".repeat(40)).ok_or_else(stale_check)?;
+    Ok(pushed(host, task, number, &any).await?.is_some())
+}
+
 /// Moves the approval and the publication to the pushed head, or records why not. The pull request keeps its draft
 /// status, and nothing recorded about CI on the earlier head counts for this one. Called with the task lock, once the
 /// caller read the pull request again.

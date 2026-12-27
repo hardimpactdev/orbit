@@ -22,6 +22,18 @@ pub struct FailureSignature {
     pub identity: String,
 }
 
+impl FailureSignature {
+    /// What failed, in one line.
+    #[must_use]
+    pub fn name(&self) -> String {
+        if self.suite.is_empty() {
+            self.identity.clone()
+        } else {
+            format!("{} {}", self.suite, self.identity)
+        }
+    }
+}
+
 /// One failure of a job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobFailure {

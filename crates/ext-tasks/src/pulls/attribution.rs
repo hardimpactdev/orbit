@@ -96,11 +96,10 @@ impl Finding {
 
     /// What failed, in one line.
     pub(super) fn what(&self) -> String {
-        match &self.signature {
-            Some(signature) if signature.suite.is_empty() => signature.identity.clone(),
-            Some(signature) => format!("{} {}", signature.suite, signature.identity),
-            None => "no test or error identified".to_owned(),
-        }
+        self.signature.as_ref().map_or_else(
+            || "no test or error identified".to_owned(),
+            FailureSignature::name,
+        )
     }
 }
 

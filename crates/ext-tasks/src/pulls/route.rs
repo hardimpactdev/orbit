@@ -16,6 +16,7 @@ use super::{
     Ci, Repository, TASKS,
     attribution::{Attribution, Finding, Whose, attribute},
     connected_repository,
+    ownership::{self, Held},
     red_ci::{CI_INFRA_FAILURE, Failing, RedCi, published},
     repairs,
     retry::{self, CI_REPEATED, CI_RETRY, Pull, Retry, State},
@@ -27,6 +28,10 @@ use crate::{model::AttentionReason, store::Row, tasks, workflow};
 const RETRY: &str = "tasks.ci_retry";
 /// How the attention this module sets starts.
 const NOTE: &str = "Hosted CI needs a person";
+/// How it starts while Orbit ends the wait by itself.
+const WAITS: &str = "Hosted CI waits for a repair";
+/// What the attention about a repeated failure says first.
+const REPEATED: &str = "a failure this change did not cause came back after its one rerun. The pull request stays held until the repair is on the default branch and in this pull request, whatever its checks show.";
 /// The longest note.
 const MAX_NOTE_BYTES: usize = 6000;
 const OUTAGE_AGAIN: &str = "GitHub or its runner stopped the checks again after this head's one rerun. Run them again on GitHub once the outage is over.";
@@ -40,8 +45,26 @@ pub(crate) fn asked(group: &Row) -> bool {
             && attention
                 .message
                 .as_deref()
-                .is_some_and(|message| message.starts_with(NOTE))
+                .is_some_and(|message| message.starts_with(NOTE) || message.starts_with(WAITS))
     })
+}
+
+/// Whether the task's attention only says that its pull request waits for another task's repair.
+pub(crate) fn waits_for_repair(group: &Row) -> bool {
+    asked(group) && says(group, WAITS)
+}
+
+/// Whether the task's attention is about a repeated failure, not about another one Orbit could not decide.
+pub(super) fn about_repeat(group: &Row) -> bool {
+    asked(group) && says(group, REPEATED)
+}
+
+fn says(group: &Row, text: &str) -> bool {
+    group
+        .attention
+        .as_ref()
+        .and_then(|attention| attention.message.as_deref())
+        .is_some_and(|message| message.contains(text))
 }
 
 /// Whether other attention holds the task. This module's own never keeps CI from being read again.
@@ -77,7 +100,7 @@ impl<'a> Target<'a> {
         }
     }
 
-    fn pull(&self) -> Pull {
+    pub(super) fn pull(&self) -> Pull {
         Pull {
             project: self.repository.project,
             number: self.number,
@@ -111,8 +134,12 @@ impl<'a> Target<'a> {
     /// Asks a person with the evidence. A question already asked stays as it is, other attention is never replaced, and
     /// a reviewer at work is not interrupted: the read after its verdict asks.
     async fn ask(&self, headline: &str, evidence: &str) -> HostResult<()> {
+        self.say(NOTE, headline, evidence).await
+    }
+
+    async fn say(&self, start: &str, headline: &str, evidence: &str) -> HostResult<()> {
         let mut note = format!(
-            "{NOTE}: {headline}\nTask {} · pull request https://github.com/{}/pull/{} · head {}\n{evidence}",
+            "{start}: {headline}\nTask {} · pull request https://github.com/{}/pull/{} · head {}\n{evidence}",
             self.task,
             self.repository.name,
             self.number,
@@ -149,20 +176,15 @@ impl<'a> Target<'a> {
         withdraw(self.repository, &pull, self.head).await
     }
 
-    async fn ask_about_repeat(&self, held: &Retry) -> HostResult<()> {
-        let mut evidence = format!(
-            "First failure, on head {}, run {} attempt {}:\n{}",
-            held.head, held.run, held.attempt, held.evidence
-        );
-        if let Some(repeat) = &held.repeat_evidence {
-            evidence.push_str("After its rerun:\n");
-            evidence.push_str(repeat);
-        }
-        let headline = format!(
-            "a failure this change did not cause came back after its one rerun. The pull request stays held until a newer approved head is green and a delivery documents the repair: its verification_summary names {} with the cause and the repair. Use task:start to give the repair to this task.",
-            held.name()
-        );
-        self.ask(&headline, &evidence).await
+    /// Shows whose the repeated failures are now, with a link to each repair and the evidence.
+    pub(super) async fn ask_about_repeat(&self, held: &Held) -> HostResult<()> {
+        let start = if held.in_hand() { WAITS } else { NOTE };
+        self.say(
+            start,
+            REPEATED,
+            &format!("{}{}", held.owners(), held.evidence()),
+        )
+        .await
     }
 }
 
@@ -194,9 +216,9 @@ async fn withdraw_question(task: i64) -> HostResult<()> {
     Ok(())
 }
 
-/// Brings the head's rerun and question up to date with live CI before anything else reads the task: green CI ends
-/// both, a running rerun is waited for within its bound, and a question about an earlier head ends. Settled red CI is
-/// left to [`route`].
+/// Brings the head's rerun, its hold and question up to date with live CI before anything else reads the task: green CI
+/// ends a rerun and a question, a running rerun is waited for within its bound, and a question about an earlier head
+/// ends. Only a landed repair ends a hold. Settled red CI is left to [`route`].
 pub(super) async fn refresh(
     host: &dyn Host,
     target: Target<'_>,
@@ -206,55 +228,46 @@ pub(super) async fn refresh(
     let row = retry::read(target.pull(), target.head).await?;
     if !asked(&group)
         && !row.as_ref().is_some_and(Retry::open)
-        && retry::held(target.pull()).await?.is_none()
+        && retry::held(target.pull()).await?.is_empty()
     {
         return Ok(());
     }
     let ci = Ci::read(target.repository, base_branch, target.head.clone()).await?;
     // A claim is written and answered under this lock, so one still open here has lost its answer.
     let _lock = host.lock(TASKS, &target.task.to_string()).await?;
+    let held = ownership::secure(host, &target).await?;
     let group = tasks::find(target.task).await?;
     let row = retry::read(target.pull(), target.head).await?;
-    let held = retry::held(target.pull()).await?;
     let earlier = group
         .attention
         .as_ref()
         .and_then(|attention| attention.message.as_deref())
         .is_some_and(|message| !message.contains(target.head.as_str()));
-    if asked(&group) && earlier {
-        withdraw_question(target.task).await?;
-    }
     if ci.green {
         retry::settle(target.pull(), target.head.as_str(), State::Cleared).await?;
-        return match held {
-            // Green CI on a head the failure came back on, or without a documented repair, ends nothing.
-            Some(held)
-                if held.repeats_on(target.head)
-                    || !retry::documented(target.pull(), target.task, &held, target.head)
-                        .await? =>
-            {
-                target.leave_queue().await?;
-                target.ask_about_repeat(&held).await
-            }
-            _ => withdraw_question(target.task).await,
-        };
-    }
-    if ci.settled() || held.is_some_and(|held| held.repeats_on(target.head)) {
+    } else if ci.settled() {
+        if asked(&group) && (earlier || (held.is_empty() && waits_for_repair(&group))) {
+            withdraw_question(target.task).await?;
+        }
         return Ok(());
-    }
-    match row.filter(Retry::open) {
-        Some(row) if row.overdue(Utc::now()) => {
+    } else if let Some(row) = row.filter(Retry::open) {
+        if row.overdue(Utc::now()) {
             target.leave_queue().await?;
-            target.ask(NOT_FINISHED, &row.evidence).await
+            return target.ask(NOT_FINISHED, &row.evidence).await;
         }
-        row => {
-            if row.is_some_and(|row| row.state == State::Claimed) {
-                // The answer was lost, yet the checks run again.
-                retry::settle(target.pull(), target.head.as_str(), State::Pending).await?;
-            }
-            withdraw_question(target.task).await
+        if row.state == State::Claimed {
+            // The answer was lost, yet the checks run again.
+            retry::settle(target.pull(), target.head.as_str(), State::Pending).await?;
         }
     }
+    if held.is_empty() {
+        return withdraw_question(target.task).await;
+    }
+    target.leave_queue().await?;
+    crate::merge::Reviews
+        .set_admission_refusal(target.task, Some(CI_REPEATED.to_owned()))
+        .await?;
+    target.ask_about_repeat(&held).await
 }
 
 /// Where red CI goes.
@@ -302,41 +315,23 @@ pub(super) async fn route(
     {
         return Ok(Route::Wait);
     }
-    let held = retry::held(target.pull()).await?;
-    let repeats = |finding: &Finding| {
-        held.as_ref().is_some_and(|held| {
-            finding
-                .signature
-                .as_ref()
-                .is_some_and(|signature| held.signatures.contains(signature))
-        })
-    };
-    let (repeated, rest): (Vec<_>, Vec<_>) =
-        attribution.findings.into_iter().partition(|f| repeats(f));
+    let held = ownership::secure(host, &target).await?;
+    let (repeated, rest): (Vec<_>, Vec<_>) = attribution
+        .findings
+        .into_iter()
+        .partition(|finding| finding.signature.as_ref().is_some_and(|s| held.holds(s)));
     attribution.findings = rest;
     attribution
         .mixed
         .extend(repeated.iter().map(|finding| finding.job));
-    let held = held.filter(|_| !repeated.is_empty());
-    if let Some(held) = &held {
-        // Recorded whatever else failed: a repair of something else must not leave an explanation standing that this
-        // head disproved.
+    if !repeated.is_empty() {
         target.leave_queue().await?;
-        if !held.repeats_on(red.head) {
-            let again = Attribution {
-                attempts: attribution.attempts.clone(),
-                findings: repeated,
-                ..Attribution::default()
-            };
-            let evidence = again.evidence(red.repository, &Whose::ALL);
-            retry::repeat_again(target.pull(), held, red.head, &evidence).await?;
-        }
     }
     if attribution.any(Whose::Related) {
         withdraw_question(red.task).await?;
         return Ok(Route::Repair(attribution));
     }
-    if let Some(held) = held {
+    if !repeated.is_empty() {
         reviews
             .set_admission_refusal(red.task, Some(CI_REPEATED.to_owned()))
             .await?;
@@ -556,7 +551,11 @@ pub(super) async fn rerun(
         .set_admission_refusal(red.task, Some(NOT_GREEN.to_owned()))
         .await?;
     if let Some(headline) = refused {
-        return target.ask(headline, &evidence).await;
+        // The question replaces the one about an earlier repeat, which still holds the pull request.
+        let held = ownership::held(target.pull(), red.task).await?;
+        return target
+            .ask(headline, &format!("{evidence}{}", held.owners()))
+            .await;
     }
     let attempt = attempts[0];
     // GitHub refuses to run jobs of a run that still works. Its end is read again.

@@ -381,6 +381,14 @@ async fn reconcile_project_after(
         .lock(TASKS, &format!("pulls:reconcile:{project}"))
         .await?;
     drop(waiting);
+    // First, so the pull requests read below find the repairs that landed.
+    if let Err(error) = super::ownership::reconcile(&**host, project).await {
+        tracing::warn!(
+            project,
+            code = error.code,
+            "Could not settle the repairs of repeated CI failures"
+        );
+    }
     let published = reviews
         .published_tasks(project, TaskPublicationMatch::Any)
         .await?;

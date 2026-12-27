@@ -3019,7 +3019,7 @@ pub(crate) async fn close(
     crate::relay::changed(&**worker).await;
     // A shared repair of a red base branch ends with its task, so a later failure of the same check opens a new one.
     if let Err(error) = crate::PullRequestReactions
-        .finish_repairs(&**worker, task.project_id)
+        .finish_repairs(&**worker, task.project_id, id)
         .await
     {
         tracing::warn!(

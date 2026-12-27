@@ -1164,33 +1164,27 @@ async fn carried_ready_head_needs_verified_hosted_ci_for_admission() {
 }
 
 /// "Update branch" while Orbit asks about the old head's CI moves the approval as ever, and the new head's checks answer
-/// the question. A held repeat still needs its repair documented, and the delivery the update proves unchanged does that.
+/// the question. A failure that came back still holds the new head, and says whose it is.
 #[tokio::test]
-async fn updating_the_branch_answers_a_ci_question_and_keeps_a_documented_repair() {
+async fn updating_the_branch_answers_a_ci_question_and_keeps_a_shared_hold() {
     let remote = Remote::new();
     let github = MockGitHub::default();
     let app = merge_app_on(
         Arc::clone(&github),
-        node_order,
+        red_ci::any_round_node_order,
         None,
         Some(remote.path().to_owned()),
     );
     app.scope(async || {
         let s = state(&app).await;
         let task = base_updates::approved(&s, &github, &remote).await;
-        db::sql(
-            "INSERT INTO task_ci_retries (project_id, pull_request, head_sha, task_id, run_id, attempt, state,
-                 signatures, evidence, repeat_head_sha, repeat_handoff_id, claimed_at, updated_at)
-             SELECT project_id, 61, ?2, id, 5, 1, 'held', '[]', 'evidence', ?2,
-                 (SELECT MAX(id) FROM task_handoffs), ?3, ?3 FROM tasks WHERE id = ?1",
+        red_ci::repeated(
+            task,
+            61,
+            PENDING,
+            &[red_ci::signature("probe", "tests::port")],
         )
-        .unwrap()
-        .bind(task)
-        .bind(PENDING)
-        .bind(db::ts(Utc::now()))
-        .statement()
-        .await
-        .unwrap();
+        .await;
         db::sql(
             "UPDATE tasks SET attention_reason = 'check_failed', attention_since = created_at,
                  attention_message = 'Hosted CI needs a person: odd failure on ' || ?2 WHERE id = ?1",
@@ -1204,35 +1198,162 @@ async fn updating_the_branch_answers_a_ci_question_and_keeps_a_documented_repair
 
         let head = remote.merge();
         base_updates::show(&github, head, "success");
-        denied(&app, &github, task, "tasks.pr_merge.ci_repeated_failure").await;
+        denied(&app, &github, task, HELD).await;
         assert_eq!(
             base_updates::standing(task).await,
             (head.to_owned(), head.to_owned())
         );
-        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
-        let asked = shown["data"]["attention"]["message"].as_str().unwrap();
-        let name = format!("ci-repeat-{}", &PENDING[..12]);
-        assert!(asked.contains(&name) && !asked.contains("odd failure"), "{asked}");
-
-        db::sql(
-            "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
-             VALUES (?1, ?1, ?1, 'repair', 'delivery', ?2, ?3, ?4)",
-        )
-        .unwrap()
-        .bind(task)
-        .bind(remote.approved)
-        .bind(json!({"verification_summary": format!("{name}: waited for the port")}).to_string())
-        .bind(db::ts(Utc::now()))
-        .statement()
-        .await
-        .unwrap();
-        assert_eq!(
-            tick_operation(&app, task).await.status,
-            db::Status::Succeeded
+        let asked = red_ci::question(&s, task).await;
+        assert!(
+            asked.contains("tests::port") && !asked.contains("odd failure"),
+            "{asked}"
         );
-        assert_eq!(merges(&github), [(61, head.to_owned())]);
-        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
-        assert_eq!(shown["data"]["attention"], Value::Null, "{shown}");
+    })
+    .await;
+}
+
+const HELD: &str = "tasks.pr_merge.ci_repeated_failure";
+
+/// Marks the repair of failure `test` as proven on the default branch.
+async fn landed(test: &str, merge: &str) {
+    db::sql(
+        "UPDATE task_failure_repairs SET state = 'landed', merge_commit_sha = ?2, settled_at = ?3
+         WHERE json_extract(signature, '$.identity') = ?1",
+    )
+    .unwrap()
+    .bind(test)
+    .bind(merge)
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// Green CI, another head, a dependency group, a draft and a late callback all meet the same hold, and two failures need
+/// both repairs.
+#[tokio::test]
+async fn shared_hold_survives_green_and_group_switch() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(
+        Arc::clone(&github),
+        red_ci::any_round_node_order,
+        Some(webhook::TRUSTED),
+    );
+    app.scope(async || {
+        let s = state(&app).await;
+        let tasks = webhook::feedback_group(&s, &github)
+            .await
+            .map(|(task, _)| task);
+        let failure = |test: &str| red_ci::signature("probe", test);
+        // Two failures, found on two heads.
+        red_ci::repeated(tasks[0], 61, PENDING, &[failure("tests::one")]).await;
+        red_ci::repeated(tasks[0], 61, HEAD, &[failure("tests::two")]).await;
+        red_ci::repeated(tasks[1], 62, PENDING, &[failure("tests::one")]).await;
+        github.lock().unwrap().pulls.get_mut(&63).unwrap()["draft"] = json!(true);
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
+        let refused = async |task: i64, number: u64| {
+            tick().await;
+            assert_eq!(admission_refusal(&s, task).await, HELD);
+            let op = run(&app, &*queue, task, number).await;
+            assert_eq!(op.error_code.as_deref(), Some(HELD));
+            assert!(enqueues(&github).is_empty() && merges(&github).is_empty());
+        };
+
+        // The same head is green, and another approved head is too.
+        refused(tasks[0], 61).await;
+        refused(tasks[1], 62).await;
+        approve(tasks[0], MOVED).await;
+        publication(tasks[0], 61, MOVED).await;
+        db::sql("UPDATE task_workflows SET state = json_set(state, '$.step', json(?2)) WHERE task_id = ?1")
+            .unwrap()
+            .bind(tasks[0])
+            .bind(json!({"Approved": MOVED}).to_string())
+            .statement()
+            .await
+            .unwrap();
+        {
+            let mut github = github.lock().unwrap();
+            github.pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+            github.moved_green = true;
+        }
+        refused(tasks[0], 61).await;
+        // A late failure of the earlier head changes nothing and wakes nobody.
+        webhook::deliver_signed(&s, "check_run", &webhook::check_run(HEAD, "failure"))
+            .await;
+        assert!(webhook::repairs(&s, tasks[0]).await.is_empty());
+
+        let path = format!("/api/v1/tasks/{}/start", tasks[0]);
+        let (status, body) = call(&s, Method::POST, &path, Some(json!({"guidance": "Fix it here"}))).await;
+        assert_eq!((status, &body["error"]["code"]), (StatusCode::CONFLICT, &json!("tasks.guidance_unused")), "{body}");
+
+        // Both sides show the link, in the list as well.
+        let owners = red_ci::failure_repairs().await;
+        assert_eq!(owners.len(), 2, "{owners:?}");
+        let asked = red_ci::question(&s, tasks[0]).await;
+        for (test, owner, _) in &owners {
+            let link = format!("(orbit://task/{}) repairs it", owner.unwrap());
+            assert!(asked.contains(test) && asked.contains(&link), "{asked}");
+        }
+        let brief = red_ci::task_brief(&s, owners[0].1.unwrap()).await["brief"].clone();
+        assert!(brief.as_str().unwrap().contains("/pull/61") && brief.as_str().unwrap().contains("/pull/62"));
+        let listed = async |task: i64| {
+            let (_, body) = call(&s, Method::GET, "/api/v1/tasks?view=summary", None).await;
+            let rows = body["data"].as_array().unwrap().clone();
+            rows.into_iter().find(|row| row["id"] == task).unwrap()
+        };
+        let row = listed(tasks[0]).await;
+        assert_eq!((&row["problem"], &row["last_admission_refusal"]), (&Value::Null, &json!(HELD)));
+        assert_eq!(row["attention"]["message"], asked);
+
+        // In a group neither is admitted, also once the one ahead merged.
+        register(&app, &tasks[..2]).await.unwrap();
+        assert!(advance(&app, tasks[0]).await.is_none());
+        close(&github, 61, true);
+        assert!(advance(&app, tasks[1]).await.is_none());
+        assert_eq!(admission_refusal(&s, tasks[1]).await, HELD);
+        db::sql("DELETE FROM task_dependency_merges").unwrap().statement().await.unwrap();
+
+        // Neither does the join of a managed draft with green CI make it ready.
+        managed_draft(tasks[1], HEAD, DraftReview::Received).await;
+        {
+            let mut github = github.lock().unwrap();
+            let pull = github.pulls.get_mut(&62).unwrap();
+            pull["draft"] = json!(true);
+            pull["mergeable"] = json!(true);
+        }
+        tick().await;
+        tick().await;
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        github.lock().unwrap().pulls.get_mut(&62).unwrap()["draft"] = json!(false);
+
+        // One repair landed in this head: the other failure still holds it.
+        {
+            let mut github = github.lock().unwrap();
+            let pull = github.pulls.get_mut(&61).unwrap();
+            pull["state"] = json!("open");
+            pull["merged"] = json!(false);
+            github.contains = vec![(GROUP.to_owned(), MOVED.to_owned())];
+        }
+        landed("tests::one", GROUP).await;
+        refused(tasks[0], 61).await;
+        let asked = red_ci::question(&s, tasks[0]).await;
+        assert!(!asked.contains("tests::one") && asked.contains("tests::two"), "{asked}");
+        // The repair of the other one ends without landing: the problem shows at once.
+        db::sql("UPDATE tasks SET status = 'cancelled', ended_at = updated_at WHERE id = ?1")
+            .unwrap()
+            .bind(owners[1].1.unwrap())
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(listed(tasks[0]).await["problem"]["cause"], "Unrelated check still fails");
+        refused(tasks[0], 61).await;
+        landed("tests::two", GROUP).await;
+        tick().await;
+        for op in operations("tasks.pr_merge").await {
+            settled(&app, op.id, tasks[0]).await;
+        }
+        assert_eq!(enqueues(&github), [61]);
+        assert!(red_ci::question(&s, tasks[0]).await.is_empty());
     })
     .await;
 }

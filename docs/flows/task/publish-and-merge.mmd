@@ -7,7 +7,8 @@ sequenceDiagram
   %% internal: pulls/reactive.rs refreshes live state on relevant deliveries, publication and the ten-minute reconciliation. Overlapping ticks skip and a failed read leaves the pull request for a later refresh.
   %% internal: `task_pull_state` keeps, per pull request and always for one head, the first red check (`failed_sha`, `failed_check`, its check run and workflow run IDs) and GitHub's last dequeue (`dequeued_sha`, `dequeued_reason`, `dequeued_group_sha`); a new head clears both; a merged pull request drops its row, while one closed unmerged keeps it, and a `pull_request` `reopened` ends a dequeue's hold, as does Orbit queuing the pull request again, which starts a new queue cycle; a red check a delivery names is recorded once the live read confirms its commit is the head, and a later failure never replaces the first one recorded; the first red check is audit evidence for `task:insights` and never holds admission by itself
   %% internal: `task_ci_retries` keeps the one automatic rerun of a pull request head, written before GitHub is asked: `claimed` (outcome not known), `pending` (GitHub accepted it), `cleared` (green, or another failure) or `held` (a newer completed attempt repeated a claimed failure). It keeps the task, pull request, head, run, both attempts, the failures and their evidence. A head without a row has its rerun left
-  %% internal: the attention hosted CI sets is `check_failed` with a message that starts "Hosted CI needs a person"; it never stops Orbit from reading CI again, and a later read replaces or clears it
+  %% internal: `task_failure_repairs` keeps the one repair of a failure that came back, per Project (one repository) and failure: `open` with its repair task, `landed` with the merge commit the default branch was seen to contain, or `outside` with the reviewed proof of a cause outside the repository. `task_failure_waiters` links each held task to it until its own published head contains the landed repair. The `held` row alone refuses admission, so a hold without a link still holds. `tasks.failure_repair` records each repair opened or handed over
+  %% internal: the attention hosted CI sets is `check_failed` with a message that starts "Hosted CI needs a person", or "Hosted CI waits for a repair" while another task repairs the failure; it never stops Orbit from reading CI again, and a later read replaces or clears it
   %% internal: `task_approval_carries` keeps each compared pair of an approved and a later head: the original review handoff, a digest of the objectives it assessed, task, pull request, exact heads, the bases of all three heads, target branch and tip, whether hosted CI of the new head is still to be verified, and the proof kind or refusal. A review handoff records its objectives digest and the base it compared with. The proof reads only Git objects the Hub fetches from GitHub into a private bare repository. The public contract is unchanged: the revision's `review` stage on `task:show` is `passed` with the origin in `detail`
   autonumber
   %% lane I icon=server pill=instance tone=amber
@@ -219,8 +220,35 @@ sequenceDiagram
         alt green
           G->>D: Clear the rerun · continue as for any green head
         else the same failure in a newer completed attempt
-          G->>D: Hold the pull request · flag needs_attention<br/>tasks.pr_merge.ci_repeated_failure
-          %%> - The record keeps the failure, task, pull request, head, both attempts and their evidence. Green CI on the same head does not end the hold. Automatic, manual and dependency admission refuse it until a newer approved head is green and the delivery of exactly that commit, or of the commit a carried approval proves it only updates from the base branch, made after the repeat, names it (`ci-repeat-<first 12 characters of the head>`) with its cause and repair in `verification_summary`. Every implementer turn of a held pull request is told so. If the failure comes back on a newer head, also beside a related one, an earlier explanation no longer counts.
+          G->>D: Hold the pull request<br/>tasks.pr_merge.ci_repeated_failure
+          %%> - The record keeps the failure, task, pull request, head, both attempts and their evidence. Manual, automatic, dependency and draft admission refuse the pull request on every head, whatever its checks show or a delivery says. Independent review findings and failures the change can have caused still go to the implementer, whose turn is told not to repair the held one.
+          G->>D: Link the one repair task of this failure in this repository · open it if there is none<br/>tasks.failure_repair
+          %%> Checks:
+          %%> - One transaction finds or creates the repair, its task and the link, so concurrent pull requests, duplicate events and a restart find the same one. Every read of a held pull request repeats it, also for a hold from before repairs had owners. When it fails nothing is kept, the hold stands and the next read tries again.
+          %%> - An active shared repair of the base branch that covers the failure becomes its repair, and a red base branch reuses an active repair of the same failures. Another test of the same job has its own repair.
+          %%> - Only a failure that came back has a repair. A first, related or uncertain failure and an outage before the checkout never do.
+          %%> What it does:
+          %%> - The repair is a `todo` task with one objective, the failure, its job links and findings quoted as data, and the list of affected pull requests, which the Hub keeps up to date. A failure on macOS runs on a macOS template the Project has used, unless the Project places its tasks itself.
+          %%> - Each affected task shows its repair as an `orbit://task` link in its attention message, without a `problem` while the repair is at work.
+          %%> - The repair's own pull request is not held for its failure, which counts as related there. It opens no other repair: it waits for an active one, or takes a failure nobody repairs on itself. Two repairs that would wait for each other ask a person to cancel one.
+          opt the repair task ended without a proven merge
+            G->>D: Flag needs_attention on each affected task · the hold stays
+            %%> - task:start on an affected task opens one replacement for the same failure and starts no implementer. While a repair is at work it refuses with `tasks.not_ready`.
+          end
+          opt the repair's delivery proves a cause outside the repository
+            G->>D: Settle the repair as outside · end its holds
+            %%> - The latest delivery must name `ci-outside-repository-<repair>` with the proof in `verification_summary`, and an independent review must approve exactly that commit. The proof is kept. For 24 hours the same failure on another pull request asks a person instead of opening a repair. No operator action ends a hold.
+          end
+          G->>GH: Read the repair's merge and the default branch · confirm that the branch contains it
+          %%> - Checked when a task ends, at Hub start and with every reconciliation, so a lost event is made up. A cancelled or completed task, a green rerun, a merge into another branch or a comparison GitHub does not answer proves nothing.
+          G->>D: Settle the repair as landed · read its affected pull requests again
+          opt the published head does not contain the merge
+            G->>GH: Update the branch from the default branch, once per head and only from that head
+            %%> - Only while the task just waits with an approval that a clean update can carry. The carried approval, or a new review, and the new head's own CI decide as for any update.
+            %%> - When GitHub refuses, shows no new head for an hour, or the approval could not follow, needs_attention asks for a task:start, which has the task merge the default branch.
+          end
+          G->>D: End exactly this failure's hold once the published head contains the merge
+          %%> - Another held failure still holds. The same failure on a head with the repair starts over with that head's one rerun and, if it comes back, a new repair. On a head without it, the pull request is only updated.
         else another failure
           G->>D: Attribute it again · no second rerun for this head
           %%> - A repeated infrastructure failure only flags needs_attention.

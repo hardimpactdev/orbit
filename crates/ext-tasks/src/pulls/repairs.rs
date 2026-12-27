@@ -18,7 +18,7 @@ use orbit_extension::{
 use super::{
     TASKS,
     attribution::Attribution,
-    github_error,
+    github_error, ownership,
     red_ci::{self, Failing, RedCi},
 };
 use crate::{
@@ -367,7 +367,9 @@ async fn resolve(project: i64, branch: &str, check: &str, sha: &str) -> HostResu
     Ok(())
 }
 
-/// Opens the repair task of `check` from its draft, for the failures `signatures` when they are known. Called in the transaction that found no active repair.
+/// Opens the repair of `check` from its draft, for the failures `signatures` when they are known: an active repair of
+/// exactly those repeated failures ([`ownership`]) goes on with it, and anything else gets a new task. Called in the
+/// transaction that found no active repair.
 async fn open(
     groups: &dyn TaskGroups,
     project: i64,
@@ -385,7 +387,14 @@ async fn open(
         ));
     };
     let (_, draft) = drafts.swap_remove(index);
-    let task = groups.create_ready(project, draft).await?;
+    let owner = match &signatures {
+        Some(found) => ownership::active_owner(project, found).await?,
+        None => None,
+    };
+    let task = match owner {
+        Some(task) => task,
+        None => groups.create_ready(project, draft).await?,
+    };
     let signatures = signatures
         .map(|found| serde_json::to_string(&found))
         .transpose()
@@ -410,25 +419,53 @@ fn actions(runs: &[CheckRun]) -> impl Iterator<Item = &CheckRun> {
         .filter(|run| run.app.as_ref().and_then(|app| app.slug.as_deref()) == Some(CHECK_APP))
 }
 
-/// The failures that shared repair task `task` was opened for, while it is active. Empty for one opened without them,
-/// from a merge group or before they were kept: its own red CI is then judged as any other task's.
+/// The failures that repair task `task` works on: those a red base branch opened it for, while it is active, and every
+/// repeated failure it owns ([`ownership`]). `None` for a task that repairs nothing shared. Empty for one opened without
+/// them, from a merge group or before they were kept: its own red CI is then judged as any other task's.
 pub(super) async fn repairing(task: i64) -> HostResult<Option<Vec<FailureSignature>>> {
-    let row = sql(
-        "SELECT signatures FROM task_main_repairs WHERE task_id = ?1 AND finished_at IS NULL ORDER BY id LIMIT 1",
+    let rows = sql(
+        "SELECT signatures FROM task_main_repairs WHERE task_id = ?1 AND finished_at IS NULL ORDER BY id",
     )?
     .bind(task)
-    .select_one()
+    .select()
     .await
     .map_err(database_error)?;
-    let Some(row) = row else {
+    let owned = ownership::owned(task).await?;
+    if rows.is_empty() && owned.is_empty() {
         return Ok(None);
-    };
-    let signatures: Option<String> = row.try_get(0).map_err(database_error)?;
-    Ok(Some(
-        signatures
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default(),
-    ))
+    }
+    let mut failures = owned;
+    for row in rows {
+        failures.extend(opened_for(row.try_get(0).map_err(database_error)?));
+    }
+    Ok(Some(failures))
+}
+
+fn opened_for(signatures: Option<String>) -> Vec<FailureSignature> {
+    signatures
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// The open task that repairs the base branch for `signature` already.
+pub(super) async fn covering(
+    project: i64,
+    signature: &FailureSignature,
+) -> HostResult<Option<i64>> {
+    let rows = sql(
+        "SELECT m.task_id, m.signatures FROM task_main_repairs m JOIN tasks t ON t.id = m.task_id
+         WHERE m.project_id = ?1 AND m.finished_at IS NULL AND t.ended_at IS NULL ORDER BY m.id",
+    )?
+    .bind(project)
+    .select()
+    .await
+    .map_err(database_error)?;
+    for row in rows {
+        if opened_for(row.try_get(1).map_err(database_error)?).contains(signature) {
+            return row.try_get(0).map(Some).map_err(database_error);
+        }
+    }
+    Ok(None)
 }
 
 /// The active repair task of `check` on `branch`.

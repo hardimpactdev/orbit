@@ -47,7 +47,7 @@ Read `needs_attention` alongside `status`. When the flag is set, `attention.reas
 | `missing_receipt` | The agent's work settled again after its [one correction](#one-correction-per-handoff), and still no valid receipt names the current commit. The message gives the receipt ID and the reason. Retry with `task:start`. |
 | `turn_failed` | Check the message for a failed dispatch, model refusal or failed turn. `attention.failure` gives the [reason a run failed](#when-an-agent-run-fails). Outside a merge or fixup, delivering the recorded starting commit also fails the turn before checking. Retry a saved turn with [task:start](/api/task/start). For interactive follow-ups use [task:turn](/api/task/turn) and for undelivered conflict work use [task:resolve-conflicts](/api/task/resolve-conflicts). |
 | `node_offline` | The node’s Conn agent stopped answering repeated probes. Resume with `task:start` once the node is back. |
-| `check_failed` | Inspect [check evidence](/api/task/show). A message that starts with "Hosted CI needs a person" is about [a failed check on the pull request](#whose-a-failed-check-is). Repeated failures on the same commit, exhausted repairs, or invalid results can stop progress. A rejected commit delivered again counts as a failed check. |
+| `check_failed` | Inspect [check evidence](/api/task/show). A message that starts with "Hosted CI needs a person" is about [a failed check on the pull request](#whose-a-failed-check-is). One that starts with "Hosted CI waits for a repair" links [the task that repairs it](#repeated-failures-have-one-repair), and you need to do nothing. Repeated failures on the same commit, exhausted repairs, or invalid results can stop progress. A rejected commit delivered again counts as a failed check. |
 | `start_failed` | The automatic start of a task that entered `todo`, or an automatic resume of a waiting start, failed. Start the task again with `task:start`. |
 | `publish_failed` | The checked commit is still available. Orbit retries transient failures outside conflict rounds. Use [task:start](/api/task/start) or, for an approved conflict repair, [task:resolve-conflicts](/api/task/resolve-conflicts). |
 | `wake_failed` | The task instance was asleep and could not be woken for the step that needed it (the message has the wake's error). The step waits; `task:start` requests the wake again, and the wake's end resumes the step. |
@@ -153,11 +153,23 @@ A job's name does not say whose failure it is: one job can test a whole workspac
 | **Infrastructure.** The job stopped before any repository code ran, and its log names a GitHub or network outage. | Uses the same single rerun. |
 | **Uncertain.** Evidence is missing or contradicts itself. | Flags `check_failed` with the failures, job links and both reasons. |
 
-Each published head gets one automatic rerun, whatever fails afterwards. If the same failure comes back, the pull request stays held with `check_failed`, and `last_admission_refusal` is `tasks.pr_merge.ci_repeated_failure`. Green CI on that head does not end the hold. It ends when a newer approved head is green and the delivery of that commit documents the repair (a clean update from the base branch keeps its delivery): the `verification_summary` names the repeat, as in `ci-repeat-0123456789ab`, with its cause and repair. The attention message and the implementer's instructions show the name to use.
+Each published head gets one automatic rerun, whatever fails afterwards. If the same failure comes back, the pull request is held and `last_admission_refusal` is `tasks.pr_merge.ci_repeated_failure`. [One repair task](#repeated-failures-have-one-repair) then works on it for every affected pull request.
 
-When Orbit asks, look at the linked jobs. Run them again on GitHub, or use [`task:start`](/api/task/start) to give the failure to the implementer. Green CI clears the question by itself unless the failure is held. A pull request in the merge queue leaves it before Orbit asks, waits or repairs. Review findings never wait for a decision about CI.
+When Orbit asks, look at the linked jobs. Run them again on GitHub, or use [`task:start`](/api/task/start) to give the failure to the implementer. Green CI clears the question by itself unless a repeated failure holds the pull request. A pull request in the merge queue leaves it before Orbit asks, waits or repairs. Review findings never wait for a decision about CI.
 
 The scope of a change comes from the repository's own planner. A repository whose workflow publishes none still gets a fixup for a failure that names a changed file. Its other failures need a match in recent work or a person. Reruns need the GitHub App's [Actions write access](/concepts/github-app#approve-actions-write-access).
+
+### Repeated failures have one repair
+
+A failure that a pull request did not cause, and that came back after its rerun, gets one repair task per repository. Every other pull request with the same failure waits for that task. Another test of the same job has its own repair. An active shared repair of the base branch that covers the failure is used instead of a new task.
+
+- **Links.** Each affected task names its repair in its attention message. The repair's brief lists the affected pull requests.
+- **The hold.** It covers every head of the pull request and every way to merge it. Green CI, a newer head or an explanation in a delivery does not end it. The implementer of an affected task is never asked to repair the failure, and still gets review findings and failures of its own change.
+- **The end.** Orbit confirms on GitHub that the default branch contains the repair's merge. It then updates each affected pull request from the default branch, and the hold ends once the published head contains the repair. Merging still needs green CI on that head and its [own or carried approval](#updates-from-the-default-branch). A pull request with several such failures needs all their repairs.
+- **A repair that did not land.** When the repair task is cancelled, fails or completes without a proven merge, the affected tasks ask for a person. Use [`task:start`](/api/task/start) on one of them to open a replacement for all. That does not start its implementer.
+- **A cause outside the repository.** The repair task can prove an outage of an external service instead. Its delivery names `ci-outside-repository-<repair>` with the proof, as its brief explains, and an independent review must approve that commit. The holds then end, and the usual checks decide. You cannot dismiss a hold yourself.
+
+If GitHub cannot update a pull request, for example because it has no approval yet, Orbit asks. `task:start` then has the task merge the default branch.
 
 #### Merge admission
 

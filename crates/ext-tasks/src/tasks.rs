@@ -284,7 +284,7 @@ fn last_activity_at(r: &Row, data: &Summary) -> DateTime<Utc> {
 
 /// A verbatim Markdown link (`[Title](orbit://task/<id>)`) that opens the task in Conn. The label's
 /// brackets and backslashes are escaped, so a title reads as written.
-fn task_link(id: i64, title: &str) -> String {
+pub(crate) fn task_link(id: i64, title: &str) -> String {
     let mut label = String::with_capacity(title.len());
     for ch in title.trim().chars() {
         match ch {
@@ -898,6 +898,15 @@ pub(crate) async fn create_ready(
     project_id: i64,
     draft: orbit_extension::task_groups::ReadyTaskGroup,
 ) -> Result<i64, Refusal> {
+    create_ready_on(project_id, draft, None).await
+}
+
+/// [`create_ready`] on `runner` in place of the Project's own placement.
+pub(crate) async fn create_ready_on(
+    project_id: i64,
+    draft: orbit_extension::task_groups::ReadyTaskGroup,
+    runner: Option<Runner>,
+) -> Result<i64, Refusal> {
     for (field, text, max) in [
         ("title", &draft.title, TITLE_MAX),
         ("brief", &draft.brief, BRIEF_MAX),
@@ -922,7 +931,7 @@ pub(crate) async fn create_ready(
         status: TaskStatus::Todo,
         mode: TaskMode::Automated,
         issue: None,
-        runner: None,
+        runner,
         objectives: vec![objective],
         blocked_by: Vec::new(),
         // The Hub authored this brief, so its own version is approved with it; a later edit invalidates that verdict.

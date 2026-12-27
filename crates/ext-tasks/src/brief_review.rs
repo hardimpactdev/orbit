@@ -342,7 +342,6 @@ impl State {
     }
 
     /// Whether the current brief version is approved.
-    #[cfg(test)]
     pub(crate) fn approved(&self) -> bool {
         self.verdict
             .as_ref()

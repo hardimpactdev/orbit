@@ -398,6 +398,32 @@ fn workflow_runs_are_read_from_actions_details_urls() {
 }
 
 #[tokio::test]
+async fn updates_a_branch_only_from_the_expected_head_and_reports_githubs_refusal() {
+    let mock = Server::start(Router::new().route(
+        "/repos/org/app/pulls/42/update-branch",
+        axum::routing::put(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            app_headers(&headers);
+            if body == json!({"expected_head_sha": "a".repeat(40)}) {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+        }),
+    ))
+    .await;
+    let client = mock.client("");
+    client
+        .update_branch(42, &"a".repeat(40))
+        .await
+        .expect("update the branch");
+    assert_eq!(
+        client.update_branch(42, &"b".repeat(40)).await,
+        Err(Error::Http(StatusCode::UNPROCESSABLE_ENTITY))
+    );
+    assert!(client.update_branch(42, "main").await.is_err());
+}
+
+#[tokio::test]
 async fn closes_a_pull_request_and_reports_githubs_refusal() {
     let mock = Server::start(
         Router::new()

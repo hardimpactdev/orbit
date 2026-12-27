@@ -1,7 +1,8 @@
 //! Tasks' reactions to its pull requests on GitHub (`task/publish-and-merge`): one level-triggered reconciliation of each
 //! task pull request ([`reactive`]), trusted reviewer feedback and red CI rounds ([`red_ci`]), the failures and holds
 //! it remembers between reads ([`state`]), whose each red check is ([`attribution`], [`route`]) with the one rerun of what
-//! is not the task's ([`retry`]), the shared repairs of a red base branch ([`repairs`]) and queue admission.
+//! is not the task's ([`retry`]), the one repair of a failure that came back ([`ownership`]), the shared repairs of a red
+//! base branch ([`repairs`]) and queue admission.
 //!
 //! Queue admission also follows the [`TaskMergePolicy`]: the Project's `auto_merge` and its declared dependency groups.
 
@@ -25,6 +26,7 @@ use crate::github::{
 };
 
 mod attribution;
+mod ownership;
 mod reactive;
 mod red_ci;
 mod repairs;
@@ -32,12 +34,14 @@ mod retry;
 mod route;
 mod state;
 
+pub(crate) use ownership::{
+    elsewhere as repaired_elsewhere, note as repeat_note, restart as restart_repair,
+};
 #[cfg(test)]
 pub(crate) use reactive::RECORDED;
 pub(crate) use red_ci::TrustedReviewers;
 pub(crate) use repairs::MAIN_RED;
-pub(crate) use retry::note as repeat_note;
-pub(crate) use route::{asked, blocked, leave_queue};
+pub(crate) use route::{asked, blocked, leave_queue, waits_for_repair};
 
 pub(super) const TASKS: &str = crate::SLUG;
 
@@ -70,24 +74,29 @@ impl PullRequestReactions {
         reactive::reconcile_tick().await
     }
 
-    /// Ends the shared repairs whose task finished while the Hub was down or Tasks was off.
+    /// Ends the shared repairs whose task finished while the Hub was down or Tasks was off, and reads the pull requests
+    /// again that a repeated failure holds, in the background.
     ///
     /// # Errors
     ///
     /// Returns a refusal when the shared repairs cannot be read.
     pub async fn reconcile_repairs(self) -> HostResult<()> {
-        repairs::reconcile().await
+        repairs::reconcile().await?;
+        for project in ownership::unsettled().await? {
+            reactive::reconcile_project_soon(project);
+        }
+        Ok(())
     }
 
     /// Ends Project `project`'s shared repairs whose task finished, so a later failure of the same check opens a new one.
-    /// When one ended, the task pull requests that waited for it are read again now, in the background, not at the next
-    /// tick.
+    /// When one ended, or task `ended` left a repeated failure without its repair or landed it, the task pull requests
+    /// that waited are read again now, in the background, not at the next tick.
     ///
     /// # Errors
     ///
     /// Returns a refusal when the shared repairs cannot be read or updated.
-    pub async fn finish_repairs(self, host: &dyn Host, project: i64) -> HostResult<()> {
-        if repairs::finish(host, project).await? {
+    pub async fn finish_repairs(self, host: &dyn Host, project: i64, ended: i64) -> HostResult<()> {
+        if repairs::finish(host, project).await? | ownership::unlanded(ended).await? {
             reactive::reconcile_project_soon(project);
         }
         Ok(())
@@ -665,16 +674,12 @@ async fn eligible_with(
             "The approved revision is not the task's current publication.",
         ));
     }
-    // Only this exact approved, green publication can end the hold of a repeated failure, and only with its repair
-    // documented.
-    let repeated = retry::Pull {
+    // Neither this head's green CI nor its approval says that a failure it did not cause was repaired.
+    let pull = retry::Pull {
         project: repository.project,
         number: pull.number,
     };
-    if ci_gate == CiGate::Required {
-        retry::repaired(repeated, task, &head).await?;
-    }
-    if let Some(hold) = retry::hold(repeated).await? {
+    if let Some(hold) = ownership::hold(pull, task).await? {
         return Err(hold);
     }
     Ok(head)

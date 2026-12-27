@@ -1874,6 +1874,10 @@ pub(crate) async fn start(
     // does. A refusal of GitHub's changes nothing, so the question stays.
     if crate::pulls::asked(&tasks::find(task).await?) {
         crate::pulls::leave_queue(&**host, task).await?;
+        // A failure another task repairs is never this task's: the start replaces a repair that never landed instead.
+        if crate::pulls::restart_repair(&**host, task).await? {
+            return Ok(());
+        }
     }
     // The provisioning Operation owns the task lock until this handoff finishes. Only the attempt that still owns the
     // task's start moves its workflow on: a stale one fails with `tasks.attempt_superseded` and changes nothing.
@@ -4460,7 +4464,7 @@ pub(crate) async fn waits_on_hosted_ci(task: i64) -> HostResult<bool> {
 /// the implementer: it had no repair round yet. A conflict round's checked commit waits as a managed draft while the
 /// round is still open; its repair goes on in that round, with the pinned commits.
 async fn unassigned_ci(group: &Row, workflow: &Workflow) -> HostResult<Option<Commit>> {
-    if !crate::pulls::asked(group) {
+    if !crate::pulls::asked(group) || crate::pulls::repaired_elsewhere(group).await? {
         return Ok(None);
     }
     let Some(head) = publish::pull_request(group.id).await?.map(|pr| pr.commit) else {
