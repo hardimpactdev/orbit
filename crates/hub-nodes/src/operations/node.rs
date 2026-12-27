@@ -791,7 +791,7 @@ async fn remove_agent(state: &AppState, node: &str, params: Value) -> JobResult 
         .map_err(|_| {
             JobError::coded(
                 "node.removal_unconfirmed",
-                "The agent did not answer that it leaves, so the Node keeps its record and key. Repeat the request.",
+                "The agent did not answer that it leaves, so the Node keeps its record and key. Repeat the request, or remove a Node that is gone with offline and force.",
             )
         })?;
     record_step(CONFIRMED, &json!({})).await?;
@@ -913,7 +913,15 @@ pub async fn node_agent_remove(state: AppState, node: String) -> JobResult {
             "This Node runs no agent to remove.",
         ));
     }
-    let agent = remove_agent(&state, &node, json!({"remove_firewall": true})).await?;
+    let left = online(&state, &node).await? != Some(true)
+        && db::node_removal::agent_left_unheard(&node)
+            .await
+            .map_err(db_err)?;
+    let agent = if left {
+        Value::Null
+    } else {
+        remove_agent(&state, &node, json!({"remove_firewall": true})).await?
+    };
     db::return_node_to_agentless(&node).await.map_err(db_err)?;
     state.presence.forget(&node);
     state.node_states.forget(&node);

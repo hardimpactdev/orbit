@@ -61,6 +61,24 @@ fn vpn_agent() -> Application {
     })
 }
 
+static HUB_REFUSES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn vpn_agent_that_can_refuse() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = Agent::new(|kind, params| match kind {
+            action::VPN_CONVERGE if HUB_REFUSES.load(std::sync::atomic::Ordering::SeqCst) => {
+                Err("the hub refuses".into())
+            }
+            action::VPN_CONVERGE => Ok(json!({
+                "wireguard": {"public_key": key(1)},
+                "dns": {"digest": orbit_hub_core::vpn_zone::expected_digest(kind, params).unwrap_or_default()}
+            })),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new().with_agent(agent));
+    })
+}
+
 static SSH: LazyLock<Arc<FakeBootstrap>> = LazyLock::new(|| {
     Arc::new(FakeBootstrap {
         wireguard_public_key: Some(key(33)),
@@ -1363,4 +1381,63 @@ async fn harden_ssh_defaults_false_only_for_serving_host_and_remains_overridable
     assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
     assert_eq!(reply["data"]["input"]["harden_ssh"], true);
     finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+}
+
+/// A new WireGuard key counts for a ticket only once the VPN hub took it. Before that the machine with the former key still
+/// comes from the node's address, whether the hub is slow or refuses.
+#[laravel::test(app = vpn_agent_that_can_refuse)]
+async fn a_former_peer_gets_no_ticket_while_the_hub_has_not_taken_the_new_key(app: Application) {
+    use crate::api::tests::SERVING_NODE;
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    node("vpn", "10.44.0.1", Some("vpn")).await;
+    db::record_seal_key("vpn", &agent.seal_key("vpn"))
+        .await
+        .unwrap();
+    db::access::insert_operator_node("laptop", "10.44.0.13", "macos", Utc::now())
+        .await
+        .unwrap();
+    db::access::add_grant("laptop", SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    db::node_settings::set_wireguard_key("laptop", &key(50))
+        .await
+        .unwrap();
+    let address = json!({"address": "10.44.0.1/24", "endpoint": "192.0.2.1:51820"});
+    let (status, reply) = call(&s, Method::PATCH, VPN, Some(address)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (_, reply) = call(&s, Method::POST, CONVERGE, None).await;
+    let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+
+    let ask = async || {
+        let ask = app.post("/api/v1/realtime/auth");
+        ask.with_ip([10, 44, 0, 13]).await.status()
+    };
+    let rotate = async |next: u8| {
+        let body = json!({"wireguard_public_key": key(next)});
+        let (status, reply) = call(&s, Method::PATCH, "/api/v1/nodes/laptop", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    };
+    assert_eq!(ask().await, StatusCode::OK);
+
+    agent.hold_kind(action::VPN_CONVERGE);
+    rotate(51).await;
+    assert_eq!(ask().await, StatusCode::SERVICE_UNAVAILABLE);
+    agent.hold(false);
+    s.bus.release_held();
+    let taken = async {
+        while ask().await != StatusCode::OK {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let limit = std::time::Duration::from_secs(10);
+    tokio::time::timeout(limit, taken).await.unwrap();
+
+    HUB_REFUSES.store(true, std::sync::atomic::Ordering::SeqCst);
+    rotate(52).await;
+    assert_eq!(ask().await, StatusCode::SERVICE_UNAVAILABLE);
+    HUB_REFUSES.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(ask().await, StatusCode::OK, "asking gives the hub the key");
 }

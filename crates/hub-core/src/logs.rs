@@ -109,14 +109,15 @@ pub async fn follow(
     if opened.is_some() {
         laravel::task::spawn(async move {
             let _slot = slot;
-            loop {
+            // There is room only once the client took the line before, however quiet the source is.
+            while let Ok(Ok(room)) = timeout(STALL, lines.reserve()).await {
                 let next = tokio::select! {
                     next = next_line(&mut log, &values) => next,
                     () = lines.closed() => None,
                 };
                 let Some((line, ended)) = next else { return };
-                let taken = timeout(STALL, lines.send(Bytes::from(line))).await;
-                if ended || !matches!(taken, Ok(Ok(()))) {
+                room.send(Bytes::from(line));
+                if ended {
                     return;
                 }
             }

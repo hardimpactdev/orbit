@@ -75,7 +75,7 @@ sequenceDiagram
       GW->>N: Confirm the removal over orbit-bus<br/>node.remove_confirmed
       %%> What it does:
       %%> - the agent leaves only now, so an answer that was lost is still at the node when the Hub asks again
-      %%> - the Hub repeats the confirmation for up to 60 seconds. If the agent never answers it, the Operation fails with `node.removal_unconfirmed`: the agent stays, with its record and key, and `node:remove` can be repeated
+      %%> - the Hub repeats the confirmation for up to 60 seconds. If the agent never answers it, the Operation fails with `node.removal_unconfirmed`: the agent stays, with its record and key, and `node:remove` can be repeated. If the agent left and only its answer was lost, `offline` with `force` ends the removal
       %%> - the answer and the confirmation are recorded apart. A Hub that restarts goes on after the last one, and asks an agent that was told to leave nothing more
       %% not built yet: revoking Orbit SSH management keys on node:remove
       Note over N: Short-lived removal unit<br/>stop · verify stopped · clean agent files

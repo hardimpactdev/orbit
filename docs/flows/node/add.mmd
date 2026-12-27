@@ -34,7 +34,7 @@ sequenceDiagram
     GW--xC: Error reply<br/>403 · 409 · 422 · 502
     %%> Errors:
     %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `409` (`node.exists`, `node.name_reserved` while `orbit-hub hub-rename` holds the name for the Hub's own node, `node.wireguard_ip_taken`, `node.serving_host`, `node.removing`, `operation.target_busy` while another node Operation holds the name, or `operation.idempotency_conflict`), or `422` (`node.role_conflict` or `validation.failed` with message `The request data is invalid.` and per-field `details`); no Operation starts
-    %%> - `502 node_access.revoke_failed` when a node enrolled again under a new address still holds its old identity; retry the request
+    %%> - `502 node_access.revoke_failed` when a node enrolled again under a new address still holds its old identity; retry the request. The old identity ends before the Operation is recorded, and that commits together with the new address
   else operator device (agent: false)
     %% path: agentless
     Note over GW: Record the operator device<br/>SQLite · platform · VPN peer

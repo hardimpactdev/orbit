@@ -604,27 +604,21 @@ async fn add(
     // checked in (no heartbeat, seal key, or version, no active role, no WireGuard key, Linux
     // platform) can be re-enrolled in place (ported from Orbit's `ProvisionNodeRequest`), and the
     // serving host's existing agentless record can adopt Orbit Agent in place.
-    let (op, revoke_old_identity) = super::transaction(async || {
+    // Under a new address, the identity of the earlier enrollment ends first. The Operation is committed only together with
+    // the new record, so a Hub that restarts in between has none to resume with the former identity.
+    let _access_claim = state.locks.claim_revoking([name.as_str()]).await?;
+    let earlier = check_enrollment(&state, &name, &wireguard_ip, &target.roles).await?;
+    if earlier.is_some_and(|node| node.wireguard_ip.as_deref() != Some(&wireguard_ip)) {
+        access::revoke_identity(&state, &name, access::Revocation::Identity).await?;
+    }
+    let op = super::transaction(async || {
         ensure_no_node_claim(&state, std::slice::from_ref(&name))?;
         let existing = check_enrollment(&state, &name, &wireguard_ip, &target.roles).await?;
-        let revoke_old = existing
-            .as_ref()
-            .is_some_and(|e| e.wireguard_ip.as_deref() != Some(&wireguard_ip));
         let op = operations::record(&name, kind::NODE_ADD, input.clone()).await?;
-        if !revoke_old {
-            if existing.is_some() && is_serving {
-                db::prepare_serving_adoption(&name, &target.roles, &target.settings, now).await?;
-            } else if existing.is_some() {
-                db::reenroll_node_with_settings(
-                    &name,
-                    host,
-                    &target.roles,
-                    &target.settings,
-                    Some(&wireguard_ip),
-                    now,
-                )
-                .await?;
-            } else if !db::insert_node_with_settings(
+        if existing.is_some() && is_serving {
+            db::prepare_serving_adoption(&name, &target.roles, &target.settings, now).await?;
+        } else if existing.is_some() {
+            db::reenroll_node_with_settings(
                 &name,
                 host,
                 &target.roles,
@@ -632,85 +626,31 @@ async fn add(
                 Some(&wireguard_ip),
                 now,
             )
-            .await?
-            {
-                return Err(ApiError::conflict(
-                    "node.exists",
-                    format!("node {name} already exists"),
-                ));
-            }
-            if let Some(lan_ip) = lan_ip {
-                db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
-            }
+            .await?;
+        } else if !db::insert_node_with_settings(
+            &name,
+            host,
+            &target.roles,
+            &target.settings,
+            Some(&wireguard_ip),
+            now,
+        )
+        .await?
+        {
+            return Err(ApiError::conflict(
+                "node.exists",
+                format!("node {name} already exists"),
+            ));
         }
-        Ok((op, revoke_old))
+        if let Some(lan_ip) = lan_ip {
+            db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
+        }
+        Ok(op)
     })
     .await?;
-    if revoke_old_identity && op.status == db::Status::Running {
-        let result: ApiResult<()> = async {
-            let _access_claim = state.locks.claim_revoking([name.as_str()]).await?;
-            access::revoke_identity(&state, &name, access::Revocation::Identity).await?;
-            super::transaction(async || {
-                db::reenroll_node_with_settings(
-                    &name,
-                    host,
-                    &target.roles,
-                    &target.settings,
-                    Some(&wireguard_ip),
-                    now,
-                )
-                .await?;
-                if let Some(lan_ip) = lan_ip {
-                    db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
-                }
-                Ok(())
-            })
-            .await
-        }
-        .await;
-        if let Err(error) = result {
-            abort_unstarted_operation(&state, op.id).await;
-            return Err(error);
-        }
-        operations::run(&state, op.clone(), move |s| async move {
-            operations::node_add(s, target, now, deadline).await
-        });
-    } else if revoke_old_identity {
-        let host_owned = host.to_owned();
-        let wg_ip = wireguard_ip.clone();
-        operations::run(&state, op.clone(), move |s| async move {
-            let _access_claim = s
-                .locks
-                .claim_revoking([name.as_str()])
-                .await
-                .map_err(|e| operations::JobError::coded(e.code, e.message))?;
-            access::revoke_identity(&s, &name, access::Revocation::Identity)
-                .await
-                .map_err(|e| operations::JobError::coded(e.code, e.message))?;
-            super::transaction(async || {
-                db::reenroll_node_with_settings(
-                    &name,
-                    &host_owned,
-                    &target.roles,
-                    &target.settings,
-                    Some(&wg_ip),
-                    now,
-                )
-                .await?;
-                if let Some(lan_ip) = lan_ip {
-                    db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| operations::JobError::coded(e.code, e.message))?;
-            operations::node_add(s, target, now, deadline).await
-        });
-    } else {
-        operations::run(&state, op.clone(), move |s| async move {
-            operations::node_add(s, target, now, deadline).await
-        });
-    }
+    operations::run(&state, op.clone(), move |s| async move {
+        operations::node_add(s, target, now, deadline).await
+    });
     Ok(accepted(op))
 }
 
@@ -1398,9 +1338,16 @@ async fn remove_agent(state: Inject<AppState>, Path(node): Path<String>) -> ApiR
             "This Node runs no agent to remove.",
         ));
     }
-    super::require_online_at_request(&state, &n, || {
-        ApiError::conflict("node.unreachable", "The Node does not answer.")
-    })?;
+    let answers = async |n: &db::Node| {
+        // An agent that left without the Hub hearing so never answers again.
+        if db::node_removal::agent_left_unheard(&n.name).await? {
+            return Ok(());
+        }
+        super::require_online_at_request(&state, n, || {
+            ApiError::conflict("node.unreachable", "The Node does not answer.")
+        })
+    };
+    answers(&n).await?;
     ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
     let op = super::transaction(async || {
         ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
@@ -1412,9 +1359,7 @@ async fn remove_agent(state: Inject<AppState>, Path(node): Path<String>) -> ApiR
                 "This Node runs no agent to remove.",
             ));
         }
-        super::require_online_at_request(&state, &current, || {
-            ApiError::conflict("node.unreachable", "The Node does not answer.")
-        })?;
+        answers(&current).await?;
         Ok(operations::record(&node, kind::NODE_AGENT_REMOVE, json!({})).await?)
     })
     .await?;

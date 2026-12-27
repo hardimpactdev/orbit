@@ -437,6 +437,55 @@ async fn logs_nobody_reads_end_and_hold_nothing_up(app: Application) {
     assert!(open(1).await.is_ok(), "there is room again");
 }
 
+/// The first lines of a quiet log fit into what waits for the client. One that never takes them loses the log all the same,
+/// and one that took them keeps it.
+#[laravel::test(app = crate::app::testing)]
+async fn a_quiet_log_ends_when_nobody_takes_its_first_lines(app: Application) {
+    use futures::StreamExt as _;
+    use orbit_hub_core::logs::follow;
+
+    let s: AppState = (*state(&app).await).clone();
+    let live = LiveBus::start(&s).await;
+    db::insert_node("beast", "10.44.0.5", &[], Utc::now())
+        .await
+        .unwrap();
+    let agent = live
+        .enroll(&s, "beast", &NodeKey::generate().unwrap())
+        .await;
+    let running = Arc::new(());
+    let alive = Arc::clone(&running);
+    let _logs = agent
+        .serve_logs(&fleet::to_node("beast", fleet::LOG), move |_, log| {
+            let alive = Arc::clone(&alive);
+            async move {
+                let _alive = alive;
+                let frame = json!({"event": "log.lines", "data": {"lines": ["one"]}});
+                for part in [String::new(), frame.to_string()] {
+                    if log.send(part.into()).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                std::future::pending().await
+            }
+        })
+        .await
+        .unwrap();
+    let idle = Arc::strong_count(&running);
+    let open = async || follow(&s, "beast", json!({}), 5, Vec::new(), "logs_failed").await;
+    let mut read = open().await.unwrap().into_body().into_data_stream();
+    assert!(read.next().await.unwrap().is_ok());
+    let _unread = open().await.unwrap();
+    assert_eq!(Arc::strong_count(&running), idle + 2);
+    let ended = async {
+        while Arc::strong_count(&running) > idle + 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, ended).await.unwrap();
+    let more = tokio::time::timeout(Duration::from_millis(500), read.next()).await;
+    assert!(more.is_err(), "the log that was read goes on");
+}
+
 /// The Hub starts without the bus when that does not answer in time. Who turns out to be online later is news to the apps,
 /// which read the Hub already.
 #[laravel::test(app = crate::app::testing)]

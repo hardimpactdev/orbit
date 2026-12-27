@@ -267,6 +267,18 @@ pub async fn release(node: &str) -> Result<()> {
     super::bus_access::changed().await
 }
 
+/// Whether the agent of the Hub's own `node` was ready to leave, and the Hub never heard whether it did: its last removal
+/// failed so, and it was not enrolled since. When it is offline now, it left.
+pub async fn agent_left_unheard(node: &str) -> Result<bool> {
+    let last = sql("SELECT error_code FROM operations
+         WHERE node = ?1 AND kind IN ('node.add', 'node.agent_remove') AND finished_at IS NOT NULL
+         ORDER BY rowid DESC LIMIT 1")?
+    .bind(node)
+    .scalar::<Option<String>>()
+    .await?;
+    Ok(last.flatten().as_deref() == Some("node.removal_unconfirmed"))
+}
+
 /// Whether `node` is claimed by a removal.
 pub async fn claimed(node: &str) -> Result<bool> {
     Ok(

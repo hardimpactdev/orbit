@@ -24,6 +24,8 @@ use orbit_hub_core::bus_link;
 const AUTH_PATH: &str = "/realtime/auth";
 /// How long a ticket lets an app in, in seconds. The app asks for the next one before, and keeps its connection.
 const TICKET: i64 = 15 * 60;
+/// How long a request for a ticket waits for the VPN hub to take the newest peers. The app asks again.
+const PEERS: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("realtime:show", "/realtime", show);
@@ -92,11 +94,14 @@ async fn authenticate(
             "Another machine has this node's identity now.",
         ));
     }
-    if !bus_link::admits(&state, &caller.node, &generation).await {
+    // Until the VPN hub took a new key, the machine with the former one still comes from the node's address. Afterwards the
+    // answer reaches only the machine with the new key.
+    let peers = tokio::time::timeout(PEERS, crate::vpn::accept_peers(&state)).await;
+    if !matches!(peers, Ok(Ok(_))) || !bus_link::admits(&state, &caller.node, &generation).await {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "bus.unavailable",
-            "The message bus does not know this machine yet. Try again.",
+            "The VPN hub or the message bus does not know this machine yet. Try again.",
         ));
     }
     let now = chrono::Utc::now().timestamp();

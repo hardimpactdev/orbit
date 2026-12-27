@@ -1462,3 +1462,47 @@ async fn rotating_a_wireguard_key_revokes_the_node_identity(app: Application) {
     let seen = SEEN.lock().unwrap().take().unwrap();
     assert_eq!(seen.revoked_identities, ["nick", "nick"]);
 }
+
+/// The open Operations at the time the former identity ends, which are what a Hub that restarts then would resume.
+static OPEN_AT_REVOKE: Mutex<Option<usize>> = Mutex::new(None);
+
+struct RestartsAtRevoke;
+
+impl AccessRemovalHook for RestartsAtRevoke {
+    fn removed<'a>(&'a self, _: &'a str, _: &'a str) -> HookFuture<'a> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn revoke<'a>(&'a self, _: &'a AppState, _: &'a str, _: Revocation<'a>) -> RevokeFuture<'a> {
+        Box::pin(async {
+            let open = db::open_operations_ordered().await.unwrap().len();
+            *OPEN_AT_REVOKE.lock().unwrap() = Some(open);
+            Ok(())
+        })
+    }
+}
+
+fn restarting_at_revoke() -> Application {
+    crate::app::testing_with(|s| s.access_hooks = Arc::new(vec![Arc::new(RestartsAtRevoke)]))
+}
+
+/// A node that enrolls again under a new address has no Operation until its former identity is gone, and then only together
+/// with the new address. So no restart goes on with the former one.
+#[laravel::test(app = restarting_at_revoke)]
+async fn an_enrollment_under_a_new_address_can_resume_only_with_it(app: Application) {
+    let s = state(&app).await;
+    db::insert_node("sabre", "10.44.0.10", &[], Utc::now())
+        .await
+        .unwrap();
+    db::access::set_address("sabre", Some("10.44.0.10"))
+        .await
+        .unwrap();
+    db::set_node_key("sabre", "the former key").await.unwrap();
+    let request = json!({"name": "sabre", "host": "ssh.example.org", "wireguard_ip": "10.44.0.37", "ssh_host_fingerprint": crate::api::tests::FP});
+    let (status, body) = call(&s, Method::POST, "/api/v1/nodes", Some(request)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(*OPEN_AT_REVOKE.lock().unwrap(), Some(0));
+    let node = db::get_node("sabre").await.unwrap().unwrap();
+    assert_eq!(node.wireguard_ip.as_deref(), Some("10.44.0.37"));
+    assert_ne!(node.node_key.as_deref(), Some("the former key"));
+}

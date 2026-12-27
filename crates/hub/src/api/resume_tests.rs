@@ -1472,6 +1472,70 @@ fn a_removal_the_agent_did_not_confirm_can_be_repeated() {
     }));
 }
 
+/// The agent heard that it may leave, and the Hub stopped before it recorded that. The agent is gone when the Hub is back: the
+/// removal fails, and the next request ends it without the agent.
+#[laravel::test(app = crate::app::testing)]
+async fn a_removal_whose_confirmation_was_lost_can_be_ended_without_the_agent(
+    app: laravel::Application,
+) {
+    use crate::api::tests::SERVING_NODE;
+    use crate::operations::kind;
+
+    let state = state(&app).await;
+    let now = Utc::now();
+    crate::api::tests::record_serving().await;
+    let own = format!("/api/v1/nodes/{SERVING_NODE}/agent");
+    let offline = json!({"offline": true, "force": true});
+    for (node, kind, uri, body) in [
+        ("n", kind::NODE_REMOVE, "/api/v1/nodes/n", Some(offline)),
+        (SERVING_NODE, kind::NODE_AGENT_REMOVE, own.as_str(), None),
+    ] {
+        db::insert_node(node, "10.44.0.5", &[], now).await.unwrap();
+        db::enable_node_agent(node, "its key").await.unwrap();
+        if node == SERVING_NODE {
+            let (status, refused) = call(&state, Method::DELETE, uri, None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+            assert_eq!(refused["error"]["code"], "node.unreachable");
+        }
+        let op = db::Operation {
+            id: uuid::Uuid::new_v4(),
+            node: node.into(),
+            kind: kind.into(),
+            input: json!({"offline": false, "force": true}),
+            status: db::Status::Running,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: now,
+            finished_at: None,
+        };
+        db::insert_operation(&op).await.unwrap();
+        state.locks.release(op.id);
+        db::put_operation_step(op.id, "node.remove", &json!({"stopping": true}), now)
+            .await
+            .unwrap();
+        crate::operations::resume(&state).await.unwrap();
+        let done = finished(&state, &op.id.to_string()).await;
+        assert_eq!(done["error_code"], "node.removal_unconfirmed", "{done}");
+        assert!(
+            db::get_node(node)
+                .await
+                .unwrap()
+                .unwrap()
+                .node_key
+                .is_some()
+        );
+
+        let (status, reply) = call(&state, Method::DELETE, uri, body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{node}: {reply}");
+        let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{node}: {done}");
+        assert_eq!(done["result"]["agent"], Value::Null, "{node}: {done}");
+        let left = db::get_node(node).await.unwrap();
+        assert!(left.is_none_or(|node| !node.agent && node.node_key.is_none()));
+    }
+}
+
 /// When a role removal refuses (for example `instance.host_busy` from an Incus container still on
 /// the host), online `node:remove` fails, never sends later role removals or `node.remove`,
 /// releases the removal claim, keeps the node, and marks its unremoved claimed roles `failed`
