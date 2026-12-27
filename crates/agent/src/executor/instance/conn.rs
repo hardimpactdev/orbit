@@ -3052,6 +3052,13 @@ pub(super) mod tests {
         apply("old.shop.orbit").unwrap();
         assert_eq!(apply("new.shop.orbit").unwrap_err(), "waiting for systemd");
         assert_eq!(target.reloads, 0);
+        assert!(target.files[ORBIT_INSTANCE_PATH].contains("ORBIT_URL=https://old.shop.orbit\n"));
+        let retry = DevEnv {
+            domain: Some("new.shop.orbit".into()),
+            ..DevEnv::default()
+        };
+        dev_env::apply("orbit", &mut target, &retry).unwrap();
+        assert_eq!(target.reloads, 1);
     }
 
     /// A rename's (or a Route change's) `instance.dev_env` points `ORBIT_URL` at the new domain beside `instance.env`,

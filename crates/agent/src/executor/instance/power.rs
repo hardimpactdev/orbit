@@ -1117,7 +1117,7 @@ fn wake_container_with_ready(
                 }))
             }
         })?;
-        timed(&mut provider_refresh_ms, || {
+        refresh_providers_on_resume(how, &mut provider_refresh_ms, || {
             super::rebind::refresh_providers(ctx, &project, &name, instance_id, identity);
         });
         Ok((how, receipt))
@@ -1171,6 +1171,13 @@ fn refresh_resumed(how: &str, instance_id: u64, refresh: impl FnOnce() -> Result
     }
     if let Err(error) = refresh() {
         tracing::warn!(instance_id, %error, "refresh the runtime environment after wake failed");
+    }
+}
+
+// A freshly booted Conn Server discovers its providers at startup.
+fn refresh_providers_on_resume(how: &str, ms: &mut u128, refresh: impl FnOnce()) {
+    if how == "resumed" {
+        timed(ms, refresh);
     }
 }
 
@@ -1832,6 +1839,16 @@ mod tests {
         assert_eq!(refreshed.get(), 2);
         refresh_resumed("booted", 7, refresh(Ok(true)));
         assert_eq!(refreshed.get(), 2);
+    }
+
+    #[test]
+    fn only_a_resumed_wake_refreshes_providers() {
+        let mut calls = 0;
+        let mut ms = 0;
+        refresh_providers_on_resume("booted", &mut ms, || calls += 1);
+        assert_eq!(calls, 0);
+        refresh_providers_on_resume("resumed", &mut ms, || calls += 1);
+        assert_eq!(calls, 1);
     }
 
     /// An Instance frozen across the update that brought QUIC: `instance:wake` sends no `conn`, and a visit has no params.

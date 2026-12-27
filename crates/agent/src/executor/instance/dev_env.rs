@@ -69,6 +69,11 @@ pub fn render(domain: Option<&str>) -> Result<String, String> {
 
 /// What [`apply`] does in a container.
 pub trait Target {
+    /// Whether the managed domain file already has the desired content and permissions.
+    fn instance_env_current(&mut self, path: &str, content: &str) -> Result<bool, String> {
+        Ok(self.read(path)?.as_deref() == Some(content))
+    }
+
     /// Writes root-owned `0644` `content` at `path`, answering whether the file changed.
     fn write(&mut self, path: &str, content: &str) -> Result<bool, String>;
     /// Whether the container runs.
@@ -88,6 +93,24 @@ pub struct Incus<'a> {
 }
 
 impl Target for Incus<'_> {
+    fn instance_env_current(&mut self, path: &str, content: &str) -> Result<bool, String> {
+        use sha2::{Digest as _, Sha256};
+        use std::time::{Duration, Instant};
+
+        // Match ensure_file without buffering a guest-controlled file on the node.
+        let file = orbit_incus::FilePath::new(self.project, self.name, path)
+            .map_err(incus::incus_error)?;
+        let mut digest = Sha256::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let owner = orbit_incus::Local::default()
+            .get_file(file, &mut digest, deadline)
+            .map_err(incus::incus_error)?;
+        Ok(
+            owner.is_some_and(|o| o.uid == 0 && o.gid == 0 && o.mode == 0o644)
+                && digest.finalize() == Sha256::digest(content),
+        )
+    }
+
     fn write(&mut self, path: &str, content: &str) -> Result<bool, String> {
         incus::push_file_changed(
             self.project,
@@ -132,14 +155,18 @@ fn apply_orbit_url(
     };
     let url = domain.map(|d| format!("https://{d}"));
     let wanted = super::conn::with_orbit_url(&file, url.as_deref());
-    if wanted == file || !target.write(path, &wanted)? {
+    if wanted == file {
         return Ok(false);
     }
-    if target.running()? {
+    let running = target.running()?;
+    if running {
         ready()?;
+    }
+    let changed = target.write(path, &wanted)?;
+    if changed && running {
         target.reload_conn();
     }
-    Ok(true)
+    Ok(changed)
 }
 
 /// Writes `env`'s file into the container. When the file changed and the container runs, restarts each of
@@ -161,12 +188,18 @@ pub(super) fn apply_with_ready(
         .iter()
         .map(|p| unit_name(prefix, p.process_id, &p.name).map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
-    let changed = target.write(&path(prefix), &content)?;
+    let path = path(prefix);
+    let needs_write = !target.instance_env_current(&path, &content)?;
+    let restart = needs_write && !units.is_empty() && target.running()?;
+    // A failed wait must leave the old file in place so a retry still restarts the units.
+    if restart {
+        ready()?;
+    }
+    let changed = needs_write && target.write(&path, &content)?;
     apply_orbit_url(target, env.domain.as_deref(), ready)?;
-    let restarted = if changed && !units.is_empty() && target.running()? {
+    let restarted = if changed && restart {
         let mut argv = vec!["systemctl", "try-restart", "--"];
         argv.extend(units.iter().map(String::as_str));
-        ready()?;
         target.run(&argv)?;
         units
     } else {
@@ -244,6 +277,9 @@ mod tests {
         }
 
         fn read(&mut self, path: &str) -> Result<Option<String>, String> {
+            if path == "/etc/orbit-alt/instance.env" {
+                return Ok(self.file.clone());
+            }
             assert_eq!(path, "/etc/orbit/instance");
             Ok(None)
         }
@@ -324,6 +360,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(error, "systemd unavailable");
         assert!(target.ran.is_empty());
+        assert_eq!(target.file, Some(render(Some("other.orbit")).unwrap()));
+        apply("orbit-alt", &mut target, &env("new.orbit")).unwrap();
+        assert_eq!(target.ran.len(), 1);
     }
 
     /// A container that does not run only gets the file: its units read it when it boots.
