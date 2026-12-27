@@ -291,8 +291,8 @@ async fn a_macos_clone_sends_the_typed_template_and_no_source(app: Application) 
     );
 }
 
-/// The wake of a task's VM carries the current receipt files, so the node can bring an older VM's tools up to date. A
-/// teardown's safety wake names none and sends none.
+/// The wake of a task's VM is the kind that brings its tools up to the current receipt files. A teardown's safety wake
+/// names none, so it stays an ordinary wake that any agent runs.
 #[laravel::test(app = mac_app)]
 async fn a_task_wake_sends_the_current_files_to_a_macos_vm(app: Application) {
     let s = state(&app).await;
@@ -313,10 +313,13 @@ async fn a_task_wake_sends_the_current_files_to_a_macos_vm(app: Application) {
             .unwrap();
         super::wake_for_task(&s, id, files.clone()).await.unwrap();
         let runs = s.bus.agent().unwrap().runs();
-        let order = runs
-            .iter()
-            .rfind(|run| run.kind == action::INSTANCE_WAKE)
-            .unwrap();
+        let kind = if files.is_empty() {
+            action::INSTANCE_WAKE
+        } else {
+            action::INSTANCE_WAKE_TASK
+        };
+        let order = runs.last().unwrap();
+        assert_eq!(order.kind, kind);
         assert_eq!(order.params["conn"], true);
         assert_eq!(
             order.params.get("agent_home_files"),

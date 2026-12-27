@@ -3124,7 +3124,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
 
 const WAKE_NODE: &str = "wake-node";
 
-/// The fake node: every order and call that reached it, by kind, whether each `instance.wake` fails and whether each
+/// The fake node: every order and call that reached it, by kind, whether each wake fails and whether each
 /// `instance.create` fails.
 #[derive(Default)]
 struct WakeNode {
@@ -3141,16 +3141,20 @@ fn wake_app(node: std::sync::Arc<WakeNode>) -> Application {
         let node = std::sync::Arc::clone(&node);
         let agent = crate::bus::fake::Agent::new(move |kind, params| {
             node.orders.lock().unwrap().push(kind.to_owned());
-            if kind == orbit_proto::action::INSTANCE_WAKE
-                && node.limit.load(std::sync::atomic::Ordering::SeqCst)
+            if matches!(
+                kind,
+                orbit_proto::action::INSTANCE_WAKE | orbit_proto::action::INSTANCE_WAKE_TASK
+            ) && node.limit.load(std::sync::atomic::Ordering::SeqCst)
             {
                 return Err(orbit_proto::ActionError::coded(
                     "instance.vm_limit_reached",
                     "full",
                 ));
             }
-            if kind == orbit_proto::action::INSTANCE_WAKE
-                && node.fails.load(std::sync::atomic::Ordering::SeqCst)
+            if matches!(
+                kind,
+                orbit_proto::action::INSTANCE_WAKE | orbit_proto::action::INSTANCE_WAKE_TASK
+            ) && node.fails.load(std::sync::atomic::Ordering::SeqCst)
             {
                 return Err(orbit_proto::ActionError::coded(
                     "instance.wake_failed",
@@ -4542,7 +4546,7 @@ async fn task_wake_parks_and_reclaims_the_original_mac_slot() {
             "already_awake"
         );
         assert_eq!(
-            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE_TASK)),
             1
         );
 
@@ -4616,10 +4620,12 @@ async fn restricted_mac_wakes_cannot_bypass_tasks_but_direct_destroy_needs_no_sl
             "{op:?}"
         );
         assert!(db::instances::get(instance).await.unwrap().is_none());
-        assert_eq!(
-            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
-            0
-        );
+        for kind in [
+            orbit_proto::action::INSTANCE_WAKE,
+            orbit_proto::action::INSTANCE_WAKE_TASK,
+        ] {
+            assert_eq!(agent_orders(&node, Some(kind)), 0, "{kind}");
+        }
     })
     .await;
 }
@@ -4672,7 +4678,7 @@ async fn mac_wake_capacity_refusal_preserves_retries_and_accepted_limit_failure_
         assert!(mac_slot(&task).await);
         crate::extensions::reconcile_runtime("tasks").await;
         assert!(mac_slot(&task).await, "a failed wake may have started the VM");
-        assert_eq!(agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)), 2);
+        assert_eq!(agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE_TASK)), 2);
     }).await;
 }
 
@@ -4687,7 +4693,7 @@ async fn mac_wake_rechecks_a_superseding_sleep_when_it_clears_its_claim() {
         runner::node(&s, WAKE_NODE, "macos", true).await;
         let (task, instance) = mac_binding(&s, project, WAKE_NODE, "asleep").await;
         let agent = s.bus.agent().unwrap();
-        agent.hold_kind(orbit_proto::action::INSTANCE_WAKE);
+        agent.hold_kind(orbit_proto::action::INSTANCE_WAKE_TASK);
         let (status, body) = wake_http(&s, &task, uuid::Uuid::new_v4()).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         agent.wait_for_held_receipt().await;
@@ -4766,7 +4772,7 @@ async fn mac_automatic_wake_defers_on_apple_limit_until_capacity_changes() {
                 .unwrap().scalar::<String>().await.unwrap().unwrap();
             let op = settle_check(&app, id.parse().unwrap()).await;
             crate::extensions::settle_background().await;
-            assert_eq!(agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)), attempt);
+            assert_eq!(agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE_TASK)), attempt);
             assert_eq!(mac_slot(&task).await, attempt == 2);
             if attempt == 1 {
                 assert_eq!(op.error_code.as_deref(), Some("instance.vm_limit_reached"));

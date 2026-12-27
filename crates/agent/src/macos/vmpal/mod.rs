@@ -271,6 +271,24 @@ pub(crate) fn wake(
     )
 }
 
+/// Runs a macOS `instance.wake_task` order ([`lifecycle::wake_task`]).
+pub(crate) fn wake_task(
+    run_as: Option<u32>,
+    state_dir: &Path,
+    routes: &Routes,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    let _exclusive = exclusive();
+    #[cfg(target_os = "macos")]
+    template::allow_task(state_dir)?;
+    lifecycle::wake_task(
+        &SystemHost::new(run_as),
+        &Ports::new(state_dir),
+        routes,
+        params,
+    )
+}
+
 /// Runs a macOS `instance.destroy` order: the Instance is durably marked as tearing down, its private route and
 /// connections close, then the clone goes, and with it the reservation and the mark. A destroy that fails keeps both,
 /// so no reconciliation or restart publishes the clone again and the destroy can be retried. The state link's listener,
@@ -1169,7 +1187,7 @@ mod tests {
             r#""blocking_findings""#,
         );
         assert_ne!(stale, current);
-        let order = json!({"instance_id": 7, "conn": true, "agent_home_files": [
+        let order = json!({"instance_id": 7, "agent_home_files": [
             {"path": ".orbit/receipt/SKILL.md", "content": "Report outcomes.\n", "executable": false},
             {"path": ".orbit/orbit-receipt", "content": current, "executable": true},
         ]});
@@ -1273,7 +1291,7 @@ mod tests {
             let wake = || {
                 mac.host.runs.borrow_mut().clear();
                 mac.host.copies.borrow_mut().clear();
-                lifecycle::wake(&mac.host, &mac.ports, &mac.routes, &order)
+                lifecycle::wake_task(&mac.host, &mac.ports, &mac.routes, &order)
             };
 
             if let Some((failure, reason)) = failure {
@@ -1355,6 +1373,14 @@ mod tests {
             let mut silent = verdict.clone();
             silent.as_object_mut().unwrap().remove("finding_outcomes");
             submit(&helper, checkout.path(), &silent).unwrap_err();
+
+            // An order that names no file proves nothing about the tools, so it starts nothing.
+            mac.host.runs.borrow_mut().clear();
+            let empty = json!({"instance_id": 7, "agent_home_files": []});
+            let error =
+                lifecycle::wake_task(&mac.host, &mac.ports, &mac.routes, &empty).unwrap_err();
+            assert_eq!(error.code(), "validation.failed");
+            assert!(mac.host.runs.borrow().is_empty());
 
             // The next wake finds a current pair: it compares the files, the bundle and the running server only.
             lifecycle::sleep(&mac.host, &mac.routes, &json!({"instance_id": 7})).unwrap();

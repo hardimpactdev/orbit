@@ -19,8 +19,8 @@
 //!    once through the host forward, which must name the same id: the forward reaches this clone and no other service.
 //!    The listener must run the user bundle's executable with the host's SHA-256. Bundle failures use phase `conn`.
 //!
-//! `instance.wake` keeps the clone's disk, so the tools a create installed can be older than the Hub that dispatches the
-//! next turn. A task's wake carries the current receipt files and brings them and the Conn Server bundle up to date
+//! A wake keeps the clone's disk, so the tools a create installed can be older than the Hub that dispatches the next
+//! turn. A task's `instance.wake_task` carries the current receipt files and brings them and the Conn Server bundle up to date
 //! through the same installers, on Conn Server's kept state ([`refresh_review_tools`]).
 //!
 //! Conn Server needs no project row for the workspace: the Conn relay launches task threads on the folder itself.
@@ -381,12 +381,11 @@ impl CreateParams {
     }
 }
 
-/// The params of a macOS `instance.wake` this module reads. Others are ignored.
+/// The params of a macOS `instance.wake_task`.
 #[derive(Debug, Deserialize)]
-struct WakeParams {
+struct WakeTaskParams {
     instance_id: u64,
-    /// The current files of a task's [`CreateParams::agent_home_files`]. None leaves the guest's tools alone.
-    #[serde(default, deserialize_with = "null_to_default")]
+    /// The current files of the task's [`CreateParams::agent_home_files`].
     agent_home_files: Vec<AgentHomeFile>,
 }
 
@@ -1134,20 +1133,46 @@ pub(super) fn sleep(
 }
 
 /// `instance.wake`: starts the clone on the disk it slept with, and publishes its private routes once its own Conn
-/// Server answers. With `agent_home_files` it first brings the review tools up to date ([`refresh_review_tools`]).
-///
-/// # Errors
-/// `validation.failed` for bad params, [`INSTANCE_VM_LIMIT_REACHED`] at the host's VM limit, and `conn.unready` when the
-/// clone cannot take a turn, after it was stopped again.
+/// Server answers.
 pub(super) fn wake(
     host: &dyn Host,
     ports: &super::Ports,
     routes: &super::Routes,
     params: &Value,
 ) -> Result<Value, ActionError> {
-    let params: WakeParams = super::git::parse("instance.wake", params)?;
+    wake_with(host, ports, routes, power_instance(params)?, None)
+}
+
+/// `instance.wake_task`: [`wake`] that also brings the review tools up to date ([`refresh_review_tools`]) before it
+/// answers. Its success tells the Hub that a reviewer can be dispatched.
+///
+/// # Errors
+/// `validation.failed` for bad params or no files, and those of [`wake_with`].
+pub(super) fn wake_task(
+    host: &dyn Host,
+    ports: &super::Ports,
+    routes: &super::Routes,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    let params: WakeTaskParams = super::git::parse("instance.wake_task", params)?;
     check_home_files(&params.agent_home_files)?;
-    let instance = params.instance_id;
+    if params.agent_home_files.is_empty() {
+        return Err(invalid("agent_home_files names no file"));
+    }
+    let files = Some(params.agent_home_files.as_slice());
+    wake_with(host, ports, routes, params.instance_id, files)
+}
+
+/// # Errors
+/// [`INSTANCE_VM_LIMIT_REACHED`] at the host's VM limit, and `conn.unready` when the
+/// clone cannot take a turn, after it was stopped again.
+fn wake_with(
+    host: &dyn Host,
+    ports: &super::Ports,
+    routes: &super::Routes,
+    instance: u64,
+    files: Option<&[AgentHomeFile]>,
+) -> Result<Value, ActionError> {
     let name = clone_name(instance);
     let reservation = ports
         .reservation(instance)
@@ -1159,15 +1184,9 @@ pub(super) fn wake(
     // Immediately after a graceful stop, VMPal can still be releasing the VM.
     start_vm(host, &name, &[250, 500, 1000])?;
     let ready = woken_address(host, &name).and_then(|address| {
-        let release = if params.agent_home_files.is_empty() {
-            None
-        } else {
-            Some(refresh_review_tools(
-                host,
-                instance,
-                &params.agent_home_files,
-            )?)
-        };
+        let release = files
+            .map(|files| refresh_review_tools(host, instance, files))
+            .transpose()?;
         if wake_environment(host, &name)?.id != reservation.environment {
             return Err("the guest names a different Conn environment".into());
         }
